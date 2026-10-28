@@ -1,0 +1,156 @@
+//! `kit doctor`: the programs kit finds, the project and the directories it writes to.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use serde::Serialize;
+
+use crate::Ctx;
+use crate::output::{missing, print_json};
+use crate::project::{out_base, state_dir};
+use crate::tools;
+
+#[derive(Serialize)]
+struct Tool {
+    name: &'static str,
+    path: Option<PathBuf>,
+    version: Option<String>,
+    source: Option<String>,
+    /// What to do when the program is missing.
+    missing: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Report {
+    tools: Vec<Tool>,
+    project: Option<ProjectInfo>,
+    out: PathBuf,
+    out_reason: &'static str,
+    state: PathBuf,
+    proxy: Option<String>,
+    proxy_from: Option<&'static str>,
+    no_proxy: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProjectInfo {
+    root: PathBuf,
+    name: String,
+    slug: Option<String>,
+    config: Option<PathBuf>,
+}
+
+pub fn run(ctx: &Ctx) -> Result<()> {
+    let chromium = tools::chromium().map(|found| (found.path, Some(found.source)));
+    let tools = vec![
+        tool("chromium", chromium, "--version"),
+        tool("ffmpeg", program("ffmpeg"), "-version"),
+        tool("ffprobe", program("ffprobe"), "-version"),
+        tool("tea", program("tea"), "--version"),
+        tool("git", program("git"), "--version"),
+    ];
+    let (out, out_reason) = out_base(ctx.project.as_ref());
+    let proxy = tools::proxy();
+    let report = Report {
+        project: ctx.project.as_ref().map(|project| ProjectInfo {
+            root: project.root.clone(),
+            name: project.name.clone(),
+            slug: project.slug.clone(),
+            config: project.config_path.clone(),
+        }),
+        out,
+        out_reason,
+        state: state_dir()?,
+        proxy_from: proxy.as_ref().map(|(_, name)| *name),
+        proxy: proxy.map(|(url, _)| redact(&url)),
+        no_proxy: tools::no_proxy(),
+        tools,
+    };
+    if ctx.json {
+        print_json(&report)?;
+    } else {
+        print_text(&report);
+    }
+    let absent: Vec<_> =
+        report.tools.iter().filter(|tool| tool.path.is_none()).map(|tool| tool.name).collect();
+    if absent.is_empty() { Ok(()) } else { Err(missing(format!("missing: {}", absent.join(", ")))) }
+}
+
+/// The proxy URL without the user name and password it may carry.
+fn redact(url: &str) -> String {
+    let Some(at) = url.rfind('@') else { return url.to_owned() };
+    let scheme = url.find("://").map_or("", |end| &url[..end + 3]);
+    format!("{scheme}***@{}", &url[at + 1..])
+}
+
+fn program(name: &'static str) -> Result<(PathBuf, Option<String>), String> {
+    tools::on_path(name).map(|path| (path, None)).ok_or_else(|| install_hint(name))
+}
+
+fn install_hint(name: &str) -> String {
+    let mac = cfg!(target_os = "macos");
+    match name {
+        "ffmpeg" | "ffprobe" if mac => "brew install ffmpeg".into(),
+        "ffmpeg" | "ffprobe" => "sudo box-admin apt-install ffmpeg".into(),
+        "tea" if mac => {
+            "brew install tea, then set up the selfhost login (~/.codex/docs/gitea.md)".into()
+        }
+        _ => format!("install {name}"),
+    }
+}
+
+fn tool(
+    name: &'static str,
+    found: Result<(PathBuf, Option<String>), String>,
+    version_arg: &str,
+) -> Tool {
+    match found {
+        Ok((path, source)) => Tool {
+            name,
+            version: tools::version(&path, version_arg),
+            path: Some(path),
+            source,
+            missing: None,
+        },
+        Err(hint) => Tool { name, path: None, version: None, source: None, missing: Some(hint) },
+    }
+}
+
+fn print_text(report: &Report) {
+    for tool in &report.tools {
+        match (&tool.path, &tool.missing) {
+            (Some(path), _) => {
+                let version = tool.version.as_deref().unwrap_or("version unknown");
+                let source =
+                    tool.source.as_ref().map(|source| format!(" ({source})")).unwrap_or_default();
+                println!("{:<9} {version} {}{source}", tool.name, path.display());
+            }
+            (None, hint) => println!("{:<9} missing: {}", tool.name, hint.as_deref().unwrap_or("")),
+        }
+    }
+    match &report.project {
+        Some(project) => {
+            let slug = project.slug.as_deref().unwrap_or("no origin");
+            let config = match &project.config {
+                Some(path) => path.display().to_string(),
+                None => "no kit.toml".into(),
+            };
+            println!(
+                "{:<9} {} {} ({slug}, {config})",
+                "project",
+                project.name,
+                project.root.display()
+            );
+        }
+        None => println!("{:<9} none: not in a git repository or under a kit.toml", "project"),
+    }
+    println!("{:<9} {} ({})", "out", report.out.display(), report.out_reason);
+    println!("{:<9} {}", "state", report.state.display());
+    match (&report.proxy, report.proxy_from) {
+        (Some(url), Some(from)) => {
+            let bypass = report.no_proxy.as_deref().unwrap_or("none");
+            println!("{:<9} {url} ({from}), no_proxy: {bypass}", "proxy");
+        }
+        _ => println!("{:<9} none", "proxy"),
+    }
+}

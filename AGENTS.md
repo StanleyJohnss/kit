@@ -143,3 +143,18 @@ the number of newly written `shot*.mjs`, `split*.py`, `crop*`, `measure*` and si
 - Tests cover only the commands that merge, delete or deploy: the full-SHA check, the deletions
   in `task land`, the switch and the rollback in `deploy`.
 - Only the owner runs `kit deploy`.
+- Try a branch with `target/debug/kit`. `cargo install --path .` replaces the `kit` every
+  session on box uses, so run it from `main` after the merge.
+
+## Code
+
+- Rust 2024. Before a commit: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test`.
+- `src/main.rs` holds the CLI, and each command has its own module. `project.rs` finds the
+  project, `kit.toml` and the output directories; `tools.rs` finds the external programs;
+  `output.rs` owns the exit codes and printing.
+- Errors: `output::usage` exits with 2 (bad arguments, or a file or setting they name),
+  `output::missing` with 3 (a program is missing). Any other error exits with 1, and so does a
+  check that found problems, after it prints its results.
+- Code runs on Linux and macOS only, so `std::os::unix` is fine; Mac paths sit behind
+  `cfg!(target_os = "macos")`.
