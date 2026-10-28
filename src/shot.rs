@@ -44,15 +44,17 @@ pub struct Args {
     /// Device pixel ratio [default: 2 for widths under 600, else 1].
     #[arg(long)]
     dpr: Option<f64>,
-    /// Emulate a phone: isMobile and touch.
-    #[arg(long)]
-    mobile: bool,
+    /// Emulate a phone: isMobile and touch. --mobile=false turns off kit.toml's mobile.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = "true")]
+    mobile: Option<bool>,
     /// Color schemes, comma-separated [default: light].
     #[arg(long, value_delimiter = ',')]
     scheme: Vec<Scheme>,
-    /// Capture the whole page instead of the viewport.
-    #[arg(long)]
-    full: bool,
+    /// Capture the whole page instead of the viewport. --full=false turns off kit.toml's full.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = "true")]
+    full: Option<bool>,
     /// Capture the first element that matches a CSS selector.
     #[arg(long, value_name = "CSS")]
     selector: Option<String>,
@@ -91,7 +93,7 @@ impl FromStr for Format {
 
     fn from_str(text: &str) -> Result<Format, String> {
         let (name, quality) = text.split_once(':').map_or((text, None), |(n, q)| (n, Some(q)));
-        match (name, quality) {
+        match (name.to_ascii_lowercase().as_str(), quality) {
             ("png", None) => Ok(Format::Png),
             ("jpeg" | "jpg", None) => Ok(Format::Jpeg(80)),
             ("jpeg" | "jpg", Some(quality)) => match quality.parse() {
@@ -151,10 +153,17 @@ pub struct Preset {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "true, false or a table with key and value")]
 enum ConsentSetting {
     Enabled(bool),
-    Item { key: String, value: String },
+    Item(ConsentItem),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsentItem {
+    key: String,
+    value: String,
 }
 
 /// Everything one run needs, resolved from the flags, the preset, `[shot]` and the defaults.
@@ -201,7 +210,14 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Some(name) => Some(shot.preset.get(name).ok_or_else(|| {
             let mut names: Vec<_> = shot.preset.keys().map(String::as_str).collect();
             names.sort_unstable();
-            usage(format!("no [shot.preset.{name}] in kit.toml (presets: {})", names.join(", ")))
+            let config = ctx.project.as_ref().and_then(|project| project.config_path.as_ref());
+            usage(match (config, names.is_empty()) {
+                (None, _) => format!("--preset {name}: there is no kit.toml"),
+                (Some(_), true) => format!("--preset {name}: kit.toml has no [shot.preset.*]"),
+                (Some(_), false) => {
+                    format!("no [shot.preset.{name}] in kit.toml (presets: {})", names.join(", "))
+                }
+            })
         })?),
         None => None,
     };
@@ -219,11 +235,15 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     }
     let dpr = args.dpr.or(pick!(dpr));
     if dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
-        return Err(usage("--dpr must be 0.25 to 8"));
+        return Err(usage("the device pixel ratio must be 0.25 to 8"));
     }
-    let mobile = args.mobile || pick!(mobile).unwrap_or(false);
+    let mobile = args.mobile.or(pick!(mobile)).unwrap_or(false);
     let schemes = Some(args.scheme).filter(|schemes| !schemes.is_empty()).or(pick!(scheme));
     let schemes = schemes.unwrap_or_else(|| vec![Scheme::Light]);
+    // Only kit.toml can give an empty list; the flags drop empty values.
+    if widths.is_empty() || schemes.is_empty() {
+        return Err(usage("width and scheme in kit.toml need at least one value"));
+    }
     // A file name in --out picks the format unless --format says otherwise.
     let named = args.out.as_deref().map(named_format).transpose()?.flatten();
     let configured = pick!(format);
@@ -245,11 +265,12 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         }
     }
     let url = target_url(&args.target)?;
-    let paths = output_paths(ctx, args.out.as_deref(), &url, &views, schemes.len() > 1, format)?;
+    let out = args.out.as_deref().map(|out| (out, named.is_some()));
+    let paths = output_paths(ctx, out, &url, &views, schemes.len() > 1, format)?;
     Ok(Plan {
         url,
         views,
-        full: args.full || pick!(full).unwrap_or(false),
+        full: args.full.or(pick!(full)).unwrap_or(false),
         selector: args.selector,
         wait_for: args.wait_for,
         settle: Duration::from_millis(args.settle.or(pick!(settle)).unwrap_or(400)),
@@ -265,7 +286,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
 fn consent_script(ctx: &Ctx, shot: &ShotConfig) -> Option<String> {
     let (key, value) = match &shot.consent {
         Some(ConsentSetting::Enabled(false)) => return None,
-        Some(ConsentSetting::Item { key, value }) => (key.clone(), value.clone()),
+        Some(ConsentSetting::Item(ConsentItem { key, value })) => (key.clone(), value.clone()),
         Some(ConsentSetting::Enabled(true)) | None => {
             (format!("{}:consent", ctx.project.as_ref()?.name), "essential".to_owned())
         }
@@ -306,34 +327,36 @@ fn named_format(out: &Path) -> Result<Option<Format>> {
     }
 }
 
-/// One path per view. `--out` with an image extension names the file, and several views add
-/// `-WIDTH` and the scheme before the extension; any other `--out` is a directory.
+/// One path per view. `--out` with an image extension (`out` with `true`) names the file of a
+/// single view, and several views add `-WIDTH` and the scheme before the extension; any other
+/// `--out` is a directory.
 fn output_paths(
     ctx: &Ctx,
-    out: Option<&Path>,
+    out: Option<(&Path, bool)>,
     url: &str,
     views: &[View],
     several_schemes: bool,
     format: Format,
 ) -> Result<Vec<PathBuf>> {
-    let (dir, stem, extension, exact) = match out {
-        Some(out) if named_format(out)?.is_some() => {
+    let (dir, stem, extension) = match out {
+        Some((out, true)) => {
             let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let extension = out.extension().unwrap_or_default().to_string_lossy().into_owned();
             let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty());
-            (dir.unwrap_or(Path::new(".")).to_path_buf(), stem, extension, views.len() == 1)
+            (dir.unwrap_or(Path::new(".")).to_path_buf(), stem, extension)
         }
-        Some(out) => (out.to_path_buf(), url_stem(url), format.extension().into(), false),
+        Some((out, false)) => (out.to_path_buf(), url_stem(url), format.extension().into()),
         None => {
             let dir = default_out(ctx.project.as_ref(), "shot")?;
-            (dir, url_stem(url), format.extension().into(), false)
+            (dir, url_stem(url), format.extension().into())
         }
     };
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let dir = absolute(&std::env::current_dir()?.join(dir));
-    if exact {
-        let name = out.and_then(Path::file_name).unwrap_or_default();
-        return Ok(vec![dir.join(name)]);
+    if let Some((out, true)) = out
+        && views.len() == 1
+    {
+        return Ok(vec![dir.join(out.file_name().unwrap_or_default())]);
     }
     let paths = views.iter().map(|view| {
         let scheme = match (view.dark, several_schemes) {
@@ -345,7 +368,7 @@ fn output_paths(
     });
     let paths: Vec<PathBuf> = paths.collect();
     if paths.iter().collect::<HashSet<_>>().len() < paths.len() {
-        return Err(usage("the same width is listed twice"));
+        return Err(usage("the same width or scheme is listed twice"));
     }
     Ok(paths)
 }
@@ -492,7 +515,9 @@ async fn attempt_capture(
         return Err(Stop::Failed(anyhow!("{} did not load", plan.url)));
     }
     if let Some(selector) = &plan.wait_for {
-        wait_visible(page, selector, deadline).await?;
+        // A page that never goes idle has used the timeout up; the element still gets 5 s.
+        let until = deadline.max(Instant::now() + Duration::from_secs(5));
+        wait_visible(page, selector, until).await?;
     }
     // A font request that never ends holds fonts.ready; the capture goes on with a warning.
     let fonts = evaluate(page, "document.fonts.ready.then(() => true)".into());

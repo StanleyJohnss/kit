@@ -52,8 +52,9 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--mobile`: isMobile and touch (47 scripts).
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
+  `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--wait-for CSS` waits until an element is visible: a box that is not empty and no
-  `visibility: hidden`.
+  `visibility: hidden`. It has the rest of the timeout, and at least 5 seconds.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
   and 1500 ms most often).
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
@@ -62,13 +63,14 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load, network idle
   and `--wait-for`.
-- `--out`: a `.png`, `.jpg` or `.jpeg` path names the file. With several captures kit adds
-  `-WIDTH` and, with several schemes, `-light` or `-dark` before the extension; a dark capture
-  always gets `-dark`. Any other `--out` is a directory; without `--out` it is `shot/` in the
-  output directory. Files in a directory are named after the URL's path and the width: `/` at
-  1440 is `index-1440.png`, `/docs/intro/` is `docs-intro-1440.png`, and a local
-  `my report.v2.html` is `my-report-v2-1440.png`. Letters, digits and underscores stay, other
-  runs become a dash, and the name before the width is cut to 60 characters.
+- `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
+  is a directory; without `--out` it is `shot/` in the output directory. Several captures get
+  `-WIDTH` before the extension, and so does every capture in a directory; a dark capture there
+  also gets `-dark`, and a light one `-light` when there are several schemes. In a directory
+  the name starts with the URL's path: `/` at 1440 is `index-1440.png`, `/docs/intro/` is
+  `docs-intro-1440.png`, and a local `my report.v2.html` is `my-report-v2-1440.png`. Letters,
+  digits and underscores stay, other runs become a dash, and the name before the width is cut
+  to 60 characters.
 
 Each capture:
 
@@ -102,8 +104,9 @@ full = true
 ```
 
 The keys are `width`, `height`, `dpr`, `mobile`, `scheme`, `full`, `settle` and `format`, in a
-preset too. `consent` is only in `[shot]`: by default `<project>:consent` = `essential`, and
-`false` turns it off.
+preset too; `width` and `scheme` need at least one value. `consent` is only in `[shot]`: by
+default `<project>:consent` = `essential`, `false` turns it off, and a table with `key` and
+`value` sets another item.
 
 Next, in separate PRs:
 
