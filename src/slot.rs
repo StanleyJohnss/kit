@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::output::usage;
 use crate::project::state_dir;
 
 /// A held slot. Dropping it, or the process ending, frees it.
@@ -18,11 +19,11 @@ pub struct Slot {
 pub fn browser(timeout: Duration) -> Result<Slot> {
     let cores = thread::available_parallelism().map_or(2, |cores| cores.get());
     let capacity = match std::env::var("KIT_BROWSER_SLOTS") {
-        Ok(value) => value
-            .parse()
-            .ok()
-            .filter(|&slots: &usize| slots > 0)
-            .with_context(|| format!("KIT_BROWSER_SLOTS={value} is not a positive number"))?,
+        Ok(value) => {
+            value.parse().ok().filter(|&slots: &usize| slots > 0).ok_or_else(|| {
+                usage(format!("KIT_BROWSER_SLOTS={value} is not a positive number"))
+            })?
+        }
         Err(_) => (cores / 2).max(2),
     };
     acquire("browser", capacity, timeout)

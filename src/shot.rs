@@ -16,11 +16,12 @@ use chromiumoxide::cdp::browser_protocol::page::{
 use chromiumoxide::cdp::js_protocol::runtime::{
     ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
 };
+use chromiumoxide::error::CdpError;
 use futures::StreamExt;
 use serde::de::DeserializeOwned;
 
 use crate::Ctx;
-use crate::browser::{Browser, Tab, View};
+use crate::browser::{self, Browser, Tab, View};
 use crate::output::{FileResult, missing, print_files, usage};
 use crate::project::{absolute, default_out};
 use crate::{slot, tools};
@@ -71,22 +72,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let plan = plan(ctx, args)?;
     let chromium = tools::chromium().map_err(missing)?;
     let _slot = slot::browser(plan.timeout)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let (files, failure) = runtime.block_on(async {
-        let browser = Browser::launch(&chromium.path).await?;
+    let (files, failure) = browser::run(&chromium.path, plan.timeout, async |browser| {
         let mut files = Vec::new();
-        let mut failure = None;
         for (&view, path) in plan.views.iter().zip(&plan.paths) {
-            match capture(&browser, &plan, view, path).await {
+            match capture(browser, &plan, view, path).await {
                 Ok(file) => files.push(file),
-                Err(error) => {
-                    failure = Some(error.context(format!("{}px", view.width)));
-                    break;
-                }
+                Err(error) => return (files, Some(error.context(format!("{}px", view.width)))),
             }
         }
-        browser.close().await;
-        anyhow::Ok((files, failure))
+        (files, None)
     })?;
     // The captures taken before a failure are on disk, so they are listed too.
     print_files(ctx.json, &files)?;
@@ -106,7 +100,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         .iter()
         .map(|&width| {
             let dpr = args.dpr.unwrap_or(if width < 600 { 2.0 } else { 1.0 });
-            View { width, height, dpr, mobile: false, dark: false }
+            View { width, height, dpr }
         })
         .collect();
     let url = target_url(&args.target)?;
@@ -139,26 +133,15 @@ fn target_url(target: &str) -> Result<String> {
     let path = Path::new(target);
     if path.is_file() {
         let path = absolute(&std::env::current_dir()?.join(path));
-        return Ok(format!("file://{}", encode_path(&path.to_string_lossy())));
+        let url = url::Url::from_file_path(&path)
+            .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", path.display()))?;
+        return Ok(url.into());
     }
     let host_port = target.split('/').next().unwrap_or_default();
     if host_port.split_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok()) {
         return Ok(format!("http://{target}"));
     }
     Err(usage(format!("{target}: not a URL or an existing file")))
-}
-
-fn encode_path(path: &str) -> String {
-    let mut encoded = String::with_capacity(path.len());
-    for byte in path.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char)
-            }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
 }
 
 /// Whether `--out` names a PNG file rather than a directory.
@@ -199,24 +182,28 @@ fn output_paths(ctx: &Ctx, out: Option<&Path>, url: &str, views: &[View]) -> Res
     Ok(paths)
 }
 
-/// A file name from the URL's path: `/` is `index`, `/docs/intro/` is `docs-intro`.
+/// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, and a local file
+/// keeps its name without the extension.
 fn url_stem(url: &str) -> String {
-    let path = url.split_once("://").map_or(url, |(_, rest)| match rest.find('/') {
-        Some(slash) => &rest[slash..],
-        None => "",
-    });
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    let path = path.strip_suffix(".html").unwrap_or(path);
-    let words: Vec<String> = path
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let stem = words.join("-");
-    let stem =
-        if url.starts_with("file://") { words.last().cloned().unwrap_or_default() } else { stem };
+    let url = url::Url::parse(url).ok();
+    let stem = match url.as_ref() {
+        Some(url) if url.scheme() == "file" => {
+            let path = url.to_file_path().unwrap_or_default();
+            words(&path.file_stem().unwrap_or_default().to_string_lossy())
+        }
+        Some(url) if matches!(url.scheme(), "http" | "https") => {
+            words(url.path().strip_suffix(".html").unwrap_or(url.path()))
+        }
+        _ => String::new(),
+    };
     let stem: String = stem.chars().take(60).collect();
     if stem.is_empty() { "index".into() } else { stem }
+}
+
+/// The letters, digits and underscores of `text`, with a dash between the runs.
+fn words(text: &str) -> String {
+    let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+    words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join("-")
 }
 
 /// Why an attempt stopped: the dev server reloaded the page, or something else failed.
@@ -237,8 +224,8 @@ impl From<anyhow::Error> for Stop {
     }
 }
 
-impl From<chromiumoxide::error::CdpError> for Stop {
-    fn from(error: chromiumoxide::error::CdpError) -> Stop {
+impl From<CdpError> for Stop {
+    fn from(error: CdpError) -> Stop {
         anyhow::Error::from(error).into()
     }
 }
@@ -300,16 +287,14 @@ async fn attempt_capture(
     });
     let errors = collect_errors(tab).await?;
     let deadline = Instant::now() + plan.timeout;
-    let navigation = tokio::time::timeout(plan.timeout, page.goto(plan.url.as_str()));
-    match navigation.await {
-        Ok(result) => result.map_err(|error| anyhow!("opening {}: {error}", plan.url))?,
-        Err(_) => {
-            return Err(Stop::Failed(anyhow!(
-                "{} did not load in {}s",
-                plan.url,
-                plan.timeout.as_secs()
-            )));
-        }
+    let not_loaded =
+        || Stop::Failed(anyhow!("{} did not load in {}s", plan.url, plan.timeout.as_secs()));
+    // chromiumoxide stops waiting for any navigation after 30 s while Chromium goes on loading,
+    // so a longer --timeout is left to the network-idle wait below.
+    match tokio::time::timeout(plan.timeout, page.goto(plan.url.as_str())).await {
+        Ok(Ok(_) | Err(CdpError::Timeout)) => {}
+        Ok(Err(error)) => Err(anyhow!("opening {}: {error}", plan.url))?,
+        Err(_) => return Err(not_loaded()),
     };
     let mut warnings = Vec::new();
     // Like Playwright's networkidle: no requests for 500 ms in the document now shown.
@@ -323,6 +308,7 @@ async fn attempt_capture(
         };
         match state {
             (current, true) => break current,
+            (None, false) if Instant::now() >= deadline => return Err(not_loaded()),
             (current, false) if Instant::now() >= deadline => {
                 warnings
                     .push(format!("the network was still busy after {}s", plan.timeout.as_secs()));
@@ -331,6 +317,11 @@ async fn attempt_capture(
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     };
+    // A navigation that fails after chromiumoxide stopped waiting shows Chromium's error page.
+    let location: String = evaluate(page, "location.href".into()).await?;
+    if location.starts_with("chrome-error:") {
+        return Err(Stop::Failed(anyhow!("{} did not load", plan.url)));
+    }
     let _: bool = evaluate(page, "document.fonts.ready.then(() => true)".into()).await?;
     tokio::time::sleep(plan.settle).await;
     let _: bool = evaluate(page, HIDE_CARET.into()).await?;
@@ -350,10 +341,23 @@ async fn attempt_capture(
     Ok((bytes, warnings))
 }
 
-/// What Playwright does before a screenshot: no blinking caret in inputs.
+/// What Playwright does before a screenshot: a style without the text caret in the document,
+/// its shadow roots and the frames kit can reach.
 const HIDE_CARET: &str = "(() => {
-  for (const element of document.querySelectorAll('input,textarea,[contenteditable]'))
-    element.style.setProperty('caret-color', 'transparent', 'important');
+  const hide = (root) => {
+    const document = root.ownerDocument || root;
+    const style = document.createElement('style');
+    style.textContent = '*:not(#kit-caret.kit-caret) { caret-color: transparent !important; }';
+    (root.head || root.documentElement || root).appendChild(style);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.shadowRoot) hide(node.shadowRoot);
+      try {
+        if (node.contentDocument) hide(node.contentDocument);
+      } catch {}
+    }
+  };
+  hide(document);
   return true;
 })()";
 

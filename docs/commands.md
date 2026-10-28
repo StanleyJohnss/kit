@@ -19,6 +19,9 @@ come from the transcript study described there.
   `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
   slots, by default half the cores and at least 2. A command that waits for a slot says so on
   stderr and gives up after its `--timeout`.
+- Chromium gets the proxy from the proxy variables without a user name and password, which it
+  cannot use. On Ctrl-C, SIGTERM or SIGHUP kit closes Chromium, removes its profile and exits
+  with 128 + the signal.
 
 ## kit doctor
 
@@ -50,9 +53,10 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle.
 - `--out`: a `.png` path names the file, and with several widths kit adds `-WIDTH` before the
-  extension. Any other `--out` is a directory. Without `--out` the files go to `shot/` in the
-  output directory, named after the URL's path: `/` is `index`, `/docs/intro/` is `docs-intro`,
-  a local file keeps its name.
+  extension. Any other `--out` is a directory; without `--out` it is `shot/` in the output
+  directory. Files in a directory are named after the URL's path and the width: `/` at 1440 is
+  `index-1440.png`, `/docs/intro/` is `docs-intro-1440.png`, and a local file keeps its name
+  without the extension.
 
 Each capture:
 

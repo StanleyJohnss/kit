@@ -3,13 +3,14 @@
 //! and gives every page a fresh browser context.
 
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, ScreenOrientation, ScreenOrientationType, SetDeviceMetricsOverrideParams,
-    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetTouchEmulationEnabledParams,
+    SetEmulatedMediaParams, SetFocusEmulationEnabledParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, FontFamilies, SetFontFamiliesParams,
@@ -19,6 +20,8 @@ use chromiumoxide::cdp::browser_protocol::target::{
 };
 use chromiumoxide::{BrowserConfig, Page};
 use futures::StreamExt;
+use futures::future::{Either, select, select_all};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 
 use crate::project::private_temp;
@@ -98,9 +101,6 @@ pub struct View {
     pub width: u32,
     pub height: u32,
     pub dpr: f64,
-    /// isMobile and touch, as in Playwright's `isMobile` and `hasTouch`.
-    pub mobile: bool,
-    pub dark: bool,
 }
 
 pub struct Browser {
@@ -109,16 +109,43 @@ pub struct Browser {
     profile: PathBuf,
 }
 
+/// Starts Chromium, runs `work` with it and closes it. Ctrl-C, SIGTERM and SIGHUP close
+/// Chromium too, and kit then exits with 128 + the signal.
+pub fn run<T>(
+    executable: &Path,
+    timeout: Duration,
+    work: impl AsyncFnOnce(&Browser) -> T,
+) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        // Caught from here on: a signal during the launch closes Chromium once it is up.
+        let mut signals = Signals::catch();
+        let browser = Browser::launch(executable, timeout).await?;
+        let outcome = match select(pin!(work(&browser)), pin!(signals.next())).await {
+            Either::Left((value, _)) => Ok(value),
+            Either::Right((code, _)) => Err(code),
+        };
+        browser.close().await;
+        match outcome {
+            Ok(value) => Ok(value),
+            Err(code) => {
+                eprintln!("kit: interrupted");
+                std::process::exit(code)
+            }
+        }
+    })
+}
+
 impl Browser {
     /// Starts Chromium with a profile of its own, through the proxy from the environment.
-    pub async fn launch(executable: &Path) -> Result<Browser> {
+    async fn launch(executable: &Path, timeout: Duration) -> Result<Browser> {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let profile = private_temp()?.join(format!("chromium-{}-{stamp}", std::process::id()));
         let mut values: Vec<(&str, String)> =
             VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
         // Chromium ignores the proxy variables; it bypasses loopback by itself.
         if let Some((proxy, _)) = tools::proxy() {
-            values.push(("proxy-server", proxy));
+            values.push(("proxy-server", chromium_proxy(&proxy)));
             if let Some(bypass) = tools::no_proxy() {
                 values.push(("proxy-bypass-list", bypass_list(&bypass)));
             }
@@ -130,13 +157,20 @@ impl Browser {
             .viewport(None)
             .user_data_dir(&profile)
             .launch_timeout(Duration::from_secs(30))
+            // chromiumoxide drops a command that has waited this long; it stays above the
+            // command's own --timeout, which reports the failure.
+            .request_timeout(timeout.max(Duration::from_secs(30)) + Duration::from_secs(5))
             .args(FLAGS.iter().copied())
             .args(values.iter().map(|(key, value)| (*key, value.as_str())))
             .build()
             .map_err(|error| anyhow!(error))?;
-        let (cdp, mut handler) = chromiumoxide::Browser::launch(config)
-            .await
-            .with_context(|| format!("starting {}", executable.display()))?;
+        let (cdp, mut handler) = match chromiumoxide::Browser::launch(config).await {
+            Ok(launched) => launched,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&profile);
+                return Err(error).with_context(|| format!("starting {}", executable.display()));
+            }
+        };
         let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
         Ok(Browser { cdp, handler, profile })
     }
@@ -162,11 +196,47 @@ impl Browser {
         Ok(tab)
     }
 
-    pub async fn close(mut self) {
-        let _ = self.cdp.close().await;
-        let _ = self.cdp.wait().await;
+    /// Closes Chromium, killing it when it has not exited in 5 seconds, and removes its profile.
+    async fn close(mut self) {
+        let close = async {
+            let _ = self.cdp.close().await;
+            let _ = self.cdp.wait().await;
+        };
+        if tokio::time::timeout(Duration::from_secs(5), close).await.is_err() {
+            let _ = self.cdp.kill().await;
+        }
         self.handler.abort();
         let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+/// The signals that stop kit, caught so that Chromium does not outlive it.
+struct Signals(Vec<(Signal, i32)>);
+
+impl Signals {
+    fn catch() -> Signals {
+        let kinds = [
+            (SignalKind::interrupt(), 130),
+            (SignalKind::terminate(), 143),
+            (SignalKind::hangup(), 129),
+        ];
+        Signals(
+            kinds.into_iter().filter_map(|(kind, code)| Some((signal(kind).ok()?, code))).collect(),
+        )
+    }
+
+    /// The exit code for the first signal that arrives.
+    async fn next(&mut self) -> i32 {
+        if self.0.is_empty() {
+            return std::future::pending().await;
+        }
+        let waits = self.0.iter_mut().map(|(signal, code)| {
+            Box::pin(async move {
+                signal.recv().await;
+                *code
+            })
+        });
+        select_all(waits).await.0
     }
 }
 
@@ -181,23 +251,16 @@ impl Tab {
         let page = &self.page;
         page.execute(SetFocusEmulationEnabledParams::new(true)).await?;
         let mut metrics =
-            SetDeviceMetricsOverrideParams::new(view.width, view.height, view.dpr, view.mobile);
+            SetDeviceMetricsOverrideParams::new(view.width, view.height, view.dpr, false);
         metrics.screen_width = Some(view.width.into());
         metrics.screen_height = Some(view.height.into());
-        let orientation = match (view.mobile, view.width > view.height) {
-            (true, true) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 90),
-            (true, false) => ScreenOrientation::new(ScreenOrientationType::PortraitPrimary, 0),
-            (false, _) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 0),
-        };
-        metrics.screen_orientation = Some(orientation);
+        // What Playwright sets for a desktop viewport.
+        metrics.screen_orientation =
+            Some(ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 0));
         page.execute(metrics).await?;
-        if view.mobile {
-            page.execute(SetTouchEmulationEnabledParams::new(true)).await?;
-        }
         page.execute(SetFontFamiliesParams::new(font_families())).await?;
-        let scheme = if view.dark { "dark" } else { "light" };
         let features = [
-            ("prefers-color-scheme", scheme),
+            ("prefers-color-scheme", "light"),
             ("prefers-reduced-motion", "no-preference"),
             ("forced-colors", "none"),
             ("prefers-contrast", "no-preference"),
@@ -217,6 +280,25 @@ impl Tab {
         let _ = self.page.close().await;
         let _ = browser.cdp.dispose_browser_context(self.context).await;
     }
+}
+
+/// The proxy URL as `--proxy-server` takes it. Chromium cannot log in with a user name and
+/// password from there, and they would show in `ps`, so they are left out. `socks5h` becomes
+/// `socks5`, through which Chromium resolves names on the proxy anyway.
+fn chromium_proxy(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    // A host has no `@`, and a raw password may have a `/`.
+    let rest = match rest.rsplit_once('@') {
+        Some((_, rest)) => {
+            eprintln!("kit: Chromium cannot log in to the proxy, so its password is left out");
+            rest
+        }
+        None => rest,
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    let scheme = scheme.to_ascii_lowercase();
+    let scheme = if scheme == "socks5h" { "socks5" } else { scheme.as_str() };
+    format!("{scheme}://{host}")
 }
 
 /// NO_PROXY as Chromium's bypass list, converted the way Playwright converts its `bypass`.
