@@ -2,6 +2,7 @@
 //! match the ones the projects' Playwright scripts take. Each kit call starts its own browser
 //! and gives every page a fresh browser context.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -110,7 +111,7 @@ pub struct Browser {
 }
 
 /// Starts Chromium, runs `work` with it and closes it. Ctrl-C, SIGTERM and SIGHUP close
-/// Chromium too, and kit then exits with 128 + the signal.
+/// Chromium too, also during the launch, and kit then exits with 128 + the signal.
 pub fn run<T>(
     executable: &Path,
     timeout: Duration,
@@ -118,9 +119,22 @@ pub fn run<T>(
 ) -> Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
-        // Caught from here on: a signal during the launch closes Chromium once it is up.
         let mut signals = Signals::catch();
-        let browser = Browser::launch(executable, timeout).await?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let profile = private_temp()?.join(format!("chromium-{}-{stamp}", std::process::id()));
+        // An interrupted launch is dropped with this statement, which kills its Chromium.
+        let launch = Browser::launch(executable, &profile, timeout);
+        let launched = match select(pin!(launch), pin!(signals.next())).await {
+            Either::Left((browser, _)) => Ok(browser),
+            Either::Right((code, _)) => Err(code),
+        };
+        let browser = match launched {
+            Ok(browser) => browser?,
+            Err(code) => {
+                let _ = std::fs::remove_dir_all(&profile);
+                interrupted(code)
+            }
+        };
         let outcome = match select(pin!(work(&browser)), pin!(signals.next())).await {
             Either::Left((value, _)) => Ok(value),
             Either::Right((code, _)) => Err(code),
@@ -128,19 +142,23 @@ pub fn run<T>(
         browser.close().await;
         match outcome {
             Ok(value) => Ok(value),
-            Err(code) => {
-                eprintln!("kit: interrupted");
-                std::process::exit(code)
-            }
+            Err(code) => interrupted(code),
         }
     })
 }
 
+/// Leaves kit after a signal, once Chromium is closed.
+fn interrupted(code: i32) -> ! {
+    // After SIGHUP the terminal may be gone, and eprintln! would panic.
+    let _ = writeln!(std::io::stderr(), "kit: interrupted");
+    std::process::exit(code)
+}
+
 impl Browser {
-    /// Starts Chromium with a profile of its own, through the proxy from the environment.
-    async fn launch(executable: &Path, timeout: Duration) -> Result<Browser> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let profile = private_temp()?.join(format!("chromium-{}-{stamp}", std::process::id()));
+    /// Starts Chromium with the profile directory `profile`, through the proxy from the
+    /// environment.
+    async fn launch(executable: &Path, profile: &Path, timeout: Duration) -> Result<Browser> {
+        let profile = profile.to_path_buf();
         let mut values: Vec<(&str, String)> =
             VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
         // Chromium ignores the proxy variables; it bypasses loopback by itself.
@@ -283,8 +301,9 @@ impl Tab {
 }
 
 /// The proxy URL as `--proxy-server` takes it. Chromium cannot log in with a user name and
-/// password from there, and they would show in `ps`, so they are left out. `socks5h` becomes
-/// `socks5`, through which Chromium resolves names on the proxy anyway.
+/// password from there, and they would show in `ps`, so they are left out. Chromium does not
+/// know `socks5h` and `socks4a`: `socks5h` becomes `socks5`, through which Chromium resolves
+/// names on the proxy anyway, and `socks4a` becomes `socks4`.
 fn chromium_proxy(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
     // A host has no `@`, and a raw password may have a `/`.
@@ -297,7 +316,11 @@ fn chromium_proxy(url: &str) -> String {
     };
     let host = rest.split('/').next().unwrap_or_default();
     let scheme = scheme.to_ascii_lowercase();
-    let scheme = if scheme == "socks5h" { "socks5" } else { scheme.as_str() };
+    let scheme = match scheme.as_str() {
+        "socks5h" => "socks5",
+        "socks4a" => "socks4",
+        other => other,
+    };
     format!("{scheme}://{host}")
 }
 

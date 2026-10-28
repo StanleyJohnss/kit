@@ -764,6 +764,7 @@ dependencies = [
  "futures",
  "image",
  "libc",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tokio",

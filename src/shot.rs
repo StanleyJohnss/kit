@@ -183,7 +183,7 @@ fn output_paths(ctx: &Ctx, out: Option<&Path>, url: &str, views: &[View]) -> Res
 }
 
 /// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, and a local file
-/// keeps its name without the extension.
+/// is named after its file name without the extension.
 fn url_stem(url: &str) -> String {
     let url = url::Url::parse(url).ok();
     let stem = match url.as_ref() {
@@ -192,7 +192,8 @@ fn url_stem(url: &str) -> String {
             words(&path.file_stem().unwrap_or_default().to_string_lossy())
         }
         Some(url) if matches!(url.scheme(), "http" | "https") => {
-            words(url.path().strip_suffix(".html").unwrap_or(url.path()))
+            let path = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
+            words(path.strip_suffix(".html").unwrap_or(&path))
         }
         _ => String::new(),
     };
@@ -289,12 +290,12 @@ async fn attempt_capture(
     let deadline = Instant::now() + plan.timeout;
     let not_loaded =
         || Stop::Failed(anyhow!("{} did not load in {}s", plan.url, plan.timeout.as_secs()));
-    // chromiumoxide stops waiting for any navigation after 30 s while Chromium goes on loading,
-    // so a longer --timeout is left to the network-idle wait below.
+    // goto waits for the load event, and chromiumoxide stops waiting for any navigation after
+    // 30 s while Chromium goes on loading. Either way the network-idle wait below decides: it
+    // fails when no document arrived and captures a busy page with a warning.
     match tokio::time::timeout(plan.timeout, page.goto(plan.url.as_str())).await {
-        Ok(Ok(_) | Err(CdpError::Timeout)) => {}
+        Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
         Ok(Err(error)) => Err(anyhow!("opening {}: {error}", plan.url))?,
-        Err(_) => return Err(not_loaded()),
     };
     let mut warnings = Vec::new();
     // Like Playwright's networkidle: no requests for 500 ms in the document now shown.
@@ -322,7 +323,15 @@ async fn attempt_capture(
     if location.starts_with("chrome-error:") {
         return Err(Stop::Failed(anyhow!("{} did not load", plan.url)));
     }
-    let _: bool = evaluate(page, "document.fonts.ready.then(() => true)".into()).await?;
+    // A font request that never ends holds fonts.ready; the capture goes on with a warning.
+    let fonts = evaluate(page, "document.fonts.ready.then(() => true)".into());
+    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
+    match tokio::time::timeout(left, fonts).await {
+        Ok(loaded) => {
+            let _: bool = loaded?;
+        }
+        Err(_) => warnings.push("fonts were still loading".into()),
+    }
     tokio::time::sleep(plan.settle).await;
     let _: bool = evaluate(page, HIDE_CARET.into()).await?;
     let bytes = screenshot(page, plan, view).await?;

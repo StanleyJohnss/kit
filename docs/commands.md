@@ -55,8 +55,9 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--out`: a `.png` path names the file, and with several widths kit adds `-WIDTH` before the
   extension. Any other `--out` is a directory; without `--out` it is `shot/` in the output
   directory. Files in a directory are named after the URL's path and the width: `/` at 1440 is
-  `index-1440.png`, `/docs/intro/` is `docs-intro-1440.png`, and a local file keeps its name
-  without the extension.
+  `index-1440.png`, `/docs/intro/` is `docs-intro-1440.png`, and a local `my report.v2.html` is
+  `my-report-v2-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
+  the name before the width is cut to 60 characters.
 
 Each capture:
 
@@ -68,9 +69,10 @@ Each capture:
    screenshot;
 4. starts over, up to three times, when the dev server reloads the page in between.
 
-The warnings on a file's line are page errors, console errors, horizontal overflow and a network
-still busy at the timeout. A page that does not load and a `--selector` with no match or no size
-are errors: kit lists the captures already taken and exits with 1.
+The warnings on a file's line are page errors, console errors, horizontal overflow, a network
+still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
+page with no document by the timeout and a `--selector` with no match or no size are errors:
+kit lists the captures already taken and exits with 1.
 
 Next, in separate PRs:
 
