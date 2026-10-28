@@ -1,6 +1,9 @@
+mod browser;
 mod doctor;
 mod output;
 mod project;
+mod shot;
+mod slot;
 mod tools;
 
 use std::path::PathBuf;
@@ -25,9 +28,12 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant, reason = "parsed once per run")]
 enum Command {
     /// Show the browser, ffmpeg, tea and git kit finds, the project and the output directory.
     Doctor,
+    /// Screenshot a URL or a local HTML file at one or more widths and color schemes.
+    Shot(shot::Args),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -40,6 +46,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = Ctx::new(&cli).and_then(|ctx| match cli.command {
         Command::Doctor => doctor::run(&ctx),
+        Command::Shot(args) => shot::run(&ctx, args),
     });
     output::exit(result)
 }

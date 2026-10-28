@@ -1,0 +1,504 @@
+//! `kit shot`: screenshots of a page at several widths, taken the way the projects'
+//! `scripts/shot.mjs` takes them with Playwright.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
+use chromiumoxide::cdp::browser_protocol::page::{
+    CaptureScreenshotFormat, CaptureScreenshotParams, EventLifecycleEvent, GetLayoutMetricsParams,
+    Viewport,
+};
+use chromiumoxide::cdp::js_protocol::runtime::{
+    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
+};
+use futures::StreamExt;
+use serde::de::DeserializeOwned;
+
+use crate::Ctx;
+use crate::browser::{Browser, Tab, View};
+use crate::output::{FileResult, missing, print_files, usage};
+use crate::project::{absolute, default_out};
+use crate::{slot, tools};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// A URL or a local HTML file.
+    target: String,
+    /// The output file, or a directory for several [default: kit's output directory].
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Viewport widths, comma-separated [default: 1440].
+    #[arg(long, value_delimiter = ',')]
+    width: Vec<u32>,
+    /// Viewport height [default: 900].
+    #[arg(long)]
+    height: Option<u32>,
+    /// Device pixel ratio [default: 2 for widths under 600, else 1].
+    #[arg(long)]
+    dpr: Option<f64>,
+    /// Capture the whole page instead of the viewport.
+    #[arg(long)]
+    full: bool,
+    /// Capture the first element that matches a CSS selector.
+    #[arg(long, value_name = "CSS")]
+    selector: Option<String>,
+    /// Milliseconds to wait once fonts have loaded.
+    #[arg(long, value_name = "MS", default_value_t = 400)]
+    settle: u64,
+    /// Seconds to wait for a browser slot and the page.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+}
+
+/// Everything one run needs, resolved from the flags and the defaults.
+struct Plan {
+    url: String,
+    views: Vec<View>,
+    full: bool,
+    selector: Option<String>,
+    settle: Duration,
+    timeout: Duration,
+    init_scripts: Vec<String>,
+    paths: Vec<PathBuf>,
+}
+
+pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
+    let plan = plan(ctx, args)?;
+    let chromium = tools::chromium().map_err(missing)?;
+    let _slot = slot::browser(plan.timeout)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let (files, failure) = runtime.block_on(async {
+        let browser = Browser::launch(&chromium.path).await?;
+        let mut files = Vec::new();
+        let mut failure = None;
+        for (&view, path) in plan.views.iter().zip(&plan.paths) {
+            match capture(&browser, &plan, view, path).await {
+                Ok(file) => files.push(file),
+                Err(error) => {
+                    failure = Some(error.context(format!("{}px", view.width)));
+                    break;
+                }
+            }
+        }
+        browser.close().await;
+        anyhow::Ok((files, failure))
+    })?;
+    // The captures taken before a failure are on disk, so they are listed too.
+    print_files(ctx.json, &files)?;
+    failure.map_or(Ok(()), Err)
+}
+
+fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
+    let widths = if args.width.is_empty() { vec![1440] } else { args.width };
+    let height = args.height.unwrap_or(900);
+    if widths.iter().chain([&height]).any(|&size| !(1..=10_000).contains(&size)) {
+        return Err(usage("widths and the height must be 1 to 10000 pixels"));
+    }
+    if args.dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
+        return Err(usage("--dpr must be 0.25 to 8"));
+    }
+    let views: Vec<View> = widths
+        .iter()
+        .map(|&width| {
+            let dpr = args.dpr.unwrap_or(if width < 600 { 2.0 } else { 1.0 });
+            View { width, height, dpr, mobile: false, dark: false }
+        })
+        .collect();
+    let url = target_url(&args.target)?;
+    let paths = output_paths(ctx, args.out.as_deref(), &url, &views)?;
+    Ok(Plan {
+        url,
+        views,
+        full: args.full,
+        selector: args.selector,
+        settle: Duration::from_millis(args.settle),
+        timeout: Duration::from_secs(args.timeout),
+        init_scripts: consent_script(ctx).into_iter().collect(),
+        paths,
+    })
+}
+
+/// The script that records cookie consent before the page loads, so no banner covers it:
+/// `<project>:consent` = `essential`.
+fn consent_script(ctx: &Ctx) -> Option<String> {
+    let key = format!("{}:consent", ctx.project.as_ref()?.name);
+    let key = serde_json::to_string(&key).ok()?;
+    Some(format!("try {{ localStorage.setItem({key}, \"essential\"); }} catch {{}}"))
+}
+
+/// A URL as given, `localhost:4321/…` with http:// added, or an existing file as a file:// URL.
+fn target_url(target: &str) -> Result<String> {
+    if target.contains("://") || target.starts_with("about:") || target.starts_with("data:") {
+        return Ok(target.to_owned());
+    }
+    let path = Path::new(target);
+    if path.is_file() {
+        let path = absolute(&std::env::current_dir()?.join(path));
+        return Ok(format!("file://{}", encode_path(&path.to_string_lossy())));
+    }
+    let host_port = target.split('/').next().unwrap_or_default();
+    if host_port.split_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok()) {
+        return Ok(format!("http://{target}"));
+    }
+    Err(usage(format!("{target}: not a URL or an existing file")))
+}
+
+fn encode_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// Whether `--out` names a PNG file rather than a directory.
+fn names_file(out: &Path) -> Result<bool> {
+    let extension = out.extension().and_then(|extension| extension.to_str());
+    match extension.map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => Ok(true),
+        Some("jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "tif" | "tiff") => {
+            Err(usage(format!("--out {}: kit shot writes .png", out.display())))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// One path per view. `--out` with a `.png` name names the file, and several views add
+/// `-WIDTH` before the extension; any other `--out` is a directory.
+fn output_paths(ctx: &Ctx, out: Option<&Path>, url: &str, views: &[View]) -> Result<Vec<PathBuf>> {
+    let (dir, stem, exact) = match out {
+        Some(out) if names_file(out)? => {
+            let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty());
+            (dir.unwrap_or(Path::new(".")).to_path_buf(), stem, views.len() == 1)
+        }
+        Some(out) => (out.to_path_buf(), url_stem(url), false),
+        None => (default_out(ctx.project.as_ref(), "shot")?, url_stem(url), false),
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let dir = absolute(&std::env::current_dir()?.join(dir));
+    if exact {
+        let name = out.and_then(Path::file_name).unwrap_or_default();
+        return Ok(vec![dir.join(name)]);
+    }
+    let paths = views.iter().map(|view| dir.join(format!("{stem}-{}.png", view.width)));
+    let paths: Vec<PathBuf> = paths.collect();
+    if paths.iter().collect::<HashSet<_>>().len() < paths.len() {
+        return Err(usage("the same width is listed twice"));
+    }
+    Ok(paths)
+}
+
+/// A file name from the URL's path: `/` is `index`, `/docs/intro/` is `docs-intro`.
+fn url_stem(url: &str) -> String {
+    let path = url.split_once("://").map_or(url, |(_, rest)| match rest.find('/') {
+        Some(slash) => &rest[slash..],
+        None => "",
+    });
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let path = path.strip_suffix(".html").unwrap_or(path);
+    let words: Vec<String> = path
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let stem = words.join("-");
+    let stem =
+        if url.starts_with("file://") { words.last().cloned().unwrap_or_default() } else { stem };
+    let stem: String = stem.chars().take(60).collect();
+    if stem.is_empty() { "index".into() } else { stem }
+}
+
+/// Why an attempt stopped: the dev server reloaded the page, or something else failed.
+enum Stop {
+    Reloaded,
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Stop {
+    fn from(error: anyhow::Error) -> Stop {
+        let text = format!("{error:#}");
+        let reloaded = ["context was destroyed", "Cannot find context", "frame was detached"];
+        if reloaded.iter().any(|sign| text.contains(sign)) {
+            Stop::Reloaded
+        } else {
+            Stop::Failed(error)
+        }
+    }
+}
+
+impl From<chromiumoxide::error::CdpError> for Stop {
+    fn from(error: chromiumoxide::error::CdpError) -> Stop {
+        anyhow::Error::from(error).into()
+    }
+}
+
+/// Takes one view, starting over up to three times when the dev server reloads the page.
+async fn capture(browser: &Browser, plan: &Plan, view: View, path: &Path) -> Result<FileResult> {
+    for attempt in 1..=3 {
+        let tab = browser.page(view, &plan.init_scripts).await?;
+        let result = attempt_capture(&tab, plan, view).await;
+        tab.close(browser).await;
+        match result {
+            Ok((bytes, warnings)) => {
+                std::fs::write(path, &bytes)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                    .with_guessed_format()?
+                    .into_dimensions()?;
+                let bytes = bytes.len() as u64;
+                return Ok(FileResult { path: path.to_path_buf(), width, height, bytes, warnings });
+            }
+            Err(Stop::Reloaded) if attempt < 3 => continue,
+            Err(Stop::Reloaded) => bail!("the page reloaded during each of 3 attempts"),
+            Err(Stop::Failed(error)) => return Err(error),
+        }
+    }
+    unreachable!("the last attempt returns")
+}
+
+/// The documents the main frame loaded and which of them reached network idle.
+#[derive(Default)]
+struct Loads {
+    current: Option<String>,
+    idle: HashSet<String>,
+}
+
+async fn attempt_capture(
+    tab: &Tab,
+    plan: &Plan,
+    view: View,
+) -> Result<(Vec<u8>, Vec<String>), Stop> {
+    let page = &tab.page;
+    let frame = page.mainframe().await?.context("the page has no main frame")?;
+    let loads = Arc::new(Mutex::new(Loads::default()));
+    let mut lifecycle = page.event_listener::<EventLifecycleEvent>().await?;
+    let sink = loads.clone();
+    tokio::spawn(async move {
+        while let Some(event) = lifecycle.next().await {
+            if event.frame_id != frame {
+                continue;
+            }
+            let mut loads = sink.lock().unwrap();
+            let loader = event.loader_id.inner().clone();
+            match event.name.as_str() {
+                "init" => loads.current = Some(loader),
+                "networkIdle" => drop(loads.idle.insert(loader)),
+                _ => {}
+            }
+        }
+    });
+    let errors = collect_errors(tab).await?;
+    let deadline = Instant::now() + plan.timeout;
+    let navigation = tokio::time::timeout(plan.timeout, page.goto(plan.url.as_str()));
+    match navigation.await {
+        Ok(result) => result.map_err(|error| anyhow!("opening {}: {error}", plan.url))?,
+        Err(_) => {
+            return Err(Stop::Failed(anyhow!(
+                "{} did not load in {}s",
+                plan.url,
+                plan.timeout.as_secs()
+            )));
+        }
+    };
+    let mut warnings = Vec::new();
+    // Like Playwright's networkidle: no requests for 500 ms in the document now shown.
+    let document = loop {
+        let state = {
+            let loads = loads.lock().unwrap();
+            (
+                loads.current.clone(),
+                loads.current.as_ref().is_some_and(|current| loads.idle.contains(current)),
+            )
+        };
+        match state {
+            (current, true) => break current,
+            (current, false) if Instant::now() >= deadline => {
+                warnings
+                    .push(format!("the network was still busy after {}s", plan.timeout.as_secs()));
+                break current;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    let _: bool = evaluate(page, "document.fonts.ready.then(() => true)".into()).await?;
+    tokio::time::sleep(plan.settle).await;
+    let _: bool = evaluate(page, HIDE_CARET.into()).await?;
+    let bytes = screenshot(page, plan, view).await?;
+    let overflow: i64 = evaluate(
+        page,
+        "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
+    )
+    .await?;
+    if loads.lock().unwrap().current != document {
+        return Err(Stop::Reloaded);
+    }
+    if overflow > 0 {
+        warnings.push(format!("horizontal overflow {overflow}px"));
+    }
+    warnings.extend(errors.lock().unwrap().iter().cloned());
+    Ok((bytes, warnings))
+}
+
+/// What Playwright does before a screenshot: no blinking caret in inputs.
+const HIDE_CARET: &str = "(() => {
+  for (const element of document.querySelectorAll('input,textarea,[contenteditable]'))
+    element.style.setProperty('caret-color', 'transparent', 'important');
+  return true;
+})()";
+
+async fn screenshot(page: &chromiumoxide::Page, plan: &Plan, view: View) -> Result<Vec<u8>, Stop> {
+    let (clip, fits) = if let Some(selector) = &plan.selector {
+        let script = format!(
+            "(() => {{
+  const element = document.querySelector({selector});
+  if (!element) return null;
+  element.scrollIntoViewIfNeeded(true);
+  const box = element.getBoundingClientRect();
+  return [box.x + scrollX, box.y + scrollY, box.width, box.height];
+}})()",
+            selector = serde_json::to_string(selector).unwrap_or_default()
+        );
+        let found: Option<[f64; 4]> = evaluate(page, script).await?;
+        let [x, y, width, height] =
+            found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {selector}")))?;
+        if width == 0.0 || height == 0.0 {
+            return Err(Stop::Failed(anyhow!("{selector} has no size")));
+        }
+        let fits = width <= f64::from(view.width) && height <= f64::from(view.height);
+        (enclosing(x, y, width, height), fits)
+    } else if plan.full {
+        let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
+        let fits = width <= f64::from(view.width) && height <= f64::from(view.height);
+        (Viewport { x: 0.0, y: 0.0, width, height, scale: 1.0 }, fits)
+    } else {
+        let metrics = page.execute(GetLayoutMetricsParams::default()).await?.result;
+        let visual = metrics.css_visual_viewport;
+        let (width, height) =
+            (f64::from(view.width) / visual.scale, f64::from(view.height) / visual.scale);
+        let clip = Viewport {
+            x: visual.page_x,
+            y: visual.page_y,
+            width: width.ceil(),
+            height: height.ceil(),
+            scale: visual.scale,
+        };
+        (clip, true)
+    };
+    let params = CaptureScreenshotParams {
+        format: Some(CaptureScreenshotFormat::Png),
+        clip: Some(clip),
+        capture_beyond_viewport: Some(!fits),
+        ..Default::default()
+    };
+    let data = page.execute(params).await?.result.data;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(AsRef::<str>::as_ref(&data))
+        .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
+    Ok(bytes)
+}
+
+/// Playwright's full-page size: the largest of the body's and the root's scroll, offset and
+/// client sizes.
+const FULL_PAGE_SIZE: &str = "(() => {
+  const body = document.body, root = document.documentElement;
+  if (!body || !root) return [root ? root.clientWidth : 0, root ? root.clientHeight : 0];
+  return [
+    Math.max(body.scrollWidth, root.scrollWidth, body.offsetWidth, root.offsetWidth, body.clientWidth, root.clientWidth),
+    Math.max(body.scrollHeight, root.scrollHeight, body.offsetHeight, root.offsetHeight, body.clientHeight, root.clientHeight),
+  ];
+})()";
+
+/// The smallest whole-pixel rectangle around a box, as Playwright's `enclosingIntRect`.
+fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
+    let (left, top) = ((x + 1e-3).floor(), (y + 1e-3).floor());
+    let (right, bottom) = ((x + width - 1e-3).ceil(), (y + height - 1e-3).ceil());
+    Viewport { x: left, y: top, width: right - left, height: bottom - top, scale: 1.0 }
+}
+
+/// Evaluates an expression in the page's current document and returns its value.
+async fn evaluate<T: DeserializeOwned>(
+    page: &chromiumoxide::Page,
+    expression: String,
+) -> Result<T, Stop> {
+    let params = EvaluateParams::builder()
+        .expression(expression)
+        .await_promise(true)
+        .return_by_value(true)
+        .build()
+        .map_err(|error| Stop::Failed(anyhow!(error)))?;
+    let reply = page.execute(params).await?.result;
+    if let Some(exception) = reply.exception_details {
+        return Err(anyhow!(
+            "script failed: {}",
+            exception_text(&exception.exception, &exception.text)
+        )
+        .into());
+    }
+    let value = reply.result.value.unwrap_or(serde_json::Value::Null);
+    serde_json::from_value(value)
+        .map_err(|error| Stop::Failed(anyhow!("unexpected script result: {error}")))
+}
+
+/// Page errors and console errors, as Playwright's `pageerror` and `console` events give them.
+async fn collect_errors(tab: &Tab) -> Result<Arc<Mutex<Vec<String>>>, Stop> {
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut thrown = tab.page.event_listener::<EventExceptionThrown>().await?;
+    let sink = errors.clone();
+    tokio::spawn(async move {
+        while let Some(event) = thrown.next().await {
+            let details = &event.exception_details;
+            let text = exception_text(&details.exception, &details.text);
+            sink.lock().unwrap().push(format!("page error: {text}"));
+        }
+    });
+    let mut console = tab.page.event_listener::<EventConsoleApiCalled>().await?;
+    let sink = errors.clone();
+    tokio::spawn(async move {
+        while let Some(event) = console.next().await {
+            if event.r#type == ConsoleApiCalledType::Error {
+                let parts: Vec<String> = event.args.iter().map(remote_text).collect();
+                sink.lock().unwrap().push(format!("console error: {}", parts.join(" ")));
+            }
+        }
+    });
+    let mut log = tab.page.event_listener::<EventEntryAdded>().await?;
+    let sink = errors.clone();
+    tokio::spawn(async move {
+        while let Some(event) = log.next().await {
+            let entry = &event.entry;
+            if entry.level == LogEntryLevel::Error && entry.source != LogEntrySource::Worker {
+                let url = entry.url.as_deref().map(|url| format!(" ({url})")).unwrap_or_default();
+                sink.lock().unwrap().push(format!("console error: {}{url}", entry.text));
+            }
+        }
+    });
+    Ok(errors)
+}
+
+fn exception_text(exception: &Option<RemoteObject>, text: &str) -> String {
+    exception
+        .as_ref()
+        .and_then(|exception| exception.description.as_deref())
+        .and_then(|description| description.lines().next())
+        .unwrap_or(text)
+        .to_owned()
+}
+
+fn remote_text(object: &RemoteObject) -> String {
+    match &object.value {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+        None => object.description.clone().unwrap_or_default(),
+    }
+}
