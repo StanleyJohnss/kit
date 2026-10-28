@@ -20,7 +20,7 @@ pub struct Found {
     pub source: String,
 }
 
-const MAC: bool = cfg!(target_os = "macos");
+pub const MAC: bool = cfg!(target_os = "macos");
 
 /// Executables inside a Playwright build directory, newest layout first.
 const SHELL_BINARIES: &[&str] = if MAC {
@@ -41,14 +41,16 @@ const CHROMIUM_BINARIES: &[&str] = if MAC {
 } else {
     &["chrome-linux64/chrome", "chrome-linux/chrome"]
 };
-const SYSTEM_CHROME: &[&str] = if MAC {
+const SYSTEM_APPS: &[&str] = if MAC {
     &[
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
     ]
 } else {
-    &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+    &[]
 };
+const SYSTEM_NAMES: &[&str] =
+    &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
 
 /// Chromium from `KIT_CHROMIUM`, else the newest Playwright build (the headless shell before
 /// the full browser), else the system Chrome.
@@ -63,12 +65,8 @@ pub fn chromium() -> Result<Found, String> {
     if let Some(found) = playwright_chromium() {
         return Ok(found);
     }
-    SYSTEM_CHROME
-        .iter()
-        .find_map(|name| match MAC {
-            true => Some(PathBuf::from(name)).filter(|path| is_executable(path)),
-            false => on_path(name),
-        })
+    let app = SYSTEM_APPS.iter().map(PathBuf::from).find(|path| is_executable(path));
+    app.or_else(|| SYSTEM_NAMES.iter().find_map(|name| on_path(name)))
         .map(|path| Found { path, source: "system".into() })
         .ok_or_else(|| {
             "no Chromium: run `npx playwright install chromium` or set KIT_CHROMIUM".into()
@@ -129,17 +127,17 @@ pub fn version(path: &Path, arg: &str) -> Option<String> {
     let mut stdout = child.stdout.take()?;
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        let _ = send.send(text);
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        let _ = send.send(bytes);
     });
-    let text = receive.recv_timeout(Duration::from_secs(5));
+    let bytes = receive.recv_timeout(Duration::from_secs(5));
     // End the whole group before reaping the leader: until then its pid, which is the group id,
     // cannot be reused by an unrelated process.
     // SAFETY: kill takes plain integers and touches no memory of ours.
     unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
     let _ = child.wait();
-    let text = strip_ansi(&text.ok()?);
+    let text = strip_ansi(&String::from_utf8_lossy(&bytes.ok()?));
     let line = text.lines().next()?;
     line.split_whitespace()
         .find(|word| word.starts_with(|c: char| c.is_ascii_digit()) && word.contains('.'))

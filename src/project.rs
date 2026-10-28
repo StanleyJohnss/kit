@@ -2,13 +2,11 @@
 //! the directories kit writes to.
 
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-
-use crate::output::usage;
 
 /// Settings from `kit.toml`; every key is optional, and a misspelled one is an error.
 #[derive(Debug, Default, Deserialize)]
@@ -26,29 +24,33 @@ pub struct Project {
     pub slug: Option<String>,
     pub config: Config,
     pub config_path: Option<PathBuf>,
+    /// Why `kit.toml` could not be used; `kit doctor` reports it, other commands stop on it.
+    pub config_error: Option<String>,
     git: bool,
 }
 
 impl Project {
-    pub fn find(start: &Path) -> Result<Option<Project>> {
-        // The worktree root and the .git directory it shares with the main worktree.
-        let paths = git(
-            start,
-            &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
-        );
+    /// The project around `start`, an absolute path.
+    pub fn find(start: &Path) -> Option<Project> {
+        // The worktree root and the .git directory it shares with the main worktree; git
+        // prints the latter relative to `start` unless it is elsewhere.
+        let paths = git(start, &["rev-parse", "--show-toplevel", "--git-common-dir"]);
         let (git_root, common) = match paths.as_deref().and_then(|paths| paths.split_once('\n')) {
-            Some((root, common)) => (Some(PathBuf::from(root)), Some(PathBuf::from(common))),
+            Some((root, common)) => {
+                (Some(PathBuf::from(root)), Some(absolute(&start.join(common))))
+            }
             None => (None, None),
         };
         let is_git = git_root.is_some();
-        let Some(root) = git_root.or_else(|| {
+        let root = git_root.or_else(|| {
             start.ancestors().find(|dir| dir.join("kit.toml").is_file()).map(Path::to_path_buf)
-        }) else {
-            return Ok(None);
-        };
+        })?;
         let path = root.join("kit.toml");
-        let (config, config_path) =
-            if path.is_file() { (load(&path)?, Some(path)) } else { (Config::default(), None) };
+        let (config, config_path, config_error) = match path.is_file().then(|| load(&path)) {
+            Some(Ok(config)) => (config, Some(path), None),
+            Some(Err(error)) => (Config::default(), Some(path), Some(error)),
+            None => (Config::default(), None, None),
+        };
         let slug = is_git
             .then(|| git(&root, &["remote", "get-url", "origin"]))
             .flatten()
@@ -59,7 +61,7 @@ impl Project {
             .or_else(|| common.as_deref().and_then(main_worktree_name))
             .or_else(|| dir_name(&root))
             .unwrap_or_else(|| "project".into());
-        Ok(Some(Project { root, name, slug, config, config_path, git: is_git }))
+        Some(Project { root, name, slug, config, config_path, config_error, git: is_git })
     }
 
     /// Whether git ignores the project's `runtime/kit/`, so kit may write there.
@@ -74,10 +76,32 @@ impl Project {
     }
 }
 
-fn load(path: &Path) -> Result<Config> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    toml::from_str(&text).map_err(|error| usage(format!("{}: {error}", path.display())))
+/// The parsed file, or a one-line reason with the line it is on.
+fn load(path: &Path) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    toml::from_str(&text).map_err(|error| match error.span() {
+        Some(span) => {
+            let line = text[..span.start].matches('\n').count() + 1;
+            format!("line {line}: {}", error.message())
+        }
+        None => error.message().to_owned(),
+    })
+}
+
+/// An absolute path with `.` and `..` folded away by name, so a walk up from it climbs the
+/// directories the caller named.
+pub fn absolute(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                folded.pop();
+            }
+            part => folded.push(part),
+        }
+    }
+    folded
 }
 
 /// The trimmed output of a git command run in `dir`; None when git fails or prints nothing.

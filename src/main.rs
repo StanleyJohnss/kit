@@ -6,9 +6,10 @@ mod tools;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 
-use crate::project::Project;
+use crate::project::{Project, absolute};
 
 #[derive(Parser)]
 #[command(name = "kit", version, about = "Development tools for Claude and Codex agents")]
@@ -45,15 +46,23 @@ fn main() -> ExitCode {
 
 impl Ctx {
     fn new(cli: &Cli) -> anyhow::Result<Ctx> {
+        let cwd = std::env::current_dir().context("reading the current directory")?;
         let start = match &cli.project {
             Some(dir) if !dir.is_dir() => {
                 return Err(output::usage(format!("--project {}: not a directory", dir.display())));
             }
-            Some(dir) => dir.clone(),
-            None => std::env::current_dir()?,
+            Some(dir) => absolute(&cwd.join(dir)),
+            None => cwd,
         };
-        // An absolute start keeps the root absolute and lets the kit.toml walk pass `..`.
-        let start = std::fs::canonicalize(&start)?;
-        Ok(Ctx { json: cli.json, project: Project::find(&start)? })
+        let project = Project::find(&start);
+        // Doctor reports a broken kit.toml itself; every other command stops on it.
+        let doctor = matches!(cli.command, Command::Doctor);
+        if let Some((path, error)) = project.as_ref().and_then(|project| {
+            Some((project.config_path.as_ref()?, project.config_error.as_ref()?))
+        }) && !doctor
+        {
+            return Err(output::usage(format!("{}: {error}", path.display())));
+        }
+        Ok(Ctx { json: cli.json, project })
     }
 }

@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::output::{missing, print_json};
+use crate::output::{missing, print_json, usage};
 use crate::project::{out_base, state_dir};
 use crate::tools;
 
@@ -41,6 +41,8 @@ struct ProjectInfo {
     name: String,
     slug: Option<String>,
     config: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_error: Option<String>,
 }
 
 pub fn run(ctx: &Ctx) -> Result<()> {
@@ -69,6 +71,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
             name: project.name.clone(),
             slug: project.slug.clone(),
             config: project.config_path.clone(),
+            config_error: project.config_error.clone(),
         }),
         out,
         out_reason,
@@ -83,6 +86,9 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         print_json(&report)?;
     } else {
         print_text(&report);
+    }
+    if let Some(error) = report.project.as_ref().and_then(|project| project.config_error.as_ref()) {
+        return Err(usage(format!("kit.toml: {error}")));
     }
     let absent: Vec<_> =
         report.tools.iter().filter(|tool| tool.path.is_none()).map(|tool| tool.name).collect();
@@ -101,11 +107,10 @@ fn program(name: &'static str) -> Result<(PathBuf, Option<String>), String> {
 }
 
 fn install_hint(name: &str) -> String {
-    let mac = cfg!(target_os = "macos");
     match name {
-        "ffmpeg" | "ffprobe" if mac => "brew install ffmpeg".into(),
+        "ffmpeg" | "ffprobe" if tools::MAC => "brew install ffmpeg".into(),
         "ffmpeg" | "ffprobe" => "sudo box-admin apt-install ffmpeg".into(),
-        "tea" if mac => {
+        "tea" if tools::MAC => {
             "brew install tea, then set up the selfhost login (~/.codex/docs/gitea.md)".into()
         }
         _ => format!("install {name}"),
@@ -144,9 +149,10 @@ fn print_text(report: &Report) {
     match &report.project {
         Some(project) => {
             let slug = project.slug.as_deref().unwrap_or("no origin");
-            let config = match &project.config {
-                Some(path) => path.display().to_string(),
-                None => "no kit.toml".into(),
+            let config = match (&project.config, &project.config_error) {
+                (Some(path), Some(error)) => format!("{} is broken: {error}", path.display()),
+                (Some(path), None) => path.display().to_string(),
+                (None, _) => "no kit.toml".into(),
             };
             println!(
                 "{:<9} {} {} ({slug}, {config})",
