@@ -49,7 +49,7 @@ pub struct Args {
     #[arg(default_missing_value = "true")]
     mobile: Option<bool>,
     /// Color schemes, comma-separated [default: light].
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', ignore_case = true)]
     scheme: Vec<Scheme>,
     /// Capture the whole page instead of the viewport. --full=false turns off kit.toml's full.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
@@ -70,16 +70,37 @@ pub struct Args {
     /// Take defaults from `[shot.preset.NAME]` in kit.toml.
     #[arg(long)]
     preset: Option<String>,
-    /// Seconds to wait for a browser slot, the page and --wait-for.
+    /// Seconds to wait for a browser slot, the page and network idle; --wait-for gets at least
+    /// 5 more.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 pub enum Scheme {
     Light,
     Dark,
+}
+
+impl<'de> Deserialize<'de> for Scheme {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Scheme, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        <Scheme as clap::ValueEnum>::from_str(&text, true)
+            .map_err(|_| serde::de::Error::custom(format!("{text}: use light or dark")))
+    }
+}
+
+/// A list in kit.toml that cannot be empty: an empty width or scheme asks for no screenshots.
+fn non_empty<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let list = Vec::<T>::deserialize(deserializer)?;
+    if list.is_empty() {
+        return Err(serde::de::Error::custom("the list needs at least one value"));
+    }
+    Ok(Some(list))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -124,10 +145,12 @@ impl<'de> Deserialize<'de> for Format {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShotConfig {
+    #[serde(default, deserialize_with = "non_empty")]
     width: Option<Vec<u32>>,
     height: Option<u32>,
     dpr: Option<f64>,
     mobile: Option<bool>,
+    #[serde(default, deserialize_with = "non_empty")]
     scheme: Option<Vec<Scheme>>,
     full: Option<bool>,
     settle: Option<u64>,
@@ -142,10 +165,12 @@ pub struct ShotConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preset {
+    #[serde(default, deserialize_with = "non_empty")]
     width: Option<Vec<u32>>,
     height: Option<u32>,
     dpr: Option<f64>,
     mobile: Option<bool>,
+    #[serde(default, deserialize_with = "non_empty")]
     scheme: Option<Vec<Scheme>>,
     full: Option<bool>,
     settle: Option<u64>,
@@ -214,9 +239,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             usage(match (config, names.is_empty()) {
                 (None, _) => format!("--preset {name}: there is no kit.toml"),
                 (Some(_), true) => format!("--preset {name}: kit.toml has no [shot.preset.*]"),
-                (Some(_), false) => {
-                    format!("no [shot.preset.{name}] in kit.toml (presets: {})", names.join(", "))
-                }
+                (Some(_), false) => format!(
+                    "--preset {name}: no [shot.preset.{name}] in kit.toml (presets: {})",
+                    names.join(", ")
+                ),
             })
         })?),
         None => None,
@@ -240,10 +266,6 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let mobile = args.mobile.or(pick!(mobile)).unwrap_or(false);
     let schemes = Some(args.scheme).filter(|schemes| !schemes.is_empty()).or(pick!(scheme));
     let schemes = schemes.unwrap_or_else(|| vec![Scheme::Light]);
-    // Only kit.toml can give an empty list; the flags drop empty values.
-    if widths.is_empty() || schemes.is_empty() {
-        return Err(usage("width and scheme in kit.toml need at least one value"));
-    }
     // A file name in --out picks the format unless --format says otherwise.
     let named = args.out.as_deref().map(named_format).transpose()?.flatten();
     let configured = pick!(format);

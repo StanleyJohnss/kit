@@ -54,23 +54,23 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--wait-for CSS` waits until an element is visible: a box that is not empty and no
-  `visibility: hidden`. It has the rest of the timeout, and at least 5 seconds.
+  `visibility: hidden`.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
   and 1500 ms most often).
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
   `--out` means JPEG. polyshop shoots its screens in JPEG q66–70
   (`~/dev/polyshop/design/qa/*.mjs`).
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
-- `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load, network idle
-  and `--wait-for`.
+- `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
+  idle; `--wait-for` gets at least 5 seconds more.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
-  is a directory; without `--out` it is `shot/` in the output directory. Several captures get
-  `-WIDTH` before the extension, and so does every capture in a directory; a dark capture there
-  also gets `-dark`, and a light one `-light` when there are several schemes. In a directory
-  the name starts with the URL's path: `/` at 1440 is `index-1440.png`, `/docs/intro/` is
-  `docs-intro-1440.png`, and a local `my report.v2.html` is `my-report-v2-1440.png`. Letters,
-  digits and underscores stay, other runs become a dash, and the name before the width is cut
-  to 60 characters.
+  is a directory; without `--out` it is `shot/` in the output directory. Several captures to a
+  file name, and every capture in a directory, get `-WIDTH` before the extension, then `-dark`
+  for a dark capture and `-light` for a light one when there are several schemes. In a
+  directory the name starts with the URL's path: `/` at 1440 is `index-1440.png`,
+  `/docs/intro/` is `docs-intro-1440.png`, and a local `my report.v2.html` is
+  `my-report-v2-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
+  the name before the width is cut to 60 characters.
 
 Each capture:
 
