@@ -1,0 +1,145 @@
+# kit — project rules
+
+`kit` is a shared development CLI written in Rust. It replaces the scripts that Claude and Codex
+agents write again in every project: screenshots, layout probes, image operations, galleries of
+options, asset and video rendering, Gitea pull requests and issues, task worktrees, dev servers
+and waits, site checks, test selection, remote scripts and deploys. Codex and Claude Code both
+read this file on top of their global instructions. The command specification is
+[docs/commands.md](docs/commands.md).
+
+## Owner's decisions
+
+- Development tooling only, no shared product code.
+- Gitea commands live in `kit`, not in box.
+- `kit` runs on box (Linux x86_64) and on the owner's Mac.
+- Rust: one binary, light and fast.
+
+## Why
+
+A study of ~5,900 transcripts from box and the Mac, about 260,000 agent commands (October 2026):
+
+- **Browser scripts.** Agents wrote ~890 one-off scripts (box 460, Mac 428): screenshots,
+  slicing, measurements, comparisons. The committed `scripts/shot.mjs` in appdock and vaultly
+  ran ~1,900 times.
+- **Playwright imports.** On box 219 scratch scripts imported Playwright by an absolute path
+  into another project's `node_modules`, 133 more through `createRequire`: a script in a
+  temporary directory has no other way to import it.
+- **Mac tools.** The Mac has no Pillow (155 errors) and no `timeout` (51); zsh failed 120 times
+  on an unmatched glob. ffmpeg failed 28 times on `-vsync` and 22 times on `drawtext`.
+- **Worktree isolation.** 62% of failed commands on box (~2,070 of 3,336) were its refusals of
+  heredocs, `cd`, `git -C` and values computed on the fly.
+- **Gitea.** About 3,200 `tea api` calls, each with `--login selfhost --repo unknown/<repo>`. PR
+  text in `pr-body.md` was written from scratch ~175 times, and agents wrote about 50 scratch
+  scripts such as `pr-open`, `merge_pr.sh` and `issue_edit.py`.
+- **Video.** The "HTML scene → MP4" pipeline was written four times in ten days (ratecard,
+  folio, Sundial, polyshop). ffmpeg ran ~1,800 times, and more than half of the calls
+  extracted frames to look at.
+- **The owner's requests:** options to choose from (~40 times), videos (~31), running only the
+  affected tests (8), starting a project locally and opening it (~11), removing dashes (~11).
+
+## Design rules
+
+1. **One operation is one plain command:** flags and file paths, no heredocs, `cd`, pipes or
+   substitutions. Multi-step flows (`pr open`, `task land`, `film render`) run inside `kit`.
+2. **`kit` finds its context.** The project or worktree root comes from the current directory,
+   `--project DIR` covers the exceptions. The Gitea slug comes from `git remote get-url origin`.
+3. **Waiting happens inside the command**, bounded by `--timeout`. Agents need no `sleep`, which
+   the harness blocks.
+4. **Short output.** One line per result: path, width×height, bytes, warnings. `--json` prints
+   the same as structured data. Exit codes:
+   - 0: success;
+   - 1: a check found problems;
+   - 2: bad arguments;
+   - 3: missing environment (browser, ffmpeg, tea).
+5. **Reads and writes are separate subcommands.** Reading commands (`shot`, `probe`, `img`,
+   `pr show`, `issue show`, `ssh run` without `--write`) must fall unambiguously under the
+   auto-mode rule "Read-Only Inspection".
+6. **Results** go to `--out`. The default is:
+   - `$CLAUDE_JOB_DIR/tmp/kit/` when the variable is set;
+   - otherwise the project's `runtime/kit/` when `runtime/` is in `.gitignore` (so in box,
+     acme-dashboard, folio, polyshop, Sundial, ratecard, acme-mascot);
+   - otherwise the system temporary directory.
+
+   Without an explicit `--out`, `kit` never writes into files under git.
+7. **Images inside the binary:** the `image` crate, `resvg` for SVG. Pillow, ImageMagick, sharp
+   and `sips` are not needed.
+8. **The only external dependencies are Chromium and ffmpeg**, besides git, tea and ssh.
+   Chromium is driven over CDP with `chromiumoxide` 0.9.1. The binary is looked up in order:
+   - `KIT_CHROMIUM`;
+   - the Playwright cache: on Linux `~/.cache/ms-playwright/chromium_headless_shell-*` (box has
+     1243 and 1248), on the Mac `~/Library/Caches/ms-playwright/`;
+   - the system Chrome.
+
+   `kit doctor` reports what it found and what is missing.
+9. **The box proxy.** All traffic goes through `HTTPS_PROXY`. Chromium did not pick it up by
+   itself (36 scripts set the proxy by hand), so `kit` passes `--proxy-server` from the
+   variable, and Chromium bypasses localhost on its own. The HTTP client (`reqwest`) reads the
+   proxy variables and `NO_PROXY`. Never unset the proxy variables: that is a box rule.
+10. **Processes.** Each one starts in its own process group, with a pidfile in `kit`'s state
+    directory (`$XDG_STATE_HOME/kit` or `~/.local/state/kit`). Stop a process by its group,
+    never with `pkill -f`: it killed the agent's shell ~100 times (exit 143/144).
+11. **Ports.** A free port is taken under a file lock, because the standard ports (4321, 4329,
+    4173, 3100) collide between worktrees. The model is `free_port()`, `reserve_ports()` and
+    the flock slots in `~/dev/acme-dashboard/scripts/verify.py`.
+12. **Machine slots on flock** guard heavy work: the browser, video rendering, tests. Today they
+    are written three times: in `verify.py`, in box's `suite.sh` and in acme-mascot's
+    `blender.sh`.
+13. **Project settings** live in `kit.toml` at the project root:
+    - the dev server command and the path that shows it is ready;
+    - widths and pages;
+    - the cookie consent key and value, selectors to hide;
+    - the branch prefix, sparse patterns, bootstrap commands;
+    - forbidden words, test stages.
+
+    Without the file `kit` runs on defaults.
+14. **Don't duplicate box.** Box already has `show` (opens a file, port or URL for the owner),
+    `ask-codex`, `box-hygiene` (cleanup of merged worktrees) and `claude-project-info` (the
+    slug from origin).
+
+## Plan
+
+Each PR is up to ~500 lines and delivers a working step.
+
+1. Setup and visual commands.
+   - The first commit in `main`: this file, `docs/commands.md`, `.gitignore`.
+   - The `owner/toolkit` repository in Gitea, `toolkit` in
+     `~/.local/share/claude-launchers/projects`.
+   - Then branches and PRs: the skeleton (cargo, `kit.toml`, root lookup, output, `kit doctor`)
+     and `kit shot`; then `kit img`; then `kit probe` and `kit gallery`.
+   - Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440
+     and 390, `--full`), compared with `kit img diff`.
+   - Install: on box `cargo install --path .` (`~/.cargo/bin` is on PATH), on the Mac
+     `cargo install --git` from Gitea (needs rustup).
+2. One shared browser per machine: one Chromium, a separate context per call, a tab limit,
+   shutdown after idling. Measure memory before and after.
+3. `kit pr`, `kit issue`, `kit task`, and a box PR with auto-mode rules for `kit`: the rules
+   "Solo Gitea Merges", "Read-Only Inspection" and "Finished Branch Cleanup" in
+   `~/dev/box/setup/files/claude/settings.json` are written for `tea` and `git`.
+4. `kit dev`, `kit wait`.
+5. `kit film`, `kit render`.
+6. `kit site check`.
+7. `kit ssh run`, `kit deploy`.
+8. `kit test --changed`.
+
+After step 1:
+
+- a `kit` skill in agent-config that triggers on screenshots, layout and images, and later on
+  PRs and merges;
+- a line in the global CLAUDE.md: "for screenshots, layout and images call `kit`, don't write
+  your own scripts". It names only the commands that exist (the owner's choice on 2026-10-29);
+  PRs and dev servers join it with steps 3 and 4;
+- old scripts in projects are replaced with `kit` calls in separate PRs in those projects.
+
+## Adoption check
+
+Two weeks after step 1, count the `kit` calls in Bash across the transcripts
+`~/.claude/projects/**/*.jsonl` and `~/.codex/sessions/**/*.jsonl[.zst]`, and compare them with
+the number of newly written `shot*.mjs`, `split*.py`, `crop*`, `measure*` and similar scripts.
+
+## Process
+
+- `kit` is infrastructure: run the `code-review` skill at `high` before a merge, at `xhigh` for
+  `kit deploy`.
+- Tests cover only the commands that merge, delete or deploy: the full-SHA check, the deletions
+  in `task land`, the switch and the rollback in `deploy`.
+- Only the owner runs `kit deploy`.

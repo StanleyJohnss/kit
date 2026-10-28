@@ -1,0 +1,276 @@
+# kit commands
+
+The specification of `kit` commands. Output, exit codes, the output directory and the lookup of
+the project root follow the design rules in [AGENTS.md](../AGENTS.md). The counts in this file
+come from the transcript study described there.
+
+## kit shot — screenshots
+
+The base is `~/dev/appdock/scripts/shot.mjs`; the vaultly copy differs only in the consent key.
+It already has:
+
+- the call `<url> <out.png> [--width 1440] [--height 900] [--full] [--selector css]`;
+- DPR 2 when the width is under 600;
+- waiting for `networkidle`, then `document.fonts.ready` and ~400 ms;
+- cookie consent through `localStorage` (`<project>:consent` = `essential`) set before the page
+  loads, so the cookie banner stays hidden;
+- up to three attempts when the dev server reloads the page;
+- `pageerror` and console errors collected, a warning on horizontal overflow.
+
+Added, for the reasons it was forked (frequencies over ~480 scratch scripts):
+
+- `--width 1440,390` as a list and `--preset` from `kit.toml`. The most common widths are 1440,
+  390, 1024 and 360.
+- `--scheme light,dark` (31 scripts), `--mobile` with isMobile and touch (47), `--dpr`.
+- `--clip x,y,w,h` (29) and `--all` for every match of the selector (agents iterated over the
+  `[role=img]` mockups).
+- `--hide SEL`, `--unstick` for a sticky header, `--freeze` and `--at MS` to freeze animations
+  at a chosen moment.
+- `--wait-for SEL` and `--settle MS` (by hand, agents waited 300 and 1500 ms most often).
+- `--steps FILE` for clicks and typing step by step. The example is the Mini App scenario below.
+- `--format png|jpeg[:q]`: polyshop shoots its screens in JPEG q66–70
+  (`~/dev/polyshop/design/qa/*.mjs`).
+- The target is a URL, a local HTML file (`file://`, 29 scripts: logos and mockups with Google
+  fonts through the proxy) or `--serve`, which starts the project through `kit dev`.
+- `--slice H`: slice a long capture right away, like `kit img slice`.
+
+The Mini App scenario (box review session, the scratch `shoot.mjs` of job `6e09b2d3`): a
+393×852 viewport at DPR 3 with isMobile and touch, both themes, eleven named screens. For each
+screen and theme it opens `BASE/?scenario=main`, then `BASE/?s=<id>` until `networkidle`, and
+runs a function in the page that sets `document.documentElement.dataset.theme`, sends
+Telegram's insets (`Telegram.WebView.receiveEvent("safe_area_changed", {top: 59, bottom: 34,
+left: 0, right: 0})` and `"content_safe_area_changed"` with `top: 46`) and draws a fixed layer
+with the 9:41 clock and the «‹ Назад» and «⌄ ⋯» pills. Then it waits for fonts and 500 ms and
+may act: click a text («Остановить шаг», «Сообщение Claude»), fill the `textarea` and click
+`.send`, dispatch `input`, then wait 300–600 ms. After 200 ms more it saves `<name>-<theme>.png`;
+a screen without an action is also scrolled to the bottom and saved as `<name>-<theme>-end.png`.
+Errors are printed per screen.
+
+Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
+390, `--full`), compared with `kit img diff`.
+
+## kit probe — layout measurements
+
+Measurements run through the CDP counterpart of `page.evaluate`:
+
+- horizontal overflow and the elements that cause it (`scrollWidth − clientWidth`) at widths
+  360, 390, 768, 1024 and 1440;
+- clipped and wrapping text;
+- sizes and computed styles by selector;
+- exclusions: `[role=img]`, `[inert]`.
+
+The output is JSON. There are 73 scratch copies of such measurements: `measure.mjs`,
+`overflow.mjs`, `probe.mjs`, `px.mjs`.
+
+## kit img — image operations
+
+Subcommands:
+
+- `info`: dimensions and size in bytes;
+- `crop --box|--frac`;
+- `zoom`, including nearest-neighbour for 16–48 px icons;
+- `slice --height 2400 --overlap N --scale`: strips of 2400 px were the most common, and pages
+  reach ~17,000 px. Parts get the suffix `-partN`;
+- `sheet`: a grid with labels (light and dark theme, before and after, video frames);
+- `diff A B --threshold 24`: highlights the difference and reports the share of differing
+  pixels;
+- `convert --webp|--jpeg q`.
+
+Box has ~140 scratch copies of these (vaultly alone has 53 different `split.py`), the Mac has
+~98 more grid scripts, and box transcripts hold 957 more inline Pillow snippets.
+
+## kit gallery — options to choose from
+
+Turns a folder of images or HTML fragments into one HTML page:
+
+- labels A, B, C;
+- light and dark backgrounds;
+- icons at 16/24/32/48 px.
+
+The page opens for the owner through `show`. ~40 times in nine projects the owner asked for "10
+variations… make a site with these variations, I'll look and pick". The models are
+`design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly and folio.
+
+## kit render — assets from templates
+
+The scheme: an HTML or SVG template, a screenshot of an element after `fonts.ready` (or
+`window.ready`) or a rasterized SVG, then PNG, JPEG or WebP and a check of the size limit.
+
+Presets:
+
+- **OG 1200×630.** In folio it is a palette PNG up to 250 KB and an error when the title is
+  longer than four lines; in Sundial it is JPEG q90.
+- **Email images:** 2x PNG with light and dark versions, the dimensions for `<img>` printed.
+- **Cards:** WebP q86.
+- **Icons:** favicon.svg with a dark scheme, 16 and 32 px, apple-touch 180, 1024.
+
+Sources:
+
+- `~/dev/folio/scripts/render-og.mjs`;
+- `~/dev/appdock/scripts/render-email-assets.mjs`;
+- `~/dev/polyshop/design/email/images*.mjs`;
+- `~/dev/polyshop/design/logo/build.mjs`.
+
+## kit film — video from an HTML scene
+
+The scene contract stays as it is:
+
+- `window.renderFrame(t)` draws a frame as a pure function of time, next to `assetsReady` and
+  `#stage`;
+- `film.json` sets the size, the length, the music segment and the tempo;
+- `window.CUES` and `sfx.json` set the sounds.
+
+The pipeline shared by the four copies:
+
+- **Frames.** An element screenshot in JPEG q95 at 30 fps goes through image2pipe to libx264
+  with `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -movflags +faststart`.
+- **Sound.** AAC 192k, 48 kHz. The music is cut so that `trackDrop` falls on the film's drop.
+  Sounds are laid on with `adelay` and `amix normalize=0`, then `loudnorm I=-14 TP=-1.5` and
+  `alimiter 0.84`.
+- **Captions** are the scene's DOM; `--no-captions` sets `FILM.captions=false`.
+
+Subcommands:
+
+- `render --out --fps --crf --scale --jobs N --music F|--no-music --no-captions --param k=v`.
+  `--jobs N` renders in several tabs with a frame reordering window, as polyshop does.
+- `stills t1,t2|--every s [--sheet]`, the most common case: 283 of 551 render runs in
+  polyshop.
+- `sound [--measure]`.
+- `check --pure t,…`: the frame at time t does not change when rendered again.
+- `look MP4 --at|--every [--crop --zoom --sheet]`.
+- `probe MP4`: ffprobe, R128 loudness, black and frozen frames, freshness against the sources.
+- `web MP4 --profile 16x9|9x16|clip --poster t`: sizes 1920:1080, 1080:1920 and 720:1280, crf
+  24–28, AAC 128k, the poster through `-ss t -frames:v 1 -q:v 3`.
+
+`kit` builds the ffmpeg flags itself: `-fps_mode` instead of `-vsync`, captions without
+`drawtext`, no glob in `-i`. Music analysis (BPM, drops) is not in the first version.
+
+Sources:
+
+- `~/dev/Sundial/design/video/{render,soundtrack}.mjs` and `site-files.sh`;
+- `~/dev/polyshop/design/video/*`;
+- `~/dev/ratecard/design/video/render.mjs`;
+- `~/dev/folio/scripts/render-scenes.mjs`.
+
+## kit pr, kit issue, kit task — Gitea and the task lifecycle
+
+Gitea goes only through `tea api --login selfhost`; recipes and verified endpoints are in
+`~/.codex/docs/gitea.md`. The token is never read or printed. There is no CI, so the evidence
+of checks goes into the PR body.
+
+**`pr open --body-file F [--base main] [--title T]`**
+
+- takes the branch and the slug from git and pushes the branch;
+- looks for an open PR with the same head and base on every page and updates it instead of
+  creating a duplicate;
+- prints the number, the URL and the SHA.
+
+Agents assembled this by hand 262 times, 32 of them through JSON.
+
+**`pr update N --body-file F | --replace OLD NEW | --base B`** passes `content_version`
+automatically. Today only 65 of 157 edits pass it.
+
+**`pr show N`** prints merged, mergeable, the head and base SHAs, the URL.
+
+**`pr merge N --head FULLSHA [--update] [--wait]`**
+
+- accepts only the full 40-character SHA from the agent's own checks. 8 times the SHA was read
+  again from the server in the same command, which defeated the guard; one merge failed on an
+  8-character SHA;
+- with `--update`, brings the base in through `/update?style=merge`;
+- waits for mergeable and sends the merge with `head_commit_id`;
+- reads `merged` and `merge_commit_sha` back, pulls the base locally and checks the commit.
+
+28 PRs needed several attempts.
+
+**`task start NAME`** creates a worktree (sparse checkout by the patterns in `kit.toml`; for
+acme `--no-checkout` and the patterns from its AGENTS.md), sets the branch prefix and runs the
+project's bootstrap (`uv sync`, `pnpm install`).
+
+**`task land`**
+
+- checks that the PR is merged, runs `fetch --prune`;
+- deletes the remote branch only if it still exists: 13 times the deletion failed because the
+  server had already deleted it;
+- removes a clean worktree without `--force`, and not from inside it: 6 times that broke the
+  cwd;
+- deletes the local branch after checking that it is in the base, and the `runtime/<task>`
+  folder.
+
+General cleanup stays with `box-hygiene`.
+
+**`issue`**: `show N [--comments]`, `comment N --file F`, `edit N --replace OLD NEW | --tick
+TEXT`, `close N [--comment F]`, `new --title T --body-file F`. Agents wrote `issue_edit.py` 53
+times.
+
+The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
+"Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
+rules of its own, in a separate box PR.
+
+## kit dev, kit wait — local runs
+
+**`dev start [NAME]`**
+
+- takes the command from `kit.toml`: astro dev, next dev, vite `--strictPort`,
+  `python -m http.server`;
+- picks a free port under a lock and writes the log into the state directory;
+- waits until the server answers over HTTP and prints the URL. `--open` opens it through
+  `show --port`;
+- a second `start` returns the server this worktree already runs.
+
+**`dev stop [NAME]`** and **`dev ls`** stop and list the servers.
+
+**`wait`**: `--url U [--status 200] | --port P | --file F [--contains S] | --pid N`, all with
+`--timeout S`.
+
+Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
+and 296 times with an `until grep` loop over a log.
+
+## kit site check — site checks
+
+Walks the pages from the sitemap or from `kit.toml`. For each page it checks:
+
+- a 200 response;
+- no `pageerror` and no console errors;
+- no horizontal scroll at 360 and 390;
+- accessibility by axe WCAG 2.2 AA, without the `[role=img]` mockups and sandboxed frames, as
+  in `~/dev/appdock/scripts/axe.mjs`. axe-core is embedded in the binary and runs in the page;
+- texts: dashes, forbidden words from `kit.toml` («бета», «демо», «макет»), identical blocks on
+  a page, the header links of a one-page site.
+
+`--live URL` also checks noindex and robots, the sitemap, OG images, TLS and redirects. The
+model tests are `~/dev/appdock/tests/{smoke,a11y}.spec.ts`.
+
+## kit test --changed — test selection
+
+Stages are a table in `kit.toml`: command, path glob, profile, weight. The stages whose paths
+the changes against the base touch are run. Also:
+
+- `--all`, `--rerun-failed`, `--keep-going`;
+- a summary and logs on disk;
+- a flock slot.
+
+Models: `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh`
+wrappers (flock, a temporary HOME, a log, an exit marker).
+
+## kit ssh run, kit deploy
+
+**`ssh run ALIAS SCRIPT [--out F] [--timeout S]`**
+
+- only reads by default;
+- changes go through `--write` or a separate subcommand, so that auto mode can tell them
+  apart: the classifier refused 80 commands, 37 of them on remote hosts;
+- the script goes through stdin (`bash -s`, `python3 -`) with `BatchMode=yes`, and the output is
+  saved.
+
+**`deploy`**:
+
+1. an archive of what is committed (`git archive`);
+2. upload and unpack into `releases/<stamp>-<sha>`;
+3. an atomic switch (`current.next` and `mv -Tf`);
+4. a health check;
+5. the last N releases kept, and a rollback.
+
+Models: `~/dev/ratecard/deploy/deploy.sh`, `~/dev/verifio/docs/deployment.md`,
+`~/dev/box/setup/push-to-server`. Only the owner runs a deploy; a merge needs a review at
+`xhigh` first.
