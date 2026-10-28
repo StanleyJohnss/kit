@@ -3,7 +3,9 @@
 use std::cmp::Reverse;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -18,27 +20,35 @@ pub struct Found {
     pub source: String,
 }
 
-/// Executables inside a Playwright build directory, by platform and build age.
-const SHELL_BINARIES: &[&str] = &[
-    "chrome-headless-shell-linux64/chrome-headless-shell",
-    "chrome-headless-shell-mac-arm64/chrome-headless-shell",
-    "chrome-headless-shell-mac-x64/chrome-headless-shell",
-    "chrome-linux/headless_shell",
-    "chrome-mac/headless_shell",
-];
-const CHROMIUM_BINARIES: &[&str] = &[
-    "chrome-linux64/chrome",
-    "chrome-linux/chrome",
-    "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-    "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-    "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
-];
-const SYSTEM_APPS: &[&str] = &[
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-];
-const SYSTEM_NAMES: &[&str] =
-    &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
+const MAC: bool = cfg!(target_os = "macos");
+
+/// Executables inside a Playwright build directory, newest layout first.
+const SHELL_BINARIES: &[&str] = if MAC {
+    &[
+        "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+        "chrome-headless-shell-mac-x64/chrome-headless-shell",
+        "chrome-mac/headless_shell",
+    ]
+} else {
+    &["chrome-headless-shell-linux64/chrome-headless-shell", "chrome-linux/headless_shell"]
+};
+const CHROMIUM_BINARIES: &[&str] = if MAC {
+    &[
+        "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+    ]
+} else {
+    &["chrome-linux64/chrome", "chrome-linux/chrome"]
+};
+const SYSTEM_CHROME: &[&str] = if MAC {
+    &[
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ]
+} else {
+    &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+};
 
 /// Chromium from `KIT_CHROMIUM`, else the newest Playwright build (the headless shell before
 /// the full browser), else the system Chrome.
@@ -53,9 +63,12 @@ pub fn chromium() -> Result<Found, String> {
     if let Some(found) = playwright_chromium() {
         return Ok(found);
     }
-    let system = SYSTEM_APPS.iter().map(PathBuf::from).find(|path| is_executable(path));
-    system
-        .or_else(|| SYSTEM_NAMES.iter().find_map(|name| on_path(name)))
+    SYSTEM_CHROME
+        .iter()
+        .find_map(|name| match MAC {
+            true => Some(PathBuf::from(name)).filter(|path| is_executable(path)),
+            false => on_path(name),
+        })
         .map(|path| Found { path, source: "system".into() })
         .ok_or_else(|| {
             "no Chromium: run `npx playwright install chromium` or set KIT_CHROMIUM".into()
@@ -65,7 +78,7 @@ pub fn chromium() -> Result<Found, String> {
 fn playwright_chromium() -> Option<Found> {
     let cache = match env::var_os("PLAYWRIGHT_BROWSERS_PATH").filter(|dir| !dir.is_empty()) {
         Some(dir) if dir != "0" => PathBuf::from(dir),
-        _ if cfg!(target_os = "macos") => home().ok()?.join("Library/Caches/ms-playwright"),
+        _ if MAC => home().ok()?.join("Library/Caches/ms-playwright"),
         _ => home().ok()?.join(".cache/ms-playwright"),
     };
     let entries: Vec<_> = fs::read_dir(&cache).ok()?.flatten().collect();
@@ -102,14 +115,31 @@ fn is_executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// The version number a program prints for `arg`, such as `--version`; None after 5 seconds.
+/// The version number a program prints for `arg`, such as `--version`. A program still running
+/// after 5 seconds is killed, with anything it started, and gives None.
 pub fn version(path: &Path, arg: &str) -> Option<String> {
-    let mut command = Command::new(path);
-    command.arg(arg).stdin(Stdio::null()).stderr(Stdio::null());
+    let mut child = Command::new(path)
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
     let (send, receive) = mpsc::channel();
-    thread::spawn(move || send.send(command.output()));
-    let output = receive.recv_timeout(Duration::from_secs(5)).ok()?.ok()?;
-    let text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+    thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        let _ = send.send(text);
+    });
+    let text = receive.recv_timeout(Duration::from_secs(5));
+    // End the whole group before reaping the leader: until then its pid, which is the group id,
+    // cannot be reused by an unrelated process.
+    // SAFETY: kill takes plain integers and touches no memory of ours.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let _ = child.wait();
+    let text = strip_ansi(&text.ok()?);
     let line = text.lines().next()?;
     line.split_whitespace()
         .find(|word| word.starts_with(|c: char| c.is_ascii_digit()) && word.contains('.'))
@@ -130,17 +160,15 @@ fn strip_ansi(text: &str) -> String {
     plain
 }
 
-/// The proxy for HTTPS traffic and the variable it came from.
+/// The proxy for HTTPS traffic and the variable it came from, looked up in curl's order.
 pub fn proxy() -> Option<(String, &'static str)> {
-    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
-        .into_iter()
-        .find_map(|name| {
-            env::var(name).ok().filter(|value| !value.is_empty()).map(|value| (value, name))
-        })
+    ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"].into_iter().find_map(|name| {
+        env::var(name).ok().filter(|value| !value.is_empty()).map(|value| (value, name))
+    })
 }
 
 pub fn no_proxy() -> Option<String> {
-    ["NO_PROXY", "no_proxy"]
+    ["no_proxy", "NO_PROXY"]
         .into_iter()
         .find_map(|name| env::var(name).ok().filter(|value| !value.is_empty()))
 }

@@ -52,6 +52,8 @@ impl Ctx {
             Some(dir) => dir.clone(),
             None => std::env::current_dir()?,
         };
+        // An absolute start keeps the root absolute and lets the kit.toml walk pass `..`.
+        let start = std::fs::canonicalize(&start)?;
         Ok(Ctx { json: cli.json, project: Project::find(&start)? })
     }
 }

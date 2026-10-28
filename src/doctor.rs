@@ -1,6 +1,7 @@
 //! `kit doctor`: the programs kit finds, the project and the directories it writes to.
 
 use std::path::PathBuf;
+use std::thread;
 
 use anyhow::Result;
 use serde::Serialize;
@@ -26,7 +27,9 @@ struct Report {
     project: Option<ProjectInfo>,
     out: PathBuf,
     out_reason: &'static str,
-    state: PathBuf,
+    state: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_error: Option<String>,
     proxy: Option<String>,
     proxy_from: Option<&'static str>,
     no_proxy: Option<String>,
@@ -42,14 +45,23 @@ struct ProjectInfo {
 
 pub fn run(ctx: &Ctx) -> Result<()> {
     let chromium = tools::chromium().map(|found| (found.path, Some(found.source)));
-    let tools = vec![
-        tool("chromium", chromium, "--version"),
-        tool("ffmpeg", program("ffmpeg"), "-version"),
-        tool("ffprobe", program("ffprobe"), "-version"),
-        tool("tea", program("tea"), "--version"),
-        tool("git", program("git"), "--version"),
+    let probes = [
+        ("chromium", chromium, "--version"),
+        ("ffmpeg", program("ffmpeg"), "-version"),
+        ("ffprobe", program("ffprobe"), "-version"),
+        ("tea", program("tea"), "--version"),
+        ("git", program("git"), "--version"),
     ];
+    // Each version probe may take up to its 5-second limit, so they run side by side.
+    let tools = thread::scope(|scope| {
+        let probes: Vec<_> = probes
+            .into_iter()
+            .map(|(name, found, arg)| scope.spawn(move || tool(name, found, arg)))
+            .collect();
+        probes.into_iter().map(|probe| probe.join().expect("a version probe panicked")).collect()
+    });
     let (out, out_reason) = out_base(ctx.project.as_ref());
+    let state = state_dir().map_err(|error| error.to_string());
     let proxy = tools::proxy();
     let report = Report {
         project: ctx.project.as_ref().map(|project| ProjectInfo {
@@ -60,7 +72,8 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         }),
         out,
         out_reason,
-        state: state_dir()?,
+        state_error: state.as_ref().err().cloned(),
+        state: state.ok(),
         proxy_from: proxy.as_ref().map(|(_, name)| *name),
         proxy: proxy.map(|(url, _)| redact(&url)),
         no_proxy: tools::no_proxy(),
@@ -145,7 +158,10 @@ fn print_text(report: &Report) {
         None => println!("{:<9} none: not in a git repository or under a kit.toml", "project"),
     }
     println!("{:<9} {} ({})", "out", report.out.display(), report.out_reason);
-    println!("{:<9} {}", "state", report.state.display());
+    match (&report.state, &report.state_error) {
+        (Some(state), _) => println!("{:<9} {}", "state", state.display()),
+        (None, error) => println!("{:<9} unknown: {}", "state", error.as_deref().unwrap_or("")),
+    }
     match (&report.proxy, report.proxy_from) {
         (Some(url), Some(from)) => {
             let bypass = report.no_proxy.as_deref().unwrap_or("none");

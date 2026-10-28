@@ -10,8 +10,9 @@ use serde::Deserialize;
 
 use crate::output::usage;
 
-/// Settings from `kit.toml`; every key is optional.
+/// Settings from `kit.toml`; every key is optional, and a misspelled one is an error.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// The project name; by default the directory of the main worktree.
     pub name: Option<String>,
@@ -30,7 +31,15 @@ pub struct Project {
 
 impl Project {
     pub fn find(start: &Path) -> Result<Option<Project>> {
-        let git_root = git(start, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+        // The worktree root and the .git directory it shares with the main worktree.
+        let paths = git(
+            start,
+            &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+        );
+        let (git_root, common) = match paths.as_deref().and_then(|paths| paths.split_once('\n')) {
+            Some((root, common)) => (Some(PathBuf::from(root)), Some(PathBuf::from(common))),
+            None => (None, None),
+        };
         let is_git = git_root.is_some();
         let Some(root) = git_root.or_else(|| {
             start.ancestors().find(|dir| dir.join("kit.toml").is_file()).map(Path::to_path_buf)
@@ -47,7 +56,7 @@ impl Project {
         let name = config
             .name
             .clone()
-            .or_else(|| is_git.then(|| main_worktree_name(&root)).flatten())
+            .or_else(|| common.as_deref().and_then(main_worktree_name))
             .or_else(|| dir_name(&root))
             .unwrap_or_else(|| "project".into());
         Ok(Some(Project { root, name, slug, config, config_path, git: is_git }))
@@ -78,10 +87,8 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     (output.status.success() && !text.is_empty()).then_some(text)
 }
 
-/// The directory name of the main worktree, which a linked worktree shares.
-fn main_worktree_name(root: &Path) -> Option<String> {
-    let common = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-    let common = Path::new(&common);
+/// The directory name of the main worktree, from the .git directory every worktree shares.
+fn main_worktree_name(common: &Path) -> Option<String> {
     if common.file_name()? == ".git" {
         dir_name(common.parent()?)
     } else {
@@ -116,8 +123,9 @@ pub fn home() -> Result<PathBuf> {
 
 /// Where kit keeps pidfiles, locks and logs: `$XDG_STATE_HOME/kit` or `~/.local/state/kit`.
 pub fn state_dir() -> Result<PathBuf> {
-    match env::var_os("XDG_STATE_HOME").filter(|dir| !dir.is_empty()) {
-        Some(dir) => Ok(PathBuf::from(dir).join("kit")),
+    // The XDG spec says to ignore a relative XDG_STATE_HOME.
+    match env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute()) {
+        Some(dir) => Ok(dir.join("kit")),
         None => Ok(home()?.join(".local/state/kit")),
     }
 }
@@ -131,7 +139,7 @@ pub fn out_base(project: Option<&Project>) -> (PathBuf, &'static str) {
     if let Some(project) = project.filter(|project| project.runtime_ignored()) {
         return (project.root.join("runtime/kit"), "runtime/ is ignored");
     }
-    let user = env::var("USER").unwrap_or_default();
-    let name = if user.is_empty() { "kit".into() } else { format!("kit-{user}") };
-    (env::temp_dir().join(name), "temporary directory")
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    (env::temp_dir().join(format!("kit-{uid}")), "temporary directory")
 }

@@ -12,7 +12,8 @@ come from the transcript study described there.
   own; outside git it is the nearest directory with a `kit.toml`. The project name is `name`
   from `kit.toml`, else the directory of the main worktree.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
-- `kit.toml` is TOML. A file that does not parse stops every command with exit 2. Keys:
+- `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
+  exit 2. Keys:
   - `name`: the project name, for the consent key among others.
 
 ## kit doctor
