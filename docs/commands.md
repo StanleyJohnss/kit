@@ -4,6 +4,25 @@ The specification of `kit` commands. Output, exit codes, the output directory an
 the project root follow the design rules in [AGENTS.md](../AGENTS.md). The counts in this file
 come from the transcript study described there.
 
+## Common flags and files
+
+- `--project DIR` finds the project from DIR instead of the current directory; `--json` prints
+  the results as JSON. Both go before or after the command.
+- The project root is `git rev-parse --show-toplevel`, so a linked worktree is a project of its
+  own; outside git it is the nearest directory with a `kit.toml`. The project name is `name`
+  from `kit.toml`, else the directory of the main worktree.
+- Exit code 1 means a check found problems or the operation failed; the message is on stderr.
+- `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
+  exit 2. Keys:
+  - `name`: the project name, for the consent key among others.
+
+## kit doctor
+
+One line per program (Chromium, ffmpeg, ffprobe, tea, git): version, path and, for Chromium,
+where the path came from. Then the project (name, root, Gitea slug, `kit.toml`), the output
+directory and why it was chosen, the state directory and the proxy. A missing program gets a
+line with what to install, and the command exits with 3.
+
 ## kit shot — screenshots
 
 The base is `~/dev/appdock/scripts/shot.mjs`; the vaultly copy differs only in the consent key.
