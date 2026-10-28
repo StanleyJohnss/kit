@@ -1,5 +1,6 @@
 mod browser;
 mod doctor;
+mod img;
 mod output;
 mod project;
 mod shot;
@@ -34,6 +35,9 @@ enum Command {
     Doctor,
     /// Screenshot a URL or a local HTML file at one or more widths and color schemes.
     Shot(shot::Args),
+    /// Image operations: info, crop, zoom and convert.
+    #[command(subcommand)]
+    Img(img::Command),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -47,6 +51,7 @@ fn main() -> ExitCode {
     let result = Ctx::new(&cli).and_then(|ctx| match cli.command {
         Command::Doctor => doctor::run(&ctx),
         Command::Shot(args) => shot::run(&ctx, args),
+        Command::Img(command) => img::run(&ctx, command),
     });
     output::exit(result)
 }
