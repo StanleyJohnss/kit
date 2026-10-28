@@ -14,7 +14,8 @@ come from the transcript study described there.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
   exit 2. Keys:
-  - `name`: the project name, for the consent key among others.
+  - `name`: the project name, for the consent key among others;
+  - `[shot]`: defaults and presets of `kit shot`.
 - Commands that start a browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
   slots, by default half the cores and at least 2. A command that waits for a slot says so on
@@ -32,11 +33,12 @@ line with what to install, and the command exits with 3.
 
 ## kit shot — screenshots
 
-`kit shot TARGET [flags]` takes one screenshot per width and prints one line per file: path,
-width×height in pixels, size and warnings; `--json` prints an array of `path`, `width`,
-`height`, `bytes` and `warnings`. It replaces `~/dev/appdock/scripts/shot.mjs` (the vaultly
-copy differs only in the consent key) and starts Chromium with the switches, emulation and
-full-page sizing of Playwright 1.64, so with the same settings its captures match the script's.
+`kit shot TARGET [flags]` takes one screenshot per width and color scheme and prints one line
+per file: path, width×height in pixels, size and warnings; `--json` prints an array of `path`,
+`width`, `height`, `bytes` and `warnings`. It replaces `~/dev/appdock/scripts/shot.mjs` (the
+vaultly copy differs only in the consent key) and starts Chromium with the switches, emulation
+and full-page sizing of Playwright 1.64, so with the same settings its captures match the
+script's.
 
 The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file, opened as
 `file://` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
@@ -47,39 +49,64 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--width 1440,390`: viewport widths, 1440 by default. The most common widths are 1440, 390,
   1024 and 360. `--height` is 900 by default.
 - `--dpr N`: by default 2 for widths under 600, else 1.
+- `--mobile`: isMobile and touch (47 scripts).
+- `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
+- `--wait-for CSS` waits until an element is visible: a box that is not empty and no
+  `visibility: hidden`.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
   and 1500 ms most often).
-- `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
-  idle.
-- `--out`: a `.png` path names the file, and with several widths kit adds `-WIDTH` before the
-  extension. Any other `--out` is a directory; without `--out` it is `shot/` in the output
-  directory. Files in a directory are named after the URL's path and the width: `/` at 1440 is
-  `index-1440.png`, `/docs/intro/` is `docs-intro-1440.png`, and a local `my report.v2.html` is
-  `my-report-v2-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
-  the name before the width is cut to 60 characters.
+- `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
+  `--out` means JPEG. polyshop shoots its screens in JPEG q66–70
+  (`~/dev/polyshop/design/qa/*.mjs`).
+- `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
+- `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load, network idle
+  and `--wait-for`.
+- `--out`: a `.png`, `.jpg` or `.jpeg` path names the file. With several captures kit adds
+  `-WIDTH` and, with several schemes, `-light` or `-dark` before the extension; a dark capture
+  always gets `-dark`. Any other `--out` is a directory; without `--out` it is `shot/` in the
+  output directory. Files in a directory are named after the URL's path and the width: `/` at
+  1440 is `index-1440.png`, `/docs/intro/` is `docs-intro-1440.png`, and a local
+  `my report.v2.html` is `my-report-v2-1440.png`. Letters, digits and underscores stay, other
+  runs become a dash, and the name before the width is cut to 60 characters.
 
 Each capture:
 
-1. opens the target in a fresh browser context; cookie consent (`<project>:consent` =
-   `essential`) is in `localStorage` before the page's scripts run, so the cookie banner stays
-   hidden;
+1. opens the target in a fresh browser context; cookie consent is in `localStorage` before the
+   page's scripts run, so the cookie banner stays hidden;
 2. waits for network idle: no requests for 500 ms in the document now shown;
-3. waits for `document.fonts.ready` and `--settle`, hides the text caret and takes the
-   screenshot;
+3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and takes
+   the screenshot;
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
 still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
-page with no document by the timeout and a `--selector` with no match or no size are errors:
-kit lists the captures already taken and exits with 1.
+page with no document by the timeout, a `--wait-for` element that does not show up and a
+`--selector` with no match or no size are errors: kit lists the captures already taken and
+exits with 1.
+
+`[shot]` in `kit.toml` sets defaults for every capture and `[shot.preset.NAME]` a preset. Flags
+win over the preset, the preset over `[shot]`:
+
+```toml
+[shot]
+width = [1440, 390]
+scheme = ["light", "dark"]
+consent = { key = "cookie-consent", value = "accepted" }
+
+[shot.preset.phone]
+width = [390]
+dpr = 3
+mobile = true
+full = true
+```
+
+The keys are `width`, `height`, `dpr`, `mobile`, `scheme`, `full`, `settle` and `format`, in a
+preset too. `consent` is only in `[shot]`: by default `<project>:consent` = `essential`, and
+`false` turns it off.
 
 Next, in separate PRs:
 
-- `--scheme light,dark` (31 scripts), `--mobile` with isMobile and touch (47), `--wait-for SEL`,
-  `--format png|jpeg[:q]` (polyshop shoots its screens in JPEG q66–70,
-  `~/dev/polyshop/design/qa/*.mjs`), and `--preset` with defaults from `[shot]` in
-  `kit.toml`.
 - `--clip x,y,w,h` (29 scripts) and `--all` for every match of the selector (agents iterated
   over the `[role=img]` mockups).
 - `--hide SEL`, `--unstick` for a sticky header, `--freeze` and `--at MS` to freeze animations

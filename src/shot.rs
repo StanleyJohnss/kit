@@ -1,8 +1,9 @@
-//! `kit shot`: screenshots of a page at several widths, taken the way the projects'
-//! `scripts/shot.mjs` takes them with Playwright.
+//! `kit shot`: screenshots of a page at several widths and color schemes, taken the way the
+//! projects' `scripts/shot.mjs` takes them with Playwright.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use chromiumoxide::cdp::js_protocol::runtime::{
 };
 use chromiumoxide::error::CdpError;
 use futures::StreamExt;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::Ctx;
@@ -42,27 +44,128 @@ pub struct Args {
     /// Device pixel ratio [default: 2 for widths under 600, else 1].
     #[arg(long)]
     dpr: Option<f64>,
+    /// Emulate a phone: isMobile and touch.
+    #[arg(long)]
+    mobile: bool,
+    /// Color schemes, comma-separated [default: light].
+    #[arg(long, value_delimiter = ',')]
+    scheme: Vec<Scheme>,
     /// Capture the whole page instead of the viewport.
     #[arg(long)]
     full: bool,
     /// Capture the first element that matches a CSS selector.
     #[arg(long, value_name = "CSS")]
     selector: Option<String>,
-    /// Milliseconds to wait once fonts have loaded.
-    #[arg(long, value_name = "MS", default_value_t = 400)]
-    settle: u64,
-    /// Seconds to wait for a browser slot and the page.
+    /// Wait until an element that matches a CSS selector is visible.
+    #[arg(long, value_name = "CSS")]
+    wait_for: Option<String>,
+    /// Milliseconds to wait once fonts have loaded [default: 400].
+    #[arg(long, value_name = "MS")]
+    settle: Option<u64>,
+    /// png, or jpeg with an optional quality such as jpeg:70 [default: png, or jpeg for a .jpg --out].
+    #[arg(long)]
+    format: Option<Format>,
+    /// Take defaults from `[shot.preset.NAME]` in kit.toml.
+    #[arg(long)]
+    preset: Option<String>,
+    /// Seconds to wait for a browser slot, the page and --wait-for.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 }
 
-/// Everything one run needs, resolved from the flags and the defaults.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Scheme {
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Format {
+    Png,
+    Jpeg(u8),
+}
+
+impl FromStr for Format {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Format, String> {
+        let (name, quality) = text.split_once(':').map_or((text, None), |(n, q)| (n, Some(q)));
+        match (name, quality) {
+            ("png", None) => Ok(Format::Png),
+            ("jpeg" | "jpg", None) => Ok(Format::Jpeg(80)),
+            ("jpeg" | "jpg", Some(quality)) => match quality.parse() {
+                Ok(quality @ 1..=100) => Ok(Format::Jpeg(quality)),
+                _ => Err(format!("JPEG quality must be 1 to 100, not {quality}")),
+            },
+            _ => Err(format!("{text}: use png, jpeg or jpeg:QUALITY")),
+        }
+    }
+}
+
+impl Format {
+    fn extension(self) -> &'static str {
+        match self {
+            Format::Png => "png",
+            Format::Jpeg(_) => "jpg",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Format {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Format, D::Error> {
+        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// `[shot]` in kit.toml: defaults for every shot, consent and presets.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShotConfig {
+    width: Option<Vec<u32>>,
+    height: Option<u32>,
+    dpr: Option<f64>,
+    mobile: Option<bool>,
+    scheme: Option<Vec<Scheme>>,
+    full: Option<bool>,
+    settle: Option<u64>,
+    format: Option<Format>,
+    /// `false` turns consent off; a table sets the localStorage key and value.
+    consent: Option<ConsentSetting>,
+    #[serde(default)]
+    preset: HashMap<String, Preset>,
+}
+
+/// `[shot.preset.NAME]`: defaults that `--preset NAME` applies over `[shot]`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preset {
+    width: Option<Vec<u32>>,
+    height: Option<u32>,
+    dpr: Option<f64>,
+    mobile: Option<bool>,
+    scheme: Option<Vec<Scheme>>,
+    full: Option<bool>,
+    settle: Option<u64>,
+    format: Option<Format>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ConsentSetting {
+    Enabled(bool),
+    Item { key: String, value: String },
+}
+
+/// Everything one run needs, resolved from the flags, the preset, `[shot]` and the defaults.
 struct Plan {
     url: String,
     views: Vec<View>,
     full: bool,
     selector: Option<String>,
+    wait_for: Option<String>,
     settle: Duration,
+    format: Format,
     timeout: Duration,
     init_scripts: Vec<String>,
     paths: Vec<PathBuf>,
@@ -77,7 +180,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         for (&view, path) in plan.views.iter().zip(&plan.paths) {
             match capture(browser, &plan, view, path).await {
                 Ok(file) => files.push(file),
-                Err(error) => return (files, Some(error.context(format!("{}px", view.width)))),
+                Err(error) => {
+                    let scheme = if view.dark { " dark" } else { "" };
+                    return (files, Some(error.context(format!("{}px{scheme}", view.width))));
+                }
             }
         }
         (files, None)
@@ -88,41 +194,84 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 }
 
 fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
-    let widths = if args.width.is_empty() { vec![1440] } else { args.width };
-    let height = args.height.unwrap_or(900);
+    let config = ctx.project.as_ref().map(|project| &project.config.shot);
+    let empty = ShotConfig::default();
+    let shot = config.unwrap_or(&empty);
+    let preset = match &args.preset {
+        Some(name) => Some(shot.preset.get(name).ok_or_else(|| {
+            let mut names: Vec<_> = shot.preset.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            usage(format!("no [shot.preset.{name}] in kit.toml (presets: {})", names.join(", ")))
+        })?),
+        None => None,
+    };
+    // A flag wins over the preset, and the preset over [shot].
+    macro_rules! pick {
+        ($field:ident) => {
+            preset.and_then(|preset| preset.$field.clone()).or_else(|| shot.$field.clone())
+        };
+    }
+    let widths = Some(args.width).filter(|widths| !widths.is_empty()).or(pick!(width));
+    let widths = widths.unwrap_or_else(|| vec![1440]);
+    let height = args.height.or(pick!(height)).unwrap_or(900);
     if widths.iter().chain([&height]).any(|&size| !(1..=10_000).contains(&size)) {
         return Err(usage("widths and the height must be 1 to 10000 pixels"));
     }
-    if args.dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
+    let dpr = args.dpr.or(pick!(dpr));
+    if dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
         return Err(usage("--dpr must be 0.25 to 8"));
     }
-    let views: Vec<View> = widths
-        .iter()
-        .map(|&width| {
-            let dpr = args.dpr.unwrap_or(if width < 600 { 2.0 } else { 1.0 });
-            View { width, height, dpr }
-        })
-        .collect();
+    let mobile = args.mobile || pick!(mobile).unwrap_or(false);
+    let schemes = Some(args.scheme).filter(|schemes| !schemes.is_empty()).or(pick!(scheme));
+    let schemes = schemes.unwrap_or_else(|| vec![Scheme::Light]);
+    // A file name in --out picks the format unless --format says otherwise.
+    let named = args.out.as_deref().map(named_format).transpose()?.flatten();
+    let configured = pick!(format);
+    let format = match (args.format, named) {
+        (Some(format), Some(named)) if format.extension() != named.extension() => {
+            return Err(usage("--format does not match the extension of --out"));
+        }
+        (Some(format), _) => format,
+        (None, Some(named)) => {
+            configured.filter(|format| format.extension() == named.extension()).unwrap_or(named)
+        }
+        (None, None) => configured.unwrap_or(Format::Png),
+    };
+    let mut views = Vec::new();
+    for &width in &widths {
+        for &scheme in &schemes {
+            let dpr = dpr.unwrap_or(if width < 600 { 2.0 } else { 1.0 });
+            views.push(View { width, height, dpr, mobile, dark: scheme == Scheme::Dark });
+        }
+    }
     let url = target_url(&args.target)?;
-    let paths = output_paths(ctx, args.out.as_deref(), &url, &views)?;
+    let paths = output_paths(ctx, args.out.as_deref(), &url, &views, schemes.len() > 1, format)?;
     Ok(Plan {
         url,
         views,
-        full: args.full,
+        full: args.full || pick!(full).unwrap_or(false),
         selector: args.selector,
-        settle: Duration::from_millis(args.settle),
+        wait_for: args.wait_for,
+        settle: Duration::from_millis(args.settle.or(pick!(settle)).unwrap_or(400)),
+        format,
         timeout: Duration::from_secs(args.timeout),
-        init_scripts: consent_script(ctx).into_iter().collect(),
+        init_scripts: consent_script(ctx, shot).into_iter().collect(),
         paths,
     })
 }
 
 /// The script that records cookie consent before the page loads, so no banner covers it:
-/// `<project>:consent` = `essential`.
-fn consent_script(ctx: &Ctx) -> Option<String> {
-    let key = format!("{}:consent", ctx.project.as_ref()?.name);
-    let key = serde_json::to_string(&key).ok()?;
-    Some(format!("try {{ localStorage.setItem({key}, \"essential\"); }} catch {{}}"))
+/// `<project>:consent` = `essential` unless kit.toml says otherwise.
+fn consent_script(ctx: &Ctx, shot: &ShotConfig) -> Option<String> {
+    let (key, value) = match &shot.consent {
+        Some(ConsentSetting::Enabled(false)) => return None,
+        Some(ConsentSetting::Item { key, value }) => (key.clone(), value.clone()),
+        Some(ConsentSetting::Enabled(true)) | None => {
+            (format!("{}:consent", ctx.project.as_ref()?.name), "essential".to_owned())
+        }
+    };
+    let (key, value) = (serde_json::to_string(&key).ok()?, serde_json::to_string(&value).ok()?);
+    Some(format!("try {{ localStorage.setItem({key}, {value}); }} catch {{}}"))
 }
 
 /// A URL as given, `localhost:4321/…` with http:// added, or an existing file as a file:// URL.
@@ -144,29 +293,41 @@ fn target_url(target: &str) -> Result<String> {
     Err(usage(format!("{target}: not a URL or an existing file")))
 }
 
-/// Whether `--out` names a PNG file rather than a directory.
-fn names_file(out: &Path) -> Result<bool> {
+/// The format a file name in `--out` asks for; `None` when `--out` names a directory.
+fn named_format(out: &Path) -> Result<Option<Format>> {
     let extension = out.extension().and_then(|extension| extension.to_str());
     match extension.map(str::to_ascii_lowercase).as_deref() {
-        Some("png") => Ok(true),
-        Some("jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "tif" | "tiff") => {
-            Err(usage(format!("--out {}: kit shot writes .png", out.display())))
+        Some("png") => Ok(Some(Format::Png)),
+        Some("jpg" | "jpeg") => Ok(Some(Format::Jpeg(80))),
+        Some("webp" | "gif" | "avif" | "bmp" | "tif" | "tiff") => {
+            Err(usage(format!("--out {}: kit shot writes .png or .jpg", out.display())))
         }
-        _ => Ok(false),
+        _ => Ok(None),
     }
 }
 
-/// One path per view. `--out` with a `.png` name names the file, and several views add
-/// `-WIDTH` before the extension; any other `--out` is a directory.
-fn output_paths(ctx: &Ctx, out: Option<&Path>, url: &str, views: &[View]) -> Result<Vec<PathBuf>> {
-    let (dir, stem, exact) = match out {
-        Some(out) if names_file(out)? => {
+/// One path per view. `--out` with an image extension names the file, and several views add
+/// `-WIDTH` and the scheme before the extension; any other `--out` is a directory.
+fn output_paths(
+    ctx: &Ctx,
+    out: Option<&Path>,
+    url: &str,
+    views: &[View],
+    several_schemes: bool,
+    format: Format,
+) -> Result<Vec<PathBuf>> {
+    let (dir, stem, extension, exact) = match out {
+        Some(out) if named_format(out)?.is_some() => {
             let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let extension = out.extension().unwrap_or_default().to_string_lossy().into_owned();
             let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty());
-            (dir.unwrap_or(Path::new(".")).to_path_buf(), stem, views.len() == 1)
+            (dir.unwrap_or(Path::new(".")).to_path_buf(), stem, extension, views.len() == 1)
         }
-        Some(out) => (out.to_path_buf(), url_stem(url), false),
-        None => (default_out(ctx.project.as_ref(), "shot")?, url_stem(url), false),
+        Some(out) => (out.to_path_buf(), url_stem(url), format.extension().into(), false),
+        None => {
+            let dir = default_out(ctx.project.as_ref(), "shot")?;
+            (dir, url_stem(url), format.extension().into(), false)
+        }
     };
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let dir = absolute(&std::env::current_dir()?.join(dir));
@@ -174,7 +335,14 @@ fn output_paths(ctx: &Ctx, out: Option<&Path>, url: &str, views: &[View]) -> Res
         let name = out.and_then(Path::file_name).unwrap_or_default();
         return Ok(vec![dir.join(name)]);
     }
-    let paths = views.iter().map(|view| dir.join(format!("{stem}-{}.png", view.width)));
+    let paths = views.iter().map(|view| {
+        let scheme = match (view.dark, several_schemes) {
+            (true, _) => "-dark",
+            (false, true) => "-light",
+            (false, false) => "",
+        };
+        dir.join(format!("{stem}-{}{scheme}.{extension}", view.width))
+    });
     let paths: Vec<PathBuf> = paths.collect();
     if paths.iter().collect::<HashSet<_>>().len() < paths.len() {
         return Err(usage("the same width is listed twice"));
@@ -323,6 +491,9 @@ async fn attempt_capture(
     if location.starts_with("chrome-error:") {
         return Err(Stop::Failed(anyhow!("{} did not load", plan.url)));
     }
+    if let Some(selector) = &plan.wait_for {
+        wait_visible(page, selector, deadline).await?;
+    }
     // A font request that never ends holds fonts.ready; the capture goes on with a warning.
     let fonts = evaluate(page, "document.fonts.ready.then(() => true)".into());
     let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
@@ -408,8 +579,13 @@ async fn screenshot(page: &chromiumoxide::Page, plan: &Plan, view: View) -> Resu
         };
         (clip, true)
     };
+    let (format, quality) = match plan.format {
+        Format::Png => (CaptureScreenshotFormat::Png, None),
+        Format::Jpeg(quality) => (CaptureScreenshotFormat::Jpeg, Some(i64::from(quality))),
+    };
     let params = CaptureScreenshotParams {
-        format: Some(CaptureScreenshotFormat::Png),
+        format: Some(format),
+        quality,
         clip: Some(clip),
         capture_beyond_viewport: Some(!fits),
         ..Default::default()
@@ -437,6 +613,31 @@ fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
     let (left, top) = ((x + 1e-3).floor(), (y + 1e-3).floor());
     let (right, bottom) = ((x + width - 1e-3).ceil(), (y + height - 1e-3).ceil());
     Viewport { x: left, y: top, width: right - left, height: bottom - top, scale: 1.0 }
+}
+
+/// Waits until an element that matches `selector` is visible, as Playwright's `visible` state:
+/// a box that is not empty and no `visibility: hidden`.
+async fn wait_visible(
+    page: &chromiumoxide::Page,
+    selector: &str,
+    deadline: Instant,
+) -> Result<(), Stop> {
+    let script = format!(
+        "(() => {{
+  const element = document.querySelector({});
+  if (!element) return false;
+  const box = element.getBoundingClientRect();
+  return getComputedStyle(element).visibility !== 'hidden' && box.width > 0 && box.height > 0;
+}})()",
+        serde_json::to_string(selector).unwrap_or_default()
+    );
+    while !evaluate::<bool>(page, script.clone()).await? {
+        if Instant::now() >= deadline {
+            return Err(Stop::Failed(anyhow!("{selector} did not become visible")));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
 }
 
 /// Evaluates an expression in the page's current document and returns its value.

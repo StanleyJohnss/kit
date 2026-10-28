@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, ScreenOrientation, ScreenOrientationType, SetDeviceMetricsOverrideParams,
-    SetEmulatedMediaParams, SetFocusEmulationEnabledParams,
+    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetTouchEmulationEnabledParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, FontFamilies, SetFontFamiliesParams,
@@ -102,6 +102,9 @@ pub struct View {
     pub width: u32,
     pub height: u32,
     pub dpr: f64,
+    /// isMobile and touch, as in Playwright's `isMobile` and `hasTouch`.
+    pub mobile: bool,
+    pub dark: bool,
 }
 
 pub struct Browser {
@@ -269,16 +272,24 @@ impl Tab {
         let page = &self.page;
         page.execute(SetFocusEmulationEnabledParams::new(true)).await?;
         let mut metrics =
-            SetDeviceMetricsOverrideParams::new(view.width, view.height, view.dpr, false);
+            SetDeviceMetricsOverrideParams::new(view.width, view.height, view.dpr, view.mobile);
         metrics.screen_width = Some(view.width.into());
         metrics.screen_height = Some(view.height.into());
-        // What Playwright sets for a desktop viewport.
-        metrics.screen_orientation =
-            Some(ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 0));
+        // The orientations Playwright sets.
+        let orientation = match (view.mobile, view.width > view.height) {
+            (true, true) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 90),
+            (true, false) => ScreenOrientation::new(ScreenOrientationType::PortraitPrimary, 0),
+            (false, _) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 0),
+        };
+        metrics.screen_orientation = Some(orientation);
         page.execute(metrics).await?;
+        if view.mobile {
+            page.execute(SetTouchEmulationEnabledParams::new(true)).await?;
+        }
         page.execute(SetFontFamiliesParams::new(font_families())).await?;
+        let scheme = if view.dark { "dark" } else { "light" };
         let features = [
-            ("prefers-color-scheme", "light"),
+            ("prefers-color-scheme", scheme),
             ("prefers-reduced-motion", "no-preference"),
             ("forced-colors", "none"),
             ("prefers-contrast", "no-preference"),

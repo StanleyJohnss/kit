@@ -32,7 +32,7 @@ struct Cli {
 enum Command {
     /// Show the browser, ffmpeg, tea and git kit finds, the project and the output directory.
     Doctor,
-    /// Screenshot a URL or a local HTML file at one or more widths.
+    /// Screenshot a URL or a local HTML file at one or more widths and color schemes.
     Shot(shot::Args),
 }
 

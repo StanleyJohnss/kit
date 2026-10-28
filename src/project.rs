@@ -11,12 +11,16 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::shot::ShotConfig;
+
 /// Settings from `kit.toml`; every key is optional, and a misspelled one is an error.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The project name; by default the directory of the main worktree.
     pub name: Option<String>,
+    #[serde(default)]
+    pub shot: ShotConfig,
 }
 
 pub struct Project {
