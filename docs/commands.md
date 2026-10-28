@@ -15,6 +15,13 @@ come from the transcript study described there.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
   exit 2. Keys:
   - `name`: the project name, for the consent key among others.
+- Commands that start a browser take one of the machine's browser slots, a flock on
+  `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
+  slots, by default half the cores and at least 2. A command that waits for a slot says so on
+  stderr and gives up after its `--timeout`.
+- Chromium gets the proxy from the proxy variables without a user name and password, which it
+  cannot use. On Ctrl-C, SIGTERM or SIGHUP kit closes Chromium, removes its profile and exits
+  with 128 + the signal.
 
 ## kit doctor
 
@@ -25,32 +32,60 @@ line with what to install, and the command exits with 3.
 
 ## kit shot — screenshots
 
-The base is `~/dev/appdock/scripts/shot.mjs`; the vaultly copy differs only in the consent key.
-It already has:
+`kit shot TARGET [flags]` takes one screenshot per width and prints one line per file: path,
+width×height in pixels, size and warnings; `--json` prints an array of `path`, `width`,
+`height`, `bytes` and `warnings`. It replaces `~/dev/appdock/scripts/shot.mjs` (the vaultly
+copy differs only in the consent key) and starts Chromium with the switches, emulation and
+full-page sizing of Playwright 1.64, so with the same settings its captures match the script's.
 
-- the call `<url> <out.png> [--width 1440] [--height 900] [--full] [--selector css]`;
-- DPR 2 when the width is under 600;
-- waiting for `networkidle`, then `document.fonts.ready` and ~400 ms;
-- cookie consent through `localStorage` (`<project>:consent` = `essential`) set before the page
-  loads, so the cookie banner stays hidden;
-- up to three attempts when the dev server reloads the page;
-- `pageerror` and console errors collected, a warning on horizontal overflow.
+The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file, opened as
+`file://` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
+proxy).
 
-Added, for the reasons it was forked (frequencies over ~480 scratch scripts):
+Flags, with what agents used in ~480 scratch scripts:
 
-- `--width 1440,390` as a list and `--preset` from `kit.toml`. The most common widths are 1440,
-  390, 1024 and 360.
-- `--scheme light,dark` (31 scripts), `--mobile` with isMobile and touch (47), `--dpr`.
-- `--clip x,y,w,h` (29) and `--all` for every match of the selector (agents iterated over the
-  `[role=img]` mockups).
+- `--width 1440,390`: viewport widths, 1440 by default. The most common widths are 1440, 390,
+  1024 and 360. `--height` is 900 by default.
+- `--dpr N`: by default 2 for widths under 600, else 1.
+- `--full` captures the whole page, `--selector CSS` the first element that matches.
+- `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
+  and 1500 ms most often).
+- `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
+  idle.
+- `--out`: a `.png` path names the file, and with several widths kit adds `-WIDTH` before the
+  extension. Any other `--out` is a directory; without `--out` it is `shot/` in the output
+  directory. Files in a directory are named after the URL's path and the width: `/` at 1440 is
+  `index-1440.png`, `/docs/intro/` is `docs-intro-1440.png`, and a local `my report.v2.html` is
+  `my-report-v2-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
+  the name before the width is cut to 60 characters.
+
+Each capture:
+
+1. opens the target in a fresh browser context; cookie consent (`<project>:consent` =
+   `essential`) is in `localStorage` before the page's scripts run, so the cookie banner stays
+   hidden;
+2. waits for network idle: no requests for 500 ms in the document now shown;
+3. waits for `document.fonts.ready` and `--settle`, hides the text caret and takes the
+   screenshot;
+4. starts over, up to three times, when the dev server reloads the page in between.
+
+The warnings on a file's line are page errors, console errors, horizontal overflow, a network
+still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
+page with no document by the timeout and a `--selector` with no match or no size are errors:
+kit lists the captures already taken and exits with 1.
+
+Next, in separate PRs:
+
+- `--scheme light,dark` (31 scripts), `--mobile` with isMobile and touch (47), `--wait-for SEL`,
+  `--format png|jpeg[:q]` (polyshop shoots its screens in JPEG q66–70,
+  `~/dev/polyshop/design/qa/*.mjs`), and `--preset` with defaults from `[shot]` in
+  `kit.toml`.
+- `--clip x,y,w,h` (29 scripts) and `--all` for every match of the selector (agents iterated
+  over the `[role=img]` mockups).
 - `--hide SEL`, `--unstick` for a sticky header, `--freeze` and `--at MS` to freeze animations
   at a chosen moment.
-- `--wait-for SEL` and `--settle MS` (by hand, agents waited 300 and 1500 ms most often).
 - `--steps FILE` for clicks and typing step by step. The example is the Mini App scenario below.
-- `--format png|jpeg[:q]`: polyshop shoots its screens in JPEG q66–70
-  (`~/dev/polyshop/design/qa/*.mjs`).
-- The target is a URL, a local HTML file (`file://`, 29 scripts: logos and mockups with Google
-  fonts through the proxy) or `--serve`, which starts the project through `kit dev`.
+- `--serve`, which starts the project through `kit dev`.
 - `--slice H`: slice a long capture right away, like `kit img slice`.
 
 The Mini App scenario (box review session, the scratch `shoot.mjs` of job `6e09b2d3`): a

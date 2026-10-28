@@ -2,10 +2,13 @@
 //! the directories kit writes to.
 
 use std::env;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 /// Settings from `kit.toml`; every key is optional, and a misspelled one is an error.
@@ -154,16 +157,75 @@ pub fn state_dir() -> Result<PathBuf> {
     }
 }
 
-/// Where results go without `--out`, and why: the job's scratch directory, the project's
-/// ignored `runtime/kit/`, or the system temporary directory. Never a path under git.
-pub fn out_base(project: Option<&Project>) -> (PathBuf, &'static str) {
+/// Why results go where they go without `--out`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum OutBase {
+    Job,
+    Runtime,
+    Temp,
+}
+
+impl OutBase {
+    pub fn reason(self) -> &'static str {
+        match self {
+            OutBase::Job => "CLAUDE_JOB_DIR",
+            OutBase::Runtime => "runtime/ is ignored",
+            OutBase::Temp => "temporary directory",
+        }
+    }
+}
+
+/// Where results go without `--out`: the job's scratch directory, the project's ignored
+/// `runtime/kit/`, or the system temporary directory. Never a path under git.
+pub fn out_base(project: Option<&Project>) -> (PathBuf, OutBase) {
     if let Some(job) = env::var_os("CLAUDE_JOB_DIR").filter(|dir| !dir.is_empty()) {
-        return (PathBuf::from(job).join("tmp/kit"), "CLAUDE_JOB_DIR");
+        return (PathBuf::from(job).join("tmp/kit"), OutBase::Job);
     }
     if let Some(project) = project.filter(|project| project.runtime_ignored()) {
-        return (project.root.join("runtime/kit"), "runtime/ is ignored");
+        return (project.root.join("runtime/kit"), OutBase::Runtime);
     }
+    (temp_base(), OutBase::Temp)
+}
+
+fn temp_base() -> PathBuf {
+    env::temp_dir().join(format!("kit-{}", uid()))
+}
+
+/// kit's directory in the system temporary directory, created for this user alone.
+pub fn private_temp() -> Result<PathBuf> {
+    let dir = temp_base();
+    private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// The directory for `command`'s results without `--out`, created if missing.
+pub fn default_out(project: Option<&Project>, command: &str) -> Result<PathBuf> {
+    let (base, kind) = out_base(project);
+    if kind == OutBase::Temp {
+        private_dir(&base)?;
+    }
+    let dir = base.join(command);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Creates `dir` for this user alone, or accepts an existing one only when it is a real
+/// directory of this user that nobody else can write: in a shared temporary directory anyone
+/// can create the name first.
+fn private_dir(dir: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
+    }
+    let meta = fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+    if !meta.is_dir() || meta.uid() != uid() || meta.mode() & 0o022 != 0 {
+        bail!("{} is not a private directory of this user: remove it or pass --out", dir.display());
+    }
+    Ok(())
+}
+
+fn uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    (env::temp_dir().join(format!("kit-{uid}")), "temporary directory")
+    unsafe { libc::geteuid() }
 }

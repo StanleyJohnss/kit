@@ -1,6 +1,7 @@
 //! Exit codes and printing shared by the commands.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -51,4 +52,51 @@ pub fn exit(result: anyhow::Result<()>) -> ExitCode {
 pub fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+/// A file a command wrote.
+#[derive(Serialize)]
+pub struct FileResult {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+/// One line per file: path, width×height, size and warnings; or a JSON array with `--json`.
+pub fn print_files(json: bool, files: &[FileResult]) -> anyhow::Result<()> {
+    if json {
+        return print_json(&files);
+    }
+    for file in files {
+        let mut line =
+            format!("{} {}x{} {}", file.path.display(), file.width, file.height, size(file.bytes));
+        if !file.warnings.is_empty() {
+            let warnings: Vec<String> =
+                file.warnings.iter().map(|warning| short(warning)).collect();
+            line.push_str("  ");
+            line.push_str(&warnings.join("; "));
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
+pub fn size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.0} KB", bytes as f64 / KB),
+        _ => format!("{:.1} MB", bytes as f64 / KB / KB),
+    }
+}
+
+/// A warning cut to its first line and 200 characters, for the one-line output.
+fn short(warning: &str) -> String {
+    let line = warning.lines().next().unwrap_or_default();
+    match line.char_indices().nth(200) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
 }

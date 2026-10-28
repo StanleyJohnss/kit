@@ -62,7 +62,8 @@ pub fn run(ctx: &Ctx) -> Result<()> {
             .collect();
         probes.into_iter().map(|probe| probe.join().expect("a version probe panicked")).collect()
     });
-    let (out, out_reason) = out_base(ctx.project.as_ref());
+    let (out, out_kind) = out_base(ctx.project.as_ref());
+    let out_reason = out_kind.reason();
     let state = state_dir().map_err(|error| error.to_string());
     let proxy = tools::proxy();
     let report = Report {
