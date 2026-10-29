@@ -152,9 +152,41 @@ After step 1:
 
 ## Adoption check
 
-Two weeks after step 1, count the `kit` calls across the Claude Code and Codex transcripts with
-`kit sessions cmds`, and compare them with the newly written `shot*.mjs`, `split*.py`, `crop*`,
-`measure*` and similar scripts that `kit sessions scripts` counts.
+The baseline counts kit's use and the manual work it replaces over 2026-10-15 to 2026-10-29,
+taken on 2026-10-29 before the global rules, the kit skill and the projects' `kit.toml` sent
+agents to kit. It leaves out the toolkit project, whose own development was nearly all of kit's
+use then (864 of box's 889 kit calls).
+
+Repeat it on 2026-11-12 or later on the Mac and on box, with `--since 14d`:
+
+- a `kit sessions cmds --match REGEX --since 14d --json` row is the sum of `count` over the
+  `days` whose `project` is not `toolkit`;
+- a script row is the `files` of the names in `kit sessions scripts --since 14d --json` that
+  have a word (split at `-`, `_` and `.`) of the group, minus the same for `--project toolkit`.
+
+Rows as `REGEX` or script group: Mac, box.
+
+- kit, every command, `(^|/)kit [a-z]`: 5, 24.
+- `(^|/)kit (shot|probe|img|gallery)( |$)`: 5, 16.
+- `(^|/)kit (pr|issue|task)( |$)`: 0, 8.
+- `(^|/)kit (dev|wait|test)( |$)`, `(^|/)kit (film|render|site)( |$)`, `(^|/)kit (ssh|deploy)( |$)`,
+  `(^|/)kit replace( |$)` and `(^|/)kit sessions( |$)`: 0 each on both machines.
+- `^tea api`: 637, 3,158.
+- `^tea (pulls|pr|issues|issue|comment)`: 137, 277.
+- `^git worktree (add|remove)`: 234, 597.
+- `^(sed -i|perl -[a-z]*i)`: 352, 2,156.
+- `^sleep`: 169, 937.
+- `^pkill`: 32, 137.
+- `^ssh `: 2,990, 1,291 (the Mac's includes its sessions on box).
+- `^(ffmpeg|ffprobe) `: 61, 212.
+- `^(convert|magick|sips) `: 38, 1,026.
+- Visual scratch scripts (shot, shots, screenshot, capture, probe, measure, overflow, split,
+  crop, slice, zoom, sheet, grid, compare, diff, cmp): 29, 563.
+- Gitea scratch scripts (pr, pull, issue, issues, merge, tea, gitea, comment, body): 4, 119.
+- Edit scratch scripts (edit, replace, patch, rewrite): 27, 414.
+
+kit's rows should grow and the manual rows shrink. Box has about four times the Mac's shell
+calls (109,603 against 27,200 in the window), so compare each machine with itself.
 
 ## Process
 
