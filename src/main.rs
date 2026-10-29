@@ -1,5 +1,6 @@
 mod browser;
 mod doctor;
+mod film;
 mod gallery;
 mod gitea;
 mod img;
@@ -54,6 +55,9 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
+    /// Video from an HTML scene: render it to MP4 or take stills.
+    #[command(subcommand)]
+    Film(film::Command),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -72,6 +76,7 @@ fn main() -> ExitCode {
         Command::Gallery(args) => gallery::run(&ctx, args),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
+        Command::Film(command) => film::run(&ctx, command),
     });
     output::exit(result)
 }

@@ -351,37 +351,77 @@ Sources:
 
 ## kit film — video from an HTML scene
 
-The scene contract stays as it is:
+The scene contract of the four project renderers stays:
 
-- `window.renderFrame(t)` draws a frame as a pure function of time, next to `assetsReady` and
+- `window.renderFrame(t)` draws the frame at `t` seconds as a pure function of time, and may
+  return a promise; `window.assetsReady` is a promise kit awaits once; the frame is the box of
   `#stage`;
-- `film.json` sets the size, the length, the music segment and the tempo;
-- `window.CUES` and `sfx.json` set the sounds.
+- `film.json` next to the scene sets `width`, `height`, `duration`, `fps` (30 by default) and
+  `scale` (1), and reaches the scene as `window.FILM` before its own scripts run;
+- `window.CUES` and `sfx.json` set the sounds (not used yet).
 
-The pipeline shared by the four copies:
+`FILM` is film.json with the flags applied: `--no-captions` sets `FILM.captions = false`,
+`--param KEY=VALUE` sets a dotted path such as `music.bpm=148` (the value is JSON when it parses,
+else text), `--fps` sets `FILM.fps`. A scene without film.json gets its size and length from
+`--param width=1920 --param height=1080 --param duration=30`. `--scale` draws at that device
+pixel ratio. A missing scene, a film.json that is not an object and a film without width,
+height or duration exit with 2.
 
-- **Frames.** An element screenshot in JPEG q95 at 30 fps goes through image2pipe to libx264
-  with `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -movflags +faststart`.
-- **Sound.** AAC 192k, 48 kHz. The music is cut so that `trackDrop` falls on the film's drop.
-  Sounds are laid on with `adelay` and `amix normalize=0`, then `loudnorm I=-14 TP=-1.5` and
-  `alimiter 0.84`.
-- **Captions** are the scene's DOM; `--no-captions` sets `FILM.captions=false`.
+**`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--scale S] [--param K=V]
+[--no-captions]`**, where FILM is the film's directory (with `scene.html`) or a scene's HTML
+file, renders the film without sound:
 
-Subcommands:
+```
+$ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 1920x1080 1.2 MB
+```
 
-- `render --out --fps --crf --scale --jobs N --music F|--no-music --no-captions --param k=v`.
-  `--jobs N` renders in several tabs with a frame reordering window, as polyshop does.
-- `stills t1,t2|--every s [--sheet]`, the most common case: 283 of 551 render runs in
-  polyshop.
-- `sound [--measure]`.
+- for each frame `i` of `round(duration × fps)` it calls `renderFrame(i / fps)`, waits for the
+  images still loading and takes a JPEG q95 screenshot of `#stage`;
+- the frames go through a pipe to `ffmpeg -f image2pipe -c:v mjpeg -i -` and libx264 with
+  `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -fps_mode cfr -movflags +faststart`;
+  with `--scale` other than 1, `scale=W:H:flags=lanczos` brings the video back to the film's
+  size. There is no glob in `-i`, no `-vsync` and no `drawtext`;
+- the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
+  succeeds, so a failed or interrupted render leaves the old MP4; ffmpeg runs in its own
+  process group and is killed with it;
+- the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
+  directory; `--out` must end in `.mp4`. Every 300 frames kit prints the progress to stderr;
+- missing ffmpeg exits with 3 before the browser starts, an odd width or height with 2. The
+  page's errors are printed as warnings after the file.
+
+**`kit film stills FILM --at T1,T2… | --every S [--sheet] [--out DIR]`** takes the same scene
+flags and saves PNG frames, `still-T.png` with T to two decimals, in `film/NAME/` of kit's
+output directory or in `--out DIR`. `--every S` takes a frame every S seconds from 0 to the end.
+`--sheet` also lays them out on `sheet.png`, each under its time, through `kit img sheet`'s
+code, scaled to at most 480 pixels wide. A call takes 200 stills at most. This was the most
+common run: 283 of 551 render runs in polyshop.
+
+```
+$ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --sheet
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-1.00.png 1920x1080 728 KB
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-4.50.png 1920x1080 476 KB
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-10.00.png 1920x1080 663 KB
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
+```
+
+Next, in separate PRs:
+
+- **`--jobs N`**: several tabs drawing frames side by side with a reordering window, as
+  polyshop does. polyshop starts a browser per job, because screenshots of pages in one
+  browser queue behind one another; this waits for the shared browser.
+- **Sound**: `--music F|--no-music` and `sound [--measure]`. AAC 192k, 48 kHz; the music is cut
+  so that `trackDrop` falls on the film's drop; the cues are laid on with `adelay` and
+  `amix normalize=0`, then `loudnorm I=-14 TP=-1.5` and `alimiter 0.84`.
 - `check --pure t,…`: the frame at time t does not change when rendered again.
 - `look MP4 --at|--every [--crop --zoom --sheet]`.
 - `probe MP4`: ffprobe, R128 loudness, black and frozen frames, freshness against the sources.
 - `web MP4 --profile 16x9|9x16|clip --poster t`: sizes 1920:1080, 1080:1920 and 720:1280, crf
   24–28, AAC 128k, the poster through `-ss t -frames:v 1 -q:v 3`.
+- Music analysis (BPM, drops).
 
-`kit` builds the ffmpeg flags itself: `-fps_mode` instead of `-vsync`, captions without
-`drawtext`, no glob in `-i`. Music analysis (BPM, drops) is not in the first version.
+polyshop and Sundial launch Chromium with `--font-render-hinting=none`; kit uses the switches
+of `kit shot`, so glyph edges may differ by a hair from their renders.
 
 Sources:
 
