@@ -83,9 +83,11 @@ remove() {
     rm -f -- "$dir.previous"
 }
 
-# Removes the lock when $1 holds it, or whoever holds it without $1.
+# Removes the lock when $1 holds it, or whoever holds it without $1; else answers `run
+# not-ours`.
 unlock() {
     if [ $# -gt 0 ] && [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$1" ]; then
+        echo "run not-ours"
         echo "kit: $base/deploy.lock is no longer this deploy's; left as it is" >&2
         return 1
     fi

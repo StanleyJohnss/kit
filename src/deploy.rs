@@ -1181,6 +1181,7 @@ impl Remote<'_> {
                     anyhow!("{error:#}; the lock may stay after a second signal: {UNLOCK}")
                 });
             }
+            // A lock the host answered is not this deploy's is no lock this deploy left.
             if let Err(unlocking) = self.unlock(Some(owner)) {
                 return checked.map_err(|error| {
                     anyhow!("{error:#}; the lock may stay: {unlocking:#}; {UNLOCK}")
@@ -1206,21 +1207,34 @@ impl Remote<'_> {
     fn let_go(&self, owner: &str, outcome: &mut Outcome) {
         if self.hurried() {
             outcome.fail("the lock stays after a second signal: run kit deploy unlock".to_owned());
-        } else if let Err(error) = self.unlock(Some(owner)) {
-            // A second signal stops the unlock under way.
-            let stays = if self.hurried() {
-                format!("; the lock may stay: {UNLOCK}")
-            } else {
-                String::new()
-            };
-            outcome.fail(format!("{error:#}{stays}"));
+            return;
+        }
+        match self.unlock(Some(owner)) {
+            Ok(true) => {}
+            Ok(false) => {
+                let lock = format!("{}:{}/deploy.lock", self.target.host, self.target.base);
+                outcome.fail(format!("{lock} is no longer this deploy's; left as it is"));
+            }
+            Err(error) => {
+                // A second signal stops the unlock under way.
+                let stays = if self.hurried() {
+                    format!("; the lock may stay: {UNLOCK}")
+                } else {
+                    String::new()
+                };
+                outcome.fail(format!("{error:#}{stays}"));
+            }
         }
     }
 
-    /// Removes the lock when `owner` holds it, or whoever holds it without `owner`.
-    fn unlock(&self, owner: Option<&str>) -> Result<()> {
-        let (code, _, _) = self.call("unlock", &Vec::from_iter(owner), None, 2, Some(CALL))?;
-        self.check("unlock", code)
+    /// Removes the lock when `owner` holds it, or whoever holds it without `owner`. False when
+    /// the host answered that the lock is not `owner`'s: there is none, or another deploy's.
+    fn unlock(&self, owner: Option<&str>) -> Result<bool> {
+        let (code, _, stdout) = self.call("unlock", &Vec::from_iter(owner), None, 2, Some(CALL))?;
+        if code == Some(1) && stdout.lines().any(|line| line == "run not-ours") {
+            return Ok(false);
+        }
+        self.check("unlock", code).map(|()| true)
     }
 
     /// Starts the transaction `id` that switches to `release`, MODE `deploy` or `rollback`.
