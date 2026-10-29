@@ -2,7 +2,6 @@
 //! around it. tea keeps the token; kit never reads or prints it.
 
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -13,7 +12,7 @@ use serde_json::Value;
 
 use crate::Ctx;
 use crate::output::{missing, usage};
-use crate::{process, tools};
+use crate::tools;
 
 /// The Gitea repository of the project's origin.
 pub struct Repo {
@@ -91,7 +90,6 @@ impl Repo {
             .stdin(if body.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
             .spawn()
             .context("starting tea")?;
         // Threads write and read the pipes, so a large body or response cannot block the wait.
@@ -119,9 +117,9 @@ impl Repo {
                 break Some(exit);
             }
             if Instant::now() >= deadline {
-                // End the whole group before reaping the leader: until then its pid, which is
-                // the group id, cannot be reused by an unrelated process.
-                process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
+                // tea is one Go binary with no children, so killing its pid is enough. It stays
+                // in kit's process group, so a Ctrl-C or a kill of the group ends it too.
+                let _ = child.kill();
                 child.wait().context("running tea")?;
                 break None;
             }

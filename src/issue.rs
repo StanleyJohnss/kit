@@ -159,7 +159,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let url = commented.map(|commented| commented.url);
             let issue =
                 patch(&repo, number, json!({ "state": "closed" })).map_err(|error| match &url {
-                    Some(url) => error.context(format!("#{number} is still open; {url} stays")),
+                    Some(url) => error.context(format!(
+                        "closing #{number} failed and it may still be open (kit issue show \
+                         {number}); {url} stays"
+                    )),
                     None => error,
                 })?;
             done(&issue, "closed", url).print(ctx.json)
@@ -264,7 +267,7 @@ fn tick(body: &str, text: &str, number: u64) -> Result<(String, String)> {
     let found: Vec<usize> = (0..lines.len()).filter(|&i| item(lines[i], false)).collect();
     let index = match found.as_slice() {
         [index] => *index,
-        [] if lines.iter().any(|line| item(line, true)) => {
+        [] if lines.iter().any(|line| item(line, true) || item(&untick(line), false)) => {
             return Err(usage(format!("--tick: the {text:?} item of #{number} is already ticked")));
         }
         [] => return Err(usage(format!("--tick: #{number} has no unticked item with {text:?}"))),
@@ -283,6 +286,14 @@ fn tick(body: &str, text: &str, number: u64) -> Result<(String, String)> {
         body.push_str(if i == index { &ticked } else { original });
     }
     Ok((body, line))
+}
+
+/// A ticked item's line with its box unticked, so a TEXT that includes `[ ]` finds it.
+fn untick(line: &str) -> String {
+    match checkbox(line) {
+        Some(at) => format!("{} {}", &line[..=at], &line[at + 2..]),
+        None => line.to_owned(),
+    }
 }
 
 /// The byte offset of the `[` of a task list item's box, `[ ]`, `[x]` or `[X]`, after a `-`,

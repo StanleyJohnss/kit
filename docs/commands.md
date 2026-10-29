@@ -796,7 +796,8 @@ endpoints are in `~/.codex/docs/gitea.md`. tea keeps the token, and kit never re
 it. Without tea kit exits 3, outside git or without an origin 2. tea exits 0 on HTTP errors,
 so kit reads the status line of `tea api -i` and fails with the status and Gitea's message;
 when tea itself fails, kit prints what tea wrote. A tea call that has not finished after 60
-seconds (a proxy stall) is killed with its process group and fails the command.
+seconds (a proxy stall) is killed and fails the command. tea stays in kit's process group, so
+a Ctrl-C ends it with kit.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
 is no CI, so the evidence of checks goes into the PR body.
 
@@ -928,8 +929,9 @@ the issue endpoints too, and kit would otherwise close or rewrite the PR.
 - `close N [--comment F]` comments first, then closes; an issue that is not open exits 1. The
   close sends no `content_version`: it changes only the state, and Gitea would refuse it with
   409 after an edit made since the read, with the comment already posted. When the close fails
-  after the comment, the error names the comment's URL: the comment stays and the issue stays
-  open.
+  after the comment, the error names the comment's URL: the comment stays, and the issue may
+  still be open or, after a timeout or an unreadable answer, already closed (`kit issue show N`
+  tells).
 - `new --title T --body-file F` opens an issue.
 
 **`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new]`**
