@@ -185,17 +185,22 @@ pub struct ProxyUrl {
 
 /// Parses a proxy variable; a value without a scheme is an HTTP proxy, as in curl.
 pub fn proxy_url(value: &str) -> Option<ProxyUrl> {
-    let url = if value.contains("://") {
-        url::Url::parse(value)
-    } else {
-        url::Url::parse(&format!("http://{value}"))
+    let (scheme, rest) = value.split_once("://").unwrap_or(("http", value));
+    let parse = |rest: &str| {
+        let url = url::Url::parse(&format!("{scheme}://{rest}")).ok()?;
+        let host = url.host_str().filter(|host| !host.is_empty())?;
+        Some(ProxyUrl {
+            scheme: url.scheme().to_owned(),
+            host: url.port().map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
+            login: !url.username().is_empty() || url.password().is_some(),
+        })
     };
-    let url = url.ok()?;
-    let host = url.host_str().filter(|host| !host.is_empty())?;
-    Some(ProxyUrl {
-        scheme: url.scheme().to_owned(),
-        host: url.port().map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
-        login: !url.username().is_empty() || url.password().is_some(),
+    // A URL parser reads the login from the authority only, so an `@` in a path or a query
+    // stays there. A raw password may hold a `/` or other characters a URL refuses; then the
+    // login ends at the last `@`, since a host has none.
+    parse(rest).or_else(|| {
+        let (_, host) = rest.rsplit_once('@')?;
+        parse(host).map(|proxy| ProxyUrl { login: true, ..proxy })
     })
 }
 
