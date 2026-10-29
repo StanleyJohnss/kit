@@ -7,7 +7,6 @@ use std::io::{self, ErrorKind, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::output::{print_json, usage};
 use crate::project::{default_out, state_dir, words};
-use crate::slot;
+use crate::{process, slot};
 
 #[derive(clap::Args)]
 #[command(group = clap::ArgGroup::new("pick").required(true).args(["changed", "all", "rerun_failed"]))]
@@ -412,7 +411,8 @@ fn run_stage(stage: &Stage, root: &Path, log: &Path, timeout: Duration) -> Resul
         Err(error) => return Err(error),
     };
     let started = Instant::now();
-    let signals = Signals::catch();
+    // The stage runs in a group of its own, which the terminal's Ctrl-C does not reach.
+    let signals = process::Signals::catch();
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(&stage.command)
@@ -483,7 +483,7 @@ fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
         if exited(pid)? {
             return Ok(End::Exited);
         }
-        match SIGNAL.load(Ordering::Relaxed) {
+        match process::interrupted() {
             0 if Instant::now() >= deadline => return Ok(End::TimedOut),
             0 => thread::sleep(Duration::from_millis(50)),
             signal => return Ok(End::Signal(signal)),
@@ -512,46 +512,4 @@ fn exited(pid: libc::pid_t) -> Result<bool> {
 fn group_alive(pgid: libc::pid_t) -> bool {
     // SAFETY: kill with signal 0 only checks that the group exists.
     unsafe { libc::kill(-pgid, 0) == 0 }
-}
-
-/// The signal kit got while a stage ran, or 0.
-static SIGNAL: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn caught(signal: libc::c_int) {
-    SIGNAL.store(signal, Ordering::Relaxed);
-}
-
-/// Ctrl-C, SIGTERM and SIGHUP caught while a stage runs, so that kit ends the stage's process
-/// group, which the terminal's Ctrl-C does not reach, before it exits. Dropping it restores
-/// the previous handlers.
-struct Signals(Vec<(libc::c_int, libc::sigaction)>);
-
-impl Signals {
-    fn catch() -> Signals {
-        let signals = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-        Signals(
-            signals
-                .into_iter()
-                .map(|signal| {
-                    // SAFETY: the handler only stores into an atomic, which is signal-safe.
-                    unsafe {
-                        let mut action: libc::sigaction = std::mem::zeroed();
-                        action.sa_sigaction = caught as extern "C" fn(libc::c_int) as usize;
-                        let mut old: libc::sigaction = std::mem::zeroed();
-                        libc::sigaction(signal, &action, &mut old);
-                        (signal, old)
-                    }
-                })
-                .collect(),
-        )
-    }
-}
-
-impl Drop for Signals {
-    fn drop(&mut self) {
-        for (signal, old) in &self.0 {
-            // SAFETY: restores the action sigaction gave back.
-            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
-        }
-    }
 }

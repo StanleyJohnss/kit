@@ -156,8 +156,16 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let commented = text.map(|text| comment(&repo, number, &text)).transpose()?;
             // A state-only change needs no content_version, which would fail it after an edit
             // of the body made since the read.
-            let issue = patch(&repo, number, json!({ "state": "closed" }))?;
-            done(&issue, "closed", commented.map(|commented| commented.url)).print(ctx.json)
+            let url = commented.map(|commented| commented.url);
+            let issue =
+                patch(&repo, number, json!({ "state": "closed" })).map_err(|error| match &url {
+                    Some(url) => error.context(format!(
+                        "closing #{number} failed and it may still be open (kit issue show \
+                         {number}); {url} stays"
+                    )),
+                    None => error,
+                })?;
+            done(&issue, "closed", url).print(ctx.json)
         }
         Command::New { title, body_file } => {
             let body = read_text(&body_file)?;
@@ -245,19 +253,21 @@ fn edit(ctx: &Ctx, repo: &Repo, args: EditArgs) -> Result<()> {
     done(&issue, action, Some(detail)).print(ctx.json)
 }
 
-/// The body with the one unticked `- [ ]` item that contains `text` ticked, and that line.
+/// The body with the one unticked task list item whose line contains `text` ticked, and that
+/// line.
 fn tick(body: &str, text: &str, number: u64) -> Result<(String, String)> {
     if text.is_empty() {
         return Err(usage("--tick: TEXT is empty"));
     }
-    let item = |line: &str, mark: &str| {
-        line.trim_start().strip_prefix(mark).is_some_and(|rest| rest.contains(text))
-    };
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
-    let found: Vec<usize> = (0..lines.len()).filter(|&i| item(lines[i], "- [ ]")).collect();
+    let item = |line: &str, ticked: bool| {
+        checkbox(line).is_some_and(|at| (line.as_bytes()[at + 1] != b' ') == ticked)
+            && line.contains(text)
+    };
+    let found: Vec<usize> = (0..lines.len()).filter(|&i| item(lines[i], false)).collect();
     let index = match found.as_slice() {
         [index] => *index,
-        [] if lines.iter().any(|line| item(line, "- [x]") || item(line, "- [X]")) => {
+        [] if lines.iter().any(|line| item(line, true) || item(&untick(line), false)) => {
             return Err(usage(format!("--tick: the {text:?} item of #{number} is already ticked")));
         }
         [] => return Err(usage(format!("--tick: #{number} has no unticked item with {text:?}"))),
@@ -268,13 +278,40 @@ fn tick(body: &str, text: &str, number: u64) -> Result<(String, String)> {
             )));
         }
     };
-    let ticked = lines[index].replacen("- [ ]", "- [x]", 1);
+    let at = checkbox(lines[index]).expect("found as an item") + 1;
+    let ticked = format!("{}x{}", &lines[index][..at], &lines[index][at + 1..]);
     let line = ticked.trim().to_owned();
     let mut body = String::with_capacity(body.len());
     for (i, original) in lines.iter().enumerate() {
         body.push_str(if i == index { &ticked } else { original });
     }
     Ok((body, line))
+}
+
+/// A ticked item's line with its box unticked, so a TEXT that includes `[ ]` finds it.
+fn untick(line: &str) -> String {
+    match checkbox(line) {
+        Some(at) => format!("{} {}", &line[..=at], &line[at + 2..]),
+        None => line.to_owned(),
+    }
+}
+
+/// The byte offset of the `[` of a task list item's box, `[ ]`, `[x]` or `[X]`, after a `-`,
+/// `*` or `+` bullet or a `1.` or `1)` number, at any indent.
+fn checkbox(line: &str) -> Option<usize> {
+    let rest = line.trim_start();
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = match digits {
+        0 => rest.strip_prefix(['-', '*', '+'])?,
+        1..=9 => rest[digits..].strip_prefix(['.', ')'])?,
+        _ => return None,
+    };
+    let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    let rest = &rest[spaces..];
+    let boxed = ["[ ]", "[x]", "[X]"].iter().any(|mark| rest.starts_with(mark));
+    // GFM wants white space or the end of the line after the box.
+    let after = rest.as_bytes().get(3).is_none_or(u8::is_ascii_whitespace);
+    (spaces > 0 && boxed && after).then(|| line.len() - rest.len())
 }
 
 /// The most title words kit searches for, longest first: one search each, since Gitea matches

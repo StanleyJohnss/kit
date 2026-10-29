@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
 
@@ -22,7 +23,7 @@ pub enum Command {
     /// Print the transcript entries that hold a text, newest first.
     Grep(GrepArgs),
     /// Count shell commands by program and subcommand, with their errors and output size.
-    Cmds(CountArgs),
+    Cmds(CmdsArgs),
     /// Count the scratch scripts agents wrote, by name without digits, and the commands that ran them.
     Scripts(CountArgs),
 }
@@ -35,6 +36,16 @@ pub struct CountArgs {
     /// How many rows to print.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..))]
     limit: u64,
+}
+
+#[derive(clap::Args)]
+pub struct CmdsArgs {
+    #[command(flatten)]
+    count: CountArgs,
+    /// Count only the commands this regular expression finds, per day and project, with three
+    /// examples.
+    #[arg(long = "match", value_name = "REGEX", value_parser = pattern)]
+    matching: Option<Regex>,
 }
 
 #[derive(clap::Args)]
@@ -97,10 +108,36 @@ fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
     transcripts::sources(since.map(|secs| UNIX_EPOCH + Duration::from_secs(secs)))
 }
 
-/// A shell call's commands, or a call's output.
+/// A shell call's commands, the commands `--match` finds in one, or a call's output.
 enum Piece {
     Call { key: String, programs: Vec<(String, Option<String>)> },
+    Found { key: String, found: Found },
     Result { key: String, error: bool, bytes: usize },
+}
+
+/// The commands of a shell call that `--match` finds.
+struct Found {
+    time: String,
+    project: String,
+    session: String,
+    /// Each command's words joined by spaces, and the match in them.
+    commands: Vec<(String, Range<usize>)>,
+}
+
+#[derive(Serialize)]
+struct Day {
+    day: String,
+    project: String,
+    count: u64,
+    errors: u64,
+}
+
+#[derive(Serialize)]
+struct Example {
+    time: String,
+    project: String,
+    session: String,
+    command: String,
 }
 
 #[derive(Default, Serialize)]
@@ -113,8 +150,10 @@ struct Stats {
 }
 
 /// A call's error and output size count for every command of the call. A program is split by
-/// subcommand when at least two in three of its commands have one.
-fn cmds(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
+/// subcommand when at least two in three of its commands have one. With `--match` it counts
+/// the commands the regex finds instead, per day and project.
+fn cmds(ctx: &Ctx, args: CmdsArgs, project: Option<String>) -> Result<()> {
+    let CmdsArgs { count: args, matching } = args;
     let sources = sources(args.since)?;
     let pieces = transcripts::scan(&sources, None, |_, item| {
         if !wanted(&item, project.as_ref(), args.since) {
@@ -123,6 +162,25 @@ fn cmds(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
         match item.role {
             Role::Command if item.shell => {
                 let commands = shell::split(&item.text);
+                if let Some(regex) = &matching {
+                    let counted =
+                        commands.iter().filter(|command| shell::program(&command.words).is_some());
+                    let commands = counted.filter_map(|command| {
+                        let text = command.words.join(" ");
+                        let at = regex.find(&text)?.range();
+                        Some((text, at))
+                    });
+                    let commands = commands.collect::<Vec<_>>();
+                    return (!commands.is_empty()).then_some(Piece::Found {
+                        key: item.key,
+                        found: Found {
+                            time: item.time,
+                            project: item.project,
+                            session: item.session,
+                            commands,
+                        },
+                    });
+                }
                 let programs = commands.iter().filter_map(|command| shell::program(&command.words));
                 Some(Piece::Call { key: item.key, programs: programs.collect() })
             }
@@ -132,16 +190,22 @@ fn cmds(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
             _ => None,
         }
     });
-    let (mut calls, mut results) = (HashMap::new(), HashMap::new());
+    let (mut calls, mut results, mut found) = (HashMap::new(), HashMap::new(), HashMap::new());
     for piece in pieces {
         match piece {
             Piece::Call { key, programs } => {
                 calls.insert(key, programs);
             }
+            Piece::Found { key, found: call } => {
+                found.insert(key, call);
+            }
             Piece::Result { key, error, bytes } => {
                 results.insert(key, (error, bytes));
             }
         }
+    }
+    if matching.is_some() {
+        return matched(ctx, &found, &results, args.limit, sources.len());
     }
     let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
@@ -190,6 +254,72 @@ fn cmds(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
     }
     let more = if rest > 0 { format!("; {rest} more rows, raise --limit") } else { String::new() };
     println!("{total} commands in {} calls, {} files{more}", calls.len(), sources.len());
+    Ok(())
+}
+
+/// `cmds --match`: the commands found per day and project, newest day first, and the newest
+/// three different commands as examples. A call's error counts for every command of the call.
+fn matched(
+    ctx: &Ctx,
+    found: &HashMap<String, Found>,
+    results: &HashMap<String, (bool, usize)>,
+    rows: u64,
+    files: usize,
+) -> Result<()> {
+    let mut days: HashMap<(&str, &str), Day> = HashMap::new();
+    for (key, call) in found {
+        let error = results.get(key).is_some_and(|&(error, _)| error);
+        let day = call.time.get(..10).unwrap_or(&call.time);
+        let row = days.entry((day, &call.project)).or_insert_with(|| Day {
+            day: day.to_owned(),
+            project: call.project.clone(),
+            count: 0,
+            errors: 0,
+        });
+        let count = call.commands.len() as u64;
+        row.count += count;
+        row.errors += if error { count } else { 0 };
+    }
+    let mut days = days.into_values().collect::<Vec<_>>();
+    days.sort_by(|a, b| {
+        (&b.day, b.count).cmp(&(&a.day, a.count)).then_with(|| a.project.cmp(&b.project))
+    });
+    let total = days.iter().map(|row| row.count).sum::<u64>();
+    let mut calls = found.iter().collect::<Vec<_>>();
+    calls.sort_by(|(a_key, a), (b_key, b)| (&b.time, b_key).cmp(&(&a.time, a_key)));
+    let mut seen = HashSet::new();
+    let commands =
+        calls.iter().flat_map(|(_, call)| call.commands.iter().map(move |at| (call, at)));
+    let examples = commands.filter(|(_, (text, _))| seen.insert(text.as_str())).take(3);
+    let examples = examples.map(|(call, (text, at))| Example {
+        time: call.time.clone(),
+        project: call.project.clone(),
+        session: call.session.clone(),
+        command: fragment(text, at.clone()),
+    });
+    let examples = examples.collect::<Vec<_>>();
+    let (days, rest) = limit(days, rows);
+    if ctx.json {
+        return print_json(&json!({
+            "days": days, "examples": examples, "calls": found.len(), "total": total, "rest": rest
+        }));
+    }
+    if days.is_empty() {
+        println!("no matching commands in {files} files");
+        return Ok(());
+    }
+    println!("{:<10} {:>7} {:>7}  project", "day", "count", "errors");
+    for row in &days {
+        let errors = row.errors as f64 * 100.0 / row.count as f64;
+        println!("{} {:>7} {errors:>6.1}%  {}", row.day, row.count, row.project);
+    }
+    for example in &examples {
+        let time = example.time.get(..16).unwrap_or(&example.time).replacen('T', " ", 1);
+        let session = example.session.get(..8).unwrap_or(&example.session);
+        println!("{time} {} {session}: {}", example.project, example.command);
+    }
+    let more = if rest > 0 { format!("; {rest} more rows, raise --limit") } else { String::new() };
+    println!("{total} commands in {} calls, {files} files{more}", found.len());
     Ok(())
 }
 
@@ -488,6 +618,11 @@ fn fragment(text: &str, found: Range<usize>) -> String {
         line.push('…');
     }
     line
+}
+
+/// `--match`: a regular expression.
+fn pattern(value: &str) -> Result<Regex, String> {
+    Regex::new(value).map_err(|error| error.to_string())
 }
 
 /// `--since`: the UTC Unix time it starts at.
