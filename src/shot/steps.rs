@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::{HIDE_CARET, Plan, screenshot, write_capture};
 use crate::browser::{Browser, View};
 use crate::output::{FileResult, file_line, print_json, short, usage};
-use crate::page::{self, Load, SHOWN, Stop, Watch, evaluate};
+use crate::page::{self, KIT_SCRIPT, Load, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -600,8 +600,10 @@ struct Run<'a> {
     /// The captures written and where their lines start in `out`: with `--look` a capture's
     /// strips take its place there.
     captures: RefCell<Vec<(usize, PathBuf)>>,
-    /// When the step that runs began to change the page, once it did.
-    acted: Cell<Option<Instant>>,
+    /// Whether the step that runs changed the page yet.
+    acted: Cell<bool>,
+    /// Whether the selectors were checked, and the error of one the browser cannot parse.
+    check: &'a (Cell<bool>, RefCell<Option<anyhow::Error>>),
 }
 
 /// Runs the steps once per view and lists the captures, checks and values. A failed step stops
@@ -617,9 +619,7 @@ pub async fn run(
     // Without a file name in --out every path is in the output directory.
     let dir = plan.paths.first().and_then(|path| path.parent()).unwrap_or(Path::new("."));
     let out = RefCell::new(Vec::new());
-    if let Err(error) = check_selectors(browser, plan, steps).await {
-        return (Vec::new(), Some(error));
-    }
+    let check = (Cell::new(false), RefCell::new(None));
     let mut failures = Vec::new();
     for &view in &plan.views {
         let mut suffix = String::new();
@@ -632,9 +632,13 @@ pub async fn run(
         let name = format!("{}px{}", view.width, if view.dark { " dark" } else { "" });
         let view = Cell::new(view);
         let captures = RefCell::new(Vec::new());
-        let (out, acted) = (&out, Cell::new(None));
-        let run = Run { plan, steps, view, name: name.clone(), dir, suffix, out, captures, acted };
+        let (out, acted, check) = (&out, Cell::new(false), &check);
+        let run =
+            Run { plan, steps, view, name: name.clone(), dir, suffix, out, captures, acted, check };
         let errors = run_view(browser, &run).await;
+        if let Some(invalid) = check.1.take() {
+            return (Vec::new(), Some(invalid));
+        }
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
     let failure = match failures.len() {
@@ -645,12 +649,12 @@ pub async fn run(
     (out.into_inner(), failure)
 }
 
-/// Exits with 2 for a selector the browser cannot parse, before any step runs.
-async fn check_selectors(browser: &Browser, plan: &Plan, steps: &Steps) -> Result<()> {
+/// The error, exiting with 2, of the first selector the browser cannot parse.
+async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Error>, Stop> {
     if steps.selectors.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let list = serde_json::to_string(&steps.selectors)?;
+    let list = serde_json::to_string(&steps.selectors).unwrap_or_default();
     let script = format!(
         "(() => {{
   for (const [step, css] of {list}) {{
@@ -663,15 +667,8 @@ async fn check_selectors(browser: &Browser, plan: &Plan, steps: &Steps) -> Resul
   return '';
 }})()"
     );
-    let tab = browser.page(plan.views[0], &plan.load.setup).await?;
-    let invalid = evaluate::<String>(&tab.page, script).await;
-    tab.close(browser).await;
-    match invalid {
-        Ok(invalid) if invalid.is_empty() => Ok(()),
-        Ok(invalid) => Err(usage(invalid)),
-        Err(Stop::Failed(error) | Stop::Reloaded(Some(error))) => Err(error),
-        Err(Stop::Reloaded(None)) => Err(anyhow!("checking the selectors: the page went away")),
-    }
+    let invalid: String = evaluate(page, script).await?;
+    Ok((!invalid.is_empty()).then(|| usage(invalid)))
 }
 
 /// Runs every stage in one tab and returns the failed steps, followed by the reload or other
@@ -687,6 +684,13 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
     let setup = &run.plan.load.setup;
     let view = run.view.get();
     let result = page::retry(browser, view, setup, deadline, async |tab| {
+        // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
+        if !run.check.0.replace(true)
+            && let Some(invalid) = check_selectors(&tab.page, run.steps).await?
+        {
+            *run.check.1.borrow_mut() = Some(invalid);
+            return Ok(());
+        }
         run.view.set(view);
         run.forget(start);
         failures.borrow_mut().clear();
@@ -731,28 +735,8 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
     failures
 }
 
-/// The step that last acted on the page, and when it began and ended.
-struct Acted<'a> {
-    start: Instant,
-    end: Instant,
-    step: &'a Step,
-}
-
-impl Acted<'_> {
-    /// Whether the pending navigation is this step's: it started while the step acted or at
-    /// once after, while requests sent since the step began, up to `until`, were in flight or
-    /// had just ended, or in the 5 seconds after the step and to another page than a reload.
-    fn owns(&self, watch: &Watch, until: Option<Instant>) -> bool {
-        let Some(started) = watch.pending() else { return false };
-        started >= self.start
-            && (started <= self.end + Duration::from_millis(100)
-                || watch.busy(self.start, until, started)
-                || (!watch.reloading() && started <= self.end + Duration::from_secs(5)))
-    }
-}
-
-/// Why a view started over when the page navigated on its own.
-const RELOADED: &str = "the page navigated with no step acting, as a dev server reload does";
+/// Why a view started over when the dev server reloaded the page.
+const RELOADED: &str = "the dev server reloaded the page";
 
 impl Run<'_> {
     /// Drops the lines from `from` on and deletes the files of their captures, which show a
@@ -785,19 +769,18 @@ impl Run<'_> {
         self.out.borrow_mut().push(Entry::Line(line));
     }
 
-    /// Runs `on-open` and the stage's steps, following the navigations the steps start. A
-    /// failed step is the value, so that the page's warnings still reach the output.
+    /// Runs `on-open` and the stage's steps, following the page's own navigations. A failed
+    /// step is the value, so that the page's warnings still reach the output.
     async fn stage(&self, page: &Page, watch: &Watch, stage: &Stage) -> Result<Result<()>, Stop> {
         if let Err(error) = self.on_open(page, &stage.label).await? {
             return Ok(Err(error));
         }
-        let mut last: Option<Acted> = None;
+        // The step after which on-open runs again for a navigation.
+        let mut after = &stage.label;
         for step in &stage.steps {
-            let owner = last.as_ref().filter(|last| last.owns(watch, None)).map(|last| last.step);
-            if let Err(error) = self.follow(page, watch, owner).await? {
+            if let Err(error) = self.follow(page, watch, after).await? {
                 return Ok(Err(error));
             }
-            let start = Instant::now();
             let mut result = self.act(page, watch, step).await;
             if let Err(Stop::Reloaded(None)) = result {
                 // The step's document went away. The new document's events may come after the
@@ -806,17 +789,14 @@ impl Run<'_> {
                 while watch.pending().is_none() && Instant::now() < until {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                // The navigation is the step's once it acted, unless it follows the requests of
-                // the step that acted before it; that one's navigation runs the step again.
-                let Some(started) = watch.pending() else { return Err(Stop::Reloaded(None)) };
-                let before = last.as_ref().filter(|last| last.owns(watch, Some(start)));
-                let own = before.is_none_or(|last| !watch.busy(last.start, Some(start), started))
-                    && self.acted.get().is_some_and(|acted| started >= acted);
-                let owner = if own { Some(step) } else { before.map(|last| last.step) };
-                result = match self.follow(page, watch, owner).await? {
+                // A step that acted is done, a script when its own code navigated; any other
+                // runs again on the new page.
+                let script = matches!(step.action, Action::Js(_));
+                let done = self.acted.get() && (!script || watch.by_kit());
+                result = match self.follow(page, watch, &step.label).await? {
                     Err(error) => return Ok(Err(error)),
                     Ok(false) => Err(Stop::Reloaded(None)),
-                    Ok(true) if own => Ok(()),
+                    Ok(true) if done => Ok(()),
                     Ok(true) => self.act(page, watch, step).await,
                 };
             }
@@ -824,10 +804,10 @@ impl Run<'_> {
                 Err(Stop::Failed(error)) => return Ok(Err(error.context(step.label.clone()))),
                 result => result?,
             }
+            after = &step.label;
             if !step.action.acts() {
                 continue;
             }
-            last = Some(Acted { start, end: Instant::now(), step });
             // A link or a form starts its navigation at once, so the next step waits for its page.
             let until = Instant::now() + Duration::from_millis(50);
             while watch.pending().is_none() && Instant::now() < until {
@@ -835,8 +815,8 @@ impl Run<'_> {
             }
             // A move within the document brings no page to wait for, and on-open runs now.
             if matches!(step.action, Action::Navigate(_)) {
-                let result = match self.follow(page, watch, Some(step)).await? {
-                    Ok(false) => self.on_open(page, &step.label).await?,
+                let result = match self.follow(page, watch, after).await? {
+                    Ok(false) => self.on_open(page, after).await?,
                     result => result.map(drop),
                 };
                 if let Err(error) = result {
@@ -844,8 +824,7 @@ impl Run<'_> {
                 }
             }
         }
-        let owner = last.as_ref().filter(|last| last.owns(watch, None)).map(|last| last.step);
-        if let Err(error) = self.follow(page, watch, owner).await? {
+        if let Err(error) = self.follow(page, watch, after).await? {
             return Ok(Err(error));
         }
         Ok(Ok(()))
@@ -860,35 +839,30 @@ impl Run<'_> {
         }
     }
 
-    /// Follows a navigation that started since the last step: the navigation of `owner`, the
-    /// step that acted, or else a reload. kit waits until its page is ready as after an open and
-    /// runs `on-open`. Returns whether a page came.
-    async fn follow(
-        &self,
-        page: &Page,
-        watch: &Watch,
-        owner: Option<&Step>,
-    ) -> Result<Result<bool>, Stop> {
+    /// Follows a navigation that started since the step `after`: the dev server's reload
+    /// starts the view over, and for any other kit waits until the page is ready as after an
+    /// open and runs `on-open`. Returns whether a page came.
+    async fn follow(&self, page: &Page, watch: &Watch, after: &str) -> Result<Result<bool>, Stop> {
         if watch.pending().is_none() {
             return Ok(Ok(false));
         }
-        let Some(step) = owner else { return Err(Stop::Reloaded(None)) };
+        if watch.dev_reload() {
+            return Err(Stop::Reloaded(None));
+        }
         match watch.follow(page, Instant::now() + self.plan.load.timeout).await {
             Ok(true) => {}
             Ok(false) => return Ok(Ok(false)),
-            Err(Stop::Failed(error)) => return Ok(Err(error.context(step.label.clone()))),
+            Err(Stop::Failed(error)) => return Ok(Err(error.context(after.to_owned()))),
             Err(stop) => return Err(stop),
         }
-        Ok(self.on_open(page, &step.label).await?.map(|()| true))
+        Ok(self.on_open(page, after).await?.map(|()| true))
     }
 
-    /// Runs the step. `acted` says when it began to change the page, once it did.
+    /// Runs the step. `acted` says whether it changed the page yet.
     async fn act(&self, page: &Page, watch: &Watch, step: &Step) -> Result<(), Stop> {
-        let now = || self.acted.set(Some(Instant::now()));
-        self.acted.set(None);
-        // A select or a dispatch acts in the script that finds its element.
-        let inline = matches!(step.action, Action::Select(..) | Action::Dispatch(..));
-        if inline || matches!(step.action, Action::Js(_) | Action::Navigate(_)) {
+        let now = || self.acted.set(true);
+        self.acted.set(false);
+        if matches!(step.action, Action::Js(_) | Action::Navigate(_)) {
             now();
         }
         let default = if matches!(step.action, Action::Check(_)) {
@@ -939,11 +913,14 @@ impl Run<'_> {
                     "element.dispatchEvent(new Event({event}, {{ bubbles: true, cancelable: true }})); return true;"
                 );
                 let _: bool = find(page, Some(watch), target, &script, deadline).await?;
+                // The script that found the element dispatched the event.
+                now();
             }
             Action::Select(target, option) => {
                 let option = serde_json::to_string(option).unwrap_or_default();
                 let script = format!("const option = {option};\n{SELECT_OPTION}");
                 let error: String = find(page, Some(watch), target, &script, deadline).await?;
+                now();
                 if !error.is_empty() {
                     return Err(Stop::Failed(anyhow!(error)));
                 }
@@ -989,7 +966,7 @@ impl Run<'_> {
             "(async (kit) => {{\n{body}\n}})({kit}).then((value) => {{
   if (value === undefined) return null;
   try {{ return JSON.stringify(value) ?? String(value); }} catch {{ return String(value); }}
-}})"
+}})\n//# sourceURL={KIT_SCRIPT}"
         );
         evaluate(page, script).await
     }
@@ -1135,7 +1112,8 @@ async fn tick(
   if (!control) return null;
   delete window.kitTicked;
   if (!control.isConnected) return 'replaced';
-  return control instanceof HTMLInputElement ? control.checked : control.getAttribute('aria-checked') === 'true';
+  const input = control instanceof HTMLInputElement && ['checkbox', 'radio'].includes(control.type);
+  return input ? control.checked : control.getAttribute('aria-checked') === 'true';
 })()";
     let after = match evaluate(page, script.into()).await {
         Ok(serde_json::Value::Bool(after)) => after,

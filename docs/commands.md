@@ -437,21 +437,22 @@ text "Остановить шаг" showed up`, or `... is there but stayed hidde
 exists; a failed `on-open` names the open it followed, `393px, on-open after step 5 (open
 "/chat")`.
 
-A navigation is a step's when it starts while the step acts on the page (`js`, a click,
-`hover`, `fill`, `press`, `dispatch`, `select`, `check`, `uncheck`, `reload`, `back`,
-`forward`), while requests sent since the step began are in flight or up to 200 ms after they
-end (a form whose script moves on once its API answers), or in the 5 seconds after the step to
-another page than the one shown. kit waits until the new page is ready as after `open`, runs
-`on-open` and goes on with the next step. A later step that the navigation cut short runs again
-on the new page; a step that acts and is cut short by a navigation no earlier step's requests
-explain caused it and does not run again. kit waits 50 ms after a step for its navigation to
-start, so the steps that run before a later navigation starts see the page it replaces, as a
-loading state does: before a `shot` of the new page, wait for it with `wait = "CSS"` or
-`expect-url`. A navigation that brings no page, such as a `mailto:` link, changes nothing. Any
-other new document, such as a reload of the same URL that no step explains, is the dev server
-reloading the page: it starts the view over in a fresh tab, up to three times, and deletes the
-captures of the attempt it cut short; when the last attempt reloads too, the line of the reload
-follows the stages that failed before it.
+A new document that a dev server's client script started is the dev server reloading the
+page after a file changed: kit reads the scripts that started the navigation from Chromium and
+knows Vite's client (Astro's too), webpack's dev server and hot module replacement, Next.js's hot
+reloader, with webpack and Turbopack, and livereload. The reload starts the view over in a fresh
+tab, up to three times, and deletes the captures of the attempt it cut short; when the last
+attempt reloads too, the line of the reload follows the stages that failed before it.
+
+Any other navigation is the page's own: a link, a form, a script that moves on after its API
+answers or a page that reloads itself. kit waits until the new page is ready as after `open`,
+runs `on-open` and goes on with the next step. A step that the navigation cut short before it
+acted, such as a check, a `wait` or a click still waiting for its element, runs again on the new
+page; a step that already acted is done, and a `js` step is done when its own code started the
+navigation. A navigation that brings no page, such as a `mailto:` link, changes nothing. kit
+waits 50 ms after a step for its navigation to start, so the steps that run before a later
+navigation starts see the page it replaces, as a loading state does: before a `shot` of the new
+page, wait for it with `wait = "CSS"` or `expect-url`.
 
 In the example appdock's invite form moves to the code page once its API answers:
 
