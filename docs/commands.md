@@ -2173,7 +2173,7 @@ removed old release 20261027T110312Z-0c9a7e1
    host, or one below a link in the release, stops the deploy, so create `shared/.env` and the
    like on the host first. A name that exists, or an archive that fails, stops the deploy with
    the live release untouched, and the error quotes the host's side first; a release the host
-   unpacked from an archive that failed partway is removed. A path in `paths` that HEAD lacks
+   unpacked from an archive that failed partway, or while ssh dropped, is removed. A path in `paths` that HEAD lacks
    exits 2 before kit reaches the host; kit leaves globs and pathspec magic (`:!docs`) to git.
    `paths` and `publish` together exit 2, and so does a `publish` or `shared` path that is
    absolute or holds `.` or `..`.

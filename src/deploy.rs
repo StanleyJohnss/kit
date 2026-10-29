@@ -645,7 +645,16 @@ fn ship(
         return Ok(false);
     }
     // The host's error first: when the host stops reading, git archive dies of SIGPIPE.
-    remote.check("unpack", code)?;
+    if let Err(error) = remote.check("unpack", code) {
+        // ssh failed or died, perhaps after the host unpacked the whole release, which was
+        // never live.
+        if matches!(code, None | Some(255))
+            && let Err(removing) = remote.remove(&[&release])
+        {
+            bail!("{error:#}; {release} may stay in releases/: {removing:#}");
+        }
+        return Err(error);
+    }
     if !archived.success() {
         // The host may have unpacked the part git wrote before it failed.
         match remote.remove(&[&release]) {
