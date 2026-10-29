@@ -17,10 +17,7 @@ pub enum Command {
     /// Create the worktree .claude/worktrees/NAME on a new branch from origin's default branch.
     Start { name: String },
     /// After the task's PR merged, delete its branches, its worktree and runtime/NAME/.
-    Land {
-        /// [default: the current branch without the prefix]
-        name: Option<String>,
-    },
+    Land { name: String },
 }
 
 /// `[task]` in kit.toml.
@@ -44,20 +41,6 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Land { name } => {
             let repo = Repo::find(ctx)?;
             let config = &ctx.project.as_ref().context("no project")?.config.task;
-            let name = match name {
-                Some(name) => name,
-                None => {
-                    let branch = git(&repo.root, &["symbolic-ref", "--short", "-q", "HEAD"])
-                        .map_err(|_| usage("HEAD is detached: name the task"))?;
-                    let name = branch.strip_prefix(config.branch_prefix.as_str());
-                    name.map(str::to_owned).ok_or_else(|| {
-                        usage(format!(
-                            "{branch} lacks the prefix {}: name the task",
-                            config.branch_prefix
-                        ))
-                    })?
-                }
-            };
             let task = Task::new(&repo.root, config, &name)?;
             let cwd = std::env::current_dir().context("reading the current directory")?;
             let steps = land(&task, &cwd, |branch| pr::latest(&repo, branch))?;
@@ -218,14 +201,19 @@ fn land(
     lookup: impl FnOnce(&str) -> Result<Option<Landing>>,
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
-    // The main checkout is never removed, so only a linked worktree counts.
-    let worktree = worktrees(root)?
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let home = real(&root.join(".claude/worktrees").join(&task.name));
+    // The main checkout is never removed, so only linked worktrees count: the one at the task's
+    // path, even on a detached HEAD, and any with the task's branch.
+    let found: Vec<PathBuf> = worktrees(root)?
         .into_iter()
         .skip(1)
-        .find(|worktree| worktree.branch.as_deref() == Some(branch))
-        .map(|worktree| worktree.path);
-    if let Some(path) = &worktree {
-        let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        .filter(|worktree| {
+            worktree.branch.as_deref() == Some(branch) || real(&worktree.path) == home
+        })
+        .map(|worktree| worktree.path)
+        .collect();
+    for path in &found {
         if real(cwd).starts_with(real(path)) {
             return Err(usage(format!(
                 "the current directory is inside {}: run kit task land from {}",
@@ -261,16 +249,26 @@ fn land(
         Some(sha) => step("kept", remote, Some(format!("at {sha}, past the merged head"))),
     });
 
-    steps.push(match worktree {
-        None => step("skipped", format!("worktree of {branch}"), Some("none".into())),
-        Some(path) => {
-            let what = path.display().to_string();
-            match git(root, &["worktree", "remove", &what]) {
+    if found.is_empty() {
+        steps.push(step("skipped", format!("worktree of {branch}"), Some("none".into())));
+    }
+    for path in found {
+        let what = path.display().to_string();
+        // Only a HEAD the PR contains: the worktree of a later task with the same name stays.
+        let head = git(&path, &["rev-parse", "HEAD"]);
+        let in_pr =
+            |head: &str| git(root, &["merge-base", "--is-ancestor", head, &pr.head_sha]).is_ok();
+        steps.push(match head {
+            Err(error) => step("kept", what, Some(error.to_string())),
+            Ok(head) if !in_pr(&head) => {
+                step("kept", what, Some(format!("HEAD {head} is not in #{}", pr.number)))
+            }
+            Ok(_) => match git(root, &["worktree", "remove", &what]) {
                 Ok(_) => step("deleted", what, None),
                 Err(error) => step("kept", what, Some(error.to_string())),
-            }
-        }
-    });
+            },
+        });
+    }
 
     let local = format!("branch {branch}");
     let reference = format!("refs/heads/{branch}");
@@ -425,6 +423,16 @@ mod tests {
         let steps = fixture.land(true).unwrap();
         assert_eq!(Fixture::actions(&steps), ["deleted", "kept", "kept", "deleted"]);
         assert!(fixture.worktree.join("draft").exists() && !fixture.branches().0.is_empty());
+    }
+
+    #[test]
+    fn detached_worktree_with_new_work_stays() {
+        let fixture = fixture("detached", true);
+        run(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        run(&fixture.worktree, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        let steps = fixture.land(true).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["deleted", "kept", "deleted", "deleted"]);
+        assert!(fixture.worktree.exists());
     }
 
     #[test]

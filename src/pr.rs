@@ -216,10 +216,14 @@ pub struct Landing {
     pub head_sha: String,
 }
 
-/// The most recently updated PR from `branch` of this repository, in any state.
+/// The open PR from `branch` of this repository, or else the most recently updated one in any
+/// state: an open PR means the branch's latest work has not merged, however old the merged one.
 pub fn latest(repo: &Repo, branch: &str) -> Result<Option<Landing>> {
-    let pr =
-        find(repo, "all", |pr| pr.head.name == branch || pr.head.label.as_deref() == Some(branch))?;
+    let from = |pr: &Pull| pr.head.name == branch || pr.head.label.as_deref() == Some(branch);
+    let pr = match find(repo, "open", from)? {
+        Some(pr) => Some(pr),
+        None => find(repo, "all", from)?,
+    };
     Ok(pr.map(|pr| Landing {
         number: pr.number,
         merged: pr.merged,

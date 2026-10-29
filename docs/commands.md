@@ -465,9 +465,8 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 ```
 
-**`kit task land [NAME]`** cleans up after the task's PR merged. Without NAME it takes the
-current branch without the prefix. It finds the most recently updated PR from the branch in
-this repository, in any state, and
+**`kit task land NAME`** cleans up after the task's PR merged. It finds the open PR from the
+branch in this repository, or else the most recently updated one in any state, and
 
 - refuses with exit 2 when the current directory is inside the task's worktree (6 times
   removing it broke the cwd), and with exit 1, deleting nothing, when the PR is not merged;
@@ -475,8 +474,10 @@ this repository, in any state, and
 - deletes the remote branch only when `git ls-remote --heads` still shows it (13 times the
   deletion failed because the server had already deleted it), and only at the PR's merged head
   or a commit in the base;
-- removes the worktree with `git worktree remove` without `--force`, so changes and untracked
-  files keep it;
+- removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
+  too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
+  task with the same name stays; `git worktree remove` runs without `--force`, so changes and
+  untracked files keep it;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
   `origin/BASE`, so the branch of a squash merge stays;
 - removes `runtime/NAME/` when it exists and git ignores it;
