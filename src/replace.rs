@@ -4,23 +4,23 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use clap::ArgGroup;
 use memchr::memmem;
 use regex::bytes::Regex;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
-use crate::Ctx;
-use crate::img;
 use crate::output::{missing, print_json, usage};
-use crate::project::state_dir;
+use crate::{Ctx, img, slot};
 
 #[derive(clap::Args)]
 #[command(group(ArgGroup::new("from").required(true).args(["old", "old_file", "section"])))]
@@ -51,6 +51,9 @@ pub struct Args {
     /// Read the old text as a regular expression; the new text may use $1 and ${name}.
     #[arg(long)]
     regex: bool,
+    /// Seconds to wait while another kit replace runs.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
 }
 
 /// What to find and what to put in its place.
@@ -68,6 +71,7 @@ struct Target {
 
 #[derive(Serialize)]
 struct Change {
+    #[serde(serialize_with = "lossy")]
     path: PathBuf,
     #[serde(skip)]
     named: bool,
@@ -76,6 +80,14 @@ struct Change {
     text: Vec<u8>,
     #[serde(skip)]
     stamp: Stamp,
+    /// The hash of the text kit read, for a write that left the stamp as it was.
+    #[serde(skip)]
+    hash: u64,
+}
+
+/// A path for `--json`; bytes of a name that are not UTF-8 show as U+FFFD.
+fn lossy<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
 }
 
 /// What tells that a file changed after kit read it: device, inode, size and modification time.
@@ -83,6 +95,19 @@ type Stamp = (u64, u64, u64, i64, i64);
 
 fn stamp(meta: &fs::Metadata) -> Stamp {
     (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec())
+}
+
+fn hash(data: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether the file still has the stamp kit read it with and, when `content`, the same text:
+/// a same-size write within one tick of a coarse clock leaves the stamp as it was.
+fn unchanged(change: &Change, content: bool) -> bool {
+    let same = fs::metadata(&change.path).is_ok_and(|meta| stamp(&meta) == change.stamp);
+    same && (!content || read(&change.path).is_ok_and(|(data, _)| hash(&data) == change.hash))
 }
 
 #[derive(Serialize)]
@@ -96,7 +121,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let edit = Edit::from_args(&args)?;
     let targets = expand(&args.paths)?;
     // kit replace calls on this machine take turns, so two of them on one file keep both edits.
-    let _lock = lock()?;
+    let _lock = slot::replace(Duration::from_secs(args.timeout))?;
     let (changes, written, failure) = replace(&targets, &edit, args.count)?;
     // On a mismatch the named files show with their zeros, so the agent sees which one missed.
     // After a failed rename only the files already written show.
@@ -154,9 +179,10 @@ fn replace(
                 target.path.display()
             )));
         }
+        let hash = hash(&data);
         let (count, text) = edit.apply(data);
         let path = target.path.clone();
-        changes.push(Change { path, named: target.named, count, text, stamp });
+        changes.push(Change { path, named: target.named, count, text, stamp, hash });
     }
     if let Some(problem) = mismatch(&changes, edit, expected) {
         return Ok((changes, Written::None, Some(anyhow!("nothing written: {problem}"))));
@@ -172,24 +198,34 @@ fn replace(
         }
     }
     // Another program may have written a file since kit read it; its edit would be lost.
-    let changed = changes.iter().filter(|change| change.count > 0).find(|change| {
-        fs::metadata(&change.path).map(|meta| stamp(&meta)).ok() != Some(change.stamp)
-    });
-    if let Some(change) = changed {
+    let written: Vec<&Change> = changes.iter().filter(|change| change.count > 0).collect();
+    if let Some(change) = written.iter().find(|change| !unchanged(change, true)) {
         let error = anyhow!("nothing written: {} changed while kit ran", change.path.display());
         return Ok((changes, Written::None, Some(error)));
     }
-    for (index, file) in staged.into_iter().enumerate() {
-        if let Err(error) = file.commit() {
-            // A failed first rename leaves every file as it was.
-            if index == 0 {
-                return Ok((changes, Written::None, Some(error.context("nothing written"))));
-            }
-            let error = error.context("the files listed above were written, the rest were not");
-            return Ok((changes, Written::Some(index), Some(error)));
+    // The stamp is checked once more right before each rename, which takes far less time than
+    // reading every file again.
+    let mut failure = None;
+    for (index, (file, change)) in staged.into_iter().zip(&written).enumerate() {
+        let result = if unchanged(change, false) {
+            file.commit().map(drop)
+        } else {
+            Err(anyhow!("{} changed while kit ran", change.path.display()))
+        };
+        if let Err(error) = result {
+            failure = Some((index, error));
+            break;
         }
     }
-    Ok((changes, Written::All, None))
+    match failure {
+        None => Ok((changes, Written::All, None)),
+        // A failure at the first file leaves every file as it was.
+        Some((0, error)) => Ok((changes, Written::None, Some(error.context("nothing written")))),
+        Some((index, error)) => {
+            let error = error.context("the files listed above were written, the rest were not");
+            Ok((changes, Written::Some(index), Some(error)))
+        }
+    }
 }
 
 /// What breaks the all-or-nothing rule: `--count` for all files together, else at least one
@@ -438,20 +474,6 @@ fn read(path: &Path) -> Result<(Vec<u8>, Stamp)> {
     Ok((data, stamp))
 }
 
-/// The lock kit replace holds from reading the files to renaming over them.
-fn lock() -> Result<File> {
-    let dir = state_dir()?;
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join("replace.lock");
-    let file = File::options()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    file.lock().with_context(|| format!("locking {}", path.display()))?;
-    Ok(file)
-}
-
 /// Refuses a `$name` or `${name}` in the new text that names no group of `old`: the regex crate
 /// puts nothing in its place, and reads `$1_x` as the group `1_x` rather than `$1` and `_x`.
 fn check_groups(old: &Regex, new: &str) -> Result<()> {
@@ -463,20 +485,26 @@ fn check_groups(old: &Regex, new: &str) -> Result<()> {
             rest = after;
             continue;
         }
-        let (name, problem) = match rest.strip_prefix('{') {
+        // A bare `$` before a character that starts no name stays a dollar sign; an empty
+        // `${}` names the group "" and puts nothing in its place.
+        let (name, problem, bare) = match rest.strip_prefix('{') {
             Some(braced) => match braced.find('}') {
-                Some(end) => (&braced[..end], format!("${{{}}} names no group", &braced[..end])),
+                Some(end) => {
+                    let name = &braced[..end];
+                    (name, format!("${{{name}}} names no group"), false)
+                }
                 None => continue,
             },
             None => {
                 let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
                 let name = &rest[..end.unwrap_or(rest.len())];
-                (name, format!("${name} names no group (write ${{1}}x for group 1 and x)"))
+                (name, format!("${name} names no group (write ${{1}}x for group 1 and x)"), true)
             }
         };
         let known = match name.parse::<usize>() {
             Ok(index) => index < old.captures_len(),
-            Err(_) => name.is_empty() || old.capture_names().any(|group| group == Some(name)),
+            Err(_) if name.is_empty() => bare,
+            Err(_) => old.capture_names().any(|group| group == Some(name)),
         };
         if !known {
             return Err(usage(format!("--new: {problem}")));
