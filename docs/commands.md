@@ -896,7 +896,7 @@ branch in this repository, or else the most recently updated one in any state, a
 - removes `runtime/NAME/` when it exists and git ignores it; keeps it when a worktree stays
   for its HEAD (it may belong to a later task), when the current directory is inside it, or
   when it or `runtime/` is a symbolic link, and never touches `runtime/kit/`, kit's own
-  output directory, which a task named `kit` skips;
+  output directory, which a task named `kit` skips (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
   and exits 1 when something was kept:
 

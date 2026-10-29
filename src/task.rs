@@ -127,11 +127,11 @@ fn start(ctx: &Ctx, name: &str) -> Result<()> {
         let checkout = git(&path, &set).and_then(|_| git(&path, &["checkout", "-q", branch]));
         if let Err(error) = checkout {
             // Nothing is in the new worktree yet, so undoing it lets a rerun start afresh.
-            let undo = git(root, &["worktree", "remove", "--force", &path_text])
-                .and_then(|_| git(root, &["branch", "-q", "-D", branch]));
-            bail!(match undo {
+            let removed = git(root, &["worktree", "remove", "--force", &path_text]);
+            bail!(match removed.and_then(|_| git(root, &["branch", "-q", "-D", branch])) {
                 Ok(_) => format!("{error}; removed the new worktree and the branch {branch}"),
-                Err(_) => format!("{error}; the worktree stays at {path_text}"),
+                Err(_) if path.exists() => format!("{error}; the worktree stays at {path_text}"),
+                Err(_) => format!("{error}; removed the new worktree, the branch {branch} stays"),
             });
         }
     }
@@ -197,6 +197,16 @@ struct Step {
     reason: Option<String>,
 }
 
+/// Whether `a` and `b` are one directory, which their spellings do not show where the file
+/// system ignores case.
+fn same(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
 fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -> Step {
     Step { action, what: what.into(), reason }
 }
@@ -230,7 +240,8 @@ fn land(
             )));
         }
     }
-    // A base or long-lived branch is no task: landing it would delete it.
+    // Landing origin's default branch or the main checkout's would delete it. Other long-lived
+    // branches are not detected.
     let checked_out = worktrees(root)?.into_iter().next().and_then(|main| main.branch);
     if checked_out.as_deref() == Some(branch) || default_branch(root)? == branch {
         return Err(usage(format!(
@@ -326,7 +337,8 @@ fn land(
     let link = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
     steps.push(if fs::symlink_metadata(&runtime).is_err() {
         step("skipped", relative, Some("none".into()))
-    } else if task.name == "kit" {
+    } else if same(&runtime, &root.join("runtime/kit")) {
+        // By file: on macOS, which ignores case, runtime/KIT/ is runtime/kit/.
         step("skipped", relative, Some("kit's own output directory".into()))
     } else if later {
         step("kept", relative, Some("its worktree stays".into()))
@@ -503,7 +515,8 @@ mod tests {
         let root = &fixture.task.root;
         fs::create_dir_all(root.join("runtime/kit")).unwrap();
         fs::write(root.join("runtime/kit/shot.png"), "x").unwrap();
-        let task = Task { root: root.clone(), name: "kit".into(), branch: "t1".into() };
+        // "Kit": macOS ignores case, so runtime/Kit/ is runtime/kit/ there.
+        let task = Task { root: root.clone(), name: "Kit".into(), branch: "t1".into() };
         let steps = fixture.land_as(&task, true).unwrap();
         assert_eq!(Fixture::actions(&steps), ["deleted", "deleted", "deleted", "skipped"]);
         assert!(root.join("runtime/kit/shot.png").exists());
