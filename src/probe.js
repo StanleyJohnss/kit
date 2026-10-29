@@ -66,10 +66,21 @@
   };
   const texts = (element) =>
     tree(element).filter((node) => node.nodeType === Node.TEXT_NODE && /\S/.test(node.data));
-  // innerText leaves out the text a slot shows, so the text as drawn stands in when it is empty.
+  // innerText leaves out the text a slot shows. Without it the shown text as drawn stands in,
+  // with a space where it moves to the lines of another box.
   const readable = (element) => {
     const text = element.innerText ?? '';
-    return /\S/.test(text) ? text : texts(element).map((node) => node.data).join('');
+    if (/\S/.test(text)) return text;
+    let joined = '';
+    let last = null;
+    for (const node of texts(element)) {
+      const parent = boxOf(node);
+      if (!parent || !rectsOf(node).length || !shown(parent)) continue;
+      const block = blockOf(parent);
+      joined += (last !== null && block !== last ? ' ' : '') + node.data;
+      last = block;
+    }
+    return joined;
   };
   // The document and every open shadow root, for the checks that look for elements.
   const scopes = [document];
@@ -111,13 +122,16 @@
   const absolute = (style) => style.position === 'absolute' && style.display !== 'contents';
   // The containing block of an absolutely positioned box. offsetParent skips the boxes of the
   // shadow tree that a slotted box is drawn in, so those are told by their style.
+  const transforms = ['transform', 'translate', 'rotate', 'scale', 'perspective'];
   const anchors = (style) =>
     style.position !== 'static' ||
-    style.transform !== 'none' ||
-    style.perspective !== 'none' ||
+    transforms.some((property) => style[property] !== 'none') ||
+    style.transformStyle === 'preserve-3d' ||
     style.filter !== 'none' ||
+    style.backdropFilter !== 'none' ||
+    style.contentVisibility !== 'visible' ||
     /layout|paint|strict|content/.test(style.contain) ||
-    /transform|perspective|filter/.test(style.willChange);
+    /transform|translate|rotate|scale|perspective|filter/.test(style.willChange);
   const anchorOf = (element) => {
     const parent = element.offsetParent;
     for (let node = up(element); node && node !== parent; node = up(node)) {
@@ -161,13 +175,19 @@
     }
     return lines;
   };
-  // The block whose lines hold an element: inline boxes, inline blocks among them, sit on the
-  // lines of the block around them.
-  const blockOf = (element) => {
+  // The box whose lines hold an element, up to `top`: an inline box sits on the lines of the box
+  // around it, and so does an inline block that `atom` lets through.
+  const blockOf = (element, atom = () => false, top = null) => {
     let block = element;
-    while (up(block) && /^(inline|contents$)/.test(getComputedStyle(block).display)) block = up(block);
+    while (block !== top && up(block)) {
+      const display = getComputedStyle(block).display;
+      const through = display === 'contents' || display.startsWith('inline');
+      if (!through || (display.startsWith('inline-') && !atom(block))) break;
+      block = up(block);
+    }
     return block;
   };
+  const oneLine = (element) => linesOf(texts(element).flatMap((node) => rectsOf(node))).length < 2;
 
   // Overflow: the outermost boxes and runs of text past the end edge. Fixed boxes do not scroll
   // with the page, and a container that scrolls or clips sideways holds its content, except the
@@ -189,7 +209,7 @@
         if (listed || !/\S/.test(node.data)) continue;
         const line = rectsOf(node).sort((a, b) => past(b) - past(a))[0];
         if (line && past(line) > 0.5) {
-          beyond.push({ node: node.parentElement ?? element, text: snippet(node.data), rect: line });
+          beyond.push({ node: boxOf(node) ?? element, text: snippet(node.data), rect: line });
           listed = true;
         }
         continue;
@@ -214,11 +234,11 @@
   const media =
     'img:not([alt=""]), video, iframe, input, select, textarea, button, [role=img], svg[aria-label]';
   const content = ({ node, text }) =>
-    text !== undefined ||
-    (shown(node) &&
-      !within(node, '[aria-hidden=true]') &&
-      (/\S/.test(readable(node)) ||
-        tree(node).some((item) => item.nodeType === Node.ELEMENT_NODE && item.matches(media))));
+    shown(node) &&
+    !within(node, '[aria-hidden=true]') &&
+    (text !== undefined ||
+      /\S/.test(readable(node)) ||
+      tree(node).some((item) => item.nodeType === Node.ELEMENT_NODE && item.matches(media)));
   const culprits = (overflow > 0 ? beyond : beyond.filter(content))
     .map(({ node, text, rect }) => ({
       element: name(node),
@@ -258,29 +278,35 @@
     return found;
   };
   // A box moves when an animation of its place runs, as a ticker's does, or when it is a
-  // transformed track of items side by side, as a carousel's is.
+  // transformed track of items side by side that holds more than the container shows, as a
+  // carousel's does: an item lies wholly outside the container.
   const slides = (animation) =>
     ['running', 'paused'].includes(animation.playState) &&
     (animation.effect?.getKeyframes() ?? []).some((frame) =>
       ['transform', 'translate', 'left', 'marginLeft'].some((property) => property in frame),
     );
-  const row = (element) => {
-    const [first, second] = kids(element)
+  // The child boxes as drawn: a slot or a display: contents child gives its own.
+  const boxesOf = (element) =>
+    kids(element).flatMap((kid) => (getComputedStyle(kid).display === 'contents' ? boxesOf(kid) : [kid]));
+  const track = (element, left, right) => {
+    const rects = boxesOf(element)
       .map((kid) => kid.getBoundingClientRect())
       .filter((rect) => rect.width > 0 && rect.height > 0);
-    return (
+    const [first, second] = rects;
+    const row =
       second !== undefined &&
       second.top < first.bottom &&
       second.bottom > first.top &&
-      (second.left >= first.right - 1 || second.right <= first.left + 1)
-    );
+      (second.left >= first.right - 1 || second.right <= first.left + 1);
+    return row && rects.some((rect) => rect.right <= left + 0.5 || rect.left >= right - 0.5);
   };
-  const moving = (element, box) => {
+  const moving = (element, box, left, right) => {
     for (let node = element; node && node !== box; node = up(node)) {
       const style = getComputedStyle(node);
       if (['inline', 'contents'].includes(style.display)) continue;
       if (node.getAnimations().some(slides)) return true;
-      if ((style.transform !== 'none' || style.willChange.includes('transform')) && row(node)) return true;
+      const transformed = style.transform !== 'none' || style.willChange.includes('transform');
+      if (transformed && track(node, left, right)) return true;
     }
     return false;
   };
@@ -298,10 +324,12 @@
       if (line.left < right - 0.5 && line.right > right + 1) cut = Math.max(cut, line.right - right);
       if (line.right > left + 0.5 && line.left < left - 1) cut = Math.max(cut, left - line.left);
     }
-    if (cut === 0 || !shown(parent) || pictured(parent) || moving(parent, box)) continue;
+    if (cut === 0 || !shown(parent) || pictured(parent) || moving(parent, box, left, right)) continue;
     reported.add(box);
     const finding = { element: name(box), text: snippet(node.data), cut: round(cut) };
-    (style.textOverflow === 'ellipsis' ? ellipsis : clipped).push(finding);
+    // The container draws an ellipsis on its own lines, not in a flex item or a block inside it.
+    const dots = style.textOverflow === 'ellipsis' && blockOf(parent, () => true, box) === box;
+    (dots ? ellipsis : clipped).push(finding);
   }
 
   // Buttons whose label wraps within one run of text: a button, a [role=button], or a link
@@ -340,7 +368,8 @@
     const words = [];
     for (const node of texts(heading)) {
       if (unread(node, heading)) continue;
-      const block = blockOf(up(node));
+      // An inline block of one line sits on the heading's lines; one that wraps has its own.
+      const block = blockOf(up(node), oneLine);
       for (const match of node.data.matchAll(/\S+/g)) {
         const rects = rectsOf(node, match.index, match.index + match[0].length);
         // A word broken across lines ends on the last of them.

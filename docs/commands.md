@@ -182,14 +182,16 @@ Problems make `kit probe` exit 1:
   page, the visible boxes past the edge that hold content: text, an image, a video, a frame, a
   form control or a labelled graphic (`[role=img]`, `svg[aria-label]`)
   (`cut off by overflow-x on html and body: table +210`). Decoration (an `<svg>` or `<canvas>`
-  without a label, an image with `alt=""`), hidden boxes and `aria-hidden` ones are left out.
+  without a label, an image with `alt=""`), hidden boxes and text, and `aria-hidden` ones are
+  left out.
 - clipped: text partly cut off by the nearest container with `overflow-x: hidden` or `clip`:
   it starts inside and runs past an edge, as a nowrap link in a flex row that does not fit.
   One line per container. A box that moves between the text and the container is cut on
   purpose: a box with a running animation of its place, as a ticker, or a track of items side
-  by side with a `transform` or `will-change: transform`, as a carousel. A transform on a lone
-  box (a centring `translate`, a `scale` for hover) does not count, nor does an animation that
-  has finished. Text wholly outside the container is cut on purpose too.
+  by side with a `transform` or `will-change: transform` that holds more than the container
+  shows, an item wholly outside it, as a carousel. A transform on any other box (a centring
+  `translate`, a `scale` for hover) does not count, nor does an animation that has finished.
+  Text wholly outside the container is cut on purpose too.
 - wraps: a button whose label of up to five words wraps within one run of text: a `button`, a
   `[role=button]`, or a link drawn as a button (not inline, with a background or a border all
   around). Longer text, as a question in a FAQ or a card that is a link, may wrap, and a `<br>`
@@ -198,10 +200,12 @@ Problems make `kit probe` exit 1:
 
 Notes leave the exit code alone:
 
-- ellipsis: clipped text with `text-overflow: ellipsis`;
+- ellipsis: clipped text on the lines of a container with `text-overflow: ellipsis`, which
+  draws the ellipsis there (in a flex item inside it the text is clipped);
 - orphan: a heading whose last line holds one word under a line of several. Only the last
   word's block counts, since a block inside the heading starts lines of its own (an inline
-  block sits on the heading's lines), and a heading with a `<br>` is broken on purpose.
+  block of one line sits on the heading's lines, one that wraps has lines of its own), and a
+  heading with a `<br>` is broken on purpose.
 
 The checks follow the page as drawn, open shadow roots and slots included. The text checks
 leave out text inside `[role=img]` (mockups drawn in HTML) and `[inert]`, hidden text, and
