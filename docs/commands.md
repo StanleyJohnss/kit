@@ -171,8 +171,9 @@ between two commands starts no further one. The server's log and start lock in k
 directory go with the worktree. When the server fails to start there, kit stops what it left
 running first; when that stop fails, they stay with it and kit says so. This worktree's files and checkout stay
 as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
-directory. `--compare` without `--pages` and `--serve`, outside git
-or with a REF that is not a commit exits with 2.
+directory. `--compare` without `--pages` and `--serve`, with `--sheet`, `--look` or `--slice`,
+whose images would be compared as pages, outside git or with a REF that is not a commit exits
+with 2.
 
 ```
 $ kit shot --pages --serve --compare main~4
@@ -396,19 +397,23 @@ The actions:
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.
 - `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view
-  and neither covered by another element nor off the screen, as Playwright's click waits.
+  and neither covered by another element nor off the screen, as Playwright's click waits; a
+  link that wraps onto two lines gets the middle of its first line.
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
   ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way.
 - `fill = "CSS"` with `text = "..."` focuses the field, selects what it holds and types the
   text over it, so the page gets its input events; an empty text clears the field.
 - `press = "Enter"` presses a key (Enter, Tab, Escape, ArrowDown, a letter…) or a combo of
   Control, Shift, Alt and Meta with one, joined with `+` (`Control+A`, `Shift+Tab`, `Meta+K`),
-  in the focused element, or in the element of `on = "CSS"` after focusing it.
+  in the focused element, or in the element of `on = "CSS"` after focusing it. Shift with a
+  letter or a symbol gives the shifted key of a US keyboard: `Shift+a` types `A`, `Shift+1`
+  types `!`.
 - `select = "CSS"` with `option = "..."` picks the option of a select whose value or label is
   the text, with input and change events, once the select is enabled and holds the option
   enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an
   element with its role and `aria-checked`, or the label of such an input) only when its state
-  differs and once it is enabled, and fail when the click did not change it.
+  differs and once it is enabled, and fail when the click did not change it; a click that
+  navigates, as on a checkbox whose change submits its form, is done.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
@@ -431,7 +436,9 @@ step 4: one action per step, not click and shot`, or for a key TOML does not kno
 do a key or combo `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
 `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`, `viewport` or
 `scroll = "top"`/`"bottom"`, two captures that write one
-file, an `--out` file name and a target that is not a URL. A file with no `shot` step writes
+file, an `--out` file name and a target that is not a URL. A selector the browser cannot parse exits
+with 2 once the browser has started, before any step runs: `menu.toml: step 3: div!: not a
+valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
@@ -441,15 +448,34 @@ text "Остановить шаг" showed up`, or `... is there but stayed hidde
 exists; a failed `on-open` names the open it followed, `393px, on-open after step 5 (open
 "/chat")`.
 
-A navigation that starts while a step acts on the page (`js`, a click, `hover`, `fill`,
-`press`, `dispatch`, `select`, `check`, `uncheck`, `reload`, `back`, `forward`) or in the
-5 seconds after it is the step's: a link, a form that submits, or a script that moves on after
-its API answers. kit waits until the new page is ready as after `open`, runs `on-open` and goes
-on with the next step; a later step that the navigation cut short runs again on the new page.
-A navigation that brings no page, such as a `mailto:` link, changes nothing. Any other new
-document is the dev server reloading the page: it starts the view over in a fresh tab, up to
-three times, and deletes the captures of the attempt it cut short; when the last attempt
-reloads too, the line of the reload follows the stages that failed before it.
+kit follows every navigation of the main frame during the steps, whether a link, a form, a
+script or a dev server started it: a step that already acted (clicked, hovered, typed, pressed,
+dispatched, selected, checked, ran its `js` or moved in the history) owns the navigation, and kit
+waits until the new page is ready as after `open`, runs `on-open` and goes on with the next step,
+while a step cut short before it acted, such as a check, `wait = "CSS"` or a click still waiting
+for its element, runs again on the new page; so does a step that fails before it acted while a
+navigation is pending, such as a capture the navigation broke off. A page that navigates again
+while kit waits for it is followed too, and `on-open` runs only on the page where it stops; more
+than five navigations in a row, or five that cut one step short before it acted, fail the step
+with their URLs. A dev server's reload that loses the page's state therefore shows up as a later
+check or step that fails, and its message ends with the last navigation of the stage: `FAIL
+390px step 6 (expect-text "Saved"): the text is "Draft" (after the page navigated to
+http://localhost:4321/ during step 5 (click "button.save"))`, and a failed step the same way,
+`390px, step 6 (click "#send"): no element with #send showed up (after the page navigated to
+... during step 5 (...))`. A navigation that brings no page, such as a `mailto:` link, changes
+nothing: a step it cut short runs again on the same page. After a step that acts, kit waits 50
+ms for its navigation to start, so the steps that run before a later navigation starts see the
+page it replaces, as a loading state does: before a `shot` of the new page, wait for it with
+`wait = "CSS"` or `expect-url`.
+
+`on-open` runs again on each page where kit's following stops, once per page, and not on the
+pages of a chain that navigated on while kit waited for them. A navigation that is pending when
+`on-open` returns is followed, and `on-open` runs on its page. A navigation kit cannot follow starts the
+view over in a fresh tab, up to three times, and deletes the captures of the attempt it cut
+short: one that cuts `on-open`'s own script short, one that starts while the page of an `open`
+loads, and one that starts after the stage's last step and the wait for its navigation. The
+line names the URL and when it came, `the page navigated to http://localhost:4321/ during
+on-open after step 4 (click "a")`, and follows the stages that failed before it.
 
 In the example appdock's invite form moves to the code page once its API answers:
 
@@ -495,7 +521,8 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
   the focused element, or says nothing is focused.
 - `expect-attr = "CSS"` with `attr = "NAME"` and `value = "..."`: the first match's attribute
   equals the value; without `value` the attribute exists. `expect-value = "CSS"` with
-  `value = "..."`: the current value of the first match, a form control.
+  `value = "..."`: the current value of the first match, a form control, or as text a number
+  such as an `li`'s.
 
 The example checks vaultly's header menu, which appdock's scratch `interact.mjs` checked by
 printing `isVisible()`, `aria-expanded` and `document.activeElement`:
