@@ -99,11 +99,25 @@ lines() {
     echo "$count"
 }
 
-# Whether the transaction $1 still runs: its pid is alive and its state lacks the last line.
+# Whether the process of transaction $1 lives: the pid it wrote is alive, and its arguments,
+# where /proc or ps shows them, name the run, so a pid reused after a reboot does not count.
 # Sets pid.
-running() {
+alive() {
     pid=$(cat "$runs/$1.pid" 2>/dev/null) || return 1
     if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then return 1; fi
+    if [ -r "/proc/$pid/cmdline" ]; then
+        args=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || return 0
+    else
+        args=$(ps -ww -o args= -p "$pid" 2>/dev/null) || return 0
+    fi
+    case " $args " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+
+# Whether the transaction $1 still runs: its process lives and its state lacks the last line.
+# Sets pid.
+running() {
+    alive "$1" || return 1
     if [ -f "$runs/$1.state" ]; then
         while IFS= read -r line; do
             case $line in done\ *) return 1 ;; esac
@@ -117,7 +131,7 @@ switching() {
         name=${file##*/}
         name=${name%.pid}
         if [ -f "$file" ] && running "$name"; then
-            echo "pid $pid, $runs/$name.state"
+            echo "pid $pid in $file"
             return 0
         fi
     done
@@ -280,28 +294,34 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
         fi
         rm -f -- "$file"
     done
-    # Before the fork, so `status` answers `run none` only for a switch that never started.
     : >>"$runs/$1.state"
+    # The transaction writes its own pid, the parent of a child it starts, before it does
+    # anything, so `status` answers `run none` without the pid file: a fork that failed, or a
+    # pid it could not write, changed nothing.
     (
         trap '' HUP
+        sh -c 'echo "$PPID"' >"$runs/$1.pid"
         transact "$@"
     ) </dev/null >"$runs/$1.out" 2>&1 &
-    echo "$!" >"$runs/$1.pid"
+    child=$!
+    while [ ! -s "$runs/$1.pid" ] && kill -0 "$child" 2>/dev/null; do
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    if [ ! -s "$runs/$1.pid" ]; then
+        echo "kit: the switch did not start; see $runs/$1.out" >&2
+        exit 1
+    fi
     echo "run started"
     ;;
 status) # ID SECONDS SEEN [OFFSET]: the state once it has more than SEEN lines, or after
     # SECONDS; then `run gone` when the transaction ended without its last line, or `run none`
-    # without a state. Answers have a prefix, since a login script on the host may print lines
-    # of its own.
+    # when it never started. Answers have a prefix, since a login script on the host may print
+    # lines of its own.
     state=$runs/$1.state
-    if [ ! -f "$state" ]; then
+    if [ ! -f "$state" ] || [ ! -s "$runs/$1.pid" ]; then
         echo "run none"
         exit 0
     fi
-    alive() {
-        pid=$(cat "$runs/$1.pid" 2>/dev/null) || pid=
-        [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null
-    }
     end=$(($(date +%s) + $2))
     while [ "$(lines "$state")" -le "$3" ] && [ "$(date +%s)" -lt "$end" ] && alive "$1"; do
         sleep 0.2 2>/dev/null || sleep 1
@@ -336,7 +356,7 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
         if [ -d "$base/deploy.lock" ]; then
             owner=$(cat "$base/deploy.lock/owner" 2>/dev/null) || owner=
             if run=$(switching); then
-                echo "kit: $base is locked by the switch ${owner:-a deploy} started, which still runs ($run) and lets the lock go when it ends" >&2
+                echo "kit: $base is locked by the switch ${owner:-a deploy} started, which still runs ($run) and lets the lock go when it ends; if that pid is no kit switch, remove the file and run kit deploy unlock" >&2
             else
                 echo "kit: $base is locked by ${owner:-a deploy that is starting}; if it is gone, run kit deploy unlock" >&2
             fi
@@ -355,7 +375,7 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
     ;;
 unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock go itself.
     if [ $# -eq 0 ] && run=$(switching); then
-        echo "kit: a switch still runs ($run) and lets the lock go when it ends; left as it is" >&2
+        echo "kit: a switch still runs ($run) and lets the lock go when it ends; left as it is. If that pid is no kit switch, remove the file and run kit deploy unlock again" >&2
         exit 1
     fi
     unlock "$@"

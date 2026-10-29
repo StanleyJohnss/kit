@@ -2183,9 +2183,12 @@ removed old release 20261027T110312Z-0c9a7e1
    SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
    ID is kit's start time and pid. Each step goes into `runs/ID.state`; a new transaction
    removes the files of earlier ones, but for the newest, whose kit may still read them, and
-   those of one whose process still runs. The transaction holds the lock until it ends: while
-   its process runs, a deploy or rollback stops with its pid and state file, and
-   `deploy unlock` refuses. The transaction:
+   those of one whose process still runs. The transaction writes its pid to `runs/ID.pid`
+   before anything else, and holds the lock until it ends: while that pid lives and its
+   arguments, read from `/proc` or `ps`, name the run, a deploy or rollback stops with the pid
+   and `deploy unlock` refuses. A pid that names something else after a reboot does not
+   count; should the host show no arguments, remove `runs/ID.pid` by hand once that pid is
+   no switch, then run `deploy unlock`. The transaction:
    - makes `current.next`, a relative link to the release, and renames it over `current`
      (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A `current`
      that is a directory rather than a link stops it, and the release is removed, so a
@@ -2277,7 +2280,8 @@ needs:
 - a Bourne-style login shell (`sh`, `bash`, `dash`, `zsh`): the quoted script spans several
   lines, which csh and tcsh refuse, and fish reads backslashes inside single quotes;
 - a POSIX `sh` (dash, bash and BusyBox `sh` are tested), `tar`, `gzip`, `readlink`, `sleep`,
-  `date +%s`, `wc`, `tail` and `head -c`, which GNU coreutils, BusyBox and macOS have;
+  `date +%s`, `wc`, `tail`, `head -c` and `tr`, which GNU coreutils, BusyBox and macOS have, and
+  `ps -o args= -p` where there is no `/proc`;
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
   uses `mv -h`;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with
