@@ -28,8 +28,24 @@ pub fn draw(path: &Path, (width, height): (u32, u32)) -> Result<RgbaImage> {
     render(&parse(path)?, width, height)
 }
 
+/// Draws SVG source read from `path`, at the size `size` picks from its own size.
+pub fn draw_source(
+    path: &Path,
+    data: &[u8],
+    size: impl FnOnce(f64, f64) -> Result<(u32, u32)>,
+) -> Result<RgbaImage> {
+    let tree = parse_data(path, data)?;
+    let own = tree.size();
+    let (width, height) = size(f64::from(own.width()), f64::from(own.height()))?;
+    render(&tree, width, height)
+}
+
 fn parse(path: &Path) -> Result<usvg::Tree> {
     let data = std::fs::read(path).map_err(|error| unreadable(path, &error))?;
+    parse_data(path, &data)
+}
+
+fn parse_data(path: &Path, data: &[u8]) -> Result<usvg::Tree> {
     let options = usvg::Options {
         // Images an SVG links to are found next to it.
         resources_dir: path.parent().map(Path::to_path_buf),
@@ -38,7 +54,7 @@ fn parse(path: &Path) -> Result<usvg::Tree> {
         font_resolver: lazy_fonts(),
         ..Default::default()
     };
-    usvg::Tree::from_data(&data, &options).map_err(|error| unreadable(path, &error))
+    usvg::Tree::from_data(data, &options).map_err(|error| unreadable(path, &error))
 }
 
 /// usvg's font choice, with the system fonts loaded when text first asks for a font: they take

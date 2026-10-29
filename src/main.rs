@@ -12,6 +12,7 @@ mod pr;
 mod probe;
 mod process;
 mod project;
+mod render;
 mod replace;
 mod shot;
 mod site;
@@ -57,6 +58,8 @@ enum Command {
     Img(img::Command),
     /// Put images, SVG or HTML fragments on one page as options to pick from.
     Gallery(gallery::Args),
+    /// Render an HTML or SVG template to PNG, JPEG or WebP: link previews, email images, icons.
+    Render(render::Args),
     /// Start, stop and list the project's dev servers, one free port per worktree.
     #[command(subcommand)]
     Dev(dev::Command),
@@ -100,6 +103,7 @@ fn main() -> ExitCode {
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
         Command::Gallery(args) => gallery::run(&ctx, args),
+        Command::Render(args) => render::run(&ctx, args),
         Command::Dev(command) => dev::run(&ctx, command),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
