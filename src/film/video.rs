@@ -292,7 +292,9 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let scale = format!("scale={width}:{height}:flags=lanczos");
     let crf = args.crf.unwrap_or(crf).to_string();
     let bytes = write_with(&ffmpeg, &out, |command| {
-        command.arg("-i").arg(url(&args.video)).args(["-vf", &scale]);
+        // A full-range source would stay full range with ffmpeg 7 and later.
+        let scale = format!("{scale}:out_range=tv");
+        command.arg("-i").arg(url(&args.video)).args(["-vf", &scale, "-color_range", "tv"]);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
         command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
     })?;

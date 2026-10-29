@@ -638,8 +638,10 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   images still loading and takes a JPEG q95 screenshot of `#stage`;
 - the frames go through a pipe to `ffmpeg -f image2pipe -c:v mjpeg -i -` and libx264 with
   `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -fps_mode cfr -movflags +faststart`;
-  with `--scale` other than 1, `scale=W:H:flags=lanczos` brings the video back to the film's
-  size. There is no glob in `-i`, no `-vsync` and no `drawtext`;
+  `scale=out_range=tv` and `-color_range tv` turn the full-range JPEG frames into the limited
+  range players expect, which ffmpeg 7 and later no longer do by themselves; with `--scale`
+  other than 1, the filter is `scale=W:H:flags=lanczos:out_range=tv` and also brings the video
+  back to the film's size. There is no glob in `-i`, no `-vsync` and no `drawtext`;
 - the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
   succeeds, so a failed or interrupted render leaves the old MP4; ffmpeg runs in its own
   process group and is killed with it;
@@ -741,8 +743,9 @@ $ kit film web /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --pro
 
 - the profiles are 16x9 at 1920×1080 and crf 26, 9x16 at 1080×1920 and crf 24, and clip at
   720×1280 and crf 26; `--crf` overrides the profile's;
-- the video goes through `scale=W:H:flags=lanczos`, libx264 `-preset slow -pix_fmt yuv420p
-  -movflags +faststart` and AAC 128k;
+- the video goes through `scale=W:H:flags=lanczos:out_range=tv`, libx264 `-preset slow
+  -pix_fmt yuv420p -color_range tv -movflags +faststart` and AAC 128k, so a full-range source
+  comes out in the limited range;
 - `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
   through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
 - a video whose aspect ratio is not the profile's, a poster time at or past the end and an
