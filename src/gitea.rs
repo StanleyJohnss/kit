@@ -1,15 +1,19 @@
 //! Gitea through `tea api --login selfhost`, for the repository of origin, and the git commands
 //! around it. tea keeps the token; kit never reads or prints it.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::output::{missing, usage};
+use crate::output::{missing, print_json, usage};
 use crate::tools;
 
 /// The Gitea repository of the project's origin.
@@ -73,6 +77,21 @@ impl Repo {
         self.call(method, endpoint, Some(body))
     }
 
+    /// Every page of a list `endpoint`, which already has a query string.
+    pub fn pages<T: DeserializeOwned>(&self, endpoint: &str) -> Result<Vec<T>> {
+        let mut all = Vec::new();
+        for page in 1.. {
+            let list = self.get(&format!("{endpoint}&limit=50&page={page}"))?;
+            let items: Vec<T> =
+                serde_json::from_value(list).with_context(|| format!("reading {endpoint}"))?;
+            if items.is_empty() {
+                break;
+            }
+            all.extend(items);
+        }
+        Ok(all)
+    }
+
     /// One request, `{owner}/{repo}` filled in by tea. The body goes as JSON on stdin, so text
     /// keeps its type and newlines. tea exits 0 on HTTP errors, so the status comes from the
     /// response line `-i` writes to stderr.
@@ -90,33 +109,163 @@ impl Repo {
             .stderr(Stdio::piped())
             .spawn()
             .context("starting tea")?;
-        if let (Some(body), Some(mut stdin)) = (body, child.stdin.take()) {
-            stdin.write_all(body.to_string().as_bytes()).context("writing to tea")?;
-        }
-        let output = child.wait_with_output().context("running tea")?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Threads write and read the pipes, so a large body or response cannot block the wait.
+        let writer = match (body, child.stdin.take()) {
+            (Some(body), Some(mut stdin)) => {
+                let bytes = body.to_string().into_bytes();
+                Some(thread::spawn(move || stdin.write_all(&bytes)))
+            }
+            _ => None,
+        };
+        let drain = |pipe: Option<Box<dyn Read + Send>>| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                bytes
+            })
+        };
+        let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+        let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+        let deadline = Instant::now() + TEA_TIMEOUT;
+        let exit = loop {
+            if let Some(exit) = child.try_wait().context("running tea")? {
+                break Some(exit);
+            }
+            if Instant::now() >= deadline {
+                // tea is one Go binary with no children, so killing its pid is enough. It stays
+                // in kit's process group, so a Ctrl-C or a kill of the group ends it too.
+                let _ = child.kill();
+                child.wait().context("running tea")?;
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let written = writer.map(|writer| writer.join());
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+        let Some(exit) = exit else {
+            bail!("{method} {endpoint}: tea gave no answer in {}s", TEA_TIMEOUT.as_secs());
+        };
         let status = stderr.lines().find_map(|line| {
             let mut words = line.strip_prefix("HTTP/")?.split_whitespace().skip(1);
             Some((words.next()?.parse::<u16>().ok()?, words.collect::<Vec<_>>().join(" ")))
         });
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = String::from_utf8_lossy(&stdout);
         let value = serde_json::from_str::<Value>(&text);
         match status {
-            Some((code, _)) if output.status.success() && code < 400 => match value {
-                _ if text.trim().is_empty() => Ok(Value::Null),
-                value => value.with_context(|| format!("{method} {endpoint}: not JSON")),
-            },
-            Some((code, reason)) => {
+            Some((code, reason)) if code >= 400 => {
                 let value = value.unwrap_or_default();
                 match value["message"].as_str().filter(|message| !message.is_empty()) {
                     Some(message) => bail!("{method} {endpoint}: {code} {reason}: {message}"),
                     None => bail!("{method} {endpoint}: {code} {reason}"),
                 }
             }
-            None => bail!("tea api {endpoint}: {}", stderr.trim()),
+            Some(_) if exit.success() => {
+                if let Some(Ok(Err(error))) = written {
+                    bail!("{method} {endpoint}: writing the body to tea: {error}");
+                }
+                match value {
+                    _ if text.trim().is_empty() => Ok(Value::Null),
+                    value => value.with_context(|| format!("{method} {endpoint}: not JSON")),
+                }
+            }
+            // tea failed after a good status line, or without one: what it said is the cause.
+            _ => bail!("tea api {method} {endpoint}: {exit}: {}", said(&stderr)),
         }
     }
 }
+
+/// What tea wrote to stderr besides the response line and headers of `-i`.
+fn said(stderr: &str) -> String {
+    let mut headers = false;
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| {
+            if line.starts_with("HTTP/") {
+                headers = true;
+            } else if headers {
+                headers = !line.trim().is_empty();
+            } else {
+                return true;
+            }
+            false
+        })
+        .collect();
+    lines.join("\n").trim().to_owned()
+}
+
+/// A comment on an issue or a pull request: Gitea keeps both under `issues/N/comments`.
+#[derive(Deserialize, Serialize)]
+pub struct Comment {
+    html_url: String,
+    #[serde(default)]
+    body: String,
+    created_at: String,
+    user: User,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct User {
+    pub login: String,
+}
+
+fn comments_path(number: u64) -> String {
+    format!("repos/{{owner}}/{{repo}}/issues/{number}/comments")
+}
+
+/// All comments on issue or pull request `number`, oldest first; Gitea does not page them.
+pub fn comments(repo: &Repo, number: u64) -> Result<Vec<Comment>> {
+    serde_json::from_value(repo.get(&comments_path(number))?).context("reading the comments")
+}
+
+/// Each comment under a line with its author, time and URL.
+pub fn print_comments(comments: &[Comment]) {
+    for comment in comments {
+        println!("\n--- {} {}  {}", comment.user.login, comment.created_at, comment.html_url);
+        println!("{}", comment.body.trim_end());
+    }
+}
+
+/// Adds a comment to issue or pull request `number`.
+pub fn comment(repo: &Repo, number: u64, text: &str) -> Result<Done> {
+    let comment = repo.send("POST", &comments_path(number), &json!({ "body": text }))?;
+    let url = comment["html_url"].as_str().context("reading the new comment")?;
+    Ok(Done { number, action: "commented", url: url.to_owned(), detail: None })
+}
+
+/// What a write did: one line, or one object with `--json`.
+#[derive(Serialize)]
+pub struct Done {
+    pub number: u64,
+    pub action: &'static str,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Done {
+    pub fn print(&self, json: bool) -> Result<()> {
+        if json {
+            return print_json(self);
+        }
+        match &self.detail {
+            Some(detail) => println!("#{} {} {} {detail}", self.number, self.action, self.url),
+            None => println!("#{} {} {}", self.number, self.action, self.url),
+        }
+        Ok(())
+    }
+}
+
+/// A Gitea time, `2026-10-29T20:13:49+03:00`, as `2026-10-29 20:13` in the server's zone.
+pub fn minute(time: &str) -> String {
+    time.get(..16).unwrap_or(time).replacen('T', " ", 1)
+}
+
+/// The longest one tea call may take: a proxy stall would otherwise block kit for good, past
+/// `kit pr merge --timeout`, which bounds only the waits between calls.
+const TEA_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The trimmed output of a git command in `dir`, or an error with what git said.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -145,9 +294,21 @@ pub fn read_text(file: &Path) -> Result<String> {
     std::fs::read_to_string(file).map_err(|error| usage(format!("{}: {error}", file.display())))
 }
 
+/// The long options of `kit pr update` and `kit issue edit`, global ones included.
+const OPTIONS: &[&str] =
+    &["--base", "--body-file", "--title", "--replace", "--tick", "--json", "--project", "--help"];
+
 /// `body` with its one occurrence of `old` replaced by `new`; exit 2 when `old` is empty, missing
 /// or repeated in #`number`.
 pub fn replace_once(body: &str, old: &str, new: &str, number: u64) -> Result<String> {
+    // --replace takes the next two tokens even when they start with -, so a left-out NEW would
+    // silently take the option after it.
+    if let Some(option) = [old, new].into_iter().find(|text| {
+        let name = text.split('=').next().unwrap_or_default();
+        OPTIONS.contains(&name)
+    }) {
+        return Err(usage(format!("--replace takes OLD and NEW, and {option:?} is an option")));
+    }
     match body.matches(old).count() {
         _ if old.is_empty() => Err(usage("--replace: OLD is empty")),
         1 => Ok(body.replacen(old, new, 1)),
