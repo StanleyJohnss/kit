@@ -1,0 +1,255 @@
+//! The record of `kit test` runs, one file per repository shared by its worktrees, and the
+//! Checks section `kit pr` builds from it for a commit.
+
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::dev::fnv1a;
+use crate::gitea::git;
+use crate::project::{root_hash, state_dir};
+
+/// One `kit test` run: when and where, the commit and tree it ran on, what it picked and how
+/// each stage it ran ended.
+#[derive(Serialize, Deserialize)]
+pub struct Run {
+    /// UTC, `YYYYMMDDTHHMMSSZ`.
+    pub time: String,
+    pub machine: String,
+    pub head: String,
+    /// `clean`, or `dirty` and a fingerprint of the changed and untracked files.
+    pub tree: String,
+    pub selection: Selection,
+    pub stages: Vec<StageRun>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Selection {
+    /// `changed`, `all` or `rerun-failed`.
+    pub pick: String,
+    pub profile: Option<String>,
+    pub base: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct StageRun {
+    pub name: String,
+    /// ok, failed or skipped.
+    pub status: String,
+    pub seconds: f64,
+}
+
+const CLEAN: &str = "clean";
+
+/// The full HEAD SHA and the tree state of the worktree at `root`.
+pub fn state(root: &Path) -> Result<(String, String)> {
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    // Tracked changes with their content, then the untracked files git does not ignore.
+    let diff = git(root, &["diff", "HEAD", "--binary", "--no-ext-diff", "--no-renames"])?;
+    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if diff.is_empty() && untracked.is_empty() {
+        return Ok((head, CLEAN.to_owned()));
+    }
+    let mut bytes = diff.into_bytes();
+    for file in untracked.split('\0').filter(|file| !file.is_empty()) {
+        bytes.extend_from_slice(file.as_bytes());
+        bytes.push(0);
+        bytes.extend(fs::read(root.join(file)).unwrap_or_default());
+        bytes.push(0);
+    }
+    Ok((head, format!("dirty {:012x}", fnv1a(&bytes) >> 16)))
+}
+
+/// The repository's record file, keyed by the git directory its worktrees share.
+fn store(root: &Path) -> Result<PathBuf> {
+    let common = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = fs::canonicalize(&common).unwrap_or_else(|_| common.into());
+    Ok(state_dir()?.join("test").join(format!("runs-{}.jsonl", root_hash(&common))))
+}
+
+/// Adds `run` to the repository's record, a JSON line under a lock, so parallel runs in its
+/// worktrees each add theirs whole.
+pub fn append(root: &Path, run: &Run) -> Result<()> {
+    let path = store(root)?;
+    let write = || -> std::io::Result<()> {
+        fs::create_dir_all(path.parent().unwrap_or(&path))?;
+        let lock = File::options().create(true).append(true).open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut line = serde_json::to_string(run)?;
+        line.push('\n');
+        File::options().create(true).append(true).open(&path)?.write_all(line.as_bytes())
+    };
+    write().with_context(|| format!("writing {}", path.display()))
+}
+
+/// The repository's runs, oldest first; none when kit test never ran here. A line that does
+/// not parse is left out.
+pub fn load(root: &Path) -> Result<Vec<Run>> {
+    let path = store(root)?;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+}
+
+/// Whether a run on `sha` with a clean tree passed every stage it ran: what `kit pr merge`
+/// takes as proof.
+pub fn passed(runs: &[Run], sha: &str) -> bool {
+    runs.iter().any(|run| {
+        run.head == sha
+            && run.tree == CLEAN
+            && run.stages.iter().any(|stage| stage.status == "ok")
+            && run.stages.iter().all(|stage| stage.status != "failed")
+    })
+}
+
+/// The `## Checks` section for `sha`: the newest result of each stage that passed or failed in
+/// runs on it with a clean tree, and how many runs on it had a dirty tree.
+pub fn section(runs: &[Run], sha: &str) -> String {
+    let on_sha: Vec<&Run> = runs.iter().filter(|run| run.head == sha).collect();
+    let dirty = on_sha.iter().filter(|run| run.tree != CLEAN).count();
+    let mut newest: Vec<(&StageRun, &Run)> = Vec::new();
+    for run in on_sha.iter().filter(|run| run.tree == CLEAN) {
+        for stage in run.stages.iter().filter(|stage| stage.status != "skipped") {
+            match newest.iter_mut().find(|(seen, _)| seen.name == stage.name) {
+                Some(entry) => *entry = (stage, run),
+                None => newest.push((stage, run)),
+            }
+        }
+    }
+    let mut text = String::from("## Checks\n\n");
+    if on_sha.is_empty() {
+        text.push_str(&format!("No `kit test` run on {sha}.\n"));
+    } else if newest.is_empty() {
+        text.push_str(&format!("No `kit test` run on {sha} with a clean tree.\n"));
+    } else {
+        text.push_str(&format!("`kit test` on {sha}, clean tree:\n\n"));
+        for (stage, run) in &newest {
+            let status = if stage.status == "ok" { "ok" } else { "FAILED" };
+            let (name, seconds, when) = (&stage.name, stage.seconds, time(&run.time));
+            text.push_str(&format!("- {name} {status} {seconds:.1}s, {when} on {}\n", run.machine));
+        }
+    }
+    match dirty {
+        0 => {}
+        1 => text.push_str("\n1 run on it with a dirty tree is not counted.\n"),
+        n => text.push_str(&format!("\n{n} runs on it with a dirty tree are not counted.\n")),
+    }
+    text
+}
+
+/// `20261029T201349Z` as `2026-10-29 20:13 UTC`.
+fn time(stamp: &str) -> String {
+    match (stamp.get(..4), stamp.get(4..6), stamp.get(6..8), stamp.get(9..11), stamp.get(11..13)) {
+        (Some(y), Some(m), Some(d), Some(h), Some(min)) => format!("{y}-{m}-{d} {h}:{min} UTC"),
+        _ => stamp.to_owned(),
+    }
+}
+
+/// `body` with its `## Checks` section replaced by `section`, or with `section` added at the
+/// end. The section runs to the next heading of level 1 or 2 outside a code fence; the bytes
+/// around it stay as they are.
+pub fn put_section(body: &str, section: &str) -> String {
+    let mut fence = false;
+    let mut start = None;
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let text = line.trim_end();
+        if text.trim_start().starts_with("```") || text.trim_start().starts_with("~~~") {
+            fence = !fence;
+        } else if !fence {
+            let heading =
+                ["#", "##"].contains(&text) || text.starts_with("# ") || text.starts_with("## ");
+            match start {
+                None if text == "## Checks" => start = Some(offset),
+                Some(from) if heading => {
+                    return format!("{}{section}\n{}", &body[..from], &body[offset..]);
+                }
+                _ => {}
+            }
+        }
+        offset += line.len();
+    }
+    if let Some(from) = start {
+        return format!("{}{section}", &body[..from]);
+    }
+    let mut out = body.to_owned();
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str(section);
+    out
+}
+
+/// This machine's host name.
+pub fn machine() -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: gethostname writes at most name.len() bytes into name.
+    let found = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0;
+    let end = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
+    if found { String::from_utf8_lossy(&name[..end]).into_owned() } else { "?".into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "0123456789abcdef0123456789abcdef01234567";
+    const B: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    fn run(head: &str, tree: &str, stages: &[(&str, &str)]) -> Run {
+        Run {
+            time: "20261029T201349Z".into(),
+            machine: "box".into(),
+            head: head.into(),
+            tree: tree.into(),
+            selection: Selection { pick: "all".into(), profile: None, base: None },
+            stages: stages
+                .iter()
+                .map(|(name, status)| StageRun {
+                    name: (*name).into(),
+                    status: (*status).into(),
+                    seconds: 1.0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn merge_proof_is_a_clean_run_on_the_sha_that_failed_nothing() {
+        let ok = [("fmt", "ok"), ("test", "ok")];
+        assert!(passed(&[run(A, CLEAN, &ok)], A));
+        assert!(!passed(&[run(A, CLEAN, &ok)], B));
+        assert!(!passed(&[run(A, "dirty 0123456789ab", &ok)], A));
+        assert!(!passed(&[run(A, CLEAN, &[("fmt", "ok"), ("test", "failed")])], A));
+        assert!(!passed(&[run(A, CLEAN, &[("fmt", "failed"), ("test", "skipped")])], A));
+        assert!(!passed(&[run(A, CLEAN, &[])], A));
+        // An earlier failure does not undo a later run that passed.
+        assert!(passed(&[run(A, CLEAN, &[("test", "failed")]), run(A, CLEAN, &ok)], A));
+    }
+
+    #[test]
+    fn checks_section_replaces_its_own_lines_only() {
+        let new = "## Checks\n\nnew\n";
+        let body =
+            "# What\n\ntext\n\n## Checks\n\nold\n```\n## not a heading\n```\n\n## Next\n\nend";
+        let want = "# What\n\ntext\n\n## Checks\n\nnew\n\n## Next\n\nend";
+        assert_eq!(put_section(body, new), want);
+        // At the end it runs to the end; without one it goes after a blank line.
+        assert_eq!(put_section("a\n\n## Checks  \r\nold\n", new), "a\n\n## Checks\n\nnew\n");
+        assert_eq!(put_section("a", new), "a\n\n## Checks\n\nnew\n");
+        assert_eq!(put_section("a\n", new), "a\n\n## Checks\n\nnew\n");
+        assert_eq!(put_section("", new), new);
+        // A heading in a code fence is not the section.
+        let fenced = "```\n## Checks\n```\n";
+        assert_eq!(put_section(fenced, new), format!("{fenced}\n{new}"));
+    }
+}

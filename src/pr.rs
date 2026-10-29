@@ -8,12 +8,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::Ctx;
 use crate::gitea::{
     Repo, User, comment, comments, fetch, git, minute, print_comments, read_text, replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
+use crate::{Ctx, checks};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -27,6 +27,9 @@ pub enum Command {
         /// [default: the subject of the branch's first commit]
         #[arg(long)]
         title: Option<String>,
+        /// Put the kit test results on HEAD into the body's "## Checks" section.
+        #[arg(long)]
+        checks: bool,
     },
     /// Change a PR's title, body or base, guarded by the content_version kit reads first.
     Update(UpdateArgs),
@@ -68,6 +71,9 @@ pub struct UpdateArgs {
     /// Move the PR onto another base branch.
     #[arg(long, group = "change")]
     base: Option<String>,
+    /// Put the kit test results on the PR's head into the body's "## Checks" section.
+    #[arg(long, group = "change")]
+    checks: bool,
 }
 
 #[derive(clap::Args)]
@@ -162,7 +168,9 @@ struct Row<'a> {
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     let repo = Repo::find(ctx)?;
     match command {
-        Command::Open { body_file, base, title } => open(ctx, &repo, &body_file, &base, title),
+        Command::Open { body_file, base, title, checks } => {
+            open(ctx, &repo, &body_file, &base, title, checks)
+        }
         Command::Update(args) => update(ctx, &repo, args),
         Command::Ls { state } => list(ctx, &repo, state),
         Command::Comment { number, file } => {
@@ -251,8 +259,20 @@ struct Opened {
     head_sha: String,
 }
 
-fn open(ctx: &Ctx, repo: &Repo, body_file: &Path, base: &str, title: Option<String>) -> Result<()> {
-    let body = read_text(body_file)?;
+/// `body` with a new "## Checks" section from this repository's kit test runs on `sha`.
+fn with_checks(root: &Path, body: &str, sha: &str) -> Result<String> {
+    Ok(checks::put_section(body, &checks::section(&checks::load(root)?, sha)))
+}
+
+fn open(
+    ctx: &Ctx,
+    repo: &Repo,
+    body_file: &Path,
+    base: &str,
+    title: Option<String>,
+    with_checks_section: bool,
+) -> Result<()> {
+    let mut body = read_text(body_file)?;
     let root = &repo.root;
     let branch = git(root, &["symbolic-ref", "--short", "-q", "HEAD"])
         .map_err(|_| usage("HEAD is detached: check out the task branch"))?;
@@ -273,8 +293,11 @@ fn open(ctx: &Ctx, repo: &Repo, body_file: &Path, base: &str, title: Option<Stri
     // An open PR keeps its title unless --title gives one.
     let new_title = title.clone();
     let title = title.unwrap_or_else(|| first.to_owned());
-    git(root, &["push", "-q", "-u", "origin", &branch])?;
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
+    if with_checks_section {
+        body = with_checks(root, &body, &head_sha)?;
+    }
+    git(root, &["push", "-q", "-u", "origin", &branch])?;
     let (pr, action) = match find_open(repo, &branch, base)? {
         Some(pr) => {
             let mut change = json!({ "body": body });
@@ -408,6 +431,10 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
         let body = pr.body.as_deref().unwrap_or_default();
         change["body"] = replace_once(body, old, new, pr.number)?.into();
     }
+    if args.checks {
+        let body = change["body"].as_str().or(pr.body.as_deref()).unwrap_or_default();
+        change["body"] = with_checks(&repo.root, body, &pr.head.sha)?.into();
+    }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();
     }
@@ -436,6 +463,12 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
         bail!("#{number} is {}", if pr.merged { "already merged" } else { &pr.state });
     }
     same_head(&typed, &pr.head.sha).map_err(|error| anyhow!("#{number}: {error}"))?;
+    if !checks::load(&repo.root).is_ok_and(|runs| checks::passed(&runs, &typed)) {
+        eprintln!(
+            "kit: warning: no kit test run on {typed} with a clean tree passed every stage it \
+             ran; merging anyway"
+        );
+    }
     // The head kit will merge: the SHA typed, or the update's merge commit on top of it.
     let mut head = typed.clone();
     if args.update && pr.merge_base.as_deref() != Some(pr.base.sha.as_str()) {

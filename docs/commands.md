@@ -1038,9 +1038,10 @@ when tea itself fails, kit prints what tea wrote. A tea call that has not finish
 seconds (a proxy stall) is killed and fails the command. tea stays in kit's process group, so
 a Ctrl-C ends it with kit.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
-is no CI, so the evidence of checks goes into the PR body.
+is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
+`kit test` recorded (see `kit test`).
 
-**`kit pr open --body-file F [--base main] [--title T]`** opens the current branch's PR:
+**`kit pr open --body-file F [--base main] [--title T] [--checks]`** opens the current branch's PR:
 
 - fetches the base and takes the title from the subject of the branch's first commit after
   `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
@@ -1048,22 +1049,42 @@ is no CI, so the evidence of checks goes into the PR body.
 - pushes the branch with `git push -u origin BRANCH`;
 - looks through every page of open PRs for one from this repository with the same head and
   base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
+- with `--checks`, puts into the body a `## Checks` section for the local HEAD (below);
 - prints the number, what it did, the URL and the local head SHA:
 
 ```
 #12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
 ```
 
+The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
+repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
+newest result, with the seconds, the UTC time and the machine. Runs on the SHA with a dirty
+tree are counted in one line and nothing more; without any run the section says so. A
+`## Checks` heading already in the body, outside a code fence, is replaced up to the next
+heading of level 1 or 2; the rest of the body stays byte for byte. Without one the section goes
+at the end, after a blank line.
+
+```
+## Checks
+
+`kit test` on 81d9636f54c662e699a92c315b4cbb2621fa6984, clean tree:
+
+- fmt ok 0.4s, 2026-10-29 20:13 UTC on box
+- test ok 31.0s, 2026-10-29 20:14 UTC on box
+```
+
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B`** reads the PR
-first and sends its `content_version`, so a concurrent edit fails instead of being overwritten
-(only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
+**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks`**
+reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
+overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
 exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
 `--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
 tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's options (`--title`,
 `--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
 left out. `--title` and `--base` combine with each other and with either of the other two.
+`--checks` puts the `## Checks` section for the head Gitea reports into the body, the new one
+when `--body-file` or `--replace` gives it, and combines with every other option.
 
 **`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
 each: the number, head `->` base, the title, the author, the last update in the server's time
@@ -1106,6 +1127,9 @@ number exits 2.
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   A head that moves while kit waits stops it;
+- prints `kit: warning: no kit test run on SHA with a clean tree passed every stage it ran;
+  merging anyway` on stderr when no run `kit test` recorded on FULLSHA with a clean tree
+  passed at least one stage and failed none, and merges anyway;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
@@ -1604,6 +1628,14 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   the clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
+- In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
+  by the repository's common git directory, so every worktree on the machine writes to one
+  file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
+  `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
+  `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
+  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`) and per stage
+  `name`, `status` and `seconds`. A run cut short records the stages it ran. A failure to write
+  it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
 
