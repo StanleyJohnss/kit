@@ -84,8 +84,9 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     let script = if interpreter.starts_with("bash") {
         // bash parses a group whole before it runs any of it, so a command in the script that
         // reads stdin cannot eat the lines after it, and a script cut short in transfer is a
-        // syntax error rather than run in part.
-        [b"{\n", &script[..], b"\n}\n"].concat()
+        // syntax error rather than run in part. `{ ` with no newline keeps the line numbers in
+        // bash's errors and `$LINENO`, and turns a shebang into a comment.
+        [b"{ ", &script[..], b"\n}\n"].concat()
     } else {
         script
     };
@@ -184,14 +185,15 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
 }
 
 /// The remote command that reads the script from stdin: `python3 -` for a `.py` file or a
-/// python shebang, `bash -s` for a bash or sh shebang or none, with the shebang's options
-/// before the `-` or `-s` (`#!/bin/bash -e` runs `bash -e -s`).
+/// python shebang, `bash -O extglob -s` for a bash or sh shebang or none, with the shebang's
+/// options before the `-` or `-s` (`#!/bin/bash -e` runs `bash -O extglob -e -s`). bash parses
+/// the script whole, before a `shopt -s extglob` in it runs, so kit turns extglob on itself.
 fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
     let first = script.split(|&byte| byte == b'\n').next().unwrap_or_default();
     let first = String::from_utf8_lossy(first);
     let Some(shebang) = first.strip_prefix("#!") else {
         let python = path.extension().is_some_and(|extension| extension == "py");
-        return Ok(if python { "python3 -" } else { "bash -s" }.to_string());
+        return Ok(if python { "python3 -" } else { "bash -O extglob -s" }.to_string());
     };
     let mut words = shebang.split_whitespace();
     let mut program = words.next().unwrap_or_default().rsplit('/').next().unwrap_or_default();
@@ -200,7 +202,7 @@ fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
     }
     let (program, last) = match program {
         _ if program.starts_with("python") => ("python3", "-"),
-        "bash" | "sh" => ("bash", "-s"),
+        "bash" | "sh" => ("bash -O extglob", "-s"),
         _ => {
             return Err(usage(format!(
                 "{}: runs {shebang:?}; kit runs bash and Python",

@@ -535,16 +535,20 @@ wrappers (flock, a temporary HOME, a log, an exit marker).
 on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
 `-` or holds a space exits 2, so it cannot pass an ssh option.
 
-- The script goes through stdin to `ssh -o BatchMode=yes -T -- ALIAS bash -s`, or `python3 -`
-  for a `.py` file or a python shebang (`#!/usr/bin/env python3`). A `bash` or `sh` shebang and
-  none run with bash; any other shebang, and a script that cannot be read, exit 2. The
-  shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs `bash -e -s`,
-  `#!/usr/bin/env -S bash -euo pipefail` runs `bash -euo pipefail -s`, `#!/usr/bin/python3 -u`
-  runs `python3 -u -`; an option with characters other than letters, digits and `-_.,=+/:`
-  exits 2. kit sends a bash script wrapped in `{` and `}`, so bash reads it whole before it
-  runs any of it: a command in it that reads stdin (`cat`, `ffmpeg`, `docker exec -i`) gets
-  an empty stdin, and a script cut short in transfer fails as a syntax error instead of
-  running in part. `python3 -` reads the whole script before it runs it too. BatchMode makes
+- The script goes through stdin to `ssh -o BatchMode=yes -T -- ALIAS bash -O extglob -s`, or
+  `python3 -` for a `.py` file or a python shebang (`#!/usr/bin/env python3`). A `bash` or `sh`
+  shebang and none run with bash; any other shebang, and a script that cannot be read, exit 2.
+  The shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs
+  `bash -O extglob -e -s`, `#!/usr/bin/env -S bash -euo pipefail` runs
+  `bash -O extglob -euo pipefail -s`, `#!/usr/bin/python3 -u` runs `python3 -u -`; an option
+  with characters other than letters, digits and `-_.,=+/:` exits 2. kit sends a bash script
+  wrapped in `{ ` and `}`, so bash reads it whole before it runs any of it: a command in it
+  that reads stdin (`cat`, `ffmpeg`, `docker exec -i`) gets an empty stdin, and a script cut
+  short in transfer fails as a syntax error instead of running in part. bash's errors and
+  `$LINENO` keep the script's own line numbers. Because bash parses the script before any of
+  its `shopt` lines run, kit turns extglob on itself, and an alias the script defines is not
+  expanded in it: use a function instead. `python3 -` reads the whole script before it runs
+  it too. BatchMode makes
   ssh fail at once where it would ask for a password or to accept a new host key.
 - stdout and stderr go to one file: `--out F` (replaced if it exists; the script itself exits
   2), else
