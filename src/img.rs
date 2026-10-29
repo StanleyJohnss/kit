@@ -20,6 +20,11 @@ use crate::Ctx;
 use crate::output::{FileResult, print_files, print_json, size, usage};
 use crate::project::{default_out, uid};
 
+mod sheet;
+mod svg;
+
+pub use sheet::SheetArgs;
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Print the dimensions and size of each image.
@@ -37,6 +42,8 @@ pub enum Command {
     Diff(DiffArgs),
     /// Write images in another format.
     Convert(ConvertArgs),
+    /// Lay images out in a grid, each under its label.
+    Sheet(SheetArgs),
 }
 
 #[derive(clap::Args)]
@@ -181,7 +188,7 @@ impl Format {
             Some("png") => Ok(Some(Format::Png)),
             Some("jpg" | "jpeg") => Ok(Some(Format::Jpeg(80))),
             Some("webp") => Ok(Some(Format::Webp)),
-            Some("gif" | "avif" | "bmp" | "tif" | "tiff") => {
+            Some("gif" | "avif" | "bmp" | "tif" | "tiff" | "svg" | "svgz") => {
                 Err(usage(format!("{}: kit writes .png, .jpg or .webp", path.display())))
             }
             _ => Ok(None),
@@ -225,6 +232,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Slice(args) => slice(ctx, args),
         Command::Diff(args) => diff(ctx, args),
         Command::Convert(args) => convert(ctx, args),
+        Command::Sheet(args) => sheet::sheet(ctx, args),
     }
 }
 
@@ -275,30 +283,37 @@ fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
         (None, None) => unreachable!("clap requires --scale or --width"),
     };
     let size = |input: &Input| match (args.scale, args.width) {
-        (Some(scale), _) => scaled_size(input.width, input.height, Some(scale)),
-        (None, to_width) => {
-            let to_width = to_width.unwrap_or(input.width);
-            (to_width, scale_side(input.height, f64::from(to_width) / f64::from(input.width)))
-        }
+        (Some(scale), _) => input.scaled(scale),
+        (None, to_width) => input.at_width(to_width.unwrap_or(input.width)),
     };
-    let jobs = plan(ctx, &args.files, args.out.as_deref(), &suffix, None)?;
-    for job in &jobs {
+    let mut jobs = plan(ctx, &args.files, args.out.as_deref(), &suffix, None)?;
+    for job in &mut jobs {
         let (to_width, to_height) = size(&job.input);
         check_size(to_width, to_height, job.format)?;
+        job.input.draw_at((to_width, to_height));
     }
     finish(
         ctx,
         write_all(&jobs, None, |job, image| {
-            let ((width, height), (to_width, to_height)) = (image.dimensions(), size(&job.input));
-            let filter = match args.filter {
-                Some(Filter::Nearest) => FilterType::Nearest,
-                Some(Filter::Smooth) => FilterType::Lanczos3,
-                None if width.max(height) <= 64 && to_width > width => FilterType::Nearest,
-                None => FilterType::Lanczos3,
-            };
+            let (to_width, to_height) = size(&job.input);
+            if image.dimensions() == (to_width, to_height) {
+                return None;
+            }
+            let filter = filter_for(image.dimensions(), to_width, args.filter);
             Some(resize(image, to_width, to_height, filter))
         }),
     )
+}
+
+/// Nearest-neighbour to enlarge an image of up to 64 px, such as an icon, and Lanczos otherwise,
+/// unless `asked` picks one.
+fn filter_for((width, height): (u32, u32), to_width: u32, asked: Option<Filter>) -> FilterType {
+    match asked {
+        Some(Filter::Nearest) => FilterType::Nearest,
+        Some(Filter::Smooth) => FilterType::Lanczos3,
+        None if width.max(height) <= 64 && to_width > width => FilterType::Nearest,
+        None => FilterType::Lanczos3,
+    }
 }
 
 fn convert(ctx: &Ctx, args: ConvertArgs) -> Result<()> {
@@ -340,7 +355,7 @@ pub fn slice_capture(
     }
     let image = pixels()?;
     let (width, total) = image.dimensions();
-    let input = Input { path: path.to_path_buf(), format, width, height: total };
+    let input = Input { path: path.to_path_buf(), format, width, height: total, svg: None };
     let base = Job { input, path: path.to_path_buf(), format, rows: None, warnings: Vec::new() };
     let jobs = strip_jobs(vec![base], height, 0, None)?;
     check_paths(&jobs, &[], false)?;
@@ -414,12 +429,12 @@ fn cut_strip(job: &Job, image: &DynamicImage, scale: Option<f64>) -> Option<Dyna
 /// A size scaled by `scale`.
 fn scaled_size(width: u32, height: u32, scale: Option<f64>) -> (u32, u32) {
     let Some(scale) = scale else { return (width, height) };
-    (scale_side(width, scale), scale_side(height, scale))
+    (scale_side(f64::from(width), scale), scale_side(f64::from(height), scale))
 }
 
-/// A side scaled by `scale`, at least a pixel.
-fn scale_side(side: u32, scale: f64) -> u32 {
-    ((f64::from(side) * scale).round() as u32).max(1)
+/// A side scaled by `scale` and rounded, at least a pixel.
+fn scale_side(side: f64, scale: f64) -> u32 {
+    ((side * scale).round() as u32).max(1)
 }
 
 #[derive(Serialize)]
@@ -582,11 +597,28 @@ struct Input {
     format: Format,
     width: u32,
     height: u32,
+    svg: Option<Svg>,
+}
+
+/// What an SVG input adds.
+#[derive(Clone, Copy)]
+struct Svg {
+    /// The size it declares, in fractions of a pixel.
+    size: (f64, f64),
+    /// The size `load` draws it at: its own unless a command scales it.
+    drawn: (u32, u32),
 }
 
 impl Input {
-    /// Reads the header. A file that is missing or is not an image is a usage error.
+    /// Reads the header, or the size an SVG declares, rounded to whole pixels. A file that is
+    /// missing or is not an image is a usage error. Results of an SVG are PNG.
     fn open(path: &Path) -> Result<Input> {
+        if svg::is_svg(path) {
+            let size = svg::size(path)?;
+            let (width, height) = (scale_side(size.0, 1.0), scale_side(size.1, 1.0));
+            let svg = Some(Svg { size, drawn: (width, height) });
+            return Ok(Input { path: shown(path)?, format: Format::Png, width, height, svg });
+        }
         let reader = reader(path)?;
         let format = match reader.format() {
             Some(ImageFormat::Jpeg) => Format::Jpeg(90),
@@ -594,10 +626,45 @@ impl Input {
             _ => Format::Png,
         };
         let (width, height) = reader.into_dimensions().map_err(|error| unreadable(path, &error))?;
-        Ok(Input { path: shown(path)?, format, width, height })
+        Ok(Input { path: shown(path)?, format, width, height, svg: None })
+    }
+
+    /// The size before rounding, which an SVG declares in fractions of a pixel.
+    fn exact(&self) -> (f64, f64) {
+        self.svg.map_or((f64::from(self.width), f64::from(self.height)), |svg| svg.size)
+    }
+
+    /// The size scaled by `scale`.
+    fn scaled(&self, scale: f64) -> (u32, u32) {
+        let (width, height) = self.exact();
+        (scale_side(width, scale), scale_side(height, scale))
+    }
+
+    /// The size scaled to `width`, of the same shape.
+    fn at_width(&self, to_width: u32) -> (u32, u32) {
+        let (width, height) = self.exact();
+        (to_width, scale_side(height, f64::from(to_width) / width))
+    }
+
+    /// Makes `load` draw an SVG at `size` rather than at its own size to be scaled after.
+    fn draw_at(&mut self, size: (u32, u32)) {
+        if let Some(svg) = &mut self.svg {
+            svg.drawn = size;
+        }
     }
 
     fn load(&self) -> Result<DynamicImage> {
+        if let Some(Svg { drawn: (width, height), .. }) = self.svg {
+            // The image crate limits what it decodes; an SVG that declares a huge size gets the
+            // limit of results.
+            if too_many_pixels(width, height) {
+                let path = self.path.display();
+                let problem =
+                    format!("drawn at {width}x{height}, it has more than {MAX_PIXELS} pixels");
+                return Err(usage(format!("{path}: {problem}")));
+            }
+            return Ok(DynamicImage::ImageRgba8(svg::draw(&self.path, (width, height))?));
+        }
         reader(&self.path)?.decode().map_err(|error| unreadable(&self.path, &error))
     }
 }
@@ -715,12 +782,15 @@ fn check_paths(jobs: &[Job], others: &[&Input], exact: bool) -> Result<()> {
 /// crate reads by default, so kit can open its own results again.
 const MAX_PIXELS: u64 = 100_000_000;
 
+fn too_many_pixels(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) > MAX_PIXELS
+}
+
 /// Refuses a result that kit could not read back or its format cannot hold.
 fn check_size(width: u32, height: u32, format: Format) -> Result<()> {
-    let pixels = u64::from(width) * u64::from(height);
-    let problem = if pixels == 0 {
+    let problem = if u64::from(width) * u64::from(height) == 0 {
         "has no pixels".to_owned()
-    } else if pixels > MAX_PIXELS {
+    } else if too_many_pixels(width, height) {
         format!("has more than {MAX_PIXELS} pixels")
     } else if width.max(height) > format.max_side() {
         format!("does not fit {}, which holds {} px on a side", format.name(), format.max_side())
