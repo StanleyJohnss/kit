@@ -553,7 +553,7 @@ fn deploy(
         Err(error) => {
             remote.let_go(&owner, &mut outcome);
             if let Some(unlocking) = outcome.error {
-                let _ = writeln!(io::stderr(), "kit: {unlocking}");
+                remote.warn(&unlocking);
             }
             return Err(error);
         }
@@ -797,7 +797,7 @@ fn rollback(
             }
             remote.let_go(&owner, &mut outcome);
             if let Some(unlocking) = outcome.error {
-                let _ = writeln!(io::stderr(), "kit: {unlocking}");
+                remote.warn(&unlocking);
             }
             return Err(error);
         }
@@ -817,7 +817,7 @@ fn rollback(
         Started::No(error) => {
             remote.let_go(&owner, &mut outcome);
             if let Some(unlocking) = outcome.error {
-                let _ = writeln!(io::stderr(), "kit: {unlocking}");
+                remote.warn(&unlocking);
             }
             return Err(error);
         }
@@ -1172,9 +1172,24 @@ impl Remote<'_> {
                     anyhow!("{error:#}; the lock may stay after a second signal: {UNLOCK}")
                 });
             }
-            let _ = self.unlock(Some(owner));
+            if let Err(unlocking) = self.unlock(Some(owner)) {
+                return checked.map_err(|error| {
+                    anyhow!("{error:#}; the lock may stay: {unlocking:#}; {UNLOCK}")
+                });
+            }
         }
         checked
+    }
+
+    /// A line that no outcome carries, such as a lock left after an error: on stderr and in
+    /// the log.
+    fn warn(&self, line: &str) {
+        // After SIGHUP the terminal may be gone, and eprintln! would panic.
+        let _ = writeln!(io::stderr(), "kit: {line}");
+        if let Some(mut file) = self.log.and_then(|log| File::options().append(true).open(log).ok())
+        {
+            let _ = writeln!(file, "{HEADER}warning\n{line}");
+        }
     }
 
     /// Lets the lock go before a transaction started, unless a second signal came; a failure
