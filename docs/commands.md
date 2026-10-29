@@ -28,6 +28,8 @@ come from the transcript study described there.
       `__Secure-` and `__Host-` names work there;
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
       `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
+      `kit render` has no such flag and follows the key, so a template's
+      `prefers-reduced-motion` rules apply under it.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
@@ -242,11 +244,11 @@ Flags, with what agents used in ~480 scratch scripts:
   patches of 32 px: a 1440 wide image may be 1568 tall (2205 patches). Agents looked at 4 to 8
   separate images per check, and at full pages shrunk until the text was unreadable.
 - `--sheet` adds one PNG after a target's captures, `<name>-sheet.png` next to them, with every
-  capture under its label: widths across, schemes down, each scaled by one factor of its CSS
-  pixels so the widths compare, the sheet within the budget. A capture taller than its cell
-  shows its top, and a second line of its label says how much in CSS pixels:
-  `top 878 of 17192 px`.
-  With `--pages` each page gets its sheet. `--sheet` does not go with `--all` or `--steps`.
+  capture under its label, the width and, unless the only scheme is light, the scheme: widths
+  across, schemes down, each scaled by one factor of its CSS pixels so the widths compare, the
+  sheet within the budget. A capture taller than its cell shows its top, and a second line of
+  its label says how much in CSS pixels: `top 878 of 17192 px`. With `--pages` each page gets
+  its sheet. `--sheet` does not go with `--all` or `--steps`.
 - `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
   instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
   then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
@@ -667,7 +669,8 @@ transcripts hold 957 more inline Pillow snippets.
   to 4, `--width` scales every image to W px wide (icons up to 64 px with nearest-neighbour),
   and `--dark` puts the sheet on a dark background, for dark themes and light icons. A thin
   line frames each image, so a white page stays visible on white. The type grows with the
-  images, so the labels stay readable when the sheet is shown smaller. Labels use the first
+  images, so the labels stay readable when the sheet is shown smaller; a label wider than its
+  column is set smaller, down to half the size, and cut beyond that. Labels use the first
   installed of Helvetica, Arial, Noto Sans, DejaVu Sans and Liberation Sans, or else the first
   system face that is not monospaced, emoji or symbols; on a machine without fonts the sheet
   has no labels and a warning says so.
@@ -1070,21 +1073,29 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   in the 2 s after, nearest the candidate, moved onto the strongest onset within 80 ms;
 - the tempo: the grid from 88 to 176 BPM, at its best phase, that collects the most onset
   strength over up to 40 s after the slam, then a least-squares line through the onset peaks
-  on its beats over up to 120 s; a whole number when within 0.03 of one. The octave is fixed,
-  so a track felt at 75 reads 150. Trap's kicks on dotted beats make the grid at 2/3 of the
-  tempo nearly as strong as the real one, so of two tempos 3:2 apart the faster wins when it
-  scores 75 % of the slower;
+  on its beats over 40 s and over up to 120 s. Each line is kept when within 0.3 BPM of the
+  grid's tempo, or 0.3 × 40 / S over a span of S < 40 s (up to 3 BPM over 4 s), where the grid
+  is coarser, so the tempo agrees with the grid of the drop and `offset`; a whole number when
+  within 0.03 of one. The octave is fixed, so a track felt at 75 reads 150. Trap's kicks on dotted beats make
+  the grid at 2/3 of the tempo nearly as strong as the real one, so of two tempos 3:2 apart the
+  faster wins when it scores 75 % of the slower;
 - the drop is the grid's beat when the slam is within 45 ms of one, and `offset` is 0.
   Otherwise the drop stays on the slam, lined up on the hits a whole number of beats after it,
   and `offset` is the time to the drums' next beat;
 - `low` and `mix` are the power of the 2 s after the drop over the 2 s before;
 - `--near T` measures the candidate nearest T instead of the strongest one, or, with none
-  within 1 s of T, the low band's rise nearest T. A T past the end exits with 2. A file under
-  8 s or a silent one is an error, and with under 5 s after the drop, or no hits in them, the
-  line says `no tempo`;
+  within 1 s of T, the low band's rise nearest T. A T past the end, a file ffmpeg exits with
+  an error on, one under 8 s and a silent one exit with 2; ffmpeg killed by a signal exits
+  with 1. With several files kit measures them all, prints the error of each one that fails
+  on stderr (in the array with `--json`) and exits with the worst code;
+- with under 5 s after the drop, or with hits on under 8 of the beats there (half of them when
+  there are fewer than 16), the line says `no tempo`. A hit is an onset peak within 30 ms of
+  the beat, at least a tenth as high as the beats' 75th percentile, so a slam far above the
+  drums does not raise it, and above the flicker of a steady tone: a steady tone with one onset
+  has one hit;
 - `--json` prints an array: `path`, `duration`, `bpm` (null for `no tempo`), `drop`, `offset`,
   `low_db`, `mix_db` (both null for a drop in the first 0.25 s, `at the start` in the line) and
-  `others`, each `{ drop, low_db, mix_db }`;
+  `others`, each `{ drop, low_db, mix_db }`. A file that fails is `{ path, error }`;
 - on the 31 tracks of polyshop's `pool.json` and `round2.json` (October 2026) every tempo
   came within 0.5 BPM of the record, and `--near` put 30 drops within 50 ms of it. The
   strongest candidate was the recorded drop in 22 tracks, and 7 more list it after `also`. A

@@ -147,18 +147,21 @@ pub fn capture_sheet(captures: Vec<Capture>, cols: usize, path: &Path) -> Result
         let mut labels = Vec::new();
         for ((input, capture), &(width, height)) in inputs.iter().zip(&captures).zip(&css) {
             let size = (scale_side(width, scale), scale_side(height, scale));
-            if size.1 <= cell {
-                sizes.push(size);
+            // The rows of the capture that fill the cell at the capture's own scale. A capture
+            // a rounding taller than the cell that keeps every row is whole, not cut, at the
+            // height its width's scale gives.
+            let factor = f64::from(size.0) / f64::from(input.width);
+            let kept = ((f64::from(cell) / factor) as u32).clamp(1, input.height);
+            if size.1 <= cell || kept == input.height {
+                let whole = (f64::from(input.height) * factor).round() as u32;
+                sizes.push((size.0, if size.1 <= cell { size.1 } else { whole }));
                 shown.push(input.height);
                 labels.push(capture.label.clone());
                 continue;
             }
-            // The rows of the capture that fill the cell at the capture's own scale.
-            let factor = f64::from(size.0) / f64::from(input.width);
-            let rows = ((f64::from(cell) / factor) as u32).clamp(1, input.height);
             sizes.push((size.0, cell));
-            shown.push(rows);
-            let top = (f64::from(rows) / capture.dpr).round();
+            shown.push(kept);
+            let top = (f64::from(kept) / capture.dpr).round();
             labels.push(format!("{}\ntop {top} of {} px", capture.label, height.round()));
         }
         if lines == 1 && shown.iter().zip(&inputs).any(|(&rows, input)| rows < input.height) {
@@ -253,12 +256,15 @@ pub(super) fn draw(
         let (x, cell) = layout.columns[index % cols];
         let row = index / cols;
         let y = side(layout.tops[row]);
-        for (number, line) in (0..).zip(label.splitn(lines as usize, '\n')) {
-            match svg::label(line, cell, text, theme.text)? {
-                Some(line) => blend(&mut sheet, &line, x, y + number * (text * 5 / 4)),
-                None if warnings.is_empty() => warnings.push("no fonts for the labels".to_owned()),
-                None => {}
+        let label: Vec<&str> = label.splitn(lines as usize, '\n').collect();
+        match svg::label(&label, cell, text, theme.text)? {
+            Some(images) => {
+                for (number, line) in (0..).zip(&images) {
+                    blend(&mut sheet, line, x, y + number * (text * 5 / 4));
+                }
             }
+            None if warnings.is_empty() => warnings.push("no fonts for the labels".to_owned()),
+            None => {}
         }
         let (to_width, to_height) = sizes[index];
         input.draw_at((to_width, to_height));
