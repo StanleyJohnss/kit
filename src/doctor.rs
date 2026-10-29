@@ -107,7 +107,7 @@ fn program(name: &'static str) -> Result<(PathBuf, Option<String>), String> {
     tools::on_path(name).map(|path| (path, None)).ok_or_else(|| install_hint(name))
 }
 
-fn install_hint(name: &str) -> String {
+pub fn install_hint(name: &str) -> String {
     match name {
         "ffmpeg" | "ffprobe" if tools::MAC => "brew install ffmpeg".into(),
         "ffmpeg" | "ffprobe" => "sudo box-admin apt-install ffmpeg".into(),

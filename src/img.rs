@@ -24,7 +24,7 @@ use crate::project::{default_out, uid};
 mod sheet;
 mod svg;
 
-pub use sheet::SheetArgs;
+pub use sheet::{SheetArgs, draw_sheet};
 pub use svg::size as svg_size;
 
 #[derive(clap::Subcommand)]
@@ -217,7 +217,7 @@ impl Format {
 }
 
 /// Parses `X,Y,W,H`.
-fn four<T: FromStr>(text: &str) -> Result<[T; 4], String> {
+pub fn four<T: FromStr>(text: &str) -> Result<[T; 4], String> {
     let wrong = || format!("{text}: use X,Y,W,H");
     let parts: Vec<T> = text
         .split(',')
@@ -978,7 +978,7 @@ fn link_target(path: &Path) -> Result<PathBuf> {
 
 /// Creates a file in `dir` that did not exist before, so that no file or symlink someone else put
 /// there in advance receives the image.
-fn temp_file(dir: &Path) -> Result<(PathBuf, File)> {
+pub fn temp_file(dir: &Path) -> Result<(PathBuf, File)> {
     // A process-wide counter, since `kit replace` stages many files in one folder at once.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     for _ in 0..100 {
