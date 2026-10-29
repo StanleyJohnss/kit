@@ -1,6 +1,5 @@
 //! `kit pr`: open, update, show and merge a branch's pull request on Gitea.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::gitea::{Repo, fetch, git};
+use crate::gitea::{Repo, fetch, git, read_text, replace_once};
 use crate::output::{print_json, usage};
 
 #[derive(clap::Subcommand)]
@@ -90,6 +89,10 @@ struct Pull {
 struct Branch {
     #[serde(rename = "ref")]
     name: String,
+    /// The branch name, which stays when Gitea moves `ref` to `refs/pull/N/head` after the
+    /// branch is deleted.
+    #[serde(default, skip_serializing)]
+    label: Option<String>,
     sha: String,
     #[serde(skip_serializing)]
     repo: Option<RepoName>,
@@ -145,10 +148,6 @@ fn patch(repo: &Repo, pr: &Pull, mut change: Value) -> Result<Pull> {
         .context("reading the pull request")
 }
 
-fn read_body(file: &Path) -> Result<String> {
-    fs::read_to_string(file).map_err(|error| usage(format!("{}: {error}", file.display())))
-}
-
 #[derive(Serialize)]
 struct Opened {
     number: u64,
@@ -158,7 +157,7 @@ struct Opened {
 }
 
 fn open(ctx: &Ctx, repo: &Repo, body_file: &Path, base: &str, title: Option<String>) -> Result<()> {
-    let body = read_body(body_file)?;
+    let body = read_text(body_file)?;
     let root = &repo.root;
     let branch = git(root, &["symbolic-ref", "--short", "-q", "HEAD"])
         .map_err(|_| usage("HEAD is detached: check out the task branch"))?;
@@ -198,25 +197,52 @@ fn open(ctx: &Ctx, repo: &Repo, body_file: &Path, base: &str, title: Option<Stri
     Ok(())
 }
 
-/// The open PR from `branch` of this repository into `base`, looked for on every page.
+/// The open PR from `branch` of this repository into `base`.
 fn find_open(repo: &Repo, branch: &str, base: &str) -> Result<Option<Pull>> {
+    find(repo, "open", |pr| pr.head.name == branch && pr.base.name == base)
+}
+
+/// What `kit task land` needs of a PR.
+pub struct Landing {
+    pub number: u64,
+    pub merged: bool,
+    pub state: String,
+    pub base: String,
+    pub head_sha: String,
+}
+
+/// The open PR from `branch` of this repository, or else the most recently updated one in any
+/// state: an open PR means the branch's latest work has not merged, however old the merged one.
+pub fn latest(repo: &Repo, branch: &str) -> Result<Option<Landing>> {
+    let from = |pr: &Pull| pr.head.name == branch || pr.head.label.as_deref() == Some(branch);
+    let pr = match find(repo, "open", from)? {
+        Some(pr) => Some(pr),
+        None => find(repo, "all", from)?,
+    };
+    Ok(pr.map(|pr| Landing {
+        number: pr.number,
+        merged: pr.merged,
+        state: pr.state,
+        base: pr.base.name,
+        head_sha: pr.head.sha,
+    }))
+}
+
+/// The first PR in `state` from this repository that `matches`, the most recently updated
+/// first, looked for on every page.
+fn find(repo: &Repo, state: &str, matches: impl Fn(&Pull) -> bool) -> Result<Option<Pull>> {
     for page in 1.. {
-        let list =
-            repo.get(&format!("repos/{{owner}}/{{repo}}/pulls?state=open&limit=50&page={page}"))?;
+        let list = repo.get(&format!(
+            "repos/{{owner}}/{{repo}}/pulls?state={state}&sort=recentupdate&limit=50&page={page}"
+        ))?;
         let pulls: Vec<Pull> = serde_json::from_value(list).context("reading the pull requests")?;
         if pulls.is_empty() {
             break;
         }
-        let same = |pr: &Pull| {
-            pr.head.name == branch
-                && pr.base.name == base
-                && pr
-                    .head
-                    .repo
-                    .as_ref()
-                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
+        let here = |pr: &Pull| {
+            pr.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
         };
-        if let Some(pr) = pulls.into_iter().find(same) {
+        if let Some(pr) = pulls.into_iter().find(|pr| here(pr) && matches(pr)) {
             return Ok(Some(pr));
         }
     }
@@ -227,16 +253,11 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     let pr = read(repo, args.number)?;
     let mut change = json!({});
     if let Some(file) = &args.body_file {
-        change["body"] = read_body(file)?.into();
+        change["body"] = read_text(file)?.into();
     }
     if let Some([old, new]) = args.replace.as_deref() {
         let body = pr.body.as_deref().unwrap_or_default();
-        match body.matches(old.as_str()).count() {
-            _ if old.is_empty() => return Err(usage("--replace: OLD is empty")),
-            1 => change["body"] = body.replacen(old.as_str(), new, 1).into(),
-            0 => return Err(usage(format!("--replace: #{} has no {old:?}", pr.number))),
-            n => return Err(usage(format!("--replace: {old:?} is in #{} {n} times", pr.number))),
-        }
+        change["body"] = replace_once(body, old, new, pr.number)?.into();
     }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();

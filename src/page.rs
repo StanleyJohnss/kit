@@ -33,6 +33,9 @@ pub const SETTLE: Duration = Duration::from_millis(400);
 pub struct PageConfig {
     /// `false` turns consent off; a table sets the localStorage key and value.
     consent: Option<ConsentSetting>,
+    /// The paths of the project's pages, for `kit site check` instead of the sitemap's.
+    #[serde(default)]
+    pub pages: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

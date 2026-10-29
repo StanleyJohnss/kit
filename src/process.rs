@@ -201,7 +201,8 @@ fn exists(target: i32) -> bool {
     sent || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-fn signal_group(pgid: i32, signal: i32) {
+/// Sends `signal` to the process group `pgid`; groups 0 and 1 are refused.
+pub fn signal_group(pgid: i32, signal: i32) {
     if pgid > 1 {
         // SAFETY: kill has no memory effects; a group that is gone gives ESRCH.
         unsafe { libc::kill(-pgid, signal) };
