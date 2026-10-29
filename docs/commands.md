@@ -1448,9 +1448,12 @@ seconds (30 by default):
   (Rust `regex` syntax). Both flags repeat, and the wait ends at the first marker found, the
   earliest line first, then the order `--contains` before `--match`. A line ends at `\n`,
   `\r\n` or `\r`, and the unfinished last line counts once it holds a character, so an empty
-  file has no lines. The first check reads the whole file, a later
-  one only what it gained, and the whole file again when it shrank or another file took its
-  name. A marker that was already there before the wait ends it at once;
+  file has no lines. The first check reads the whole file, a later one only what it gained,
+  and the whole file again when it shrank, another file took its name or the last 64 bytes
+  the checks read changed, as when a log is cut and written again past its old end. A line
+  still unfinished at a check is kept for the next one up to its last 64 KiB, so a regular
+  expression may miss a match that spans more of a longer line. A marker that was already
+  there before the wait ends it at once;
 - `--pid N`: the process has exited; a zombie counts as exited.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints

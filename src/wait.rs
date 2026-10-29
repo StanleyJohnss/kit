@@ -6,7 +6,7 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::ArgGroup;
+use memchr::memmem;
 use regex::bytes::Regex;
 use serde::Serialize;
 
@@ -31,6 +32,12 @@ const NO_ANSWER: &str = "no answer in time";
 
 /// The most of a file a wait for markers reads at once.
 const CHUNK: u64 = 1 << 20;
+
+/// The most of an unfinished line a wait for markers keeps for the next check.
+const LINE: usize = 64 << 10;
+
+/// The bytes before the end of what a wait for markers read that show the file still holds them.
+const SIGN: usize = 64;
 
 #[derive(clap::Args)]
 #[command(group(ArgGroup::new("target").required(true).args(["url", "port", "file", "pid"])))]
@@ -76,12 +83,13 @@ pub enum Marker {
     Regex(Regex),
 }
 
-/// How far the checks have read a file: its inode, the bytes read, the line they ended in the
-/// middle of, the count of whole lines and the last line that was not blank.
+/// How far the checks have read a file: its inode, the bytes read and the last of them, the line
+/// they ended in the middle of, the count of whole lines and the last line that was not blank.
 #[derive(Default)]
 pub struct Scan {
     inode: u64,
     read: u64,
+    tail: Vec<u8>,
     partial: Vec<u8>,
     lines: usize,
     last: String,
@@ -264,14 +272,10 @@ fn root(error: &reqwest::Error) -> String {
     cause.to_string()
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty() || haystack.windows(needle.len()).any(|window| window == needle)
-}
-
 impl Marker {
     fn hits(&self, line: &[u8]) -> bool {
         match self {
-            Marker::Text(text) => find(line, text.as_bytes()),
+            Marker::Text(text) => memmem::find(line, text.as_bytes()).is_some(),
             Marker::Regex(regex) => regex.is_match(line),
         }
     }
@@ -285,20 +289,29 @@ impl Marker {
 }
 
 impl Scan {
-    /// Reads what `path` gained since the last call, or all of it when it shrank or another
-    /// file took its name, and looks for the markers line by line, a line ending at \n, \r\n or
-    /// \r, the unfinished last line included. Ok holds the first marker found or what kit saw
-    /// instead; Err is an I/O error.
+    /// Reads what `path` gained since the last call, or all of it when it shrank, another file
+    /// took its name or the last bytes read changed, and looks for the markers line by line, a
+    /// line ending at \n, \r\n or \r, the unfinished last line included. Ok holds the first
+    /// marker found or what kit saw instead; Err is an I/O error.
     fn read_on(&mut self, path: &Path, markers: &[Marker]) -> io::Result<Result<String, String>> {
         let mut file = File::open(path)?;
         let meta = file.metadata()?;
-        if meta.ino() != self.inode || meta.len() < self.read {
+        // A log cut and written again past its old end between two checks keeps its inode and
+        // grows, but holds other bytes where the last check stopped.
+        let mut tail = vec![0; self.tail.len()];
+        let at = self.read - self.tail.len() as u64;
+        let kept = meta.len() >= self.read && file.read_exact_at(&mut tail, at).is_ok();
+        if meta.ino() != self.inode || !kept || tail != self.tail {
             *self = Scan { inode: meta.ino(), ..Scan::default() };
         }
         file.seek(SeekFrom::Start(self.read))?;
         loop {
             let gained = (&mut file).take(CHUNK).read_to_end(&mut self.partial)?;
             self.read += gained as u64;
+            let new = &self.partial[self.partial.len() - gained..];
+            let keep = SIGN.saturating_sub(new.len()).min(self.tail.len());
+            self.tail.drain(..self.tail.len() - keep);
+            self.tail.extend_from_slice(&new[new.len().saturating_sub(SIGN)..]);
             if let Some(found) = self.scan(markers) {
                 return Ok(Ok(found));
             }
@@ -314,8 +327,9 @@ impl Scan {
         Ok(Err(seen))
     }
 
-    /// Looks for the markers in the lines of `partial`, keeps the unfinished last line there
-    /// and returns the first marker found with its line.
+    /// Looks for the markers in the lines of `partial`, keeps the unfinished last line there, up
+    /// to its last LINE bytes so that a line without breaks is not searched again whole on every
+    /// check, and returns the first marker found with its line.
     fn scan(&mut self, markers: &[Marker]) -> Option<String> {
         let buffer = std::mem::take(&mut self.partial);
         let mut rest = &buffer[..];
@@ -350,13 +364,13 @@ impl Scan {
                     Some(_) => {}
                 }
             }
-            self.lines += usize::from(rest[next - 1] == b'\n');
+            self.lines += 1;
             rest = &rest[next..];
         }
         if let Some(line) = last {
             self.last = text(line);
         }
-        self.partial = rest.to_vec();
+        self.partial = rest[rest.len().saturating_sub(LINE)..].to_vec();
         None
     }
 }
