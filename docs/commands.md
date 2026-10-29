@@ -2189,14 +2189,14 @@ removed old release 20261027T110312Z-0c9a7e1
      (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A `current`
      that is a directory rather than a link stops it, and the release is removed, so a
      rollback cannot pick a release that was never live;
-   - runs `after`, when set, with `sh -c` in `current`. On a host with `setsid` (util-linux
-     or BusyBox), `after` runs in a process group of its own. Past `--timeout` seconds (up to
-     one more, as the host counts whole seconds) the whole group, the children of `after`
-     among them, gets SIGTERM, and SIGKILL 3 seconds later, and `after` counts as failed
-     (`after did not finish in Ns and was stopped`). What `after` leaves running when it ends
-     in time, such as a server it starts, stays; give it a log of its own, since what it
-     prints goes to `runs/ID.out`, which the next deploy removes. On a host without `setsid`,
-     such as macOS, `after` runs until it ends;
+   - runs `after`, when set, with `sh -c` in `current`. Past `--timeout` seconds (up to one
+     more, as the host counts whole seconds) it gets SIGTERM, and SIGKILL 3 seconds later,
+     and counts as failed (`after did not finish in Ns and was stopped`). On a host with
+     `setsid` (util-linux or BusyBox) `after` runs in a process group of its own, and the
+     signals reach the whole group, its children among them; without `setsid`, as on macOS,
+     they reach its `sh -c` alone, and its children can run on. What `after` leaves running
+     when it ends in time, such as a server it starts, stays; give it a log of its own, since
+     what it prints goes to `runs/ID.out`, which the next deploy removes;
    - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
      verdict, the file `runs/ID.verdict`;
    - on `ok`, keeps the release and removes the releases older than the newest `keep`, never
@@ -2217,10 +2217,9 @@ removed old release 20261027T110312Z-0c9a7e1
    write that fails is tried again every second while the host waits for it, and one whose
    connection dropped after the host took it counts as written. Then kit waits for the final
    line and prints what the host did: the host's final state is what kit reports, also in
-   `--json`. kit waits `--timeout` + 65 seconds for `ready`; past that,
-   as with an `after` that runs on with no `setsid` on the host, it writes `abort`, which the
-   host follows once `after` ends. A good deploy exits 0, a release that did not stay live
-   exits 1.
+   `--json`. kit waits `--timeout` + 65 seconds for `ready`; past that it writes `abort`,
+   which the host follows once `after` ends. A good deploy exits 0, a release that did not
+   stay live exits 1.
 6. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
    run in a process group of their own, so a signal reaches kit alone. A signal kit catches
    stops the whole group; on Linux the build's `sh -c` and each ssh also die with a kit killed

@@ -28,7 +28,7 @@ use crate::{process, tools, wait};
 
 const SCRIPT: &str = include_str!("deploy.sh");
 const KEEP: usize = 5;
-/// How long kit waits for the host past `--timeout`, when the host stops `after` with `setsid`.
+/// How long kit waits for the host past `--timeout`, when the host stops `after`.
 const AFTER_GRACE: Duration = Duration::from_secs(5);
 /// The bound of a call to the host other than the upload and the state's polls.
 const CALL: Duration = Duration::from_secs(60);

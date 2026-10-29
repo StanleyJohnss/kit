@@ -33,31 +33,35 @@ switch() {
     fi
 }
 
-# Runs `after` ($2) in the live release, in a subshell of its own. Where the host has `setsid`,
-# `after` runs in a process group of its own: once it runs past $1 seconds, the whole group
-# gets SIGTERM, and SIGKILL 3 seconds later, and `after` exits 124. What `after` leaves running
-# when it ends in time, such as a server it started, stays.
+# Runs `after` ($2) in the live release, in a subshell of its own. Once it runs past $1 seconds,
+# it gets SIGTERM, and SIGKILL 3 seconds later, and exits 124. Where the host has `setsid`,
+# `after` runs in a process group of its own, and the signals reach the whole group; elsewhere
+# they reach its `sh -c` alone. What `after` leaves running when it ends in time, such as a
+# server it started, stays.
 after() (
     if [ -z "$2" ]; then exit 0; fi
     echo "== kit deploy after $(live)"
     cd "$base/current" || exit 1
-    if ! command -v setsid >/dev/null 2>&1; then
-        sh -c "$2"
-        exit
+    if command -v setsid >/dev/null 2>&1; then
+        # A background job is no group leader, so setsid makes its pid the id of a new group.
+        setsid sh -c "$2" &
+        pid=$!
+        target=-$pid
+    else
+        sh -c "$2" &
+        pid=$!
+        target=$pid
     fi
-    # A background job is no group leader, so setsid makes its pid the id of a new group.
-    setsid sh -c "$2" &
-    pid=$!
     # A second more, as `date +%s` counts whole seconds.
     end=$(($(date +%s) + $1 + 1))
     while kill -0 "$pid" 2>/dev/null; do
         if [ "$(date +%s)" -ge "$end" ]; then
-            kill -TERM "-$pid" 2>/dev/null
+            kill -TERM "$target" 2>/dev/null
             end=$(($(date +%s) + 3))
-            while kill -0 "-$pid" 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do
+            while kill -0 "$target" 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do
                 sleep 0.2 2>/dev/null || sleep 1
             done
-            kill -KILL "-$pid" 2>/dev/null
+            kill -KILL "$target" 2>/dev/null
             wait "$pid"
             exit 124
         fi
