@@ -6,8 +6,8 @@ use anyhow::Result;
 use image::{DynamicImage, GenericImageView, Rgb, RgbImage, Rgba, RgbaImage, imageops};
 
 use super::{
-    Format, Input, Job, check_paths, check_size, filter_for, finish, name_results, resize, save,
-    stem, svg,
+    Format, Input, Job, LOOK_SIDE, check_paths, check_size, filter_for, finish, look_height,
+    name_results, resize, save, scale_side, stem, svg,
 };
 use crate::Ctx;
 use crate::output::{FileResult, usage};
@@ -87,13 +87,90 @@ pub fn draw_sheet(ctx: &Ctx, args: SheetArgs) -> Result<FileResult> {
         .collect();
     let layout = Layout::new(&sizes, args.cols.unwrap_or(4));
     check_size(layout.width, layout.height, format)?;
-    draw(inputs, &labels, &sizes, &layout, args.dark, &path, format)
+    draw(inputs, &labels, &sizes, None, &layout, args.dark, &path, format)
+}
+
+/// One capture of `kit shot --sheet`: its file, device pixel ratio and label.
+pub struct Capture {
+    pub path: PathBuf,
+    pub dpr: f64,
+    pub label: String,
+}
+
+/// `kit shot --sheet`: the captures of a target, `cols` across and row by row, each under its
+/// label, written to `path` as PNG within the budget of an image an agent looks at (see
+/// `look_height`). Every capture is scaled by one factor of its CSS pixels, the largest that fits
+/// the sheet's width, so the widths compare. A capture taller than its share of the height shows
+/// its top, and its label says how much, in CSS pixels; when every capture fits whole at up to a
+/// quarter less, they are scaled down instead.
+pub fn capture_sheet(captures: Vec<Capture>, cols: usize, path: &Path) -> Result<FileResult> {
+    let inputs = captures.iter().map(|capture| Input::open(&capture.path));
+    let inputs = inputs.collect::<Result<Vec<_>>>()?;
+    let css: Vec<(f64, f64)> = inputs
+        .iter()
+        .zip(&captures)
+        .map(|(input, capture)| {
+            (f64::from(input.width) / capture.dpr, f64::from(input.height) / capture.dpr)
+        })
+        .collect();
+    let rows = captures.len().div_ceil(cols) as u32;
+    let column_widths =
+        |scale: f64| -> Vec<u32> {
+            (0..cols)
+                .map(|column| {
+                    let widest = css.iter().skip(column).step_by(cols).map(|&(width, _)| width);
+                    scale_side(widest.fold(1.0, f64::max), scale)
+                })
+                .collect()
+        };
+    // The type and gaps shrink with the columns, so a scale that fits stays fitting.
+    let total: f64 = column_widths(1.0).iter().map(|&width| f64::from(width)).sum();
+    let mut scale = (f64::from(LOOK_SIDE) / total).min(1.0);
+    let tallest = css.iter().map(|&(_, height)| height).fold(1.0, f64::max);
+    let mut shrunk = false;
+    for _ in 0..20 {
+        let probe = Layout::with_columns(&[], column_widths(scale));
+        if probe.width > LOOK_SIDE {
+            scale *= f64::from(LOOK_SIDE) / f64::from(probe.width) * 0.999;
+            continue;
+        }
+        let captions = rows * (probe.caption + probe.gap) + probe.gap;
+        let cell = (look_height(probe.width).saturating_sub(captions) / rows).max(1);
+        let whole = f64::from(cell) / tallest * 0.999;
+        if !shrunk && whole < scale && whole >= scale * 0.75 {
+            (scale, shrunk) = (whole, true);
+            continue;
+        }
+        let mut sizes = Vec::new();
+        let mut shown = Vec::new();
+        let mut labels = Vec::new();
+        for ((input, capture), &(width, height)) in inputs.iter().zip(&captures).zip(&css) {
+            let size = (scale_side(width, scale), scale_side(height, scale));
+            if size.1 <= cell {
+                sizes.push(size);
+                shown.push(input.height);
+                labels.push(capture.label.clone());
+                continue;
+            }
+            // The rows of the capture that fill the cell at the capture's own scale.
+            let factor = f64::from(size.0) / f64::from(input.width);
+            let rows = ((f64::from(cell) / factor) as u32).clamp(1, input.height);
+            sizes.push((size.0, cell));
+            shown.push(rows);
+            let top = (f64::from(rows) / capture.dpr).round();
+            labels.push(format!("{}, top {top} of {} px", capture.label, height.round()));
+        }
+        let layout = Layout::with_columns(&sizes, column_widths(scale));
+        check_size(layout.width, layout.height, Format::Png)?;
+        return draw(inputs, &labels, &sizes, Some(&shown), &layout, false, path, Format::Png);
+    }
+    Err(usage(format!("--sheet: {cols} widths do not fit in {LOOK_SIDE} px across")))
 }
 
 /// Where a sheet puts its images.
 pub(super) struct Layout {
-    cols: u32,
-    cell: u32,
+    /// The left edge and width of each column.
+    columns: Vec<(u32, u32)>,
     text: u32,
     gap: u32,
     caption: u32,
@@ -110,17 +187,33 @@ impl Layout {
     pub fn new(sizes: &[(u32, u32)], cols: u32) -> Layout {
         let cols = cols.min(sizes.len() as u32).max(1);
         let cell = sizes.iter().map(|&(width, _)| width).max().unwrap_or(1);
+        Layout::columns(sizes, vec![cell; cols as usize], cell)
+    }
+
+    /// Lays images of `sizes` out row by row in columns of `widths`. The type grows with the
+    /// narrowest column, so a label fits under the image.
+    pub fn with_columns(sizes: &[(u32, u32)], widths: Vec<u32>) -> Layout {
+        let narrowest = widths.iter().copied().min().unwrap_or(1);
+        Layout::columns(sizes, widths, narrowest)
+    }
+
+    fn columns(sizes: &[(u32, u32)], widths: Vec<u32>, cell: u32) -> Layout {
         let text = (cell / 40).clamp(14, 40);
         let (gap, caption) = (text, text * 2);
+        let mut columns = Vec::new();
+        let mut right = u64::from(gap);
+        for width in widths {
+            columns.push((side(right), width));
+            right += u64::from(width) + u64::from(gap);
+        }
         let mut tops = Vec::new();
         let mut bottom = u64::from(gap);
-        for row in sizes.chunks(cols as usize) {
+        for row in sizes.chunks(columns.len()) {
             tops.push(bottom);
             let tallest = row.iter().map(|&(_, height)| height).max().unwrap_or(0);
             bottom += u64::from(caption) + u64::from(tallest) + u64::from(gap);
         }
-        let width = side(u64::from(gap) + u64::from(cols) * (u64::from(cell) + u64::from(gap)));
-        Layout { cols, cell, text, gap, caption, tops, width, height: side(bottom) }
+        Layout { columns, text, gap, caption, tops, width: side(right), height: side(bottom) }
     }
 }
 
@@ -128,23 +221,27 @@ fn side(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-/// Draws the sheet of `inputs`, each at its size in `sizes` under its label, and writes it.
+/// Draws the sheet of `inputs`, each at its size in `sizes` under its label, and writes it. With
+/// `shown`, an input shows only that many rows from its top.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     inputs: Vec<Input>,
     labels: &[String],
     sizes: &[(u32, u32)],
+    shown: Option<&[u32]>,
     layout: &Layout,
     dark: bool,
     path: &Path,
     format: Format,
 ) -> Result<FileResult> {
-    let Layout { cols, cell, text, gap, caption, .. } = *layout;
+    let Layout { text, caption, .. } = *layout;
+    let cols = layout.columns.len();
     let theme = if dark { DARK } else { LIGHT };
     let mut sheet = RgbImage::from_pixel(layout.width, layout.height, theme.background);
     let mut warnings = Vec::new();
     for (index, (mut input, label)) in inputs.into_iter().zip(labels).enumerate() {
-        let (column, row) = (index as u32 % cols, index / cols as usize);
-        let x = gap + column * (cell + gap);
+        let (x, cell) = layout.columns[index % cols];
+        let row = index / cols;
         let y = side(layout.tops[row]);
         match svg::label(label, cell, text, theme.text)? {
             Some(label) => blend(&mut sheet, &label, x, y),
@@ -154,6 +251,11 @@ pub(super) fn draw(
         let (to_width, to_height) = sizes[index];
         input.draw_at((to_width, to_height));
         let mut image = input.load()?;
+        if let Some(&rows) = shown.and_then(|shown| shown.get(index))
+            && rows < image.height()
+        {
+            image = image.crop_imm(0, 0, image.width(), rows);
+        }
         if image.dimensions() != (to_width, to_height) {
             let filter = filter_for(image.dimensions(), to_width, None);
             image = resize(&image, to_width, to_height, filter);

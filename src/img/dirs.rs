@@ -270,7 +270,7 @@ fn draw_sheet(changed: &[&DiffReport], dir_a: &Path, path: &Path) -> Result<Opti
                 eprintln!("kit: {} is not written: {error}", path.display());
                 return Ok(None);
             }
-            return sheet::draw(inputs, &labels, &sizes, &layout, false, path, Format::Png)
+            return sheet::draw(inputs, &labels, &sizes, None, &layout, false, path, Format::Png)
                 .map(Some);
         }
         widest = widest * 3 / 4;
