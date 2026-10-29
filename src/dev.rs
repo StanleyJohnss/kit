@@ -3,7 +3,7 @@
 //! with a pidfile and a log in kit's state directory.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -17,13 +17,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
-use crate::output::{missing, print_json, usage};
+use crate::output::{deadline, missing, print_json, usage};
 use crate::process::{self, Record};
 use crate::project::{Project, state_dir};
-use crate::{slot, tools, wait};
+use crate::{page, slot, tools, wait};
 
 /// The name of the server `[dev]` describes, or kit guesses.
-const DEFAULT: &str = "web";
+pub const DEFAULT: &str = "web";
 
 /// Pidfiles of dev servers are `dev-<worktree hash>-<name>`.
 const PREFIX: &str = "dev-";
@@ -100,7 +100,7 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     let project = project(ctx)?;
     let name = args.name.as_deref().unwrap_or(DEFAULT);
     let up = up(project, name, args.timeout)?;
-    report(ctx, name, &up.record, &up.seen(), args.open)
+    report(ctx, name, &up, args.open)
 }
 
 /// A server `up` found running or started, with the lock on its starts.
@@ -129,8 +129,8 @@ fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
     // One start at a time per server, so two calls never start it twice; a `--serve` run holds
     // the lock while it uses a server it started. The wait for the lock has a --timeout of its
     // own, and the start's --timeout counts from the moment kit gets it.
-    let lock = lock(&key, name, deadline(timeout)?, timeout)?;
-    let deadline = deadline(timeout)?;
+    let lock = lock(&key, name, deadline(Duration::from_secs(timeout))?, timeout)?;
+    let deadline = deadline(Duration::from_secs(timeout))?;
     if let Some(mut record) = process::read(&key)? {
         if record.running() {
             if let Some(url) = &record.url {
@@ -139,7 +139,9 @@ fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
                     // A server that answered once stays up when it fails now: an agent may be
                     // using it, and a compile error can fail its page for a while.
                     if let Err(error) = until_ready(&record, &url, deadline, timeout) {
-                        eprintln!("{}", tail(&record.log));
+                        if process::interrupted() == 0 {
+                            note(&tail(&record.log));
+                        }
                         return Err(error);
                     }
                 } else {
@@ -152,6 +154,11 @@ fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
         }
         process::stop(&key, GRACE)?;
     }
+    // Guessed only now, so a running server is found even when the guess would fail.
+    let command = match command {
+        Some(command) => command,
+        None => guess(&project.root)?,
+    };
     let (port, port_slot) = slot::port()?;
     let url = format!("http://localhost:{port}/");
     let log = state_dir()?.join("logs").join(format!("{key}.log"));
@@ -180,67 +187,78 @@ pub struct Served {
     lock: Option<File>,
 }
 
-/// The key of the server `--serve` started, for `stop_served`.
-static SERVED: Mutex<Option<String>> = Mutex::new(None);
+/// The key and name of the server `--serve` started, for `stop_served`.
+static SERVED: Mutex<Option<(String, String)>> = Mutex::new(None);
 
-/// Starts the project's `web` server, or takes the one the worktree runs, for a command that
-/// opens `path` on it.
-pub fn serve(ctx: &Ctx, path: &str) -> Result<Served> {
-    // Checked on a stand-in base first, so a target that leaves the server starts nothing.
-    on_server(&url::Url::parse("http://localhost/")?, path)?;
+/// `path` on a stand-in server, or exit 2 for a target that is not a path there, so a command
+/// checks its target before a server starts.
+pub fn stand_in(path: &str) -> Result<String> {
+    Ok(on_server(&url::Url::parse("http://localhost/")?, path)?.into())
+}
+
+/// The project of `--serve=NAME`, or exit 2 outside a project or for a NAME kit.toml does not
+/// define, so a command checks them before it makes anything.
+pub fn served_project<'a>(ctx: &'a Ctx, name: &str) -> Result<&'a Project> {
     let project = ctx.project.as_ref();
     let project = project
         .ok_or_else(|| usage("--serve runs in a git worktree or a directory with kit.toml"))?;
+    spec(project, name)?;
+    Ok(project)
+}
+
+/// Starts the project's server `name`, or takes the one the worktree runs, for a command that
+/// opens `path` on it.
+pub fn serve(ctx: &Ctx, name: &str, path: &str) -> Result<Served> {
+    // Checked on a stand-in base first, so a target that leaves the server starts nothing.
+    stand_in(path)?;
+    let project = served_project(ctx, name)?;
     // A signal then ends the waits early, and kit stops a server it started before it exits.
     process::catch_signals();
-    let up = up(project, DEFAULT, START_TIMEOUT)?;
+    let up = up(project, name, START_TIMEOUT)?;
     let (seen, base) = (up.seen(), up.record.url.clone().unwrap_or_default());
     // Built before anything else can fail, so a server kit started is stopped on any error.
     let mut served = Served { url: String::new(), lock: None };
     if up.started.is_some() {
-        *served_key() = Some(up.key);
+        *served_key() = Some((up.key, name.to_owned()));
         served.lock = Some(up.lock);
     }
     let after = if served.lock.is_some() { "kit stops it after the run" } else { "it stays" };
-    eprintln!("kit: {DEFAULT} {base} {seen}, {after}");
-    let base = url::Url::parse(&base)
-        .map_err(|_| anyhow!("{DEFAULT} {base:?}: cannot open {path} on it"))?;
+    note(&format!("kit: {name} {base} {seen}, {after}"));
+    let base =
+        url::Url::parse(&base).map_err(|_| anyhow!("{name} {base:?}: cannot open {path} on it"))?;
     served.url = on_server(&base, path)?.into();
     Ok(served)
 }
 
-/// `path` on the server at `base`, or exit 2 for a target that is not a path there. URL parsing
-/// reads a backslash, tab or newline after the first `/` as a slash, so `/\host` is a host.
+/// `path` on the server at `base`, or exit 2 for a target that is not a path there.
 fn on_server(base: &url::Url, path: &str) -> Result<url::Url> {
-    let url = Some(path).filter(|path| path.starts_with('/')).and_then(|path| base.join(path).ok());
-    url.filter(|url| url.origin() == base.origin())
+    let url = Some(path).filter(|path| path.starts_with('/'));
+    url.and_then(|path| page::on_site(base, path))
         .ok_or_else(|| usage(format!("{path}: with --serve the target is a path such as /pricing")))
 }
 
-fn served_key() -> MutexGuard<'static, Option<String>> {
+fn served_key() -> MutexGuard<'static, Option<(String, String)>> {
     SERVED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Stops the server `--serve` started, if it has not been stopped yet: when the command ends, and
 /// when a signal interrupts the browser, which exits without dropping `Served`.
 pub fn stop_served() {
-    let Some(key) = served_key().take() else { return };
+    let Some((key, name)) = served_key().take() else { return };
     if let Err(error) = process::stop(&key, GRACE) {
-        // After SIGHUP the terminal may be gone, and eprintln! would panic.
-        let _ = writeln!(std::io::stderr(), "kit: warning: stopping {DEFAULT}: {error:#}");
+        note(&format!("kit: warning: stopping {name}: {error:#}"));
     }
+}
+
+/// A line on stderr, lost where eprintln! would panic: after SIGHUP the terminal may be gone.
+fn note(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 impl Drop for Served {
     fn drop(&mut self) {
         stop_served();
     }
-}
-
-/// The moment `timeout` seconds from now; exits with 2 when the clock cannot hold it.
-fn deadline(timeout: u64) -> Result<Instant> {
-    let deadline = Instant::now().checked_add(Duration::from_secs(timeout));
-    deadline.ok_or_else(|| usage(format!("--timeout {timeout}: too long")))
 }
 
 /// Records in the pidfile that the server has answered, so a later start never stops it.
@@ -260,7 +278,7 @@ fn ready_or_stop(
 ) -> Result<()> {
     if let Err(error) = until_ready(record, url, deadline, timeout) {
         if process::interrupted() == 0 {
-            eprintln!("{}", tail(&record.log));
+            note(&tail(&record.log));
         }
         process::stop(key, GRACE)?;
         return Err(error);
@@ -311,12 +329,16 @@ fn check(target: &Arc<wait::Target>, limit: Duration) -> Result<String, String> 
     }
 }
 
-fn report(ctx: &Ctx, name: &str, record: &Record, seen: &str, open: bool) -> Result<()> {
-    let server = server(name, record);
+fn report(ctx: &Ctx, name: &str, up: &Up, open: bool) -> Result<()> {
+    let server = server(name, &up.record);
     if ctx.json {
-        print_json(&server)?;
+        let mut json = serde_json::to_value(&server)?;
+        json["started"] = up.started.is_some().into();
+        json["ready_after"] = up.started.map(|took| took.as_secs_f64()).into();
+        print_json(&json)?;
     } else {
         let url = server.url.as_deref().unwrap_or("-");
+        let seen = up.seen();
         println!("{name} {url} {seen}, pid {}, log {}", server.pid, server.log.display());
     }
     if open {
@@ -365,7 +387,11 @@ fn ls(ctx: &Ctx) -> Result<()> {
     for key in process::list(PREFIX)? {
         let Some(record) = process::read(&key)? else { continue };
         if !record.running() {
-            process::stop(&key, GRACE)?;
+            // Only under the lock that starts hold, and only the record seen to have ended, so
+            // a start that replaces it meanwhile keeps its server and its pidfile.
+            if let Some(_lock) = try_lock(&key)? {
+                process::forget(&key, record.pid)?;
+            }
             continue;
         }
         // The worktree hash is 16 hex digits and a dash.
@@ -414,32 +440,24 @@ fn key(root: &Path, name: &str) -> Result<String> {
     if name.is_empty() || !name.chars().all(valid) {
         return Err(usage(format!("{name:?}: a server name takes letters, digits, - and _")));
     }
-    // FNV-1a, stable across Rust releases, unlike DefaultHasher.
-    let hash = root.as_os_str().as_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    });
+    let hash = fnv1a(root.as_os_str().as_bytes());
     Ok(format!("{PREFIX}{hash:016x}-{name}"))
+}
+
+/// FNV-1a of `bytes`, stable across Rust releases, unlike DefaultHasher.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// The lock on the starts of server `name`, `key` on disk. kit waits for it until `deadline`, and
 /// says so when another start or a `--serve` run holds it.
 fn lock(key: &str, name: &str, deadline: Instant, timeout: u64) -> Result<File> {
-    let path = state_dir()?.join("pids").join(format!("{key}.lock"));
-    let dir = path.parent().context("a lock without a directory")?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let file = File::options()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
     let mut waiting = false;
     loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("locking {}", path.display()));
-            }
+        if let Some(file) = try_lock(key)? {
+            return Ok(file);
         }
         if process::interrupted() != 0 {
             bail!("{name}: interrupted");
@@ -448,31 +466,35 @@ fn lock(key: &str, name: &str, deadline: Instant, timeout: u64) -> Result<File> 
             bail!("{name}: another kit command kept starting or using it for {timeout}s");
         }
         if !waiting {
-            eprintln!("kit: waiting for another kit command that starts or uses {name}");
+            note(&format!("kit: waiting for another kit command that starts or uses {name}"));
             waiting = true;
         }
         thread::sleep(wait::POLL);
     }
 }
 
-/// The command template and ready path of server `name`.
-fn spec(project: &Project, name: &str) -> Result<(String, String)> {
+/// The lock on the starts of the server `key` names, or None while another command holds it.
+fn try_lock(key: &str) -> Result<Option<File>> {
+    let path = state_dir()?.join("pids").join(format!("{key}.lock"));
+    let dir = path.parent().context("a lock without a directory")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    slot::try_lock(&path)
+}
+
+/// The command template of server `name`, None when kit has to guess it, and its ready path.
+fn spec(project: &Project, name: &str) -> Result<(Option<String>, String)> {
     let dev = &project.config.dev;
     if dev.servers.contains_key(DEFAULT) {
         return Err(usage(format!("[dev.servers.{DEFAULT}]: {DEFAULT} is the [dev] command")));
     }
     let (command, ready) = if name == DEFAULT {
-        let command = match &dev.command {
-            Some(command) => command.clone(),
-            None => guess(&project.root)?,
-        };
-        (command, dev.ready.clone())
+        (dev.command.clone(), dev.ready.clone())
     } else {
         let server = dev.servers.get(name);
         let server = server.ok_or_else(|| usage(format!("no [dev.servers.{name}] in kit.toml")))?;
-        (server.command.clone(), server.ready.clone())
+        (Some(server.command.clone()), server.ready.clone())
     };
-    if !command.contains("{port}") {
+    if let Some(command) = command.as_ref().filter(|command| !command.contains("{port}")) {
         return Err(usage(format!("dev command {command:?} has no {{port}} for the port")));
     }
     let ready = ready.unwrap_or_else(|| "/".into());

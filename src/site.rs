@@ -26,8 +26,10 @@ const AXE: &str = include_str!("../vendor/axe-core/axe.min.js");
 
 /// axe's WCAG 2.2 A and AA rules outside `[role=img]` mockups and sandboxed frames, where axe
 /// cannot run and its frame would hold the audit up, as appdock's `scripts/axe.mjs`. One line
-/// per rule: the first element, how many more, and what is wrong with the first.
+/// per rule: the first element, how many more, and what is wrong with the first. A page that is
+/// not HTML, such as a feed, has nothing to audit.
 const AUDIT: &str = r#"(async () => {
+  if (!['text/html', 'application/xhtml+xml'].includes(document.contentType)) return [];
   const { violations } = await axe.run(
     { exclude: ['[role="img"]', 'iframe[sandbox]'] },
     {
@@ -56,13 +58,14 @@ const SITEMAPS: [&str; 2] = ["/sitemap.xml", "/sitemap-index.xml"];
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Check every page of a site: the response, errors, sideways overflow and the text.
+    /// Check every page of a site: the response, errors, sideways overflow, the text and
+    /// accessibility by axe; with --live, a production site over HTTP, alone or after TARGET.
     Check(Args),
 }
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The site, such as localhost:4321 or https://example.com.
+    /// The site, such as localhost:4321 or https://example.com; optional with --live.
     #[arg(required_unless_present = "live")]
     target: Option<String>,
     /// A production site, such as https://example.com, to check over HTTP: redirects, TLS,
@@ -152,6 +155,10 @@ fn site_url(target: &str) -> Result<Url> {
 fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Report>> {
     let config = ctx.project.as_ref().map(|project| &project.config);
     let forbidden = config.map_or(&[][..], |config| &config.site.forbidden);
+    // An empty word would match beside every punctuation mark.
+    if forbidden.iter().any(|word| word.trim().is_empty()) {
+        return Err(usage("[site] forbidden: an empty word"));
+    }
     let urls = pages(base, listed, timeout)?;
     let script = format!("({CHECKS})({})", serde_json::json!({ "forbidden": forbidden }));
     let init_scripts = page::init_scripts(ctx.project.as_ref());
@@ -169,7 +176,7 @@ fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result
             };
             let mut audited = load.clone();
             audited.init_scripts.push(AXE.to_owned());
-            let mut report = Report::new(url.as_str());
+            let mut report = Report::new(bare(url).as_str());
             for width in WIDTHS {
                 let view = View::new(width, 900, None, false, false);
                 let load = if width == AUDITED { &audited } else { &load };
@@ -190,7 +197,7 @@ fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result
                 let visit = match visit.await {
                     Ok(visit) => visit,
                     Err(error) => {
-                        report.problems.push(format!("{width} did not load: {error:#}"));
+                        report.problems.push(format!("{width} {error:#}"));
                         break;
                     }
                 };
@@ -238,11 +245,20 @@ fn pages(base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Url>> {
     }
     let client = http(timeout).build()?;
     let fetch = |url: &Url| -> Result<Option<String>> {
-        let response = client.get(url.clone()).send().with_context(|| format!("fetching {url}"))?;
+        // reqwest's errors name the URL with its password.
+        let response = client.get(url.clone()).send().map_err(reqwest::Error::without_url);
+        let response = response.with_context(|| format!("fetching {}", bare(url)))?;
         if !response.status().is_success() {
             return Ok(None);
         }
-        Ok(Some(response.text().with_context(|| format!("reading {url}"))?))
+        let body = response.bytes().map_err(reqwest::Error::without_url);
+        let mut body = body.with_context(|| format!("reading {}", bare(url)))?.to_vec();
+        // A listed sitemap may be a gzip file, such as sitemap-1.xml.gz.
+        if body.starts_with(&[0x1f, 0x8b]) {
+            body = resvg::usvg::decompress_svgz(&body)
+                .map_err(|error| anyhow!("{}: {error}", bare(url)))?;
+        }
+        Ok(Some(String::from_utf8_lossy(&body).into_owned()))
     };
     for path in SITEMAPS {
         let sitemap = base.join(path)?;
@@ -257,7 +273,11 @@ fn pages(base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Url>> {
             let mut pages = Vec::new();
             for loc in found {
                 let url = moved(base, &loc)?;
-                let xml = fetch(&url)?.ok_or_else(|| anyhow!("{url}: no sitemap there"))?;
+                let xml =
+                    fetch(&url)?.ok_or_else(|| anyhow!("{}: no sitemap there", bare(&url)))?;
+                if !xml.contains("<urlset") {
+                    bail!("{}: not a sitemap", bare(&url));
+                }
                 pages.extend(locs(&xml));
             }
             found = pages;
@@ -270,12 +290,21 @@ fn pages(base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Url>> {
             }
         }
         if urls.is_empty() {
-            bail!("{sitemap} lists no pages");
+            bail!("{} lists no pages", bare(&sitemap));
         }
         return Ok(urls);
     }
-    eprintln!("kit: no sitemap at {}: checking {base} alone", base.join(SITEMAPS[0])?);
+    let sitemap = bare(&base.join(SITEMAPS[0])?);
+    eprintln!("kit: no sitemap at {sitemap}: checking {} alone", bare(base));
     Ok(vec![base.clone()])
+}
+
+/// `url` without a user name and password, which stay out of the output.
+fn bare(url: &Url) -> Url {
+    let mut url = url.clone();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url
 }
 
 /// `[page] pages` on `base`.

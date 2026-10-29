@@ -28,16 +28,18 @@ pub struct Args {
     /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
     #[arg(required_unless_present_any = ["pages", "serve"])]
     target: Option<String>,
-    /// Shoot every page of `[page] pages` in kit.toml on the --base site into one directory.
+    /// Shoot every page of `[page] pages` in kit.toml on the --base site or the --serve server
+    /// into one directory.
     #[arg(long, conflicts_with = "target")]
     pages: bool,
-    /// The site --pages shoots, such as localhost:4321.
+    /// The site --pages shoots without --serve, such as localhost:4321.
     #[arg(long, value_name = "URL")]
     base: Option<String>,
-    /// Shoot the project's dev server: the one this worktree runs, or one kit dev starts and
-    /// kit stops after the run.
-    #[arg(long, conflicts_with = "base")]
-    serve: bool,
+    /// Shoot the project's dev server NAME of [dev.servers], web by default: the one this
+    /// worktree runs, or one kit dev starts and kit stops after the run.
+    #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = dev::DEFAULT, conflicts_with = "base")]
+    serve: Option<String>,
     /// The output file, or a directory for several [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -204,6 +206,8 @@ pub struct Preset {
 
 /// Everything one run needs, resolved from the flags, the preset, `[shot]` and the defaults.
 struct Plan {
+    /// Found before a dev server starts, so a missing browser costs no start.
+    chromium: PathBuf,
     load: Load,
     views: Vec<View>,
     full: bool,
@@ -234,13 +238,12 @@ struct Prepare {
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let plan = plan(ctx, args)?;
-    let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(plan.load.timeout)?;
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
-    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, &[], async |browser| {
+    let (files, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], async |browser| {
         if let Some(steps) = &plan.steps {
             return steps::run(browser, &plan, steps).await;
         }
@@ -314,7 +317,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     if args.base.is_some() && !args.pages {
         return Err(usage("--base goes with --pages"));
     }
-    if args.pages && args.base.is_none() && !args.serve {
+    if args.pages && args.base.is_none() && args.serve.is_none() {
         return Err(usage("--pages needs --base or --serve"));
     }
     if args.steps.is_some() && named.is_some() {
@@ -324,23 +327,43 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         return Err(usage("--out with --pages is a directory: each page gets its files"));
     }
     let path = if args.pages { "/" } else { args.target.as_deref().unwrap_or("/") };
-    let server = args.serve.then(|| dev::serve(ctx, path)).transpose()?;
-    let target = if args.pages { args.base.as_deref() } else { args.target.as_deref() };
-    let url = match &server {
-        Some(server) => server.url.clone(),
-        None => page::target_url(target.unwrap_or_default())?,
+    // With --serve the run is checked on a stand-in server first, so a mistake starts nothing.
+    let url = match (&args.serve, &args.base) {
+        (Some(name), _) => {
+            dev::served_project(ctx, name)?;
+            dev::stand_in(path)?
+        }
+        (None, Some(base)) => page::target_url(base)
+            .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?,
+        (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
-    let steps = args
-        .steps
-        .as_deref()
-        .map(|path| steps::read(path, &url, args.slice.is_some()))
-        .transpose()?;
     let out = args.out.as_deref().map(|out| (out, named.is_some()));
     let several_schemes = schemes.len() > 1;
-    let (paths, pages) = if args.pages {
-        (Vec::new(), page_files(ctx, &url, out, &views, several_schemes, format)?)
-    } else {
-        (output_paths(ctx, out, &url, &views, several_schemes, format)?, Vec::new())
+    // With several views every file name ends in the view's suffix, after the strips'.
+    let slice = args.slice.is_some() && views.len() == 1;
+    let resolve = |url: &str| -> Result<_> {
+        let steps = args.steps.as_deref().map(|path| steps::read(path, url, slice)).transpose()?;
+        let (paths, pages) = if args.pages {
+            (Vec::new(), page_files(ctx, url, out, &views, several_schemes, format)?)
+        } else {
+            (output_paths(ctx, out, url, &views, several_schemes, format)?, Vec::new())
+        };
+        Ok((steps, paths, pages))
+    };
+    let (mut steps, paths, mut pages) = resolve(&url)?;
+    let chromium = tools::chromium().map_err(missing)?.path;
+    let files = paths.iter().chain(pages.iter().flat_map(|(_, files)| files));
+    for dir in files.filter_map(|file| file.parent()).collect::<HashSet<_>>() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
+    // The files' names come from the path alone, so only the URLs change.
+    let url = match &server {
+        Some(server) => {
+            (steps, _, pages) = resolve(&server.url)?;
+            server.url.clone()
+        }
+        None => url,
     };
     let load = Load {
         url,
@@ -350,6 +373,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         init_scripts: page::init_scripts(ctx.project.as_ref()),
     };
     Ok(Plan {
+        chromium,
         load,
         views,
         full: args.full.or(pick!(full)).unwrap_or(false),
@@ -381,8 +405,9 @@ fn page_files(
     several_schemes: bool,
     format: Format,
 ) -> Result<Vec<(String, Vec<PathBuf>)>> {
-    let base = url::Url::parse(base).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
-    let base = base.ok_or_else(|| usage("--base: not an http:// or https:// URL"))?;
+    let parsed = url::Url::parse(base).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
+    let base =
+        parsed.ok_or_else(|| usage(format!("--base {base}: not an http:// or https:// URL")))?;
     let listed = ctx.project.as_ref().map_or(&[][..], |project| &project.config.page.pages);
     if listed.is_empty() {
         return Err(usage("--pages: no [page] pages in kit.toml"));
@@ -390,8 +415,9 @@ fn page_files(
     let mut pages = Vec::new();
     let mut owners: HashMap<PathBuf, &str> = HashMap::new();
     for path in listed {
-        let url = base.join(path).map_err(|_| usage(format!("[page] pages: {path} is not a path")));
-        let url = url?.to_string();
+        let url = page::on_site(&base, path)
+            .ok_or_else(|| usage(format!("[page] pages: {path} is not a path")))?;
+        let url = url.to_string();
         let files = output_paths(ctx, out, &url, views, several_schemes, format)?;
         for file in &files {
             if let Some(other) = owners.insert(file.clone(), path) {
@@ -438,7 +464,6 @@ fn output_paths(
             (dir, url_stem(url), format.extension().into())
         }
     };
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let dir = absolute(&std::env::current_dir()?.join(dir));
     if let Some((out, true)) = out
         && views.len() == 1
@@ -492,7 +517,11 @@ async fn capture(
     let visit = page::visit(browser, load, view, async |page| {
         let _: bool = evaluate(page, HIDE_CARET.into()).await?;
         let options = serde_json::to_string(&plan.prepare).unwrap_or_default();
-        let _: bool = evaluate(page, format!("({PREPARE})({options}, {FULL_PAGE_SIZE})")).await?;
+        let script = format!("({PREPARE})({options}, {FULL_PAGE_SIZE})");
+        if let Some(selector) = evaluate::<Option<String>>(page, script).await? {
+            let error = format!("--hide or [page] hide {selector}: not a CSS selector");
+            return Err(Stop::Failed(usage(error)));
+        }
         let shots = screenshot(page, plan, view).await?;
         let overflow: i64 = evaluate(
             page,
@@ -738,31 +767,39 @@ pub async fn element_clip(
     Ok((enclosing(x, y, width, height), fits))
 }
 
-/// `--hide`, the `[page]` hide list and `--unstick`, given the page's size. A hidden element
-/// keeps its space (`visibility: hidden`). Sticky elements become static. Fixed ones in the
-/// viewport become absolute with their size, without transitions, as far from the left of the
-/// page as from the left of the viewport and at the same distance from the top of the page as
-/// from the top of the viewport, or from the bottom when their middle is in the lower half of
-/// the viewport. A fixed element with a size parked outside the viewport, such as a closed
-/// drawer or bottom sheet, is hidden: as absolute it would enlarge the page, and left fixed it
-/// would be painted under the first viewport of a capture beyond it. A fixed element with no
-/// size, such as a wrapper of toasts, is moved like the others.
+/// `--hide`, the `[page]` hide list and `--unstick`, given the page's size, in the document and
+/// its open shadow roots; it returns the first selector the browser does not parse, or null. A
+/// hidden element keeps its space (`visibility: hidden`). Sticky elements become static. Fixed
+/// ones in the viewport become absolute with their size, without transitions, as far from the
+/// left of the page as from the left of the viewport and at the same distance from the top of
+/// the page as from the top of the viewport, or from the bottom when their middle is below the
+/// middle of the viewport: a full-height sidebar stays at the top. A fixed element with a size
+/// parked outside the viewport, such as a closed drawer or bottom sheet, is hidden: as absolute
+/// it would enlarge the page, and left fixed it would be painted under the first viewport of a
+/// capture beyond it. A fixed element with no size, such as a wrapper of toasts, is moved like
+/// the others.
 const PREPARE: &str = "(options, [, pageHeight]) => {
+  const roots = [document];
+  for (let index = 0; index < roots.length; index++) {
+    for (const element of roots[index].querySelectorAll('*')) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+    }
+  }
   if (options.hide.length) {
     const sheet = new CSSStyleSheet();
     for (const selector of options.hide) {
       try {
         document.querySelector(selector);
+        sheet.insertRule(`${selector} { visibility: hidden !important; }`, sheet.cssRules.length);
       } catch {
-        throw new Error(`--hide ${selector}: not a CSS selector`);
+        return selector;
       }
-      sheet.insertRule(`${selector} { visibility: hidden !important; }`, sheet.cssRules.length);
     }
-    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    for (const root of roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
   }
   if (options.unstick) {
     const fixed = [], parked = [];
-    for (const element of document.querySelectorAll('*')) {
+    for (const element of roots.flatMap((root) => [...root.querySelectorAll('*')])) {
       const style = getComputedStyle(element);
       if (style.position === 'sticky') element.style.setProperty('position', 'static', 'important');
       if (style.position !== 'fixed') continue;
@@ -777,7 +814,7 @@ const PREPARE: &str = "(options, [, pageHeight]) => {
     }
     for (const [element, box, width, height] of fixed) {
       const set = (name, value) => element.style.setProperty(name, value, 'important');
-      const y = box.top + box.height / 2 < innerHeight / 2 ? box.top : pageHeight - innerHeight + box.top;
+      const y = box.top + box.height / 2 <= innerHeight / 2 ? box.top : pageHeight - innerHeight + box.top;
       set('transition', 'none');
       set('position', 'absolute');
       set('width', width);
@@ -791,7 +828,7 @@ const PREPARE: &str = "(options, [, pageHeight]) => {
       set('top', `${y - moved.top - scrollY}px`);
     }
   }
-  return true;
+  return null;
 }";
 
 /// `--freeze` and `--at`: every animation of the document (CSS animations and transitions and

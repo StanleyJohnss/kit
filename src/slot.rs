@@ -5,25 +5,26 @@ use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::output::usage;
+use crate::output::{deadline, usage};
 use crate::process;
 use crate::project::state_dir;
 
 /// Held slots. Dropping them, or the process ending, frees them.
 pub struct Slot {
-    _locks: Vec<File>,
+    locks: Vec<File>,
 }
 
 impl Slot {
     /// The first locked file, for a process that should hold the slot after kit ends.
     pub fn file(&self) -> &File {
-        &self._locks[0]
+        &self.locks[0]
     }
 }
 
@@ -50,23 +51,48 @@ pub fn browser(timeout: Duration) -> Result<Slot> {
 pub fn port() -> Result<(u16, Slot)> {
     let dir = state_dir()?.join("slots");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    sweep_ports(&dir)?;
     for _ in 0..100 {
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
         let path = dir.join(format!("port-{port}.lock"));
-        let lock = File::options()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        match lock.try_lock() {
-            Ok(()) if free(port) => return Ok((port, Slot { _locks: vec![lock] })),
-            Ok(()) | Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("locking {}", path.display()));
+        match try_lock(&path)? {
+            // A sweep may have removed the file between the open and the lock.
+            Some(lock) if still_at(&lock, &path) && free(port) => {
+                return Ok((port, Slot { locks: vec![lock] }));
             }
+            _ => {}
         }
     }
     bail!("found no free port in 100 tries")
+}
+
+/// Removes the port lock files nobody holds, so the directory keeps one file per running
+/// server instead of one per port ever handed out. A file is removed only under its lock, and
+/// `port` checks that the file it locked is still the one at its path.
+fn sweep_ports(dir: &Path) -> Result<()> {
+    let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("port-") && name.ends_with(".lock")) {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(lock) = try_lock(&path)?
+            && still_at(&lock, &path)
+        {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `file` is still the file at `path`.
+fn still_at(file: &File, path: &Path) -> bool {
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+        _ => false,
+    }
 }
 
 /// Whether nothing listens on `port` at 127.0.0.1 or ::1: a server on `localhost` may take
@@ -82,6 +108,11 @@ fn free(port: u16) -> bool {
 pub fn test(count: usize, timeout: Duration) -> Result<Slot> {
     let capacity = capacity("KIT_TEST_SLOTS")?;
     acquire("test", capacity, count.min(capacity), timeout)
+}
+
+/// The one `kit replace` slot of this user, held from reading the files to renaming over them.
+pub fn replace(timeout: Duration) -> Result<Slot> {
+    acquire("replace", 1, 1, timeout)
 }
 
 /// The number of slots in `variable`, by default half the cores and at least 2.
@@ -100,7 +131,7 @@ fn capacity(variable: &str) -> Result<usize> {
 fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Result<Slot> {
     let dir = state_dir()?.join("slots");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline(timeout)?;
     let mut waiting = false;
     // Only the holder of the turn takes slots, all it needs or none, so a waiter that needs
     // several is not overtaken by others that need one.
@@ -121,7 +152,7 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
                 locks.extend(try_lock(&dir.join(format!("{kind}-{index}.lock")))?);
             }
             if locks.len() == count {
-                return Ok(Slot { _locks: locks });
+                return Ok(Slot { locks });
             }
         }
         if Instant::now() >= deadline {
@@ -137,7 +168,7 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
 }
 
 /// The lock on `path`, or None while another process holds it.
-fn try_lock(path: &Path) -> Result<Option<File>> {
+pub fn try_lock(path: &Path) -> Result<Option<File>> {
     let lock = File::options()
         .create(true)
         .append(true)
