@@ -4,6 +4,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -34,6 +35,13 @@ pub fn usage(message: impl Into<String>) -> anyhow::Error {
 
 pub fn missing(message: impl Into<String>) -> anyhow::Error {
     Fail::Missing(message.into()).into()
+}
+
+/// The moment `timeout` from now; exits with 2 when the clock cannot hold it, as for a huge
+/// `--timeout`.
+pub fn deadline(timeout: Duration) -> anyhow::Result<Instant> {
+    let deadline = Instant::now().checked_add(timeout);
+    deadline.ok_or_else(|| usage(format!("--timeout {}: too long", timeout.as_secs())))
 }
 
 /// Exit 0 on success. A check that found problems returns an error after printing its

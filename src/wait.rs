@@ -14,7 +14,7 @@ use clap::ArgGroup;
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::output::{print_json, size, usage};
+use crate::output::{deadline, print_json, size, usage};
 use crate::process;
 
 pub const POLL: Duration = Duration::from_millis(200);
@@ -28,7 +28,7 @@ const NO_ANSWER: &str = "no answer in time";
 #[derive(clap::Args)]
 #[command(group(ArgGroup::new("target").required(true).args(["url", "port", "file", "pid"])))]
 pub struct Args {
-    /// Wait until a URL answers with --status, following redirects.
+    /// Wait until a URL answers with --status, following redirects unless it is a 3xx.
     #[arg(long)]
     url: Option<String>,
     /// The HTTP status --url must answer with [default: 200].
@@ -71,7 +71,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let timeout = Duration::from_secs(args.timeout);
     let target = Target::new(args)?;
     let start = Instant::now();
-    let deadline = start + timeout;
+    let deadline = deadline(timeout)?;
     let mut before = None;
     let (ready, last) = loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -126,7 +126,8 @@ impl Target {
         Ok(Target::Pid(args.pid.unwrap_or_default()))
     }
 
-    /// A check that `url` answers with `status`.
+    /// A check that `url` answers with `status`. A redirect status is the first answer, so kit
+    /// follows no redirects for it.
     pub fn url(url: String, status: u16) -> Result<Target> {
         let scheme = url::Url::parse(&url).map(|parsed| parsed.scheme().to_owned());
         if !matches!(scheme.as_deref(), Ok("http" | "https")) {
@@ -136,7 +137,11 @@ impl Target {
         let _ = rustls::crypto::ring::default_provider().install_default();
         // reqwest takes the proxy from HTTPS_PROXY, HTTP_PROXY and ALL_PROXY, and leaves out
         // the hosts in NO_PROXY.
-        let client = reqwest::blocking::Client::builder().connect_timeout(ATTEMPT).build()?;
+        let mut client = reqwest::blocking::Client::builder().connect_timeout(ATTEMPT);
+        if (300..400).contains(&status) {
+            client = client.redirect(reqwest::redirect::Policy::none());
+        }
+        let client = client.build()?;
         Ok(Target::Url { url, status, client })
     }
 
@@ -171,14 +176,19 @@ impl Target {
                 Err(refused.join(", "))
             }
             Target::File { path, contains } => {
-                let bytes = fs::read(path).map_err(|error| match error.kind() {
+                let seen = |error: std::io::Error| match error.kind() {
                     ErrorKind::NotFound => "missing".to_owned(),
                     _ => error.to_string(),
-                })?;
-                match contains {
-                    None => Ok("exists".into()),
-                    Some(text) if find(&bytes, text.as_bytes()) => Ok(format!("contains {text:?}")),
-                    Some(text) => Err(format!("no {text:?} in {}", size(bytes.len() as u64))),
+                };
+                // Only a wait for text reads the file; a directory exists as well.
+                let Some(text) = contains else {
+                    return fs::metadata(path).map(|_| "exists".into()).map_err(seen);
+                };
+                let bytes = fs::read(path).map_err(seen)?;
+                if find(&bytes, text.as_bytes()) {
+                    Ok(format!("contains {text:?}"))
+                } else {
+                    Err(format!("no {text:?} in {}", size(bytes.len() as u64)))
                 }
             }
             Target::Pid(pid) => {
