@@ -4,7 +4,8 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
@@ -32,7 +33,8 @@ pub enum Command {
 pub struct RunArgs {
     /// The host: an alias from ~/.ssh/config, or USER@HOST.
     alias: String,
-    /// The script: Python for a .py file or a python shebang, bash otherwise.
+    /// The script: Python for a python or python3 shebang, or a .py file without a shebang;
+    /// bash otherwise.
     script: PathBuf,
     /// Save the output to this file [default: ssh/ALIAS-TIME.log in kit's output directory].
     #[arg(long, value_name = "FILE")]
@@ -90,27 +92,39 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     } else {
         script
     };
+    let start = Instant::now();
+    let deadline = start
+        .checked_add(Duration::from_secs(args.timeout))
+        .ok_or_else(|| usage(format!("--timeout {}: too long", args.timeout)))?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
     let (path, file) = open_out(ctx, &args)?;
     let errors = file.try_clone()?;
-    catch_signals();
-    let start = Instant::now();
+    let previous = catch_signals();
     // BatchMode fails at once where ssh would ask for a password or a new host key. The
     // process group lets kit stop ssh together with a ProxyCommand it started.
-    let mut child = Process::new(ssh)
+    let mut command = Process::new(ssh);
+    command
         .args(["-o", "BatchMode=yes", "-T", "--", &args.alias, &interpreter])
         .stdin(Stdio::piped())
         .stdout(file)
         .stderr(errors)
-        .process_group(0)
-        .spawn()
-        .context("starting ssh")?;
+        .process_group(0);
+    // Out of kit's group, ssh would outlive a kit killed with SIGKILL, which kit cannot catch.
+    // On Linux ssh dies with kit, and its ProxyCommand loses its connection.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl is async-signal-safe and touches no memory.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().context("starting ssh")?;
     let mut stdin = child.stdin.take().context("ssh without stdin")?;
     // A script larger than the pipe would block until the host reads it.
     let writer = thread::spawn(move || {
         let _ = stdin.write_all(&script);
     });
-    let deadline = start + Duration::from_secs(args.timeout);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
@@ -122,14 +136,19 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
             process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
             child.wait()?;
             if signal != 0 {
-                // After SIGHUP the terminal may be gone, and eprintln! would panic.
-                let _ = writeln!(std::io::stderr(), "kit: interrupted: {}", path.display());
-                std::process::exit(128 + signal);
+                interrupted(&path, signal);
             }
             break None;
         }
         thread::sleep(POLL);
     };
+    // From here a signal stops kit at once, also while it reads a long log; one that came
+    // before still counts.
+    restore_signals(previous);
+    let signal = CAUGHT.load(Ordering::SeqCst);
+    if signal != 0 {
+        interrupted(&path, signal);
+    }
     let _ = writer.join();
     let seconds = start.elapsed().as_secs_f64();
     let (lines, shown) = read_capped(&path, args.lines)?;
@@ -184,10 +203,11 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     }
 }
 
-/// The remote command that reads the script from stdin: `python3 -` for a `.py` file or a
-/// python shebang, `bash -O extglob -s` for a bash or sh shebang or none, with the shebang's
-/// options before the `-` or `-s` (`#!/bin/bash -e` runs `bash -O extglob -e -s`). bash parses
-/// the script whole, before a `shopt -s extglob` in it runs, so kit turns extglob on itself.
+/// The remote command that reads the script from stdin: `python3 -` for a python or python3
+/// shebang or a `.py` file without a shebang, `bash -O extglob -s` for a bash or sh shebang or
+/// none, with the shebang's options before the `-` or `-s` (`#!/bin/bash -e` runs
+/// `bash -O extglob -e -s`). bash parses the script whole, before a `shopt -s extglob` in it
+/// runs, so kit turns extglob on itself.
 fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
     let first = script.split(|&byte| byte == b'\n').next().unwrap_or_default();
     let first = String::from_utf8_lossy(first);
@@ -201,11 +221,12 @@ fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
         program = words.find(|word| !word.starts_with('-')).unwrap_or_default();
     }
     let (program, last) = match program {
-        _ if program.starts_with("python") => ("python3", "-"),
+        // A python2 script would run with python3, unnoticed until it fails.
+        _ if program.starts_with("python") && !program.starts_with("python2") => ("python3", "-"),
         "bash" | "sh" => ("bash -O extglob", "-s"),
         _ => {
             return Err(usage(format!(
-                "{}: runs {shebang:?}; kit runs bash and Python",
+                "{}: runs {shebang:?}; kit runs bash and python3",
                 path.display()
             )));
         }
@@ -224,8 +245,8 @@ fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
     Ok([program].into_iter().chain(options).chain([last]).collect::<Vec<_>>().join(" "))
 }
 
-/// The output file: `--out`, replaced if it exists, or a new file named by the host and the
-/// local time in kit's output directory.
+/// The output file: `--out`, replaced if it exists and is not a symbolic link, or a new file
+/// named by the host and the local time in kit's output directory.
 fn open_out(ctx: &Ctx, args: &RunArgs) -> Result<(PathBuf, File)> {
     if let Some(path) = &args.out {
         if path.is_dir() {
@@ -240,7 +261,17 @@ fn open_out(ctx: &Ctx, args: &RunArgs) -> Result<(PathBuf, File)> {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        let file = File::create(path).with_context(|| format!("writing {}", path.display()))?;
+        // O_NOFOLLOW: through a link kit would empty the file it points to, wherever that is.
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|error| match error.raw_os_error() {
+                Some(libc::ELOOP) => usage(format!("--out {}: a symbolic link", path.display())),
+                _ => anyhow::Error::new(error).context(format!("writing {}", path.display())),
+            })?;
         return Ok((path.clone(), file));
     }
     let dir = default_out(ctx.project.as_ref(), "ssh")?;
@@ -267,7 +298,7 @@ fn read_capped(path: &Path, keep: u64) -> Result<(u64, Vec<String>)> {
     let (mut head, mut tail) = (Vec::new(), VecDeque::new());
     let mut lines = 0;
     let mut bytes = Vec::new();
-    while reader.read_until(b'\n', &mut bytes)? > 0 {
+    while read_line(&mut reader, &mut bytes)? {
         let line = short(String::from_utf8_lossy(&bytes).trim_end_matches(['\n', '\r']));
         lines += 1;
         if lines <= half {
@@ -278,13 +309,45 @@ fn read_capped(path: &Path, keep: u64) -> Result<(u64, Vec<String>)> {
                 tail.pop_front();
             }
         }
-        bytes.clear();
     }
     if lines > keep {
         head.push(format!("[{} lines cut, all of them in {}]", lines - keep, path.display()));
     }
     head.extend(tail);
     Ok((lines, head))
+}
+
+/// More bytes than 200 characters of up to 4 bytes each take: as much of a line as `short`
+/// prints.
+const LINE_BYTES: usize = 1024;
+
+/// Reads the next line into `line`, keeping its first `LINE_BYTES`, so output without newlines
+/// is never held whole; false at the end of the file.
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    let mut read = false;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(read);
+        }
+        read = true;
+        let newline = buffer.iter().position(|&byte| byte == b'\n');
+        let end = newline.map_or(buffer.len(), |at| at + 1);
+        let room = LINE_BYTES.saturating_sub(line.len());
+        line.extend_from_slice(&buffer[..end.min(room)]);
+        reader.consume(end);
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Prints that a signal stopped the run and exits with 128 + the signal.
+fn interrupted(path: &Path, signal: i32) -> ! {
+    // After SIGHUP the terminal may be gone, and eprintln! would panic.
+    let _ = writeln!(std::io::stderr(), "kit: interrupted: {}", path.display());
+    std::process::exit(128 + signal);
 }
 
 /// "killed by signal 9" for an ssh that exited without a code.
@@ -325,11 +388,19 @@ extern "C" fn caught(signal: libc::c_int) {
     CAUGHT.store(signal, Ordering::SeqCst);
 }
 
+const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
 /// ssh runs in a group of its own, out of reach of a Ctrl-C or a kill of kit's group, so kit
-/// catches those signals and stops ssh's group itself.
-fn catch_signals() {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
-        unsafe { libc::signal(signal, caught as *const () as libc::sighandler_t) };
+/// catches those signals and stops ssh's group itself. Returns the handlers it replaced.
+fn catch_signals() -> [libc::sighandler_t; 3] {
+    // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+    SIGNALS.map(|signal| unsafe { libc::signal(signal, caught as *const () as libc::sighandler_t) })
+}
+
+/// Puts back the handlers `catch_signals` replaced, once ssh has ended.
+fn restore_signals(previous: [libc::sighandler_t; 3]) {
+    for (signal, handler) in SIGNALS.into_iter().zip(previous) {
+        // SAFETY: the handler is one the process had installed before.
+        unsafe { libc::signal(signal, handler) };
     }
 }
