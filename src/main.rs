@@ -80,7 +80,7 @@ enum Command {
     /// Site checks: every page's response, errors, sideways overflow and text.
     #[command(subcommand)]
     Site(site::Command),
-    /// Gitea issues: show, comment, edit, close and open.
+    /// Gitea issues: show, comment, edit, close, open and file.
     #[command(subcommand)]
     Issue(issue::Command),
     /// Run the test stages from kit.toml that a change touches, or all of them.

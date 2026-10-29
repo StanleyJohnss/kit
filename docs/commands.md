@@ -631,7 +631,7 @@ deleted runtime/kit-pr/
 
 General cleanup stays with `box-hygiene`.
 
-**`kit issue`** shows, edits and opens issues; agents wrote `issue_edit.py` 53 times. Each
+**`kit issue`** shows, edits, opens and files issues; agents wrote `issue_edit.py` 53 times. Each
 write prints one line: the number, what it did, the URL and, for `edit`, what changed or, for
 `close --comment`, the comment's URL. With `--json` it prints the same as an object whose
 `detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
@@ -655,17 +655,39 @@ the issue endpoints too, and kit would otherwise close or rewrite the PR.
   409 after an edit made since the read, with the comment already posted.
 - `new --title T --body-file F` opens an issue.
 
-**`issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label bug] [--to N | --new]`**
+**`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
 issue in 26.
 
-- `--repo toolkit` means `owner/toolkit`; without `--repo` the repository comes from origin.
-- kit first searches the open issues by the title's words. With none similar it creates the
-  issue and prints `#N created URL`. With similar ones it writes nothing, prints the candidates
-  (number, title, date) and exits 1; the agent repeats with `--to N`, a comment on N, or
-  `--new`.
-- It sets the label when the repository has it, else warns, and appends to the body where the
-  bug was found: the slug and SHA of the current project.
+```
+$ kit issue file --title "kit issue file test, safe to ignore" --body-file body.md --repo toolkit --label bug
+#30 created http://gitea.example.com:3030/owner/toolkit/issues/30 warning: owner/toolkit has no label "bug"
+$ kit issue file --title "Safe to ignore: kit issue file test" --body-file body2.md
+#30 2026-10-29 kit issue file test, safe to ignore
+kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or file anyway with --new
+```
+
+- `--repo toolkit` takes the owner of origin's slug, so it means `owner/toolkit`, and needs
+  an origin; `--repo OWNER/REPO` works outside a project too. Without `--repo` the repository
+  is origin's.
+- Without `--to` or `--new` kit first looks for similar open issues. Gitea matches a query of
+  several words only as a phrase, so kit searches the open issues once for each of the
+  title's six longest words (lowercase, three letters or more, common words such as "the" and
+  "with" left out) and scores each issue found by its title: the shared words over the words
+  of the shorter title. An issue is similar when it shares at least half of them, and at least
+  two unless the shorter title has one word. With similar issues kit writes nothing, prints
+  them (number, creation date, title; with `--json` an array with the URL and the score), most
+  similar first, and exits 1; the agent repeats with `--to N` or `--new`. A title with no such
+  words finds nothing.
+- With none similar, or with `--new`, it opens the issue and prints `#N created URL`.
+  `--label L` puts the repository's label of that name (any case) on it by id; when the
+  repository has no such label the issue goes in without one and the line ends with a
+  warning, which `--json` gives as `detail`.
+- `--to N` adds the text as a comment on N instead and prints `#N commented URL`; it does not
+  take `--label`.
+- The issue or comment ends with a footer that says where the bug was found: `Filed with kit
+  issue file from OWNER/REPO at SHA.`, with the current project's slug (its name without an
+  origin) and the full SHA of its HEAD, or `outside any project`.
 
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
