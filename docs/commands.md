@@ -382,32 +382,58 @@ Sources:
 
 ## kit pr, kit issue, kit task — Gitea and the task lifecycle
 
-Gitea goes only through `tea api --login selfhost`; recipes and verified endpoints are in
-`~/.codex/docs/gitea.md`. The token is never read or printed. There is no CI, so the evidence
-of checks goes into the PR body.
+Gitea goes only through `tea api --login selfhost --repo OWNER/REPO`, with the slug from
+`git remote get-url origin` (`ssh://`, `git@host:` and `https://` forms); recipes and verified
+endpoints are in `~/.codex/docs/gitea.md`. tea keeps the token, and kit never reads or prints
+it. Without tea kit exits 3, outside git or without an origin 2. tea exits 0 on HTTP errors,
+so kit reads the status line of `tea api -i` and fails with the status and Gitea's message.
+Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
+is no CI, so the evidence of checks goes into the PR body.
 
-**`pr open --body-file F [--base main] [--title T]`**
+**`kit pr open --body-file F [--base main] [--title T]`** opens the current branch's PR:
 
-- takes the branch and the slug from git and pushes the branch;
-- looks for an open PR with the same head and base on every page and updates it instead of
-  creating a duplicate;
-- prints the number, the URL and the SHA.
+- fetches the base and takes the title from the subject of the branch's first commit after
+  `origin/BASE`; a branch with no such commit, a detached HEAD and the base itself exit 2;
+- pushes the branch with `git push -u origin BRANCH`;
+- looks through every page of open PRs for one from this repository with the same head and
+  base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
+- prints the number, what it did, the URL and the local head SHA:
+
+```
+#12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
+```
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`pr update N --body-file F | --replace OLD NEW | --base B`** passes `content_version`
-automatically. Today only 65 of 157 edits pass it.
+**`kit pr update N --body-file F | --replace OLD NEW | --base B`** reads the PR first and
+sends its `content_version`, so a concurrent edit fails instead of being overwritten (only 65
+of 157 edits by hand passed it). `--replace` refuses with exit 2 an `OLD` that is empty, not
+in the body, or in it more than once, and a second `--replace`. `OLD` and `NEW` may start with
+`-`, as a checklist item does (`--replace '- [ ] tests' '- [x] tests'`). `--base` combines with
+either of the other two.
 
-**`pr show N`** prints merged, mergeable, the head and base SHAs, the URL.
+**`kit pr show N`** prints one line: the state (`open mergeable`, `open not mergeable`,
+`merged SHA`, `closed`), the head branch and SHA, the base branch and SHA, the URL. With
+`--json` it prints those fields with Gitea's names.
 
-**`pr merge N --head FULLSHA [--update] [--wait]`**
+**`kit pr merge N --head FULLSHA [--update] [--wait] [--timeout 120]`**
 
-- accepts only the full 40-character SHA from the agent's own checks. 8 times the SHA was read
-  again from the server in the same command, which defeated the guard; one merge failed on an
-  8-character SHA;
-- with `--update`, brings the base in through `/update?style=merge`;
-- waits for mergeable and sends the merge with `head_commit_id`;
-- reads `merged` and `merge_commit_sha` back, pulls the base locally and checks the commit.
+- accepts only a full 40-character hex SHA, the one the agent's own checks ran on, and kit
+  never fills it in from the server: 8 times the SHA was read again from the server in the
+  same command, which defeated the guard, and one merge failed on an 8-character SHA. A short
+  or non-hex SHA exits 2; a PR whose head on the server differs is refused with exit 1;
+- with `--update`, when the base has moved past the PR's merge base, calls
+  `/pulls/N/update?style=merge`, which merges the base into the branch. kit accepts the new
+  head only when it is a merge commit whose first parent is FULLSHA and whose second parent is
+  the base's head; anything else (another push, a rebase) carries changes nobody checked, and
+  kit stops. The merge then goes in at that merge commit;
+- waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
+  not mergeable while it checks); without them a PR that is not mergeable is refused at once.
+  A head that moves while kit waits stops it;
+- merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
+  head that changed in between;
+- reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
+  the commit is in it, then prints `#N merged SHA into BASE`.
 
 28 PRs needed several attempts.
 
