@@ -294,6 +294,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             let live = match (&outcome.live, outcome.settled) {
                 (_, false) => unsettled(&outcome, "rollback"),
                 (Some(live), true) => format!("{live} is live"),
+                (None, true) if !outcome.switched => "current is unchanged".to_owned(),
                 (None, true) => "kit cannot tell what is live".to_owned(),
             };
             match (outcome.interrupted, &outcome.failure, &outcome.error) {
@@ -679,6 +680,14 @@ fn rollback(
     let (release, live) = match picked {
         Ok(picked) => picked,
         Err(error) => {
+            // A signal stopped the list: current is unchanged, and kit prints the outcome.
+            if let Some(signal) = remote.interrupt() {
+                outcome.failure = Some(format!("interrupted by {signal} before the switch"));
+                outcome.interrupted = Some(signal);
+                outcome.settled = true;
+                remote.let_go(&owner, &mut outcome);
+                return Ok(outcome);
+            }
             remote.let_go(&owner, &mut outcome);
             if let Some(unlocking) = outcome.error {
                 let _ = writeln!(io::stderr(), "kit: {unlocking}");
