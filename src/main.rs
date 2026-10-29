@@ -56,7 +56,7 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
-    /// Gitea issues: show, comment, edit, close and open.
+    /// Gitea issues: show, comment, edit, close, open and file.
     #[command(subcommand)]
     Issue(issue::Command),
     /// Run the test stages from kit.toml that a change touches, or all of them.

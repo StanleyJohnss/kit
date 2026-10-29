@@ -1,13 +1,16 @@
-//! `kit issue`: show, comment on, edit, close and open Gitea issues.
+//! `kit issue`: show, comment on, edit, close, open and file Gitea issues.
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::gitea::{Repo, read_text, replace_once};
+use crate::gitea::{Repo, git, read_text, replace_once};
 use crate::output::{print_json, usage};
 
 #[derive(clap::Subcommand)]
@@ -40,6 +43,28 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         body_file: PathBuf,
     },
+    /// File a bug found outside the task, unless similar open issues exist.
+    File(FileArgs),
+}
+
+#[derive(clap::Args)]
+pub struct FileArgs {
+    #[arg(long)]
+    title: String,
+    #[arg(long, value_name = "FILE")]
+    body_file: PathBuf,
+    /// REPO of origin's owner, or OWNER/REPO; by default origin's repository.
+    #[arg(long, value_name = "NAME")]
+    repo: Option<String>,
+    /// Put this label on the new issue when the repository has it.
+    #[arg(long, value_name = "NAME", conflicts_with = "to")]
+    label: Option<String>,
+    /// Comment on this issue instead of opening one.
+    #[arg(long, value_name = "N", conflicts_with = "new")]
+    to: Option<u64>,
+    /// Open the issue even when similar ones are open.
+    #[arg(long)]
+    new: bool,
 }
 
 #[derive(clap::Args)]
@@ -109,8 +134,12 @@ impl Done {
 }
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
-    let repo = Repo::find(ctx)?;
+    let repo = match &command {
+        Command::File(args) => Repo::named(ctx, args.repo.as_deref())?,
+        _ => Repo::find(ctx)?,
+    };
     match command {
+        Command::File(args) => file(ctx, &repo, args),
         Command::Show { number, comments } => show(ctx, &repo, number, comments),
         Command::Comment { number, file } => {
             let text = read_text(&file)?;
@@ -246,4 +275,145 @@ fn tick(body: &str, text: &str, number: u64) -> Result<(String, String)> {
         body.push_str(if i == index { &ticked } else { original });
     }
     Ok((body, line))
+}
+
+/// The most title words kit searches for, longest first: one search each, since Gitea matches
+/// a query of several words only as a phrase.
+const SEARCH_WORDS: usize = 6;
+
+/// Words too common to tell two titles apart.
+const STOP_WORDS: &[&str] = &[
+    "and", "are", "but", "can", "does", "doesn", "for", "from", "has", "have", "into", "its",
+    "not", "the", "that", "this", "was", "when", "with",
+];
+
+/// An open issue whose title shares words with the one being filed.
+#[derive(Deserialize, Serialize)]
+struct Candidate {
+    number: u64,
+    title: String,
+    created_at: String,
+    html_url: String,
+    /// The shared words over the words of the shorter title.
+    #[serde(default)]
+    overlap: f64,
+}
+
+fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
+    if args.title.trim().is_empty() {
+        return Err(usage("--title is empty"));
+    }
+    let text = read_text(&args.body_file)?;
+    let body = format!("{}\n\n---\n{}\n", text.trim_end(), footer(ctx));
+    if let Some(number) = args.to {
+        read(repo, number)?;
+        return comment(repo, number, &body)?.print(ctx.json);
+    }
+    if !args.new {
+        let similar = similar(repo, &args.title)?;
+        if !similar.is_empty() {
+            if ctx.json {
+                print_json(&similar)?;
+            } else {
+                for issue in &similar {
+                    let date = issue.created_at.get(..10).unwrap_or(&issue.created_at);
+                    println!("#{} {date} {}", issue.number, issue.title);
+                }
+            }
+            bail!(
+                "similar open issues in {}: {}; comment on one with --to N, or file anyway with --new",
+                repo.slug,
+                similar.len()
+            );
+        }
+    }
+    let mut new = json!({ "title": args.title, "body": body });
+    let mut warning = None;
+    if let Some(name) = &args.label {
+        match label(repo, name)? {
+            Some(id) => new["labels"] = json!([id]),
+            None => warning = Some(format!("warning: {} has no label {name:?}", repo.slug)),
+        }
+    }
+    let issue = repo.send("POST", "repos/{owner}/{repo}/issues", &new)?;
+    let issue: Issue = serde_json::from_value(issue).context("reading the new issue")?;
+    done(&issue, "created", warning).print(ctx.json)
+}
+
+/// Where the bug was found: the current project's slug, or its name without an origin, and
+/// its HEAD.
+fn footer(ctx: &Ctx) -> String {
+    let Some(project) = &ctx.project else {
+        return "Filed with kit issue file outside any project.".into();
+    };
+    let place = project.slug.as_deref().unwrap_or(&project.name);
+    match project.git.then(|| git(&project.root, &["rev-parse", "HEAD"]).ok()).flatten() {
+        Some(head) => format!("Filed with kit issue file from {place} at {head}."),
+        None => format!("Filed with kit issue file from {place}."),
+    }
+}
+
+/// The lowercase words of a title, without short and common ones.
+fn title_words(title: &str) -> BTreeSet<String> {
+    title
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|word| word.chars().count() >= 3 && !STOP_WORDS.contains(&word.as_str()))
+        .collect()
+}
+
+/// Open issues found by the title's words whose titles are similar, most similar first. Two
+/// titles are similar when they share at least half the words of the shorter one, and at least
+/// two words unless it has one.
+fn similar(repo: &Repo, title: &str) -> Result<Vec<Candidate>> {
+    let words = title_words(title);
+    let mut longest: Vec<&String> = words.iter().collect();
+    longest.sort_by_key(|word| Reverse(word.chars().count()));
+    let mut found = BTreeMap::new();
+    for word in longest.into_iter().take(SEARCH_WORDS) {
+        let query = utf8_percent_encode(word, NON_ALPHANUMERIC);
+        let endpoint =
+            format!("repos/{{owner}}/{{repo}}/issues?state=open&type=issues&q={query}&limit=50");
+        let list: Vec<Candidate> =
+            serde_json::from_value(repo.get(&endpoint)?).context("reading the search results")?;
+        for issue in list {
+            found.entry(issue.number).or_insert(issue);
+        }
+    }
+    let mut similar: Vec<Candidate> = found
+        .into_values()
+        .filter_map(|mut issue| {
+            let theirs = title_words(&issue.title);
+            let shared = words.intersection(&theirs).count();
+            let shorter = words.len().min(theirs.len());
+            if shorter == 0 || shared * 2 < shorter || (shared < 2 && shorter > 1) {
+                return None;
+            }
+            issue.overlap = shared as f64 / shorter as f64;
+            Some(issue)
+        })
+        .collect();
+    similar.sort_by(|a, b| b.overlap.total_cmp(&a.overlap).then(b.number.cmp(&a.number)));
+    Ok(similar)
+}
+
+/// The id of the repository's label named `name`, ignoring case, looked for on every page.
+fn label(repo: &Repo, name: &str) -> Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Label {
+        id: u64,
+        name: String,
+    }
+    for page in 1.. {
+        let list = repo.get(&format!("repos/{{owner}}/{{repo}}/labels?limit=50&page={page}"))?;
+        let labels: Vec<Label> = serde_json::from_value(list).context("reading the labels")?;
+        if labels.is_empty() {
+            break;
+        }
+        if let Some(label) = labels.into_iter().find(|label| label.name.eq_ignore_ascii_case(name))
+        {
+            return Ok(Some(label.id));
+        }
+    }
+    Ok(None)
 }
