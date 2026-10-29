@@ -755,6 +755,9 @@ fn name_results(
         (Some(dir), None) => dir.to_path_buf(),
         (None, _) => default_out(ctx.project.as_ref(), "img")?,
     };
+    if out.is_some() {
+        check_dir(&dir)?;
+    }
     let mut jobs = Vec::new();
     for file in files {
         let input = Input::open(file)?;
@@ -766,6 +769,17 @@ fn name_results(
         jobs.push(Job { input, path, format, rows: None, warnings: Vec::new() });
     }
     Ok((jobs, named.is_some()))
+}
+
+/// Refuses an `--out` directory that is a file or lies under one, before anything is written.
+fn check_dir(dir: &Path) -> Result<()> {
+    let found = dir.ancestors().find_map(|path| fs::metadata(path).ok().map(|meta| (path, meta)));
+    match found {
+        Some((path, meta)) if !meta.is_dir() => {
+            Err(usage(format!("--out: {} is not a directory", path.display())))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuses results that would replace an input, of a job or among `others`, or one another, by

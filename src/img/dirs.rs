@@ -1,8 +1,9 @@
 //! `kit img diff DIR_A DIR_B`: the images of two folders, paired by relative path and compared
 //! one pair at a time.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -10,10 +11,11 @@ use serde::Serialize;
 
 use super::sheet::{self, Layout};
 use super::{
-    DiffArgs, DiffReport, Format, Input, Job, check_paths, check_size, compare, diff_size,
-    print_diff, shown, stem, too_many_pixels,
+    DiffArgs, DiffReport, Format, Input, Job, check_dir, check_paths, check_size, compare,
+    diff_size, identity, print_diff, shown, stem, too_many_pixels,
 };
 use crate::Ctx;
+use crate::dev::fnv1a;
 use crate::output::{FileResult, print_files, print_json, usage};
 use crate::project::default_out;
 
@@ -27,7 +29,8 @@ struct Report {
     pairs: Vec<DiffReport>,
     only_in_a: Vec<PathBuf>,
     only_in_b: Vec<PathBuf>,
-    /// A, B and the difference of each pair that differs.
+    /// A, B and the difference of each pair that differs; none when no pair differs or the
+    /// sheet would not fit the pixel limit.
     sheet: Option<FileResult>,
     /// The sheet and pictures in the output directory that this run did not write, of pairs
     /// that are gone or no longer differ, besides the `earlier_picture` of a pair.
@@ -35,20 +38,34 @@ struct Report {
 }
 
 pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
+    for path in [&args.a, &args.b] {
+        if !path.exists() {
+            return Err(usage(format!("{}: no such file or folder", path.display())));
+        }
+    }
     if !args.a.is_dir() || !args.b.is_dir() {
         return Err(usage("compare two images or two folders"));
     }
     let (dir_a, dir_b) = (shown(&args.a)?, shown(&args.b)?);
+    let (real_a, real_b) = (real(&dir_a), real(&dir_b));
     let base = match &args.out {
         Some(out) if Format::of_path(out)?.is_some() => {
             return Err(usage("with folders, --out must be a directory"));
         }
         Some(out) => shown(out)?,
         None => {
-            let name = dir_a.file_name().unwrap_or("folder".as_ref()).to_string_lossy();
-            default_out(ctx.project.as_ref(), "img")?.join(format!("{name}-diff"))
+            // Named after both folders and where they are, so another comparison writes
+            // elsewhere.
+            let name = |dir: &Path| {
+                dir.file_name().unwrap_or("folder".as_ref()).to_string_lossy().into_owned()
+            };
+            let both = [real_a.as_os_str().as_bytes(), real_b.as_os_str().as_bytes()].join(&0);
+            let hash = fnv1a(&both) as u32;
+            let dir = format!("{}-{}-{hash:08x}-diff", name(&dir_a), name(&dir_b));
+            default_out(ctx.project.as_ref(), "img")?.join(dir)
         }
     };
+    check_dir(&base)?;
     // Pictures inside a compared folder would be compared on the next run.
     for dir in [&dir_a, &dir_b] {
         if real(&base).starts_with(real(dir)) {
@@ -57,35 +74,50 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
         }
     }
     // A folder inside the other is left out of the other's walk: its files are its own.
-    let (real_a, real_b) = (real(&dir_a), real(&dir_b));
     let (files_a, files_b) = (images(&dir_a, &real_b)?, images(&dir_b, &real_a)?);
     if files_a.is_empty() && files_b.is_empty() {
         let (a, b) = (dir_a.display(), dir_b.display());
         return Err(usage(format!("{a} and {b} hold no images")));
     }
 
+    // Pairs by relative path. A volume that ignores case or Unicode normalization, as the Mac's
+    // do, also opens a file of A by its name in B: there Home.png and home.png are a pair.
+    let mut paired: Vec<_> = files_a.intersection(&files_b).map(|rel| (rel, rel)).collect();
+    let mut rest_b: Vec<_> = files_b.difference(&files_a).collect();
+    for rel in files_a.difference(&files_b) {
+        let Some(file) = identity(&dir_b.join(rel)) else { continue };
+        if let Some(at) = rest_b.iter().position(|other| identity(&dir_b.join(other)) == Some(file))
+        {
+            paired.push((rel, rest_b.swap_remove(at)));
+        }
+    }
+    paired.sort();
+
     // Every pair is opened and its picture named and checked before anything is written.
-    let paired: Vec<_> = files_a.intersection(&files_b).collect();
     // Names are compared as check_paths compares them: on the Mac in any case.
-    let key = |rel: &Path| {
-        let name = rel.with_extension("").to_string_lossy().into_owned();
+    let key = |name: PathBuf| {
+        let name = name.to_string_lossy().into_owned();
         if cfg!(target_os = "macos") { name.to_lowercase() } else { name }
     };
+    // A picture is named after its image without the extension, unless another image has that
+    // name without its extension, as home.png beside home.svg, or with it, as home.png beside
+    // home.png.svg: then it keeps the extension, and no two pictures get one name.
     let mut stems = HashMap::new();
-    for rel in &paired {
-        *stems.entry(key(rel)).or_insert(0) += 1;
+    for (rel, _) in &paired {
+        *stems.entry(key(rel.with_extension(""))).or_insert(0) += 1;
     }
+    let names: HashSet<_> = paired.iter().map(|(rel, _)| key(rel.to_path_buf())).collect();
     let (mut jobs, mut others) = (Vec::new(), Vec::new());
-    for rel in paired {
-        let (a, b) = (Input::open(&dir_a.join(rel))?, Input::open(&dir_b.join(rel))?);
+    for &(rel_a, rel_b) in &paired {
+        let (a, b) = (Input::open(&dir_a.join(rel_a))?, Input::open(&dir_b.join(rel_b))?);
         let (width, height) = diff_size(&a, &b);
         check_size(width, height, Format::Png)?;
-        // home.png and home.svg in one folder keep their extensions apart.
-        let name = match stems[&key(rel)] {
-            1 => stem(rel),
-            _ => rel.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        let own = key(rel_a.with_extension(""));
+        let name = match stems[&own] == 1 && !names.contains(&own) {
+            true => stem(rel_a),
+            false => rel_a.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         };
-        let path = base.join(rel).with_file_name(format!("{name}-diff.png"));
+        let path = base.join(rel_a).with_file_name(format!("{name}-diff.png"));
         jobs.push(Job { input: a, path, format: Format::Png, rows: None, warnings: Vec::new() });
         others.push(b);
     }
@@ -98,11 +130,12 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
         }
         pairs.push(report);
     }
-    let only = |files: &BTreeSet<PathBuf>, others: &BTreeSet<PathBuf>, dir: &Path| {
-        files.difference(others).map(|rel| dir.join(rel)).collect::<Vec<_>>()
+    let only = |files: &BTreeSet<PathBuf>, paired: BTreeSet<&PathBuf>, dir: &Path| {
+        let rest = files.iter().filter(|rel| !paired.contains(rel));
+        rest.map(|rel| dir.join(rel)).collect::<Vec<_>>()
     };
-    let (only_in_a, only_in_b) =
-        (only(&files_a, &files_b, &dir_a), only(&files_b, &files_a, &dir_b));
+    let only_in_a = only(&files_a, paired.iter().map(|pair| pair.0).collect(), &dir_a);
+    let only_in_b = only(&files_b, paired.iter().map(|pair| pair.1).collect(), &dir_b);
     if !ctx.json {
         for (files, other) in [(&only_in_a, &dir_b), (&only_in_b, &dir_a)] {
             for file in files {
@@ -114,7 +147,7 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     let changed: Vec<_> = pairs.iter().filter(|pair| pair.differing > 0).collect();
     let sheet = match changed.is_empty() {
         true => None,
-        false => Some(draw_sheet(&changed, &dir_a, &base.join("sheet.png"))?),
+        false => draw_sheet(&changed, &dir_a, &base.join("sheet.png"))?,
     };
     let folders = files_a.union(&files_b).flat_map(|rel| rel.ancestors().skip(1));
     let folders: BTreeSet<_> = folders.map(Path::to_path_buf).collect();
@@ -169,6 +202,7 @@ fn images(dir: &Path, skip: &Path) -> Result<BTreeSet<PathBuf>> {
 /// wrote nor named as a pair's `earlier_picture`. Only the `folders` under `base` that this run
 /// could write to are read, never the compared folders `skip`, and one that cannot be read is
 /// passed over: these pictures are a notice, and the run's own results are already written.
+/// Files are told apart by identity, as two folder names that differ in case can be one folder.
 fn earlier_pictures(
     base: &Path,
     folders: &BTreeSet<PathBuf>,
@@ -180,7 +214,8 @@ fn earlier_pictures(
         Some(picture) => Some(picture.path.as_path()),
         None => pair.earlier_picture.as_deref(),
     });
-    let known: BTreeSet<_> = pictures.flatten().chain(sheet.map(|s| s.path.as_path())).collect();
+    let pictures = pictures.flatten().chain(sheet.map(|s| s.path.as_path()));
+    let mut seen: HashSet<_> = pictures.filter_map(identity).collect();
     let mut found = Vec::new();
     for folder in folders {
         let path = base.join(folder);
@@ -194,7 +229,7 @@ fn earlier_pictures(
             let file = path.join(&name);
             if (sheet || name.ends_with("-diff.png"))
                 && file.is_file()
-                && !known.contains(file.as_path())
+                && identity(&file).is_some_and(|id| seen.insert(id))
             {
                 found.push(file);
             }
@@ -205,8 +240,9 @@ fn earlier_pictures(
 }
 
 /// A sheet of A, B and the difference of each pair that differs, a row each. A full-page
-/// screenshot is tall, so the images shrink until the sheet fits kit's pixel limit.
-fn draw_sheet(changed: &[&DiffReport], dir_a: &Path, path: &Path) -> Result<FileResult> {
+/// screenshot is tall, so the images shrink until the sheet fits kit's pixel limit. A sheet that
+/// still does not fit is left out with a warning, as the pictures of the pairs are written.
+fn draw_sheet(changed: &[&DiffReport], dir_a: &Path, path: &Path) -> Result<Option<FileResult>> {
     let (mut inputs, mut labels) = (Vec::new(), Vec::new());
     for pair in changed {
         let picture = pair.picture.as_ref().expect("a pair that differs has a picture");
@@ -225,8 +261,12 @@ fn draw_sheet(changed: &[&DiffReport], dir_a: &Path, path: &Path) -> Result<File
             .collect();
         let layout = Layout::new(&sizes, 3);
         if !too_many_pixels(layout.width, layout.height) || widest <= 16 {
-            check_size(layout.width, layout.height, Format::Png)?;
-            return sheet::draw(inputs, &labels, &sizes, &layout, false, path, Format::Png);
+            if let Err(error) = check_size(layout.width, layout.height, Format::Png) {
+                eprintln!("kit: {} is not written: {error}", path.display());
+                return Ok(None);
+            }
+            return sheet::draw(inputs, &labels, &sizes, &layout, false, path, Format::Png)
+                .map(Some);
         }
         widest = widest * 3 / 4;
     }

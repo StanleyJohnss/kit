@@ -436,18 +436,25 @@ inline Pillow snippets.
   exit with 1.
 - `diff DIR_A DIR_B` pairs the PNG, JPEG, WebP and SVG files of two folders and their
   subfolders by relative path, without following linked folders or walking into one folder
-  when it sits inside the other, and prints a line per pair as above, then a line per file
-  without a pair and a line per `-diff.png` picture or `sheet.png` in `--out` that this run did
-  not write. That last check reads only the folders of `--out` that mirror a folder holding
-  compared images, never the compared folders, and passes over a folder it cannot read. The
-  pictures go to `--out`, a directory (by default `img/DIR_A-diff/` in the output
-  directory), under the pair's relative path; when `home.png` and `home.svg` share a folder (on
-  the Mac also `Home.svg`), their pictures keep the extension: `home.png-diff.png`. The pairs
-  with red pixels go on `sheet.png` there, a row each: A, B and the difference under labels,
-  with images at most 720 px wide, and narrower until the sheet fits the 100 million pixel
-  limit. Red pixels in any pair or a file without a pair exit with 1; an `--out` inside either
-  folder, a file and a folder, or two folders without images exit with 2. `--json` prints the
-  folders, every pair as above, `only_in_a`, `only_in_b`, the sheet and `earlier_pictures`.
+  when it sits inside the other. On a volume that ignores case or Unicode normalization, as
+  the Mac's do, `Home.png` in A and `home.png` in B are a pair too. kit prints a line per pair
+  as above, then a line per file without a pair and a line per `-diff.png` picture or
+  `sheet.png` in `--out` that this run neither wrote nor named on a pair's `identical` line.
+  That last check reads only the folders of `--out` that mirror a folder holding compared
+  images, never the compared folders, and passes over a folder it cannot read. The pictures go
+  to `--out`, a directory (by default `img/A-B-HASH-diff/` in the output directory, where A and
+  B are the folders' names and HASH tells apart folders of the same names elsewhere), under
+  the pair's relative path. A picture keeps its image's extension when another image in the
+  folder has the same name without its extension, as `home.png` beside `home.svg` (on the Mac
+  also `Home.svg`), or with it, as `home.png` beside `home.png.svg`: then it is
+  `home.png-diff.png`. The pairs with red pixels go on `sheet.png` there, a row each: A, B and
+  the difference under labels, with images at most 720 px wide, and narrower until the sheet
+  fits the 100 million pixel limit; a sheet that still does not fit at 16 px is not written,
+  with a warning on stderr. Red pixels in any pair or a file without a pair exit with 1; a
+  path that does not exist, an `--out` inside either folder or that is a file, a file and a
+  folder, or two folders without images exit with 2. `--json` prints the folders, every pair
+  as above, `only_in_a`, `only_in_b`, the sheet (`null` when none is written) and
+  `earlier_pictures`: the pictures of those "from an earlier run" lines.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
@@ -482,6 +489,7 @@ kit checks every input and result before it writes a result, and exits with 2 fo
 - a result that would replace an input, also through a symlink, a hard link or, on the Mac,
   another case of the name, unless `--out` names the single input itself;
 - two results with one name, or two names that turn out to be one file;
+- an `--out` directory that is a file or lies under one;
 - a result with more than 100 million pixels, which kit could not read back, or more than
   WebP's 16384 or JPEG's 65535 px on a side;
 - an SVG that would be drawn at more than 100 million pixels.

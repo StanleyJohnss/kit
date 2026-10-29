@@ -414,11 +414,15 @@ fn key(root: &Path, name: &str) -> Result<String> {
     if name.is_empty() || !name.chars().all(valid) {
         return Err(usage(format!("{name:?}: a server name takes letters, digits, - and _")));
     }
-    // FNV-1a, stable across Rust releases, unlike DefaultHasher.
-    let hash = root.as_os_str().as_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    });
+    let hash = fnv1a(root.as_os_str().as_bytes());
     Ok(format!("{PREFIX}{hash:016x}-{name}"))
+}
+
+/// FNV-1a of `bytes`, stable across Rust releases, unlike DefaultHasher.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// The lock on the starts of server `name`, `key` on disk. kit waits for it until `deadline`, and
