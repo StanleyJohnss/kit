@@ -2245,11 +2245,13 @@ removed old release 20261027T110312Z-0c9a7e1
      does an `abort` kit could not write: the host switches back when its wait for the verdict
      runs out. kit says so, names `deploy list` and prints `"settled": false` in `--json`.
 
-   After the first signal only a SIGINT, Ctrl-C pressed again, is a second signal: a SIGTERM
-   or SIGHUP belongs to the same stop, which often sends several (GNU `timeout` signals kit
-   and then its group, a closing terminal sends two hangups, systemd SIGTERM and then SIGHUP).
-   A wrapper that forwards Ctrl-C, such as `npm run`, delivers two SIGINTs, so run kit deploy
-   directly. kit then prints the outcome, with `--json` too, writes its last line to the log
+   A SIGTERM or SIGHUP right after a SIGTERM or SIGHUP belongs to the same stop, which often
+   sends several (GNU `timeout` signals kit and then its group, a closing terminal sends two
+   hangups, systemd SIGTERM and then SIGHUP); every other signal after the first is a second
+   signal: a SIGINT, Ctrl-C pressed again, and any signal after a SIGINT, as a supervisor that
+   sends SIGINT, then SIGTERM, then SIGKILL (GitHub's runner) escalates. A wrapper that
+   forwards Ctrl-C, such as `npm run`, delivers two SIGINTs, so run kit deploy directly. kit
+   then prints the outcome, with `--json` too, writes its last line to the log
    as well, and exits with 128 + the signal (130, 143, 129). A signal kit ignored at start,
    such as SIGINT in a script's background job, stays ignored.
 
