@@ -42,7 +42,7 @@ pub struct PageConfig {
     #[serde(default, deserialize_with = "strings")]
     storage: Vec<(String, String)>,
     /// Cookies for the target's origin, set before it loads.
-    #[serde(default, deserialize_with = "strings")]
+    #[serde(default, deserialize_with = "cookies")]
     cookies: Vec<(String, String)>,
     /// prefers-reduced-motion: reduce, unless a command's --reduced-motion=false says otherwise.
     #[serde(default)]
@@ -86,6 +86,28 @@ fn strings<'de, D: serde::Deserializer<'de>>(
             ))),
         })
         .collect()
+}
+
+/// The table of `strings`, with the names and values Chromium accepts as cookies: no `;`,
+/// control characters or whitespace at the ends, and no `=` in a name.
+fn cookies<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, String)>, D::Error> {
+    let cookies = strings(deserializer)?;
+    let bad = |text: &str| {
+        text.contains(';') || text.chars().any(char::is_control) || text.trim() != text
+    };
+    for (name, value) in &cookies {
+        let problem = if bad(name) || name.contains('=') {
+            "the name must have no `=`, `;`, control characters or whitespace at its ends"
+        } else if bad(value) {
+            "the value must have no `;`, control characters or whitespace at its ends"
+        } else {
+            continue;
+        };
+        return Err(serde::de::Error::custom(format!("{name}: {problem}")));
+    }
+    Ok(cookies)
 }
 
 /// What the project's pages get before their own scripts run.
@@ -457,15 +479,24 @@ pub async fn open<T>(
 }
 
 /// Sets the cookies of the setup for the origin of an http or https `load.url`, for the whole
-/// site, before the page loads.
+/// site, before the page loads. They are Secure on the origins a browser trusts, https and
+/// loopback, so `__Secure-` and `__Host-` names work there.
 async fn set_cookies(page: &Page, load: &Load) -> Result<(), Stop> {
     let cookies = &load.setup.cookies;
-    let web = url::Url::parse(&load.url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-    if cookies.is_empty() || !web {
+    let Ok(url) = url::Url::parse(&load.url) else { return Ok(()) };
+    if cookies.is_empty() || !matches!(url.scheme(), "http" | "https") {
         return Ok(());
     }
+    let secure = url.scheme() == "https"
+        || match url.host() {
+            Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
     let cookies = cookies.iter().map(|(name, value)| {
         let cookie = CookieParam::builder().name(name).value(value).url(&load.url).path("/");
+        let cookie = cookie.secure(secure);
         cookie.build().map_err(|error| Stop::Failed(anyhow!("[page] cookies: {name}: {error}")))
     });
     let cookies = cookies.collect::<Result<Vec<_>, Stop>>()?;

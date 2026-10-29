@@ -24,11 +24,14 @@ come from the transcript study described there.
     - `storage`, more `localStorage` items, set after consent at the start of every document,
       so a page that changes them gets kit's values back on its next load;
     - `cookies`, session cookies with the path `/` for the origin of each http or https page
-      kit opens, set before it loads;
+      kit opens, set before it loads, and Secure on https and loopback origins, so
+      `__Secure-` and `__Host-` names work there;
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
       `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
 
-    A value in `storage` or `cookies` that is not a string exits 2 naming its key:
+    A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
+    a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
+    name or value, or `=` in its name:
 
     ```toml
     [page]
