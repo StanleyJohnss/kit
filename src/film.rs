@@ -10,6 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::{Child, Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, Viewport,
 };
+use futures::future::Either;
 use serde_json::{Map, Value};
 use tokio::sync::{Notify, mpsc};
 
@@ -297,15 +299,21 @@ struct Visit<T> {
     warnings: Vec<String>,
 }
 
-/// Waits for the scene's assets and gives the box of `#stage`.
+/// Waits for the scene's assets and gives the box of `#stage`. Marks the document, which a
+/// reload replaces with one that lacks the mark: see `DRAWN`.
 const READY: &str = "Promise.resolve(window.assetsReady).then(() => {
   const stage = document.querySelector('#stage');
   if (!stage) throw new Error('the scene has no #stage');
   if (typeof window.renderFrame !== 'function') throw new Error('the scene has no window.renderFrame');
   const box = stage.getBoundingClientRect();
   if (!box.width || !box.height) throw new Error('#stage has no size');
+  window.__kitReady = true;
   return [box.x + scrollX, box.y + scrollY, box.width, box.height];
 })";
+
+/// Whether the tab still shows the document READY marked. Asked after a capture: a document
+/// only gives way to a newer one, so a marked document now means the frame was drawn on it.
+const DRAWN: &str = "window.__kitReady === true";
 
 /// The scene's sound effects.
 const CUES: &str = "window.CUES ?? null";
@@ -466,7 +474,20 @@ impl Tabs<'_> {
         let (next, dropped) = (Cell::new(0), RefCell::new(Vec::new()));
         let (written, moved) = (Cell::new(0), Notify::new());
         let (sender, mut receiver) = mpsc::unbounded_channel::<(usize, Vec<u8>)>();
-        let tab = async |page: &Page, stage: &Viewport, sender: &Sender| -> Result<(), Stop> {
+        // The first error, after which every part stops. A tab stops inside its visit, which
+        // closes it, so no tab outlives a failed or restarted render.
+        let (failure, halt) = (RefCell::new(None::<Stop>), Notify::new());
+        let fail = |stop: Stop| {
+            failure.borrow_mut().get_or_insert(stop);
+            halt.notify_waiters();
+        };
+        let halted = async || {
+            let notified = halt.notified();
+            if failure.borrow().is_none() {
+                notified.await;
+            }
+        };
+        let draw = async |page: &Page, stage: &Viewport, sender: &Sender| -> Result<(), Stop> {
             loop {
                 let index = match dropped.borrow_mut().pop() {
                     Some(index) => index,
@@ -476,7 +497,14 @@ impl Tabs<'_> {
                 while index >= written.get() + AHEAD {
                     moved.notified().await;
                 }
-                match frame(page, stage, index as f64 / fps, CaptureScreenshotFormat::Jpeg).await {
+                let t = index as f64 / fps;
+                let drawn = async {
+                    let jpeg = frame(page, stage, t, CaptureScreenshotFormat::Jpeg).await?;
+                    // A frame of a reloaded document, whose assets nobody awaited, is dropped.
+                    let ready: bool = evaluate(page, DRAWN.into()).await?;
+                    if ready { Ok(jpeg) } else { Err(Stop::Reloaded(None)) }
+                };
+                match drawn.await {
                     Ok(jpeg) => drop(sender.send((index, jpeg))),
                     Err(stop) => {
                         // A tab that starts over after a reload draws it again.
@@ -484,6 +512,13 @@ impl Tabs<'_> {
                         return Err(stop);
                     }
                 }
+            }
+        };
+        let tab = async |page: &Page, stage: &Viewport, sender: &Sender| -> Result<(), Stop> {
+            let (draw, halted) = (pin!(draw(page, stage, sender)), pin!(halted()));
+            match futures::future::select(draw, halted).await {
+                Either::Left((result, _)) => result,
+                Either::Right(_) => Err(Stop::Failed(anyhow!("another part of the render failed"))),
             }
         };
         let warnings = RefCell::new(Vec::new());
@@ -534,8 +569,29 @@ impl Tabs<'_> {
             }
             Ok(())
         };
-        futures::try_join!(write, first, futures::future::try_join_all(others))?;
-        Ok(warnings.into_inner())
+        // Every part runs to its end, so the other tabs close before a reload restarts the
+        // render; the writer stops waiting for frames once a part failed.
+        let write = async {
+            let (write, halted) = (pin!(write), pin!(halted()));
+            if let Either::Left((Err(stop), _)) = futures::future::select(write, halted).await {
+                fail(stop);
+            }
+        };
+        let first = async {
+            if let Err(stop) = first.await {
+                fail(stop);
+            }
+        };
+        let others = others.into_iter().map(|other| async {
+            if let Err(stop) = other.await {
+                fail(stop);
+            }
+        });
+        futures::join!(write, first, futures::future::join_all(others));
+        match failure.into_inner() {
+            Some(stop) => Err(stop),
+            None => Ok(warnings.into_inner()),
+        }
     }
 }
 
