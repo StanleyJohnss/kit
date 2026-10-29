@@ -1,10 +1,12 @@
 //! `kit sessions`: searches and counts the transcripts of Claude Code and Codex. It only reads
 //! them.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -64,16 +66,25 @@ pub struct GrepArgs {
 }
 
 #[derive(Serialize)]
-struct Match {
+struct Match<'a> {
     time: String,
     project: String,
     session: String,
     role: Role,
     tool: Option<String>,
     fragment: String,
-    file: PathBuf,
-    #[serde(skip)]
-    key: String,
+    file: &'a Path,
+}
+
+/// Where a copy of an entry stands among the matches: newest first, then by file, part and key,
+/// so neither the order nor the copy kept of a repeated entry depends on the threads.
+type Order<'a> = (Reverse<String>, &'a Path, Role, String);
+
+/// The first `--limit` matches, and the best copy's time and file of every entry that matched,
+/// which is all `grep` keeps while it reads.
+struct Kept<'a> {
+    best: HashMap<(Role, String), (Reverse<String>, &'a Path)>,
+    top: BTreeMap<Order<'a>, Match<'a>>,
 }
 
 /// `project` is the global `--project`: a project's name, or a folder whose project kit finds.
@@ -357,7 +368,8 @@ struct Group {
 const SCRIPTS: [&str; 11] =
     [".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".sh", ".bash", ".zsh", ".rb", ".pl"];
 
-/// Scripts written with Write, a heredoc (`cat > F <<EOF`, `tee F <<EOF`) or apply_patch's
+/// Scripts written with Write, a heredoc (`cat > F <<EOF`, `tee F <<EOF`, `cat <<EOF | tee F`)
+/// or apply_patch's
 /// `*** Add File:` into a scratch folder. A file counts once per agent; its runs are the
 /// agent's shell commands that name its file name, one that writes or patches a script of
 /// that name only when it names it twice.
@@ -371,11 +383,19 @@ fn scripts(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
         if item.tool.as_deref() == Some("Write") {
             writes.extend(item.path.clone());
         }
-        let heredocs = if item.shell { shell::split(&item.text) } else { Vec::new() };
-        for command in heredocs.into_iter().filter(|command| command.heredoc) {
+        let commands = if item.shell { shell::split(&item.text) } else { Vec::new() };
+        // Whether a heredoc feeds the command, itself or through a pipe.
+        let mut fed = false;
+        for command in commands {
+            fed = command.heredoc || fed && command.piped;
+            if !fed {
+                continue;
+            }
             let tee = command.words.iter().skip_while(|word| *word != "tee").skip(1);
-            let tee = tee.filter(|word| !word.starts_with('-')).cloned().collect::<Vec<_>>();
-            writes.extend(command.targets.into_iter().chain(tee));
+            writes.extend(tee.filter(|word| !word.starts_with('-')).cloned());
+            if command.heredoc {
+                writes.extend(command.targets);
+            }
         }
         let mut patched = Vec::new();
         if item.shell || item.tool.as_deref() == Some("apply_patch") {
@@ -512,6 +532,10 @@ fn file_name(path: &str) -> &str {
 /// Whether a path is in a scratch folder: `/tmp`, the Mac's temporary folders, a scratchpad,
 /// a project's or worktree's `runtime/`, or a Claude job folder.
 fn scratch(path: &str) -> bool {
+    let mut path = path;
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
     let under = |marker: &str, parent: &dyn Fn(&str) -> bool| {
         path.match_indices(marker).any(|(at, _)| parent(&path[..at]))
     };
@@ -552,28 +576,51 @@ fn grep(ctx: &Ctx, args: GrepArgs, project: Option<String>) -> Result<()> {
         return Err(usage("the pattern is empty"));
     }
     let sources = sources(args.since)?;
-    let mut matches = transcripts::scan(&sources, Some(&args.pattern), |source, item| {
+    let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
+    let found = Mutex::new(Kept { best: HashMap::new(), top: BTreeMap::new() });
+    transcripts::scan(&sources, Some(&args.pattern), |source, item| {
         if !args.parts.is_empty() && !args.parts.contains(&item.role)
             || !wanted(&item, project.as_ref(), args.since)
         {
-            return None;
+            return None::<()>;
         }
         let at = item.text.find(&args.pattern)?;
-        Some(Match {
+        let copy = (Reverse(item.time.clone()), source.path.as_path());
+        let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+        let Kept { best, top } = &mut *found;
+        let id = (item.role, item.key);
+        match best.get_mut(&id) {
+            Some(best) if *best <= copy => return None,
+            Some(best) => {
+                top.remove(&(best.0.clone(), best.1, id.0, id.1.clone()));
+                *best = copy.clone();
+            }
+            None => {
+                best.insert(id.clone(), copy.clone());
+            }
+        }
+        let order = (copy.0, copy.1, id.0, id.1);
+        if top.len() >= limit && top.last_key_value().is_some_and(|(last, _)| *last < order) {
+            return None;
+        }
+        let found = Match {
             fragment: fragment(&item.text, at..at + args.pattern.len()),
             time: item.time,
             project: item.project,
             session: item.session,
             role: item.role,
             tool: item.tool,
-            file: source.path.clone(),
-            key: item.key,
-        })
+            file: copy.1,
+        };
+        top.insert(order, found);
+        if top.len() > limit {
+            top.pop_last();
+        }
+        None
     });
-    matches.sort_by(|a, b| b.time.cmp(&a.time));
-    let mut seen = HashSet::new();
-    matches.retain(|found| seen.insert((found.role, found.key.clone())));
-    let (matches, rest) = limit(matches, args.limit);
+    let Kept { best, top } = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let rest = best.len() - top.len();
+    let matches = top.into_values().collect::<Vec<_>>();
     if ctx.json {
         return print_json(&json!({ "matches": matches, "rest": rest }));
     }
@@ -605,12 +652,14 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
-/// About 160 characters of `text` around the match, whitespace folded into single spaces.
+/// About 160 characters of `text` around the match, whitespace and control characters (an
+/// escape sequence's ESC among them) folded into single spaces, so none reaches the terminal.
 fn fragment(text: &str, found: Range<usize>) -> String {
     let start = text[..found.start].char_indices().rev().nth(59).map_or(0, |(at, _)| at);
     let end = text[start..].char_indices().nth(160).map_or(text.len(), |(at, _)| start + at);
     let end = end.max(found.end);
-    let mut line = text[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = text[start..end].split(|c: char| c.is_whitespace() || c.is_control());
+    let mut line = words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
     if start > 0 {
         line.insert(0, '…');
     }
@@ -628,11 +677,20 @@ fn pattern(value: &str) -> Result<Regex, String> {
 /// `--since`: the UTC Unix time it starts at.
 fn since(value: &str) -> Result<u64, String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let ago = |count: &str, unit: u64| Some(now.saturating_sub(count.parse::<u64>().ok()? * unit));
+    let ago = |count: &str, unit: u64| {
+        Some(now.saturating_sub(count.parse::<u64>().ok()?.checked_mul(unit)?))
+    };
+    let date = |value: &str| {
+        let digit =
+            |(at, c): (usize, u8)| if at == 4 || at == 7 { c == b'-' } else { c.is_ascii_digit() };
+        (value.len() == 10 && value.bytes().enumerate().all(digit))
+            .then(|| seconds(&format!("{value}T00:00:00")))
+            .flatten()
+    };
     let start = match (value.strip_suffix('d'), value.strip_suffix('h')) {
         (Some(days), _) => ago(days, 86_400),
         (_, Some(hours)) => ago(hours, 3_600),
-        _ => seconds(&format!("{value}T00:00:00")).filter(|_| value.len() == 10),
+        _ => date(value),
     };
     start.ok_or_else(|| format!("expected 14d, 12h or a date such as 2026-10-20, got {value}"))
 }
@@ -641,7 +699,14 @@ fn since(value: &str) -> Result<u64, String> {
 fn seconds(time: &str) -> Option<u64> {
     let number = |range: Range<usize>| time.get(range)?.parse::<i64>().ok();
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=12).contains(&month) || !(1..=days).contains(&day) {
         return None;
     }
     // Days since 1970-01-01 of a civil date, after Howard Hinnant's days_from_civil.

@@ -6,14 +6,14 @@ come from the transcript study described there.
 
 ## Common flags and files
 
-- `--project DIR` finds the project from DIR instead of the current directory; `--json` prints
-  the results as JSON. Both go before or after the command.
+- `--project DIR` finds the project from DIR instead of the current directory (`kit sessions`
+  also takes a project's name); `--json` prints the results as JSON. Both go before or after the command.
 - The project root is `git rev-parse --show-toplevel`, so a linked worktree is a project of its
   own; outside git it is the nearest directory with a `kit.toml`. The project name is `name`
   from `kit.toml`, else the directory of the main worktree.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
-  exit 2. Keys:
+  exit 2, except `kit doctor`, which reports it, and `kit sessions`, which does not read it. Keys:
   - `name`: the project name, for the consent key among others;
   - `[page]`: how the browser commands open the project's pages. `consent` is the cookie
     consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
@@ -1289,7 +1289,8 @@ the transcript entries that hold PATTERN, newest first:
 - PATTERN is literal and case-sensitive.
 - One line per match: the UTC time to the minute, the project, the first 8 characters of the
   session id, the role (`prompt`, `reply`, `command/TOOL`, `output`) and ~160 characters around
-  the match with whitespace folded. After `--limit` lines it prints the count of the rest;
+  the match with whitespace and control characters (so no escape sequence reaches the terminal)
+  folded into spaces. Matches of the same time sort by file, part and call or line id. After `--limit` lines it prints the count of the rest;
   `--json` prints `matches` (with the full session id and the file) and `rest`.
 - `--since` takes `14d`, `12h` or a UTC date (`2026-10-20`). Files modified earlier are not
   opened, and entries older than that are left out.
@@ -1303,13 +1304,15 @@ the transcript entries that hold PATTERN, newest first:
   `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
   one per line, when each `cmd` is a lone string literal. A `cmd` built another way
   (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search. kit reads
-  the JavaScript literal by literal and passes over `//` and `/* */` comments, so `cmd` inside
-  a string or a comment is not a key. Each literal that starts with `*** Begin Patch`, passed to
+  the JavaScript literal by literal and passes over `//` and `/* */` comments and regular
+  expressions (`s.replace(/'/g, "")`), so `cmd` inside a string or a comment is not a key. Each literal that starts with `*** Begin Patch`, passed to
   `tools.apply_patch` directly or through a variable, is searched on its own, unescaped, as an
   `apply_patch` command, and is cut out of the JavaScript, so a patch prints once. A template
   with `${...}` and the first part of a concatenation stay in the JavaScript.
 - An entry repeated in several files (a resumed or forked session) prints once: a call and its
-  output by the call id, text by the line's id.
+  output by the call id, text by the line's id. The copy kept is the newest, then the first by
+  file path. While it reads, `grep` keeps only the first `--limit` matches and the ids of the
+  rest.
 
 On box, `kit sessions grep 'kit shot' --since 14d` reads 2,150 files and 7.3 GB, nearly all of
 it, in ~1.5 s from the page cache on 16 cores (release build, 56 MB of memory), and in ~10 s
@@ -1332,13 +1335,13 @@ in bytes:
   `exec` whose `cmd` is not a string literal is left out.
 - A call is split into simple commands at `|`, `||`, `&&`, `;`, `&`, parentheses and newlines,
   outside quotes, and each one counts by its program: `cd x && git diff | head` counts
-  `git diff` and `head`. Heredoc bodies and the commands inside `$(...)` and backticks are not
-  counted.
+  `git diff` and `head`. Heredoc bodies and the commands inside `$(...)`, `<(...)`, `>(...)`
+  and backticks are not counted, and an array assignment `a=(x y)` is an assignment.
 - The program is the first word after assignments (`A=1`), `sudo`, `env`, `time`, `nohup`,
   `exec`, `command`, `nice`, `timeout DURATION` with their options and the options' values
-  (`env -u NAME`, `nice -n 10`, `sudo -u USER`, `timeout -s KILL`), and keywords such as `if`,
-  `then` and `do`, without its folder (`target/debug/kit` is `kit`). `command -v X` counts as
-  `command`. `cd`, `pushd`, `popd`, `for`, `case` and block ends (`fi`, `done`, `}`) are not
+  (`env -u NAME`, `nice -n 10`, `sudo -u USER`, `sudo -nu USER`, `timeout -s KILL`), and
+  keywords such as `if`, `then` and `do`, without its folder (`target/debug/kit` is `kit`).
+  `command -v X` and `command -pv X` count as `command`. `cd`, `pushd`, `popd`, `for`, `case` and block ends (`fi`, `done`, `}`) are not
   counted.
 - The subcommand is the next word when it is lowercase letters, digits, `-`, `_` and `:`
   (`git diff`, `tea api`, `kit shot`); git's `-C DIR` and `-c NAME=VALUE` before it are
@@ -1389,9 +1392,9 @@ agents wrote, the second half of the adoption check:
 
 - A script is a file with the extension `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.sh`,
   `.bash`, `.zsh`, `.rb` or `.pl` written with Claude's Write, a heredoc (`cat > F <<EOF`,
-  `tee F <<EOF`) or apply_patch's `*** Add File: F` into a scratch folder: `/tmp`, the Mac's
+  `tee F <<EOF`, `cat <<EOF | tee F`) or apply_patch's `*** Add File: F` into a scratch folder: `/tmp`, the Mac's
   `/var/folders`, a `scratchpad/`, a `runtime/` at the root of a project or worktree (or a
-  relative `runtime/...`), a Claude job folder (`~/.claude*/jobs/`), `$TMPDIR` or
+  relative `runtime/...` or `./runtime/...`), a Claude job folder (`~/.claude*/jobs/`), `$TMPDIR` or
   `$CLAUDE_JOB_DIR`.
 - Scripts group by file name without the extension and digits: `shot2.mjs` and `shot-390.mjs`
   are `shot`. The newest one's path is printed.
@@ -1414,7 +1417,8 @@ folder reached through symlinks read once (box's `~/.claude-2/projects` is a sym
 `~/.claude/projects`), and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`, decoded in Rust
 (box has no `.zst` files, the Mac has). The files are read on every core, largest first, and a
 line is parsed only when it holds the longest piece of the pattern without `"`, `\` and control
-characters, which JSON escapes. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
+characters, which JSON escapes, as is or with each character outside ASCII as a `\uXXXX`
+escape. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
 box 7.5 GB and 153 MB. Token usage is left out: box has it (`claude-usage`, usage in
 `box-info`), design rule 14.
 

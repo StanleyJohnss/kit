@@ -39,8 +39,9 @@ use crate::project::{Project, absolute};
 #[derive(Parser)]
 #[command(name = "kit", version, about = "Development tools for Claude and Codex agents")]
 struct Cli {
-    /// Find the project from DIR instead of the current directory.
-    #[arg(long, global = true, value_name = "DIR")]
+    /// Find the project from DIR instead of the current directory. `kit sessions` also takes a
+    /// project's name.
+    #[arg(long, global = true, value_name = "DIR|NAME")]
     project: Option<PathBuf>,
     /// Print the results as JSON.
     #[arg(long, global = true)]
@@ -151,11 +152,12 @@ impl Ctx {
             None => cwd,
         };
         let project = Project::find(&start);
-        // Doctor reports a broken kit.toml itself; every other command stops on it.
-        let doctor = matches!(cli.command, Command::Doctor);
+        // Doctor reports a broken kit.toml itself, and kit sessions does not read it; every
+        // other command stops on it.
+        let reads = !matches!(cli.command, Command::Doctor | Command::Sessions(_));
         if let Some((path, error)) = project.as_ref().and_then(|project| {
             Some((project.config_path.as_ref()?, project.config_error.as_ref()?))
-        }) && !doctor
+        }) && reads
         {
             return Err(output::usage(format!("{}: {error}", path.display())));
         }
