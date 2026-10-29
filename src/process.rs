@@ -233,14 +233,14 @@ fn exists(target: i32) -> bool {
 
 /// The last of SIGINT, SIGTERM and SIGHUP kit caught, or 0.
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
-/// How many of them kit caught. A SIGTERM or SIGHUP right after the same signal counts once:
-/// one stop often delivers it twice, as GNU `timeout` signals kit's pid and then its group, and
-/// a closing terminal sends two hangups. A second SIGINT, Ctrl-C pressed again, counts.
+/// How many of them kit caught. After the first, only a SIGINT, Ctrl-C pressed again, counts:
+/// one stop often delivers several signals, as GNU `timeout` signals kit's pid and then its
+/// group, a closing terminal sends two hangups and systemd sends SIGTERM, then SIGHUP.
 static COUNT: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn caught(signal: libc::c_int) {
-    let last = CAUGHT.swap(signal, Ordering::SeqCst);
-    if signal != last || signal == libc::SIGINT {
+    let first = CAUGHT.swap(signal, Ordering::SeqCst) == 0;
+    if first || signal == libc::SIGINT {
         COUNT.fetch_add(1, Ordering::SeqCst);
     }
 }
