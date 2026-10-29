@@ -306,9 +306,10 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   in a frame as tall as its content. A fragment whose boxes grow or move with the frame's
   height, as a `100vh` hero or a bar fixed to the bottom does, or that has a fixed box that is
   not hidden, as a header, gets a frame 720 px tall to scroll in. A frame fits when it loads,
-  once its fonts load and when the page's width changes; in between it grows with its content,
-  and content that outgrows its fit by more than 720 px keeps the 720 px frame. A fragment
-  carries its styles and images in itself.
+  once its fonts load and when the page's width changes. In between it grows with its content
+  and takes the 720 px frame when a fixed box shows, as a dialog that opens; content that
+  outgrows its fit by more than 720 px keeps the 720 px frame. A fragment carries its styles
+  and images in itself.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
   choice when it reloads, for the same set of options, and follows the system's light or dark

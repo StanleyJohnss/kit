@@ -46,14 +46,16 @@
   }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at
   // that height. Content that grows or moves with the frame's height, as a 100vh hero or a bar
-  // fixed to the bottom does, and content with a fixed box that is not hidden, as a header, get
-  // a screen of 720 px to scroll in. A frame fits when it loads, once its fonts have loaded and
-  // when the page's width changes.
+  // fixed to the bottom does, and content with a fixed box that is not hidden, as a header or an
+  // open dialog, get a screen of 720 px to scroll in. A frame fits when it loads, once its fonts
+  // have loaded and when the page's width changes.
   const SCREEN = 720;
   const PROBE = 100;
-  // How each frame was fitted: whether it shows a screen, and how tall its content may grow it.
+  // How each frame was fitted: whether it shows a screen and keeps it for good, how tall its
+  // content may grow it, and the boxes that may be fixed.
   const fitted = new WeakMap();
-  const screens = new WeakSet();
+  // Frames whose content changed since their boxes were listed.
+  const changed = new WeakSet();
   // A horizontal scrollbar takes room from the page, so the frame grows by its height.
   const show = (frame, height) => {
     const [doc, border] = [frame.contentDocument, frame.offsetHeight - frame.clientHeight];
@@ -69,10 +71,18 @@
     const shown = box.checkVisibility?.({ visibilityProperty: true, checkVisibilityCSS: true });
     return shown !== false && rect.height > 0 && rect.right > 0 && rect.left < width;
   };
+  // The fragment's elements, those in open shadow roots too.
+  const elements = (root) => [...root.querySelectorAll('*')]
+    .flatMap((box) => (box.shadowRoot ? [box, ...elements(box.shadowRoot)] : [box]));
+  // A fixed box has no offset parent, nor has a hidden one: these are the boxes that are or may
+  // become fixed boxes that show.
+  const loose = (boxes) => boxes.filter((box) => box.offsetParent === null);
+  const fixedShown = (boxes, width) =>
+    boxes.some((box) => box.offsetParent === null && seen(box, width));
   const fit = (frame) => {
     const doc = frame.contentDocument;
     if (doc?.URL !== 'about:srcdoc' || !doc.body) return;
-    if (screens.has(frame)) {
+    if (fitted.get(frame)?.kept) {
       show(frame, SCREEN);
       return;
     }
@@ -80,7 +90,7 @@
     const view = frame.contentWindow;
     const [x, y] = [view.scrollX, view.scrollY];
     // The lower edges of the content's boxes, fixed ones too.
-    const boxes = [...doc.body.querySelectorAll('*')];
+    const boxes = elements(doc.body);
     const bottoms = () => boxes.map((box) => box.getBoundingClientRect().bottom);
     // In a frame of no height the page would get a vertical scrollbar and wrap narrower than it
     // shows, so it is measured without one, unless it always shows one or keeps room for it.
@@ -99,34 +109,40 @@
     const [grown, low] = [page.scrollHeight > natural + PROBE + 1, bottoms()];
     show(frame, natural);
     const moved = bottoms().some((bottom, index) => Math.abs(bottom - low[index]) > 1);
-    // A fixed box has no offset parent.
-    const fixed = boxes.some((box) => box.offsetParent === null && seen(box, page.clientWidth));
-    const screen = grown || moved || fixed;
+    const free = loose(boxes);
+    const screen = grown || moved || fixedShown(free, page.clientWidth);
     if (screen) show(frame, SCREEN);
-    fitted.set(frame, { screen, most: natural + SCREEN });
+    fitted.set(frame, { screen, kept: false, most: natural + SCREEN, loose: free });
     view.scrollTo({ left: x, top: y, behavior: 'instant' });
   };
-  // Content that grows after its fit, as an answer that opens or a message that comes, grows
-  // its frame with it; the frame shrinks at its next fit. Content that outgrows its fit by
-  // more than a screen, as content that follows its frame through a transition or a script
-  // that reads the window's height does, would chase it without end: it keeps a screen.
-  const grow = (frame) => {
+  // Between fits a frame changes only when its content needs more room: it grows to content
+  // that outgrows it, as an answer that opens or a panel placed over the page does, and shows a
+  // screen when a fixed box shows, as a dialog that opens does. It shrinks at its next fit.
+  // Content that outgrows its fit by more than a screen, as content that follows its frame
+  // through a transition or a script that reads the window's height does, would chase it
+  // without end: it keeps a screen.
+  const check = (frame, rescan) => {
     const [doc, state] = [frame.contentDocument, fitted.get(frame)];
-    if (doc?.URL !== 'about:srcdoc' || !state || state.screen || screens.has(frame)) return;
+    if (doc?.URL !== 'about:srcdoc' || !doc.body || !state || state.screen) return;
     const page = doc.documentElement;
-    if (page.scrollHeight <= page.clientHeight + 1) return;
-    if (page.scrollHeight > state.most) screens.add(frame);
-    show(frame, screens.has(frame) ? SCREEN : page.scrollHeight);
+    if (rescan && changed.delete(frame)) state.loose = loose(elements(doc.body));
+    if (fixedShown(state.loose, page.clientWidth)) state.screen = true;
+    else if (page.scrollHeight <= page.clientHeight + 1) return;
+    else if (page.scrollHeight > state.most) state.screen = state.kept = true;
+    const height = state.screen ? SCREEN : page.scrollHeight;
+    held(() => show(frame, height));
   };
-  // While frames fit, a spacer holds the page's height, so the scroll does not move. A change
+  // While frames change, a spacer holds the page's height, so the scroll does not move. A change
   // on the body itself would stop the browser from keeping the content in view.
   const hold = document.body.appendChild(document.createElement('div'));
   hold.className = 'hold';
-  const refit = (frames) => {
-    if (!frames.length) return;
+  const held = (work) => {
     hold.style.height = `${document.documentElement.scrollHeight}px`;
-    frames.forEach(fit);
+    work();
     hold.style.height = '';
+  };
+  const refit = (frames) => {
+    if (frames.length) held(() => frames.forEach(fit));
   };
   const widths = new WeakMap();
   const resized = new ResizeObserver((entries) => {
@@ -142,14 +158,22 @@
     watched.add(doc);
     refit([frame]);
     doc.fonts?.ready.then(() => refit([frame]));
-    const content = new frame.contentWindow.ResizeObserver(() => grow(frame));
+    const view = frame.contentWindow;
+    const content = new view.ResizeObserver(() => check(frame));
     for (const element of [doc.documentElement, doc.body]) if (element) content.observe(element);
+    const changes = new view.MutationObserver(() => changed.add(frame));
+    changes.observe(doc, { subtree: true, childList: true, attributes: true });
   };
-  for (const frame of document.querySelectorAll('iframe')) {
+  const iframes = [...document.querySelectorAll('iframe')];
+  for (const frame of iframes) {
     frame.addEventListener('load', () => watch(frame));
     if (frame.contentDocument?.readyState === 'complete') watch(frame);
     resized.observe(frame);
   }
+  // Content can outgrow its frame with no change in its page's size, as a panel placed over the
+  // page or a menu shown on hover does, and a fixed box can show with no change at all, so each
+  // frame is also checked four times a second; its boxes are listed again after a change.
+  if (iframes.length) setInterval(() => iframes.forEach((frame) => check(frame, true)), 250);
   if (matchMedia('(prefers-color-scheme: dark)').matches) document.documentElement.dataset.theme = 'dark';
   render();
 })();
