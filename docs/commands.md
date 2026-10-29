@@ -281,9 +281,20 @@ inline Pillow snippets.
   corner, and the pixels only one of them has are red. The line gives the sizes when they
   differ, the counts, their share of the pixels and the box around the red pixels. Red pixels
   exit with 1.
-- Next, `diff DIR_A DIR_B` pairs the files of two folders by relative path, prints a line per
-  pair as above, lists the files without a pair, and builds a sheet of the changed pairs: A, B
-  and the difference under labels. Differences or unpaired files exit with 1.
+- `diff DIR_A DIR_B` pairs the PNG, JPEG, WebP and SVG files of two folders and their
+  subfolders by relative path, without following linked folders or walking into one folder
+  when it sits inside the other, and prints a line per pair as above, then a line per file
+  without a pair and a line per `-diff.png` picture or `sheet.png` in `--out` that this run did
+  not write. That last check reads only the folders of `--out` that mirror a folder holding
+  compared images, never the compared folders, and passes over a folder it cannot read. The
+  pictures go to `--out`, a directory (by default `img/DIR_A-diff/` in the output
+  directory), under the pair's relative path; when `home.png` and `home.svg` share a folder (on
+  the Mac also `Home.svg`), their pictures keep the extension: `home.png-diff.png`. The pairs
+  with red pixels go on `sheet.png` there, a row each: A, B and the difference under labels,
+  with images at most 720 px wide, and narrower until the sheet fits the 100 million pixel
+  limit. Red pixels in any pair or a file without a pair exit with 1; an `--out` inside either
+  folder, a file and a folder, or two folders without images exit with 2. `--json` prints the
+  folders, every pair as above, `only_in_a`, `only_in_b`, the sheet and `earlier_pictures`.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
