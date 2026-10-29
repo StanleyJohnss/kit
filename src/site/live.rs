@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::ToSocketAddrs;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -37,10 +37,11 @@ type Hops = Vec<(u16, Url)>;
 /// What each Open Graph image URL gave, fetched once however many pages name it.
 type Images = Mutex<HashMap<Url, Arc<OnceLock<Option<String>>>>>;
 
-/// The client, which follows no redirects so each hop is seen, and the site.
+/// The client, which follows no redirects so each hop is seen, the site and `--timeout`.
 struct Live {
     client: Client,
     site: Url,
+    timeout: Duration,
 }
 
 /// The reports, in order: http:// and the www twin, robots.txt, the sitemaps, the pages. A
@@ -66,7 +67,7 @@ pub fn check(
         .with_custom_certificate_verifier(certificates.clone())
         .with_no_client_auth();
     let client = builder.tls_backend_preconfigured(tls).build()?;
-    let live = Live { client, site: site.clone() };
+    let live = Live { client, site: site.clone(), timeout };
     let mut reports = reports(&live, site, listed, indexable)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let expiry = certificates.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -98,7 +99,7 @@ fn reports(live: &Live, site: &Url, listed: &[String], indexable: bool) -> Resul
     if !reached {
         return Ok(reports);
     }
-    let (mut pages, mut found) = (Vec::new(), false);
+    let (mut pages, mut reported) = (Vec::new(), false);
     let candidates = match named.is_empty() {
         true => SITEMAPS.iter().map(|path| site.join(path)).collect::<Result<_, _>>()?,
         false => named.clone(),
@@ -106,17 +107,19 @@ fn reports(live: &Live, site: &Url, listed: &[String], indexable: bool) -> Resul
     for url in candidates {
         let mut report = Report::new(url.as_str());
         let listed = live.sitemap(&url, &mut report, true);
-        found |= listed.is_some();
-        // Without a Sitemap line kit looks at the usual paths and reports the one it finds.
-        if !named.is_empty() || listed.is_some() {
+        // Without a Sitemap line kit looks at the usual paths and reports the one it finds, or
+        // one that did not load at all.
+        let found = listed.is_some();
+        if !named.is_empty() || found || report.status.is_none() {
             pages.extend(listed.unwrap_or_default());
             reports.push(report);
-            if named.is_empty() {
+            reported = true;
+            if named.is_empty() && found {
                 break;
             }
         }
     }
-    if named.is_empty() && !found && indexable {
+    if named.is_empty() && !reported && indexable {
         let mut report = Report::new(site.join(SITEMAPS[0])?.as_str());
         report.problems.push(format!("no sitemap, here or at {}", SITEMAPS[1]));
         reports.push(report);
@@ -190,7 +193,7 @@ impl Live {
     /// http:// on the site's host, and the www twin when its name resolves. Under a wildcard,
     /// such as *.github.io or *.netlify.app, every name resolves and the hosting's certificate
     /// does not cover www, so `www.HOST` counts only when a made-up name beside it does not
-    /// resolve.
+    /// resolve; a note says when it is left out.
     fn entries(&self) -> Vec<Url> {
         let Some(host) = self.site.domain().filter(|host| host.contains('.')) else {
             return vec![];
@@ -199,9 +202,15 @@ impl Live {
             Some(bare) => (bare.to_owned(), false),
             None => (format!("www.{host}"), true),
         };
-        let resolves = |name: &str| (name, 443).to_socket_addrs().is_ok();
+        let resolves = |name: &str| resolves(name, self.timeout);
         let mut urls: Vec<Url> = Url::parse(&format!("http://{host}/")).into_iter().collect();
-        if resolves(&twin) && !(www && resolves(&format!("kit-no-such-host.{host}"))) {
+        if !resolves(&twin) {
+            return urls;
+        }
+        let made_up = format!("kit-no-such-host.{host}");
+        if www && resolves(&made_up) {
+            eprintln!("kit: {twin} not checked: {made_up} resolves too, as under a wildcard");
+        } else {
             urls.extend(Url::parse(&format!("https://{twin}/")));
         }
         urls
@@ -524,6 +533,15 @@ fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     };
     let (contents, rest) = rest.split_at_checked(length)?;
     Some((tag, contents, rest))
+}
+
+/// Whether `name` resolves within `timeout`. getaddrinfo has no timeout of its own, so it runs
+/// on a thread that is left behind when it takes too long.
+fn resolves(name: &str, timeout: Duration) -> bool {
+    let (send, receive) = mpsc::channel();
+    let name = name.to_owned();
+    thread::spawn(move || send.send((name.as_str(), 443).to_socket_addrs().is_ok()));
+    receive.recv_timeout(timeout).unwrap_or(false)
 }
 
 /// The `content` of the first `<meta>` whose attribute `key` is `value` in any case, with its

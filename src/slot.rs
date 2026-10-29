@@ -42,7 +42,15 @@ impl std::error::Error for Busy {}
 
 /// One of the machine's browser slots: `KIT_BROWSER_SLOTS`, by default half the cores.
 pub fn browser(timeout: Duration) -> Result<Slot> {
-    acquire("browser", capacity("KIT_BROWSER_SLOTS")?, 1, timeout)
+    Ok(browsers(1, timeout)?.1)
+}
+
+/// `count` of the machine's browser slots, one per tab a command draws in at once, and at most
+/// all of them. Gives how many it took.
+pub fn browsers(count: usize, timeout: Duration) -> Result<(usize, Slot)> {
+    let capacity = capacity("KIT_BROWSER_SLOTS")?;
+    let count = count.min(capacity);
+    Ok((count, acquire("browser", capacity, count, timeout)?))
 }
 
 /// A free loopback port, locked against other kit calls on this machine while the slot is
@@ -108,6 +116,11 @@ fn free(port: u16) -> bool {
 pub fn test(count: usize, timeout: Duration) -> Result<Slot> {
     let capacity = capacity("KIT_TEST_SLOTS")?;
     acquire("test", capacity, count.min(capacity), timeout)
+}
+
+/// The one `kit replace` slot of this user, held from reading the files to renaming over them.
+pub fn replace(timeout: Duration) -> Result<Slot> {
+    acquire("replace", 1, 1, timeout)
 }
 
 /// The number of slots in `variable`, by default half the cores and at least 2.

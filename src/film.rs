@@ -4,11 +4,15 @@
 //! `film.json` next to it sets the size, the length and the frame rate and reaches the scene
 //! as `window.FILM`.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::{Child, Command as Process, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,17 +21,21 @@ use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, Viewport,
 };
+use futures::future::Either;
 use serde_json::{Map, Value};
+use tokio::io::AsyncWriteExt;
+use tokio::process::ChildStdin;
+use tokio::sync::{Notify, mpsc};
 
 use crate::Ctx;
-use crate::browser::{self, View};
+use crate::browser::{self, Browser, View};
 use crate::img::{self, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, short, size, usage};
 use crate::page::{self, Load, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
-use crate::{doctor, slot, soundtrack, tools};
+use crate::{doctor, process, slot, soundtrack, tools};
 
 mod video;
 
@@ -37,6 +45,8 @@ pub enum Command {
     Render(RenderArgs),
     /// Save frames at chosen times as PNG, optionally on one labelled sheet.
     Stills(StillsArgs),
+    /// Check that the scene draws each chosen frame the same after drawing other frames.
+    Check(CheckArgs),
     /// Save frames of an MP4 at chosen times as PNG, cropped, zoomed or on one sheet.
     Look(video::LookArgs),
     /// Report an MP4's streams, loudness, black and frozen spans and freshness.
@@ -79,6 +89,10 @@ pub struct RenderArgs {
     /// x264 quality from 0 to 51, lower is better.
     #[arg(long, default_value_t = 18, value_parser = clap::value_parser!(u8).range(0..=51))]
     crf: u8,
+    /// Tabs drawing frames side by side, each taking a browser slot, at most the machine's
+    /// slots. The scene must draw a frame the same whatever it drew before: see `film check`.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
+    jobs: u16,
     #[command(flatten)]
     music: MusicArgs,
 }
@@ -120,6 +134,20 @@ pub struct StillsArgs {
     out: Option<PathBuf>,
 }
 
+#[derive(clap::Args)]
+pub struct CheckArgs {
+    #[command(flatten)]
+    scene: SceneArgs,
+    /// Times in seconds, comma-separated: the frame at each is drawn, then other frames, then
+    /// it again, and the two drawings must match.
+    #[arg(long, value_delimiter = ',', required = true)]
+    pure: Vec<f64>,
+    /// The directory for both drawings of a frame that changed [default: kit's output
+    /// directory, film/NAME].
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
 /// The most stills one call takes.
 const MAX_STILLS: usize = 200;
 
@@ -130,6 +158,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Render(args) => render(ctx, args),
         Command::Stills(args) => stills(ctx, args),
+        Command::Check(args) => check(ctx, args),
         Command::Look(args) => video::look(ctx, args),
         Command::Probe(args) => video::probe(ctx, args),
         Command::Web(args) => video::web(ctx, args),
@@ -145,7 +174,6 @@ struct Scene {
     film: Map<String, Value>,
     width: u32,
     height: u32,
-    fps: u32,
     duration: f64,
     scale: f64,
     timeout: Duration,
@@ -192,7 +220,6 @@ impl Scene {
                 html.display()
             )));
         };
-        let whole = |value: f64| (value.fract() == 0.0 && value >= 1.0).then_some(value as u32);
         let (Some(width), Some(height)) = (whole(width), whole(height)) else {
             return Err(usage("the film's width and height must be whole numbers of pixels"));
         };
@@ -200,28 +227,70 @@ impl Scene {
         if !(duration > 0.0 && duration <= 3600.0) {
             return Err(usage("the film's duration must be over 0 and up to 3600 seconds"));
         }
-        let fps = match number("fps") {
-            None => 30,
-            Some(fps) => whole(fps).filter(|&fps| fps <= 240).ok_or_else(|| {
-                usage("the film's fps must be a whole number from 1 to 240".to_owned())
-            })?,
-        };
         let scale = args.scale.or(number("scale")).unwrap_or(1.0);
         if !(0.25..=8.0).contains(&scale) {
             return Err(usage("the scale must be 0.25 to 8"));
         }
         let url = url::Url::from_file_path(dir.join(html.file_name().unwrap_or_default()))
             .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", html.display()))?;
-        let name = dir.file_name().map_or("film".into(), |name| name.to_string_lossy().into());
+        // A film's directory names it. A scene file of another name adds its stem, so that the
+        // scenes in one directory get files of their own and `a/index.html` and `b/index.html`
+        // do not share one.
+        let dir_name = dir.file_name().unwrap_or("film".as_ref()).to_string_lossy();
+        let name = match (html.file_name(), html.file_stem()) {
+            (Some(file), Some(stem)) if file != "scene.html" => {
+                format!("{dir_name}-{}", stem.to_string_lossy())
+            }
+            _ => dir_name.into_owned(),
+        };
         let timeout = Duration::from_secs(args.timeout);
         let url = url.into();
-        Ok(Scene { name, dir, url, film, width, height, fps, duration, scale, timeout })
+        Ok(Scene { name, dir, url, film, width, height, duration, scale, timeout })
+    }
+
+    /// The frame rate, which only `render` uses, so that stills of a 29.97 fps film work.
+    fn fps(&self) -> Result<u32> {
+        match self.film.get("fps").and_then(Value::as_f64) {
+            None => Ok(30),
+            Some(fps) => whole(fps).filter(|&fps| fps <= 240).ok_or_else(|| {
+                usage("the film's fps must be a whole number from 1 to 240".to_owned())
+            }),
+        }
     }
 
     /// Opens the scene, waits for its assets and runs `work` with the page and the box of
     /// `#stage`. The browser and its slot are kit's for the whole run.
     fn open<T>(&self, work: impl AsyncFn(&Page, Viewport) -> Result<T, Stop>) -> Result<Visit<T>> {
+        self.open_tabs(1, async |_, _, page, stage| work(page, stage).await)
+    }
+
+    /// `open` with `jobs` browser slots, at most the machine's, for `work` to open that many
+    /// tabs of the scene in all with `visit`. `work` also gets the browser and the tab count.
+    fn open_tabs<T>(
+        &self,
+        jobs: usize,
+        work: impl AsyncFn(&Browser, usize, &Page, Viewport) -> Result<T, Stop>,
+    ) -> Result<Visit<T>> {
         let chromium = tools::chromium().map_err(missing)?;
+        let (jobs, _slots) = slot::browsers(jobs, self.timeout)?;
+        // The project renderers pass it too: scenes read their sibling files with XHR and fetch.
+        let switches = ["allow-file-access-from-files"];
+        browser::run(&chromium.path, self.timeout, &switches, async |browser| {
+            let visit =
+                self.visit(browser, async |page, stage| work(browser, jobs, page, stage).await);
+            let visit = visit.await?;
+            let mut warnings = visit.warnings;
+            warnings.extend(visit.errors);
+            Ok(Visit { value: visit.value, warnings })
+        })?
+    }
+
+    /// Opens the scene in a new tab, waits for its assets and runs `work` there.
+    async fn visit<T>(
+        &self,
+        browser: &Browser,
+        work: impl AsyncFn(&Page, Viewport) -> Result<T, Stop>,
+    ) -> Result<page::Visit<T>> {
         let film = serde_json::to_string(&self.film)?;
         let load = Load {
             url: self.url.clone(),
@@ -231,20 +300,17 @@ impl Scene {
             init_scripts: vec![format!("window.FILM = {film};")],
         };
         let view = View::new(self.width, self.height, Some(self.scale), false, false);
-        let _slot = slot::browser(self.timeout)?;
-        // The project renderers pass it too: scenes read their sibling files with XHR and fetch.
-        let switches = ["allow-file-access-from-files"];
-        browser::run(&chromium.path, self.timeout, &switches, async |browser| {
-            let visit = page::visit(browser, &load, view, async |page| {
-                let [x, y, width, height]: [f64; 4] = evaluate(page, READY.into()).await?;
-                work(page, enclosing(x, y, width, height)).await
-            })
-            .await?;
-            let mut warnings = visit.warnings;
-            warnings.extend(visit.errors);
-            Ok(Visit { value: visit.value, warnings })
-        })?
+        page::visit(browser, &load, view, async |page| {
+            let [x, y, width, height]: [f64; 4] = evaluate(page, READY.into()).await?;
+            work(page, enclosing(x, y, width, height)).await
+        })
+        .await
     }
+}
+
+/// `value` as a whole number of at least 1.
+fn whole(value: f64) -> Option<u32> {
+    (value.fract() == 0.0 && value >= 1.0).then_some(value as u32)
 }
 
 struct Visit<T> {
@@ -252,15 +318,21 @@ struct Visit<T> {
     warnings: Vec<String>,
 }
 
-/// Waits for the scene's assets and gives the box of `#stage`.
+/// Waits for the scene's assets and gives the box of `#stage`. Marks the document, which a
+/// reload replaces with one that lacks the mark: see `DRAWN`.
 const READY: &str = "Promise.resolve(window.assetsReady).then(() => {
   const stage = document.querySelector('#stage');
   if (!stage) throw new Error('the scene has no #stage');
   if (typeof window.renderFrame !== 'function') throw new Error('the scene has no window.renderFrame');
   const box = stage.getBoundingClientRect();
   if (!box.width || !box.height) throw new Error('#stage has no size');
+  window.__kitReady = true;
   return [box.x + scrollX, box.y + scrollY, box.width, box.height];
 })";
+
+/// Whether the tab still shows the document READY marked. Asked after a capture: a document
+/// only gives way to a newer one, so a marked document now means the frame was drawn on it.
+const DRAWN: &str = "window.__kitReady === true";
 
 /// The scene's sound effects.
 const CUES: &str = "window.CUES ?? null";
@@ -330,7 +402,11 @@ fn ffmpeg() -> Result<PathBuf> {
 fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     let ffmpeg = ffmpeg()?;
     let scene = Scene::load(&args.scene, args.fps)?;
+    let fps = scene.fps()?;
     let mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
+    // The browser's handlers stay installed after its run and chain to these, so a signal
+    // while the encoder finishes and the soundtrack goes in still stops kit.
+    let _signals = process::Signals::catch();
     // yuv420p keeps colour for 2×2 pixel blocks, so x264 refuses odd sides.
     if scene.width % 2 == 1 || scene.height % 2 == 1 {
         return Err(usage(format!(
@@ -345,10 +421,11 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
         }
         None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.mp4", scene.name)),
     };
+    let out = img::shown(&out)?;
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let total = (scene.duration * f64::from(scene.fps)).round().max(1.0) as usize;
-    let started = Instant::now();
-    let visit = scene.open(async |page, stage| {
+    let total = (scene.duration * f64::from(fps)).round().max(1.0) as usize;
+    let jobs = usize::from(args.jobs).min(total);
+    let visit = scene.open_tabs(jobs, async |browser, jobs, page, stage| {
         // The video and the size kit reports are the film's, so the frames must be its size.
         if (stage.width, stage.height) != (f64::from(scene.width), f64::from(scene.height)) {
             return Err(Stop::Failed(usage(format!(
@@ -368,38 +445,194 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             mix.write(&ffmpeg, &audio.0).await?;
             Some(audio)
         };
-        let mut encoder = Encoder::start(&ffmpeg, &scene, args.crf, &out)?;
-        for index in 0..total {
-            let t = index as f64 / f64::from(scene.fps);
-            encoder.write(&frame(page, &stage, t, CaptureScreenshotFormat::Jpeg).await?)?;
-            if (index + 1) % PROGRESS == 0 {
-                let seconds = started.elapsed().as_secs();
-                eprintln!("kit: frame {}/{total}, {seconds}s", index + 1);
-            }
-        }
-        Ok((encoder, audio))
+        let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, &out)?;
+        let tabs = Tabs { scene: &scene, browser, jobs, total, fps };
+        let warnings = tabs.draw(page, &stage, &mut encoder).await?;
+        encoder.end_input();
+        Ok((encoder, audio, warnings))
     })?;
-    let bytes = match visit.value {
-        (encoder, None) => encoder.finish(&out)?,
-        (encoder, Some(audio)) => {
+    let (encoder, audio, tab_warnings) = visit.value;
+    let bytes = match audio {
+        None => encoder.finish(&out)?,
+        Some(audio) => {
             // The video goes to one temporary file, the video with the soundtrack to another.
             let (video, film) = (Temp::new(dir)?, Temp::new(dir)?);
             encoder.finish(&video.0)?;
             soundtrack::mux(&ffmpeg, &video.0, &audio.0, &film.0)?;
+            if process::interrupted() != 0 {
+                bail!("interrupted");
+            }
             film.keep(&out)?
         }
     };
     let (width, height) = (scene.width, scene.height);
     let mut warnings = mix.warnings;
     warnings.extend(visit.warnings);
+    warnings.extend(tab_warnings);
+    // Every tab reports the same broken asset or page error.
+    let mut seen = HashSet::new();
+    warnings.retain(|warning| seen.insert(warning.clone()));
     let file = FileResult { path: out, width, height, bytes, warnings };
     print_files(ctx.json, &[file])
 }
 
+/// Frames a tab may draw past the one the encoder takes next, so that finished frames do not
+/// pile up in memory behind a slow tab.
+const AHEAD: usize = 48;
+
+/// The film's frames drawn in `jobs` tabs of the scene at once.
+struct Tabs<'a> {
+    scene: &'a Scene,
+    browser: &'a Browser,
+    jobs: usize,
+    total: usize,
+    fps: u32,
+}
+
+impl Tabs<'_> {
+    /// Draws every frame in `page` and `jobs - 1` more tabs and writes them to `encoder` in
+    /// order. Gives the warnings and page errors of the other tabs.
+    async fn draw(
+        &self,
+        page: &Page,
+        stage: &Viewport,
+        encoder: &mut Encoder,
+    ) -> Result<Vec<String>, Stop> {
+        let (total, fps, started) = (self.total, f64::from(self.fps), Instant::now());
+        // The next frame no tab has taken, and frames a tab took and failed to draw.
+        let (next, dropped) = (Cell::new(0), RefCell::new(Vec::new()));
+        let (written, moved) = (Cell::new(0), Notify::new());
+        let (sender, mut receiver) = mpsc::unbounded_channel::<(usize, Vec<u8>)>();
+        // The first error, after which every part stops. A tab stops inside its visit, which
+        // closes it, so no tab outlives a failed or restarted render.
+        let (failure, halt) = (RefCell::new(None::<Stop>), Notify::new());
+        let fail = |stop: Stop| {
+            failure.borrow_mut().get_or_insert(stop);
+            halt.notify_waiters();
+        };
+        let halted = async || {
+            let notified = halt.notified();
+            if failure.borrow().is_none() {
+                notified.await;
+            }
+        };
+        let draw = async |page: &Page, stage: &Viewport, sender: &Sender| -> Result<(), Stop> {
+            loop {
+                let index = match dropped.borrow_mut().pop() {
+                    Some(index) => index,
+                    None if next.get() == total => return Ok(()),
+                    None => next.replace(next.get() + 1),
+                };
+                while index >= written.get() + AHEAD {
+                    moved.notified().await;
+                }
+                let t = index as f64 / fps;
+                let drawn = async {
+                    let jpeg = frame(page, stage, t, CaptureScreenshotFormat::Jpeg).await?;
+                    // A frame of a reloaded document, whose assets nobody awaited, is dropped.
+                    let ready: bool = evaluate(page, DRAWN.into()).await?;
+                    if ready { Ok(jpeg) } else { Err(Stop::Reloaded(None)) }
+                };
+                match drawn.await {
+                    Ok(jpeg) => drop(sender.send((index, jpeg))),
+                    Err(stop) => {
+                        // A tab that starts over after a reload draws it again.
+                        dropped.borrow_mut().push(index);
+                        return Err(stop);
+                    }
+                }
+            }
+        };
+        let tab = async |page: &Page, stage: &Viewport, sender: &Sender| -> Result<(), Stop> {
+            let (draw, halted) = (pin!(draw(page, stage, sender)), pin!(halted()));
+            match futures::future::select(draw, halted).await {
+                Either::Left((result, _)) => result,
+                Either::Right(_) => Err(Stop::Failed(anyhow!("another part of the render failed"))),
+            }
+        };
+        let warnings = RefCell::new(Vec::new());
+        let (tab, warnings_ref) = (&tab, &warnings);
+        let others: Vec<_> = (1..self.jobs)
+            .map(|_| {
+                let sender = sender.clone();
+                async move {
+                    let visit = self.scene.visit(self.browser, async |other, box_| {
+                        if box_ != *stage {
+                            let message = format!("#stage moved to {box_:?} in another tab");
+                            return Err(Stop::Failed(anyhow!(message)));
+                        }
+                        tab(other, stage, &sender).await
+                    });
+                    let visit = visit.await.map_err(Stop::Failed)?;
+                    warnings_ref
+                        .borrow_mut()
+                        .extend(visit.warnings.into_iter().chain(visit.errors));
+                    Ok::<_, Stop>(())
+                }
+            })
+            .collect();
+        let first = async {
+            let sender = sender;
+            tab(page, stage, &sender).await
+        };
+        let write = async {
+            let mut waiting = BTreeMap::new();
+            for index in 0..total {
+                let jpeg = loop {
+                    if let Some(jpeg) = waiting.remove(&index) {
+                        break jpeg;
+                    }
+                    let Some((drawn, jpeg)) = receiver.recv().await else {
+                        let message = format!("the tabs stopped before frame {index}");
+                        return Err(Stop::Failed(anyhow!(message)));
+                    };
+                    waiting.insert(drawn, jpeg);
+                };
+                encoder.write(&jpeg).await?;
+                written.set(index + 1);
+                moved.notify_waiters();
+                if (index + 1) % PROGRESS == 0 {
+                    let seconds = started.elapsed().as_secs();
+                    eprintln!("kit: frame {}/{total}, {seconds}s", index + 1);
+                }
+            }
+            Ok(())
+        };
+        // Every part runs to its end, so the other tabs close before a reload restarts the
+        // render; the writer stops waiting for frames once a part failed.
+        let write = async {
+            let (write, halted) = (pin!(write), pin!(halted()));
+            if let Either::Left((Err(stop), _)) = futures::future::select(write, halted).await {
+                fail(stop);
+            }
+        };
+        let first = async {
+            if let Err(stop) = first.await {
+                fail(stop);
+            }
+        };
+        let others = others.into_iter().map(|other| async {
+            if let Err(stop) = other.await {
+                fail(stop);
+            }
+        });
+        futures::join!(write, first, futures::future::join_all(others));
+        match failure.into_inner() {
+            Some(stop) => Err(stop),
+            None => Ok(warnings.into_inner()),
+        }
+    }
+}
+
+type Sender = mpsc::UnboundedSender<(usize, Vec<u8>)>;
+
 /// ffmpeg encoding the JPEG frames piped to it into a temporary file next to the MP4. Dropped
 /// before `finish`, it kills ffmpeg and removes the file, so a failed render leaves the old MP4.
+/// It is started and fed inside the browser's run, where the frames' pipe is asynchronous, so a
+/// signal stops the render while ffmpeg is not reading.
 struct Encoder {
     child: Child,
+    stdin: Option<ChildStdin>,
     temp: PathBuf,
     /// ffmpeg has been waited for, so its pid and group id may already be another process's.
     reaped: bool,
@@ -407,36 +640,39 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn start(ffmpeg: &Path, scene: &Scene, crf: u8, out: &Path) -> Result<Encoder> {
+    fn start(ffmpeg: &Path, scene: &Scene, fps: u32, crf: u8, out: &Path) -> Result<Encoder> {
         let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
         let (temp, _) = img::temp_file(dir)?;
-        let child = Self::spawn(ffmpeg, scene, crf, &temp);
+        let child = Self::spawn(ffmpeg, scene, fps, crf, &temp);
         if child.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        Ok(Encoder { child: child?, temp, reaped: false, done: false })
+        let mut encoder = Encoder { child: child?, stdin: None, temp, reaped: false, done: false };
+        let stdin = encoder.child.stdin.take().context("ffmpeg has no input")?;
+        encoder.stdin = Some(ChildStdin::from_std(stdin)?);
+        Ok(encoder)
     }
 
-    fn spawn(ffmpeg: &Path, scene: &Scene, crf: u8, temp: &Path) -> Result<Child> {
-        let fps = scene.fps.to_string();
+    fn spawn(ffmpeg: &Path, scene: &Scene, fps: u32, crf: u8, temp: &Path) -> Result<Child> {
+        let fps = fps.to_string();
         let mut command = Process::new(ffmpeg);
         command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
         command.args(["-f", "image2pipe", "-framerate", &fps, "-c:v", "mjpeg", "-i", "-"]);
         // Frames drawn at a higher pixel ratio are scaled down to the film's size. The JPEG
         // frames are full range, which ffmpeg 9 keeps in the H.264 stream (6.1 converted them),
-        // so the filter converts them to the limited range players expect and -color_range
-        // tags the stream.
+        // and BT.601, while players assume BT.709 for HD, so the filter converts them to the
+        // limited range and the BT.709 matrix, and the flags tag the stream.
         let scale = if scene.scale != 1.0 {
-            format!("scale={}:{}:flags=lanczos:out_range=tv", scene.width, scene.height)
+            format!("scale={}:{}:flags=lanczos:{TO_BT709}", scene.width, scene.height)
         } else {
-            "scale=out_range=tv".to_owned()
+            format!("scale={TO_BT709}")
         };
-        command.args(["-vf", &scale, "-color_range", "tv"]);
+        command.args(["-vf", &scale]).args(BT709);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string()]);
         command.args(["-pix_fmt", "yuv420p", "-profile:v", "high", "-fps_mode", "cfr"]);
-        command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(temp);
+        command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(tools::ffmpeg_url(temp));
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -445,27 +681,39 @@ impl Encoder {
             .with_context(|| format!("starting {}", ffmpeg.display()))
     }
 
-    fn write(&mut self, frame: &[u8]) -> Result<()> {
-        let stdin = self.child.stdin.as_mut().context("ffmpeg's input is closed")?;
-        if stdin.write_all(frame).is_err() {
+    async fn write(&mut self, frame: &[u8]) -> Result<()> {
+        let stdin = self.stdin.as_mut().context("ffmpeg's input is closed")?;
+        if stdin.write_all(frame).await.is_err() {
             let status = self.kill()?;
             bail!("ffmpeg stopped taking frames ({status})");
         }
         Ok(())
     }
 
-    /// Ends the input, waits for ffmpeg and moves the video to `out`. Returns its size.
+    /// Closes ffmpeg's input, inside the run its pipe belongs to.
+    fn end_input(&mut self) {
+        drop(self.stdin.take());
+    }
+
+    /// Waits for ffmpeg, whose input `end_input` closed, and moves the video to `out`. Returns
+    /// its size. A signal kit caught meanwhile stops ffmpeg, as dropping the encoder does.
     fn finish(mut self, out: &Path) -> Result<u64> {
-        drop(self.child.stdin.take());
-        let status = self.child.wait();
-        self.reaped = status.is_ok();
-        let status = status?;
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            if process::interrupted() != 0 {
+                bail!("interrupted");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        self.reaped = true;
         if !status.success() {
             bail!("ffmpeg failed ({status})");
         }
-        fs::rename(&self.temp, out).with_context(|| format!("writing {}", out.display()))?;
+        let bytes = img::rename_over(&self.temp, out)?;
         self.done = true;
-        Ok(fs::metadata(out)?.len())
+        Ok(bytes)
     }
 
     /// Kills ffmpeg's group and reaps ffmpeg, in this order: until it is reaped, its pid, which
@@ -478,6 +726,24 @@ impl Encoder {
         status
     }
 }
+
+/// The end of a `scale` filter that converts the frames to limited-range BT.709 and tags their
+/// primaries and transfer, which ffmpeg 9 takes from the frames rather than from the flags.
+pub const TO_BT709: &str =
+    "out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709";
+
+/// The flags that tag an H.264 stream as limited-range BT.709, as `film render` and `film web`
+/// write it.
+pub const BT709: [&str; 8] = [
+    "-color_range",
+    "tv",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+];
 
 impl Drop for Encoder {
     fn drop(&mut self) {
@@ -497,6 +763,7 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
         Some(dir) => dir,
         None => default_out(ctx.project.as_ref(), "film")?.join(&scene.name),
     };
+    let dir = img::shown(&dir)?;
     let visit = scene.open(async |page, stage| {
         let mut frames = Vec::new();
         for &t in &times {
@@ -527,6 +794,107 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
     print_files(ctx.json, &files)
 }
 
+/// The frames drawn between the two drawings of each time `check --pure` names: this many,
+/// spread over the film.
+const BETWEEN: usize = 10;
+
+fn check(ctx: &Ctx, args: CheckArgs) -> Result<()> {
+    let scene = Scene::load(&args.scene, None)?;
+    if args.pure.len() > MAX_STILLS || args.pure.iter().any(|t| !(t.is_finite() && *t >= 0.0)) {
+        return Err(usage(format!("--pure takes up to {MAX_STILLS} times of 0 seconds or more")));
+    }
+    let (times, stamps) = moments(args.pure, None, scene.duration)?;
+    let dir = match args.out {
+        Some(dir) => dir,
+        None => default_out(ctx.project.as_ref(), "film")?.join(&scene.name),
+    };
+    let between: Vec<f64> =
+        (0..BETWEEN).map(|index| scene.duration * index as f64 / BETWEEN as f64).collect();
+    let png = CaptureScreenshotFormat::Png;
+    // The times in order, frames over the whole film, then the times again backwards, so each
+    // is drawn again after all the others.
+    let visit = scene.open(async |page, stage| {
+        let mut first = Vec::new();
+        for &t in &times {
+            first.push(frame(page, &stage, t, png.clone()).await?);
+        }
+        for &t in &between {
+            frame(page, &stage, t, CaptureScreenshotFormat::Jpeg).await?;
+        }
+        let mut again = Vec::new();
+        for &t in times.iter().rev() {
+            again.push(frame(page, &stage, t, png.clone()).await?);
+        }
+        again.reverse();
+        Ok((first, again))
+    })?;
+    let (first, again) = visit.value;
+    let mut results = Vec::new();
+    for ((&t, stamp), (a, b)) in times.iter().zip(&stamps).zip(first.iter().zip(&again)) {
+        let (differing, area) = if a == b { (0, None) } else { changed(a, b)? };
+        let paths = match differing {
+            0 => None,
+            _ => {
+                let (a_path, b_path) = (
+                    dir.join(format!("pure-{stamp}-first.png")),
+                    dir.join(format!("pure-{stamp}-again.png")),
+                );
+                img::write_file(&a_path, |mut file| Ok(file.write_all(a)?))?;
+                img::write_file(&b_path, |mut file| Ok(file.write_all(b)?))?;
+                Some([a_path, b_path])
+            }
+        };
+        results.push((t, stamp, differing, area, paths));
+    }
+    let impure = results.iter().filter(|result| result.2 > 0).count();
+    if ctx.json {
+        let frames: Vec<Value> = results
+            .iter()
+            .map(|(t, _, differing, area, paths)| {
+                serde_json::json!({ "t": t, "pure": *differing == 0, "differing": differing,
+                    "box": area, "drawings": paths })
+            })
+            .collect();
+        print_json(&serde_json::json!({ "frames": frames, "warnings": visit.warnings }))?;
+    } else {
+        for (index, (_, stamp, differing, area, paths)) in results.iter().enumerate() {
+            let line = match (area, paths) {
+                (Some([x, y, w, h]), Some([a, b])) => format!(
+                    "{stamp}s: {differing} pixels changed, box {x},{y} {w}x{h}: {} {}",
+                    a.display(),
+                    b.display()
+                ),
+                _ => format!("{stamp}s: pure"),
+            };
+            print_line(line, if index == 0 { &visit.warnings } else { &[] })?;
+        }
+    }
+    match impure {
+        0 => Ok(()),
+        _ => bail!("{impure} of {} frames changed when drawn again", results.len()),
+    }
+}
+
+/// The pixels that differ between two PNG frames of one size, and the box around them.
+fn changed(a: &[u8], b: &[u8]) -> Result<(u64, Option<[u32; 4]>)> {
+    let decode = |png: &[u8]| {
+        image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .context("reading a frame")
+            .map(|image| image.into_rgba8())
+    };
+    let (a, b) = (decode(a)?, decode(b)?);
+    let mut differing = 0;
+    let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+    for ((x, y, pa), pb) in a.enumerate_pixels().zip(b.pixels()) {
+        if pa != pb {
+            differing += 1;
+            (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x), bottom.max(y));
+        }
+    }
+    let area = (differing > 0).then(|| [left, top, right - left + 1, bottom - top + 1]);
+    Ok((differing, area))
+}
+
 /// The times `--at` lists, or one every `every` seconds from 0 to `duration`, each with the
 /// name it gives a file: its seconds to two decimals.
 fn moments(at: Vec<f64>, every: Option<f64>, duration: f64) -> Result<(Vec<f64>, Vec<String>)> {
@@ -548,7 +916,8 @@ fn moments(at: Vec<f64>, every: Option<f64>, duration: f64) -> Result<(Vec<f64>,
         None if at.len() > MAX_STILLS => {
             return Err(usage(format!("--at gives over {MAX_STILLS} frames")));
         }
-        None => at,
+        // -0 passes as 0 seconds, and is named so.
+        None => at.into_iter().map(f64::abs).collect(),
     };
     // A file is named by its time to two decimals, so two times that round alike would write
     // one file.
@@ -574,6 +943,7 @@ fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
         }
         None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.m4a", scene.name)),
     };
+    let out = img::shown(&out)?;
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // The fetches and the mix run in the browser's run, where a signal stops them.
     let visit = scene.open(async |page, _| {
@@ -581,7 +951,11 @@ fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
         let mut mix = mix.clone();
         mix.add_cues(&ffmpeg, cues).await?;
         if mix.is_empty() {
-            let message = format!("{}: no music and no window.CUES, nothing to mix", scene.name);
+            // The one warning of the mix is that film.json's music file was not found.
+            let music =
+                mix.warnings.first().map(|warning| warning.trim_end_matches(": effects only"));
+            let music = music.unwrap_or("no music");
+            let message = format!("{}: {music} and no window.CUES, nothing to mix", scene.name);
             return Err(Stop::Failed(usage(message)));
         }
         let temp = Temp::new(dir)?;
