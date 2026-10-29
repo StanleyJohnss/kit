@@ -93,7 +93,7 @@ pub fn size(bytes: u64) -> String {
 }
 
 /// A warning cut to its first line and 200 characters, for the one-line output.
-fn short(warning: &str) -> String {
+pub fn short(warning: &str) -> String {
     let line = warning.lines().next().unwrap_or_default();
     match line.char_indices().nth(200) {
         Some((end, _)) => format!("{}…", &line[..end]),

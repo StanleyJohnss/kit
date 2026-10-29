@@ -142,16 +142,78 @@ Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pag
 
 ## kit probe — layout measurements
 
-Measurements run through the CDP counterpart of `page.evaluate`:
+`kit probe TARGET [flags]` opens the page at each width the way `kit shot` does (a fresh
+browser context, cookie consent from `[page]`, network idle, `--wait-for`, fonts, `--settle`,
+a fresh start when the dev server reloads the page) and measures its layout with one script in
+the page. It replaces 73 scratch copies of such measurements: `measure.mjs`, `overflow.mjs`,
+`probe.mjs`, `px.mjs`.
 
-- horizontal overflow and the elements that cause it (`scrollWidth − clientWidth`) at widths
-  360, 390, 768, 1024 and 1440;
-- clipped and wrapping text;
-- sizes and computed styles by selector;
-- exclusions: `[role=img]`, `[inert]`.
+Flags:
 
-The output is JSON. There are 73 scratch copies of such measurements: `measure.mjs`,
-`overflow.mjs`, `probe.mjs`, `px.mjs`.
+- `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
+  and 1440 with 390 26 times). `--height` is 900, `--mobile` emulates a phone, and the device
+  pixel ratio is 2 under 600 px, as in `kit shot`.
+- `--select CSS`, repeated for more selectors: the box of every element that matches, in page
+  pixels, and with `--style font-size,padding` its computed styles.
+- `--wait-for`, `--settle` and `--timeout` work as in `kit shot`. A selector the browser
+  cannot parse and an unknown `--style` property exit 2.
+
+Each finding is a line that starts with its width:
+
+```
+390 overflow 31px: section.pricing +31, div.table +15
+390 clipped: button.cta "Попробовать бесплатно" by 14px
+390 wraps: a.btn "Скачать для Mac" on 2 lines
+390 ellipsis: span.name "Очень длинное имя пользователя" by 40px
+390 orphan: h2.title "Ваш ассистент для работы с кодом" ends with "кодом"
+390 .card: div.card 16,320 328x210  font-size: 16px; padding: 24px
+1440 no problems
+```
+
+Problems make `kit probe` exit 1:
+
+- overflow: `scrollWidth − clientWidth` of the page, as in the warning of `kit shot`, with the
+  outermost boxes and runs of text past the end edge of the viewport and how far they go,
+  largest first (`p "https://…" +334` is a long URL). Fixed boxes do not count, nor does the
+  content of a container that scrolls or clips sideways, except an absolutely positioned box
+  whose containing block is outside it, which escapes the clip. The body's `overflow-x` belongs
+  to the viewport, so `overflow-x: hidden` on `body` alone still shows the overflow.
+- cut off: with no sideways scroll, because `overflow-x` on both `html` and `body` clips the
+  page, the visible boxes past the edge that hold content: text, an image, a video, a frame, a
+  form control or a labelled graphic (`[role=img]`, `svg[aria-label]`)
+  (`cut off by overflow-x on html and body: table +210`). Decoration (an `<svg>` or `<canvas>`
+  without a label, an image with `alt=""`), hidden boxes and text, and `aria-hidden` ones are
+  left out.
+- clipped: text partly cut off by the nearest container with `overflow-x: hidden` or `clip`:
+  it starts inside and runs past an edge, as a nowrap link in a flex row that does not fit.
+  One line per container. A box that moves between the text and the container is cut on
+  purpose: a box with a running animation of its place, as a ticker, or a track of items side
+  by side with a `transform` or `will-change: transform` that holds more than the container
+  shows, an item wholly outside it, as a carousel. A transform on any other box (a centring
+  `translate`, a `scale` for hover) does not count, nor does an animation that has finished.
+  Text wholly outside the container is cut on purpose too.
+- wraps: a button whose label of up to five words wraps within one run of text: a `button`, a
+  `[role=button]`, or a link drawn as a button (not inline, with a background or a border all
+  around). Longer text, as a question in a FAQ or a card that is a link, may wrap, and a `<br>`
+  breaks a label on purpose.
+- a `--select` selector that matches nothing.
+
+Notes leave the exit code alone:
+
+- ellipsis: clipped text on the lines of a container with `text-overflow: ellipsis`, which
+  draws the ellipsis there (in a flex item inside it the text is clipped);
+- orphan: a heading whose last line holds one word under a line of several. Only the last
+  word's block counts, since a block inside the heading starts lines of its own (an inline
+  block of one line sits on the heading's lines, one that wraps has lines of its own), and a
+  heading with a `<br>` is broken on purpose.
+
+The checks follow the page as drawn, open shadow roots and slots included. The text checks
+leave out text inside `[role=img]` (mockups drawn in HTML) and `[inert]`, hidden text, and
+text in a clipped box under 2 px, which is for screen readers. A width without problems prints
+`no problems`, and a warning about the page (page and console errors, a busy network) prints
+once, at the first width that has it. The text output shows 10 findings of a kind per width;
+`--json` prints all of them, as an array with one object per width: `width`, `overflow`,
+`culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `selected` and `warnings`.
 
 ## kit img — image operations
 

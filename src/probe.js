@@ -1,0 +1,404 @@
+// kit probe's measurements of the page as it is now, a function of the --select selectors and
+// the --style properties. The checks follow the page as drawn, open shadow roots and slots
+// included. The text checks skip text inside [role=img] and [inert], which is a picture or out
+// of use, hidden text, and text in a clipped box under 2 px, which is for screen readers.
+(({ selects, styles }) => {
+  // Flags the page cannot use fail before any measuring.
+  for (const property of styles) {
+    if (!property.startsWith('--') && !CSS.supports(property, 'inherit')) {
+      return { invalid: `--style ${property}: not a CSS property` };
+    }
+  }
+  const matches = [];
+  for (const selector of selects) {
+    try {
+      matches.push([selector, [...document.querySelectorAll(selector)]]);
+    } catch {
+      return { invalid: `--select ${selector}: not a valid CSS selector` };
+    }
+  }
+
+  const root = document.documentElement;
+  const body = document.body;
+  const width = root.clientWidth;
+  // The page scrolls towards its end edge: the right one, the left one in a right-to-left page.
+  const rtl = getComputedStyle(body || root).direction === 'rtl';
+  const range = document.createRange();
+  const round = (value) => Math.round(value * 10) / 10;
+
+  // An element as tag#id.class, with up to three classes.
+  const name = (element) => {
+    let text = element.localName;
+    if (element.id) text += `#${element.id}`;
+    for (const name of [...element.classList].slice(0, 3)) text += `.${name}`;
+    return text;
+  };
+  // Text on one line, cut to 40 characters.
+  const snippet = (text) => {
+    const line = text.replace(/\s+/g, ' ').trim();
+    return line.length > 40 ? `${line.slice(0, 39)}…` : line;
+  };
+  // The parent in the tree as drawn: a slotted node's slot, a shadow root's host.
+  const up = (node) => node.assignedSlot || node.parentElement || node.parentNode?.host || null;
+  // The child nodes as drawn: a host's shadow tree, a slot's nodes or its fallback.
+  const flat = (element) => {
+    if (element.shadowRoot) return [...element.shadowRoot.childNodes];
+    if (element.localName === 'slot') {
+      const assigned = element.assignedNodes({ flatten: true });
+      if (assigned.length) return assigned;
+    }
+    return [...element.childNodes];
+  };
+  const kids = (element) => flat(element).filter((node) => node.nodeType === Node.ELEMENT_NODE);
+  // An element and the nodes under it as drawn, in order. Scripts and styles hold no text.
+  const silent = ['script', 'style', 'template', 'noscript'];
+  const tree = (element) => {
+    const nodes = [];
+    const stack = [element];
+    while (stack.length) {
+      const node = stack.pop();
+      nodes.push(node);
+      if (node.nodeType === Node.ELEMENT_NODE && !silent.includes(node.localName)) {
+        stack.push(...flat(node).reverse());
+      }
+    }
+    return nodes;
+  };
+  const texts = (element) =>
+    tree(element).filter((node) => node.nodeType === Node.TEXT_NODE && /\S/.test(node.data));
+  // innerText leaves out the text a slot shows. Without it the shown text as drawn stands in,
+  // with a space where it moves to the lines of another box.
+  const readable = (element) => {
+    const text = element.innerText ?? '';
+    if (/\S/.test(text)) return text;
+    let joined = '';
+    let last = null;
+    for (const node of texts(element)) {
+      const parent = boxOf(node);
+      if (!parent || !rectsOf(node).length || !shown(parent)) continue;
+      const block = blockOf(parent);
+      joined += (last !== null && block !== last ? ' ' : '') + node.data;
+      last = block;
+    }
+    return joined;
+  };
+  // The document and every open shadow root, for the checks that look for elements.
+  const scopes = [document];
+  for (let index = 0; index < scopes.length; index++) {
+    for (const element of scopes[index].querySelectorAll('*')) {
+      if (element.shadowRoot) scopes.push(element.shadowRoot);
+    }
+  }
+  const all = (selector) => scopes.flatMap((scope) => [...scope.querySelectorAll(selector)]);
+  const within = (element, selector) => {
+    for (let node = element; node; node = up(node)) {
+      if (node.matches(selector)) return true;
+    }
+    return false;
+  };
+  const pictured = (element) => within(element, '[role=img], [inert]');
+  const breaks = (element) => tree(element).some((node) => node.localName === 'br');
+  const tiny = (element) => {
+    const box = element.getBoundingClientRect();
+    return box.width < 2 || box.height < 2;
+  };
+  const shown = (element) =>
+    element.checkVisibility({
+      opacityProperty: true,
+      visibilityProperty: true,
+      checkOpacity: true,
+      checkVisibilityCSS: true,
+    });
+  const clips = (style) =>
+    style.overflowX !== 'visible' ||
+    style.overflowY !== 'visible' ||
+    style.clip !== 'auto' ||
+    style.clipPath !== 'none';
+  // A box that clips its content sideways. Overflow does not apply to an inline box, and an <svg>
+  // clips what it draws.
+  const clipping = (element, style) =>
+    style.overflowX !== 'visible' &&
+    (!['inline', 'contents'].includes(style.display) || element.localName === 'svg');
+  const absolute = (style) => style.position === 'absolute' && style.display !== 'contents';
+  // The containing block of an absolutely positioned box. offsetParent skips the boxes of the
+  // shadow tree that a slotted box is drawn in, so those are told by their style.
+  const transforms = ['transform', 'translate', 'rotate', 'scale', 'perspective'];
+  const anchors = (style) =>
+    style.position !== 'static' ||
+    transforms.some((property) => style[property] !== 'none') ||
+    style.transformStyle === 'preserve-3d' ||
+    style.filter !== 'none' ||
+    style.backdropFilter !== 'none' ||
+    style.contentVisibility !== 'visible' ||
+    /layout|paint|strict|content/.test(style.contain) ||
+    /transform|translate|rotate|scale|perspective|filter/.test(style.willChange);
+  const anchorOf = (element) => {
+    const parent = element.offsetParent;
+    for (let node = up(element); node && node !== parent; node = up(node)) {
+      if (node.getRootNode() !== element.getRootNode() && anchors(getComputedStyle(node))) return node;
+    }
+    return parent;
+  };
+  // The nearest element with a box above a node: a slot and display: contents have none.
+  const boxOf = (node) => {
+    let element = up(node);
+    while (element && getComputedStyle(element).display === 'contents') element = up(element);
+    return element;
+  };
+  // Screen-reader text: a clipped box under 2 px on the way up to `top`.
+  const unread = (node, top) => {
+    for (let element = up(node); element; element = up(element)) {
+      if (tiny(element) && clips(getComputedStyle(element))) return true;
+      if (element === top) break;
+    }
+    return false;
+  };
+  const rectsOf = (node, start = 0, end = node.data.length) => {
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    return [...range.getClientRects()].filter((rect) => rect.width > 0);
+  };
+  // Items in reading order grouped into lines by their rects: one whose middle is below the
+  // line so far starts the next, so a word in a larger type stays on its line.
+  const linesOf = (items, rectOf = (item) => item) => {
+    const lines = [];
+    let bottom = -Infinity;
+    for (const item of items) {
+      const rect = rectOf(item);
+      if ((rect.top + rect.bottom) / 2 > bottom) {
+        lines.push([]);
+        bottom = rect.bottom;
+      } else {
+        bottom = Math.max(bottom, rect.bottom);
+      }
+      lines[lines.length - 1].push(item);
+    }
+    return lines;
+  };
+  // The box whose lines hold an element, up to `top`: an inline box sits on the lines of the box
+  // around it, and so does an inline block that `atom` lets through.
+  const blockOf = (element, atom = () => false, top = null) => {
+    let block = element;
+    while (block !== top && up(block)) {
+      const display = getComputedStyle(block).display;
+      const through = display === 'contents' || display.startsWith('inline');
+      if (!through || (display.startsWith('inline-') && !atom(block))) break;
+      block = up(block);
+    }
+    return block;
+  };
+  const oneLine = (element) => linesOf(texts(element).flatMap((node) => rectsOf(node))).length < 2;
+
+  // Overflow: the outermost boxes and runs of text past the end edge. Fixed boxes do not scroll
+  // with the page, and a container that scrolls or clips sideways holds its content, except the
+  // absolutely positioned boxes whose containing block is outside it. The body's overflow belongs
+  // to the viewport. With overflow-x on both html and body there is no sideways scroll, and body
+  // cuts off what is past the edge.
+  const overflow = root.scrollWidth - root.clientWidth;
+  const cutOff =
+    body !== null && [root, body].every((element) => getComputedStyle(element).overflowX !== 'visible');
+  const beyond = [];
+  const past = (rect) => (rtl ? -rect.left : rect.right - width);
+  // Whether a container holds each walked element's content.
+  const kept = new Map();
+  const walk = (element, inside) => {
+    kept.set(element, inside);
+    let listed = inside;
+    for (const node of flat(element)) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (listed || !/\S/.test(node.data)) continue;
+        const line = rectsOf(node).sort((a, b) => past(b) - past(a))[0];
+        if (line && past(line) > 0.5) {
+          beyond.push({ node: boxOf(node) ?? element, text: snippet(node.data), rect: line });
+          listed = true;
+        }
+        continue;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.position === 'fixed') continue;
+      const held = absolute(style) ? (kept.get(anchorOf(node)) ?? false) : inside;
+      if (!held) {
+        const box = node.getBoundingClientRect();
+        if (box.width > 0 && box.height > 0 && past(box) > 0.5) {
+          beyond.push({ node, rect: box });
+          continue;
+        }
+      }
+      walk(node, held || (node !== body && clipping(node, style)));
+    }
+  };
+  if (overflow > 0 || cutOff) walk(root, false);
+  // What body cuts off matters when it is content: a visible box that holds text or media, not
+  // decoration.
+  const media =
+    'img:not([alt=""]), video, iframe, input, select, textarea, button, [role=img], svg[aria-label]';
+  const content = ({ node, text }) =>
+    shown(node) &&
+    !within(node, '[aria-hidden=true]') &&
+    (text !== undefined ||
+      /\S/.test(readable(node)) ||
+      tree(node).some((item) => item.nodeType === Node.ELEMENT_NODE && item.matches(media)));
+  const culprits = (overflow > 0 ? beyond : beyond.filter(content))
+    .map(({ node, text, rect }) => ({
+      element: name(node),
+      text,
+      x: round(rect.left),
+      width: round(rect.width),
+      out: round(past(rect)),
+    }))
+    .sort((a, b) => b.out - a.out);
+
+  // Clipped text: text that runs past an edge of the nearest container that clips it sideways,
+  // partly shown. A box that moves between them is cut on purpose, as a ticker's text or the
+  // next slide of a carousel are, and so is text wholly outside the container.
+  const clipped = [];
+  const ellipsis = [];
+  // The nearest container that clips an element's content. An absolutely positioned box answers
+  // to its containing block, and no container holds a fixed one.
+  const clippers = new Map();
+  const clipper = (element) => {
+    const path = [];
+    let found = null;
+    for (let node = element; node && node !== body && node !== root; ) {
+      if (clippers.has(node)) {
+        found = clippers.get(node);
+        break;
+      }
+      path.push(node);
+      const style = getComputedStyle(node);
+      if (clipping(node, style)) {
+        found = node;
+        break;
+      }
+      if (style.position === 'fixed') break;
+      node = absolute(style) ? anchorOf(node) : up(node);
+    }
+    for (const node of path) clippers.set(node, found);
+    return found;
+  };
+  // A box moves when an animation of its place runs, as a ticker's does, or when it is a
+  // transformed track of items side by side that holds more than the container shows, as a
+  // carousel's does: an item lies wholly outside the container.
+  const slides = (animation) =>
+    ['running', 'paused'].includes(animation.playState) &&
+    (animation.effect?.getKeyframes() ?? []).some((frame) =>
+      ['transform', 'translate', 'left', 'marginLeft'].some((property) => property in frame),
+    );
+  // The child boxes as drawn: a slot or a display: contents child gives its own.
+  const boxesOf = (element) =>
+    kids(element).flatMap((kid) => (getComputedStyle(kid).display === 'contents' ? boxesOf(kid) : [kid]));
+  const track = (element, left, right) => {
+    const rects = boxesOf(element)
+      .map((kid) => kid.getBoundingClientRect())
+      .filter((rect) => rect.width > 0 && rect.height > 0);
+    const [first, second] = rects;
+    const row =
+      second !== undefined &&
+      second.top < first.bottom &&
+      second.bottom > first.top &&
+      (second.left >= first.right - 1 || second.right <= first.left + 1);
+    return row && rects.some((rect) => rect.right <= left + 0.5 || rect.left >= right - 0.5);
+  };
+  const moving = (element, box, left, right) => {
+    for (let node = element; node && node !== box; node = up(node)) {
+      const style = getComputedStyle(node);
+      if (['inline', 'contents'].includes(style.display)) continue;
+      if (node.getAnimations().some(slides)) return true;
+      const transformed = style.transform !== 'none' || style.willChange.includes('transform');
+      if (transformed && track(node, left, right)) return true;
+    }
+    return false;
+  };
+  const reported = new Set();
+  for (const node of texts(body || root)) {
+    const parent = boxOf(node);
+    const box = parent && clipper(parent);
+    if (!box || reported.has(box)) continue;
+    const style = getComputedStyle(box);
+    if (!['hidden', 'clip'].includes(style.overflowX) || tiny(box)) continue;
+    const left = box.getBoundingClientRect().left + box.clientLeft;
+    const right = left + box.clientWidth;
+    let cut = 0;
+    for (const line of rectsOf(node)) {
+      if (line.left < right - 0.5 && line.right > right + 1) cut = Math.max(cut, line.right - right);
+      if (line.right > left + 0.5 && line.left < left - 1) cut = Math.max(cut, left - line.left);
+    }
+    if (cut === 0 || !shown(parent) || pictured(parent) || moving(parent, box, left, right)) continue;
+    reported.add(box);
+    const finding = { element: name(box), text: snippet(node.data), cut: round(cut) };
+    // The container draws an ellipsis on its own lines, not in a flex item or a block inside it.
+    const dots = style.textOverflow === 'ellipsis' && blockOf(parent, () => true, box) === box;
+    (dots ? ellipsis : clipped).push(finding);
+  }
+
+  // Buttons whose label wraps within one run of text: a button, a [role=button], or a link
+  // drawn as one, with a background or a border all around. A label is up to five words: longer
+  // text, as a question in a FAQ or a card that is a link, may wrap. A <br> breaks it on purpose.
+  const wraps = [];
+  const drawn = (style) => {
+    const sides = ['Top', 'Right', 'Bottom', 'Left'];
+    const border = sides.every(
+      (side) => parseFloat(style[`border${side}Width`]) > 0 && style[`border${side}Style`] !== 'none',
+    );
+    return border || style.backgroundColor !== 'rgba(0, 0, 0, 0)' || style.backgroundImage !== 'none';
+  };
+  for (const element of all('button, [role=button], a')) {
+    if (!shown(element) || pictured(element) || breaks(element)) continue;
+    const style = getComputedStyle(element);
+    if (element.localName === 'a' && element.getAttribute('role') !== 'button') {
+      if (style.display === 'inline' || !drawn(style)) continue;
+    }
+    const label = readable(element);
+    if (label.split(/\s+/).filter(Boolean).length > 5) continue;
+    let most = 0;
+    for (const node of texts(element)) {
+      if (!unread(node, element)) most = Math.max(most, linesOf(rectsOf(node)).length);
+    }
+    if (most > 1) wraps.push({ element: name(element), text: snippet(label), lines: most });
+  }
+
+  // Headings whose last line holds one word under a line of several: balancing the lines would
+  // fix them, where a heading of two words on two lines is only narrow. Only the last word's
+  // block counts, since a block inside the heading starts lines of its own, and a <br> breaks a
+  // heading on purpose.
+  const orphans = [];
+  for (const heading of all('h1, h2, h3, h4, h5, h6')) {
+    if (!shown(heading) || pictured(heading) || breaks(heading)) continue;
+    const words = [];
+    for (const node of texts(heading)) {
+      if (unread(node, heading)) continue;
+      // An inline block of one line sits on the heading's lines; one that wraps has its own.
+      const block = blockOf(up(node), oneLine);
+      for (const match of node.data.matchAll(/\S+/g)) {
+        const rects = rectsOf(node, match.index, match.index + match[0].length);
+        // A word broken across lines ends on the last of them.
+        if (rects.length) words.push({ word: match[0], block, rect: rects[rects.length - 1] });
+      }
+    }
+    const block = words.length ? words[words.length - 1].block : null;
+    const lines = linesOf(words.filter((word) => word.block === block), ({ rect }) => rect);
+    const [above, last] = lines.slice(-2);
+    if (lines.length > 1 && last.length === 1 && above.length > 1) {
+      orphans.push({ element: name(heading), text: snippet(readable(heading)), word: last[0].word });
+    }
+  }
+
+  // The elements --select names: their boxes in the page and the --style properties.
+  const selected = matches.map(([selector, elements]) => ({
+    selector,
+    elements: elements.map((element) => {
+      const box = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return {
+        element: name(element),
+        x: round(box.left + scrollX),
+        y: round(box.top + scrollY),
+        width: round(box.width),
+        height: round(box.height),
+        styles: Object.fromEntries(styles.map((property) => [property, style.getPropertyValue(property)])),
+      };
+    }),
+  }));
+  return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected };
+})
