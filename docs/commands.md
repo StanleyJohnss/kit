@@ -254,7 +254,9 @@ inline Pillow snippets.
   subfolders by relative path, without following linked folders or walking into one folder
   when it sits inside the other, and prints a line per pair as above, then a line per file
   without a pair and a line per `-diff.png` picture or `sheet.png` in `--out` that this run did
-  not write. The pictures go to `--out`, a directory (by default `img/DIR_A-diff/` in the output
+  not write. That last check reads only the folders of `--out` that mirror a folder holding
+  compared images, never the compared folders, and passes over a folder it cannot read. The
+  pictures go to `--out`, a directory (by default `img/DIR_A-diff/` in the output
   directory), under the pair's relative path; when `home.png` and `home.svg` share a folder (on
   the Mac also `Home.svg`), their pictures keep the extension: `home.png-diff.png`. The pairs
   with red pixels go on `sheet.png` there, a row each: A, B and the difference under labels,

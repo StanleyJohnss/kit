@@ -58,7 +58,7 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     }
     // A folder inside the other is left out of the other's walk: its files are its own.
     let (real_a, real_b) = (real(&dir_a), real(&dir_b));
-    let (files_a, files_b) = (images(&dir_a, Some(&real_b))?, images(&dir_b, Some(&real_a))?);
+    let (files_a, files_b) = (images(&dir_a, &real_b)?, images(&dir_b, &real_a)?);
     if files_a.is_empty() && files_b.is_empty() {
         let (a, b) = (dir_a.display(), dir_b.display());
         return Err(usage(format!("{a} and {b} hold no images")));
@@ -116,7 +116,9 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
         true => None,
         false => Some(draw_sheet(&changed, &dir_a, &base.join("sheet.png"))?),
     };
-    let earlier = earlier_pictures(&base, &pairs, sheet.as_ref())?;
+    let folders = files_a.union(&files_b).flat_map(|rel| rel.ancestors().skip(1));
+    let folders: BTreeSet<_> = folders.map(Path::to_path_buf).collect();
+    let earlier = earlier_pictures(&base, &folders, [&real_a, &real_b], &pairs, sheet.as_ref());
     if !ctx.json {
         for path in &earlier {
             println!("{}: from an earlier run", path.display());
@@ -139,7 +141,7 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
 /// The images under `dir`, by their path from it: PNG, JPEG, WebP and SVG files by extension.
 /// Folders that are symlinks are left out, so a link to a folder above cannot loop, and so is
 /// the folder `skip`, a resolved path.
-fn images(dir: &Path, skip: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
+fn images(dir: &Path, skip: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut found = BTreeSet::new();
     let mut folders = vec![PathBuf::new()];
     while let Some(folder) = folders.pop() {
@@ -150,7 +152,7 @@ fn images(dir: &Path, skip: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
             let rel = folder.join(entry.file_name());
             let extension = rel.extension().unwrap_or_default().to_string_lossy().to_lowercase();
             if entry.file_type()?.is_dir() {
-                if skip != Some(real(&dir.join(&rel)).as_path()) {
+                if real(&dir.join(&rel)) != skip {
                     folders.push(rel);
                 }
             } else if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg" | "svgz")
@@ -164,25 +166,42 @@ fn images(dir: &Path, skip: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
 }
 
 /// The sheet and the `-diff.png` pictures an earlier run left under `base` that this run neither
-/// wrote nor named as a pair's `earlier_picture`.
+/// wrote nor named as a pair's `earlier_picture`. Only the `folders` under `base` that this run
+/// could write to are read, never the compared folders `skip`, and one that cannot be read is
+/// passed over: these pictures are a notice, and the run's own results are already written.
 fn earlier_pictures(
     base: &Path,
+    folders: &BTreeSet<PathBuf>,
+    skip: [&Path; 2],
     pairs: &[DiffReport],
     sheet: Option<&FileResult>,
-) -> Result<Vec<PathBuf>> {
-    if !base.is_dir() {
-        return Ok(Vec::new());
-    }
+) -> Vec<PathBuf> {
     let pictures = pairs.iter().map(|pair| match &pair.picture {
         Some(picture) => Some(picture.path.as_path()),
         None => pair.earlier_picture.as_deref(),
     });
     let known: BTreeSet<_> = pictures.flatten().chain(sheet.map(|s| s.path.as_path())).collect();
-    let ours = |rel: &PathBuf| {
-        rel == Path::new("sheet.png") || rel.to_string_lossy().ends_with("-diff.png")
-    };
-    let found = images(base, None)?.into_iter().filter(ours).map(|rel| base.join(rel));
-    Ok(found.filter(|path| !known.contains(path.as_path())).collect())
+    let mut found = Vec::new();
+    for folder in folders {
+        let path = base.join(folder);
+        if skip.contains(&real(&path).as_path()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&path) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let sheet = folder.as_os_str().is_empty() && name == "sheet.png";
+            let file = path.join(&name);
+            if (sheet || name.ends_with("-diff.png"))
+                && file.is_file()
+                && !known.contains(file.as_path())
+            {
+                found.push(file);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// A sheet of A, B and the difference of each pair that differs, a row each. A full-page
