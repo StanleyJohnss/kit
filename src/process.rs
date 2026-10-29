@@ -25,7 +25,8 @@ pub struct Record {
     pub pid: i32,
     /// The process group: the same number as `pid`, since the process leads its group.
     pub pgid: i32,
-    /// When the process started, in the system's units, to tell a reused pid apart.
+    /// When the process started, in the system's units, to tell a reused pid apart; 0 when kit
+    /// could not read it, and then the pid alone counts.
     pub started: u64,
     pub command: Vec<String>,
     pub cwd: PathBuf,
@@ -172,14 +173,15 @@ impl Record {
     /// belongs to a process started at another time is not ours.
     pub fn running(&self) -> bool {
         match info(self.pid) {
-            Some(info) if info.started != self.started => false,
+            Some(info) if self.started != 0 && info.started != self.started => false,
             _ => group_exists(self.pgid),
         }
     }
 
     /// Whether the process itself still runs, rather than only what it started.
     pub fn leader_running(&self) -> bool {
-        info(self.pid).is_some_and(|info| !info.zombie && info.started == self.started)
+        info(self.pid)
+            .is_some_and(|info| !info.zombie && (self.started == 0 || info.started == self.started))
     }
 
     /// Waits up to `limit` for the group to end, reaping the leader if kit is its parent.
@@ -247,16 +249,21 @@ pub fn signal_group(pgid: i32, signal: i32) {
     }
 }
 
+/// The pidfile of `name`, which must stay a plain file name inside the pids directory.
 fn pidfile(name: &str) -> Result<PathBuf> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\0']) {
+        bail!("{name:?}: not a pidfile name");
+    }
     Ok(state_dir()?.join("pids").join(format!("{name}.json")))
 }
 
-/// Writes the pidfile through a temporary file, so a reader never sees half of it.
+/// Writes the pidfile through a temporary file of this process, so a reader never sees half of
+/// it and two saves never write into the same temporary file.
 pub fn save(name: &str, record: &Record) -> Result<()> {
     let path = pidfile(name)?;
     let dir = path.parent().context("a pidfile without a directory")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let temp = path.with_extension("json.tmp");
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&temp, serde_json::to_string_pretty(record)?)
         .with_context(|| format!("writing {}", temp.display()))?;
     fs::rename(&temp, &path).with_context(|| format!("writing {}", path.display()))
