@@ -4,6 +4,7 @@
 //! runs `after`, and keeps the release only when kit confirms it healthy, else it switches back
 //! on its own. The host's side is `deploy.sh`.
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
@@ -737,7 +738,7 @@ fn transaction(
     let target = remote.target;
     let release = outcome.release.clone();
     let place = format!("{}:{}", target.host, target.base);
-    let show = |line: &str| {
+    let print = |line: &str| {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         match word {
             "switched" => {
@@ -749,6 +750,17 @@ fn transaction(
             "removed" => say(format!("removed {rest}")),
             "pruned" => say(format!("removed old release {rest}")),
             _ => {}
+        }
+    };
+    // The host's output reaches the log when the transaction ends, so the line of a failed
+    // `after`, which quotes its output, and the lines after it wait until then.
+    let held = RefCell::new(Vec::new());
+    let show = |line: &str| {
+        let mut held = held.borrow_mut();
+        if held.is_empty() && !line.strip_prefix("after ").is_some_and(|code| code != "0") {
+            print(line);
+        } else {
+            held.push(line.to_owned());
         }
     };
     let mut run = Run::default();
@@ -813,6 +825,9 @@ fn transaction(
         if let Polled::TimedOut(Some(error)) = remote.poll(id, &mut run, done_by, 2, &done, &show) {
             outcome.fail(format!("asking the host failed: {error}"));
         }
+    }
+    for line in held.take() {
+        print(&line);
     }
     settle(remote, &run, reason, written, timeout, outcome);
 }
