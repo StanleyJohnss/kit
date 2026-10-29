@@ -1,9 +1,11 @@
 //! Gitea through `tea api --login selfhost`, for the repository of origin, and the git commands
 //! around it. tea keeps the token; kit never reads or prints it.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
@@ -90,33 +92,96 @@ impl Repo {
             .stderr(Stdio::piped())
             .spawn()
             .context("starting tea")?;
-        if let (Some(body), Some(mut stdin)) = (body, child.stdin.take()) {
-            stdin.write_all(body.to_string().as_bytes()).context("writing to tea")?;
-        }
-        let output = child.wait_with_output().context("running tea")?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Threads write and read the pipes, so a large body or response cannot block the wait.
+        let writer = match (body, child.stdin.take()) {
+            (Some(body), Some(mut stdin)) => {
+                let bytes = body.to_string().into_bytes();
+                Some(thread::spawn(move || stdin.write_all(&bytes)))
+            }
+            _ => None,
+        };
+        let drain = |pipe: Option<Box<dyn Read + Send>>| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                bytes
+            })
+        };
+        let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+        let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+        let deadline = Instant::now() + TEA_TIMEOUT;
+        let exit = loop {
+            if let Some(exit) = child.try_wait().context("running tea")? {
+                break Some(exit);
+            }
+            if Instant::now() >= deadline {
+                // tea is one Go binary with no children, so killing its pid is enough. It stays
+                // in kit's process group, so a Ctrl-C or a kill of the group ends it too.
+                let _ = child.kill();
+                child.wait().context("running tea")?;
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let written = writer.map(|writer| writer.join());
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+        let Some(exit) = exit else {
+            bail!("{method} {endpoint}: tea gave no answer in {}s", TEA_TIMEOUT.as_secs());
+        };
         let status = stderr.lines().find_map(|line| {
             let mut words = line.strip_prefix("HTTP/")?.split_whitespace().skip(1);
             Some((words.next()?.parse::<u16>().ok()?, words.collect::<Vec<_>>().join(" ")))
         });
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = String::from_utf8_lossy(&stdout);
         let value = serde_json::from_str::<Value>(&text);
         match status {
-            Some((code, _)) if output.status.success() && code < 400 => match value {
-                _ if text.trim().is_empty() => Ok(Value::Null),
-                value => value.with_context(|| format!("{method} {endpoint}: not JSON")),
-            },
-            Some((code, reason)) => {
+            Some((code, reason)) if code >= 400 => {
                 let value = value.unwrap_or_default();
                 match value["message"].as_str().filter(|message| !message.is_empty()) {
                     Some(message) => bail!("{method} {endpoint}: {code} {reason}: {message}"),
                     None => bail!("{method} {endpoint}: {code} {reason}"),
                 }
             }
-            None => bail!("tea api {endpoint}: {}", stderr.trim()),
+            Some(_) if exit.success() => {
+                if let Some(Ok(Err(error))) = written {
+                    bail!("{method} {endpoint}: writing the body to tea: {error}");
+                }
+                match value {
+                    _ if text.trim().is_empty() => Ok(Value::Null),
+                    value => value.with_context(|| format!("{method} {endpoint}: not JSON")),
+                }
+            }
+            // tea failed after a good status line, or without one: what it said is the cause.
+            _ => bail!("tea api {method} {endpoint}: {exit}: {}", said(&stderr)),
         }
     }
 }
+
+/// What tea wrote to stderr besides the response line and headers of `-i`.
+fn said(stderr: &str) -> String {
+    let mut headers = false;
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| {
+            if line.starts_with("HTTP/") {
+                headers = true;
+            } else if headers {
+                headers = !line.trim().is_empty();
+            } else {
+                return true;
+            }
+            false
+        })
+        .collect();
+    lines.join("\n").trim().to_owned()
+}
+
+/// The longest one tea call may take: a proxy stall would otherwise block kit for good, past
+/// `kit pr merge --timeout`, which bounds only the waits between calls.
+const TEA_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The trimmed output of a git command in `dir`, or an error with what git said.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -145,9 +210,21 @@ pub fn read_text(file: &Path) -> Result<String> {
     std::fs::read_to_string(file).map_err(|error| usage(format!("{}: {error}", file.display())))
 }
 
+/// The long options of `kit pr update` and `kit issue edit`, global ones included.
+const OPTIONS: &[&str] =
+    &["--base", "--body-file", "--replace", "--tick", "--json", "--project", "--help"];
+
 /// `body` with its one occurrence of `old` replaced by `new`; exit 2 when `old` is empty, missing
 /// or repeated in #`number`.
 pub fn replace_once(body: &str, old: &str, new: &str, number: u64) -> Result<String> {
+    // --replace takes the next two tokens even when they start with -, so a left-out NEW would
+    // silently take the option after it.
+    if let Some(option) = [old, new].into_iter().find(|text| {
+        let name = text.split('=').next().unwrap_or_default();
+        OPTIONS.contains(&name)
+    }) {
+        return Err(usage(format!("--replace takes OLD and NEW, and {option:?} is an option")));
+    }
     match body.matches(old).count() {
         _ if old.is_empty() => Err(usage("--replace: OLD is empty")),
         1 => Ok(body.replacen(old, new, 1)),

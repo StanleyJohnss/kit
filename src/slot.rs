@@ -110,6 +110,11 @@ pub fn test(count: usize, timeout: Duration) -> Result<Slot> {
     acquire("test", capacity, count.min(capacity), timeout)
 }
 
+/// The one `kit replace` slot of this user, held from reading the files to renaming over them.
+pub fn replace(timeout: Duration) -> Result<Slot> {
+    acquire("replace", 1, 1, timeout)
+}
+
 /// The number of slots in `variable`, by default half the cores and at least 2.
 fn capacity(variable: &str) -> Result<usize> {
     let cores = thread::available_parallelism().map_or(2, |cores| cores.get());

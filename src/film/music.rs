@@ -14,9 +14,9 @@ use std::process::Command as Process;
 use anyhow::{Result, bail};
 use serde::Serialize;
 
-use super::video::{program, run, url};
-use crate::Ctx;
+use super::video::{program, run};
 use crate::output::{print_json, usage};
+use crate::{Ctx, tools};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -127,7 +127,9 @@ fn jumps(low: Option<f64>, mix: Option<f64>) -> String {
 /// The file as mono samples at `SR`.
 fn decode(ffmpeg: &Path, path: &Path) -> Result<Vec<f32>> {
     let mut command = Process::new(ffmpeg);
-    command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]).arg(url(path));
+    command
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
+        .arg(tools::ffmpeg_url(path));
     command.args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "-"]);
     let bytes = run(&mut command, None)?.stdout;
     let samples: Vec<f32> =

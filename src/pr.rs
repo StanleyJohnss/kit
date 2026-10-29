@@ -115,6 +115,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             }
             let status = match &pr.merge_commit_sha {
                 Some(sha) if pr.merged => format!("merged {sha}"),
+                _ if pr.merged => "merged".into(),
                 _ if pr.state != "open" => pr.state.clone(),
                 _ if pr.mergeable => "open mergeable".into(),
                 _ => "open not mergeable".into(),
@@ -163,6 +164,11 @@ fn open(ctx: &Ctx, repo: &Repo, body_file: &Path, base: &str, title: Option<Stri
         .map_err(|_| usage("HEAD is detached: check out the task branch"))?;
     if branch == base {
         return Err(usage(format!("{branch} is the base: check out the task branch")));
+    }
+    // The default branch moves only through merges, whatever --base names.
+    let settings = repo.get("repos/{owner}/{repo}")?;
+    if settings["default_branch"].as_str() == Some(branch.as_str()) {
+        return Err(usage(format!("{branch} is the default branch: check out the task branch")));
     }
     let remote_base = fetch(root, base)?;
     let subjects =
