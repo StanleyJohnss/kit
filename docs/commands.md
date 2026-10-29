@@ -18,8 +18,10 @@ come from the transcript study described there.
   - `[page]`: how the browser commands open the project's pages. `consent` is the cookie
     consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
     stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
-    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item;
+    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `pages`
+    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
   - `[shot]`: defaults and presets of `kit shot`;
+  - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
   - `[test.NAME]`: the stages of `kit test`.
 - Commands that start a browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
@@ -569,18 +571,58 @@ request short and it times out, kit names what the attempt before it saw. `--jso
 
 ## kit site check — site checks
 
-Walks the pages from the sitemap or from `kit.toml`. For each page it checks:
+`kit site check TARGET [--timeout 30]` opens every page of a site at 1440, 390 and 360 and
+checks it the way `~/dev/appdock/tests/smoke.spec.ts` does. TARGET is a site such as
+`localhost:4321` or `https://example.com`. The pages are, in order:
 
-- a 200 response;
-- no `pageerror` and no console errors;
-- no horizontal scroll at 360 and 390;
+- `pages` in `[page]` of `kit.toml`, paths on TARGET;
+- the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
+  with their production host replaced by TARGET's;
+- TARGET alone, with a note on stderr.
+
+Each page opens as in `kit probe` (a fresh browser context, cookie consent from `[page]`,
+network idle, fonts, a fresh start when the dev server reloads the page). The problems, one
+line each, after the page's path:
+
+```
+/ dash: span "…tickets during April–September 2025 than…"
+/customers/ dash: span "…e: 2 days, July 2025–June 2026, versus 1…"
+/integrations/ duplicate: p.int-text "Route AppDock app requests for approval." 2 times
+/ forbidden "beta": p "This is a beta release of the dashboard …"
+/ anchor: a "Pricing" -> #pricing: no such element
+/ 360 overflow 28px: div +28
+/ console error: analytics failed to load
+/gone.html status 404
+/about.html no problems
+kit: problems on 4 of 22 pages
+```
+
+- `status N`: a response other than 200;
+- `page error` and `console error`: what Playwright's `pageerror` and `console` events give,
+  except the failed load of a page whose status is already reported;
+- overflow at any of the three widths, the line of `kit probe` after the width;
+- `dash`: an em or en dash in visible text;
+- `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
+  case, such as `forbidden = ["бета", "демо", "макет"]`;
+- `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
+  page shows more than once;
+- `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
+  has, by `id` or `name` (`#top` is fine), as on a one-page site whose section was renamed;
+- `did not load`: the page did not open within `--timeout`; its other widths are skipped.
+
+The text checks read visible text, as `kit probe` does: text inside `[role=img]` mockups,
+`[inert]` and `aria-hidden` boxes and hidden text are left out. Each problem prints once per
+page, 20 at most, and a page without problems prints `no problems`. Warnings (a busy network,
+fonts still loading) print as `warning:` lines and leave the exit code alone. Problems on any
+page exit 1. `--json` prints an array with one object per page: `url`, `status`, `problems`
+and `warnings`. `--timeout` bounds the browser slot, each sitemap and each page load.
+
+Next:
+
 - accessibility by axe WCAG 2.2 AA, without the `[role=img]` mockups and sandboxed frames, as
-  in `~/dev/appdock/scripts/axe.mjs`. axe-core is embedded in the binary and runs in the page;
-- texts: dashes, forbidden words from `kit.toml` («бета», «демо», «макет»), identical blocks on
-  a page, the header links of a one-page site.
-
-`--live URL` also checks noindex and robots, the sitemap, OG images, TLS and redirects. The
-model tests are `~/dev/appdock/tests/{smoke,a11y}.spec.ts`.
+  in `~/dev/appdock/scripts/axe.mjs` and `tests/a11y.spec.ts`; axe-core embedded in the binary
+  and run in the page;
+- `--live URL`: noindex and robots, the sitemap, OG images, TLS and redirects.
 
 ## kit test — test selection
 
