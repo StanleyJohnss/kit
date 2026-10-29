@@ -261,16 +261,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 signal: &caught,
                 margin: MARGIN,
             };
-            let outcome = deploy(&remote, &project.root, uncommitted, timeout, &say)?;
+            let deployed = deploy(&remote, &project.root, uncommitted, timeout, &say);
+            let outcome = deployed.inspect_err(|error| record(&log, &format!("{error:#}")))?;
             if ctx.json {
                 print(&outcome)?;
             }
             let live = summary(&outcome);
             match (outcome.interrupted, &outcome.failure, &outcome.error) {
                 (Some(signal), _, error) => interrupted(signal, &live, error.as_deref(), &log),
-                (None, None, None) => Ok(()),
-                (None, _, Some(error)) => bail!("{live}, but {error}; log in {}", log.display()),
-                (None, Some(_), None) => bail!("{live}, log in {}", log.display()),
+                (None, None, None) => {
+                    record(&log, &live);
+                    Ok(())
+                }
+                (None, _, Some(error)) => failed(&log, format!("{live}, but {error}")),
+                (None, Some(_), None) => failed(&log, live),
             }
         }
         Some(Command::Rollback { release }) => {
@@ -283,7 +287,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 signal: &caught,
                 margin: MARGIN,
             };
-            let outcome = rollback(&remote, release.as_deref(), timeout, &say)?;
+            let rolled = rollback(&remote, release.as_deref(), timeout, &say);
+            let outcome = rolled.inspect_err(|error| record(&log, &format!("{error:#}")))?;
             if ctx.json {
                 print(&serde_json::json!({
                     "release": outcome.release, "previous": outcome.previous,
@@ -303,13 +308,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     let line = format!("interrupted by {signal}; {live}");
                     interrupted(signal, &line, error.as_deref(), &log)
                 }
-                (None, None, None) => Ok(()),
+                (None, None, None) => {
+                    record(&log, &live);
+                    Ok(())
+                }
                 (None, Some(failure), error) => {
                     let but =
                         error.as_ref().map_or(String::new(), |error| format!(", but {error}"));
-                    bail!("rollback to {} failed: {failure}; {live}{but}", outcome.release)
+                    let release = &outcome.release;
+                    failed(&log, format!("rollback to {release} failed: {failure}; {live}{but}"))
                 }
-                (None, None, Some(error)) => bail!("{live}, but {error}"),
+                (None, None, Some(error)) => failed(&log, format!("{live}, but {error}")),
             }
         }
         Some(Command::Unlock) => {
@@ -389,9 +398,23 @@ fn unsettled(outcome: &Outcome, what: &str) -> String {
     }
 }
 
+/// Appends kit's last line to the log, which outlives a terminal that closed.
+fn record(log: &Path, line: &str) {
+    if let Ok(mut file) = File::options().append(true).create(true).open(log) {
+        let _ = writeln!(file, "{HEADER}outcome\n{line}");
+    }
+}
+
+/// Records how a deploy or rollback failed and returns it as the error.
+fn failed(log: &Path, line: String) -> Result<()> {
+    record(log, &line);
+    bail!("{line}; log in {}", log.display())
+}
+
 /// Prints how an interrupted deploy or rollback ended and exits with 128 + the signal.
 fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -> ! {
     let but = error.map_or(String::new(), |error| format!(", but {error}"));
+    record(log, &format!("{line}{but}"));
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(io::stderr(), "kit: {line}{but}; log in {}", log.display());
     std::process::exit(128 + signal.0);

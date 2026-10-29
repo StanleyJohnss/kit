@@ -233,12 +233,16 @@ fn exists(target: i32) -> bool {
 
 /// The last of SIGINT, SIGTERM and SIGHUP kit caught, or 0.
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
-/// How many of them kit caught.
+/// How many of them kit caught; a SIGHUP right after a SIGHUP counts once, since a closing
+/// terminal sends two (the shell's to its jobs, then the kernel's), and a hangup is no one
+/// asking twice.
 static COUNT: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn caught(signal: libc::c_int) {
-    CAUGHT.store(signal, Ordering::SeqCst);
-    COUNT.fetch_add(1, Ordering::SeqCst);
+    let last = CAUGHT.swap(signal, Ordering::SeqCst);
+    if signal != libc::SIGHUP || last != libc::SIGHUP {
+        COUNT.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Catches SIGINT, SIGTERM and SIGHUP for the rest of the run, for a command that has to stop

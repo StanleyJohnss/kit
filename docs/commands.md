@@ -2229,9 +2229,10 @@ removed old release 20261027T110312Z-0c9a7e1
      does an `abort` kit could not write: the host switches back when its wait for the verdict
      runs out. kit says so, names `deploy list` and prints `"settled": false` in `--json`.
 
-   kit then prints the outcome, with `--json` too, and exits with 128 + the signal (130, 143,
-   129). A signal kit ignored at start, such as SIGINT in a script's background job, stays
-   ignored.
+   A SIGHUP right after a SIGHUP is no second signal: a closing terminal sends two. kit then
+   prints the outcome, with `--json` too, writes its last line to the log as well, and exits
+   with 128 + the signal (130, 143, 129). A signal kit ignored at start, such as SIGINT in a
+   script's background job, stays ignored.
 
 ```
 $ kit deploy        # SIGTERM during the health check; exit 143
@@ -2270,10 +2271,10 @@ needs:
 `--timeout`, up to 86400 seconds (a day), bounds `after`, the health check and, with 60
 seconds more, the host's wait for the verdict; the build runs to the end, the upload has no
 limit besides ssh's keepalives, a poll of the state ends after 70 seconds, and every other
-call after 60. The build's output and the host's stderr, the transaction's output with
-`after`'s among it, go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log` (`-rollback.log`) in kit's
-output directory, named in local time with `-2`, `-3` added for a second run in the same
-second, and an error quotes its last line. `--json` prints `release`, `bytes`,
+call after 60. The build's output, the host's stderr, the transaction's output with `after`'s
+among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
+(`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
+second run in the same second, and an error quotes its last line. `--json` prints `release`, `bytes`,
 `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
 `rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`,
 `interrupted` (the signal's name, or null), `settled` (false when kit left the transaction to
