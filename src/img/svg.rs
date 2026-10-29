@@ -82,9 +82,15 @@ fn lazy_fonts() -> usvg::FontResolver<'static> {
     }
 }
 
-/// Draws `text` on one line of `size` px type, `width` px wide: what does not fit is cut off.
-/// Returns `None` when the machine has no font for it.
-pub fn label(text: &str, width: u32, size: u32, [r, g, b]: [u8; 3]) -> Result<Option<RgbaImage>> {
+/// Draws the lines of a label, each on one line of `size` px type, `width` px wide. When a line
+/// does not fit, every line is set smaller, to one size and down to half, and what still does
+/// not fit is cut off. Returns `None` when the machine has no font for them.
+pub fn label(
+    lines: &[&str],
+    width: u32,
+    size: u32,
+    [r, g, b]: [u8; 3],
+) -> Result<Option<Vec<RgbaImage>>> {
     // The label asks for sans-serif, and usvg falls back to serif.
     let fonts = system_fonts();
     let families = [fontdb::Family::SansSerif, fontdb::Family::Serif];
@@ -93,24 +99,40 @@ pub fn label(text: &str, width: u32, size: u32, [r, g, b]: [u8; 3]) -> Result<Op
     }
     // XML has no place for control characters, U+FFFE and U+FFFF.
     let allowed = |c: &char| !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}');
-    let text = text.chars().filter(allowed).fold(String::new(), |mut text, c| {
-        match c {
-            '&' => text.push_str("&amp;"),
-            '<' => text.push_str("&lt;"),
-            '>' => text.push_str("&gt;"),
-            c => text.push(c),
-        }
-        text
-    });
+    let escape = |line: &str| {
+        line.chars().filter(allowed).fold(String::new(), |mut text, c| {
+            match c {
+                '&' => text.push_str("&amp;"),
+                '<' => text.push_str("&lt;"),
+                '>' => text.push_str("&gt;"),
+                c => text.push(c),
+            }
+            text
+        })
+    };
     // A line is 1.25 of the type size, which leaves room for descenders.
     let height = size * 5 / 4;
-    let svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\">\
-         <text x=\"0\" y=\"{size}\" xml:space=\"preserve\" font-family=\"sans-serif\" \
-         font-size=\"{size}\" fill=\"rgb({r},{g},{b})\">{text}</text></svg>"
-    );
+    let svg = |text: &str, type_size: f32| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\">\
+             <text x=\"0\" y=\"{size}\" xml:space=\"preserve\" font-family=\"sans-serif\" \
+             font-size=\"{type_size}\" fill=\"rgb({r},{g},{b})\">{text}</text></svg>"
+        )
+    };
     let options = usvg::Options { fontdb: fonts, ..Default::default() };
-    Ok(Some(render(&usvg::Tree::from_str(&svg, &options)?, width, height)?))
+    let texts: Vec<String> = lines.iter().map(|line| escape(line)).collect();
+    let tree = |text: &str, type_size: f32| usvg::Tree::from_str(&svg(text, type_size), &options);
+    let mut trees =
+        texts.iter().map(|text| tree(text, size as f32)).collect::<Result<Vec<_>, _>>()?;
+    // The widest line sets the size of all, down to half, before what is left is cut.
+    let right = trees.iter().map(|tree| tree.root().bounding_box().right()).fold(0.0, f32::max);
+    if right > width as f32 {
+        let fit = (size as f32 * width as f32 / right).floor();
+        let smaller = fit.max((size as f32 / 2.0).ceil());
+        trees = texts.iter().map(|text| tree(text, smaller)).collect::<Result<Vec<_>, _>>()?;
+    }
+    let images = trees.iter().map(|tree| render(tree, width, height)).collect::<Result<_>>()?;
+    Ok(Some(images))
 }
 
 fn render(tree: &usvg::Tree, width: u32, height: u32) -> Result<RgbaImage> {
