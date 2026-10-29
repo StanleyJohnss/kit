@@ -22,6 +22,9 @@ const POLL: Duration = Duration::from_millis(200);
 /// The longest a single HTTP request or connection attempt may take.
 const ATTEMPT: Duration = Duration::from_secs(5);
 
+/// What a request that timed out saw.
+const NO_ANSWER: &str = "no answer in time";
+
 #[derive(clap::Args)]
 #[command(group(ArgGroup::new("target").required(true).args(["url", "port", "file", "pid"])))]
 pub struct Args {
@@ -69,12 +72,24 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let target = Target::new(args)?;
     let start = Instant::now();
     let deadline = start + timeout;
+    let mut before = None;
     let (ready, last) = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match target.check(left) {
             Ok(ready) => break (true, ready),
-            Err(seen) if Instant::now() >= deadline => break (false, seen),
-            Err(_) => thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now()))),
+            Err(seen) if Instant::now() >= deadline => {
+                // The deadline cuts the last request short, so its timeout hides what the
+                // attempt before it saw.
+                let last = match before {
+                    Some(before) if seen == NO_ANSWER => before,
+                    _ => seen,
+                };
+                break (false, last);
+            }
+            Err(seen) => {
+                before = Some(seen);
+                thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+            }
         }
     };
     let outcome =
@@ -135,7 +150,7 @@ impl Target {
         match self {
             Target::Url { url, status, client } => {
                 let response = client.get(url).timeout(attempt).send().map_err(|error| {
-                    if error.is_timeout() { "no answer in time".into() } else { root(&error) }
+                    if error.is_timeout() { NO_ANSWER.into() } else { root(&error) }
                 })?;
                 let answered = format!("answered {}", response.status());
                 if response.status() == *status { Ok(answered) } else { Err(answered) }

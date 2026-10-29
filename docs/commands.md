@@ -471,9 +471,10 @@ kit: runtime/dev.log: gave up after 5s: no "ready in" in 2 KB
 ```
 
 On timeout it exits with 1 and names the last thing it saw: the status that came back, the
-connection error, a missing file or a process still running. `--json` prints `target`, `ready`,
-`seconds` and `last` in both cases. `--status` without `--url` and `--contains` without
-`--file` exit with 2.
+connection error, a missing file or a process still running. When the deadline cuts the last
+request short and it times out, kit names what the attempt before it saw. `--json` prints
+`target`, `ready`, `seconds` and `last` in both cases. `--status` without `--url` and
+`--contains` without `--file` exit with 2.
 
 ## kit site check — site checks
 
