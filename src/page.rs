@@ -473,7 +473,7 @@ pub async fn open<T>(
     let document = watch.document.lock().unwrap().0.clone();
     if document.as_ref() != Some(tree.frame.loader_id.inner()) {
         return Err(Stop::Reloaded(match value {
-            Err(Stop::Failed(error)) => Some(error),
+            Err(Stop::Failed(error) | Stop::Reloaded(Some(error))) => Some(error),
             _ => None,
         }));
     }
@@ -689,21 +689,45 @@ pub async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Res
 
 /// Evaluates an expression in the page's current document and returns its value.
 pub async fn evaluate<T: DeserializeOwned>(page: &Page, expression: String) -> Result<T, Stop> {
+    evaluate_reached(page, expression).await.map_err(|(stop, _)| stop)
+}
+
+/// `evaluate`, whose error also says whether the script may have run: false when the message
+/// never left kit or Chromium had no context to run it in, true when, for one, the page
+/// navigated while it ran.
+pub async fn evaluate_reached<T: DeserializeOwned>(
+    page: &Page,
+    expression: String,
+) -> Result<T, (Stop, bool)> {
     let params = EvaluateParams::builder()
         .expression(expression)
         .await_promise(true)
         .return_by_value(true)
         .build()
-        .map_err(|error| Stop::Failed(anyhow!(error)))?;
-    let reply = page.execute(params).await?.result;
+        .map_err(|error| (Stop::Failed(anyhow!(error)), false))?;
+    let reply = match page.execute(params).await {
+        Ok(reply) => reply.result,
+        Err(error) => {
+            let unsent = match &error {
+                CdpError::ChannelSendError(_) => true,
+                CdpError::Chrome(error) => {
+                    ["Cannot find context", "Cannot find default execution context"]
+                        .iter()
+                        .any(|sign| error.message.contains(sign))
+                }
+                _ => false,
+            };
+            return Err((error.into(), !unsent));
+        }
+    };
     // The page's own exception, whatever its text; a reload shows in the document instead.
     if let Some(exception) = reply.exception_details {
         let text = exception_text(&exception.exception, &exception.text);
-        return Err(Stop::Failed(anyhow!("script failed: {text}")));
+        return Err((Stop::Failed(anyhow!("script failed: {text}")), true));
     }
     let value = reply.result.value.unwrap_or(serde_json::Value::Null);
     serde_json::from_value(value)
-        .map_err(|error| Stop::Failed(anyhow!("unexpected script result: {error}")))
+        .map_err(|error| (Stop::Failed(anyhow!("unexpected script result: {error}")), true))
 }
 
 /// Page errors and console errors, as Playwright's `pageerror` and `console` events give them.

@@ -602,11 +602,33 @@ struct Run<'a> {
     captures: RefCell<Vec<(usize, PathBuf)>>,
     /// Whether the step that runs changed the page yet.
     acted: Cell<bool>,
-    /// The step that runs, or the open whose `on-open` runs, for a navigation kit cannot follow.
-    at: RefCell<String>,
-    /// The last navigation of the stage, `the page navigated to URL during step N (...)`, which
-    /// the failures after it name.
+    /// The last navigation kit followed in the stage, `the page navigated to URL during step N
+    /// (...)`, which the failures after it name.
     navigated: RefCell<Option<String>>,
+}
+
+/// How many navigations in a row kit follows during one step or wait before it gives up.
+const NAVIGATIONS: usize = 5;
+
+/// A navigation kit could not follow and when it came, such as `during on-open after step 4
+/// (click "a")`. The view's line adds the URL.
+#[derive(Debug)]
+struct Unfollowed(String);
+
+impl std::fmt::Display for Unfollowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the page navigated {}", self.0)
+    }
+}
+
+impl std::error::Error for Unfollowed {}
+
+/// A navigation that cut `stop` short and that kit cannot follow, with when it came.
+fn unfollowed(stop: Stop, when: impl FnOnce() -> String) -> Stop {
+    match stop {
+        Stop::Reloaded(None) => Stop::Reloaded(Some(Unfollowed(when()).into())),
+        stop => stop,
+    }
 }
 
 /// Runs the steps once per view and lists the captures, checks and values. A failed step stops
@@ -621,12 +643,9 @@ pub async fn run(
     let schemes: HashSet<bool> = plan.views.iter().map(|view| view.dark).collect();
     // Without a file name in --out every path is in the output directory.
     let dir = plan.paths.first().and_then(|path| path.parent()).unwrap_or(Path::new("."));
-    if let Err(error) = check_selectors(browser, plan, steps).await {
-        return (Vec::new(), Some(error));
-    }
     let out = RefCell::new(Vec::new());
     let mut failures = Vec::new();
-    for &view in &plan.views {
+    for (index, &view) in plan.views.iter().enumerate() {
         let mut suffix = String::new();
         if widths.len() > 1 {
             suffix.push_str(&format!("-{}", view.width));
@@ -646,10 +665,12 @@ pub async fn run(
             out: &out,
             captures: RefCell::new(Vec::new()),
             acted: Cell::new(false),
-            at: RefCell::new(String::new()),
             navigated: RefCell::new(None),
         };
-        let errors = run_view(browser, &run).await;
+        let errors = match run_view(browser, &run, index == 0).await {
+            Ok(errors) => errors,
+            Err(invalid) => return (Vec::new(), Some(invalid)),
+        };
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
     let failure = match failures.len() {
@@ -660,11 +681,10 @@ pub async fn run(
     (out.into_inner(), failure)
 }
 
-/// Fails, exiting with 2, on the first selector the browser cannot parse, in a blank tab before
-/// any step runs.
-async fn check_selectors(browser: &Browser, plan: &Plan, steps: &Steps) -> Result<()> {
+/// The error, exiting with 2, of the first selector the browser cannot parse.
+async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Error>, Stop> {
     if steps.selectors.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let list = serde_json::to_string(&steps.selectors).unwrap_or_default();
     let script = format!(
@@ -679,30 +699,37 @@ async fn check_selectors(browser: &Browser, plan: &Plan, steps: &Steps) -> Resul
   return '';
 }})()"
     );
-    let tab = browser.page(plan.views[0], &plan.load.setup).await?;
-    let invalid = evaluate::<String>(&tab.page, script).await;
-    tab.close(browser).await;
-    match invalid {
-        Ok(invalid) if invalid.is_empty() => Ok(()),
-        Ok(invalid) => Err(usage(invalid)),
-        Err(Stop::Failed(error)) => Err(error),
-        Err(Stop::Reloaded(_)) => Err(anyhow!("the blank page for the selector check navigated")),
-    }
+    let invalid: String = evaluate(page, script).await?;
+    Ok((!invalid.is_empty()).then(|| usage(invalid)))
 }
 
 /// Runs every stage in one tab and returns the failed steps, followed by the reload or other
 /// error that stopped the view; the page's errors and the load's warnings follow its lines,
-/// once each. A reload starts the view over in a fresh tab, which takes the place of the lines
-/// and failures already listed and deletes the captures' files.
-async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
+/// once each. A navigation kit cannot follow starts the view over in a fresh tab, which takes
+/// the place of the lines and failures already listed and deletes the captures' files. With
+/// `check` the selectors are checked first, in the fresh tab, and a bad one is the error.
+async fn run_view(
+    browser: &Browser,
+    run: &Run<'_>,
+    check: bool,
+) -> Result<Vec<anyhow::Error>, anyhow::Error> {
     let start = run.out.borrow().len();
     let timeout = run.plan.load.timeout;
     let deadline = Instant::now() + timeout * run.steps.stages.len() as u32;
     let failures = RefCell::new(Vec::new());
     let notes = RefCell::new(Vec::new());
+    let (checked, invalid) = (Cell::new(!check), RefCell::new(None));
     let setup = &run.plan.load.setup;
     let view = run.view.get();
     let result = page::retry(browser, view, setup, deadline, async |tab| {
+        // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
+        if !checked.get() {
+            if let Some(error) = check_selectors(&tab.page, run.steps).await? {
+                invalid.replace(Some(error));
+                return Ok(());
+            }
+            checked.set(true);
+        }
         run.view.set(view);
         run.forget(start);
         failures.borrow_mut().clear();
@@ -716,7 +743,15 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
                 setup: setup.clone(),
             };
             let first = run.out.borrow().len();
-            let work = async |page: &Page, watch: &Watch| run.stage(page, watch, stage).await;
+            // Whether the stage's steps ended, and the failure of the step that ended them.
+            let ended = RefCell::new(None);
+            let work = async |page: &Page, watch: &Watch| {
+                let result = run.stage(page, watch, stage).await;
+                if let Ok(value) = &result {
+                    ended.replace(Some(value.as_ref().err().map(|error| format!("{error:#}"))));
+                }
+                result
+            };
             match page::open(tab, &load, Instant::now() + timeout, &work).await {
                 Ok(visit) => {
                     notes.borrow_mut().extend(visit.warnings.into_iter().chain(visit.errors));
@@ -725,15 +760,25 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
                 Err(Stop::Failed(error)) => {
                     failures.borrow_mut().push(error.context(stage.label.clone()))
                 }
+                // A stage that a failed step ended is over, and a navigation after it changes
+                // nothing.
+                Err(Stop::Reloaded(None)) if matches!(*ended.borrow(), Some(Some(_))) => {
+                    let failure = ended.take().flatten().unwrap_or_default();
+                    failures.borrow_mut().push(anyhow!(failure));
+                }
                 // The stage's captures after the change show another document.
                 Err(Stop::Reloaded(cause)) => {
                     run.forget(first);
+                    let url = tab.page.url().await.ok().flatten().unwrap_or_default();
                     let cause = match cause {
-                        Some(cause) => cause,
-                        None => {
-                            let url = tab.page.url().await.ok().flatten().unwrap_or_default();
-                            anyhow!("the page navigated to {url} during {}", run.at.borrow())
+                        Some(cause) => match cause.downcast_ref::<Unfollowed>() {
+                            Some(Unfollowed(when)) => anyhow!("the page navigated to {url} {when}"),
+                            None => cause,
+                        },
+                        None if ended.borrow().is_some() => {
+                            anyhow!("the page navigated to {url} after the stage's steps ended")
                         }
+                        None => anyhow!("the page navigated to {url} while it loaded"),
                     };
                     return Err(Stop::Reloaded(Some(cause.context(stage.label.clone()))));
                 }
@@ -742,6 +787,9 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
         Ok(())
     })
     .await;
+    if let Some(invalid) = invalid.into_inner() {
+        return Err(invalid);
+    }
     let mut seen = HashSet::new();
     for note in notes.into_inner() {
         if seen.insert(note.clone()) {
@@ -750,7 +798,7 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
     }
     let mut failures = failures.into_inner();
     failures.extend(result.err());
-    failures
+    Ok(failures)
 }
 
 impl Run<'_> {
@@ -784,12 +832,21 @@ impl Run<'_> {
         self.out.borrow_mut().push(Entry::Line(line));
     }
 
+    /// The text of a failure, followed by the last navigation kit followed in the stage.
+    fn noted(&self, text: String) -> String {
+        match &*self.navigated.borrow() {
+            Some(navigated) => format!("{text} (after {navigated})"),
+            None => text,
+        }
+    }
+
     /// Runs `on-open` and the stage's steps, following every navigation of the page. A failed
     /// step is the value, so that the page's warnings still reach the output.
     async fn stage(&self, page: &Page, watch: &Watch, stage: &Stage) -> Result<Result<()>, Stop> {
-        self.at.replace(stage.label.clone());
         self.navigated.take();
-        if let Err(error) = self.on_open(page, &stage.label).await? {
+        let on_open = self.on_open(page, &stage.label).await;
+        let when = || format!("during on-open after {}", stage.label);
+        if let Err(error) = on_open.map_err(|stop| unfollowed(stop, when))? {
             return Ok(Err(error));
         }
         // The step after which on-open runs again for a navigation.
@@ -798,34 +855,8 @@ impl Run<'_> {
             if let Err(error) = self.follow(page, watch, after).await? {
                 return Ok(Err(error));
             }
-            self.at.replace(step.label.clone());
-            let mut result = self.act(page, watch, step).await;
-            if let Err(Stop::Reloaded(None)) = result {
-                // The step's document went away. The new document's events may come after the
-                // error.
-                let until = Instant::now() + Duration::from_secs(1);
-                while watch.pending().is_none() && Instant::now() < until {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                // A step that acted owns the navigation and is done; one cut short before it
-                // acted runs again on the new page.
-                let done = self.acted.get();
-                result = match self.follow(page, watch, &step.label).await? {
-                    Err(error) => return Ok(Err(error)),
-                    Ok(false) => Err(Stop::Reloaded(None)),
-                    Ok(true) if done => Ok(()),
-                    Ok(true) => self.act(page, watch, step).await,
-                };
-            }
-            match result {
-                Err(Stop::Failed(error)) => {
-                    let error = match self.navigated.borrow().clone() {
-                        Some(navigated) => error.context(format!("after {navigated}")),
-                        None => error,
-                    };
-                    return Ok(Err(error.context(step.label.clone())));
-                }
-                result => result?,
+            if let Err(error) = self.step(page, watch, step).await? {
+                return Ok(Err(anyhow!(self.noted(format!("{error:#}")))));
             }
             after = &step.label;
             if !step.action.acts() {
@@ -839,7 +870,10 @@ impl Run<'_> {
             // A move within the document brings no page to wait for, and on-open runs now.
             if matches!(step.action, Action::Navigate(_)) {
                 let result = match self.follow(page, watch, after).await? {
-                    Ok(false) => self.on_open(page, after).await?,
+                    Ok(urls) if urls.is_empty() => {
+                        let when = || format!("during on-open after {after}");
+                        self.on_open(page, after).await.map_err(|stop| unfollowed(stop, when))?
+                    }
                     result => result.map(drop),
                 };
                 if let Err(error) = result {
@@ -853,32 +887,106 @@ impl Run<'_> {
         Ok(Ok(()))
     }
 
+    /// Runs a step and follows the navigations that cut it short: a step that acted owns the
+    /// navigation and is done, and one cut short before it acted runs again on the new page, up
+    /// to `NAVIGATIONS` times. A failed step is the value, named after the step.
+    async fn step(&self, page: &Page, watch: &Watch, step: &Step) -> Result<Result<()>, Stop> {
+        let mut urls = Vec::new();
+        loop {
+            match self.act(page, watch, step).await {
+                Ok(()) => return Ok(Ok(())),
+                Err(Stop::Failed(error)) => return Ok(Err(error.context(step.label.clone()))),
+                Err(Stop::Reloaded(None)) => {}
+                Err(stop) => return Err(stop),
+            }
+            // The step's document went away. The new document's events may come after the error.
+            let until = Instant::now() + Duration::from_secs(1);
+            while watch.pending().is_none() && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let acted = self.acted.get();
+            match self.follow(page, watch, &step.label).await? {
+                Err(error) => return Ok(Err(error)),
+                Ok(followed) if followed.is_empty() => {
+                    let when = || format!("during {}", step.label);
+                    return Err(unfollowed(Stop::Reloaded(None), when));
+                }
+                Ok(followed) => urls.extend(followed),
+            }
+            if acted {
+                return Ok(Ok(()));
+            }
+            if urls.len() >= NAVIGATIONS {
+                let error = anyhow!(
+                    "the page navigated {} times before the step could act: {}",
+                    urls.len(),
+                    urls.join(", ")
+                );
+                return Ok(Err(error.context(step.label.clone())));
+            }
+        }
+    }
+
     /// Runs `on-open` after the open or the step `after`; its failure is the value.
     async fn on_open(&self, page: &Page, after: &str) -> Result<Result<()>, Stop> {
         let Some(script) = &self.steps.on_open else { return Ok(Ok(())) };
-        match self.js(page, script).await {
+        match self.js(page, script).await.map_err(|(stop, _)| stop) {
             Err(Stop::Failed(error)) => Ok(Err(error.context(format!("on-open after {after}")))),
             result => result.map(|_| Ok(())),
         }
     }
 
-    /// Follows a navigation that started since the step `after`: kit waits until the page is
-    /// ready as after an open, notes the navigation for the failures after it and runs
-    /// `on-open`. Returns whether a page came.
-    async fn follow(&self, page: &Page, watch: &Watch, after: &str) -> Result<Result<bool>, Stop> {
-        if watch.pending().is_none() {
-            return Ok(Ok(false));
-        }
-        match watch.follow(page, Instant::now() + self.plan.load.timeout).await {
-            Ok(true) => {
-                let url: String = evaluate(page, "location.href".into()).await?;
-                self.navigated.replace(Some(format!("the page navigated to {url} during {after}")));
+    /// Follows the navigations that started since the step `after`, one after another: kit
+    /// waits until each page is ready as after an open, notes it for the failures after it and
+    /// runs `on-open`. A page that navigates again while kit waits for it is followed too, up to
+    /// `NAVIGATIONS` pages in a row. Returns the URLs of the pages that came.
+    async fn follow(
+        &self,
+        page: &Page,
+        watch: &Watch,
+        after: &str,
+    ) -> Result<Result<Vec<String>>, Stop> {
+        let (mut urls, mut navigations) = (Vec::new(), 0);
+        while watch.pending().is_some() {
+            navigations += 1;
+            if navigations > NAVIGATIONS {
+                let error = anyhow!(
+                    "the page navigated {} times in a row: {}",
+                    navigations - 1,
+                    urls.join(", ")
+                );
+                return Ok(Err(error.context(after.to_owned())));
             }
-            Ok(false) => return Ok(Ok(false)),
-            Err(Stop::Failed(error)) => return Ok(Err(error.context(after.to_owned()))),
-            Err(stop) => return Err(stop),
+            match watch.follow(page, Instant::now() + self.plan.load.timeout).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(Stop::Failed(error)) => return Ok(Err(error.context(after.to_owned()))),
+                // Another navigation replaced the page while kit waited for it.
+                Err(Stop::Reloaded(None)) => {
+                    let until = Instant::now() + Duration::from_secs(1);
+                    while watch.pending().is_none() && Instant::now() < until {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    if watch.pending().is_none() {
+                        let when = || format!("while kit waited for the page after {after}");
+                        return Err(unfollowed(Stop::Reloaded(None), when));
+                    }
+                    continue;
+                }
+                Err(stop) => return Err(stop),
+            }
+            let url = page.url().await.ok().flatten().unwrap_or_default();
+            self.navigated.replace(Some(format!("the page navigated to {url} during {after}")));
+            urls.push(url);
+            // A navigation that cuts on-open short cannot be followed: on-open would run twice.
+            let when = || format!("during on-open after {after}");
+            if let Err(error) =
+                self.on_open(page, after).await.map_err(|stop| unfollowed(stop, when))?
+            {
+                return Ok(Err(error));
+            }
         }
-        Ok(self.on_open(page, after).await?.map(|()| true))
+        Ok(Ok(urls))
     }
 
     /// Runs the step. `acted` says whether it changed the page yet.
@@ -899,7 +1007,12 @@ impl Run<'_> {
             Action::Pause(pause) => tokio::time::sleep(*pause).await,
             Action::Visible(css) => page::wait_visible(page, css, deadline).await?,
             Action::Js(body) => {
-                if let Some(value) = self.js(page, body).await? {
+                // A script that never reached the page did not act.
+                let value = self.js(page, body).await.map_err(|(stop, reached)| {
+                    self.acted.set(reached);
+                    stop
+                })?;
+                if let Some(value) = value {
                     self.line("value", Some(step), value);
                 }
             }
@@ -989,8 +1102,9 @@ impl Run<'_> {
     }
 
     /// Runs a script as the body of an async function of `kit`: the scheme, width and height.
-    /// Returns what the function returned as JSON, unless it returned undefined.
-    async fn js(&self, page: &Page, body: &str) -> Result<Option<String>, Stop> {
+    /// Returns what the function returned as JSON, unless it returned undefined; an error says
+    /// whether the script reached the page.
+    async fn js(&self, page: &Page, body: &str) -> Result<Option<String>, (Stop, bool)> {
         let view = self.view.get();
         let scheme = if view.dark { "dark" } else { "light" };
         let kit =
@@ -1001,7 +1115,7 @@ impl Run<'_> {
   try {{ return JSON.stringify(value) ?? String(value); }} catch {{ return String(value); }}
 }})"
         );
-        evaluate(page, script).await
+        page::evaluate_reached(page, script).await
     }
 
     /// Takes a capture the way kit shot does and lists it, followed by its strips.
@@ -1205,8 +1319,8 @@ async fn navigate(page: &Page, watch: &Watch, offset: i64, deadline: Instant) ->
 /// Runs `action` on the target's element, retrying every 100 ms until it returns a value or
 /// the deadline passes. With `watch` it stops once a navigation starts, so the step does not
 /// act on the next page. `fires` marks an action that fires the step's event: it is set while
-/// each run of the action is under way and stays set once one returns a value or is cut short,
-/// so that the step never fires the event twice.
+/// each run of the action is under way and stays set once one returns a value or is cut short
+/// after it reached the page, so that the step never fires the event twice.
 async fn find<T: DeserializeOwned>(
     page: &Page,
     watch: Option<&Watch>,
@@ -1231,7 +1345,13 @@ async fn find<T: DeserializeOwned>(
         }
         fires.inspect(|acted| acted.set(true));
         let (exists, value, why) =
-            evaluate::<(bool, Option<T>, Option<String>)>(page, script.clone()).await?;
+            page::evaluate_reached::<(bool, Option<T>, Option<String>)>(page, script.clone())
+                .await
+                .map_err(|(stop, reached)| {
+                    // A script that never reached the page fired nothing.
+                    fires.inspect(|acted| acted.set(reached));
+                    stop
+                })?;
         if let Some(value) = value {
             return Ok(value);
         }
