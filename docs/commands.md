@@ -18,7 +18,8 @@ come from the transcript study described there.
   - `[page]`: how the browser commands open the project's pages. `consent` is the cookie
     consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
     stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
-    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `pages`
+    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `hide`
+    is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
     lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
@@ -62,6 +63,31 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
+- `--all` with `--selector` captures every match with a size, one file each (agents iterated
+  over the `[role=img]` mockups); a match with no size is skipped.
+- `--clip X,Y,W,H` captures a box of the page in CSS pixels from its top left corner, at the
+  device pixel ratio: `--clip 0,0,300,200 --dpr 2` is 600×400 pixels (29 scripts). It wins
+  over `--full` and does not go with `--selector`. A malformed box, a negative corner or an
+  empty box exits with 2; a box that reaches outside the page is an error.
+- `--hide CSS`, repeatable, and `hide` in `[page]` give elements `visibility: hidden`: they
+  keep their space, so the layout does not move. A selector the browser does not parse is an
+  error.
+- `--unstick` keeps sticky and fixed elements from covering content when the page is captured
+  beyond the viewport or scrolled to a `--selector` match. Sticky elements become static and
+  stay where they are in the flow. Fixed elements in the viewport become absolute with their
+  width and height and without transitions, as far from the left of the page as from the left
+  of the viewport: one whose middle is in the upper half of the viewport goes as far from the
+  top of the page as it was from the top of the viewport, the others as far from the bottom of
+  the page as from the bottom of the viewport. A full-page capture then has the header once at
+  the top and a bottom bar once at the end. A fixed element with a size parked outside the
+  viewport, such as a closed drawer or bottom sheet, is hidden; a fixed wrapper with no size,
+  such as a container of toasts, moves like the others.
+- `--freeze` pauses every animation in `document.getAnimations()`: CSS animations, CSS
+  transitions and Web Animations, just before each capture. `--at MS` implies it and sets
+  every animation to MS milliseconds from its start, so two captures with the same `--at` are
+  identical; a scroll-driven animation keeps its scroll position. With `--selector` the
+  animations stop before kit scrolls to the match and measures it. The text caret is always
+  hidden.
 - `--wait-for CSS` waits until an element is visible: a box that is not empty and no
   `visibility: hidden`.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
@@ -84,23 +110,28 @@ Flags, with what agents used in ~480 scratch scripts:
   directory the name starts with the URL's path: `/` at 1440 is `index-1440.png`,
   `/docs/intro/` is `docs-intro-1440.png`, and a local `my report.v2.html` is
   `my-report-v2-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
-  the name before the width is cut to 60 characters. Captures and strips are written like the
-  results of `kit img`: through a temporary file, keeping the old file's permissions, and
-  through your own symlinks only.
+  the name before the width is cut to 60 characters. With `--all` each match adds `-1`, `-2`…
+  in document order after that name, before the strips' `-part1`: `index-1440-1.png`, or
+  `cards-1.png` for `--out cards.png`. When fewer matches than last time are written, the last
+  one warns that the files numbered after it are from an earlier run. Captures and strips are
+  written like the results of `kit img`: through a temporary file, keeping the old file's
+  permissions, and through your own symlinks only.
 
 Each capture:
 
 1. opens the target in a fresh browser context; cookie consent is in `localStorage` before the
    page's scripts run, so the cookie banner stays hidden;
 2. waits for network idle: no requests for 500 ms in the document now shown;
-3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and takes
-   the screenshot;
+3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and the
+   `--hide` elements, unsticks with `--unstick`, then for each screenshot scrolls to the match
+   with `--selector`, freezes the animations with `--freeze` and takes it;
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
 still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
 page with no document by the timeout, a `--wait-for` element that does not show up and a
-`--selector` with no match or no size are errors: kit lists the captures already taken and
+`--selector` with no match or no size, a `--clip` box outside the page and a `--hide`
+selector the browser does not parse are errors: kit lists the captures already taken and
 exits with 1.
 
 `[shot]` in `kit.toml` sets defaults for every capture and `[shot.preset.NAME]` a preset. Flags
@@ -123,10 +154,6 @@ preset too; `width` and `scheme` need at least one value.
 
 Next, in separate PRs:
 
-- `--clip x,y,w,h` (29 scripts) and `--all` for every match of the selector (agents iterated
-  over the `[role=img]` mockups).
-- `--hide SEL`, `--unstick` for a sticky header, `--freeze` and `--at MS` to freeze animations
-  at a chosen moment.
 - `--steps FILE` for clicks and typing step by step. The example is the Mini App scenario below.
 - `--serve`, which starts the project through `kit dev`.
 
