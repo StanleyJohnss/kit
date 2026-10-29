@@ -632,8 +632,8 @@ kit: nothing written: b.txt: no match
 On success it prints `path: N` per changed file and a total. kit writes every changed file to a
 temporary file next to it that keeps its permissions, as `kit img` does, and renames them over
 the files only when all are written; a write that fails, such as a read-only folder or a full
-disk, removes the temporary files, writes nothing and exits 1. If a rename fails after others,
-kit lists the files it wrote before the error. `--json` prints the files with their counts, the
+disk, removes the temporary files, writes nothing and exits 1, and so does a failure of the
+first rename. If a rename fails after others, kit lists the files it wrote before the error. `--json` prints the files with their counts, the
 total and whether kit wrote them.
 
 ## kit ssh run, kit deploy

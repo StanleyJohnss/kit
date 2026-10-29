@@ -147,6 +147,10 @@ fn replace(
     }
     for (index, file) in staged.into_iter().enumerate() {
         if let Err(error) = file.commit() {
+            // A failed first rename leaves every file as it was.
+            if index == 0 {
+                return Ok((changes, Written::None, Some(error.context("nothing written"))));
+            }
             let error = error.context("the files listed above were written, the rest were not");
             return Ok((changes, Written::Some(index), Some(error)));
         }
