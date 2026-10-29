@@ -453,17 +453,20 @@ script or a dev server started it: a step that already acted (clicked, hovered, 
 dispatched, selected, checked, ran its `js` or moved in the history) owns the navigation, and kit
 waits until the new page is ready as after `open`, runs `on-open` and goes on with the next step,
 while a step cut short before it acted, such as a check, `wait = "CSS"` or a click still waiting
-for its element, runs again on the new page. A page that navigates again while kit waits for it
-is followed too; five navigations in a row, or five that cut one step short before it acted,
-fail the step with their URLs. A dev server's reload that loses the page's state therefore shows
-up as a later check or step that fails, and its message ends with the last navigation of the
-stage: `FAIL 390px step 6 (expect-text "Saved"): the text is "Draft" (after the page navigated
-to http://localhost:4321/ during step 5 (click "button.save"))`, and a failed step the same way,
+for its element, runs again on the new page; so does a step that fails before it acted while a
+navigation is pending, such as a capture the navigation broke off. A page that navigates again
+while kit waits for it is followed too, and `on-open` runs only on the page where it stops; more
+than five navigations in a row, or five that cut one step short before it acted, fail the step
+with their URLs. A dev server's reload that loses the page's state therefore shows up as a later
+check or step that fails, and its message ends with the last navigation of the stage: `FAIL
+390px step 6 (expect-text "Saved"): the text is "Draft" (after the page navigated to
+http://localhost:4321/ during step 5 (click "button.save"))`, and a failed step the same way,
 `390px, step 6 (click "#send"): no element with #send showed up (after the page navigated to
 ... during step 5 (...))`. A navigation that brings no page, such as a `mailto:` link, changes
-nothing. After a step that acts, kit waits 50 ms for its navigation to start, so the steps that
-run before a later navigation starts see the page it replaces, as a loading state does: before a
-`shot` of the new page, wait for it with `wait = "CSS"` or `expect-url`.
+nothing: a step it cut short runs again on the same page. After a step that acts, kit waits 50
+ms for its navigation to start, so the steps that run before a later navigation starts see the
+page it replaces, as a loading state does: before a `shot` of the new page, wait for it with
+`wait = "CSS"` or `expect-url`.
 
 `on-open` runs again on each page kit follows. A navigation that is pending when `on-open`
 returns is followed, and `on-open` runs on its page. A navigation kit cannot follow starts the

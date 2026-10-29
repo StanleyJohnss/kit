@@ -247,6 +247,7 @@ impl From<anyhow::Error> for Stop {
         let reloaded = [
             "context was destroyed",
             "Cannot find context",
+            "Cannot find default execution context",
             "frame was detached",
             "Inspected target navigated",
         ];
@@ -646,7 +647,7 @@ async fn ready(
     if let Some(selector) = &load.wait_for {
         // A page that never goes idle has used the timeout up; the element still gets 5 s.
         let until = deadline.max(Instant::now() + Duration::from_secs(5));
-        wait_visible(page, selector, until).await?;
+        wait_visible(page, None, selector, until).await?;
     }
     // A font request that never ends holds fonts.ready; the work goes on with a warning.
     let fonts = evaluate(page, "document.fonts.ready.then(() => true)".into());
@@ -668,8 +669,14 @@ pub const SHOWN: &str = "  const shown = (node) => {
     return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility !== 'hidden';
   };";
 
-/// Waits until an element that matches `selector` is visible, as `SHOWN` says.
-pub async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Result<(), Stop> {
+/// Waits until an element that matches `selector` is visible, as `SHOWN` says. With `watch` it
+/// stops once a navigation starts, so that it does not wait on a page kit has not followed yet.
+pub async fn wait_visible(
+    page: &Page,
+    watch: Option<&Watch>,
+    selector: &str,
+    deadline: Instant,
+) -> Result<(), Stop> {
     let quoted = serde_json::to_string(selector).unwrap_or_default();
     let script = format!(
         "(() => {{
@@ -678,13 +685,18 @@ pub async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Res
   return !!element && shown(element);
 }})()"
     );
-    while !evaluate::<bool>(page, script.clone()).await? {
+    loop {
+        if watch.is_some_and(|watch| watch.pending().is_some()) {
+            return Err(Stop::Reloaded(None));
+        }
+        if evaluate::<bool>(page, script.clone()).await? {
+            return Ok(());
+        }
         if Instant::now() >= deadline {
             return Err(Stop::Failed(anyhow!("{selector} did not become visible")));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(())
 }
 
 /// Evaluates an expression in the page's current document and returns its value.

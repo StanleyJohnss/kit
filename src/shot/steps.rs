@@ -855,9 +855,10 @@ impl Run<'_> {
             if let Err(error) = self.follow(page, watch, after).await? {
                 return Ok(Err(error));
             }
-            if let Err(error) = self.step(page, watch, step).await? {
-                return Ok(Err(anyhow!(self.noted(format!("{error:#}")))));
-            }
+            let followed = match self.step(page, watch, step).await? {
+                Ok(followed) => followed,
+                Err(error) => return Ok(Err(anyhow!(self.noted(format!("{error:#}"))))),
+            };
             after = &step.label;
             if !step.action.acts() {
                 continue;
@@ -867,8 +868,9 @@ impl Run<'_> {
             while watch.pending().is_none() && Instant::now() < until {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            // A move within the document brings no page to wait for, and on-open runs now.
-            if matches!(step.action, Action::Navigate(_)) {
+            // A move within the document brings no page to wait for, and on-open runs now. A move
+            // that cut the step short has its page followed already.
+            if matches!(step.action, Action::Navigate(_)) && !followed {
                 let result = match self.follow(page, watch, after).await? {
                     Ok(urls) if urls.is_empty() => {
                         let when = || format!("during on-open after {after}");
@@ -889,14 +891,19 @@ impl Run<'_> {
 
     /// Runs a step and follows the navigations that cut it short: a step that acted owns the
     /// navigation and is done, and one cut short before it acted runs again on the new page, up
-    /// to `NAVIGATIONS` times. A failed step is the value, named after the step.
-    async fn step(&self, page: &Page, watch: &Watch, step: &Step) -> Result<Result<()>, Stop> {
-        let mut urls = Vec::new();
+    /// to `NAVIGATIONS` times; after a navigation that brought no page it runs again on the same
+    /// page. A step that fails before it acted while a navigation is pending was cut short by it.
+    /// Returns whether kit followed a page; a failed step is the value, named after the step.
+    async fn step(&self, page: &Page, watch: &Watch, step: &Step) -> Result<Result<bool>, Stop> {
+        let (mut urls, mut cuts) = (Vec::new(), 0);
         loop {
             match self.act(page, watch, step).await {
-                Ok(()) => return Ok(Ok(())),
-                Err(Stop::Failed(error)) => return Ok(Err(error.context(step.label.clone()))),
-                Err(Stop::Reloaded(None)) => {}
+                Ok(()) => return Ok(Ok(!urls.is_empty())),
+                // A navigation may fail a call with another error, as a capture that timed out.
+                Err(Stop::Failed(error)) if self.acted.get() || watch.pending().is_none() => {
+                    return Ok(Err(error.context(step.label.clone())));
+                }
+                Err(Stop::Failed(_) | Stop::Reloaded(None)) => {}
                 Err(stop) => return Err(stop),
             }
             // The step's document went away. The new document's events may come after the error.
@@ -904,22 +911,23 @@ impl Run<'_> {
             while watch.pending().is_none() && Instant::now() < until {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let acted = self.acted.get();
+            let (acted, pending) = (self.acted.get(), watch.pending().is_some());
             match self.follow(page, watch, &step.label).await? {
                 Err(error) => return Ok(Err(error)),
-                Ok(followed) if followed.is_empty() => {
+                // A navigation that brought no page left the step's page as it was.
+                Ok(followed) if followed.is_empty() && !pending => {
                     let when = || format!("during {}", step.label);
                     return Err(unfollowed(Stop::Reloaded(None), when));
                 }
                 Ok(followed) => urls.extend(followed),
             }
             if acted {
-                return Ok(Ok(()));
+                return Ok(Ok(!urls.is_empty()));
             }
-            if urls.len() >= NAVIGATIONS {
+            cuts += 1;
+            if cuts >= NAVIGATIONS {
                 let error = anyhow!(
-                    "the page navigated {} times before the step could act: {}",
-                    urls.len(),
+                    "the page navigated {cuts} times before the step could act: {}",
                     urls.join(", ")
                 );
                 return Ok(Err(error.context(step.label.clone())));
@@ -939,7 +947,8 @@ impl Run<'_> {
     /// Follows the navigations that started since the step `after`, one after another: kit
     /// waits until each page is ready as after an open, notes it for the failures after it and
     /// runs `on-open`. A page that navigates again while kit waits for it is followed too, up to
-    /// `NAVIGATIONS` pages in a row. Returns the URLs of the pages that came.
+    /// `NAVIGATIONS` navigations in a row, and gets no `on-open`. Returns the URLs of the pages
+    /// that came.
     async fn follow(
         &self,
         page: &Page,
@@ -947,19 +956,43 @@ impl Run<'_> {
         after: &str,
     ) -> Result<Result<Vec<String>>, Stop> {
         let (mut urls, mut navigations) = (Vec::new(), 0);
-        while watch.pending().is_some() {
+        // Whether kit waited for a page that has not had on-open yet.
+        let mut ready = false;
+        loop {
+            if watch.pending().is_none() {
+                if !ready {
+                    break;
+                }
+                ready = false;
+                let url = urls.last().cloned().unwrap_or_default();
+                self.navigated.replace(Some(format!("the page navigated to {url} during {after}")));
+                // A navigation that cuts on-open short cannot be followed: on-open would run twice.
+                let when = || format!("during on-open after {after}");
+                if let Err(error) =
+                    self.on_open(page, after).await.map_err(|stop| unfollowed(stop, when))?
+                {
+                    return Ok(Err(error));
+                }
+                continue;
+            }
             navigations += 1;
             if navigations > NAVIGATIONS {
                 let error = anyhow!(
-                    "the page navigated {} times in a row: {}",
-                    navigations - 1,
+                    "the page navigated more than {NAVIGATIONS} times in a row: {}",
                     urls.join(", ")
                 );
                 return Ok(Err(error.context(after.to_owned())));
             }
             match watch.follow(page, Instant::now() + self.plan.load.timeout).await {
-                Ok(true) => {}
-                Ok(false) => break,
+                Ok(true) => {
+                    ready = true;
+                    // A page that came while kit waited for the one before shows up once.
+                    let url = page.url().await.ok().flatten().unwrap_or_default();
+                    if urls.last() != Some(&url) {
+                        urls.push(url);
+                    }
+                }
+                Ok(false) => {}
                 Err(Stop::Failed(error)) => return Ok(Err(error.context(after.to_owned()))),
                 // Another navigation replaced the page while kit waited for it.
                 Err(Stop::Reloaded(None)) => {
@@ -974,16 +1007,6 @@ impl Run<'_> {
                     continue;
                 }
                 Err(stop) => return Err(stop),
-            }
-            let url = page.url().await.ok().flatten().unwrap_or_default();
-            self.navigated.replace(Some(format!("the page navigated to {url} during {after}")));
-            urls.push(url);
-            // A navigation that cuts on-open short cannot be followed: on-open would run twice.
-            let when = || format!("during on-open after {after}");
-            if let Err(error) =
-                self.on_open(page, after).await.map_err(|stop| unfollowed(stop, when))?
-            {
-                return Ok(Err(error));
             }
         }
         Ok(Ok(urls))
@@ -1005,7 +1028,7 @@ impl Run<'_> {
         match &step.action {
             Action::Open(_) => unreachable!("read starts a stage at each open"),
             Action::Pause(pause) => tokio::time::sleep(*pause).await,
-            Action::Visible(css) => page::wait_visible(page, css, deadline).await?,
+            Action::Visible(css) => page::wait_visible(page, Some(watch), css, deadline).await?,
             Action::Js(body) => {
                 // A script that never reached the page did not act.
                 let value = self.js(page, body).await.map_err(|(stop, reached)| {
@@ -1088,7 +1111,7 @@ impl Run<'_> {
             }
             Action::Shot(name) => self.shot(page, name).await?,
             Action::Check(check) => {
-                let (holds, mut seen) = match expect(page, check, deadline).await {
+                let (holds, mut seen) = match expect(page, watch, check, deadline).await {
                     Err(Stop::Failed(error)) => (false, format!("{error:#}")),
                     result => result?,
                 };
@@ -1373,8 +1396,13 @@ async fn find<T: DeserializeOwned>(
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Evaluates a check every 100 ms until it holds or the deadline passes, and returns whether
-/// it held and what kit saw the last time.
-async fn expect(page: &Page, check: &Check, deadline: Instant) -> Result<(bool, String), Stop> {
+/// it held and what kit saw the last time. It stops once a navigation starts, as `find` does.
+async fn expect(
+    page: &Page,
+    watch: &Watch,
+    check: &Check,
+    deadline: Instant,
+) -> Result<(bool, String), Stop> {
     let json = match check {
         Check::Visible(css) => serde_json::json!({ "kind": "visible", "css": css }),
         Check::Hidden(css) => serde_json::json!({ "kind": "hidden", "css": css }),
@@ -1395,6 +1423,9 @@ async fn expect(page: &Page, check: &Check, deadline: Instant) -> Result<(bool, 
     };
     let script = format!("(() => {{\n  const check = {json};\n{SHOWN}\n{DESCRIBE}\n{CHECK}\n}})()");
     loop {
+        if watch.pending().is_some() {
+            return Err(Stop::Reloaded(None));
+        }
         let (holds, seen) = evaluate::<(bool, String)>(page, script.clone()).await?;
         if holds || Instant::now() >= deadline {
             return Ok((holds, seen));
