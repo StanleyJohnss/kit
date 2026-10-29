@@ -80,7 +80,7 @@ pub struct ReadArgs {
     #[arg(long, value_name = "REGEX")]
     grep: Option<String>,
     /// Match --grep regardless of case.
-    #[arg(long, requires = "grep")]
+    #[arg(short = 'i', long, requires = "grep")]
     ignore_case: bool,
     /// Keep the last N lines, after --grep; entries for a journal.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=10_000))]
@@ -234,7 +234,8 @@ fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
         interpreter: "bash -s".to_string(),
         write: false,
         timeout: args.timeout,
-        lines: args.lines,
+        // Room for a journal's boot lines and the errors the host prints besides the N lines.
+        lines: args.lines + 20,
     };
     execute(ctx, job, out.as_deref())
 }
@@ -262,18 +263,19 @@ fn remote_command(args: &ReadArgs) -> String {
     if let Some(unit) = &args.unit {
         let user = if args.user { " --user" } else { "" };
         let since = times(Time::journal);
-        let journal = format!(
-            "journalctl --no-pager -o short-iso{user} --unit={}{since} -n {lines}",
-            quote(unit)
-        );
+        let journal =
+            format!("journalctl --no-pager -o short-iso{user} --unit={}{since}", quote(unit));
         let Some(pattern) = &args.grep else {
-            return journal;
+            return format!("{journal} -n {lines}");
         };
-        // journalctl -g exits 1 both when nothing matched, saying `-- No entries --`, and on a
-        // bad pattern; only the output tells them apart.
+        // journalctl 255 prints the entries of -n with -g newest first, so tail keeps the last
+        // ones. -g exits 1 both when nothing matched, saying `-- No entries --`, and on a bad
+        // pattern; only the output tells them apart.
         let case = if args.ignore_case { "no" } else { "yes" };
         return format!(
-            "out=$({journal} --grep={} --case-sensitive={case} 2>&1)\nstatus=$?\n\
+            "set -o pipefail\n\
+             out=$({journal} --grep={} --case-sensitive={case} 2>&1 | tail -n {lines})\n\
+             status=$?\n\
              [ -n \"$out\" ] && printf '%s\\n' \"$out\"\n\
              last=${{out##*$'\\n'}}\n\
              [ $status = 1 ] && [ \"$last\" = '-- No entries --' ] && status=0\n\
