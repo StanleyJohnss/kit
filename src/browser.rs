@@ -1,13 +1,23 @@
 //! Chromium over CDP with the switches and emulation of Playwright 1.64, so kit's captures
-//! match the ones the projects' Playwright scripts take. Each kit call starts its own browser
-//! and gives every page a fresh browser context.
+//! match the ones the projects' Playwright scripts take. One Chromium per executable and
+//! switches serves the whole machine: the first kit call starts it under a hidden
+//! `kit browser-keeper`, later calls connect to it, and each call gives every page a fresh
+//! browser context of its own. The keeper shuts Chromium down once it stands unused.
 
-use std::io::Write;
+use std::cell::RefCell;
+use std::fs::{self, File, TryLockError};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{ErrorKind, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, ScreenOrientation, ScreenOrientationType, SetDeviceMetricsOverrideParams,
@@ -19,19 +29,24 @@ use chromiumoxide::cdp::browser_protocol::page::{
 use chromiumoxide::cdp::browser_protocol::target::{
     CreateBrowserContextParams, CreateTargetParams,
 };
-use chromiumoxide::{BrowserConfig, Page};
+use chromiumoxide::handler::{Handler, HandlerConfig};
 use futures::StreamExt;
 use futures::future::{Either, select, select_all};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 
 use crate::output::usage;
-use crate::project::private_temp;
+use crate::process;
+use crate::project::state_dir;
 use crate::tools;
 
+/// How long the shared browser may stand unused before it exits, unless `KIT_BROWSER_IDLE`
+/// gives other seconds.
+const IDLE: u64 = 120;
+/// How long Chromium may take to start and write its DevTools endpoint.
+const LAUNCH: Duration = Duration::from_secs(30);
+
 /// Playwright's `chromiumSwitches` and headless switches, without the leading dashes.
-/// chromiumoxide adds `--headless`, `--hide-scrollbars`, `--mute-audio`, `--no-sandbox` and
-/// `--disable-extensions` itself.
 const FLAGS: &[&str] = &[
     "disable-field-trial-config",
     "disable-background-networking",
@@ -125,14 +140,20 @@ pub fn check_sizes(widths: &[u32], height: u32) -> Result<()> {
     Ok(())
 }
 
+/// A connection to the machine's shared Chromium.
 pub struct Browser {
     cdp: chromiumoxide::Browser,
     handler: JoinHandle<()>,
-    profile: PathBuf,
+    /// The browser contexts this call created and has not disposed yet.
+    contexts: RefCell<Vec<BrowserContextId>>,
+    /// A shared lock on the browser's `use.lock`: while a call holds it, the keeper leaves
+    /// Chromium running.
+    using: File,
 }
 
-/// Starts Chromium, runs `work` with it and closes it. Ctrl-C, SIGTERM and SIGHUP close
-/// Chromium too, also during the launch, and kit then exits with 128 + the signal.
+/// Connects to the shared Chromium, starting it if none runs, runs `work` with it and
+/// disposes the browser contexts `work` opened. Ctrl-C, SIGTERM and SIGHUP dispose them too,
+/// and kit then exits with 128 + the signal; Chromium stays for the next call.
 pub fn run<T>(
     executable: &Path,
     timeout: Duration,
@@ -141,26 +162,18 @@ pub fn run<T>(
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
         let mut signals = Signals::catch();
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let profile = private_temp()?.join(format!("chromium-{}-{stamp}", std::process::id()));
-        // An interrupted launch is dropped with this statement, which kills its Chromium.
-        let launch = Browser::launch(executable, &profile, timeout);
-        let launched = match select(pin!(launch), pin!(signals.next())).await {
-            Either::Left((browser, _)) => Ok(browser),
-            Either::Right((code, _)) => Err(code),
-        };
-        let browser = match launched {
-            Ok(browser) => browser?,
-            Err(code) => {
-                let _ = std::fs::remove_dir_all(&profile);
-                interrupted(code)
-            }
+        // An interrupted connection is dropped with this statement. A Chromium it started runs
+        // on under its keeper.
+        let connect = Browser::connect(executable, timeout);
+        let browser = match select(pin!(connect), pin!(signals.next())).await {
+            Either::Left((browser, _)) => browser?,
+            Either::Right((code, _)) => interrupted(code),
         };
         let outcome = match select(pin!(work(&browser)), pin!(signals.next())).await {
             Either::Left((value, _)) => Ok(value),
             Either::Right((code, _)) => Err(code),
         };
-        browser.close().await;
+        browser.release().await;
         match outcome {
             Ok(value) => Ok(value),
             Err(code) => interrupted(code),
@@ -168,7 +181,7 @@ pub fn run<T>(
     })
 }
 
-/// Leaves kit after a signal, once Chromium is closed.
+/// Leaves kit after a signal, once its browser contexts are disposed.
 fn interrupted(code: i32) -> ! {
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
@@ -176,42 +189,37 @@ fn interrupted(code: i32) -> ! {
 }
 
 impl Browser {
-    /// Starts Chromium with the profile directory `profile`, through the proxy from the
-    /// environment.
-    async fn launch(executable: &Path, profile: &Path, timeout: Duration) -> Result<Browser> {
-        let profile = profile.to_path_buf();
-        let mut values: Vec<(&str, String)> =
-            VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
-        // Chromium ignores the proxy variables; it bypasses loopback by itself.
-        if let Some((proxy, _)) = tools::proxy() {
-            values.push(("proxy-server", chromium_proxy(&proxy)));
-            if let Some(bypass) = tools::no_proxy() {
-                values.push(("proxy-bypass-list", bypass_list(&bypass)));
-            }
-        }
-        let config = BrowserConfig::builder()
-            .chrome_executable(executable)
-            .disable_default_args()
-            .no_sandbox()
-            .viewport(None)
-            .user_data_dir(&profile)
-            .launch_timeout(Duration::from_secs(30))
-            // chromiumoxide drops a command that has waited this long; it stays above the
-            // command's own --timeout, which reports the failure.
-            .request_timeout(timeout.max(Duration::from_secs(30)) + Duration::from_secs(5))
-            .args(FLAGS.iter().copied())
-            .args(values.iter().map(|(key, value)| (*key, value.as_str())))
-            .build()
-            .map_err(|error| anyhow!(error))?;
-        let (cdp, mut handler) = match chromiumoxide::Browser::launch(config).await {
-            Ok(launched) => launched,
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&profile);
-                return Err(error).with_context(|| format!("starting {}", executable.display()));
+    /// Connects to the Chromium for `executable` and the proxy from the environment, starting
+    /// it when none runs or the recorded one does not answer.
+    async fn connect(executable: &Path, timeout: Duration) -> Result<Browser> {
+        let idle = idle_limit()?;
+        let mut command = command(executable)?;
+        let shared = Shared::new(&command)?;
+        command.push(format!("--user-data-dir={}", shared.profile().display()));
+        fs::create_dir_all(&shared.dir)
+            .with_context(|| format!("creating {}", shared.dir.display()))?;
+        // Calls connect one at a time, so two never start two browsers, and the keeper cannot
+        // shut Chromium down between a call's check and its connection.
+        let launch = shared.lock("launch")?;
+        take(&launch, false, timeout.max(LAUNCH)).await?;
+        let running = process::read(&shared.name)?.filter(process::Record::leader_running);
+        let found = match running.and_then(|_| endpoint(&shared.profile())) {
+            Some(url) => attach(&url, timeout).await.ok(),
+            None => None,
+        };
+        let (cdp, mut handler) = match found {
+            Some(connection) => connection,
+            None => {
+                let url = shared.start(&command, idle).await?;
+                attach(&url, timeout).await?
             }
         };
+        let using = shared.lock("use")?;
+        take(&using, true, timeout.max(LAUNCH)).await?;
+        let _ = using.set_modified(SystemTime::now());
+        drop(launch);
         let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
-        Ok(Browser { cdp, handler, profile })
+        Ok(Browser { cdp, handler, contexts: RefCell::default(), using })
     }
 
     /// A blank page in a fresh browser context, emulated as `view`, that runs `init_scripts`
@@ -221,10 +229,12 @@ impl Browser {
         let context = self
             .cdp
             .create_browser_context(CreateBrowserContextParams {
+                // Chromium disposes the context itself when kit's connection drops.
                 dispose_on_detach: Some(true),
                 ..Default::default()
             })
             .await?;
+        self.contexts.borrow_mut().push(context.clone());
         let page = async {
             let target = CreateTargetParams::builder()
                 .url("about:blank")
@@ -236,7 +246,7 @@ impl Browser {
         let page = match page.await {
             Ok(page) => page,
             Err(error) => {
-                briefly(self.cdp.dispose_browser_context(context)).await;
+                self.dispose(context).await;
                 return Err(error);
             }
         };
@@ -248,21 +258,260 @@ impl Browser {
         Ok(tab)
     }
 
-    /// Closes Chromium, killing it when it has not exited in 5 seconds, and removes its profile.
-    async fn close(mut self) {
-        let close = async {
-            let _ = self.cdp.close().await;
-            let _ = self.cdp.wait().await;
-        };
-        if tokio::time::timeout(Duration::from_secs(5), close).await.is_err() {
-            let _ = self.cdp.kill().await;
+    async fn dispose(&self, context: BrowserContextId) {
+        self.contexts.borrow_mut().retain(|id| *id != context);
+        briefly(self.cdp.dispose_browser_context(context)).await;
+    }
+
+    /// Disposes the contexts this call left open and lets go of Chromium without closing it.
+    async fn release(self) {
+        for context in self.contexts.take() {
+            briefly(self.cdp.dispose_browser_context(context)).await;
         }
+        // The keeper counts the idle time from here.
+        let _ = self.using.set_modified(SystemTime::now());
         self.handler.abort();
-        let _ = std::fs::remove_dir_all(&self.profile);
     }
 }
 
-/// The signals that stop kit, caught so that Chromium does not outlive it.
+/// Chromium's command line without its profile: Playwright's switches, the proxy from the
+/// environment, and the switches chromiumoxide adds when it launches Chromium itself.
+fn command(executable: &Path) -> Result<Vec<String>> {
+    let mut values: Vec<(&str, String)> =
+        VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
+    // Chromium ignores the proxy variables; it bypasses loopback by itself.
+    if let Some((proxy, variable)) = tools::proxy() {
+        values.push(("proxy-server", chromium_proxy(&proxy, variable)?));
+        if let Some(bypass) = tools::no_proxy() {
+            values.push(("proxy-bypass-list", bypass_list(&bypass)));
+        }
+    }
+    let launch = [
+        "remote-debugging-port=0",
+        "disable-extensions",
+        "no-sandbox",
+        "disable-setuid-sandbox",
+        "headless",
+        "hide-scrollbars",
+        "mute-audio",
+    ];
+    let mut command = vec![executable.to_string_lossy().into_owned()];
+    command.extend(FLAGS.iter().map(|flag| format!("--{flag}")));
+    command.extend(values.iter().map(|(key, value)| format!("--{key}={value}")));
+    command.extend(launch.iter().map(|flag| format!("--{flag}")));
+    Ok(command)
+}
+
+/// The idle time after which the keeper shuts Chromium down: `KIT_BROWSER_IDLE` seconds.
+fn idle_limit() -> Result<u64> {
+    match std::env::var("KIT_BROWSER_IDLE") {
+        Ok(value) => value.parse().ok().filter(|&seconds: &u64| seconds > 0).ok_or_else(|| {
+            usage(format!("KIT_BROWSER_IDLE={value} is not a positive number of seconds"))
+        }),
+        Err(_) => Ok(IDLE),
+    }
+}
+
+/// Connects to Chromium's DevTools endpoint `url`.
+async fn attach(url: &str, timeout: Duration) -> Result<(chromiumoxide::Browser, Handler)> {
+    let config = HandlerConfig {
+        viewport: None,
+        // chromiumoxide drops a command that has waited this long; it stays above the
+        // command's own --timeout, which reports the failure.
+        request_timeout: timeout.max(Duration::from_secs(30)) + Duration::from_secs(5),
+        ..HandlerConfig::default()
+    };
+    let connect = chromiumoxide::Browser::connect_with_config(url, config);
+    match tokio::time::timeout(Duration::from_secs(10), connect).await {
+        Ok(connected) => connected.with_context(|| format!("connecting to Chromium at {url}")),
+        Err(_) => bail!("Chromium at {url} did not answer in 10s"),
+    }
+}
+
+/// The endpoint Chromium writes into its profile once it listens: the port, then the path.
+fn endpoint(profile: &Path) -> Option<String> {
+    let text = fs::read_to_string(profile.join("DevToolsActivePort")).ok()?;
+    let mut lines = text.lines();
+    let port: u16 = lines.next()?.parse().ok()?;
+    let path = lines.next().filter(|path| path.starts_with("/devtools/browser/"))?;
+    Some(format!("ws://127.0.0.1:{port}{path}"))
+}
+
+/// Takes `lock`, shared or exclusive, within `limit`. It polls, so a signal still stops kit.
+async fn take(lock: &File, shared: bool, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match if shared { lock.try_lock_shared() } else { lock.try_lock() } {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(TryLockError::WouldBlock) => {
+                bail!("the shared browser stayed locked for {}s", limit.as_secs())
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+/// A shared Chromium's files: the keeper's pidfile `browser-<hash>`, and `<state>/browser/<hash>/`
+/// with the profile, Chromium's log, `launch.lock` and `use.lock`. The hash covers the
+/// executable and the switches.
+struct Shared {
+    name: String,
+    dir: PathBuf,
+}
+
+impl Shared {
+    fn new(command: &[String]) -> Result<Shared> {
+        let mut hasher = DefaultHasher::new();
+        command.hash(&mut hasher);
+        Shared::named(&format!("browser-{:016x}", hasher.finish()))
+    }
+
+    fn named(name: &str) -> Result<Shared> {
+        let hash = name.strip_prefix("browser-").context("not a shared browser's name")?;
+        Ok(Shared { name: name.to_owned(), dir: state_dir()?.join("browser").join(hash) })
+    }
+
+    fn profile(&self) -> PathBuf {
+        self.dir.join("profile")
+    }
+
+    fn lock(&self, name: &str) -> Result<File> {
+        let path = self.dir.join(format!("{name}.lock"));
+        File::options()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))
+    }
+
+    /// Starts the keeper, which runs Chromium in its process group, and returns Chromium's
+    /// DevTools endpoint. The group of a keeper that was killed, Chromium with it, is stopped
+    /// first, and its profile removed.
+    async fn start(&self, command: &[String], idle: u64) -> Result<String> {
+        process::stop(&self.name, Duration::from_secs(2))?;
+        remove_profile(&self.profile());
+        let log = self.dir.join("chromium.log");
+        let _ = fs::remove_file(&log);
+        let kit = std::env::current_exe().context("finding kit's own path")?;
+        let mut keeper = vec![
+            kit.to_string_lossy().into_owned(),
+            "browser-keeper".to_owned(),
+            format!("--name={}", self.name),
+            format!("--idle={idle}"),
+            "--".to_owned(),
+        ];
+        keeper.extend_from_slice(command);
+        let record = process::spawn(&self.name, &keeper, &self.dir, &log)?;
+        let deadline = Instant::now() + LAUNCH;
+        loop {
+            if let Some(url) = endpoint(&self.profile()) {
+                return Ok(url);
+            }
+            if !record.leader_running() {
+                bail!("Chromium exited at start; its output is in {}", log.display());
+            }
+            if Instant::now() >= deadline {
+                process::stop(&self.name, Duration::from_secs(2))?;
+                bail!("Chromium did not start in 30s; its output is in {}", log.display());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The launch lock, held, when no call uses Chromium or is connecting to it and the last
+    /// call let go of it at least `idle` ago. A call takes the use lock only under the launch
+    /// lock, so none starts using Chromium while the keeper holds it.
+    fn idle(&self, idle: Duration) -> Option<File> {
+        let launch = self.lock("launch").ok()?;
+        launch.try_lock().ok()?;
+        let using = self.lock("use").ok()?;
+        using.try_lock().ok()?;
+        let used = using.metadata().ok()?.modified().ok()?;
+        (used.elapsed().unwrap_or_default() >= idle).then_some(launch)
+    }
+}
+
+/// Removes a profile, retrying for 2 seconds while Chromium's helper processes may still write
+/// into it after the browser process ended.
+fn remove_profile(profile: &Path) {
+    for _ in 0..20 {
+        match fs::remove_dir_all(profile) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return,
+            Ok(()) if !profile.exists() => return,
+            _ => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// The hidden `kit browser-keeper`, which a browser command starts in a process group of its
+/// own: it runs Chromium in that group and ends it, removing its profile, once no call has
+/// used it for `--idle` seconds or when Chromium exits by itself.
+#[derive(clap::Args)]
+pub struct KeeperArgs {
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    idle: u64,
+    /// Chromium's command line.
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
+}
+
+pub fn keep(args: KeeperArgs) -> Result<()> {
+    let shared = Shared::named(&args.name)?;
+    let (program, rest) = args.command.split_first().context("no Chromium command")?;
+    let mut command = std::process::Command::new(program);
+    command.args(rest).stdin(Stdio::null());
+    // On Linux Chromium dies with its keeper, so a keeper killed outright leaves no browser
+    // running; the next call removes the profile.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl is async-signal-safe and touches no memory.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let mut chromium = command.spawn().with_context(|| format!("starting {program}"))?;
+    let idle = Duration::from_secs(args.idle);
+    // The launch lock stays held until the keeper exits, so no call connects to a Chromium
+    // that is shutting down or starts one whose profile the keeper would remove.
+    let _launch = loop {
+        thread::sleep(Duration::from_secs(1));
+        if chromium.try_wait()?.is_some() {
+            let launch = shared.lock("launch")?;
+            launch.lock()?;
+            break launch;
+        }
+        if let Some(launch) = shared.idle(idle) {
+            terminate(&mut chromium);
+            break launch;
+        }
+    };
+    process::forget(&shared.name, i32::try_from(std::process::id())?)?;
+    remove_profile(&shared.profile());
+    Ok(())
+}
+
+/// Sends Chromium SIGTERM and kills it when it has not exited in 5 seconds.
+fn terminate(chromium: &mut Child) {
+    // SAFETY: kill takes plain integers; Chromium is not reaped yet, so its pid is still its own.
+    unsafe { libc::kill(chromium.id() as libc::pid_t, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Ok(None) = chromium.try_wait() {
+        if Instant::now() >= deadline {
+            let _ = chromium.kill();
+            let _ = chromium.wait();
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The signals that stop kit, caught so that it disposes its browser contexts first.
 struct Signals(Vec<(Signal, i32)>);
 
 impl Signals {
@@ -338,7 +587,7 @@ impl Tab {
 
     pub async fn close(self, browser: &Browser) {
         briefly(self.page.close()).await;
-        briefly(browser.cdp.dispose_browser_context(self.context)).await;
+        browser.dispose(self.context).await;
     }
 }
 
@@ -348,28 +597,21 @@ async fn briefly(cleanup: impl Future) {
     let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
 }
 
-/// The proxy URL as `--proxy-server` takes it. Chromium cannot log in with a user name and
-/// password from there, and they would show in `ps`, so they are left out. Chromium does not
-/// know `socks5h` and `socks4a`: `socks5h` becomes `socks5`, through which Chromium resolves
-/// names on the proxy anyway, and `socks4a` becomes `socks4`.
-fn chromium_proxy(url: &str) -> String {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
-    // A host has no `@`, and a raw password may have a `/`.
-    let rest = match rest.rsplit_once('@') {
-        Some((_, rest)) => {
-            eprintln!("kit: Chromium cannot log in to the proxy, so its password is left out");
-            rest
-        }
-        None => rest,
-    };
-    let host = rest.split('/').next().unwrap_or_default();
-    let scheme = scheme.to_ascii_lowercase();
-    let scheme = match scheme.as_str() {
+/// The proxy as `--proxy-server` takes it, without the user name and password. Chromium does
+/// not know `socks5h` and `socks4a`: `socks5h` becomes `socks5`, through which Chromium
+/// resolves names on the proxy anyway, and `socks4a` becomes `socks4`.
+fn chromium_proxy(value: &str, variable: &str) -> Result<String> {
+    let proxy = tools::proxy_url(value)
+        .ok_or_else(|| usage(format!("{variable} is not a proxy URL kit can parse")))?;
+    if proxy.login {
+        eprintln!("kit: Chromium cannot log in to the proxy, so its password is left out");
+    }
+    let scheme = match proxy.scheme.as_str() {
         "socks5h" => "socks5",
         "socks4a" => "socks4",
         other => other,
     };
-    format!("{scheme}://{host}")
+    Ok(format!("{scheme}://{}", proxy.host))
 }
 
 /// NO_PROXY as Chromium's bypass list, converted the way Playwright converts its `bypass`.

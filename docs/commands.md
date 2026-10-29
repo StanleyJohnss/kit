@@ -23,12 +23,31 @@ come from the transcript study described there.
   - `[shot]`: defaults and presets of `kit shot`;
   - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
   - `[test.NAME]`: the stages of `kit test`.
-- Commands that start a browser take one of the machine's browser slots, a flock on
-  `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
-  slots, by default half the cores and at least 2. A command that waits for a slot says so on
-  stderr and gives up after its `--timeout`.
+- The browser commands share one Chromium per machine, one per executable and switches (the
+  proxy among them). The first command starts it through the hidden `kit browser-keeper`,
+  which leads a process group of its own with Chromium in it and has the pidfile
+  `<state>/pids/browser-<hash>.json`. Chromium writes its DevTools endpoint into its profile,
+  `<state>/browser/<hash>/profile/DevToolsActivePort`, and later commands connect there. They
+  connect one at a time under the flock `<state>/browser/<hash>/launch.lock`, so two never
+  start two browsers. A keeper that is gone, or a Chromium that does not answer, is replaced:
+  kit stops its process group, Chromium with it, removes the profile and starts anew.
+  Chromium's output is in `<state>/browser/<hash>/chromium.log`.
+- Each command works in browser contexts of its own, a fresh one per page, and disposes them
+  when it ends; it never closes the shared Chromium. A command that is killed outright loses
+  its connection, and Chromium disposes its contexts by itself.
+- Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
+  is connected and sets the file's time when it lets go. The keeper checks every second; when
+  nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds
+  old (default 120), it ends Chromium (SIGTERM, then SIGKILL after 5 s), removes the profile
+  and its pidfile, and exits. The next command starts a new Chromium, which takes about a
+  second.
+- Commands that use the browser take one of the machine's browser slots, a flock on
+  `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
+  Chromium at once. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
+  least 2. A command that waits for a slot says so on stderr and gives up after its
+  `--timeout`.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
-  cannot use. On Ctrl-C, SIGTERM or SIGHUP kit closes Chromium, removes its profile and exits
+  cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
 
 ## kit doctor

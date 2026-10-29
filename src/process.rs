@@ -17,7 +17,6 @@ use crate::project::state_dir;
 
 /// What a pidfile records about a process kit started.
 #[derive(Serialize, Deserialize)]
-#[expect(dead_code, reason = "kit dev and the shared browser read the fields")]
 pub struct Record {
     pub pid: i32,
     /// The process group: the same number as `pid`, since the process leads its group.
@@ -32,7 +31,6 @@ pub struct Record {
 /// Starts `command` in `cwd` as the leader of a new process group, with stdin from /dev/null
 /// and stdout and stderr appended to `log`, and writes its pidfile under `name`. The process
 /// outlives kit.
-#[expect(dead_code, reason = "kit dev and the shared browser start processes")]
 pub fn spawn(name: &str, command: &[String], cwd: &Path, log: &Path) -> Result<Record> {
     let (program, args) = command.split_first().context("an empty command")?;
     let out = File::options()
@@ -68,7 +66,6 @@ pub fn spawn(name: &str, command: &[String], cwd: &Path, log: &Path) -> Result<R
 }
 
 /// The pidfile written under `name`, whether or not its process still runs.
-#[expect(dead_code, reason = "kit dev and the shared browser look up their processes")]
 pub fn read(name: &str) -> Result<Option<Record>> {
     let path = pidfile(name)?;
     let text = match fs::read_to_string(&path) {
@@ -83,7 +80,6 @@ pub fn read(name: &str) -> Result<Option<Record>> {
 
 /// Stops the process group of the pidfile under `name`: SIGTERM, then SIGKILL after `grace`.
 /// Removes the pidfile and returns what it recorded, or None when there was none.
-#[expect(dead_code, reason = "kit dev and the shared browser stop processes")]
 pub fn stop(name: &str, grace: Duration) -> Result<Option<Record>> {
     let Some(record) = read(name)? else { return Ok(None) };
     if record.running() {
@@ -104,15 +100,29 @@ pub fn stop(name: &str, grace: Duration) -> Result<Option<Record>> {
     }
 }
 
+/// Removes the pidfile under `name` if it still records process `pid`: a process cleaning up
+/// after itself leaves the pidfile of a successor alone.
+pub fn forget(name: &str, pid: i32) -> Result<()> {
+    if read(name)?.is_some_and(|record| record.pid == pid) {
+        let path = pidfile(name)?;
+        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    Ok(())
+}
+
 impl Record {
     /// Whether the process, or what it started in its group, still runs. A pid that now
     /// belongs to a process started at another time is not ours.
-    #[expect(dead_code, reason = "kit dev and the shared browser check their processes")]
     pub fn running(&self) -> bool {
         match info(self.pid) {
             Some(info) if info.started != self.started => false,
             _ => group_exists(self.pgid),
         }
+    }
+
+    /// Whether the process itself still runs, rather than only what it started.
+    pub fn leader_running(&self) -> bool {
+        info(self.pid).is_some_and(|info| !info.zombie && info.started == self.started)
     }
 
     /// Waits up to `limit` for the group to end, reaping the leader if kit is its parent.
