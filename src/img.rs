@@ -20,6 +20,11 @@ use crate::Ctx;
 use crate::output::{FileResult, print_files, print_json, size, usage};
 use crate::project::{default_out, uid};
 
+mod sheet;
+mod svg;
+
+pub use sheet::SheetArgs;
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Print the dimensions and size of each image.
@@ -37,6 +42,8 @@ pub enum Command {
     Diff(DiffArgs),
     /// Write images in another format.
     Convert(ConvertArgs),
+    /// Lay images out in a grid, each under its label.
+    Sheet(SheetArgs),
 }
 
 #[derive(clap::Args)]
@@ -181,7 +188,7 @@ impl Format {
             Some("png") => Ok(Some(Format::Png)),
             Some("jpg" | "jpeg") => Ok(Some(Format::Jpeg(80))),
             Some("webp") => Ok(Some(Format::Webp)),
-            Some("gif" | "avif" | "bmp" | "tif" | "tiff") => {
+            Some("gif" | "avif" | "bmp" | "tif" | "tiff" | "svg" | "svgz") => {
                 Err(usage(format!("{}: kit writes .png, .jpg or .webp", path.display())))
             }
             _ => Ok(None),
@@ -225,6 +232,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Slice(args) => slice(ctx, args),
         Command::Diff(args) => diff(ctx, args),
         Command::Convert(args) => convert(ctx, args),
+        Command::Sheet(args) => sheet::sheet(ctx, args),
     }
 }
 
@@ -281,24 +289,37 @@ fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
             (to_width, scale_side(input.height, f64::from(to_width) / f64::from(input.width)))
         }
     };
-    let jobs = plan(ctx, &args.files, args.out.as_deref(), &suffix, None)?;
-    for job in &jobs {
+    let mut jobs = plan(ctx, &args.files, args.out.as_deref(), &suffix, None)?;
+    for job in &mut jobs {
         let (to_width, to_height) = size(&job.input);
         check_size(to_width, to_height, job.format)?;
+        // An SVG is drawn at the new size rather than scaled from its own.
+        if let Some(drawn) = &mut job.input.drawn {
+            *drawn = (to_width, to_height);
+        }
     }
     finish(
         ctx,
         write_all(&jobs, None, |job, image| {
-            let ((width, height), (to_width, to_height)) = (image.dimensions(), size(&job.input));
-            let filter = match args.filter {
-                Some(Filter::Nearest) => FilterType::Nearest,
-                Some(Filter::Smooth) => FilterType::Lanczos3,
-                None if width.max(height) <= 64 && to_width > width => FilterType::Nearest,
-                None => FilterType::Lanczos3,
-            };
+            let (to_width, to_height) = size(&job.input);
+            if image.dimensions() == (to_width, to_height) {
+                return None;
+            }
+            let filter = filter_for(image.dimensions(), to_width, args.filter);
             Some(resize(image, to_width, to_height, filter))
         }),
     )
+}
+
+/// Nearest-neighbour to enlarge an image of up to 64 px, such as an icon, and Lanczos otherwise,
+/// unless `asked` picks one.
+fn filter_for((width, height): (u32, u32), to_width: u32, asked: Option<Filter>) -> FilterType {
+    match asked {
+        Some(Filter::Nearest) => FilterType::Nearest,
+        Some(Filter::Smooth) => FilterType::Lanczos3,
+        None if width.max(height) <= 64 && to_width > width => FilterType::Nearest,
+        None => FilterType::Lanczos3,
+    }
 }
 
 fn convert(ctx: &Ctx, args: ConvertArgs) -> Result<()> {
@@ -340,7 +361,7 @@ pub fn slice_capture(
     }
     let image = pixels()?;
     let (width, total) = image.dimensions();
-    let input = Input { path: path.to_path_buf(), format, width, height: total };
+    let input = Input { path: path.to_path_buf(), format, width, height: total, drawn: None };
     let base = Job { input, path: path.to_path_buf(), format, rows: None, warnings: Vec::new() };
     let jobs = strip_jobs(vec![base], height, 0, None)?;
     check_paths(&jobs, &[], false)?;
@@ -582,11 +603,19 @@ struct Input {
     format: Format,
     width: u32,
     height: u32,
+    /// For an SVG: the size `load` draws it at, its own unless a command scales it.
+    drawn: Option<(u32, u32)>,
 }
 
 impl Input {
-    /// Reads the header. A file that is missing or is not an image is a usage error.
+    /// Reads the header, or the size an SVG declares. A file that is missing or is not an image
+    /// is a usage error. Results of an SVG are PNG.
     fn open(path: &Path) -> Result<Input> {
+        if svg::is_svg(path) {
+            let (width, height) = svg::size(path)?;
+            let drawn = Some((width, height));
+            return Ok(Input { path: shown(path)?, format: Format::Png, width, height, drawn });
+        }
         let reader = reader(path)?;
         let format = match reader.format() {
             Some(ImageFormat::Jpeg) => Format::Jpeg(90),
@@ -594,10 +623,21 @@ impl Input {
             _ => Format::Png,
         };
         let (width, height) = reader.into_dimensions().map_err(|error| unreadable(path, &error))?;
-        Ok(Input { path: shown(path)?, format, width, height })
+        Ok(Input { path: shown(path)?, format, width, height, drawn: None })
     }
 
     fn load(&self) -> Result<DynamicImage> {
+        if let Some((width, height)) = self.drawn {
+            // The image crate limits what it decodes; an SVG that declares a huge size gets the
+            // limit of results.
+            if u64::from(width) * u64::from(height) > MAX_PIXELS {
+                let path = self.path.display();
+                let problem =
+                    format!("drawn at {width}x{height}, it has more than {MAX_PIXELS} pixels");
+                return Err(usage(format!("{path}: {problem}")));
+            }
+            return Ok(DynamicImage::ImageRgba8(svg::draw(&self.path, (width, height))?));
+        }
         reader(&self.path)?.decode().map_err(|error| unreadable(&self.path, &error))
     }
 }

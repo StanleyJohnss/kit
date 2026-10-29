@@ -154,7 +154,7 @@ The output is JSON. There are 73 scratch copies of such measurements: `measure.m
 
 ## kit img — image operations
 
-`kit img` reads PNG, JPEG and WebP and writes PNG, JPEG or lossless WebP without Pillow,
+`kit img` reads PNG, JPEG, WebP and SVG and writes PNG, JPEG or lossless WebP without Pillow,
 ImageMagick or `sips`. Box has ~140 scratch copies of these operations (vaultly alone has 53
 different `split.py`), the Mac has ~98 more grid scripts, and box transcripts hold 957 more
 inline Pillow snippets.
@@ -180,12 +180,27 @@ inline Pillow snippets.
   differ, the counts, their share of the pixels and the box around the red pixels. Red pixels
   exit with 1.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
+- `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
+  each under its label: before and after, light and dark themes, frames of a video, icons. The
+  labels are the file names unless `--labels` gives one per image. `--cols` is one per image up
+  to 4, `--width` scales every image to W px wide (icons up to 64 px with nearest-neighbour),
+  and `--dark` puts the sheet on a dark background, for dark themes and light icons. A thin
+  line frames each image, so a white page stays visible on white. The type grows with the
+  images, so the labels stay readable when the sheet is shown smaller. Labels use the first
+  installed of Helvetica, Arial, Noto Sans, DejaVu Sans and Liberation Sans, or else any system
+  font; on a machine without fonts the sheet has no labels and a warning says so.
+
+An SVG input is drawn through `resvg` at the size it declares, and `zoom` and `sheet` draw it
+at their size rather than scale a smaller drawing. Its text uses the system fonts, and images
+it links to are looked up next to it. The results of an SVG are PNG unless asked otherwise.
 
 Results go to `img/` in the output directory, named after the input with a suffix: `-crop`,
-`-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, and none for `convert`. A `--out` with an image
+`-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, `-sheet` after the first image, and none for
+`convert`. A `--out` with an image
 extension is the file for a single input (for `slice`, the name the strips start with), and
-its extension sets the format; any other `--out` is a directory. The picture of `diff` is a
-PNG unless `--out` names another format, and `--out` may name neither A nor B. Without such
+its extension sets the format; any other `--out` is a directory. The picture of `diff` and
+the sheet are PNG unless `--out` names another format, and `--out` may name none of their
+inputs. Without such
 an `--out` a result keeps the input's format, and a JPEG input is written at quality 90. JPEG
 has no transparency, so transparent pixels go on white.
 
@@ -197,7 +212,8 @@ kit checks every input and result before it writes a result, and exits with 2 fo
   another case of the name, unless `--out` names the single input itself;
 - two results with one name, or two names that turn out to be one file;
 - a result with more than 100 million pixels, which kit could not read back, or more than
-  WebP's 16384 or JPEG's 65535 px on a side.
+  WebP's 16384 or JPEG's 65535 px on a side;
+- an SVG that would be drawn at more than 100 million pixels.
 
 Results have 8 bits per channel. Each goes to a new temporary file that is then renamed, so a
 failed write leaves the old file as it was. An existing file keeps its permissions without
@@ -205,9 +221,6 @@ set-id bits. A symlink of yours at the result is written where it points, also w
 does not exist yet; somebody else's symlink is replaced. The files written before a failure are
 listed before the error. `--json` prints the files, and for `diff` the sizes, the counts, the
 box and the picture.
-
-Next, in a separate PR: `sheet`, a grid with labels (light and dark theme, before and after,
-video frames), and SVG input through `resvg`.
 
 ## kit gallery — options to choose from
 
