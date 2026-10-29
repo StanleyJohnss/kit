@@ -157,7 +157,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
-    let (probes, failure) = browser::run(&chromium.path, load.timeout, async |browser| {
+    let (probes, failure) = browser::run(&chromium.path, load.timeout, &[], async |browser| {
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);

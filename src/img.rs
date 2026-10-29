@@ -944,7 +944,7 @@ fn link_target(path: &Path) -> Result<PathBuf> {
 
 /// Creates a file in `dir` that did not exist before, so that no file or symlink someone else put
 /// there in advance receives the image.
-fn temp_file(dir: &Path) -> Result<(PathBuf, File)> {
+pub fn temp_file(dir: &Path) -> Result<(PathBuf, File)> {
     for attempt in 0..100 {
         let temp = dir.join(format!(".kit-{}-{attempt}.tmp", std::process::id()));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {

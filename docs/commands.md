@@ -355,7 +355,7 @@ The scene contract of the four project renderers stays:
 
 - `window.renderFrame(t)` draws the frame at `t` seconds as a pure function of time, and may
   return a promise; `window.assetsReady` is a promise kit awaits once; the frame is the box of
-  `#stage`;
+  `#stage`, which for `render` must sit on whole pixels and have the film's size;
 - `film.json` next to the scene sets `width`, `height`, `duration`, `fps` (30 by default) and
   `scale` (1), and reaches the scene as `window.FILM` before its own scripts run;
 - `window.CUES` and `sfx.json` set the sounds (not used yet).
@@ -387,14 +387,16 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   process group and is killed with it;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
   directory; `--out` must end in `.mp4`. Every 300 frames kit prints the progress to stderr;
-- missing ffmpeg exits with 3 before the browser starts, an odd width or height with 2. The
-  page's errors are printed as warnings after the file.
+- missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
+  whose box is not the film's width and height, exit with 2. The page's errors are printed as
+  warnings after the file.
 
 **`kit film stills FILM --at T1,T2… | --every S [--sheet] [--out DIR]`** takes the same scene
 flags and saves PNG frames, `still-T.png` with T to two decimals, in `film/NAME/` of kit's
 output directory or in `--out DIR`. `--every S` takes a frame every S seconds from 0 to the end.
 `--sheet` also lays them out on `sheet.png`, each under its time, through `kit img sheet`'s
-code, scaled to at most 480 pixels wide. A call takes 200 stills at most. This was the most
+code, scaled to at most 480 pixels wide. A call takes 200 stills at most, and two times that
+give the same file name, such as 0.501 and 0.504, exit with 2. This was the most
 common run: 283 of 551 render runs in polyshop.
 
 ```
@@ -420,8 +422,10 @@ Next, in separate PRs:
   24–28, AAC 128k, the poster through `-ss t -frames:v 1 -q:v 3`.
 - Music analysis (BPM, drops).
 
-polyshop and Sundial launch Chromium with `--font-render-hinting=none`; kit uses the switches
-of `kit shot`, so glyph edges may differ by a hair from their renders.
+kit launches Chromium with the switches of `kit shot` plus `--allow-file-access-from-files`,
+which the Sundial, polyshop and ratecard renderers pass so that a scene can read its sibling
+files. polyshop and Sundial also pass `--font-render-hinting=none`, which kit does not, so
+glyph edges may differ by a hair from their renders.
 
 Sources:
 

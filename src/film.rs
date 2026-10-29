@@ -199,7 +199,9 @@ impl Scene {
         };
         let view = View::new(self.width, self.height, Some(self.scale), false, false);
         let _slot = slot::browser(self.timeout)?;
-        browser::run(&chromium.path, self.timeout, async |browser| {
+        // The project renderers pass it too: scenes read their sibling files with XHR and fetch.
+        let switches = ["allow-file-access-from-files"];
+        browser::run(&chromium.path, self.timeout, &switches, async |browser| {
             let visit = page::visit(browser, &load, view, async |page| {
                 let [x, y, width, height]: [f64; 4] = evaluate(page, READY.into()).await?;
                 work(page, enclosing(x, y, width, height)).await
@@ -305,6 +307,14 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     let total = (scene.duration * f64::from(scene.fps)).round().max(1.0) as usize;
     let started = Instant::now();
     let visit = scene.open(async |page, stage| {
+        // The video and the size kit reports are the film's, so the frames must be its size.
+        if (stage.width, stage.height) != (f64::from(scene.width), f64::from(scene.height)) {
+            return Err(Stop::Failed(usage(format!(
+                "#stage covers {}x{} pixels, the film is {}x{}: it must sit on whole pixels \
+                 and have the film's size",
+                stage.width, stage.height, scene.width, scene.height
+            ))));
+        }
         let mut encoder = Encoder::start(&ffmpeg, &scene, args.crf, &out)?;
         for index in 0..total {
             let t = index as f64 / f64::from(scene.fps);
@@ -327,6 +337,8 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
 struct Encoder {
     child: Child,
     temp: PathBuf,
+    /// ffmpeg has been waited for, so its pid and group id may already be another process's.
+    reaped: bool,
     done: bool,
 }
 
@@ -334,8 +346,16 @@ impl Encoder {
     fn start(ffmpeg: &Path, scene: &Scene, crf: u8, out: &Path) -> Result<Encoder> {
         let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let name = out.file_name().unwrap_or_default().to_string_lossy();
-        let temp = dir.join(format!(".{name}.{}.part", std::process::id()));
+        // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
+        let (temp, _) = img::temp_file(dir)?;
+        let child = Self::spawn(ffmpeg, scene, crf, &temp);
+        if child.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        Ok(Encoder { child: child?, temp, reaped: false, done: false })
+    }
+
+    fn spawn(ffmpeg: &Path, scene: &Scene, crf: u8, temp: &Path) -> Result<Child> {
         let fps = scene.fps.to_string();
         let mut command = Process::new(ffmpeg);
         command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
@@ -346,20 +366,19 @@ impl Encoder {
         }
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string()]);
         command.args(["-pix_fmt", "yuv420p", "-profile:v", "high", "-fps_mode", "cfr"]);
-        command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(&temp);
-        let child = command
+        command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(temp);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .process_group(0)
             .spawn()
-            .with_context(|| format!("starting {}", ffmpeg.display()))?;
-        Ok(Encoder { child, temp, done: false })
+            .with_context(|| format!("starting {}", ffmpeg.display()))
     }
 
     fn write(&mut self, frame: &[u8]) -> Result<()> {
         let stdin = self.child.stdin.as_mut().context("ffmpeg's input is closed")?;
         if stdin.write_all(frame).is_err() {
-            let status = self.child.wait()?;
+            let status = self.kill()?;
             bail!("ffmpeg stopped taking frames ({status})");
         }
         Ok(())
@@ -368,7 +387,9 @@ impl Encoder {
     /// Ends the input, waits for ffmpeg and moves the video to `out`. Returns its size.
     fn finish(mut self, out: &Path) -> Result<u64> {
         drop(self.child.stdin.take());
-        let status = self.child.wait()?;
+        let status = self.child.wait();
+        self.reaped = status.is_ok();
+        let status = status?;
         if !status.success() {
             bail!("ffmpeg failed ({status})");
         }
@@ -376,18 +397,26 @@ impl Encoder {
         self.done = true;
         Ok(fs::metadata(out)?.len())
     }
+
+    /// Kills ffmpeg's group and reaps ffmpeg, in this order: until it is reaped, its pid, which
+    /// is the group id, cannot be reused by an unrelated process.
+    fn kill(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        // SAFETY: kill takes plain integers and touches no memory of ours.
+        unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+        let status = self.child.wait();
+        self.reaped = status.is_ok();
+        status
+    }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        if self.done {
-            return;
+        if !self.reaped {
+            let _ = self.kill();
         }
-        // SAFETY: kill takes plain integers and touches no memory of ours. The group is ffmpeg's
-        // own until it is reaped below.
-        unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
-        let _ = self.child.wait();
-        let _ = fs::remove_file(&self.temp);
+        if !self.done {
+            let _ = fs::remove_file(&self.temp);
+        }
     }
 }
 
@@ -413,6 +442,16 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
         }
         None => args.at,
     };
+    // A still is named by its time to two decimals, so two times that round alike would write
+    // one file.
+    let mut stamps: Vec<String> = Vec::new();
+    for t in &times {
+        let stamp = format!("{t:.2}");
+        if stamps.contains(&stamp) {
+            return Err(usage(format!("two of the times give still-{stamp}.png")));
+        }
+        stamps.push(stamp);
+    }
     let dir = match args.out {
         Some(dir) => dir,
         None => default_out(ctx.project.as_ref(), "film")?.join(&scene.name),
@@ -426,14 +465,14 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
     })?;
     let mut files = Vec::new();
     let mut labels = Vec::new();
-    for (t, png) in times.iter().zip(&visit.value) {
-        let path = dir.join(format!("still-{t:.2}.png"));
+    for (stamp, png) in stamps.iter().zip(&visit.value) {
+        let path = dir.join(format!("still-{stamp}.png"));
         let bytes = img::write_file(&path, |mut file| Ok(file.write_all(png)?))?;
         let reader =
             image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
         let (width, height) = reader.into_dimensions().context("reading a frame")?;
         files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
-        labels.push(format!("{t:.2}s"));
+        labels.push(format!("{stamp}s"));
     }
     if let Some(first) = files.first_mut() {
         first.warnings = visit.warnings;

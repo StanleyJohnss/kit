@@ -170,7 +170,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let slot = slot::browser(plan.load.timeout)?;
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
-    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, async |browser| {
+    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, &[], async |browser| {
         let mut files = Vec::new();
         for (&view, path) in plan.views.iter().zip(&plan.paths) {
             if let Err(error) = capture(browser, &plan, view, path, &mut files).await {
