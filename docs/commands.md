@@ -2200,7 +2200,8 @@ removed old release 20261027T110312Z-0c9a7e1
    - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
      verdict, the file `runs/ID.verdict`;
    - on `ok`, keeps the release and removes the releases older than the newest `keep`, never
-     the live one or the one live before it, which a rollback goes back to. A removal renames
+     the live one or the one live before it, which a rollback goes back to. Only directories
+     with names kit gives (`YYYYMMDDTHHMMSSZ-SHA`) count and go, oldest first. A removal renames
      the release to `NAME.partial` first, so a delete that fails partway leaves no half release
      in the list;
    - on `abort`, a failed `after` or no verdict in time, switches `current` back to the release

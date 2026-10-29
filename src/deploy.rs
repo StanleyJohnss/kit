@@ -1652,12 +1652,17 @@ exit "$code"
         let bench = Bench::new("prune");
         let target = bench.target(None);
         let first = bench.deploy(&target, "1");
+        // Directories kit did not name neither count nor go.
+        let others =
+            ["0-old", "backup copy"].map(|name| bench.dir.join("host/releases").join(name));
+        others.iter().for_each(|dir| fs::create_dir(dir).unwrap());
         bench.deploy(&target, "2");
         bench.rollback(&target).unwrap();
         // Three releases with keep = 2, but the first is the one a rollback goes back to.
         let third = bench.deploy(&target, "3");
         assert_eq!(third.previous.as_deref(), Some(first.release.as_str()));
         assert!(third.removed.is_empty());
+        assert!(others.iter().all(|dir| dir.is_dir()));
         assert_eq!(bench.rollback(&target).unwrap().release, first.release);
         fs::remove_dir_all(&bench.dir).unwrap();
     }

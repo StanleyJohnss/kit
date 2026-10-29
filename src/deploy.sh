@@ -185,17 +185,25 @@ transact() {
     note "done $outcome $(live)"
 }
 
+# Whether $1 is a release directory kit named: the UTC time of the deploy, then the commit.
+# They sort by the time in any locale, and other directories in releases/ stay out of prune.
+named() {
+    case ${1##*/} in
+    *.partial | *[!A-Za-z0-9._-]*) return 1 ;;
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-?*) [ -d "$1" ] ;;
+    *) return 1 ;;
+    esac
+}
+
 # Removes the releases past the newest $keep, oldest first, never $release or $previous, the one
-# a rollback goes back to. Release names sort by the time of the deploy.
+# a rollback goes back to.
 prune() {
     count=0
     for dir in "$base"/releases/*; do
-        case $dir in *.partial) continue ;; esac
-        if [ -d "$dir" ]; then count=$((count + 1)); fi
+        if named "$dir"; then count=$((count + 1)); fi
     done
     for dir in "$base"/releases/*; do
-        case $dir in *.partial) continue ;; esac
-        if [ ! -d "$dir" ]; then continue; fi
+        if ! named "$dir"; then continue; fi
         if [ "$count" -le "$keep" ]; then break; fi
         count=$((count - 1))
         name=${dir##*/}
