@@ -60,8 +60,11 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
   `--out` means JPEG. polyshop shoots its screens in JPEG q66–70
   (`~/dev/polyshop/design/qa/*.mjs`). WebP comes from `kit img convert`.
-- `--slice PX` also cuts each capture into strips of PX pixels, like `kit img slice`: they are
-  listed after the capture, named `<capture>-part1`, `-part2`… and keep its format.
+- `--slice PX` also cuts each capture taller than PX into strips of PX pixels, like
+  `kit img slice`: they are listed after the capture, named `<capture>-part1`, `-part2`… and
+  keep its format. A JPEG capture to slice comes from Chromium as a PNG, and kit compresses the
+  capture and each strip once. kit's JPEG keeps colour at full resolution and is about 1.4 times
+  larger than Chromium's at the same quality.
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` gets at least 5 seconds more.
@@ -165,19 +168,22 @@ inline Pillow snippets.
   and pages reach ~17,000 px. A strip repeats the last `--overlap` pixels of the one before,
   and `--scale` resizes each strip. Strips that a longer image left in the same place earlier
   get a warning on the last line.
-- `diff A B --threshold 24` compares pixels by their largest channel difference. Identical
-  images print `A = B: identical`. Otherwise kit writes a picture of the difference: red where
-  a pixel differs by more than the threshold, amber where it differs by that much or less, and
-  A in light grey elsewhere. The line gives the counts, their share of the pixels and the box
-  around the pixels beyond the threshold. Such pixels, and images of different sizes, exit
-  with 1.
+- `diff A B --threshold 24` compares pixels as they show: by their largest channel difference,
+  with colours weighed by alpha, so transparent pixels match whatever colour they hide.
+  Identical images print `A = B: identical`, with a warning when a picture of an earlier run
+  lies where this one would go. Otherwise kit writes a picture of the difference: red where a
+  pixel differs by more than the threshold, amber where it differs by that much or less, and A
+  in light grey elsewhere. Images of different sizes lie over each other from the top left
+  corner, and the pixels only one of them has are red. The line gives the sizes when they
+  differ, the counts, their share of the pixels and the box around the red pixels. Red pixels
+  exit with 1.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
 
 Results go to `img/` in the output directory, named after the input with a suffix: `-crop`,
 `-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, and none for `convert`. A `--out` with an image
 extension is the file for a single input (for `slice`, the name the strips start with), and
 its extension sets the format; any other `--out` is a directory. The picture of `diff` is a
-PNG unless `--out` names another format. Without such
+PNG unless `--out` names another format, and `--out` may name neither A nor B. Without such
 an `--out` a result keeps the input's format, and a JPEG input is written at quality 90. JPEG
 has no transparency, so transparent pixels go on white.
 
@@ -195,8 +201,8 @@ Results have 8 bits per channel. Each goes to a new temporary file that is then 
 failed write leaves the old file as it was. An existing file keeps its permissions without
 set-id bits. A symlink of yours at the result is written where it points, also when that file
 does not exist yet; somebody else's symlink is replaced. The files written before a failure are
-listed before the error. `--json` prints the files, and for `diff` the counts, the box and the
-picture.
+listed before the error. `--json` prints the files, and for `diff` the sizes, the counts, the
+box and the picture.
 
 Next, in a separate PR: `sheet`, a grid with labels (light and dark theme, before and after,
 video frames), and SVG input through `resvg`.

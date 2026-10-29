@@ -274,12 +274,11 @@ fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
         (None, Some(width)) => format!("-w{width}"),
         (None, None) => unreachable!("clap requires --scale or --width"),
     };
-    let scaled = |side: u32, scale: f64| (f64::from(side) * scale).round() as u32;
     let size = |input: &Input| match (args.scale, args.width) {
-        (Some(scale), _) => (scaled(input.width, scale), scaled(input.height, scale)),
+        (Some(scale), _) => scaled_size(input.width, input.height, Some(scale)),
         (None, to_width) => {
             let to_width = to_width.unwrap_or(input.width);
-            (to_width, scaled(input.height, f64::from(to_width) / f64::from(input.width)))
+            (to_width, scale_side(input.height, f64::from(to_width) / f64::from(input.width)))
         }
     };
     let jobs = plan(ctx, &args.files, args.out.as_deref(), &suffix, None)?;
@@ -317,68 +316,87 @@ fn slice(ctx: &Ctx, args: SliceArgs) -> Result<()> {
     if args.scale.is_some_and(|scale| scale.is_nan() || scale <= 0.0) {
         return Err(usage("--scale must be above 0"));
     }
-    let (bases, _) = name_results(ctx, &args.files, args.out.as_deref(), "", None)?;
+    let (bases, _) = name_results(ctx, &args.files, args.out.as_deref(), "", None, None)?;
     let jobs = strip_jobs(bases, args.height, args.overlap, args.scale)?;
-    check_paths(&jobs, false)?;
+    check_paths(&jobs, &[], false)?;
     finish(ctx, write_all(&jobs, |job, image| cut_strip(job, image, args.scale)))
 }
 
-/// Cuts a capture `kit shot` has just written into strips of `height` pixels next to it, in its
-/// format. Returns the strips written and the error that stopped them, if any.
+/// Cuts a capture `kit shot` has just taken and listed last in `files` into strips of `height`
+/// rows next to its file, from its pixels and in its format, and lists them after it. A capture
+/// that fits in one strip gets none.
 pub fn slice_capture(
+    image: &DynamicImage,
     path: &Path,
     height: u32,
     format: Format,
-) -> (Vec<FileResult>, Option<anyhow::Error>) {
-    let jobs = Input::open(path).and_then(|input| {
-        let base =
-            Job { input, path: path.to_path_buf(), format, rows: None, warnings: Vec::new() };
-        let jobs = strip_jobs(vec![base], height, 0, None)?;
-        check_paths(&jobs, false)?;
-        Ok(jobs)
-    });
-    match jobs {
-        Ok(jobs) => write_all(&jobs, |job, image| cut_strip(job, image, None)),
-        Err(error) => (Vec::new(), Some(error)),
+    files: &mut Vec<FileResult>,
+) -> Result<()> {
+    let strips = match image.height() > height {
+        true => strip_rows(image.height(), height, 0),
+        false => Vec::new(),
+    };
+    for (index, &(top, rows)) in strips.iter().enumerate() {
+        check_size(image.width(), rows, format)?;
+        let strip = image.crop_imm(0, top, image.width(), rows);
+        files.push(save(&strip, &part_path(path, index + 1, format), format)?);
     }
+    if let (Some(warning), Some(last)) = (stale_parts(path, strips.len(), format), files.last_mut())
+    {
+        last.warnings.push(warning);
+    }
+    Ok(())
 }
 
-/// The strips of each base result: `<base name>-part1`, `-part2`… next to it, of `height` rows
-/// each, the next one starting `overlap` rows before the end of the last.
+/// The strips of each base result: `<base name>-part1`, `-part2`… next to it.
 fn strip_jobs(bases: Vec<Job>, height: u32, overlap: u32, scale: Option<f64>) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     for base in bases {
-        let (dir, name, extension) =
-            (parent(&base.path), stem(&base.path), base.format.extension());
-        let part = |index: usize| dir.join(format!("{name}-part{index}.{extension}"));
-        let (total, mut top, mut index) = (base.input.height, 0, 1);
-        loop {
-            let rows = height.min(total - top);
+        let rows = strip_rows(base.input.height, height, overlap);
+        let count = rows.len();
+        for (index, (top, rows)) in rows.into_iter().enumerate() {
             let (width, strip_height) = scaled_size(base.input.width, rows, scale);
             check_size(width, strip_height, base.format)?;
             jobs.push(Job {
                 input: base.input.clone(),
-                path: part(index),
+                path: part_path(&base.path, index + 1, base.format),
                 format: base.format,
                 rows: Some((top, rows)),
                 warnings: Vec::new(),
             });
-            if u64::from(top) + u64::from(height) >= u64::from(total) {
-                break;
-            }
-            (top, index) = (top + height - overlap, index + 1);
         }
-        // Strips of a longer image sliced here before would pass for this one's.
-        if part(index + 1).exists() {
-            let stale = part(index + 1);
-            let stale = stale.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            jobs.last_mut()
-                .expect("an image has a strip")
-                .warnings
-                .push(format!("{stale} and later parts are from an earlier run"));
+        if let Some(warning) = stale_parts(&base.path, count, base.format) {
+            jobs.last_mut().expect("an image has a strip").warnings.push(warning);
         }
     }
     Ok(jobs)
+}
+
+/// The top row and height of each strip of an image `total` rows tall: `height` rows each, the
+/// next one starting `overlap` rows before the end of the last.
+fn strip_rows(total: u32, height: u32, overlap: u32) -> Vec<(u32, u32)> {
+    let mut rows = Vec::new();
+    let mut top = 0;
+    loop {
+        rows.push((top, height.min(total - top)));
+        if u64::from(top) + u64::from(height) >= u64::from(total) {
+            return rows;
+        }
+        top += height - overlap;
+    }
+}
+
+/// The file of strip `index` of `base`: `<base name>-part<index>` next to it.
+fn part_path(base: &Path, index: usize, format: Format) -> PathBuf {
+    parent(base).join(format!("{}-part{index}.{}", stem(base), format.extension()))
+}
+
+/// A warning when a strip after the last `count` of `base` exists: a longer image sliced there
+/// before left strips that would pass for this one's.
+fn stale_parts(base: &Path, count: usize, format: Format) -> Option<String> {
+    let next = part_path(base, count + 1, format);
+    let name = next.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    next.exists().then(|| format!("{name} and later parts are from an earlier run"))
 }
 
 /// Cuts the strip of `job` out of `image`, scaled by `scale`.
@@ -392,22 +410,29 @@ fn cut_strip(job: &Job, image: &DynamicImage, scale: Option<f64>) -> Option<Dyna
     })
 }
 
-/// A size scaled by `scale`, at least a pixel on a side.
+/// A size scaled by `scale`.
 fn scaled_size(width: u32, height: u32, scale: Option<f64>) -> (u32, u32) {
     let Some(scale) = scale else { return (width, height) };
-    let side = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
-    (side(width), side(height))
+    (scale_side(width, scale), scale_side(height, scale))
+}
+
+/// A side scaled by `scale`, at least a pixel.
+fn scale_side(side: u32, scale: f64) -> u32 {
+    ((f64::from(side) * scale).round() as u32).max(1)
 }
 
 #[derive(Serialize)]
 struct DiffReport {
     a: PathBuf,
     b: PathBuf,
+    a_size: [u32; 2],
+    b_size: [u32; 2],
+    /// The compared area: both images over each other.
     width: u32,
     height: u32,
     pixels: u64,
     threshold: u8,
-    /// Pixels with a channel that differs by more than the threshold.
+    /// Pixels with a channel that differs by more than the threshold, or that one image lacks.
     differing: u64,
     /// Pixels that differ by the threshold or less.
     close: u64,
@@ -415,62 +440,67 @@ struct DiffReport {
     #[serde(rename = "box")]
     area: Option<[u32; 4]>,
     picture: Option<FileResult>,
+    /// A picture an earlier run left where this one would be, when the images are identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    earlier_picture: Option<PathBuf>,
 }
 
 fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
-    let (a, b) = (Input::open(&args.a)?, Input::open(&args.b)?);
-    let (width, height) = (a.width, a.height);
-    if (width, height) != (b.width, b.height) {
-        return Err(anyhow!("the sizes differ: {width}x{height} and {}x{}", b.width, b.height));
-    }
-    // The picture is a PNG unless --out names another format.
-    let named = match &args.out {
-        Some(out) => Format::of_path(out)?,
-        None => None,
-    };
-    let format = named.unwrap_or(Format::Png);
-    let name = format!("{}-diff.png", stem(&args.a));
-    let path = match (&args.out, named) {
-        (Some(file), Some(_)) => shown(file)?,
-        (Some(dir), None) => shown(&dir.join(name))?,
-        (None, _) => default_out(ctx.project.as_ref(), "img")?.join(name),
-    };
-    for input in [&a, &b] {
-        if identity(&path).is_some() && identity(&path) == identity(&input.path) {
-            let input = input.path.display();
-            return Err(usage(format!(
-                "{input}: the picture would replace it; pass another --out"
-            )));
-        }
-    }
+    // The picture is a PNG unless --out names another format, and replaces neither image.
+    let a = std::slice::from_ref(&args.a);
+    let (jobs, _) = name_results(ctx, a, args.out.as_deref(), "-diff", None, Some(Format::Png))?;
+    let b = Input::open(&args.b)?;
+    check_paths(&jobs, &[&b], false)?;
+    let Job { input: a, path, format, .. } = jobs.into_iter().next().expect("one image, one job");
+    // Images of different sizes are compared over each other, and the rows or columns only one
+    // of them has count as differing.
+    let (width, height) = (a.width.max(b.width), a.height.max(b.height));
     check_size(width, height, format)?;
-    let (pixels_a, pixels_b) = (a.load()?.to_rgba8(), b.load()?.to_rgba8());
+    let (pixels_a, pixels_b) = (a.load()?.into_rgba8(), b.load()?.into_rgba8());
     let mut picture = RgbImage::new(width, height);
     let (mut differing, mut close) = (0u64, 0u64);
     let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
-    for ((x, y, pa), pb) in pixels_a.enumerate_pixels().zip(pixels_b.pixels()) {
-        let delta = pa.0.iter().zip(pb.0).map(|(&p, q)| p.abs_diff(q)).max().unwrap_or(0);
-        let shown = if delta > args.threshold {
-            differing += 1;
-            (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x), bottom.max(y));
-            Rgb([255, 0, 0])
-        } else if delta > 0 {
-            close += 1;
-            Rgb([255, 190, 0])
-        } else {
-            faded(pa)
+    for (x, y, shown) in picture.enumerate_pixels_mut() {
+        let delta = match (pixels_a.get_pixel_checked(x, y), pixels_b.get_pixel_checked(x, y)) {
+            (Some(pa), Some(pb)) => Some(visible_delta(pa, pb)),
+            _ => None,
         };
-        picture.put_pixel(x, y, shown);
+        *shown = match delta {
+            Some(0) => faded(pixels_a.get_pixel(x, y)),
+            Some(delta) if delta <= args.threshold => {
+                close += 1;
+                Rgb([255, 190, 0])
+            }
+            _ => {
+                differing += 1;
+                (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x), bottom.max(y));
+                Rgb([255, 0, 0])
+            }
+        };
     }
     let area = (differing > 0).then(|| [left, top, right - left + 1, bottom - top + 1]);
     let picture = match differing + close {
         0 => None,
         _ => Some(save(&DynamicImage::ImageRgb8(picture), &path, format)?),
     };
+    let earlier_picture = (picture.is_none() && path.exists()).then_some(path);
     let pixels = u64::from(width) * u64::from(height);
-    let (a, b, threshold) = (a.path, b.path, args.threshold);
-    let report =
-        DiffReport { a, b, width, height, pixels, threshold, differing, close, area, picture };
+    let (a_size, b_size) = ([a.width, a.height], [b.width, b.height]);
+    let report = DiffReport {
+        a: a.path,
+        b: b.path,
+        a_size,
+        b_size,
+        width,
+        height,
+        pixels,
+        threshold: args.threshold,
+        differing,
+        close,
+        area,
+        picture,
+        earlier_picture,
+    };
     if ctx.json {
         print_json(&report)?;
     } else {
@@ -484,17 +514,29 @@ fn print_diff(report: &DiffReport) {
     let (width, height, pixels, threshold) =
         (report.width, report.height, report.pixels, report.threshold);
     let Some(picture) = &report.picture else {
-        println!("{} = {}: identical, {width}x{height}", report.a.display(), report.b.display());
+        let (a, b) = (report.a.display(), report.b.display());
+        let earlier = match &report.earlier_picture {
+            Some(path) => format!("; {} is from an earlier run", path.display()),
+            None => String::new(),
+        };
+        println!("{a} = {b}: identical, {width}x{height}{earlier}");
         return;
     };
     let share = |count: u64| match count as f64 * 100.0 / pixels as f64 {
         share if share < 0.01 => "<0.01%".to_owned(),
         share => format!("{share:.2}%"),
     };
+    let (sizes, lacking) = match (report.a_size, report.b_size) {
+        (a, b) if a != b => (
+            format!("sizes {}x{} and {}x{}; ", a[0], a[1], b[0], b[1]),
+            " or are in one image only",
+        ),
+        _ => (String::new(), ""),
+    };
     let found = match report.area {
         Some([x, y, w, h]) => format!(
-            "{} of {pixels} pixels ({}) differ by more than {threshold}, box {x},{y} {w}x{h}; \
-             {} more by {threshold} or less",
+            "{} of {pixels} pixels ({}) differ by more than {threshold}{lacking}, box {x},{y} \
+             {w}x{h}; {} more by {threshold} or less",
             report.differing,
             share(report.differing),
             report.close
@@ -506,13 +548,27 @@ fn print_diff(report: &DiffReport) {
         ),
     };
     let (path, bytes) = (picture.path.display(), size(picture.bytes));
-    println!("{path} {width}x{height} {bytes}  {found}");
+    println!("{path} {width}x{height} {bytes}  {sizes}{found}");
+}
+
+/// The largest channel difference between two pixels as they show: colours are weighed by
+/// alpha, so transparent pixels match whatever colour they hide.
+fn visible_delta(a: &Rgba<u8>, b: &Rgba<u8>) -> u8 {
+    let shown = |pixel: &Rgba<u8>| {
+        let alpha = u16::from(pixel[3]);
+        let [r, g, b, _] = pixel.0.map(|channel| ((u16::from(channel) * alpha + 127) / 255) as u8);
+        [r, g, b, pixel[3]]
+    };
+    let (a, b) = (shown(a), shown(b));
+    a.iter().zip(b).map(|(&p, q)| p.abs_diff(q)).max().unwrap_or(0)
 }
 
 /// A light grey version of an unchanged pixel, so the differences stand out.
 fn faded(pixel: &Rgba<u8>) -> Rgb<u8> {
-    let [r, g, b, _] = pixel.0;
-    let luma = (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000;
+    let [r, g, b, alpha] = pixel.0.map(u32::from);
+    // The pixel as it shows on white.
+    let [r, g, b] = [r, g, b].map(|channel| (channel * alpha + 255 * (255 - alpha)) / 255);
+    let luma = (299 * r + 587 * g + 114 * b) / 1000;
     let grey = (255 - (255 - luma) / 4) as u8;
     Rgb([grey, grey, grey])
 }
@@ -574,22 +630,23 @@ fn plan(
     suffix: &str,
     asked: Option<Format>,
 ) -> Result<Vec<Job>> {
-    let (jobs, exact) = name_results(ctx, files, out, suffix, asked)?;
-    check_paths(&jobs, exact)?;
+    let (jobs, exact) = name_results(ctx, files, out, suffix, asked, None)?;
+    check_paths(&jobs, &[], exact)?;
     Ok(jobs)
 }
 
-/// Names the result of every input. A `--out` with an image extension is the file
-/// for a single input and sets the format; any other `--out` is a directory, and without `--out`
-/// it is `img/` in kit's output directory. There a result is `<input name><suffix>` with the
-/// extension of its format: `asked` by a flag, or else the input's.
-/// Returns them, and whether `--out` named the file.
+/// Names the result of every input. A `--out` with an image extension is the file for a single
+/// input and sets the format; any other `--out` is a directory, and without `--out` it is `img/`
+/// in kit's output directory. There a result is `<input name><suffix>` with the extension of its
+/// format: `asked` by a flag, or else `fallback`, or else the input's. Returns them, and whether
+/// `--out` named the file.
 fn name_results(
     ctx: &Ctx,
     files: &[PathBuf],
     out: Option<&Path>,
     suffix: &str,
     asked: Option<Format>,
+    fallback: Option<Format>,
 ) -> Result<(Vec<Job>, bool)> {
     let named = match out {
         Some(out) => Format::of_path(out)?,
@@ -606,7 +663,7 @@ fn name_results(
     let mut jobs = Vec::new();
     for file in files {
         let input = Input::open(file)?;
-        let format = Format::choose(asked, named, input.format)?;
+        let format = Format::choose(asked, named, fallback.unwrap_or(input.format))?;
         let path = match (out, named) {
             (Some(file), Some(_)) => shown(file)?,
             _ => shown(&dir.join(format!("{}{suffix}.{}", stem(file), format.extension())))?,
@@ -616,12 +673,13 @@ fn name_results(
     Ok((jobs, named.is_some()))
 }
 
-/// Refuses results that would replace an input or one another, by name (on the Mac in any case)
-/// or as one file through a symlink or hard link. Only a `--out` that names the single input
-/// itself may replace it. Names that do not exist yet can still be one file, and `write_all`
-/// catches those.
-fn check_paths(jobs: &[Job], exact: bool) -> Result<()> {
-    let inputs: Vec<_> = jobs.iter().map(|job| identity(&job.input.path)).collect();
+/// Refuses results that would replace an input, of a job or among `others`, or one another, by
+/// name (on the Mac in any case) or as one file through a symlink or hard link. Only a `--out`
+/// that names the single input itself may replace it. Names that do not exist yet can still be
+/// one file, and `write_all` catches those.
+fn check_paths(jobs: &[Job], others: &[&Input], exact: bool) -> Result<()> {
+    let inputs = jobs.iter().map(|job| &job.input).chain(others.iter().copied());
+    let inputs: Vec<_> = inputs.map(|input| (input, identity(&input.path))).collect();
     let (mut names, mut files) = (HashMap::new(), HashMap::new());
     for job in jobs {
         let name = job.path.to_string_lossy();
@@ -635,12 +693,12 @@ fn check_paths(jobs: &[Job], exact: bool) -> Result<()> {
             return Err(usage(format!("{other} and {input} would both write {path}")));
         }
         let Some(target) = target else { continue };
-        for (other, input) in jobs.iter().zip(&inputs) {
-            let own = std::ptr::eq(other, job);
-            if *input != Some(target) || own && exact {
+        for &(input, file) in &inputs {
+            let own = std::ptr::eq(input, &job.input);
+            if file != Some(target) || own && exact {
                 continue;
             }
-            let replaced = other.input.path.display();
+            let replaced = input.path.display();
             return Err(usage(if own {
                 format!("{replaced}: the result would replace it; pass another --out")
             } else {
@@ -758,7 +816,7 @@ fn see_through(image: &DynamicImage) -> bool {
 /// Writes `image` as `format` to a new temporary file next to the result and renames it over the
 /// result, so a failed write leaves the old file, which may be the input, as it was. An existing
 /// file keeps its permissions, without set-id bits.
-fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileResult> {
+pub fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileResult> {
     let target = link_target(path)?;
     let dir = parent(&target);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;

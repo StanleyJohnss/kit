@@ -195,37 +195,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let plan = plan(ctx, args)?;
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(plan.timeout)?;
-    let (captures, failure) = browser::run(&chromium.path, plan.timeout, async |browser| {
+    // Each capture is followed by its strips. The files written before a failure are on disk, so
+    // they are listed too.
+    let (files, failure) = browser::run(&chromium.path, plan.timeout, async |browser| {
         let mut files = Vec::new();
         for (&view, path) in plan.views.iter().zip(&plan.paths) {
-            match capture(browser, &plan, view, path).await {
-                Ok(file) => files.push(file),
-                Err(error) => {
-                    let scheme = if view.dark { " dark" } else { "" };
-                    return (files, Some(error.context(format!("{}px{scheme}", view.width))));
-                }
+            if let Err(error) = capture(browser, &plan, view, path, &mut files).await {
+                let scheme = if view.dark { " dark" } else { "" };
+                return (files, Some(error.context(format!("{}px{scheme}", view.width))));
             }
         }
         (files, None)
     })?;
     drop(slot);
-    // Each capture is followed by its strips. The captures taken before a failure are on disk,
-    // so they are listed too.
-    let mut files = Vec::new();
-    let mut slicing = None;
-    for capture in captures {
-        let path = capture.path.clone();
-        files.push(capture);
-        if let Some(height) = plan.slice
-            && slicing.is_none()
-        {
-            let (strips, error) = img::slice_capture(&path, height, plan.format);
-            files.extend(strips);
-            slicing = error.map(|error| error.context("slicing"));
-        }
-    }
     print_files(ctx.json, &files)?;
-    failure.or(slicing).map_or(Ok(()), Err)
+    failure.map_or(Ok(()), Err)
 }
 
 fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
@@ -433,28 +417,67 @@ impl From<CdpError> for Stop {
     }
 }
 
-/// Takes one view, starting over up to three times when the dev server reloads the page.
-async fn capture(browser: &Browser, plan: &Plan, view: View, path: &Path) -> Result<FileResult> {
+/// Takes one view and lists it in `files`, followed by its strips. Starts over up to three times
+/// when the dev server reloads the page.
+async fn capture(
+    browser: &Browser,
+    plan: &Plan,
+    view: View,
+    path: &Path,
+    files: &mut Vec<FileResult>,
+) -> Result<()> {
     for attempt in 1..=3 {
         let tab = browser.page(view, &plan.init_scripts).await?;
         let result = attempt_capture(&tab, plan, view).await;
         tab.close(browser).await;
         match result {
-            Ok((bytes, warnings)) => {
-                std::fs::write(path, &bytes)
-                    .with_context(|| format!("writing {}", path.display()))?;
-                let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-                    .with_guessed_format()?
-                    .into_dimensions()?;
-                let bytes = bytes.len() as u64;
-                return Ok(FileResult { path: path.to_path_buf(), width, height, bytes, warnings });
-            }
+            Ok((bytes, warnings)) => return write_capture(&bytes, warnings, plan, path, files),
             Err(Stop::Reloaded) if attempt < 3 => continue,
             Err(Stop::Reloaded) => bail!("the page reloaded during each of 3 attempts"),
             Err(Stop::Failed(error)) => return Err(error),
         }
     }
     unreachable!("the last attempt returns")
+}
+
+/// Writes the screenshot as the capture and, with `--slice`, its strips from the same pixels.
+fn write_capture(
+    bytes: &[u8],
+    warnings: Vec<String>,
+    plan: &Plan,
+    path: &Path,
+    files: &mut Vec<FileResult>,
+) -> Result<()> {
+    let image = match plan.slice {
+        Some(_) => Some(image::load_from_memory_with_format(bytes, image::ImageFormat::Png)?),
+        None => None,
+    };
+    let mut capture = match &image {
+        // With --slice a JPEG capture comes as a PNG, and kit compresses it.
+        Some(image) if plan.format != Format::Png => img::save(image, path, plan.format)?,
+        _ => {
+            std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+            let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()?
+                .into_dimensions()?;
+            let path = path.to_path_buf();
+            FileResult { path, width, height, bytes: bytes.len() as u64, warnings: Vec::new() }
+        }
+    };
+    capture.warnings = warnings;
+    files.push(capture);
+    match (image, plan.slice) {
+        (Some(image), Some(height)) => {
+            img::slice_capture(&image, path, height, plan.format, files).context("slicing")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The format Chromium sends: the capture's, or PNG with `--slice`, so that a JPEG capture and
+/// its strips are each compressed once from the same pixels.
+fn sent_format(plan: &Plan) -> Format {
+    if plan.slice.is_some() { Format::Png } else { plan.format }
 }
 
 /// The documents the main frame loaded and which of them reached network idle.
@@ -615,7 +638,7 @@ async fn screenshot(page: &chromiumoxide::Page, plan: &Plan, view: View) -> Resu
         };
         (clip, true)
     };
-    let (format, quality) = match plan.format {
+    let (format, quality) = match sent_format(plan) {
         Format::Png => (CaptureScreenshotFormat::Png, None),
         Format::Jpeg(quality) => (CaptureScreenshotFormat::Jpeg, Some(i64::from(quality))),
         Format::Webp => unreachable!("capture_format and named_format refuse WebP"),
