@@ -1734,10 +1734,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
   `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
-  stages `--all` runs by the kit.toml of the run, or when every stage is manual the stages the
-  run picked: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
-  The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal or an
-  error cut short is `interrupted`, and one whose slots stayed busy or that did not start
+  stages `--all` runs by the kit.toml of the run, or when every stage is manual those of the
+  run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
+  them: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
+  The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
+  is `interrupted` (one another error cut short stays `failed`), and one whose slots stayed busy or that did not start
   before the run ended is `not run`; neither counts as a result of the code. Past 1 MiB the next run drops the file's older half. A failure
   to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 

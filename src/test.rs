@@ -237,7 +237,7 @@ struct StageResult {
     log: Option<PathBuf>,
     note: Option<String>,
     /// The status the record of runs gets instead, for a result that says nothing about the
-    /// code: `interrupted` for a stage a signal or an error cut short, `not run` for one whose
+    /// code: `interrupted` for a stage a signal cut short, `not run` for one whose
     /// slots stayed busy.
     #[serde(skip)]
     recorded: Option<&'static str>,
@@ -446,12 +446,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             let result = match outcome {
                 Ok(result) => result,
                 Err(stage_error) => {
-                    // A stage cut short has not passed, so --rerun-failed runs it again.
+                    // A stage cut short has not passed, so --rerun-failed runs it again. Only a
+                    // signal makes it no result of the code; any other error is a failure.
                     let note = Some(format!("{stage_error:#}"));
                     error.get_or_insert(stage_error);
                     let name = stages[index].name.clone();
                     let log = Some(log);
-                    let (status, seconds, recorded) = ("failed", 0.0, Some("interrupted"));
+                    let recorded = (process::interrupted() != 0).then_some("interrupted");
+                    let (status, seconds) = ("failed", 0.0);
                     let failed = StageResult { name, status, seconds, log, note, recorded };
                     done[index] = Some(failed);
                     continue;
@@ -556,7 +558,7 @@ fn remember(
         profile: args.profile.clone(),
         base: args.base.clone(),
     };
-    let (stages, required) = (stage_runs(picked, results), required(all, picked));
+    let (stages, required) = (stage_runs(picked, results), required(all, args.profile.as_deref()));
     let (time, machine) = (stamp(true), checks::machine());
     let run = checks::Run { time, machine, head, tree, selection, required, stages };
     if let Err(error) = checks::append(root, &run) {
@@ -575,12 +577,17 @@ fn stage_runs(picked: &[&Stage], results: &[StageResult]) -> Vec<checks::StageRu
     picked.iter().map(run).collect()
 }
 
-/// The stages a merge needs passed: those `--all` runs, or when every stage is manual, those
-/// this run picked.
-fn required(all: &[Stage], picked: &[&Stage]) -> Vec<String> {
-    let every: Vec<&Stage> = all.iter().filter(|stage| !stage.manual).collect();
-    let every = if every.is_empty() { picked.to_vec() } else { with_needs(all, &every) };
-    every.iter().map(|stage| stage.name.clone()).collect()
+/// The stages a merge needs passed, with the stages they need: those `--all` runs, or when
+/// every stage is manual, those of `profile`. `--changed` and `--rerun-failed` narrow what a run
+/// runs, never this.
+fn required(all: &[Stage], profile: Option<&str>) -> Vec<String> {
+    let mut every: Vec<&Stage> = all.iter().filter(|stage| !stage.manual).collect();
+    if every.is_empty() {
+        let listed =
+            |stage: &&Stage| profile.is_some_and(|name| stage.profiles.iter().any(|p| p == name));
+        every = all.iter().filter(listed).collect();
+    }
+    with_needs(all, &every).iter().map(|stage| stage.name.clone()).collect()
 }
 
 fn print_stage(result: &StageResult) {
@@ -1091,11 +1098,12 @@ mod tests {
     }
 
     #[test]
-    fn with_every_stage_manual_a_run_requires_what_it_picked() {
-        let config = stages(
-            "[a]\ncommand = \"true\"\nmanual = true\n[b]\ncommand = \"true\"\nmanual = true\n",
-        );
-        assert_eq!(required(&config.stages, &[&config.stages[1]]), ["b"]);
+    fn with_every_stage_manual_a_run_requires_its_whole_profile() {
+        let stage = |name, profile| {
+            format!("[{name}]\ncommand = \"true\"\nmanual = true\nprofiles = [\"{profile}\"]\n")
+        };
+        let config = stages(&(stage("unit", "ci") + &stage("e2e", "ci") + &stage("load", "full")));
+        assert_eq!(required(&config.stages, Some("ci")), ["unit", "e2e"]);
     }
 
     #[test]

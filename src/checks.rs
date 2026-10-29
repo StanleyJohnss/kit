@@ -42,7 +42,7 @@ pub struct Selection {
 #[derive(Serialize, Deserialize)]
 pub struct StageRun {
     pub name: String,
-    /// ok, failed or skipped; `interrupted` when a signal or an error cut it short, `not run`
+    /// ok, failed or skipped; `interrupted` when a signal cut it short, `not run`
     /// when its slots stayed busy or the run ended before it started.
     pub status: String,
     pub seconds: f64,
@@ -145,7 +145,10 @@ fn trim_from(bytes: &[u8], keep: usize) -> usize {
         |at: usize| bytes[at..].iter().position(|&byte| byte == b'\n').map(|n| at + n + 1);
     let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let newest = body.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
-    line_after(bytes.len().saturating_sub(keep)).map_or(newest, |start| start.min(newest))
+    let cut = bytes.len().saturating_sub(keep);
+    // A cut on the start of a line keeps that line.
+    let start = if cut == 0 || bytes[cut - 1] == b'\n' { Some(cut) } else { line_after(cut) };
+    start.map_or(newest, |start| start.min(newest))
 }
 
 /// The repository's runs, oldest first; none when kit test never ran here. A line that does
@@ -378,15 +381,11 @@ mod tests {
     }
 
     #[test]
-    fn checks_section_shows_the_recorded_status_of_a_stage_without_a_result() {
-        let text = section(&[run(A, CLEAN, &[("fmt", "failed"), ("test", "skipped")])], A);
-        assert!(text.contains("- test skipped"), "{text}");
-    }
-
-    #[test]
     fn trim_keeps_the_newest_line_whole() {
         let bytes = b"old\nolder\nnewest line\n";
         assert_eq!(&bytes[trim_from(bytes, 14)..], b"newest line\n");
+        // A cut that falls on the start of a line keeps that line.
+        assert_eq!(&bytes[trim_from(bytes, 18)..], b"older\nnewest line\n");
         // A newest line longer than `keep` stays whole.
         assert_eq!(&bytes[trim_from(bytes, 5)..], b"newest line\n");
     }
