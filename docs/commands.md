@@ -504,12 +504,18 @@ $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --she
 
 The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
 ffprobe (exit 3 without them). A missing file and one ffprobe cannot read as a video exit
-with 2.
+with 2. They pass the file to ffmpeg as `file:PATH`, so a name that starts with `-` or holds a
+colon stays a file name. The video's size is the picture's after the stream's rotation, as
+ffmpeg decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's,
+up to the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C,
+SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its temporary file and exits with
+128 plus the signal.
 
 **`kit film look MP4 --at T1,T2… | --every S [--crop X,Y,W,H] [--zoom F] [--sheet] [--out DIR]`**
 saves the frames at those times as `look-T.png` in `film/NAME/` of kit's output directory, NAME
 being the file name without `.mp4`, or in `--out DIR`. Each frame comes from its own
-`ffmpeg -ss T -i MP4 -frames:v 1` through a pipe, without a glob or `-vsync`. `--crop` cuts a
+`ffmpeg -ss T -i MP4 -frames:v 1` through a pipe, without a glob or `-vsync`; a time inside
+the last frame's span gives that frame. `--crop` cuts a
 box in the video's pixels, `--zoom` then scales by the factor with `kit img zoom`'s filters,
 and `--sheet` lays the frames out on `look-sheet.png` like `stills --sheet`. Times follow the
 rules of `stills`; a time at or past the end, a box outside the video and a frame over 16,384
@@ -538,7 +544,7 @@ frozen: none
   black frames; `freezedetect=d=1` the spans where the picture stands still for a second or
   more, a span still open at the end lasting to the end;
 - `--sources` names the files and directories the video is made from. kit walks them, skipping
-  hidden names, symlinked directories and the video itself, and prints `fresh` when every file
+  hidden names, symlinked directories, dangling symlinks and the video itself, and prints `fresh` when every file
   is older than the video, or `stale` with the count and the newest file, and then exits
   with 1. A source that does not exist exits with 2.
 
@@ -559,11 +565,12 @@ $ kit film web /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --pro
 - the video goes through `scale=W:H:flags=lanczos`, libx264 `-preset slow -pix_fmt yuv420p
   -movflags +faststart` and AAC 128k;
 - `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
-  through `-ss T -frames:v 1 -q:v 3` at the same size;
+  through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
 - a video whose aspect ratio is not the profile's, a poster time at or past the end and an
   `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
 - the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
-  written to a new hidden file next to it and renamed over it when ffmpeg succeeds.
+  written to a new hidden file next to it and renamed over it when ffmpeg succeeds and wrote
+  something.
 
 Next, in separate PRs:
 

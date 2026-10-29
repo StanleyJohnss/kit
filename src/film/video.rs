@@ -1,10 +1,15 @@
 //! `kit film look`, `probe` and `web`: a finished MP4 through ffmpeg and ffprobe. More than half
 //! of the agents' ~1,800 ffmpeg calls extracted frames to look at.
 
+use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use image::GenericImageView;
@@ -16,7 +21,7 @@ use crate::Ctx;
 use crate::img::{self, Format, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, size, usage};
 use crate::project::default_out;
-use crate::{doctor, tools};
+use crate::{doctor, process, tools};
 
 #[derive(clap::Args)]
 pub struct LookArgs {
@@ -93,7 +98,9 @@ impl Profile {
     }
 }
 
-/// What ffprobe tells about a video.
+/// What ffprobe tells about a video. The size is the picture's as ffmpeg decodes it, turned by
+/// the stream's rotation, and the duration is the video stream's, which ends before the audio
+/// when the sound runs longer.
 #[derive(Serialize)]
 struct Media {
     path: PathBuf,
@@ -101,10 +108,22 @@ struct Media {
     height: u32,
     fps: f64,
     duration: f64,
+    /// When the last frame starts: a time between it and `duration` shows that frame.
+    #[serde(skip)]
+    last: f64,
     codec: String,
     pix_fmt: String,
     bytes: u64,
     audio: Option<String>,
+}
+
+impl Media {
+    /// The `-ss` for the frame shown at `t`. ffmpeg's exact seek gives the first frame that
+    /// starts at or after the time, so none for a time inside the last frame's span; such a
+    /// time seeks to that frame, a millisecond early, as ffprobe rounds its start up.
+    fn seek(&self, t: f64) -> String {
+        t.min(self.last - 0.001).max(0.0).to_string()
+    }
 }
 
 #[derive(Serialize)]
@@ -158,10 +177,10 @@ pub fn look(ctx: &Ctx, args: LookArgs) -> Result<()> {
     let mut labels = Vec::new();
     for (t, stamp) in times.iter().zip(&stamps) {
         let mut command = Process::new(&ffmpeg);
-        command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &t.to_string()]);
-        command.arg("-i").arg(&args.video);
+        command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &media.seek(*t)]);
+        command.arg("-i").arg(url(&args.video));
         command.args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"]);
-        let png = run(&mut command)?.stdout;
+        let png = run(&mut command, None)?.stdout;
         if png.is_empty() {
             bail!("ffmpeg gave no frame at {stamp}s");
         }
@@ -194,13 +213,13 @@ pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
         (!args.sources.is_empty()).then(|| sources(&args.video, &args.sources)).transpose()?;
     let mut command = Process::new(&ffmpeg);
     command.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-i"]);
-    command.arg(&args.video);
+    command.arg(url(&args.video));
     // A black frame is one with 98% of its pixels under 10% brightness; a freeze lasts a second.
     command.args(["-vf", "blackdetect=d=0.1:pix_th=0.1,freezedetect=d=1"]);
     if media.audio.is_some() {
         command.args(["-af", "ebur128=peak=true:framelog=quiet"]);
     }
-    let log = run(command.args(["-f", "null", "-"]))?.stderr;
+    let log = run(command.args(["-f", "null", "-"]), None)?.stderr;
     let log = String::from_utf8_lossy(&log);
     let black = spans(&log, "black_start:", "black_end:", media.duration);
     let frozen = spans(&log, "freeze_start:", "freeze_end:", media.duration);
@@ -219,7 +238,8 @@ pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
 }
 
 fn print_report(report: &Report) {
-    let Media { path, width, height, fps, duration, codec, pix_fmt, bytes, audio } = &report.media;
+    let Media { path, width, height, fps, duration, codec, pix_fmt, bytes, audio, .. } =
+        &report.media;
     let path = path.display();
     let fps = (fps * 1000.0).round() / 1000.0;
     println!("{path} {width}x{height} {fps} fps {duration:.2}s {codec} {pix_fmt} {}", size(*bytes));
@@ -272,7 +292,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let scale = format!("scale={width}:{height}:flags=lanczos");
     let crf = args.crf.unwrap_or(crf).to_string();
     let bytes = write_with(&ffmpeg, &out, |command| {
-        command.arg("-i").arg(&args.video).args(["-vf", &scale]);
+        command.arg("-i").arg(url(&args.video)).args(["-vf", &scale]);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
         command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
     })?;
@@ -284,7 +304,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     if let Some(t) = args.poster {
         let path = out.with_extension("jpg");
         let bytes = write_with(&ffmpeg, &path, |command| {
-            command.args(["-ss", &t.to_string(), "-i"]).arg(&args.video);
+            command.args(["-ss", &media.seek(t), "-i"]).arg(url(&args.video));
             command.args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-f", "mjpeg"]);
         })?;
         files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
@@ -297,14 +317,61 @@ fn program(name: &str) -> Result<PathBuf> {
         .ok_or_else(|| missing(format!("no {name}: {}", doctor::install_hint(name))))
 }
 
-/// Runs ffmpeg or ffprobe in its own process group. A failure gives the last line it logged.
-fn run(command: &mut Process) -> Result<Output> {
+/// `path` as an ffmpeg URL, so that a name starting with `-` or holding a colon stays a file.
+fn url(path: &Path) -> OsString {
+    let mut url = OsString::from("file:");
+    url.push(path);
+    url
+}
+
+/// The first of SIGINT, SIGTERM and SIGHUP kit received, or 0.
+static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn caught(signal: libc::c_int) {
+    CAUGHT.store(signal, Ordering::SeqCst);
+}
+
+/// Runs ffmpeg or ffprobe in its own process group. A Ctrl-C or a kill of kit's group does not
+/// reach that group, so kit catches those signals, kills the group, removes `temp` and exits.
+/// A failure gives the last line the program logged.
+fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+        unsafe { libc::signal(signal, caught as *const () as libc::sighandler_t) };
+    }
     let name = command.get_program().to_string_lossy().into_owned();
-    let output = command
+    let mut child = command
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .process_group(0)
-        .output()
+        .spawn()
         .with_context(|| format!("starting {name}"))?;
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let signal = CAUGHT.load(Ordering::SeqCst);
+        if signal != 0 {
+            // The group dies before its leader is reaped: until then the leader's pid, which is
+            // the group id, cannot pass to an unrelated process.
+            process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
+            let _ = child.wait();
+            if let Some(temp) = temp {
+                let _ = fs::remove_file(temp);
+            }
+            // After SIGHUP the terminal may be gone, and eprintln! would panic.
+            let _ = writeln!(std::io::stderr(), "kit: interrupted");
+            std::process::exit(128 + signal);
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let output = Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    };
     if !output.status.success() {
         let log = String::from_utf8_lossy(&output.stderr);
         let last = log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
@@ -313,8 +380,20 @@ fn run(command: &mut Process) -> Result<Output> {
     Ok(output)
 }
 
+/// Reads a child's pipe to its end on a thread of its own, so a full pipe cannot stall it.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
 /// Runs ffmpeg with its output in a new temporary file next to `out`, then renames that over
-/// `out`, so a failed encode leaves the old file. Returns the size written.
+/// `out`, so a failed encode, or one that wrote nothing, leaves the old file. Returns the size
+/// written.
 fn write_with(ffmpeg: &Path, out: &Path, args: impl FnOnce(&mut Process)) -> Result<u64> {
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -323,8 +402,12 @@ fn write_with(ffmpeg: &Path, out: &Path, args: impl FnOnce(&mut Process)) -> Res
     let mut command = Process::new(ffmpeg);
     command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
     args(&mut command);
-    let written = run(command.arg(&temp))
-        .and_then(|_| fs::rename(&temp, out).with_context(|| format!("writing {}", out.display())));
+    let written = run(command.arg(url(&temp)), Some(&temp)).and_then(|_| {
+        if fs::metadata(&temp)?.len() == 0 {
+            bail!("ffmpeg wrote nothing for {}", out.display());
+        }
+        fs::rename(&temp, out).with_context(|| format!("writing {}", out.display()))
+    });
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -339,24 +422,72 @@ fn media(path: &Path) -> Result<Media> {
     if !path.is_file() {
         return Err(usage(format!("{}: no such video", path.display())));
     }
-    let mut command = Process::new(ffprobe);
-    command.args(["-v", "error", "-of", "json", "-show_entries"]);
-    command.arg("format=duration:stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,sample_rate,channels");
-    let output =
-        run(command.arg(path)).map_err(|error| usage(format!("{}: {error:#}", path.display())))?;
+    let probe = |args: &[&str]| {
+        let mut command = Process::new(&ffprobe);
+        command.args(["-v", "error"]).args(args).arg(url(path));
+        run(&mut command, None).map_err(|error| usage(format!("{}: {error:#}", path.display())))
+    };
+    let output = probe(&[
+        "-of",
+        "json",
+        "-show_entries",
+        "format=duration,start_time:stream=codec_type,codec_name,width,height,pix_fmt,\
+         avg_frame_rate,sample_rate,channels:stream_side_data=rotation:stream_tags=rotate",
+    ])?;
     let json: Value = serde_json::from_slice(&output.stdout).context("reading ffprobe's report")?;
     let streams = json["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
     let stream = |kind: &str| streams.iter().find(|stream| stream["codec_type"] == kind);
     let text = |value: &Value| value.as_str().unwrap_or("?").to_owned();
     let side = |value: &Value| value.as_u64().and_then(|side| u32::try_from(side).ok());
-    let duration = json["format"]["duration"].as_str().and_then(|text| text.parse().ok());
-    let duration = duration.filter(|&duration: &f64| duration > 0.0);
-    let (Some(video), Some(duration)) = (stream("video"), duration) else {
-        return Err(usage(format!("{}: no video stream with a length", path.display())));
+    let number = |value: &Value| value.as_str().and_then(|text| text.parse::<f64>().ok());
+    let Some(video) = stream("video") else {
+        return Err(usage(format!("{}: no video stream", path.display())));
     };
     let (Some(width), Some(height)) = (side(&video["width"]), side(&video["height"])) else {
         return Err(usage(format!("{}: the video stream has no size", path.display())));
     };
+    // ffmpeg turns the frames it decodes by the stream's rotation: a phone's portrait video is
+    // stored landscape with a rotation of 90 or -90.
+    let rotation = video["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|data| data["rotation"].as_f64()))
+        .or_else(|| number(&video["tags"]["rotate"]))
+        .unwrap_or(0.0);
+    let (width, height) = if (rotation / 90.0).round().rem_euclid(2.0) == 1.0 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    // The video's own end and its last frame come from its packets, as the sound can run longer
+    // than the picture and the container's duration is the longer of the two.
+    let packets = probe(&[
+        "-select_streams",
+        "v:0",
+        "-of",
+        "csv=p=0",
+        "-show_entries",
+        "packet=pts_time,duration_time",
+    ])?;
+    let start = number(&json["format"]["start_time"]).unwrap_or(0.0);
+    let last = String::from_utf8_lossy(&packets.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',');
+            let pts = fields.next()?.trim().parse::<f64>().ok()?;
+            let span = fields.next().and_then(|span| span.trim().parse::<f64>().ok());
+            Some((pts - start, span.unwrap_or(0.0)))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    let (last, duration) = match last {
+        Some((last, span)) => (last, last + span),
+        None => {
+            let duration = number(&json["format"]["duration"]).unwrap_or(0.0);
+            (duration, duration)
+        }
+    };
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err(usage(format!("{}: the video stream has no length", path.display())));
+    }
     let rate = text(&video["avg_frame_rate"]);
     let fps = rate.split_once('/').and_then(|(frames, seconds)| {
         Some(frames.parse::<f64>().ok()? / seconds.parse::<f64>().ok()?)
@@ -371,6 +502,7 @@ fn media(path: &Path) -> Result<Media> {
         height,
         fps: fps.filter(|fps| fps.is_finite()).unwrap_or(0.0),
         duration,
+        last,
         codec: text(&video["codec_name"]),
         pix_fmt: text(&video["pix_fmt"]),
         bytes: fs::metadata(path)?.len(),
@@ -426,8 +558,10 @@ fn sources(video: &Path, sources: &[PathBuf]) -> Result<Sources> {
             {
                 let entry = entry?;
                 let hidden = entry.file_name().to_string_lossy().starts_with('.');
-                // A symlinked directory is not followed, so a link loop cannot run forever.
-                if !hidden && !(entry.file_type()?.is_symlink() && entry.path().is_dir()) {
+                // A symlinked directory is not followed, so a link loop cannot run forever, and
+                // a dangling symlink is no file.
+                let link = entry.file_type()?.is_symlink();
+                if !hidden && !(link && (entry.path().is_dir() || !entry.path().exists())) {
                     pending.push(entry.path());
                 }
             }
