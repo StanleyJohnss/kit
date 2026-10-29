@@ -2183,12 +2183,19 @@ removed old release 20261027T110312Z-0c9a7e1
    SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
    ID is kit's start time and pid. Each step goes into `runs/ID.state`; a new transaction
    removes the files of earlier ones, but for the newest, whose kit may still read them, and
-   those of one whose process still runs. The transaction writes its pid to `runs/ID.pid`
-   before anything else, and holds the lock until it ends: while that pid lives and its
-   arguments, read from `/proc` or `ps`, name the run, a deploy or rollback stops with the pid
-   and `deploy unlock` refuses. A pid that names something else after a reboot does not
-   count; should the host show no arguments, remove `runs/ID.pid` by hand once that pid is
-   no switch, then run `deploy unlock`. The transaction:
+   those of one that still runs. Its heartbeat, `runs/ID.beat`, holds the host's time: it is
+   written before the switch, and the call that starts the transaction returns only once it is
+   there, then a loop beside the transaction rewrites it every 2 seconds until the transaction
+   ends. A transaction runs while its state has no final line and its heartbeat is less than
+   10 seconds old; one whose heartbeat went stale without the final line ended without a
+   result, killed or with the host rebooted. The transaction holds the lock until it ends:
+   while it runs, a deploy or rollback stops with the heartbeat's path and `deploy unlock`
+   refuses. A state without a heartbeat, which a start call stopped before the first beat
+   leaves, stops neither. The heartbeat follows the wall clock, so a clock that jumps can
+   mislead it: one set forward 10 seconds or more makes a running transaction look ended until
+   its next beat, and one set back makes an ended one look running for as long as it went
+   back; remove `runs/ID.beat` by hand once no switch runs, then run `deploy unlock`. The
+   transaction:
    - makes `current.next`, a relative link to the release, and renames it over `current`
      (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A `current`
      that is a directory rather than a link stops it, and the release is removed, so a
@@ -2204,7 +2211,10 @@ removed old release 20261027T110312Z-0c9a7e1
      prints goes to `runs/ID.out`, which the next deploy removes. `after` and what it
      starts run with SIGINT, SIGQUIT and SIGHUP ignored: the host's shell starts them in the
      background, and no shell (dash, bash, BusyBox) can undo that. So start a server through
-     its service manager, such as `systemctl restart app`, rather than with `&` from `after`;
+     its service manager, such as `systemctl restart app`, rather than with `&` from `after`.
+     The state records the exit code of `after` and the last line of its output that is not
+     blank, found in the output's last 4 KiB; a failed switch records the last line of its
+     error;
    - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
      verdict, the file `runs/ID.verdict`;
    - on `ok`, keeps the release and removes the releases older than the newest `keep`, never
@@ -2219,8 +2229,10 @@ removed old release 20261027T110312Z-0c9a7e1
    - in every case lets the lock go and writes the final line, `done`, with the outcome and the
      release live at the end.
 5. kit follows the state with short calls, each waiting on the host up to 10 seconds for a new
-   line and bringing up to 64 KiB of the transaction's new output into kit's log, and prints
-   the switch; kit waits for the rest of that output after the final line. Once the host is
+   line, and prints the switch, quoting the last line the host recorded for a failed `after`.
+   Once the transaction has ended, kit appends `runs/ID.out` to its log byte for byte, with one
+   call; when that call fails, kit warns that the output stays in `runs/ID.out` on the host
+   until the next deploy, on stderr and in the log. Once the host is
    ready, the health URL must answer with a 2xx status, asked every 200 ms through the proxy
    until `--timeout`, as `kit wait` does; kit then writes `ok`, or `abort` when the check
    failed, and `ok` without a `health` URL; a write that fails is tried again every second
@@ -2269,9 +2281,10 @@ When switching back, `after` for the release switched back to, a removal or the 
 on the host, kit still prints the outcome, and the error says which release is live. When the
 call that starts the transaction fails, ssh dropping among the causes, kit asks the host's
 state whether it started, and takes it as not started only when the host has no state for
-it; when it cannot tell, kit says so and names `deploy list` and `deploy unlock`. When
-the transaction's process ends without its final line, killed or with the host rebooted, kit
-says so and names `deploy list` and `deploy unlock`. `rollback` without RELEASE picks the
+it; when it cannot tell, a state without a heartbeat among the causes, kit says so, leaves the
+release and names `deploy list` and `deploy unlock`. When the transaction's heartbeat goes
+stale without its final line, killed or with the host rebooted, kit says so within about 10
+seconds and names `deploy list` and `deploy unlock`. `rollback` without RELEASE picks the
 release that was live before the live one was deployed, or, when that one is gone, the newest
 release older than the live one. It runs the same transaction with that release: a failed
 `after` or health check, or a signal, switches back to the release that was live and keeps the
@@ -2283,8 +2296,7 @@ needs:
 - a Bourne-style login shell (`sh`, `bash`, `dash`, `zsh`): the quoted script spans several
   lines, which csh and tcsh refuse, and fish reads backslashes inside single quotes;
 - a POSIX `sh` (dash, bash and BusyBox `sh` are tested), `tar`, `gzip`, `readlink`, `sleep`,
-  `date +%s`, `wc`, `tail`, `head -c` and `tr`, which GNU coreutils, BusyBox and macOS have, and
-  `ps -o args= -p` where there is no `/proc`;
+  `date +%s`, `wc -c` and `tail -c`, which GNU coreutils, BusyBox and macOS have;
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
   uses `mv -h`;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with

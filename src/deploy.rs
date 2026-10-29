@@ -4,11 +4,11 @@
 //! runs `after`, and keeps the release only when kit confirms it healthy, else it switches back
 //! on its own. The host's side is `deploy.sh`.
 
-use std::cell::Cell;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command as Process, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -114,8 +114,6 @@ struct Remote<'a> {
     signal: &'a dyn Fn() -> (i32, u32),
     /// How long the host waits for kit's verdict past `--timeout`.
     margin: Duration,
-    /// The log's length after the last header of a poll, so polls that bring nothing share it.
-    polled: Cell<u64>,
 }
 
 /// The signal that interrupted a deploy or rollback; JSON and messages show its name.
@@ -161,16 +159,8 @@ enum Polled {
 #[derive(Default)]
 struct Run {
     lines: Vec<String>,
-    /// The transaction ended without its last line.
+    /// The transaction ended without its last line, or kit cannot tell that it runs.
     gone: bool,
-    /// The bytes of the transaction's output kit has in its log, and all there are.
-    out: u64,
-    size: u64,
-    /// The last line of each part of that output: before the first `after`, then one per
-    /// `after` header, which the host prints first.
-    said: Vec<(String, String)>,
-    /// The output's last line while it has no end yet.
-    partial: String,
 }
 
 impl Run {
@@ -198,40 +188,18 @@ impl Run {
     fn ended(&self) -> bool {
         self.gone || self.done().is_some()
     }
+}
 
-    /// Takes the next piece of the transaction's output.
-    fn take(&mut self, stream: &str) {
-        let text = std::mem::take(&mut self.partial) + stream;
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        self.partial = lines.pop().unwrap_or_default().to_owned();
-        for line in lines {
-            if line.starts_with(&format!("{HEADER}after ")) {
-                self.said.push((line.to_owned(), String::new()));
-            } else if !line.trim().is_empty() {
-                match self.said.last_mut() {
-                    Some((_, last)) => *last = line.to_owned(),
-                    None => self.said.push((String::new(), line.to_owned())),
-                }
-            }
-        }
-    }
+/// A step's first word and the rest, the last line of output the host recorded with it: `CODE
+/// LINE` for `after`, `RELEASE LINE` for `back-failed`.
+fn split(step: &str) -> (&str, &str) {
+    step.split_once(' ').unwrap_or((step, ""))
+}
 
-    /// `: LINE`, the last line of the output's part under `header`, or of all of it.
-    fn said(&self, header: Option<&str>) -> String {
-        let part = match header {
-            Some(header) => self.said.iter().rposition(|(said, _)| said == header),
-            None => self.said.len().checked_sub(1),
-        };
-        let unended = Some(self.partial.trim()).filter(|line| !line.is_empty());
-        let last = match part {
-            Some(part) if part + 1 == self.said.len() => unended.or(Some(&self.said[part].1)),
-            Some(part) => Some(self.said[part].1.as_str()),
-            None if header.is_none() => unended,
-            None => None,
-        };
-        last.filter(|line| !line.is_empty())
-            .map_or(String::new(), |line| format!(": {}", short(line)))
-    }
+/// `: LINE` for a line the host recorded, or nothing.
+fn said(line: &str) -> String {
+    let line = line.trim();
+    if line.is_empty() { String::new() } else { format!(": {}", short(line)) }
 }
 
 #[derive(Default, Serialize)]
@@ -306,7 +274,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 log: Some(&log),
                 signal: &caught,
                 margin: MARGIN,
-                polled: Cell::default(),
             };
             let deployed = deploy(&remote, &project.root, uncommitted, timeout, &say);
             let outcome = deployed.map_err(|error| stopped_by(error, &log))?;
@@ -333,7 +300,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 log: Some(&log),
                 signal: &caught,
                 margin: MARGIN,
-                polled: Cell::default(),
             };
             let rolled = rollback(&remote, release.as_deref(), timeout, &say);
             let outcome = rolled.map_err(|error| stopped_by(error, &log))?;
@@ -370,14 +336,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
         }
         Some(Command::Unlock) => {
-            let remote = Remote {
-                ssh: &ssh,
-                target: &target,
-                log: None,
-                signal: &caught,
-                margin: MARGIN,
-                polled: Cell::default(),
-            };
+            let remote =
+                Remote { ssh: &ssh, target: &target, log: None, signal: &caught, margin: MARGIN };
             remote.unlock(None)?;
             if ctx.json {
                 return print_json(&serde_json::json!({ "unlocked": true }));
@@ -386,14 +346,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             Ok(())
         }
         Some(Command::List) => {
-            let remote = Remote {
-                ssh: &ssh,
-                target: &target,
-                log: None,
-                signal: &caught,
-                margin: MARGIN,
-                polled: Cell::default(),
-            };
+            let remote =
+                Remote { ssh: &ssh, target: &target, log: None, signal: &caught, margin: MARGIN };
             let (live, _, releases) = remote.list()?;
             if ctx.json {
                 return print_json(&serde_json::json!({ "live": live, "releases": releases }));
@@ -460,9 +414,36 @@ fn unsettled(outcome: &Outcome, what: &str) -> String {
 
 /// Appends kit's last line to the log, which outlives a terminal that closed.
 fn record(log: &Path, line: &str) {
-    if let Ok(mut file) = File::options().append(true).create(true).open(log) {
-        let _ = writeln!(file, "{HEADER}outcome\n{line}");
+    note(log, "outcome", line);
+}
+
+/// Appends `line` under a header for `what` to the log.
+fn note(log: &Path, what: &str, line: &str) {
+    if let Ok((mut file, _)) = append(log) {
+        let _ = writeln!(file, "{HEADER}{what}\n{line}");
     }
+}
+
+/// The log opened for appending at the start of a line: a newline goes first when the log does
+/// not end with one, as the build's output may not. Returns the log's last line when it fits
+/// in the last 256 bytes, else nothing.
+fn append(log: &Path) -> io::Result<(File, Vec<u8>)> {
+    let mut file = File::options().create(true).read(true).append(true).open(log)?;
+    let length = file.metadata()?.len();
+    let read = length.min(256);
+    let mut tail = vec![0; read as usize];
+    file.read_exact_at(&mut tail, length - read)?;
+    let whole = read == length;
+    if tail.pop().is_some_and(|byte| byte != b'\n') {
+        file.write_all(b"\n")?;
+        return Ok((file, Vec::new()));
+    }
+    let start = match tail.iter().rposition(|&byte| byte == b'\n') {
+        Some(end) => end + 1,
+        None if whole => 0,
+        None => return Ok((file, Vec::new())),
+    };
+    Ok((file, tail.split_off(start)))
 }
 
 /// Records an error that ended a deploy or rollback before its outcome. After a signal it
@@ -844,16 +825,14 @@ fn transaction(
     let target = remote.target;
     let release = outcome.release.clone();
     let place = format!("{}:{}", target.host, target.base);
-    let show = |line: &str, run: &Run| {
-        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let show = |line: &str| {
+        let (word, rest) = split(line);
         match word {
             "switched" => {
                 let was = Some(rest).filter(|rest| !rest.is_empty()).unwrap_or("none");
                 say(format!("{place}/current -> {release}, was {was}"));
             }
-            "after" if rest != "0" => {
-                say(short(&remote.after_failed(run, rest, timeout, &release)));
-            }
+            "after" if split(rest).0 != "0" => say(short(&remote.after_failed(rest, timeout))),
             "back" => say(format!("{place}/current -> {rest}, was {release}")),
             "removed" => say(format!("removed {rest}")),
             "pruned" => say(format!("removed old release {rest}")),
@@ -931,15 +910,17 @@ fn transaction(
             }
         }
     }
-    // The end, and the rest of the output, which comes in pieces.
-    let done = |run: &Run| run.ended() && run.out >= run.size;
-    if !done(&run) && !remote.hurried() {
+    if !run.ended() && !remote.hurried() {
         // The host may wait for a verdict that never came, then run `after` again.
         let wait = timeout + remote.margin;
         let done_by = later(wait + timeout + AFTER_GRACE + CALL);
-        if let Polled::TimedOut(Some(error)) = remote.poll(id, &mut run, done_by, 2, &done, &show) {
+        let polled = remote.poll(id, &mut run, done_by, 2, &Run::ended, &show);
+        if let Polled::TimedOut(Some(error)) = polled {
             outcome.fail(format!("asking the host failed: {error}"));
         }
+    }
+    if run.ended() {
+        remote.keep_output(id);
     }
     settle(remote, &run, reason, written, timeout, outcome);
     // ssh may have dropped after the host took the verdict: its state says.
@@ -993,14 +974,12 @@ fn settle(
     outcome.settled = true;
     outcome.live = live.map(str::to_owned);
     outcome.rolled_back = word == "rolled-back";
-    let after = run.value("after").filter(|code| *code != "0");
-    outcome.failure = match (word, after, run.value("verdict")) {
+    let after = run.value("after").filter(|step| split(step).0 != "0");
+    outcome.failure = match (word, run.value("switch-failed"), after, run.value("verdict")) {
         ("kept", ..) => None,
-        _ if run.value("switch-failed").is_some() => {
-            Some(format!("{host}: switch failed{}", run.said(None)))
-        }
-        (_, Some(code), _) => Some(remote.after_failed(run, code, timeout, &release)),
-        (_, None, Some("none")) => {
+        (_, Some(why), ..) => Some(format!("{host}: switch failed{}", said(why))),
+        (_, _, Some(step), _) => Some(remote.after_failed(step, timeout)),
+        (_, _, None, Some("none")) => {
             Some(format!("{host}: no verdict from kit in {}s", (timeout + remote.margin).as_secs()))
         }
         _ if !outcome.switched => {
@@ -1010,13 +989,13 @@ fn settle(
     };
     outcome.removed =
         run.values("pruned").chain(run.values("removed")).map(str::to_owned).collect();
-    if let Some(code) = run.value("back-after").filter(|code| *code != "0") {
+    if let Some(step) = run.value("back-after").filter(|step| split(step).0 != "0") {
         let previous = outcome.previous.as_deref().unwrap_or_default();
-        let failed = remote.after_failed(run, code, timeout, previous);
+        let failed = remote.after_failed(step, timeout);
         outcome.fail(format!("after for {previous}: {failed}"));
     }
-    if let Some(previous) = run.value("back-failed") {
-        outcome.fail(format!("switching back to {previous} failed{}", run.said(None)));
+    if let Some((previous, why)) = run.value("back-failed").map(split) {
+        outcome.fail(format!("switching back to {previous} failed{}", said(why)));
     }
     for name in run.values("remove-failed") {
         outcome.fail(format!("removing {name} failed"));
@@ -1146,24 +1125,17 @@ impl Remote<'_> {
         process::own_group(&mut ssh).spawn().context("starting ssh")
     }
 
-    /// The log opened for appending, with a header for `action` written: the header separates
-    /// the steps, so an error quotes its own step's lines. It stays one line when an argument,
-    /// such as `after`, has several. Polls of a run that brought nothing share one header.
-    /// None without a log.
+    /// The log opened for appending, with a header for `action` written on a line of its own:
+    /// the header separates the steps, so an error quotes its own step's lines. It stays one
+    /// line when an argument, such as `after`, has several. Polls of a run that bring nothing
+    /// share one header. None without a log.
     fn log_file(&self, action: &str, args: &[&str]) -> Result<Option<File>> {
         let Some(log) = self.log else { return Ok(None) };
-        let mut file = File::options()
-            .create(true)
-            .append(true)
-            .open(log)
-            .with_context(|| format!("writing {}", log.display()))?;
-        if action == "status" && file.metadata()?.len() == self.polled.get() {
-            return Ok(Some(file));
-        }
+        let (mut file, last) = append(log).with_context(|| format!("writing {}", log.display()))?;
         let args = args.join(" ").replace(['\n', '\r'], " ");
-        writeln!(file, "{HEADER}{action} {args}")?;
-        if action == "status" {
-            self.polled.set(file.metadata()?.len());
+        let polled = format!("{HEADER}status {} ", args.split(' ').next().unwrap_or_default());
+        if action != "status" || !last.starts_with(polled.as_bytes()) {
+            writeln!(file, "{HEADER}{action} {args}")?;
         }
         Ok(Some(file))
     }
@@ -1196,9 +1168,8 @@ impl Remote<'_> {
     fn warn(&self, line: &str) {
         // After SIGHUP the terminal may be gone, and eprintln! would panic.
         let _ = writeln!(io::stderr(), "kit: {line}");
-        if let Some(mut file) = self.log.and_then(|log| File::options().append(true).open(log).ok())
-        {
-            let _ = writeln!(file, "{HEADER}warning\n{line}");
+        if let Some(log) = self.log {
+            note(log, "warning", line);
         }
     }
 
@@ -1259,15 +1230,23 @@ impl Remote<'_> {
             Err(error) => return Started::No(error),
         };
         // ssh, or the host's side after it forked the transaction, can fail once the switch
-        // started, so the host's state says: the state file exists before the fork.
+        // started, so the host's state says: the state file exists before the fork, and the
+        // heartbeat before the switch. A state without a heartbeat may still start switching.
         let asked = if self.hurried() {
             Err(anyhow!("not asked after a second signal"))
         } else {
             self.call("status", &[id, "0", "0"], None, 2, Some(CALL))
                 .and_then(|(code, _, stdout)| self.check("status", code).map(|()| stdout))
         };
+        let answered = |stdout: &str, word: &str| stdout.lines().any(|line| line == word);
+        let asked = asked.and_then(|stdout| {
+            if answered(&stdout, "run unknown") {
+                bail!("the host has its state but no heartbeat");
+            }
+            Ok(stdout)
+        });
         match asked {
-            Ok(stdout) if stdout.lines().any(|line| line == "run none") => Started::No(error),
+            Ok(stdout) if answered(&stdout, "run none") => Started::No(error),
             Ok(_) => Started::Yes,
             Err(asking) => Started::Unknown(format!(
                 "{error:#}; kit cannot tell whether the switch to {release} started ({asking:#}): \
@@ -1286,7 +1265,7 @@ impl Remote<'_> {
         until: Instant,
         kill_at: u32,
         reached: &dyn Fn(&Run) -> bool,
-        show: &dyn Fn(&str, &Run),
+        show: &dyn Fn(&str),
     ) -> Polled {
         let mut failed = None;
         loop {
@@ -1302,9 +1281,8 @@ impl Remote<'_> {
             }
             let wait = left.as_secs().clamp(1, POLL_WAIT);
             let (wait, seen) = (wait.to_string(), run.lines.len().to_string());
-            let (out, bound) = (run.out.to_string(), Duration::from_secs(POLL_WAIT) + CALL);
-            let args = [id, &wait, &seen, &out];
-            let called = self.call("status", &args, None, kill_at, Some(bound));
+            let bound = Duration::from_secs(POLL_WAIT) + CALL;
+            let called = self.call("status", &[id, &wait, &seen], None, kill_at, Some(bound));
             let stdout = match called.and_then(|(code, _, stdout)| match code {
                 // kit killed it: the loop says why.
                 None => Ok(None),
@@ -1322,47 +1300,50 @@ impl Remote<'_> {
                     continue;
                 }
             };
-            // The answer, then `run out SENT SIZE` and the transaction's output up to SENT.
-            let mut answer = stdout.as_str();
-            let mut start = 0;
-            for line in stdout.split_inclusive('\n') {
-                let sizes = line.trim_end().strip_prefix("run out ").and_then(|sizes| {
-                    let (sent, size) = sizes.split_once(' ')?;
-                    Some((sent.parse().ok()?, size.parse().ok()?))
-                });
-                if let Some((sent, size)) = sizes {
-                    let stream = &stdout[start + line.len()..];
-                    answer = &stdout[..start];
-                    self.keep_output(stream);
-                    run.take(stream);
-                    (run.out, run.size) = (sent, size);
-                    break;
-                }
-                start += line.len();
-            }
-            let lines: Vec<String> = answer
+            let lines: Vec<String> = stdout
                 .lines()
                 .filter_map(|line| line.strip_prefix("state "))
                 .map(str::to_owned)
                 .collect();
             for line in lines.iter().skip(run.lines.len()) {
-                show(line, run);
+                show(line);
             }
             if lines.len() > run.lines.len() {
                 run.lines = lines;
             }
-            // `run none`: the state is gone, which only another run removes.
-            run.gone |= answer.lines().any(|line| line == "run gone" || line == "run none");
+            // `run none`: the state is gone, which only another run removes. `run unknown`: it
+            // has no heartbeat, which only a removal takes once the transaction started.
+            let ended = ["run gone", "run none", "run unknown"];
+            run.gone |= stdout.lines().any(|line| ended.contains(&line));
         }
     }
 
-    /// Appends the transaction's output to the log, a line at a time, so a header that follows
-    /// starts a line of its own.
-    fn keep_output(&self, stream: &str) {
-        let Some(log) = self.log.filter(|_| !stream.is_empty()) else { return };
-        if let Ok(mut file) = File::options().append(true).open(log) {
-            let end = if stream.ends_with('\n') { "" } else { "\n" };
-            let _ = write!(file, "{stream}{end}");
+    /// Appends the transaction's output, `runs/ID.out`, to the log as it is, with one call;
+    /// when that fails, says where the output stays.
+    fn keep_output(&self, id: &str) {
+        let Some(log) = self.log else { return };
+        let fetched = if self.hurried() {
+            Err(anyhow!("not fetched after a second signal"))
+        } else {
+            append(log).map_err(anyhow::Error::from).and_then(|(file, _)| {
+                let mut ssh = self.spawn("output", &[id], Stdio::null(), Stdio::from(file))?;
+                match self.finish(&mut ssh, 2, Some(later(CALL)))? {
+                    Waited::Exited(status) if status.success() => Ok(()),
+                    Waited::Exited(status) => match status.code() {
+                        Some(code) => bail!("output exited with {code}"),
+                        None => bail!("output ended by a signal"),
+                    },
+                    Waited::Interrupted(signal) => bail!("interrupted by {signal}"),
+                    Waited::TimedOut => bail!("output took over {}s", CALL.as_secs()),
+                }
+            })
+        };
+        if let Err(error) = fetched {
+            let (host, base) = (&self.target.host, &self.target.base);
+            self.warn(&format!(
+                "the switch's output stays in {host}:{base}/runs/{id}.out until the next deploy: \
+                 {error:#}"
+            ));
         }
     }
 
@@ -1372,11 +1353,12 @@ impl Remote<'_> {
         self.check("verdict", code)
     }
 
-    /// Why `after` for `release` failed with `code` on the host, with the last line of its
-    /// output as far as kit has it.
-    fn after_failed(&self, run: &Run, code: &str, timeout: Duration, release: &str) -> String {
+    /// Why `after` failed on the host, from its step `CODE LINE`: the exit code and the last
+    /// line of its output.
+    fn after_failed(&self, step: &str, timeout: Duration) -> String {
         let host = &self.target.host;
-        let last = run.said(Some(&format!("{HEADER}after {release}")));
+        let (code, line) = split(step);
+        let last = said(line);
         match code {
             // `timeout`'s code, unless `after` exits with 124 itself.
             "124" => format!(
@@ -1432,15 +1414,16 @@ impl Remote<'_> {
         let Some(file) = self.log.and_then(|log| File::open(log).ok()) else {
             return String::new();
         };
-        let mut last = None;
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if line.starts_with(HEADER) {
-                last = None;
-            } else if !line.trim().is_empty() {
-                last = Some(line);
+        // Bytes, as the transaction's output in the log need not be UTF-8.
+        let mut last = Vec::new();
+        for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+            if line.starts_with(HEADER.as_bytes()) {
+                last.clear();
+            } else if !line.trim_ascii().is_empty() {
+                last = line;
             }
         }
-        last.map_or(String::new(), |line| format!(": {}", short(&line)))
+        said(&String::from_utf8_lossy(&last))
     }
 
     /// The live release, the one live before it was deployed, and every release, oldest first.
@@ -1604,8 +1587,7 @@ exit "$code"
             signal: &'a dyn Fn() -> (i32, u32),
         ) -> Remote<'a> {
             let margin = Duration::from_secs(3);
-            let polled = Cell::default();
-            Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin, polled }
+            Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin }
         }
 
         fn git(&self, args: &[&str]) {
@@ -1788,10 +1770,14 @@ exit "$code"
     fn after_failure_switches_back() {
         let bench = Bench::new("after");
         let first = bench.deploy(&bench.target(None), "1");
-        let after = "cat version > ../../after; echo broken; [ \"$(cat version)\" = 1 ]";
+        // Output that is no UTF-8 reaches the log as it is.
+        let after =
+            "cat version > ../../after; printf '\\377\\n'; echo broken; [ \"$(cat version)\" = 1 ]";
         let target = Target { after: after.into(), ..bench.target(None) };
         let failed = bench.deploy(&target, "2");
         assert_eq!(failed.failure.as_deref(), Some("stub: after exited with 1: broken"));
+        assert!(bench.state().contains("\nafter 1 broken\n"));
+        assert!(fs::read(&bench.log).unwrap().windows(9).any(|bytes| bytes == b"\xff\nbroken\n"));
         assert!(failed.settled && failed.rolled_back && failed.error.is_none());
         assert_eq!(failed.live.as_deref(), Some(first.release.as_str()));
         assert_eq!(failed.removed, vec![failed.release.clone()]);

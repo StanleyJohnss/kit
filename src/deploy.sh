@@ -1,7 +1,8 @@
 # kit deploy's side on the host, run as `sh -c SCRIPT kit ACTION BASE [ARG...]`. A release is
 # a directory BASE/releases/NAME; BASE/current is a link to the live one. A switch is a
 # transaction that runs on the host on its own, so nothing depends on the connection once it
-# started: BASE/runs/ID.state records its steps, and kit writes its verdict to ID.verdict.
+# started: BASE/runs/ID.state records its steps, ID.beat its heartbeat, ID.out its output, and
+# kit writes its verdict to ID.verdict.
 set -eu
 action=$1
 base=$2
@@ -41,7 +42,6 @@ switch() {
 # it started, stays.
 after() (
     if [ -z "$2" ]; then exit 0; fi
-    echo "== kit deploy after $(live)"
     cd "$base/current" || exit 1
     # A background job is no group leader, so either makes its pid the id of a new group.
     if command -v setsid >/dev/null 2>&1; then
@@ -101,43 +101,45 @@ lines() {
     echo "$count"
 }
 
-# Whether the process of transaction $1 lives: the pid it wrote is alive, and its arguments,
-# where /proc or ps shows them, name the run, so a pid reused after a reboot does not count.
-# Sets pid.
-alive() {
-    pid=$(cat "$runs/$1.pid" 2>/dev/null) || return 1
-    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then return 1; fi
-    if [ -r "/proc/$pid/cmdline" ]; then
-        args=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || return 0
-    else
-        args=$(ps -ww -o args= -p "$pid" 2>/dev/null) || return 0
-    fi
-    case " $args " in *" $1 "*) return 0 ;; esac
-    return 1
+# Whether the heartbeat of transaction $1 is fresh at the time $2: the switch rewrites
+# ID.beat with the time every 2 seconds, so one 10 seconds old or more means the switch ended.
+# A beat from the future, after the clock went back, counts as fresh.
+beating() {
+    beat=
+    if [ -f "$runs/$1.beat" ]; then read -r beat <"$runs/$1.beat"; fi
+    case $beat in '' | *[!0-9]*) return 1 ;; esac
+    [ $(($2 - beat)) -lt 10 ]
 }
 
-# Whether the transaction $1 still runs: its process lives and its state lacks the last line.
-# Sets pid.
+# Whether the transaction $1 still runs: its heartbeat is fresh and its state lacks the last
+# line.
 running() {
-    alive "$1" || return 1
-    if [ -f "$runs/$1.state" ]; then
-        while IFS= read -r line; do
-            case $line in done\ *) return 1 ;; esac
-        done <"$runs/$1.state"
-    fi
+    if [ ! -f "$runs/$1.state" ] || ! beating "$1" "$(date +%s)"; then return 1; fi
+    while IFS= read -r line; do
+        case $line in done\ *) return 1 ;; esac
+    done <"$runs/$1.state"
 }
 
-# Names the pid and state of a transaction that still runs, or fails when none does.
+# Names the heartbeat of a transaction that still runs, or fails when none does.
 switching() {
-    for file in "$runs"/*.pid; do
+    for file in "$runs"/*.state; do
         name=${file##*/}
-        name=${name%.pid}
+        name=${name%.state}
         if [ -f "$file" ] && running "$name"; then
-            echo "pid $pid in $file"
+            echo "$runs/$name.beat"
             return 0
         fi
     done
     return 1
+}
+
+# The last line on stdin that is not blank.
+lastline() {
+    said=
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in *[![:space:]]*) said=$line ;; esac
+    done
+    printf '%s' "$said"
 }
 
 # Waits up to $1 seconds or until the file $2 exists; fractions of a second where `sleep`
@@ -160,6 +162,29 @@ transact() {
     id=$1 mode=$2 release=$3 owner=$4 seconds=$5 wait=$6 keep=$7 command=$8
     note() { printf '%s\n' "$*" >>"$runs/$id.state"; }
     verdict() { cat "$runs/$id.verdict" 2>/dev/null; }
+    # Switches to release $1; its errors go to the output, and the last of them into `why`.
+    switched() {
+        why=$(switch "$1" 2>&1)
+        code=$?
+        if [ -n "$why" ]; then printf '%s\n' "$why"; fi
+        why=$(printf '%s\n' "$why" | lastline)
+        return "$code"
+    }
+    # The size of the output, 0 when something removed it: an error in $((...)) would end
+    # the transaction.
+    size() { wc -c 2>/dev/null <"$runs/$id.out" || echo 0; }
+    # Runs `after` and records `$1 CODE LAST`: its exit code and the last line of its output,
+    # read from the output's last 4 KiB at most, so a long output costs no more. Sets code.
+    step() {
+        if [ -n "$command" ]; then echo "== kit deploy after $(live)"; fi
+        from=$(($(size)))
+        after "$seconds" "$command"
+        code=$?
+        size=$(($(size)))
+        if [ $((size - from)) -gt 4096 ]; then from=$((size - 4096)); fi
+        said=$(tail -c "+$((from + 1))" "$runs/$id.out" 2>/dev/null | lastline)
+        note "$1 $code${said:+ $said}"
+    }
     discard() {
         if [ "$mode" = deploy ]; then
             if remove "$release"; then note "removed $release"; else note "remove-failed $release"; fi
@@ -171,15 +196,13 @@ transact() {
         note "verdict abort"
         discard
         outcome=unchanged
-    elif ! switch "$release"; then
-        note "switch-failed"
+    elif ! switched "$release"; then
+        note "switch-failed${why:+ $why}"
         discard
         outcome=unchanged
     else
         note "switched $previous"
-        after "$seconds" "$command"
-        code=$?
-        note "after $code"
+        step after
         if [ "$code" = 0 ]; then
             note ready
             await "$wait" "$runs/$id.verdict"
@@ -191,14 +214,13 @@ transact() {
             if [ "$mode" = deploy ]; then prune; fi
         elif [ -z "$previous" ] || [ "$previous" = "$release" ]; then
             outcome=stays
-        elif switch "$previous"; then
+        elif switched "$previous"; then
             note "back $previous"
-            after "$seconds" "$command"
-            note "back-after $?"
+            step back-after
             discard
             outcome=rolled-back
         else
-            note "back-failed $previous"
+            note "back-failed $previous${why:+ $why}"
             outcome=failed
         fi
     fi
@@ -276,7 +298,7 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
     ;;
 start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detached from the
     # connection: HUP ignored, as nohup does, stdin from /dev/null and output to ID.out; then
-    # `run started`.
+    # `run started` once its first heartbeat is there.
     if [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$4" ]; then
         echo "kit: $base/deploy.lock is not this deploy's" >&2
         exit 1
@@ -296,57 +318,60 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
         fi
         rm -f -- "$file"
     done
+    # Without the state `status` answers `run none`: nothing started.
     : >>"$runs/$1.state"
-    # The transaction writes its own pid, the parent of a child it starts, before it does
-    # anything, so `status` answers `run none` without the pid file: a fork that failed, or a
-    # pid it could not write, changed nothing.
+    # The heartbeat comes first and goes on beside the transaction until it ends.
     (
         trap '' HUP
-        sh -c 'echo "$PPID"' >"$runs/$1.pid"
-        transact "$@"
+        beat() { date +%s >"$runs/$1.beat.next" && mv -f -- "$runs/$1.beat.next" "$runs/$1.beat"; }
+        beat "$1"
+        transact "$@" &
+        switch=$!
+        while sleep 2 && kill -0 "$switch" 2>/dev/null; do beat "$1" || :; done
     ) </dev/null >"$runs/$1.out" 2>&1 &
     child=$!
-    while [ ! -s "$runs/$1.pid" ] && kill -0 "$child" 2>/dev/null; do
+    while [ ! -s "$runs/$1.beat" ] && kill -0 "$child" 2>/dev/null; do
         sleep 0.2 2>/dev/null || sleep 1
     done
-    if [ ! -s "$runs/$1.pid" ]; then
+    if [ ! -s "$runs/$1.beat" ]; then
         echo "kit: the switch did not start; see $runs/$1.out" >&2
         exit 1
     fi
     echo "run started"
     ;;
-status) # ID SECONDS SEEN [OFFSET]: the state once it has more than SEEN lines, or after
-    # SECONDS; then `run gone` when the transaction ended without its last line, or `run none`
-    # when it never started. Answers have a prefix, since a login script on the host may print
-    # lines of its own.
+status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after SECONDS; then,
+    # without the last line, `run gone` when the heartbeat is stale, or `run unknown` when there
+    # is none, as when start stopped before the transaction's first beat; `run none` when
+    # nothing started. Answers have a prefix, since a login script on the host may print lines
+    # of its own.
     state=$runs/$1.state
-    if [ ! -f "$state" ] || [ ! -s "$runs/$1.pid" ]; then
+    if [ ! -f "$state" ]; then
         echo "run none"
         exit 0
     fi
     end=$(($(date +%s) + $2))
-    while [ "$(lines "$state")" -le "$3" ] && [ "$(date +%s)" -lt "$end" ] && alive "$1"; do
+    while now=$(date +%s) && [ "$now" -lt "$end" ] && [ "$(lines "$state")" -le "$3" ] &&
+        beating "$1" "$now"; do
         sleep 0.2 2>/dev/null || sleep 1
     done
     # Asked before the state is read, so a transaction that ended has written all of it.
     running=1
-    alive "$1" || running=
+    beating "$1" "$(date +%s)" || running=
     finished=
     while IFS= read -r line; do
         echo "state $line"
         case $line in done\ *) finished=1 ;; esac
     done <"$state"
-    if [ -z "$finished" ] && [ -z "$running" ]; then echo "run gone"; fi
-    # With OFFSET, `run out SENT SIZE` and the transaction's output past OFFSET up to SENT, at
-    # most 64 KiB, so a chatty `after` cannot hold up a poll on a slow link.
-    out=$runs/$1.out
-    if [ -n "${4-}" ] && [ -f "$out" ]; then
-        size=$(($(wc -c <"$out")))
-        sent=$size
-        if [ "$sent" -gt $(($4 + 65536)) ]; then sent=$(($4 + 65536)); fi
-        echo "run out $sent $size"
-        if [ "$sent" -gt "$4" ]; then tail -c "+$(($4 + 1))" "$out" | head -c "$((sent - $4))"; fi
+    if [ -n "$finished" ] || [ -n "$running" ]; then
+        :
+    elif [ -f "$runs/$1.beat" ]; then
+        echo "run gone"
+    else
+        echo "run unknown"
     fi
+    ;;
+output) # ID: the transaction's output.
+    cat -- "$runs/$1.out"
     ;;
 verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     printf '%s\n' "$2" >"$runs/$1.verdict.next"
@@ -358,8 +383,8 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
     if ! error=$(mkdir -- "$base/deploy.lock" 2>&1); then
         if [ -d "$base/deploy.lock" ]; then
             owner=$(cat "$base/deploy.lock/owner" 2>/dev/null) || owner=
-            if run=$(switching); then
-                echo "kit: $base is locked by the switch ${owner:-a deploy} started, which still runs ($run) and lets the lock go when it ends; if that pid is no kit switch, remove the file and run kit deploy unlock" >&2
+            if beat=$(switching); then
+                echo "kit: $base is locked by the switch ${owner:-a deploy} started, which still runs and lets the lock go when it ends; if no switch runs, as when the clock went back, remove $beat and run kit deploy unlock" >&2
             else
                 echo "kit: $base is locked by ${owner:-a deploy that is starting}; if it is gone, run kit deploy unlock" >&2
             fi
@@ -377,8 +402,8 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
     rm -rf -- "$base"/releases/*.partial || echo "kit: a releases/*.partial stays; remove it on the host" >&2
     ;;
 unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock go itself.
-    if [ $# -eq 0 ] && run=$(switching); then
-        echo "kit: a switch still runs ($run) and lets the lock go when it ends; left as it is. If that pid is no kit switch, remove the file and run kit deploy unlock again" >&2
+    if [ $# -eq 0 ] && beat=$(switching); then
+        echo "kit: a switch still runs, its heartbeat $beat is fresh, and lets the lock go when it ends; left as it is. If no switch runs, as when the clock went back, remove that file and run kit deploy unlock again" >&2
         exit 1
     fi
     unlock "$@"
