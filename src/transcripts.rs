@@ -34,7 +34,7 @@ pub struct Source {
     size: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, clap::ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// What the user typed.
@@ -129,19 +129,41 @@ fn walk(
 }
 
 /// Reads the sources on every core and returns what `pick` keeps of their items. With a
-/// needle, only the lines that hold its longest piece are parsed. A file that cannot be read
-/// gets a warning on stderr.
-pub fn scan<T: Send>(
-    sources: &[Source],
+/// needle, only the lines that hold its longest piece, as is or with `\uXXXX` escapes, are
+/// parsed. A file that cannot be read gets a warning on stderr.
+pub fn scan<'a, T: Send>(
+    sources: &'a [Source],
     needle: Option<&str>,
-    pick: impl Fn(&Source, Item) -> Option<T> + Sync,
+    pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
 ) -> Vec<T> {
     // A transcript stores `"`, `\` and control characters escaped, once or twice (Codex keeps
     // a call's arguments as a JSON string), and the rest as is: lines are filtered by the
     // longest piece of the needle without them.
     let escaped = |c: char| c == '"' || c == '\\' || c.is_control();
     let piece = needle.and_then(|needle| needle.split(escaped).max_by_key(|piece| piece.len()));
-    let finder = piece.filter(|piece| !piece.is_empty()).map(Finder::new);
+    let mut forms = Vec::from_iter(piece.filter(|piece| !piece.is_empty()).map(str::to_owned));
+    // A writer may also escape every character outside ASCII as `\uXXXX`, in either case.
+    if let Some(piece) = piece.filter(|piece| !piece.is_ascii()) {
+        for upper in [false, true] {
+            let mut form = String::new();
+            for c in piece.chars() {
+                if c.is_ascii() {
+                    form.push(c);
+                    continue;
+                }
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    form.push_str(&if upper {
+                        format!("\\u{unit:04X}")
+                    } else {
+                        format!("\\u{unit:04x}")
+                    });
+                }
+            }
+            forms.push(form);
+        }
+        forms.dedup();
+    }
+    let finders = forms.iter().map(Finder::new).collect::<Vec<_>>();
     let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
@@ -152,7 +174,7 @@ pub fn scan<T: Send>(
                 let mut kept = Vec::new();
                 while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut keep = |item| kept.extend(pick(source, item));
-                    if let Err(error) = read(source, finder.as_ref(), &home, &mut keep) {
+                    if let Err(error) = read(source, &finders, &home, &mut keep) {
                         eprintln!("kit: {}: {error}", source.path.display());
                     }
                 }
@@ -172,7 +194,7 @@ struct Meta {
 
 fn read(
     source: &Source,
-    finder: Option<&Finder>,
+    finders: &[Finder],
     home: &str,
     emit: &mut impl FnMut(Item),
 ) -> io::Result<()> {
@@ -195,7 +217,8 @@ fn read(
         let wanted = source.kind == Kind::Codex
             && meta.session.is_empty()
             && memmem::find(&line, b"\"type\":\"session_meta\"").is_some();
-        if !wanted && finder.is_some_and(|finder| finder.find(&line).is_none()) {
+        let found = finders.is_empty() || finders.iter().any(|finder| finder.find(&line).is_some());
+        if !wanted && !found {
             continue;
         }
         let Ok(value) = serde_json::from_slice::<Value>(&line) else { continue };
@@ -267,18 +290,13 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
         return;
     }
     let uuid = text(&line["uuid"]);
-    let item = |role, key: String, tool: Option<&str>, text: String| Item {
-        time: self::text(&line["timestamp"]).to_owned(),
-        project: project(self::text(&line["cwd"]), home),
-        session: self::text(&line["sessionId"]).to_owned(),
-        role,
-        tool: tool.map(str::to_owned),
-        key,
-        text,
-        shell: false,
-        error: false,
-        path: None,
+    let at = Line {
+        time: text(&line["timestamp"]),
+        project: project(text(&line["cwd"]), home),
+        session: text(&line["sessionId"]),
     };
+    let item =
+        |role, key, tool: Option<&str>, text| at.item(role, key, tool.map(str::to_owned), text);
     let content = &line["message"]["content"];
     if let Some(prompt) = content.as_str() {
         return emit(item(Role::Prompt, uuid.to_owned(), None, prompt.to_owned()));
@@ -368,25 +386,40 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
         }
         _ => return,
     };
-    let item = |role, key, tool: Option<String>, text: String, shell| Item {
-        time: time.to_owned(),
-        project: meta.project.clone(),
-        session: meta.session.clone(),
-        role,
-        tool,
-        error: role == Role::Output && failed(&text),
-        key,
-        text,
-        shell,
-        path: None,
-    };
+    let at = Line { time, project: meta.project.clone(), session: &meta.session };
     // An `exec` call's patches are apply_patch calls of their own, so their files count as
     // written.
     for (n, patch) in patches.into_iter().enumerate() {
         let tool = Some("apply_patch".to_owned());
-        emit(item(Role::Command, format!("{key}:patch{n}"), tool, patch, false));
+        emit(at.item(Role::Command, format!("{key}:patch{n}"), tool, patch));
     }
-    emit(item(role, key, tool.map(|name| self::text(name).to_owned()), text, shell));
+    let error = role == Role::Output && failed(&text);
+    let tool = tool.map(|name| self::text(name).to_owned());
+    emit(Item { shell, error, ..at.item(role, key, tool, text) });
+}
+
+/// What the items of one transcript line share.
+struct Line<'a> {
+    time: &'a str,
+    project: String,
+    session: &'a str,
+}
+
+impl Line<'_> {
+    fn item(&self, role: Role, key: String, tool: Option<String>, text: String) -> Item {
+        Item {
+            time: self.time.to_owned(),
+            project: self.project.clone(),
+            session: self.session.to_owned(),
+            role,
+            tool,
+            key,
+            text,
+            shell: false,
+            error: false,
+            path: None,
+        }
+    }
 }
 
 /// Whether a Codex call's output reports a failure: `exec_command`'s "Process exited with code
@@ -434,8 +467,8 @@ struct Exec {
     rest: String,
 }
 
-/// Reads an `exec` call's input literal by literal, past `//` and `/* */` comments, so `cmd`
-/// inside a string or a comment is never a key.
+/// Reads an `exec` call's input literal by literal, past `//` and `/* */` comments and regular
+/// expressions, so `cmd` inside a string or a comment is never a key.
 fn exec(input: &str) -> Exec {
     let mut commands = Vec::new();
     let mut built = false;
@@ -455,8 +488,10 @@ fn exec(input: &str) -> Exec {
         } else if tail.starts_with("/*") {
             Some(tail.find("*/").map_or(tail.len(), |end| end + 2))
         } else if tail.starts_with('/') {
-            code.push('/');
-            Some(1)
+            // A regular expression, whose quotes are no literals, stands for a value.
+            let regex = regex(tail).filter(|_| starts_value(&input[..next]));
+            code.push(if regex.is_some() { '0' } else { '/' });
+            Some(regex.unwrap_or(1))
         } else {
             None
         };
@@ -522,6 +557,48 @@ fn cmd_keys(code: &str, quoted_key: bool) -> (usize, bool) {
     }
     let value = colons.last().is_some_and(|&colon| code[colon + 1..].trim().is_empty());
     (colons.len(), value)
+}
+
+/// Whether a `/` after `code` starts a regular expression rather than a division: nothing, an
+/// operator, a bracket, a comma or a keyword such as `return` comes before it. A postfix `++` or
+/// `--` ends a value, so a `/` after it divides.
+fn starts_value(code: &str) -> bool {
+    let code = code.trim_end();
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let last = code.rsplit(|c: char| !word(c)).next().unwrap_or_default();
+    if code.ends_with("++") || code.ends_with("--") {
+        return false;
+    }
+    code.is_empty()
+        || code.ends_with([
+            '(', '[', '{', '}', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '<',
+            '>', '~', '^',
+        ])
+        || ["return", "typeof", "case", "in", "of", "void", "delete", "throw", "new"]
+            .contains(&last)
+}
+
+/// The length of the regular expression literal at the start of `code`, with its slashes and
+/// flags; None when it does not end on its line.
+fn regex(code: &str) -> Option<usize> {
+    let mut class = false;
+    let mut chars = code.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\n' => return None,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => {
+                let flags = code[at + 1..].find(|c: char| !c.is_ascii_alphabetic());
+                return Some(flags.map_or(code.len(), |flags| at + 1 + flags));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The length of the JavaScript string or template literal at the start of `code`, with its
