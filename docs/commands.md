@@ -19,7 +19,8 @@ come from the transcript study described there.
     consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
     stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
     table such as `{ key = "cookie-consent", value = "accepted" }` sets another item;
-  - `[shot]`: defaults and presets of `kit shot`.
+  - `[shot]`: defaults and presets of `kit shot`;
+  - `[test.NAME]`: the stages of `kit test`.
 - Commands that start a browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
   slots, by default half the cores and at least 2. A command that waits for a slot says so on
@@ -539,17 +540,61 @@ Walks the pages from the sitemap or from `kit.toml`. For each page it checks:
 `--live URL` also checks noindex and robots, the sitemap, OG images, TLS and redirects. The
 model tests are `~/dev/appdock/tests/{smoke,a11y}.spec.ts`.
 
-## kit test --changed — test selection
+## kit test — test selection
 
-Stages are a table in `kit.toml`: command, path glob, profile, weight. The stages whose paths
-the changes against the base touch are run. Also:
+`kit test --changed | --all | --rerun-failed [--profile P] [--keep-going]` runs the project's
+test stages from `kit.toml` and prints one line per stage: name, `ok` or `FAILED`, seconds and
+the log, then a summary. It exits 1 when a stage failed. The models are
+`~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
+(flock, a log, an exit marker).
 
-- `--all`, `--rerun-failed`, `--keep-going`;
-- a summary and logs on disk;
-- a flock slot.
+```toml
+[test.unit]
+command = "cargo test"
+paths = ["src/**", "Cargo.*"]
+profiles = ["quick"]
 
-Models: `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh`
-wrappers (flock, a temporary HOME, a log, an exit marker).
+[test.e2e]
+command = "pnpm exec playwright test"
+paths = ["site/**", "tests/**"]
+weight = 2
+```
+
+- A stage is `[test.NAME]`, run in the order of the file. The name takes ASCII letters,
+  digits, `-` and `_`. `command` is a shell line, run with `sh -c` at the project root, so
+  `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
+  relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one.
+  Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
+  `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
+  slots the stage takes.
+- `--changed` takes the files changed since the merge base with origin's default branch
+  (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
+  unstaged changes, both names of a rename, and untracked files that git does not ignore. It
+  runs the stages whose paths match one of them; without changes or matches it says so and
+  exits 0.
+- `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
+  worktree's runs and have not passed since, kept in `<state>/test/`: each run records the
+  stages it ran and keeps the earlier record of the others. `--profile P` keeps the stages of
+  profile P; a profile no stage has exits 2.
+- A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
+- Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
+  with `kit: exit N after S s`. When the stage's shell exits, kit kills what it left running
+  in its group.
+- A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
+  all at once. Waiters poll, so they get no fixed order, but one that waits for several slots
+  is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
+  the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
+  positive number exits 2.
+- `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
+  runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
+  SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
+  exits with 128 + the signal.
+- `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
+  `seconds`, `log` and `note`.
+
+Next: a stage's own timeout and environment (a temporary HOME as in `suite.sh`), stages in
+parallel, removal of old runs.
 
 ## kit sessions — transcripts
 
