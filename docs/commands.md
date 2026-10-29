@@ -1223,8 +1223,9 @@ request short and it times out, kit names what the attempt before it saw. `--jso
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--reduced-motion] [--timeout 30]` opens every page of a site at 1440, 390
-and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do.
+`kit site check [TARGET] [--live URL] [--reduced-motion] [--timeout 30]` opens every page of a
+site at 1440, 390 and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
+`tests/a11y.spec.ts` do.
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
 site over HTTP as well, or alone without TARGET. The pages are, in order:
 
@@ -1234,9 +1235,9 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
   listed sitemap that is missing or is not a sitemap stops the check with exit 1;
 - TARGET alone, with a note on stderr.
 
-Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup,
-network idle, fonts, a fresh start when the dev server reloads the page). The problems, one
-line each, after the page's path:
+Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
+`--reduced-motion`, network idle, fonts, a fresh start when the dev server reloads the page). The
+problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"

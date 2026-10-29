@@ -101,7 +101,7 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
 13. **Project settings** live in `kit.toml` at the project root:
     - the dev server command and the path that shows it is ready;
     - widths and pages;
-    - the cookie consent key and value, selectors to hide;
+    - the cookie consent, localStorage items, cookies, reduced motion, selectors to hide;
     - the branch prefix, sparse patterns, bootstrap commands;
     - forbidden words, test stages.
 
