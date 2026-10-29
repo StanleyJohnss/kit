@@ -4,20 +4,20 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::Ctx;
 use crate::output::{missing, print_json, short, size, usage};
-use crate::project::{default_out, words};
+use crate::project::{default_out, new_log, stamp, words};
 use crate::{img, process, tools};
 
 const POLL: Duration = Duration::from_millis(50);
@@ -72,11 +72,14 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     }
 }
 
+/// A host ssh takes as one: not empty, no leading `-` that it would read as an option, no
+/// whitespace.
+pub fn host_name(host: &str) -> bool {
+    !host.is_empty() && !host.starts_with('-') && !host.contains(char::is_whitespace)
+}
+
 fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
-    if args.alias.is_empty()
-        || args.alias.starts_with('-')
-        || args.alias.contains(char::is_whitespace)
-    {
+    if !host_name(&args.alias) {
         return Err(usage(format!("{:?}: not a host", args.alias)));
     }
     let script = fs::read(&args.script)
@@ -283,17 +286,7 @@ fn open_out(ctx: &Ctx, args: &RunArgs) -> Result<(PathBuf, File)> {
     }
     let dir = default_out(ctx.project.as_ref(), "ssh")?;
     let mode = if args.write { "-write" } else { "" };
-    let stem = format!("{}-{}{mode}", words(&args.alias), local_time());
-    for n in 1.. {
-        let name = if n == 1 { format!("{stem}.log") } else { format!("{stem}-{n}.log") };
-        let path = dir.join(name);
-        match File::create_new(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).with_context(|| format!("writing {}", path.display())),
-        }
-    }
-    unreachable!("the loop returns")
+    new_log(&dir, &format!("{}-{}{mode}", words(&args.alias), stamp(false)))
 }
 
 /// The number of lines in the file and the ones to print: all of them when there are at most
@@ -364,26 +357,4 @@ fn signalled(status: ExitStatus) -> String {
         Some(signal) => format!("killed by signal {signal}"),
         None => status.to_string(),
     }
-}
-
-/// YYYYMMDD-HHMMSS in local time, for file names.
-fn local_time() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let now = now as libc::time_t;
-    // SAFETY: tm is plain data, so all zeros is a valid value, and localtime_r writes only
-    // into the tm it is given.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        tm
-    };
-    format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    )
 }
