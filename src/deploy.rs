@@ -210,6 +210,9 @@ struct Outcome {
     interrupted: Option<Interrupt>,
     /// Whether the outcome is final; false when kit left the transaction to the host.
     settled: bool,
+    /// Whether the transaction still ran on the host when kit stopped following it.
+    #[serde(skip)]
+    running: bool,
     /// Whether `current` was pointed at the release.
     #[serde(skip)]
     switched: bool,
@@ -289,7 +292,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 }))?;
             }
             let live = match (&outcome.live, outcome.settled) {
-                (_, false) => format!("the host settles the rollback to {}", outcome.release),
+                (_, false) => unsettled(&outcome, "rollback"),
                 (Some(live), true) => format!("{live} is live"),
                 (None, true) => "kit cannot tell what is live".to_owned(),
             };
@@ -350,7 +353,11 @@ fn summary(outcome: &Outcome) -> String {
         None => "the release failed".to_owned(),
     };
     if !outcome.settled {
-        return format!("{failed}; kit left the switch to {release} to the host");
+        let left = unsettled(outcome, "switch");
+        return match (outcome.interrupted, &outcome.failure) {
+            (None, None) => left,
+            _ => format!("{failed}; {left}"),
+        };
     }
     if !outcome.switched {
         return format!("{failed} before the switch; current is unchanged");
@@ -367,6 +374,16 @@ fn summary(outcome: &Outcome) -> String {
         (_, Some(live), _) if live == release => format!("{failed}; {release} stays live"),
         (_, Some(live), _) if outcome.rolled_back => format!("{failed}; {live} is live again"),
         (_, Some(live), _) => format!("{failed}; {live} is live"),
+    }
+}
+
+/// What kit can say of a transaction whose end it did not see: the host still ran it, or kit
+/// cannot tell whether it runs, ended or started.
+fn unsettled(outcome: &Outcome, what: &str) -> String {
+    if outcome.running {
+        format!("kit left the {what} to {} to the host", outcome.release)
+    } else {
+        "kit cannot tell what is live".to_owned()
     }
 }
 
@@ -820,6 +837,7 @@ fn settle(
                  `after` passed"
             ),
         };
+        outcome.running = !run.gone;
         outcome.fail(if run.gone {
             format!(
                 "the host's switch to {release} ended without a result; see kit deploy list, \
@@ -1056,7 +1074,7 @@ impl Remote<'_> {
             Ok(_) => Started::Yes,
             Err(asking) => Started::Unknown(format!(
                 "{error:#}; kit cannot tell whether the switch to {release} started ({asking:#}): \
-                 see kit deploy list"
+                 see kit deploy list, and once no switch runs, kit deploy unlock"
             )),
         }
     }

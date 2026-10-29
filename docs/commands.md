@@ -2246,15 +2246,16 @@ kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runt
 When switching back, `after` for the release switched back to, a removal or the unlock fails
 on the host, kit still prints the outcome, and the error says which release is live. When ssh
 drops during the call that starts the transaction, kit asks the host's state whether it
-started, and says when it cannot tell. When the transaction's process ends without its final
-line, killed or with the host rebooted, kit says so and names `deploy list` and
-`deploy unlock`. `rollback` without RELEASE picks the release that was live before the live one
-was deployed, or, when that one is gone, the newest release older than the live one. It runs
-the same transaction with that release: a failed `after` or health check, or a signal,
-switches back to the release that was live and keeps the one it tried, and exits 1, or 128 +
-the signal. Every call is `ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15
--T -- HOST sh -c SCRIPT kit ACTION ...` with kit's script and its arguments quoted for the
-host's shell. The host needs nothing of kit, but it needs:
+started; when it cannot tell, kit says so and names `deploy list` and `deploy unlock`. When
+the transaction's process ends without its final line, killed or with the host rebooted, kit
+says so and names `deploy list` and `deploy unlock`. `rollback` without RELEASE picks the
+release that was live before the live one was deployed, or, when that one is gone, the newest
+release older than the live one. It runs the same transaction with that release: a failed
+`after` or health check, or a signal, switches back to the release that was live and keeps the
+one it tried, and exits 1, or 128 + the signal. Every call is `ssh -o BatchMode=yes -o
+ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT kit ACTION ...` with kit's
+script and its arguments quoted for the host's shell. The host needs nothing of kit, but it
+needs:
 
 - a Bourne-style login shell (`sh`, `bash`, `dash`, `zsh`): the quoted script spans several
   lines, which csh and tcsh refuse, and fish reads backslashes inside single quotes;
