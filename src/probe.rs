@@ -27,10 +27,11 @@ pub struct Args {
     /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
     #[arg(required_unless_present = "serve")]
     target: Option<String>,
-    /// Measure the project's dev server: the one this worktree runs, or one kit dev starts and
-    /// kit stops after the run.
-    #[arg(long)]
-    serve: bool,
+    /// Measure the project's dev server NAME of [dev.servers], web by default: the one this
+    /// worktree runs, or one kit dev starts and kit stops after the run.
+    #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = dev::DEFAULT)]
+    serve: Option<String>,
     /// Viewport widths, comma-separated [default: 360,390,768,1024,1440].
     #[arg(long, value_delimiter = ',')]
     width: Vec<u32>,
@@ -151,9 +152,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if !styles.is_empty() && args.select.is_empty() {
         return Err(usage("--style needs --select"));
     }
+    let chromium = tools::chromium().map_err(missing)?;
     // Kept to the end of the run, when a server kit started stops.
-    let server = args.serve.then(|| dev::serve(ctx, args.target.as_deref().unwrap_or("/")));
-    let server = server.transpose()?;
+    let path = args.target.as_deref().unwrap_or("/");
+    let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
     let load = Load {
         url: match &server {
             Some(server) => server.url.clone(),
@@ -166,7 +168,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let options = serde_json::json!({ "selects": args.select, "styles": styles });
     let script = format!("({PROBE})({options})");
-    let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
     let (probes, failure) = browser::run(&chromium.path, load.timeout, &[], async |browser| {

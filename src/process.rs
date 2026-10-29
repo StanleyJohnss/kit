@@ -80,7 +80,20 @@ pub fn spawn(
         unsafe { libc::close(fd) };
     }
     let child = child.with_context(|| format!("starting {program}"))?;
-    let pid = i32::try_from(child.id())?;
+    register(name, i32::try_from(child.id())?, command, cwd, log, url)
+}
+
+/// Writes the pidfile under `name` for process `pid`, which kit started as the leader of its
+/// own group. When that fails, kit kills the group: without a pidfile no later call could stop
+/// it.
+pub fn register(
+    name: &str,
+    pid: i32,
+    command: &[String],
+    cwd: &Path,
+    log: &Path,
+    url: Option<&str>,
+) -> Result<Record> {
     let record = Record {
         pid,
         pgid: pid,
@@ -92,7 +105,6 @@ pub fn spawn(
         ready: false,
     };
     if let Err(error) = save(name, &record) {
-        // A process without a pidfile could not be stopped by name later.
         signal_group(pid, libc::SIGKILL);
         return Err(error);
     }
@@ -219,24 +231,58 @@ fn exists(target: i32) -> bool {
     sent || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// The last of SIGINT, SIGTERM and SIGHUP kit received since `catch_signals`, or 0.
+/// The last of SIGINT, SIGTERM and SIGHUP kit caught, or 0.
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn caught(signal: libc::c_int) {
     CAUGHT.store(signal, Ordering::SeqCst);
 }
 
-/// Catches SIGINT, SIGTERM and SIGHUP for a command that has to stop a process it started
-/// before it exits: its waits end early once `interrupted` is set, and `output::exit` then
-/// exits with 128 + the signal. The browser's handling of the signals chains to this handler.
+/// Catches SIGINT, SIGTERM and SIGHUP for the rest of the run, for a command that has to stop
+/// a process it started before it exits: its waits end early once `interrupted` is set, and
+/// `output::exit` then exits with 128 + the signal.
 pub fn catch_signals() {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
-        unsafe { libc::signal(signal, caught as *const () as libc::sighandler_t) };
+    std::mem::forget(Signals::catch());
+}
+
+/// SIGINT, SIGTERM and SIGHUP caught into `interrupted` while kit waits for a process it started
+/// in a group of its own, which a Ctrl-C or a kill of kit's group does not reach. A signal kit
+/// ignored at start (under nohup or `trap '' HUP`, in a background job) stays ignored. Dropping
+/// it restores the previous actions. The browser's handling of the signals chains to this
+/// handler, so a guard taken before `browser::run` still catches signals after it returns.
+pub struct Signals(Vec<(libc::c_int, libc::sigaction)>);
+
+impl Signals {
+    pub fn catch() -> Signals {
+        let mut saved = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut old);
+                if old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = caught as extern "C" fn(libc::c_int) as usize;
+                libc::sigaction(signal, &action, &mut old);
+                saved.push((signal, old));
+            }
+        }
+        Signals(saved)
     }
 }
 
-/// The signal `catch_signals` caught, or 0.
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for (signal, old) in &self.0 {
+            // SAFETY: restores the action sigaction gave back.
+            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+        }
+    }
+}
+
+/// The signal `catch_signals` or `Signals` caught, or 0.
 pub fn interrupted() -> i32 {
     CAUGHT.load(Ordering::SeqCst)
 }
