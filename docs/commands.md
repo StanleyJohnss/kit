@@ -476,8 +476,9 @@ branch in this repository, or else the most recently updated one in any state, a
   or a commit in the base;
 - removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
   too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
-  task with the same name stays; `git worktree remove` runs without `--force`, so changes and
-  untracked files keep it;
+  task with the same name stays; a PR head missing locally (Gitea's merge commit from
+  `kit pr merge --update`) is fetched from `refs/pull/N/head`; `git worktree remove` runs
+  without `--force`, so changes and untracked files keep it;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
   `origin/BASE`, so the branch of a squash merge stays;
 - removes `runtime/NAME/` when it exists and git ignores it;

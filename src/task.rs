@@ -252,18 +252,30 @@ fn land(
     if found.is_empty() {
         steps.push(step("skipped", format!("worktree of {branch}"), Some("none".into())));
     }
+    // Gitea's merge commit from `kit pr merge --update` can be the PR's head and exist only on
+    // origin; Gitea keeps it at refs/pull/N/head after deleting the branch.
+    let commit = format!("{}^{{commit}}", pr.head_sha);
+    let pr_head = if found.is_empty() || git(root, &["cat-file", "-e", &commit]).is_ok() {
+        Ok(())
+    } else {
+        let pull = format!("refs/pull/{}/head", pr.number);
+        git(root, &["fetch", "-q", "origin", &pull]).map(drop).map_err(|error| {
+            format!("the PR's head {} is not in this repository: {error}", pr.head_sha)
+        })
+    };
     for path in found {
         let what = path.display().to_string();
         // Only a HEAD the PR contains: the worktree of a later task with the same name stays.
         let head = git(&path, &["rev-parse", "HEAD"]);
         let in_pr =
             |head: &str| git(root, &["merge-base", "--is-ancestor", head, &pr.head_sha]).is_ok();
-        steps.push(match head {
-            Err(error) => step("kept", what, Some(error.to_string())),
-            Ok(head) if !in_pr(&head) => {
+        steps.push(match (head, &pr_head) {
+            (Err(error), _) => step("kept", what, Some(error.to_string())),
+            (_, Err(reason)) => step("kept", what, Some(reason.clone())),
+            (Ok(head), _) if !in_pr(&head) => {
                 step("kept", what, Some(format!("HEAD {head} is not in #{}", pr.number)))
             }
-            Ok(_) => match git(root, &["worktree", "remove", &what]) {
+            (Ok(_), _) => match git(root, &["worktree", "remove", &what]) {
                 Ok(_) => step("deleted", what, None),
                 Err(error) => step("kept", what, Some(error.to_string())),
             },
@@ -433,6 +445,22 @@ mod tests {
         let steps = fixture.land(true).unwrap();
         assert_eq!(Fixture::actions(&steps), ["deleted", "kept", "deleted", "deleted"]);
         assert!(fixture.worktree.exists());
+    }
+
+    #[test]
+    fn pr_head_only_on_origin_is_fetched() {
+        // `kit pr merge --update`: Gitea's merge commit on top of the worktree's HEAD is the
+        // PR's head, kept in refs/pull/1/head after the branch is deleted.
+        let mut fixture = fixture("pull-head", true);
+        let origin = fixture.dir.join("origin.git");
+        run(&fixture.dir, &["clone", "-q", "-b", "t1", origin.to_str().unwrap(), "server"]);
+        let server = fixture.dir.join("server");
+        run(&server, &["commit", "-q", "--allow-empty", "-m", "update"]);
+        run(&server, &["push", "-q", "origin", "HEAD:refs/pull/1/head"]);
+        fixture.head = run(&server, &["rev-parse", "HEAD"]);
+        let steps = fixture.land(true).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["deleted"; 4]);
+        assert!(!fixture.worktree.exists());
     }
 
     #[test]
