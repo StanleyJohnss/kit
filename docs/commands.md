@@ -1487,8 +1487,8 @@ removed 1 old releases, kept 5
 ```
 
 1. `git archive --format=tar.gz HEAD -- PATHS` goes to the host over ssh; uncommitted changes
-   and untracked files that git does not ignore stay out, and kit says so (`uncommitted` in
-   `--json`). On the host it unpacks into `releases/NAME.partial` and renames
+   and untracked files under PATHS that git does not ignore stay out, and kit says so
+   (`uncommitted` in `--json`). On the host it unpacks into `releases/NAME.partial` and renames
    that to `releases/NAME`, where NAME is the UTC time and the short SHA, so names sort by the
    time of the deploy, and records the live release in `releases/NAME.previous`. A name that
    exists, or an archive that fails, stops the deploy with the live release untouched, and the

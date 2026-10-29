@@ -118,9 +118,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     match args.command {
         None => {
+            // Checked before the log exists, so a stop on a bad path leaves no empty log.
+            let uncommitted = check_head(&project.root, &target.paths, &say)?;
             let log = log_path("deploy")?;
             let remote = Remote { ssh: &ssh, target: &target, log: Some(&log) };
-            let outcome = deploy(&remote, &project.root, timeout, &say)?;
+            let outcome = deploy(&remote, &project.root, uncommitted, timeout, &say)?;
             if ctx.json {
                 print_json(&outcome)?;
             }
@@ -173,30 +175,40 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
 }
 
+/// Checks that HEAD has the plain `paths` and returns whether the working tree has changes or
+/// untracked files under them, which the deploy leaves out.
+fn check_head(root: &Path, paths: &[String], say: &dyn Fn(String)) -> Result<bool> {
+    // git archive takes globs and pathspec magic (`:!docs`) as well; kit checks the plain
+    // paths before it reaches the host.
+    let plain = |path: &&String| !path.starts_with(':') && !path.contains(['*', '?', '[']);
+    for path in paths.iter().filter(plain) {
+        let object = format!("HEAD:./{}", path.trim_end_matches('/'));
+        if git(root, &["cat-file", "-e", &object]).is_err() {
+            return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
+        }
+    }
+    // Untracked files count too, whatever status.showUntrackedFiles says: a build directory
+    // git does not ignore stays out as well. Only the deployed paths matter.
+    let mut status = vec!["status", "--porcelain", "--untracked-files=normal", "--"];
+    status.extend(paths.iter().map(String::as_str));
+    let uncommitted = !git(root, &status)?.is_empty();
+    if uncommitted {
+        say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
+    }
+    Ok(uncommitted)
+}
+
 /// Uploads HEAD as a new release, switches to it, runs `after` and the health check, and on a
 /// failure switches back to the release that was live. Returns the failure in the outcome
 /// rather than as an error, so the caller can print the outcome first.
 fn deploy(
     remote: &Remote,
     root: &Path,
+    uncommitted: bool,
     timeout: Duration,
     say: &dyn Fn(String),
 ) -> Result<Outcome> {
     let target = remote.target;
-    // git archive takes globs and pathspec magic (`:!docs`) as well; kit checks the plain
-    // paths before it reaches the host.
-    let plain = |path: &&String| !path.starts_with(':') && !path.contains(['*', '?', '[']);
-    for path in target.paths.iter().filter(plain) {
-        let object = format!("HEAD:./{}", path.trim_end_matches('/'));
-        if git(root, &["cat-file", "-e", &object]).is_err() {
-            return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
-        }
-    }
-    // Untracked files count too: a build directory git does not ignore stays out as well.
-    let uncommitted = !git(root, &["status", "--porcelain"])?.is_empty();
-    if uncommitted {
-        say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
-    }
     let release = format!("{}-{}", stamp(true), git(root, &["rev-parse", "--short", "HEAD"])?);
     let start = Instant::now();
     let mut archive = Process::new("git")
@@ -622,7 +634,9 @@ mod tests {
             self.git(&["add", "version"]);
             self.git(&["commit", "-q", "-m", version]);
             let remote = Remote { ssh: &self.ssh, target, log: None };
-            deploy(&remote, &self.dir.join("repo"), Duration::from_secs(1), &|_| {}).unwrap()
+            let repo = self.dir.join("repo");
+            let uncommitted = check_head(&repo, &target.paths, &|_| {}).unwrap();
+            deploy(&remote, &repo, uncommitted, Duration::from_secs(1), &|_| {}).unwrap()
         }
 
         fn target(&self, health: Option<String>) -> Target {
