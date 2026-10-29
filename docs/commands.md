@@ -602,14 +602,18 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   the same or a higher level, or the end of the file. The new text replaces the heading too,
   so it starts with the heading, kept or renamed; its trailing blank lines are dropped and the
   file keeps the blank lines it had before the next heading. Lines in fenced code blocks are
-  not headings. `--section` takes neither `--regex` nor `--count`.
+  not headings; a fence closes only with a bare line of its own character, at least as long,
+  so a three-backtick example inside a four-backtick block stays inside it. `--section` takes
+  neither `--regex` nor `--count`.
 
 A PATH is a file, a folder or a quoted glob that kit expands itself, since zsh fails on a glob
 without matches. A folder and a glob cover only regular files under git (`git ls-files`, so no
 build output, symlinks or submodules); a glob follows git's glob pathspec, where `*` stays
-within a folder and `**/` crosses folders. Paths are relative to the current directory. A
-folder or glob without files under git, a missing file and a folder outside git exit 2. A file
-named twice is edited once.
+within a folder and `**/` crosses folders. A folder name is taken literally, so `app/[id]`
+is that folder only. git runs in the folder, or for a glob in the folder before its first part
+with a wildcard, so a path into another repository or worktree uses that repository. Paths are
+relative to the current directory. A folder or glob without files under git, a missing file
+and a folder outside git exit 2. A file named twice is edited once.
 
 All or nothing: kit reads every file and applies the change in memory first. The matches must
 be as many as expected: `--count N` for all files together; without it, at least one in each
@@ -625,9 +629,12 @@ total: 2 in 1 file
 kit: nothing written: b.txt: no match
 ```
 
-On success it prints `path: N` per changed file and a total, and writes each file through a
-temporary file that keeps its permissions, as `kit img` does. `--json` prints the files with
-their counts, the total and whether kit wrote them.
+On success it prints `path: N` per changed file and a total. kit writes every changed file to a
+temporary file next to it that keeps its permissions, as `kit img` does, and renames them over
+the files only when all are written; a write that fails, such as a read-only folder or a full
+disk, removes the temporary files, writes nothing and exits 1. If a rename fails after others,
+kit lists the files it wrote before the error. `--json` prints the files with their counts, the
+total and whether kit wrote them.
 
 ## kit ssh run, kit deploy
 

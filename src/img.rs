@@ -7,6 +7,7 @@ use std::io::{BufReader, BufWriter, ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::codecs::jpeg::JpegEncoder;
@@ -905,23 +906,56 @@ pub fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileRes
 /// `path`, so a failed write leaves the old file, which may be the input, as it was. An existing
 /// file keeps its permissions, without set-id bits. Returns the size written.
 pub fn write_file(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<u64> {
-    let target = link_target(path)?;
-    let dir = parent(&target);
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let (temp, file) = temp_file(&dir)?;
-    let written = write(file).and_then(|()| {
-        if let Ok(meta) = fs::symlink_metadata(&target)
+    stage_file(path, write)?.commit()
+}
+
+/// A file written to its temporary name next to its path, not yet renamed over it. Dropping it
+/// removes the temporary file, so a run that stops leaves the old files as they were.
+pub struct Staged {
+    path: PathBuf,
+    target: PathBuf,
+    temp: Option<PathBuf>,
+}
+
+/// The first half of `write_file`: writes the temporary file and gives it the permissions of
+/// the existing file, without renaming it.
+pub fn stage_file(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<Staged> {
+    let staged = (|| -> Result<Staged> {
+        let target = link_target(path)?;
+        let dir = parent(&target);
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let (temp, file) = temp_file(&dir)?;
+        let staged = Staged { path: path.to_path_buf(), target, temp: Some(temp) };
+        write(file)?;
+        let temp = staged.temp.as_ref().expect("set above");
+        if let Ok(meta) = fs::symlink_metadata(&staged.target)
             && meta.is_file()
         {
-            fs::set_permissions(&temp, fs::Permissions::from_mode(meta.mode() & 0o777))?;
+            fs::set_permissions(temp, fs::Permissions::from_mode(meta.mode() & 0o777))?;
         }
-        Ok(fs::rename(&temp, &target)?)
-    });
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
+        Ok(staged)
+    })();
+    staged.with_context(|| format!("writing {}", path.display()))
+}
+
+impl Staged {
+    /// Renames the temporary file over the path and returns the size written.
+    pub fn commit(mut self) -> Result<u64> {
+        let temp = self.temp.take().expect("taken only here");
+        if let Err(error) = fs::rename(&temp, &self.target) {
+            let _ = fs::remove_file(&temp);
+            return Err(error).with_context(|| format!("writing {}", self.path.display()));
+        }
+        Ok(fs::metadata(&self.target)?.len())
     }
-    written.with_context(|| format!("writing {}", path.display()))?;
-    Ok(fs::metadata(&target)?.len())
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(temp) = self.temp.take() {
+            let _ = fs::remove_file(temp);
+        }
+    }
 }
 
 /// Where a write to `path` goes: through the symlinks of this user, as other image tools write,
@@ -945,7 +979,10 @@ fn link_target(path: &Path) -> Result<PathBuf> {
 /// Creates a file in `dir` that did not exist before, so that no file or symlink someone else put
 /// there in advance receives the image.
 fn temp_file(dir: &Path) -> Result<(PathBuf, File)> {
-    for attempt in 0..100 {
+    // A process-wide counter, since `kit replace` stages many files in one folder at once.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    for _ in 0..100 {
+        let attempt = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(".kit-{}-{attempt}.tmp", std::process::id()));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => return Ok((temp, file)),

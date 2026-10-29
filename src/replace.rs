@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use clap::ArgGroup;
 use regex::bytes::{NoExpand, Regex};
 use serde::Serialize;
@@ -80,37 +80,51 @@ struct Report<'a> {
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let edit = Edit::from_args(&args)?;
     let targets = expand(&args.paths)?;
-    let (changes, problem) = replace(&targets, &edit, args.count)?;
-    let total = changes.iter().map(|change| change.count).sum();
+    let (changes, written, failure) = replace(&targets, &edit, args.count)?;
     // On a mismatch the named files show with their zeros, so the agent sees which one missed.
-    let shown: Vec<&Change> = changes
-        .iter()
-        .filter(|change| change.count > 0 || (problem.is_some() && change.named))
-        .collect();
-    let written = problem.is_none();
+    // After a failed rename only the files already written show.
+    let shown: Vec<&Change> = match written {
+        Written::Some(files) => {
+            changes.iter().filter(|change| change.count > 0).take(files).collect()
+        }
+        _ => changes
+            .iter()
+            .filter(|change| change.count > 0 || (failure.is_some() && change.named))
+            .collect(),
+    };
+    let total = shown.iter().map(|change| change.count).sum();
+    let written = written != Written::None;
     if ctx.json {
         print_json(&Report { files: shown, total, written })?;
     } else {
         for change in &shown {
             println!("{}: {}", change.path.display(), change.count);
         }
-        let files = changes.iter().filter(|change| change.count > 0).count();
+        let files = shown.iter().filter(|change| change.count > 0).count();
         let plural = if files == 1 { "" } else { "s" };
         println!("total: {total} in {files} file{plural}");
     }
-    match problem {
-        Some(problem) => bail!("nothing written: {problem}"),
-        None => Ok(()),
-    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Which files a run wrote: all changed files, none, or the first N of them when a rename
+/// failed after the others.
+#[derive(PartialEq)]
+enum Written {
+    All,
+    None,
+    Some(usize),
 }
 
 /// Reads every target and applies `edit` in memory, then writes the changed files only when
-/// the counts are as expected. Returns the changes and, on a mismatch, what was wrong.
+/// the counts are as expected: each to a temporary file first, and only when all of them are
+/// written, renames them over the files. Returns the changes, what was written and the error
+/// that stopped the run, if any.
 fn replace(
     targets: &[Target],
     edit: &Edit,
     expected: Option<usize>,
-) -> Result<(Vec<Change>, Option<String>)> {
+) -> Result<(Vec<Change>, Written, Option<anyhow::Error>)> {
     let mut changes = Vec::new();
     for target in targets {
         let data =
@@ -118,13 +132,26 @@ fn replace(
         let (count, text) = edit.apply(data);
         changes.push(Change { path: target.path.clone(), named: target.named, count, text });
     }
-    let problem = mismatch(&changes, edit, expected);
-    if problem.is_none() {
-        for change in changes.iter().filter(|change| change.count > 0) {
-            img::write_file(&change.path, |mut file| Ok(file.write_all(&change.text)?))?;
+    if let Some(problem) = mismatch(&changes, edit, expected) {
+        return Ok((changes, Written::None, Some(anyhow!("nothing written: {problem}"))));
+    }
+    let mut staged = Vec::new();
+    for change in changes.iter().filter(|change| change.count > 0) {
+        match img::stage_file(&change.path, |mut file| Ok(file.write_all(&change.text)?)) {
+            Ok(file) => staged.push(file),
+            // Dropping the staged files removes their temporary files.
+            Err(error) => {
+                return Ok((changes, Written::None, Some(error.context("nothing written"))));
+            }
         }
     }
-    Ok((changes, problem))
+    for (index, file) in staged.into_iter().enumerate() {
+        if let Err(error) = file.commit() {
+            let error = error.context("the files listed above were written, the rest were not");
+            return Ok((changes, Written::Some(index), Some(error)));
+        }
+    }
+    Ok((changes, Written::All, None))
 }
 
 /// What breaks the all-or-nothing rule: `--count` for all files together, else at least one
@@ -177,6 +204,10 @@ impl Edit {
         match self {
             Edit::Text { old, new, expand } => {
                 let count = old.find_iter(&data).count();
+                // Only the files that change keep their text until the write.
+                if count == 0 {
+                    return (0, Vec::new());
+                }
                 let text = if *expand {
                     old.replace_all(&data, new.as_slice())
                 } else {
@@ -213,14 +244,24 @@ fn heading_level(line: &str) -> Option<usize> {
 /// fenced code blocks are not headings.
 fn sections(text: &str, heading: &str, level: usize) -> Vec<Range<usize>> {
     let mut headings = Vec::new();
-    let mut fence = false;
+    let mut open: Option<(u8, usize)> = None;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_end();
-        if trimmed.trim_start().starts_with("```") || trimmed.trim_start().starts_with("~~~") {
-            fence = !fence;
-        } else if !fence && let Some(found) = heading_level(trimmed) {
-            headings.push((offset, found, trimmed == heading));
+        match (open, fence(trimmed)) {
+            (None, Some((mark, len, _))) => open = Some((mark, len)),
+            // A fence closes only with its own character, at least as long, and nothing after.
+            (Some((mark, len)), Some((other, other_len, true)))
+                if other == mark && other_len >= len =>
+            {
+                open = None;
+            }
+            (None, None) => {
+                if let Some(found) = heading_level(trimmed) {
+                    headings.push((offset, found, trimmed == heading));
+                }
+            }
+            _ => {}
         }
         offset += line.len();
     }
@@ -236,6 +277,16 @@ fn sections(text: &str, heading: &str, level: usize) -> Vec<Range<usize>> {
     found
 }
 
+/// The fence character of a fence line, its length, and whether nothing follows it. A backtick
+/// fence has no backtick after it, or the line is inline code.
+fn fence(line: &str) -> Option<(u8, usize, bool)> {
+    let line = line.trim_start();
+    let mark = *line.as_bytes().first().filter(|&&b| b == b'`' || b == b'~')?;
+    let len = line.bytes().take_while(|&b| b == mark).count();
+    let rest = &line[len..];
+    (len >= 3 && !(mark == b'`' && rest.contains('`'))).then_some((mark, len, rest.is_empty()))
+}
+
 /// The files the PATHs name: files as they are, the git-tracked files of a folder, and the
 /// git-tracked files a glob matches. A file named twice is edited once.
 fn expand(paths: &[String]) -> Result<Vec<Target>> {
@@ -244,10 +295,23 @@ fn expand(paths: &[String]) -> Result<Vec<Target>> {
     for path in paths {
         let (files, named) = match fs::metadata(path) {
             Ok(meta) if meta.is_file() => (vec![PathBuf::from(path)], true),
-            Ok(meta) if meta.is_dir() => (tracked(path, path)?, false),
+            Ok(meta) if meta.is_dir() => (tracked(path, Path::new(path), None)?, false),
             Ok(_) => return Err(usage(format!("{path}: not a file or a folder"))),
             Err(error) if error.kind() == ErrorKind::NotFound && is_glob(path) => {
-                (tracked(path, &format!(":(glob){path}"))?, false)
+                // git runs in the folder before the first part with a wildcard, so the glob is
+                // looked up in the repository that holds it.
+                let parts: Vec<&str> = path.split('/').collect();
+                let fixed = parts.iter().position(|part| is_glob(part)).unwrap_or(0);
+                let dir = match parts[..fixed].join("/") {
+                    dir if dir.is_empty() && path.starts_with('/') => "/".to_owned(),
+                    dir if dir.is_empty() => ".".to_owned(),
+                    dir => dir,
+                };
+                if !Path::new(&dir).is_dir() {
+                    return Err(usage(format!("{path}: no files under git")));
+                }
+                let pattern = format!(":(glob){}", parts[fixed..].join("/"));
+                (tracked(path, Path::new(&dir), Some(&pattern))?, false)
             }
             Err(error) => return Err(usage(format!("{path}: {error}"))),
         };
@@ -269,11 +333,14 @@ fn is_glob(path: &str) -> bool {
     path.contains(['*', '?', '['])
 }
 
-/// The regular files under git that `pathspec` names, relative to the current directory;
-/// symlinks, submodules and files deleted from the worktree are left out.
-fn tracked(path: &str, pathspec: &str) -> Result<Vec<PathBuf>> {
+/// The regular files under git in `dir`, all of them or the ones `pathspec` names relative to
+/// `dir`, as paths from the current directory. git runs in `dir`, so it uses the repository
+/// that holds it. Symlinks, submodules and files deleted from the worktree are left out.
+fn tracked(path: &str, dir: &Path, pathspec: Option<&str>) -> Result<Vec<PathBuf>> {
     let output = Command::new("git")
-        .args(["ls-files", "-z", "--", pathspec])
+        .args(["ls-files", "-z", "--"])
+        .args(pathspec)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .output()
         .map_err(|_| missing("git is not on PATH"))?;
@@ -284,7 +351,7 @@ fn tracked(path: &str, pathspec: &str) -> Result<Vec<PathBuf>> {
     let files: Vec<PathBuf> = String::from_utf8_lossy(&output.stdout)
         .split('\0')
         .filter(|name| !name.is_empty())
-        .map(PathBuf::from)
+        .map(|name| if dir == Path::new(".") { PathBuf::from(name) } else { dir.join(name) })
         .filter(|file| fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file()))
         .collect();
     if files.is_empty() {
@@ -301,32 +368,41 @@ fn read_text(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
-    /// A mismatch in one file writes no file, the ones that matched included.
+    /// A mismatch in one file, or a file that cannot be written, writes no file, the ones that
+    /// matched included.
     #[test]
     fn mismatch_writes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = std::env::temp_dir().join(format!("kit-replace-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        let (a, b, c) = (dir.join("a.txt"), dir.join("b.txt"), locked.join("c.txt"));
         fs::write(&a, "old old\n").unwrap();
         fs::write(&b, "nothing here\n").unwrap();
-        let targets =
-            [Target { path: a.clone(), named: true }, Target { path: b.clone(), named: true }];
+        fs::write(&c, "old\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let target = |path: &Path| Target { path: path.to_path_buf(), named: true };
         let edit = |old: &str| Edit::Text {
             old: Regex::new(&regex::escape(old)).unwrap(),
             new: b"new".to_vec(),
             expand: false,
         };
 
-        let (_, problem) = replace(&targets, &edit("old"), None).unwrap();
-        assert!(problem.is_some());
-        let (_, problem) = replace(&targets[..1], &edit("old"), Some(3)).unwrap();
-        assert!(problem.is_some());
+        let (_, written, failure) = replace(&[target(&a), target(&b)], &edit("old"), None).unwrap();
+        assert!(failure.is_some() && written == Written::None);
+        let (_, written, failure) = replace(&[target(&a)], &edit("old"), Some(3)).unwrap();
+        assert!(failure.is_some() && written == Written::None);
+        let (_, written, failure) = replace(&[target(&a), target(&c)], &edit("old"), None).unwrap();
+        assert!(failure.is_some() && written == Written::None);
         assert_eq!(fs::read_to_string(&a).unwrap(), "old old\n");
         assert_eq!(fs::read_to_string(&b).unwrap(), "nothing here\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
 
-        let (_, problem) = replace(&targets[..1], &edit("old"), Some(2)).unwrap();
-        assert!(problem.is_none());
+        let (_, written, failure) = replace(&[target(&a)], &edit("old"), Some(2)).unwrap();
+        assert!(failure.is_none() && written == Written::All);
         assert_eq!(fs::read_to_string(&a).unwrap(), "new new\n");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }
