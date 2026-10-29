@@ -35,6 +35,7 @@ use futures::future::{Either, select, select_all};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 
+use crate::dev;
 use crate::output::usage;
 use crate::process;
 use crate::project::state_dir;
@@ -164,6 +165,10 @@ pub fn run<T>(
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
         let mut signals = Signals::catch();
+        // A signal `process::catch_signals` caught before this point never reaches `signals`.
+        if process::interrupted() != 0 {
+            interrupted(128 + process::interrupted());
+        }
         // An interrupted connection is dropped with this statement. A Chromium it started runs
         // on under its keeper.
         let connect = Browser::connect(executable, timeout, switches);
@@ -183,8 +188,10 @@ pub fn run<T>(
     })
 }
 
-/// Leaves kit after a signal, once its browser contexts are disposed.
+/// Leaves kit after a signal, once its browser contexts are disposed, and stops the dev server
+/// `--serve` started, since exiting skips its drop.
 fn interrupted(code: i32) -> ! {
+    dev::stop_served();
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
     std::process::exit(code)

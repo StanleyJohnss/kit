@@ -109,7 +109,8 @@ page's URL in the error.
 on it such as `/pricing`, `/` when there is none, and `--pages --serve` takes the server as the
 base. When the worktree already runs the server, kit waits until it answers and leaves it
 running; otherwise it starts it as `kit dev start` does, waits up to 120 seconds for it, and
-stops it when the command ends, after a failure too. One line on stderr says which:
+stops it when the command ends, after a failure, Ctrl-C, SIGTERM or SIGHUP too; kit then exits
+with 128 + the signal. One line on stderr says which:
 
 ```
 $ git checkout main
@@ -123,10 +124,12 @@ $ kit img diff /tmp/main /tmp/branch
 ```
 
 While a command uses a server it started, other starts of that server in the worktree, `kit dev
-start` and another `--serve`, wait for it to end; a server a killed `kit` left behind is
-reused by the next `--serve` and stopped with `kit dev stop`. A target that is not a path
-starting with `/`, `--serve` with `--base` and `--serve` outside a project exit with 2, before
-anything starts. `capture-app.sh` stopped Studio with `pkill -f`.
+start` and another `--serve`, wait for it to end, up to their `--timeout` (120 seconds for
+`--serve`); a server a `kit` killed with SIGKILL left behind is reused by the next `--serve`
+and stopped with `kit dev stop`. A target that is not a path on the server, such as one
+starting with `//` or `/\`, which URL parsing reads as another host, `--serve` with `--base`
+and `--serve` outside a project exit with 2, before anything starts. `capture-app.sh` stopped
+Studio with `pkill -f`.
 
 Flags, with what agents used in ~480 scratch scripts:
 
@@ -932,8 +935,10 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   compiled on its first request can take longer than `kit wait`'s 5 seconds. When the server
   exits first or the time runs out, kit prints the last 20 lines of the log, stops the group and
   exits with 1. A timeout too large for the clock exits with 2 before anything starts.
-- Starts of the same server in the same worktree take turns under a flock, and `--timeout`
-  counts from the moment a start gets it. A second `start` waits the same way until the running
+- Starts of the same server in the same worktree take turns under a flock, which `--serve` also
+  holds while it uses a server it started. kit prints a line when it has to wait for the flock,
+  waits up to `--timeout` seconds for it and exits with 1 after that; the start's own `--timeout`
+  counts from the moment it gets the flock. A second `start` waits the same way until the running
   server answers and prints its URL, so a start that was cut off before it answered is never
   reported as ready. When the server never answered, kit stops it as above. When it answered
   once (the pidfile records `"ready": true`), kit prints the log and exits with 1 but leaves it
