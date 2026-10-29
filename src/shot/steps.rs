@@ -10,12 +10,12 @@ use anyhow::{Result, anyhow};
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
 use chromiumoxide::layout::Point;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use super::{HIDE_CARET, Plan, screenshot, write_capture};
 use crate::browser::{Browser, View};
-use crate::output::{FileResult, usage};
+use crate::output::{FileResult, file_line, print_json, short, usage};
 use crate::page::{self, Load, Stop, evaluate};
 
 /// A steps file as written.
@@ -43,6 +43,20 @@ struct Fields {
     on: Option<String>,
     scroll: Option<String>,
     shot: Option<String>,
+    expect_visible: Option<String>,
+    expect_hidden: Option<String>,
+    expect_text: Option<String>,
+    #[serde(rename = "in")]
+    within: Option<String>,
+    expect_url: Option<String>,
+    expect_count: Option<String>,
+    count: Option<usize>,
+    expect_focus: Option<String>,
+    expect_attr: Option<String>,
+    attr: Option<String>,
+    expect_value: Option<String>,
+    value: Option<String>,
+    timeout: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -72,18 +86,45 @@ enum Action {
     ScrollEnd(bool),
     ScrollTo(Target),
     Shot(String),
+    Check(Check),
+}
+
+/// A check: it waits until its condition holds, then prints OK or FAIL with what kit saw.
+enum Check {
+    Visible(String),
+    Hidden(String),
+    /// The text, in lower case with runs of spaces as one, and the element it is looked for in.
+    Text(String, Option<String>),
+    /// A regular expression of the URL resolved against the target, or of its glob.
+    Url(String),
+    Count(String, usize),
+    Focus(String),
+    Attr(String, String, Option<String>),
+    Value(String, String),
+}
+
+/// A step of a stage: its label for messages, its number, its key and value, and how long it
+/// waits at most.
+struct Step {
+    label: String,
+    number: usize,
+    shown: String,
+    action: Action,
+    timeout: Option<Duration>,
 }
 
 /// The steps from one open to the next and the URL they start from.
 struct Stage {
     label: String,
     url: String,
-    steps: Vec<(String, Action)>,
+    steps: Vec<Step>,
 }
 
 pub struct Steps {
     on_open: Option<String>,
     stages: Vec<Stage>,
+    /// Whether a step takes a capture, so the run needs an output directory.
+    pub shoots: bool,
 }
 
 /// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
@@ -102,9 +143,23 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
     for (index, fields) in file.steps.into_iter().enumerate() {
         let number = index + 1;
         let fail = |message: String| usage(format!("{file_name}: step {number}: {message}"));
+        let timeout = fields.timeout.map(Duration::from_millis);
         let (key, value, action) = parse(fields).map_err(fail)?;
-        let label = format!("step {number} ({key}{value})");
+        let shown = format!("{key}{value}");
+        let label = format!("step {number} ({shown})");
+        let step =
+            |action| Step { label: label.clone(), number, shown: shown.clone(), action, timeout };
         match action {
+            Action::Open(_) | Action::Pause(_) | Action::Js(_) | Action::Shot(_)
+                if timeout.is_some() =>
+            {
+                return Err(fail(format!(
+                    "timeout goes with checks and steps that wait for an element, not {key}"
+                )));
+            }
+            Action::ScrollEnd(_) if timeout.is_some() => {
+                return Err(fail("timeout goes with checks and steps that wait for an element, not scroll to the top or bottom".into()));
+            }
             Action::Open(url) => {
                 let url = base.join(&url).map_err(|error| fail(format!("open {url}: {error}")))?;
                 stages.push(Stage { label, url: url.into(), steps: Vec::new() });
@@ -131,25 +186,99 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                     return Err(fail(format!("shot {name:?}: step {taken} writes the same file")));
                 }
                 names.push((key, number));
-                stages.last_mut().unwrap().steps.push((label, Action::Shot(name)));
+                stages.last_mut().unwrap().steps.push(step(Action::Shot(name)));
             }
-            action => stages.last_mut().unwrap().steps.push((label, action)),
+            // A glob that starts with * or names a scheme matches whole URLs as it is.
+            Action::Check(Check::Url(url)) => {
+                let glob = url.contains('*');
+                let url = if glob && (url.starts_with('*') || url.contains("://")) {
+                    url
+                } else {
+                    let joined = base.join(&url);
+                    joined.map_err(|error| fail(format!("expect-url {url}: {error}")))?.into()
+                };
+                let pattern = url_glob(&url);
+                stages.last_mut().unwrap().steps.push(step(Action::Check(Check::Url(pattern))));
+            }
+            action => stages.last_mut().unwrap().steps.push(step(action)),
         }
-    }
-    if names.is_empty() {
-        return Err(usage(format!("{file_name}: no shot step, so the steps save nothing")));
     }
     // A file that opens its first page itself needs no load of the target.
     if stages.len() > 1 && stages[0].steps.is_empty() {
         stages.remove(0);
     }
-    Ok(Steps { on_open: file.on_open, stages })
+    Ok(Steps { on_open: file.on_open, stages, shoots: !names.is_empty() })
+}
+
+/// A URL glob as a regular expression for the page: `**/` is any number of path segments,
+/// `**` anything and `*` anything but a slash. A URL without a star matches only itself.
+fn url_glob(glob: &str) -> String {
+    let mut pattern = String::from("^");
+    let mut rest = glob;
+    while let Some(char) = rest.chars().next() {
+        let (piece, taken) = if rest.starts_with("**/") {
+            ("(?:.*/)?".to_owned(), 3)
+        } else if rest.starts_with("**") {
+            (".*".to_owned(), 2)
+        } else if char == '*' {
+            ("[^/]*".to_owned(), 1)
+        } else if "\\^$.|?+()[]{}".contains(char) {
+            (format!("\\{char}"), 1)
+        } else {
+            (char.to_string(), char.len_utf8())
+        };
+        pattern.push_str(&piece);
+        rest = &rest[taken..];
+    }
+    pattern.push('$');
+    pattern
 }
 
 /// The step's key, its value for messages and its action.
 fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
-    let Fields { open, wait, js, click, click_text, fill, text, press, dispatch, on, scroll, shot } =
-        fields;
+    let Fields {
+        open,
+        wait,
+        js,
+        click,
+        click_text,
+        fill,
+        text,
+        press,
+        dispatch,
+        on,
+        scroll,
+        shot,
+        expect_visible,
+        expect_hidden,
+        expect_text,
+        within,
+        expect_url,
+        expect_count,
+        count,
+        expect_focus,
+        expect_attr,
+        attr,
+        expect_value,
+        value,
+        timeout: _,
+    } = fields;
+    let pairs = [
+        (within.is_some(), expect_text.is_some(), "in goes with expect-text"),
+        (count.is_some(), expect_count.is_some(), "count goes with expect-count"),
+        (attr.is_some(), expect_attr.is_some(), "attr goes with expect-attr"),
+        (expect_count.is_some(), count.is_some(), "expect-count needs count = N"),
+        (expect_attr.is_some(), attr.is_some(), "expect-attr needs attr = NAME"),
+        (expect_value.is_some(), value.is_some(), "expect-value needs value = TEXT"),
+        (
+            value.is_some(),
+            expect_attr.is_some() || expect_value.is_some(),
+            "value goes with expect-attr and expect-value",
+        ),
+    ];
+    if let Some((.., message)) = pairs.iter().find(|(given, needed, _)| *given && !*needed) {
+        return Err((*message).into());
+    }
     if text.is_some() != fill.is_some() {
         return Err(if text.is_some() { "text goes with fill" } else { "fill needs text" }.into());
     }
@@ -207,10 +336,48 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
     if let Some(name) = shot {
         actions.push(("shot", quoted(&name), Action::Shot(name)));
     }
+    let mut check = |key, value: String, check| actions.push((key, value, Action::Check(check)));
+    if let Some(css) = expect_visible {
+        check("expect-visible", quoted(&css), Check::Visible(css));
+    }
+    if let Some(css) = expect_hidden {
+        check("expect-hidden", quoted(&css), Check::Hidden(css));
+    }
+    if let Some(text) = expect_text {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return Err("expect-text is blank, and every text contains it".into());
+        }
+        let shown = match &within {
+            Some(css) => format!("{} in {css:?}", quoted(&text)),
+            None => quoted(&text),
+        };
+        check("expect-text", shown, Check::Text(text.to_lowercase(), within));
+    }
+    if let Some(url) = expect_url {
+        check("expect-url", quoted(&url), Check::Url(url));
+    }
+    if let (Some(css), Some(count)) = (expect_count, count) {
+        check("expect-count", format!("{} = {count}", quoted(&css)), Check::Count(css, count));
+    }
+    if let Some(css) = expect_focus {
+        check("expect-focus", quoted(&css), Check::Focus(css));
+    }
+    if let (Some(css), Some(name)) = (expect_attr, attr) {
+        let shown = match &value {
+            Some(value) => format!("{} {name}={value:?}", quoted(&css)),
+            None => format!("{} {name}", quoted(&css)),
+        };
+        check("expect-attr", shown, Check::Attr(css, name, value.clone()));
+    }
+    if let (Some(css), Some(value)) = (expect_value, value) {
+        let shown = format!("{} = {value:?}", quoted(&css));
+        check("expect-value", shown, Check::Value(css, value));
+    }
     match actions.len() {
         1 => Ok(actions.pop().unwrap()),
         0 => Err("no action: use open, wait, js, click, click-text, fill, press, dispatch, \
-                  scroll or shot"
+                  scroll, shot or an expect- check"
             .into()),
         _ => {
             let keys: Vec<&str> = actions.iter().map(|(key, ..)| *key).collect();
@@ -219,29 +386,102 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
     }
 }
 
+/// A line of the run's output: a capture, or a check, a script's value or a warning.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Entry {
+    File(FileResult),
+    Line(Line),
+}
+
+#[derive(Serialize)]
+pub struct Line {
+    /// `ok`, `fail`, `value` or `warning`.
+    result: &'static str,
+    view: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<usize>,
+    /// The step's key and value, such as `expect-visible ".modal"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<String>,
+    text: String,
+}
+
+impl Line {
+    fn text(&self) -> String {
+        let text = short(&self.text);
+        let step = match (self.step, &self.action) {
+            (Some(number), Some(action)) => format!(" step {number} ({action})"),
+            _ => String::new(),
+        };
+        match self.result {
+            "ok" => format!("OK {}{step}: {text}", self.view),
+            "fail" => format!("FAIL {}{step}: {text}", self.view),
+            "warning" => format!("warning {}: {text}", self.view),
+            _ => format!("{}{step}: {text}", self.view),
+        }
+    }
+}
+
+/// Prints the captures, checks, values and warnings in the order of the run, then the count of
+/// checks, and fails when a step or a check failed.
+pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> Result<()> {
+    let checks = |result| {
+        let lines = entries.iter().filter_map(|entry| match entry {
+            Entry::Line(line) => Some(line.result),
+            Entry::File(_) => None,
+        });
+        lines.filter(|line| *line == result).count()
+    };
+    let (ok, failed) = (checks("ok"), checks("fail"));
+    if json {
+        print_json(&entries)?;
+    } else {
+        for entry in entries {
+            match entry {
+                Entry::File(file) => println!("{}", file_line(file)),
+                Entry::Line(line) => println!("{}", line.text()),
+            }
+        }
+        if ok + failed > 0 {
+            println!("{ok} OK, {failed} FAIL");
+        }
+    }
+    let checks = (failed > 0).then(|| format!("{failed} of {} checks failed", ok + failed));
+    match (failure, checks) {
+        (None, None) => Ok(()),
+        (None, Some(checks)) => Err(anyhow!(checks)),
+        (Some(failure), None) => Err(failure),
+        (Some(failure), Some(checks)) => Err(anyhow!("{failure:#}\n{checks}")),
+    }
+}
+
 /// What the steps of one view need.
 struct Run<'a> {
     plan: &'a Plan,
     steps: &'a Steps,
     view: View,
+    /// The view in messages: `390px` or `390px dark`.
+    name: String,
     dir: &'a Path,
     /// `-WIDTH` with several widths and `-light` or `-dark` with several schemes.
     suffix: String,
-    files: &'a RefCell<Vec<FileResult>>,
+    out: &'a RefCell<Vec<Entry>>,
 }
 
-/// Runs the steps once per view and lists the captures. A failed step stops its stage, from one
-/// open to the next, and the other stages and views go on.
+/// Runs the steps once per view and lists the captures, checks and values. A failed step stops
+/// its stage, from one open to the next, and the other stages and views go on; a failed check
+/// stops nothing.
 pub async fn run(
     browser: &Browser,
     plan: &Plan,
     steps: &Steps,
-) -> (Vec<FileResult>, Option<anyhow::Error>) {
+) -> (Vec<Entry>, Option<anyhow::Error>) {
     let widths: HashSet<u32> = plan.views.iter().map(|view| view.width).collect();
     let schemes: HashSet<bool> = plan.views.iter().map(|view| view.dark).collect();
     // Without a file name in --out every path is in the output directory.
-    let dir = plan.paths[0].parent().unwrap_or(Path::new("."));
-    let files = RefCell::new(Vec::new());
+    let dir = plan.paths.first().and_then(|path| path.parent()).unwrap_or(Path::new("."));
+    let out = RefCell::new(Vec::new());
     let mut failures = Vec::new();
     for &view in &plan.views {
         let mut suffix = String::new();
@@ -252,7 +492,7 @@ pub async fn run(
             suffix.push_str(if view.dark { "-dark" } else { "-light" });
         }
         let name = format!("{}px{}", view.width, if view.dark { " dark" } else { "" });
-        let run = Run { plan, steps, view, dir, suffix, files: &files };
+        let run = Run { plan, steps, view, name: name.clone(), dir, suffix, out: &out };
         let errors = run_view(browser, &run).await;
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
@@ -261,21 +501,24 @@ pub async fn run(
         1 => Some(anyhow!(failures.remove(0))),
         count => Some(anyhow!("{count} failures:\n{}", failures.join("\n"))),
     };
-    (files.into_inner(), failure)
+    (out.into_inner(), failure)
 }
 
 /// Runs every stage in one tab and returns the failed steps, followed by the reload or other
-/// error that stopped the view. A reload starts the view over in a fresh tab, which takes the
-/// place of the captures and failures already listed and deletes the captures' files.
+/// error that stopped the view; the page's errors and the load's warnings follow its lines,
+/// once each. A reload starts the view over in a fresh tab, which takes the place of the lines
+/// and failures already listed and deletes the captures' files.
 async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
-    let start = run.files.borrow().len();
+    let start = run.out.borrow().len();
     let timeout = run.plan.load.timeout;
     let deadline = Instant::now() + timeout * run.steps.stages.len() as u32;
     let failures = RefCell::new(Vec::new());
+    let notes = RefCell::new(Vec::new());
     let scripts = &run.plan.load.init_scripts;
     let result = page::retry(browser, run.view, scripts, deadline, async |tab| {
-        forget(run.files, start);
+        forget(run.out, start);
         failures.borrow_mut().clear();
+        notes.borrow_mut().clear();
         for stage in &run.steps.stages {
             let load = Load {
                 url: stage.url.clone(),
@@ -284,15 +527,11 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
                 timeout,
                 init_scripts: run.plan.load.init_scripts.clone(),
             };
-            let first = run.files.borrow().len();
+            let first = run.out.borrow().len();
             let work = async |page: &Page| run.stage(page, stage).await;
             match page::open(tab, &load, Instant::now() + timeout, &work).await {
                 Ok(visit) => {
-                    let notes: Vec<String> =
-                        visit.warnings.into_iter().chain(visit.errors).collect();
-                    for file in &mut run.files.borrow_mut()[first..] {
-                        file.warnings.extend(notes.iter().cloned());
-                    }
+                    notes.borrow_mut().extend(visit.warnings.into_iter().chain(visit.errors));
                     failures.borrow_mut().extend(visit.value.err());
                 }
                 Err(Stop::Failed(error)) => {
@@ -300,7 +539,7 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
                 }
                 // The stage's captures after the change show another document.
                 Err(Stop::Reloaded(cause)) => {
-                    forget(run.files, first);
+                    forget(run.out, first);
                     let cause = cause.unwrap_or_else(|| {
                         anyhow!("a step left the page, or the dev server reloaded it")
                     });
@@ -311,47 +550,77 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
         Ok(())
     })
     .await;
+    let mut seen = HashSet::new();
+    for note in notes.into_inner() {
+        if seen.insert(note.clone()) {
+            run.line("warning", None, note);
+        }
+    }
     let mut failures = failures.into_inner();
     failures.extend(result.err());
     failures
 }
 
-/// Drops the captures from `from` on from the list and deletes their files, which show a
+/// Drops the lines from `from` on and deletes the files of their captures, which show a
 /// document that a reload replaced.
-fn forget(files: &RefCell<Vec<FileResult>>, from: usize) {
-    for file in files.borrow_mut().drain(from..) {
-        let _ = std::fs::remove_file(&file.path);
+fn forget(out: &RefCell<Vec<Entry>>, from: usize) {
+    for entry in out.borrow_mut().drain(from..) {
+        if let Entry::File(file) = entry {
+            let _ = std::fs::remove_file(&file.path);
+        }
     }
 }
 
 impl Run<'_> {
+    /// Adds a line of the view, for a step or of the whole view.
+    fn line(&self, result: &'static str, step: Option<&Step>, text: String) {
+        let action = step.map(|step| step.shown.clone());
+        let line = Line {
+            result,
+            view: self.name.clone(),
+            step: step.map(|step| step.number),
+            action,
+            text,
+        };
+        self.out.borrow_mut().push(Entry::Line(line));
+    }
+
     /// Runs `on-open` and the stage's steps. A failed step is the value, so that the page's
-    /// warnings still reach the captures before it.
+    /// warnings still reach the output.
     async fn stage(&self, page: &Page, stage: &Stage) -> Result<Result<()>, Stop> {
         if let Some(script) = &self.steps.on_open {
             match self.js(page, script).await {
                 Err(Stop::Failed(error)) => {
                     return Ok(Err(error.context(format!("on-open after {}", stage.label))));
                 }
-                result => result?,
+                result => drop(result?),
             }
         }
-        for (label, action) in &stage.steps {
-            match self.act(page, action).await {
-                Err(Stop::Failed(error)) => return Ok(Err(error.context(label.clone()))),
+        for step in &stage.steps {
+            match self.act(page, step).await {
+                Err(Stop::Failed(error)) => return Ok(Err(error.context(step.label.clone()))),
                 result => result?,
             }
         }
         Ok(Ok(()))
     }
 
-    async fn act(&self, page: &Page, action: &Action) -> Result<(), Stop> {
-        let deadline = Instant::now() + self.plan.load.timeout;
-        match action {
+    async fn act(&self, page: &Page, step: &Step) -> Result<(), Stop> {
+        let default = if matches!(step.action, Action::Check(_)) {
+            CHECK_TIMEOUT
+        } else {
+            self.plan.load.timeout
+        };
+        let deadline = Instant::now() + step.timeout.unwrap_or(default);
+        match &step.action {
             Action::Open(_) => unreachable!("read starts a stage at each open"),
             Action::Pause(pause) => tokio::time::sleep(*pause).await,
             Action::Visible(css) => page::wait_visible(page, css, deadline).await?,
-            Action::Js(body) => self.js(page, body).await?,
+            Action::Js(body) => {
+                if let Some(value) = self.js(page, body).await? {
+                    self.line("value", Some(step), value);
+                }
+            }
             Action::Click(target) => {
                 let [x, y]: [f64; 2] = find(page, target, CLICK, deadline).await?;
                 page.click(Point::new(x, y)).await?;
@@ -388,19 +657,31 @@ impl Run<'_> {
                 let _: bool = find(page, target, script, deadline).await?;
             }
             Action::Shot(name) => self.shot(page, name).await?,
+            Action::Check(check) => {
+                let (holds, seen) = match expect(page, check, deadline).await {
+                    Err(Stop::Failed(error)) => (false, format!("{error:#}")),
+                    result => result?,
+                };
+                self.line(if holds { "ok" } else { "fail" }, Some(step), seen);
+            }
         }
         Ok(())
     }
 
     /// Runs a script as the body of an async function of `kit`: the scheme, width and height.
-    async fn js(&self, page: &Page, body: &str) -> Result<(), Stop> {
+    /// Returns what the function returned as JSON, unless it returned undefined.
+    async fn js(&self, page: &Page, body: &str) -> Result<Option<String>, Stop> {
         let scheme = if self.view.dark { "dark" } else { "light" };
         let kit = serde_json::json!({
             "scheme": scheme, "width": self.view.width, "height": self.view.height,
         });
-        let script = format!("(async (kit) => {{\n{body}\n}})({kit}).then(() => true)");
-        let _: bool = evaluate(page, script).await?;
-        Ok(())
+        let script = format!(
+            "(async (kit) => {{\n{body}\n}})({kit}).then((value) => {{
+  if (value === undefined) return null;
+  try {{ return JSON.stringify(value) ?? String(value); }} catch {{ return String(value); }}
+}})"
+        );
+        evaluate(page, script).await
     }
 
     /// Takes a capture the way kit shot does and lists it, followed by its strips.
@@ -421,7 +702,7 @@ impl Run<'_> {
         let path = self.dir.join(format!("{name}{}.{extension}", self.suffix));
         let mut written = Vec::new();
         let result = write_capture(&shots[0], warnings, self.plan, &path, &mut written);
-        self.files.borrow_mut().extend(written);
+        self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
         result.map_err(Stop::Failed)
     }
 }
@@ -459,6 +740,125 @@ async fn find<T: DeserializeOwned>(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// How long a check waits for its condition unless its `timeout` says otherwise.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Evaluates a check every 100 ms until it holds or the deadline passes, and returns whether
+/// it held and what kit saw the last time.
+async fn expect(page: &Page, check: &Check, deadline: Instant) -> Result<(bool, String), Stop> {
+    let json = match check {
+        Check::Visible(css) => serde_json::json!({ "kind": "visible", "css": css }),
+        Check::Hidden(css) => serde_json::json!({ "kind": "hidden", "css": css }),
+        Check::Text(text, within) => {
+            serde_json::json!({ "kind": "text", "text": text, "in": within })
+        }
+        Check::Url(pattern) => serde_json::json!({ "kind": "url", "pattern": pattern }),
+        Check::Count(css, count) => {
+            serde_json::json!({ "kind": "count", "css": css, "count": count })
+        }
+        Check::Focus(css) => serde_json::json!({ "kind": "focus", "css": css }),
+        Check::Attr(css, name, value) => {
+            serde_json::json!({ "kind": "attr", "css": css, "name": name, "value": value })
+        }
+        Check::Value(css, value) => {
+            serde_json::json!({ "kind": "value", "css": css, "value": value })
+        }
+    };
+    let script = format!("(() => {{\n  const check = {json};\n{CHECK}\n}})()");
+    loop {
+        let (holds, seen) = evaluate::<(bool, String)>(page, script.clone()).await?;
+        if holds || Instant::now() >= deadline {
+            return Ok((holds, seen));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The body of a check: `[holds, what kit saw]`. Selectors reach into open shadow roots, as
+/// Playwright's do, and visible is what `wait` waits for.
+const CHECK: &str = r#"  const shown = (node) => {
+    const box = node.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+  };
+  const all = (css, root = document) => {
+    const found = [...root.querySelectorAll(css)];
+    for (const node of root.querySelectorAll('*')) {
+      if (node.shadowRoot) found.push(...all(css, node.shadowRoot));
+    }
+    return found;
+  };
+  const flat = (text) => (text || '').replace(/\s+/g, ' ').trim();
+  const cut = (text, length) => (text.length > length ? text.slice(0, length) + '…' : text);
+  const describe = (node) => {
+    const classes = [...node.classList].slice(0, 2).map((name) => '.' + name).join('');
+    const text = cut(flat(node.innerText ?? node.textContent), 40);
+    const root = node.getRootNode();
+    const host = root instanceof ShadowRoot ? ` in the shadow root of ${describe(root.host)}` : '';
+    const frame = node.ownerDocument !== document ? ' in a frame' : '';
+    const id = node.id ? '#' + node.id : '';
+    return `${node.tagName.toLowerCase()}${id}${classes}${text ? ` "${text}"` : ''}${host}${frame}`;
+  };
+  const matches = (count) => (count === 1 ? '1 match' : `${count} matches`);
+  switch (check.kind) {
+    case 'visible': {
+      const found = all(check.css);
+      const visible = found.find(shown);
+      if (visible) return [true, describe(visible)];
+      if (!found.length) return [false, 'no match'];
+      return [false, `${matches(found.length)}, ${found.length === 1 ? 'hidden' : 'all hidden'}`];
+    }
+    case 'hidden': {
+      const found = all(check.css);
+      const visible = found.find(shown);
+      if (visible) return [false, `visible: ${describe(visible)}`];
+      return [true, found.length ? `${matches(found.length)}, hidden` : 'no match'];
+    }
+    case 'text': {
+      const scope = check.in ? all(check.in)[0] : document.body;
+      if (!scope) return [false, `no match for ${check.in}`];
+      const text = flat(scope.innerText);
+      const at = text.toLowerCase().indexOf(check.text);
+      if (at < 0) return [false, `the text is "${cut(text, 120)}"`];
+      const from = Math.max(0, at - 20);
+      return [true, `"${from ? '…' : ''}${cut(text.slice(from), check.text.length + 40)}"`];
+    }
+    case 'url':
+      return [new RegExp(check.pattern).test(location.href), location.href];
+    case 'count': {
+      const count = all(check.css).length;
+      return [count === check.count, matches(count)];
+    }
+    case 'focus': {
+      // The focused element of the document, of an open shadow root, then of a frame's document.
+      const chain = [];
+      let node = document.activeElement;
+      while (node) {
+        chain.push(node);
+        let frame = null;
+        try {
+          frame = node.contentDocument;
+        } catch {}
+        node = node.shadowRoot?.activeElement ?? frame?.activeElement ?? null;
+      }
+      const focused = chain[chain.length - 1];
+      if (!focused || focused === document.body) return [false, 'nothing is focused'];
+      return [chain.some((node) => node.matches(check.css)), describe(focused)];
+    }
+    case 'attr':
+    case 'value': {
+      const element = all(check.css)[0];
+      if (!element) return [false, 'no match'];
+      if (check.kind === 'value') {
+        if (!('value' in element)) return [false, `${describe(element)} has no value`];
+        return [element.value === check.value, `value "${cut(element.value, 120)}"`];
+      }
+      if (!element.hasAttribute(check.name)) return [false, `no ${check.name} on ${describe(element)}`];
+      const value = element.getAttribute(check.name);
+      const holds = check.value === null || value === check.value;
+      return [holds, `${check.name}="${cut(value, 120)}"`];
+    }
+  }"#;
 
 /// Finds `element` for `target`: the first match of a selector, or the innermost visible
 /// element whose text contains the string, ignoring case and runs of spaces.
