@@ -4,6 +4,7 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -127,6 +128,11 @@ pub fn absolute(path: &Path) -> PathBuf {
         }
     }
     folded
+}
+
+/// A hash of a worktree's root for the names of its files in kit's state directory.
+pub fn root_hash(root: &Path) -> String {
+    format!("{:016x}", crate::dev::fnv1a(root.as_os_str().as_bytes()))
 }
 
 /// The letters, digits and underscores of `text`, with a dash between the runs: a file name.

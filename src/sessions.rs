@@ -696,7 +696,7 @@ fn since(value: &str) -> Result<u64, String> {
 }
 
 /// The Unix time of a UTC timestamp such as `2026-10-28T21:57:45.864Z`.
-fn seconds(time: &str) -> Option<u64> {
+pub(crate) fn seconds(time: &str) -> Option<u64> {
     let number = |range: Range<usize>| time.get(range)?.parse::<i64>().ok();
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
