@@ -402,8 +402,10 @@ async fn fetch(
     let bytes = response.bytes().await.with_context(|| format!("fetching {name} from {url}"))?;
     let temp = Temp::new(path.parent().unwrap_or(Path::new(".")))?;
     fs::write(&temp.0, &bytes).with_context(|| format!("writing {}", temp.0.display()))?;
-    let args = ["-i".into(), temp.0.clone().into(), "-f".into(), "null".into(), "-".into()];
-    run(ffmpeg, "error", args.into(), &format!("to read {name} from {url}")).await?;
+    // `-map 0:a` fails on a file with no audio stream, such as an image or a silent video.
+    let mut args = vec!["-i".into(), temp.0.clone().into()];
+    args.extend(["-map", "0:a", "-f", "null", "-"].map(OsString::from));
+    run(ffmpeg, "error", args, &format!("to read {name} from {url}")).await?;
     temp.keep(&path)?;
     Ok(path)
 }

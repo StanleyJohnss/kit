@@ -446,9 +446,9 @@ The scene contract of the four project renderers stays:
   `{ sfx, t, gain = 0.5 }`: the effect `sfx.json` names `sfx` peaks at film time `t`. kit takes
   the first `sfx.json` in the film's directory or above it, up to its repository. An entry
   `{ url | file, peak }` is a URL fetched once into `$XDG_CACHE_HOME/kit/sfx/` (`~/.cache/kit`)
-  or a file next to sfx.json, and `peak` is the second of its peak. A download ffmpeg cannot
-  decode, such as an HTML page served with 200, is an error that names the effect and is not
-  cached. Ctrl-C, SIGTERM and SIGHUP stop the downloads and the mix too;
+  or a file next to sfx.json, and `peak` is the second of its peak. A download with no audio
+  ffmpeg can decode, such as an HTML page served with 200, an image or a silent video, is an
+  error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop the downloads and the mix too;
 - film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
   `trackDrop`, the second of the drop in the audio file, and `drop`, the film's second it lands
   on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit` (0.84) and `leadLowpass` (Hz).
