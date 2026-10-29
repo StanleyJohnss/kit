@@ -2,6 +2,8 @@
 //! a card with a letter, its name and a button to pick it, and the bar at the bottom holds the
 //! choice to copy into the chat. The page carries everything in itself.
 
+use std::cmp::Ordering;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,9 @@ use crate::project::{absolute, default_out, words};
 const CSS: &str = include_str!("gallery.css");
 const SCRIPT: &str = include_str!("gallery.js");
 
+/// Marks kit's own pages, which a folder of options leaves out.
+const GENERATOR: &str = "<meta name=\"generator\" content=\"kit gallery\">";
+
 /// Images up to this size are icons, shown at 16 to 48 px on light and dark.
 const ICON: u32 = 128;
 
@@ -28,15 +33,16 @@ pub struct Args {
     /// The page title [default: the folder of the first option].
     #[arg(long)]
     title: Option<String>,
-    /// The output file, or a directory for it [default: kit's output directory].
+    /// The output .html file, or a directory for it [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
 }
 
 /// How an option shows on its card.
 enum Body {
-    /// An icon-sized image, large and at 16 to 48 px on light and dark: an SVG in each one's ink.
-    Icon { light: String, dark: String, raster: bool },
+    /// An icon-sized image, large and at 16 to 48 px on light and dark: an SVG in each one's ink,
+    /// a raster image (without `dark`) as it is on both.
+    Icon { light: String, dark: Option<String> },
     /// A larger SVG on light and dark.
     Art { light: String, dark: String },
     /// A larger raster image, as it is.
@@ -58,23 +64,35 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let title = args.title.clone().unwrap_or_else(|| default_title(&args.files));
     let stem = Some(words(&title)).filter(|stem| !stem.is_empty());
     let name = format!("{}.html", stem.as_deref().unwrap_or("gallery"));
+    // An .html name is the page; any other names a directory for it, as in `kit img`.
     let path = match &args.out {
         Some(out) => {
             let out = absolute(&std::env::current_dir()?.join(out));
-            if out.is_dir() { out.join(name) } else { out }
+            if matches!(kind(&out), Some(Kind::Html)) && !out.is_dir() {
+                out
+            } else if out.exists() && !out.is_dir() {
+                let out = out.display();
+                return Err(usage(format!("--out {out}: neither a directory nor an .html file")));
+            } else {
+                out.join(name)
+            }
         }
         None => default_out(ctx.project.as_ref(), "gallery")?.join(name),
     };
-    if files.contains(&path) {
+    if files.iter().any(|file| *file == path || img::same_file(file, &path)) {
         return Err(usage(format!("{}: the page would replace an option", path.display())));
     }
     let mut cards = String::new();
     for (index, (file, name)) in files.iter().zip(names(&files)).enumerate() {
         cards.push_str(&card(&label(index), &name, &body(file)?));
     }
+    // The page keeps its choice under a key of its options, so a page of other options with
+    // the same title starts afresh.
+    let mut hasher = DefaultHasher::new();
+    cards.hash(&mut hasher);
     let page = format!(
-        "<!doctype html>\n<html lang=\"ru\">\n<meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+        "<!doctype html>\n<html lang=\"ru\" data-key=\"{key:016x}\">\n<meta charset=\"utf-8\">\n\
+         {GENERATOR}\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <title>{title}</title>\n<style>\n{CSS}</style>\n<div class=\"wrap\">\n\
          <header class=\"top\"><h1>{title}</h1><p>Вариантов: {count}</p>\
          <button type=\"button\" class=\"btn\" id=\"theme\">Переключить тему</button></header>\n\
@@ -85,6 +103,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
          data-done=\"Скопировано\">Скопировать</button></div>\n</div>\n<script>\n{SCRIPT}</script>\n",
         title = escape(&title),
         count = files.len(),
+        key = hasher.finish(),
     );
     let bytes = img::write_file(&path, |mut file| Ok(file.write_all(page.as_bytes())?))?;
     let written = Page { path, options: files.len(), bytes };
@@ -96,7 +115,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// The files to show, in order: a folder gives its images and HTML files by name.
+/// The files to show, in order: a folder gives its images and HTML files by name, counting
+/// numbers (`v2` before `v10`), and leaves out kit's own pages.
 fn options(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let cwd = std::env::current_dir()?;
     let mut files = Vec::new();
@@ -107,12 +127,12 @@ fn options(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 .map_err(|error| usage(format!("{}: {error}", input.display())))?;
             let mut found: Vec<PathBuf> = entries
                 .filter_map(|entry| Some(entry.ok()?.path()))
-                .filter(|path| path.is_file() && kind(path).is_some())
+                .filter(|path| path.is_file() && kind(path).is_some() && !own_page(path))
                 .collect();
             if found.is_empty() {
                 return Err(usage(format!("{}: no images or HTML files", input.display())));
             }
-            found.sort();
+            found.sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()));
             files.extend(found);
         } else if kind(&input).is_some() {
             files.push(input);
@@ -148,21 +168,71 @@ fn default_title(inputs: &[PathBuf]) -> String {
     name.unwrap_or_else(|| "gallery".into())
 }
 
-/// Each option's name: its file stem, or its folder and stem where stems repeat.
+fn own_page(path: &Path) -> bool {
+    matches!(kind(path), Some(Kind::Html))
+        && std::fs::read_to_string(path).is_ok_and(|text| text.contains(GENERATOR))
+}
+
+/// Orders names as people count: runs of digits by their number, so `v2` comes before `v10`.
+fn natural(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        let order = match (a.peek(), b.peek()) {
+            (None, None) => return Ordering::Equal,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let number = |chars: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut digits = String::new();
+                    while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                        digits.push(digit);
+                    }
+                    digits
+                };
+                let (x, y) = (number(&mut a), number(&mut b));
+                let (short_x, short_y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                short_x
+                    .len()
+                    .cmp(&short_y.len())
+                    .then(short_x.cmp(short_y))
+                    .then(x.len().cmp(&y.len()))
+            }
+            (x, y) => {
+                let order = x.cmp(&y);
+                a.next();
+                b.next();
+                order
+            }
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
+/// Each option's name: its file stem. Where stems repeat, every option is named by its path
+/// from the folder that holds them all, with extensions when only those tell them apart.
 fn names(files: &[PathBuf]) -> Vec<String> {
+    let unique = |names: &[String]| {
+        names.iter().all(|name| names.iter().filter(|other| *other == name).count() == 1)
+    };
     let stems: Vec<String> = files
         .iter()
         .map(|file| file.file_stem().unwrap_or_default().to_string_lossy().into_owned())
         .collect();
-    let repeated = |stem: &String| stems.iter().filter(|other| *other == stem).count() > 1;
-    files
-        .iter()
-        .zip(&stems)
-        .map(|(file, stem)| match file.parent().and_then(Path::file_name) {
-            Some(folder) if repeated(stem) => format!("{}/{stem}", folder.to_string_lossy()),
-            _ => stem.clone(),
-        })
-        .collect()
+    if unique(&stems) {
+        return stems;
+    }
+    let mut common = files[0].parent().unwrap_or(Path::new("/")).to_path_buf();
+    while !files.iter().all(|file| file.starts_with(&common)) && common.pop() {}
+    let paths = |extension: bool| -> Vec<String> {
+        let path = |file: &PathBuf| {
+            let path = file.strip_prefix(&common).unwrap_or(file);
+            let path = if extension { path.to_path_buf() } else { path.with_extension("") };
+            path.to_string_lossy().into_owned()
+        };
+        files.iter().map(path).collect()
+    };
+    let short = paths(false);
+    if unique(&short) { short } else { paths(true) }
 }
 
 fn body(path: &Path) -> Result<Body> {
@@ -180,12 +250,11 @@ fn body(path: &Path) -> Result<Body> {
             Ok(Body::Html(if doctype { html } else { format!("<!doctype html>\n{html}") }))
         }
         Some(Kind::Svg) => {
-            let (width, height, _) = img::describe(path)?;
-            let text = String::from_utf8_lossy(&read()?).into_owned();
             let size = img::svg_size(path)?;
+            let text = String::from_utf8_lossy(&read()?).into_owned();
             let [light, dark] = ["#14161a", "#f3f4f6"].map(|ink| svg_uri(&inked(&text, ink, size)));
-            if width.max(height) <= ICON {
-                Ok(Body::Icon { light, dark, raster: false })
+            if size.0.max(size.1).round() <= f64::from(ICON) {
+                Ok(Body::Icon { light, dark: Some(dark) })
             } else {
                 Ok(Body::Art { light, dark })
             }
@@ -200,7 +269,7 @@ fn body(path: &Path) -> Result<Body> {
             let data = base64::engine::general_purpose::STANDARD.encode(read()?);
             let uri = format!("data:{mime};base64,{data}");
             if width.max(height) <= ICON {
-                Ok(Body::Icon { light: uri.clone(), dark: uri, raster: true })
+                Ok(Body::Icon { light: uri, dark: None })
             } else {
                 Ok(Body::Image { uri, width, height })
             }
@@ -246,36 +315,53 @@ fn has_attribute(tag: &str, name: &str) -> bool {
     })
 }
 
-/// A, B … Z, then AA, AB …
+/// A, B … Z, then AA, AB … ZZ, then AAA.
 fn label(index: usize) -> String {
-    let letter = |n: usize| char::from(b'A' + (n % 26) as u8);
-    match index / 26 {
-        0 => letter(index).to_string(),
-        tens => format!("{}{}", letter(tens - 1), letter(index)),
+    let mut letters = Vec::new();
+    let mut rest = index + 1;
+    while rest > 0 {
+        rest -= 1;
+        letters.push(char::from(b'A' + (rest % 26) as u8));
+        rest /= 26;
     }
+    letters.iter().rev().collect()
 }
 
 fn card(label: &str, name: &str, body: &Body) -> String {
     let name = escape(name);
     let view = match body {
-        Body::Icon { light, dark, raster } => {
-            // A raster icon grows with its pixels showing; the sizes show it as a page would.
-            let pixel = if *raster { " pixel" } else { "" };
-            let pane = |theme: &str, uri: &str| {
-                let sizes: String = [16, 24, 32, 48]
-                    .map(|px| {
-                        format!(
-                            "<figure><img src=\"{uri}\" width=\"{px}\" height=\"{px}\" alt=\"\">\
-                             <figcaption>{px}</figcaption></figure>"
-                        )
-                    })
-                    .concat();
+        Body::Icon { light, dark } => {
+            // The image goes into the page once per pane, or once for both when it is the same
+            // on each, and the boxes draw it. A raster icon grows with its pixels showing; the
+            // sizes show it as a page would.
+            let source = |uri: &str| format!(" style=\"--icon: url({uri})\"");
+            let pixel = if dark.is_none() { " pixel" } else { "" };
+            let sizes: String = [16, 24, 32, 48]
+                .map(|px| {
+                    format!(
+                        "<figure><span class=\"icon\" style=\"width: {px}px; height: {px}px\">\
+                         </span><figcaption>{px}</figcaption></figure>"
+                    )
+                })
+                .concat();
+            let pane = |theme: &str, uri: Option<&String>| {
+                let source = uri.map(|uri| source(uri)).unwrap_or_default();
                 format!(
-                    "<div class=\"pane {theme}\"><img class=\"hero{pixel}\" src=\"{uri}\" \
-                     alt=\"\"><div class=\"sizes\">{sizes}</div></div>"
+                    "<div class=\"pane {theme}\"{source}><span class=\"icon hero{pixel}\"></span>\
+                     <div class=\"sizes\">{sizes}</div></div>"
                 )
             };
-            format!("<div class=\"panes\">{}{}</div>", pane("light", light), pane("dark", dark))
+            match dark {
+                Some(dark) => {
+                    let (light, dark) = (pane("light", Some(light)), pane("dark", Some(dark)));
+                    format!("<div class=\"panes\">{light}{dark}</div>")
+                }
+                None => {
+                    let shared = source(light);
+                    let (light, dark) = (pane("light", None), pane("dark", None));
+                    format!("<div class=\"panes\"{shared}>{light}{dark}</div>")
+                }
+            }
         }
         Body::Art { light, dark } => {
             let pane = |theme: &str, uri: &str| {

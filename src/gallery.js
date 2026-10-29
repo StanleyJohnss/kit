@@ -1,5 +1,6 @@
 (() => {
-  const key = `kit-gallery:${document.title}`;
+  // The choice is kept per set of options: another page with the same title starts afresh.
+  const key = `kit-gallery:${document.documentElement.dataset.key}`;
   const read = () => { try { return localStorage.getItem(key) || ''; } catch { return ''; } };
   const write = (value) => { try { localStorage.setItem(key, value); } catch {} };
   const cards = [...document.querySelectorAll('.card')];
@@ -39,18 +40,22 @@
     const root = document.documentElement;
     root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
   });
-  // An HTML option is as tall as its content, as it loads and as it reflows.
-  for (const frame of document.querySelectorAll('iframe')) {
-    const fit = () => {
-      const page = frame.contentDocument?.documentElement;
-      if (page) frame.style.height = `${page.offsetHeight}px`;
-    };
-    frame.addEventListener('load', () => {
-      fit();
-      const page = frame.contentDocument?.documentElement;
-      if (page) new ResizeObserver(fit).observe(page);
-    });
+  // An HTML option is as tall as its content once it loads and when the page's width changes.
+  // It is measured in a frame of no height, so that content sized by the frame, as 100vh or
+  // height: 100%, cannot grow it. A frame that loaded before this script is fitted at once.
+  const frames = [...document.querySelectorAll('iframe')];
+  const fit = (frame) => {
+    const page = frame.contentDocument?.documentElement;
+    if (!page || frame.contentDocument.URL !== 'about:srcdoc') return;
+    frame.style.height = '0px';
+    const border = frame.offsetHeight - frame.clientHeight;
+    frame.style.height = `${page.scrollHeight + border}px`;
+  };
+  for (const frame of frames) {
+    frame.addEventListener('load', () => fit(frame));
+    if (frame.contentDocument?.readyState === 'complete') fit(frame);
   }
+  addEventListener('resize', () => frames.forEach(fit));
   if (matchMedia('(prefers-color-scheme: dark)').matches) document.documentElement.dataset.theme = 'dark';
   render();
 })();

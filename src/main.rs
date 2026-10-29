@@ -40,7 +40,7 @@ enum Command {
     Shot(shot::Args),
     /// Measure a page's layout at several widths: overflow, clipped text, wrapping buttons.
     Probe(probe::Args),
-    /// Image operations: info, crop, zoom, slice, diff and convert.
+    /// Image operations: info, crop, zoom, slice, diff, convert and sheet.
     #[command(subcommand)]
     Img(img::Command),
     /// Put images, SVG or HTML fragments on one page as options to pick from.
