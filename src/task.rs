@@ -4,9 +4,10 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
+use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -227,19 +228,48 @@ fn bootstrap(path: &Path, commands: &[String], own_group: bool) -> Result<()> {
             shell.process_group(0);
         }
         let mut child = shell.spawn().with_context(|| format!("starting {command}"))?;
-        // On a signal its group gets SIGTERM and then SIGKILL, as a kit test stage's does.
-        let status = match own_group {
-            true => match test::finish(&mut child, Instant::now(), None)? {
-                (test::End::Exited, status, _) => status,
-                _ => bail!("bootstrap `{command}`: interrupted"),
-            },
-            false => child.wait().with_context(|| format!("waiting for {command}"))?,
+        let waiting = || format!("waiting for bootstrap `{command}`");
+        // What the command leaves running in the background stays, unless kit gets a signal.
+        let status = loop {
+            if let Some(status) = child.try_wait().with_context(waiting)? {
+                break status;
+            }
+            if own_group && process::interrupted() != 0 {
+                stop_group(&mut child);
+                bail!("bootstrap `{command}`: interrupted");
+            }
+            thread::sleep(Duration::from_millis(50));
         };
         if !status.success() {
             bail!("bootstrap `{command}` failed ({status})");
         }
     }
     Ok(())
+}
+
+/// Ends the process group `child` leads: SIGTERM, then SIGKILL to what is left after kit test's
+/// grace, and reaps `child`.
+fn stop_group(child: &mut Child) {
+    let Ok(pgid) = i32::try_from(child.id()) else { return };
+    process::signal_group(pgid, libc::SIGTERM);
+    let deadline = Instant::now() + test::GRACE;
+    let mut reaped = false;
+    while Instant::now() < deadline {
+        // Until the shell is reaped its pid names the group, so -pgid reaches only its own.
+        match child.try_wait() {
+            Ok(Some(_)) => reaped = true,
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        if reaped && !test::group_alive(pgid) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !reaped || test::group_alive(pgid) {
+        process::signal_group(pgid, libc::SIGKILL);
+    }
+    let _ = child.wait();
 }
 
 /// The path of the temporary worktree kit has not removed yet, and the worktree it was added
@@ -317,7 +347,32 @@ pub fn remove_temporary() {
     }
     // The folder of temporary worktrees goes once it is empty.
     if let Some(dir) = path.parent() {
+        forget_stale(&root, dir);
         let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Drops git's entries of kit's temporary worktrees in `dir`, named `HASH-PID`, whose folders
+/// are gone and whose kit no longer runs, as an interrupted add or a killed run leaves them.
+/// Other worktrees' entries stay.
+fn forget_stale(root: &Path, dir: &Path) {
+    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+    let Ok(list) = worktrees(root) else { return };
+    for worktree in list.into_iter().skip(1) {
+        let path = &worktree.path;
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let pid = name.split_once('-').and_then(|(hash, pid)| {
+            let hash = hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            pid.parse::<i32>().ok().filter(|&pid| hash && pid > 0)
+        });
+        let in_dir = path.parent().is_some_and(|parent| parent == dir || parent == real);
+        if in_dir
+            && pid.is_some_and(|pid| !process::alive(pid))
+            && fs::symlink_metadata(path).is_err()
+        {
+            let _ =
+                git(root, &["worktree", "remove", "--force", "--force", &path.to_string_lossy()]);
+        }
     }
 }
 
@@ -775,14 +830,18 @@ mod tests {
         assert!(path.join("work").exists() && path.join("made").exists());
         // Another worktree whose folder is gone, as on an unmounted volume, stays registered;
         // a lock, as an interrupted add leaves, does not keep kit's own.
-        let gone = fixture.dir.join("gone");
-        run(root, &["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
-        fs::remove_dir_all(&gone).unwrap();
+        // kit's own entry of a run that is gone, its folder removed, goes.
+        let (gone, stale) = (fixture.dir.join("gone"), fixture.dir.join("0badf00d-2147483646"));
+        for path in [&gone, &stale] {
+            run(root, &["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
+            fs::remove_dir_all(path).unwrap();
+        }
         run(root, &["worktree", "lock", path.to_str().unwrap()]);
         drop(worktree);
         assert!(!path.exists());
         let list = run(root, &["worktree", "list"]);
         assert!(!list.contains("detached-run") && list.contains("gone"));
+        assert!(!list.contains("0badf00d"));
         assert!(fixture.worktree.exists());
     }
 

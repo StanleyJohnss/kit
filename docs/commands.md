@@ -159,9 +159,11 @@ of the pages that differ in `OUT/diff/`. It prints that comparison's lines inste
 captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
 output directory. kit then stops the servers it started and removes the worktree (`git worktree
 remove --force --force`, which also takes the lock an interrupted add leaves; when git cannot
-remove the folder, kit removes it and has git drop the entry, and other worktrees' entries stay),
-also after an error, Ctrl-C, SIGTERM or SIGHUP; a bootstrap command still running gets SIGTERM
-and its group SIGKILL 5 s later. The server's log and start lock in kit's state directory go
+remove the folder, kit removes it and has git drop the entry; it also drops the entries of its
+earlier temporary worktrees whose folders are gone and whose kit no longer runs, and other
+worktrees' entries stay), also after an error, Ctrl-C, SIGTERM or SIGHUP. What a bootstrap
+command leaves running in the background stays; after a signal, a bootstrap command still
+running gets SIGTERM and its group SIGKILL 5 s later. The server's log and start lock in kit's state directory go
 with the worktree, also when the server fails to start. This worktree's files and checkout stay
 as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
 directory. `--compare` without `--pages` and `--serve`, outside git
