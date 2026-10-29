@@ -22,6 +22,7 @@ come from the transcript study described there.
     lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
+  - `[deploy]`: the host, directory and checks of `kit deploy`;
   - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
   - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
@@ -857,16 +858,56 @@ log name. The flag is for auto mode, which refused 80 commands, 37 of them on re
 `kit ssh run` without `--write` is a read-only inspection, and an agent that passes no
 `--write` for a script that writes misleads it.
 
-`ssh run` is built and merged on its own, before `deploy`.
+**`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
+release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
+and **`deploy list`** prints the releases, oldest first, with ` live` after the live one.
 
-**`deploy`**:
+```toml
+[deploy]
+host = "web"                    # an alias from ~/.ssh/config, or USER@HOST
+path = "/srv/app"               # holds releases/ and current
+paths = ["dist", "server"]      # the paths of the commit to publish; all of it by default
+keep = 5                        # releases kept, the default
+after = "systemctl reload app"  # run on the host in current after a switch
+health = "https://app.example/health"
+```
 
-1. an archive of what is committed (`git archive`);
-2. upload and unpack into `releases/<stamp>-<sha>`;
-3. an atomic switch (`current.next` and `mv -Tf`);
-4. a health check;
-5. the last N releases kept, and a rollback.
+```
+$ kit deploy
+web:/srv/app/releases/20261029T141616Z-442bf4d: 358 B in 0.4s
+web:/srv/app/current -> 20261029T141616Z-442bf4d, was 20261028T090102Z-b484e48
+https://app.example/health: answered 200 OK
+removed 1 old releases, kept 5
+```
 
-Models: `~/dev/ratecard/deploy/deploy.sh`, `~/dev/verifio/docs/deployment.md`,
-`~/dev/box/setup/push-to-server`. Only the owner runs a deploy; a merge needs a review at
-`xhigh` first.
+1. `git archive --format=tar.gz HEAD -- PATHS` goes to the host over ssh; uncommitted changes
+   stay out, and kit says so. On the host it unpacks into `releases/NAME.partial` and renames
+   that to `releases/NAME`, where NAME is the UTC time and the short SHA, so names sort by the
+   time of the deploy. A name that exists, or an archive that fails, stops the deploy with the
+   live release untouched.
+2. The switch makes `current.next`, a relative link to the release, and renames it over
+   `current` (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A
+   `current` that is a directory rather than a link stops it.
+3. `after`, when set, runs with `sh -c` in `current`. Then the health URL must answer with a
+   2xx status, asked every half second through the proxy until `--timeout`.
+4. A failed `after` or health check switches `current` back to the release that was live,
+   runs `after` again for it, removes the failed release and exits 1. On a first deploy there
+   is nothing to go back to: the failed release stays live, and kit exits 1.
+5. After a good deploy kit removes the releases older than the newest `keep`, never the live
+   one.
+
+`rollback` without RELEASE picks the newest release older than the live one, switches to it,
+runs `after` and the health check; a failure there exits 1 and stays on that release. Every
+call is `ssh -o BatchMode=yes -T -- HOST sh -c SCRIPT kit ACTION ...` with kit's script and
+its arguments quoted for the host's shell, so the host needs a POSIX `sh`, `tar` and `gzip`,
+and nothing of kit. The host's stderr, `after`'s output among it, goes to
+`deploy/HOST-TIME-deploy.log` (`-rollback.log`) in kit's output directory, and an error quotes
+its last line. `--json` prints `release`, `bytes`, `previous`, `health`, `failure`,
+`rolled_back`, `removed` and `log`; for `rollback`, `release`, `previous`, `health` and `log`;
+for `list`, `live` and `releases`. Settings missing or wrong exit 2.
+
+Only the owner runs a deploy; a merge needs a review at `xhigh` first.
+
+Next: a lock against two deploys of one host at once, a local build step before the archive
+(verifio publishes `dist/`), files shared between releases (`.env`, data), removing
+`.partial` directories an interrupted upload leaves, and a timeout on `after`.
