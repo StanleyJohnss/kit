@@ -4,12 +4,14 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +47,9 @@ pub struct Args {
     /// Run the remaining stages after a failure.
     #[arg(long)]
     keep_going: bool,
+    /// Run up to N stages at once, each under its slots and after the stages it needs.
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    jobs: u64,
     /// The directory for the runs' logs [default: test/ in kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -310,6 +315,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }) {
         return Err(usage(format!("stage {}: timeout too long", stage.name)));
     }
+    let keep = keep()?;
     let hash = root_hash(root);
     let state = state_dir()?.join("test").join(format!("{hash}.json"));
     // Before the stage selection, so a run that has nothing to do also cleans up.
@@ -367,57 +373,104 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
-    let dir = run_dir(&base)?;
+    let (dir, _held) = run_dir(&base)?;
+    prune(&base, &dir, keep);
     let started = Instant::now();
-    let mut results = Vec::new();
+    // After SIGHUP the terminal may be gone, and println! would panic.
+    let show = |result: &StageResult| {
+        if !ctx.json && process::interrupted() == 0 {
+            print_stage(result);
+        }
+    };
+    // Each stage's result, in run order; None for a stage not started yet.
+    let mut done: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
+    let mut started_at = vec![false; stages.len()];
+    let mut running: u64 = 0;
     let mut error = None;
     let mut stop = false;
-    let mut passed: Vec<&str> = Vec::new();
-    for stage in stages {
-        if process::interrupted() != 0 {
-            error = Some(anyhow!("interrupted"));
-            break;
-        }
-        // Every stage it needs ran before it in this run.
-        let failed_need = stage.needs.iter().find(|need| !passed.contains(&need.as_str()));
-        let result = if stop || failed_need.is_some() {
-            StageResult {
-                name: stage.name.clone(),
-                status: "skipped",
-                seconds: 0.0,
-                log: None,
-                note: failed_need.filter(|_| !stop).map(|need| format!("needs {need}")),
+    let (send, receive) = mpsc::channel();
+    thread::scope(|scope| {
+        loop {
+            if process::interrupted() != 0 && error.is_none() {
+                error = Some(anyhow!("interrupted"));
             }
-        } else {
-            let log = dir.join(format!("{}.log", stage.name));
-            let key = format!("{pids}{}-{}", std::process::id(), stage.name);
-            let timeout = Duration::from_secs(stage.timeout.unwrap_or(args.timeout));
-            match run_stage(stage, root, &log, &key, timeout) {
+            // Starts the first stages in run order whose needs passed, up to --jobs at once.
+            for (index, &stage) in stages.iter().enumerate() {
+                if stop || error.is_some() {
+                    break;
+                }
+                if started_at[index] {
+                    continue;
+                }
+                // The stages it needs come earlier in run order, so they are in `done` or running.
+                let mut waiting = false;
+                let mut failed_need = None;
+                for need in &stage.needs {
+                    let need_index = stages.iter().position(|s| s.name == *need);
+                    match need_index.and_then(|i| done[i].as_ref()) {
+                        Some(result) if result.status == "ok" => {}
+                        Some(_) => failed_need = failed_need.or(Some(need)),
+                        None => waiting = true,
+                    }
+                }
+                if let Some(need) = failed_need {
+                    started_at[index] = true;
+                    let result = skipped(stage, Some(format!("needs {need}")));
+                    show(&result);
+                    done[index] = Some(result);
+                    continue;
+                }
+                if waiting || running >= args.jobs {
+                    continue;
+                }
+                started_at[index] = true;
+                running += 1;
+                let log = dir.join(format!("{}.log", stage.name));
+                let key = format!("{pids}{}-{}", std::process::id(), stage.name);
+                let timeout = Duration::from_secs(stage.timeout.unwrap_or(args.timeout));
+                let send = send.clone();
+                scope.spawn(move || {
+                    // A panic still reports, or the loop would wait for this stage forever.
+                    let stage_run = || run_stage(stage, root, &log, &key, timeout);
+                    let outcome = panic::catch_unwind(AssertUnwindSafe(stage_run))
+                        .unwrap_or_else(|_| Err(anyhow!("the stage's thread panicked")));
+                    let _ = send.send((index, log, outcome));
+                });
+            }
+            if running == 0 {
+                break;
+            }
+            let Ok((index, log, outcome)) = receive.recv() else { break };
+            running -= 1;
+            let result = match outcome {
                 Ok(result) => result,
                 Err(stage_error) => {
                     // A stage cut short has not passed, so --rerun-failed runs it again.
-                    results.push(StageResult {
-                        name: stage.name.clone(),
-                        status: "failed",
-                        seconds: 0.0,
-                        log: Some(log),
-                        note: Some(format!("{stage_error:#}")),
-                    });
-                    error = Some(stage_error);
-                    break;
+                    let note = Some(format!("{stage_error:#}"));
+                    error.get_or_insert(stage_error);
+                    let name = stages[index].name.clone();
+                    let log = Some(log);
+                    let failed = StageResult { name, status: "failed", seconds: 0.0, log, note };
+                    done[index] = Some(failed);
+                    continue;
                 }
+            };
+            stop |= result.status == "failed" && !args.keep_going;
+            show(&result);
+            done[index] = Some(result);
+        }
+    });
+    // After a failure the stages not started print skipped; after an error the run just ends.
+    if stop && error.is_none() {
+        for (index, &stage) in stages.iter().enumerate() {
+            if done[index].is_none() {
+                let result = skipped(stage, None);
+                show(&result);
+                done[index] = Some(result);
             }
-        };
-        stop |= result.status == "failed" && !args.keep_going;
-        if result.status == "ok" {
-            passed.push(&stage.name);
         }
-        // After SIGHUP the terminal may be gone, and println! would panic.
-        if !ctx.json && process::interrupted() == 0 {
-            print_stage(&result);
-        }
-        results.push(result);
     }
+    let results: Vec<StageResult> = done.into_iter().flatten().collect();
 
     let failed: Vec<String> = results
         .iter()
@@ -465,22 +518,124 @@ fn print_stage(result: &StageResult) {
     let _ = io::stdout().flush();
 }
 
-/// A new directory for this run's logs, named by the local time.
-fn run_dir(base: &Path) -> Result<PathBuf> {
+fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
+    StageResult { name: stage.name.clone(), status: "skipped", seconds: 0.0, log: None, note }
+}
+
+/// How many run directories `prune` keeps: `KIT_TEST_KEEP`, by default 20.
+fn keep() -> Result<usize> {
+    match std::env::var("KIT_TEST_KEEP") {
+        Ok(value) => value
+            .parse()
+            .ok()
+            .filter(|&keep: &usize| keep > 0)
+            .ok_or_else(|| usage(format!("KIT_TEST_KEEP={value} is not a positive number"))),
+        Err(_) => Ok(20),
+    }
+}
+
+/// A new directory for this run's logs, named by the local time, and a shared lock on it that
+/// keeps `prune` in other runs from removing it while this run holds the lock.
+fn run_dir(base: &Path) -> Result<(PathBuf, File)> {
     fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
     let stamp = stamp(false);
-    for n in 1.. {
+    // After the runs of this second, also those `prune` removed, so names keep their order.
+    let names = dirs(base).with_context(|| format!("reading {}", base.display()))?;
+    let after = names.iter().filter_map(|name| run_key(name)).filter(|key| key.0 == stamp);
+    for n in after.map(|key| key.1).max().unwrap_or(0) + 1.. {
         let dir = match n {
             1 => base.join(&stamp),
             n => base.join(format!("{stamp}-{n}")),
         };
         match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                let held =
+                    File::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
+                held.lock_shared().with_context(|| format!("locking {}", dir.display()))?;
+                return Ok((dir, held));
+            }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
         }
     }
     unreachable!()
+}
+
+/// The run directory's place in time: its stamp, then the number after a second run in the
+/// same second. None for a name `run_dir` does not make.
+fn run_key(name: &str) -> Option<(&str, u32)> {
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    // ASCII, so the byte slices below fall on character boundaries.
+    let stamp = name.get(..15).filter(|stamp| stamp.is_ascii())?;
+    if !(digits(&stamp[..8]) && &stamp[8..9] == "-" && digits(&stamp[9..])) {
+        return None;
+    }
+    let n = match &name[15..] {
+        "" => 1,
+        rest => rest.strip_prefix('-').filter(|n| digits(n))?.parse().ok().filter(|&n| n > 1)?,
+    };
+    Some((stamp, n))
+}
+
+/// The run directories in `names` beyond the newest `keep`, oldest first, never `current`.
+/// Names that are not runs stay.
+fn stale<'a>(names: &'a [String], current: &str, keep: usize) -> Vec<&'a str> {
+    let mut runs: Vec<((&str, u32), &str)> =
+        names.iter().filter_map(|name| Some((run_key(name)?, name.as_str()))).collect();
+    runs.sort_unstable();
+    let extra = runs.len().saturating_sub(keep);
+    runs.into_iter().take(extra).map(|(_, name)| name).filter(|&name| name != current).collect()
+}
+
+/// Removes the oldest run directories in `base` beyond the newest `keep`, except this run's
+/// and those another run still holds. A failure is a warning: the stages run anyway.
+fn prune(base: &Path, current: &Path, keep: usize) {
+    let warn = |path: &Path, error: &dyn fmt::Display| {
+        let _ = writeln!(io::stderr(), "kit: removing {}: {error}", path.display());
+    };
+    let names = match dirs(base) {
+        Ok(names) => names,
+        Err(error) => return warn(base, &error),
+    };
+    let current = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    for name in stale(&names, current, keep) {
+        let dir = base.join(name);
+        // Another run's directory stays while that run holds its lock.
+        match File::open(&dir).map(|file| file.try_lock().map(|()| file)) {
+            Ok(Ok(_lock)) => {
+                // A directory with more than stage logs is not kit's: --out may name any folder.
+                if !only_logs(&dir) {
+                    continue;
+                }
+                if let Err(error) = fs::remove_dir_all(&dir) {
+                    warn(&dir, &error);
+                }
+            }
+            Ok(Err(TryLockError::WouldBlock)) => {}
+            Ok(Err(TryLockError::Error(error))) | Err(error) => warn(&dir, &error),
+        }
+    }
+}
+
+/// Whether `dir` holds nothing but the files `<stage>.log` that kit writes.
+fn only_logs(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.into_iter().all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && entry.file_name().as_bytes().ends_with(b".log")
+            })
+        })
+    })
+}
+
+/// The names of the directories in `base`, symlinks left out.
+fn dirs(base: &Path) -> io::Result<Vec<String>> {
+    Ok(fs::read_dir(base)?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect())
 }
 
 /// The base and the files changed against its merge base with HEAD: commits, staged and
@@ -757,4 +912,57 @@ fn exited(pid: libc::pid_t) -> Result<bool> {
 fn group_alive(pgid: libc::pid_t) -> bool {
     // SAFETY: kill with signal 0 only checks that the group exists.
     unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_runs_are_the_oldest_beyond_keep_and_never_the_current_or_other_names() {
+        let names: Vec<String> = [
+            "20261029-120000-2",
+            "20261029-120000-10",
+            "20261029-120000",
+            "20261028-235959",
+            "20261029-130000",
+            "notes",
+            "20261029-1200",
+            "20261029-120000-1",
+            "20261029-120000-x",
+            "1234567\u{e9}-123456",
+        ]
+        .map(String::from)
+        .into();
+        // Five runs: -10 sorts after -2 by number, and keep 2 leaves the two newest.
+        let removed = stale(&names, "20261029-130000", 2);
+        assert_eq!(removed, ["20261028-235959", "20261029-120000", "20261029-120000-2"]);
+        // A current run that sorts among the oldest, after the clock went back, stays.
+        let removed = stale(&names, "20261028-235959", 2);
+        assert_eq!(removed, ["20261029-120000", "20261029-120000-2"]);
+        assert!(stale(&names, "20261029-130000", 5).is_empty());
+    }
+
+    #[test]
+    fn prune_leaves_runs_another_run_holds() {
+        let base = std::env::temp_dir().join(format!("kit-test-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for name in ["20261029-090000", "20261029-100000", "20261029-110000", "20261029-120000"] {
+            fs::create_dir_all(base.join(name)).unwrap();
+        }
+        fs::create_dir_all(base.join("notes")).unwrap();
+        fs::write(base.join("20261029-100000/unit.log"), "x").unwrap();
+        // Not kit's run: it holds more than stage logs.
+        fs::write(base.join("20261029-090000/backup.tar"), "x").unwrap();
+        let held = File::open(base.join("20261029-110000")).unwrap();
+        held.lock_shared().unwrap();
+        prune(&base, &base.join("20261029-120000"), 1);
+        let mut left: Vec<String> = fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(left, ["20261029-090000", "20261029-110000", "20261029-120000", "notes"]);
+    }
 }
