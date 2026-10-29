@@ -61,7 +61,8 @@ pub struct Args {
     /// The output file, or a directory for several [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
-    /// A JSON array of objects, each an image to make: `name` and its parameters.
+    /// A JSON array of objects, each an image to make: `out`, its file name without an
+    /// extension, and its parameters.
     #[arg(long, value_name = "JSON")]
     batch: Option<PathBuf>,
     /// Seconds to wait for a browser slot, the page and `window.ready`.
@@ -135,11 +136,19 @@ struct Param {
 
 fn param(text: &str) -> Result<Param, String> {
     let (key, value) = text.split_once('=').ok_or_else(|| format!("{text}: use K=V"))?;
+    named_param(key, value.into()).map_err(|problem| format!("{text}: {problem}"))
+}
+
+/// A parameter from its name, `dark:` first for the dark version only, and its value.
+fn named_param(key: &str, value: String) -> Result<Param, String> {
     let (dark, key) = key.strip_prefix("dark:").map_or((false, key), |key| (true, key));
     if key.is_empty() {
-        return Err(format!("{text}: the name is empty"));
+        return Err("the name is empty".into());
     }
-    Ok(Param { dark, key: key.into(), value: value.into() })
+    if key.contains('=') {
+        return Err(format!("the name {key:?} has ="));
+    }
+    Ok(Param { dark, key: key.into(), value })
 }
 
 /// The parameters of one version: the shared ones, with the `dark:` ones over them when dark.
@@ -210,7 +219,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         return Err(usage("the device pixel ratio must be 0.25 to 8"));
     }
     let named = args.out.as_deref().map(Format::of_path).transpose()?.flatten();
-    let format = Format::choose(args.format, named, preset.format)?;
+    // Only Chromium encodes lossy WebP, so the card preset draws an SVG as lossless WebP.
+    let fallback = match preset.format {
+        Format::Webp(Some(_)) if svg => Format::Webp(None),
+        format => format,
+    };
+    let format = Format::choose(args.format, named, fallback)?;
     let max_kb = args.max_kb.unwrap_or(preset.max_kb);
     if let (Format::Webp(Some(_)), true) = (format, svg) {
         return Err(usage(
@@ -254,6 +268,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     let mut files = Vec::new();
     let paths = output_paths(ctx, template, args.out.as_deref(), named.is_some(), &drawn, format)?;
+    if let Some(path) = repeated(&paths) {
+        return Err(usage(format!("two images would be written to {}", path.display())));
+    }
     let mut over = Vec::new();
     for (drawn, path) in drawn.into_iter().zip(paths) {
         let mut file = match &drawn.encoded {
@@ -367,12 +384,13 @@ fn read_batch(path: &Path, params: &[Param]) -> Result<Vec<Job>> {
                 name = Some(value);
                 continue;
             }
-            let param = param(&format!("{key}={value}"));
-            params.push(param.map_err(|error| wrong(format!("item {number}: {error}")))?);
+            let param = named_param(&key, value);
+            params.push(param.map_err(|error| wrong(format!("item {number}: {key}: {error}")))?);
         }
         let name = name.ok_or_else(|| wrong(format!("item {number} has no out")))?;
         let plain = Path::new(&name).components().all(|part| matches!(part, Component::Normal(_)));
-        let extension = Format::of_path(Path::new(&name)).ok().flatten().is_some();
+        // An extension kit refuses to write, such as .gif, counts too.
+        let extension = !matches!(Format::of_path(Path::new(&name)), Ok(None));
         if name.is_empty() || name.ends_with('/') || !plain || extension {
             let problem = "a relative file name without .. or an extension";
             return Err(wrong(format!("item {number}: out {name:?} is not {problem}")));
@@ -639,6 +657,18 @@ const READY: &str = "(async () => {
   await document.fonts.ready;
   return true;
 })()";
+
+/// The first path that names the same file as an earlier one: `a//b` is `a/b`, and on the Mac's
+/// case-insensitive disk `Post` is `post`.
+fn repeated(paths: &[PathBuf]) -> Option<&PathBuf> {
+    let key = |path: &PathBuf| {
+        let path: PathBuf = path.components().collect();
+        let path = path.to_string_lossy().into_owned();
+        if cfg!(target_os = "macos") { path.to_lowercase() } else { path }
+    };
+    let mut seen = std::collections::HashSet::new();
+    paths.iter().find(|path| !seen.insert(key(path)))
+}
 
 /// One path per image. `--out` with an image extension (`named`) is the file of a single image;
 /// with several, their suffixes go before its extension. Any other `--out` is a directory.

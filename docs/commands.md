@@ -415,10 +415,10 @@ once, at the first width that has it. The text output shows 10 findings of a kin
 
 ## kit img — image operations
 
-`kit img` reads PNG, JPEG, WebP and SVG and writes PNG, JPEG or lossless WebP without Pillow,
-ImageMagick or `sips`. Box has ~140 scratch copies of these operations (vaultly alone has 53
-different `split.py`), the Mac has ~98 more grid scripts, and box transcripts hold 957 more
-inline Pillow snippets.
+`kit img` reads PNG, JPEG, WebP and SVG and writes PNG, palette PNG (`png8`), JPEG or lossless
+WebP without Pillow, ImageMagick or `sips`. Box has ~140 scratch copies of these operations
+(vaultly alone has 53 different `split.py`), the Mac has ~98 more grid scripts, and box
+transcripts hold 957 more inline Pillow snippets.
 
 - `info FILE...`: width×height and size of each file.
 - `crop FILE --box X,Y,W,H` in pixels, or `--frac X,Y,W,H` in fractions of the image. A box
@@ -573,8 +573,10 @@ public/og/blog/first-post.png 1200x630 179 KB
   file's name under `--out`, a directory, without an extension (`blog/first-post`), and the
   other keys are parameters, text or numbers, over the `--param` ones; `dark:K` keys work as
   in `--param`. A name with `..`, an extension or a second time exits with 2, and so does
-  `--batch` with an image file as `--out` or with `--preset icons`. An image that fails stops
-  the run before any file is written, with its `out` in the message.
+  `--batch` with an image file as `--out` or with `--preset icons`. Two images that would land
+  in one file, such as item `p`'s dark version and an item `p-dark`, or `Post` and `post` on
+  the Mac's disk, exit with 2 before any file is written. An image that fails stops the run
+  before any file is written, with its `out` in the message.
 - The size limit: `--max-kb N` warns on every file larger than N KB and exits with 1 after
   printing them; `--max-kb 0` turns a preset's limit off.
 - `--format png|png8|jpeg[:Q]|webp[:Q]`, or the extension of `--out`, picks the format.
@@ -599,7 +601,8 @@ Presets set defaults that the flags override:
 - `og` warns about a file that is not 1200×630. It writes a palette PNG as folio does with
   sharp, so art cards keep under 250 KB (a 1200×630 gradient: 180 KB, 320 KB in full colour);
   `--format png` gives full colour and `--format jpeg:90` Sundial's JPEG.
-- `card` writes lossy WebP at quality 86, as the projects' cards were.
+- `card` writes lossy WebP at quality 86, as the projects' cards were, and lossless WebP from
+  an SVG template, which Chromium does not draw.
 - `icons` draws a square SVG, such as `favicon.svg`, to `favicon-16.png`, `favicon-32.png`,
   `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. An SVG
   with a `prefers-color-scheme` rule, or a `dark:` parameter, also gets the dark set,

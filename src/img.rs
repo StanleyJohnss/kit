@@ -124,7 +124,8 @@ pub struct DiffArgs {
 pub struct ConvertArgs {
     #[arg(required = true)]
     files: Vec<PathBuf>,
-    /// png, jpeg with an optional quality such as jpeg:70, or webp (lossless).
+    /// png, png8 (256 colours), jpeg with an optional quality such as jpeg:70, or webp
+    /// (lossless).
     #[arg(long)]
     format: Format,
     /// The output file or directory [default: kit's output directory].
@@ -161,7 +162,7 @@ impl FromStr for Format {
                 _ => Err(format!("the quality must be 1 to 100, not {quality}")),
             },
             ("png" | "png8", Some(_)) => Err(format!("{text}: PNG takes no quality")),
-            _ => Err(format!("{text}: use png, png8, jpeg, jpeg:QUALITY or webp")),
+            _ => Err(format!("{text}: use png, png8, jpeg, jpeg:QUALITY, webp or webp:QUALITY")),
         }
     }
 }
