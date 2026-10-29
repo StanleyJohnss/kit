@@ -168,18 +168,19 @@ single input, and its extension sets the format; any other `--out` is a director
 an `--out` a result keeps the input's format, and a JPEG input is written at quality 90. JPEG
 has no transparency, so transparent pixels go on white.
 
-kit checks every input and result before it writes anything, and exits with 2 for:
+kit checks every input and result before it writes a result, and exits with 2 for:
 
 - an input that is missing or is not an image;
-- a result that would replace an input, also through a symlink or, on the Mac, another case of
-  the name, unless `--out` names the single input itself;
-- two results with one name;
+- a result that would replace an input, also through a symlink, a hard link or, on the Mac,
+  another case of the name, unless `--out` names the single input itself;
+- two results with one name, or two names that turn out to be one file;
 - a result with more than 100 million pixels, which kit could not read back, or more than
   WebP's 16384 or JPEG's 65535 px on a side.
 
-Each result goes to a temporary file that is then renamed, so a failed write leaves the old file
-as it was. The files written before a failure are listed before the error. `--json` prints the
-files.
+Results have 8 bits per channel. Each goes to a new temporary file that is then renamed, so a
+failed write leaves the old file as it was; an existing file keeps its permissions, and a symlink
+of yours at the result is written where it points. The files written before a failure are
+listed before the error. `--json` prints the files.
 
 Next, in separate PRs:
 

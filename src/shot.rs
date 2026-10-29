@@ -105,7 +105,11 @@ where
 
 /// `--format` of kit shot: PNG or JPEG, the formats Chromium captures.
 fn capture_format(text: &str) -> Result<Format, String> {
-    Format::parse(text, false)
+    let name = text.split(':').next().unwrap_or(text);
+    if !["png", "jpeg", "jpg"].iter().any(|known| name.eq_ignore_ascii_case(known)) {
+        return Err(format!("{text}: use png, jpeg or jpeg:QUALITY; kit img convert writes webp"));
+    }
+    text.parse()
 }
 
 /// `format` in `[shot]` and its presets.

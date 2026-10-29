@@ -1,14 +1,14 @@
 //! `kit img`: image operations inside the binary, so agents need no Pillow, ImageMagick, sharp
 //! or sips.
 
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
@@ -17,7 +17,7 @@ use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Rgb, RgbIm
 
 use crate::Ctx;
 use crate::output::{FileResult, print_files, usage};
-use crate::project::{absolute, default_out};
+use crate::project::{default_out, uid};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -97,27 +97,22 @@ impl FromStr for Format {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Format, String> {
-        Format::parse(text, true)
-    }
-}
-
-impl Format {
-    /// Parses `png`, `jpeg`, `jpeg:QUALITY` and, when `webp` allows it, `webp`.
-    pub fn parse(text: &str, webp: bool) -> Result<Format, String> {
         let (name, quality) = text.split_once(':').map_or((text, None), |(n, q)| (n, Some(q)));
         match (name.to_ascii_lowercase().as_str(), quality) {
             ("png", None) => Ok(Format::Png),
-            ("webp", None) if webp => Ok(Format::Webp),
+            ("webp", None) => Ok(Format::Webp),
             ("jpeg" | "jpg", None) => Ok(Format::Jpeg(80)),
             ("jpeg" | "jpg", Some(quality)) => match quality.parse() {
                 Ok(quality @ 1..=100) => Ok(Format::Jpeg(quality)),
                 _ => Err(format!("JPEG quality must be 1 to 100, not {quality}")),
             },
-            _ if webp => Err(format!("{text}: use png, jpeg, jpeg:QUALITY or webp")),
-            _ => Err(format!("{text}: use png, jpeg or jpeg:QUALITY; kit img convert writes webp")),
+            ("png" | "webp", Some(_)) => Err(format!("{text}: only JPEG takes a quality")),
+            _ => Err(format!("{text}: use png, jpeg, jpeg:QUALITY or webp")),
         }
     }
+}
 
+impl Format {
     pub fn extension(self) -> &'static str {
         match self {
             Format::Png => "png",
@@ -358,7 +353,6 @@ fn plan(
 /// Refuses results that would replace an input or one another, through any symlink, hard link
 /// or, on the Mac, case. Only a `--out` that names the single input itself may replace it.
 fn check_paths(jobs: &[Job], exact: bool) -> Result<()> {
-    let identity = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
     let inputs: Vec<_> = jobs.iter().map(|job| identity(&job.input.path)).collect();
     let mut results = HashMap::new();
     for job in jobs {
@@ -413,11 +407,25 @@ fn write_all(
     mut make: impl FnMut(&Job, DynamicImage) -> DynamicImage,
 ) -> Result<()> {
     let mut results = Vec::new();
+    let mut written = HashSet::new();
     let mut failure = None;
     for job in jobs {
-        let image = job.input.load().map(|image| make(job, image));
-        match image.and_then(|image| save(&image, &job.path, job.format)) {
-            Ok(result) => results.push(result),
+        // Two names can be one file, as APFS ignores Unicode normalization: no result replaces
+        // another one of this run.
+        let saved = if identity(&job.path).is_some_and(|file| written.contains(&file)) {
+            Err(usage(format!(
+                "{}: another result has just been written there",
+                job.path.display()
+            )))
+        } else {
+            let image = job.input.load().map(|image| make(job, image));
+            image.and_then(|image| save(&image, &job.path, job.format))
+        };
+        match saved {
+            Ok(result) => {
+                written.extend(identity(&job.path));
+                results.push(result);
+            }
             Err(error) => {
                 failure = Some(error);
                 break;
@@ -432,55 +440,101 @@ fn write_all(
 /// colours premultiplied by alpha: otherwise the hidden colour of transparent pixels, often
 /// black, fringes the edges.
 fn resize(image: &DynamicImage, width: u32, height: u32, filter: FilterType) -> DynamicImage {
-    let see_through = match image.as_rgba8() {
-        Some(rgba) => rgba.pixels().any(|pixel| pixel[3] < u8::MAX),
-        None => image.color().has_alpha(),
-    };
-    if filter == FilterType::Nearest || !see_through {
+    if filter == FilterType::Nearest || !see_through(image) {
         return image.resize_exact(width, height, filter);
     }
-    let mut rgba = image.to_rgba32f();
+    let mut rgba = image.to_rgba8();
     for pixel in rgba.pixels_mut() {
-        let [r, g, b, a] = pixel.0;
-        pixel.0 = [r * a, g * a, b * a, a];
-    }
-    let mut resized = imageops::resize(&rgba, width, height, filter);
-    for pixel in resized.pixels_mut() {
-        let [r, g, b, a] = pixel.0;
-        if a > 0.0 {
-            pixel.0 = [(r / a).min(1.0), (g / a).min(1.0), (b / a).min(1.0), a];
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
         }
     }
-    DynamicImage::ImageRgba8(DynamicImage::ImageRgba32F(resized).into_rgba8())
+    let mut resized = imageops::resize(&rgba, width, height, filter);
+    for pixel in resized.pixels_mut().filter(|pixel| pixel[3] > 0) {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+        }
+    }
+    DynamicImage::ImageRgba8(resized)
 }
 
-/// Writes `image` as `format` to a temporary file next to `path` and renames it over `path`, so
-/// a failed write leaves the file there, which may be the input, as it was.
+/// Whether some pixel is not fully opaque.
+fn see_through(image: &DynamicImage) -> bool {
+    let opaque = |rgba: &image::RgbaImage| rgba.pixels().all(|pixel| pixel[3] == u8::MAX);
+    match image.as_rgba8() {
+        Some(rgba) => !opaque(rgba),
+        None => image.color().has_alpha() && !opaque(&image.to_rgba8()),
+    }
+}
+
+/// Writes `image` as `format` to a new temporary file next to the result and renames it over the
+/// result, so a failed write leaves the old file, which may be the input, as it was. A result
+/// that is a symlink of this user is written where it points, as other image tools do, and an
+/// existing file keeps its permissions.
 fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileResult> {
-    let dir = parent(path);
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() && meta.uid() == uid() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    let dir = parent(&target);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temp = dir.join(format!(".{name}.kit-{}", std::process::id()));
-    let written = encode(image, &temp, format).and_then(|()| Ok(fs::rename(&temp, path)?));
+    let (temp, file) = temp_file(&dir, &target)?;
+    let written = encode(image, file, format).and_then(|()| {
+        if let Ok(meta) = fs::metadata(&target) {
+            fs::set_permissions(&temp, meta.permissions())?;
+        }
+        Ok(fs::rename(&temp, &target)?)
+    });
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
     written.with_context(|| format!("writing {}", path.display()))?;
-    let bytes = fs::metadata(path)?.len();
+    let bytes = fs::metadata(&target)?.len();
     let (width, height) = image.dimensions();
     Ok(FileResult { path: path.to_path_buf(), width, height, bytes, warnings: Vec::new() })
 }
 
-/// Encodes `image` into a new file. JPEG has no transparency, so transparent pixels go on white.
-fn encode(image: &DynamicImage, path: &Path, format: Format) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(path)?);
+/// Creates a file in `dir` that did not exist before, so that no file or symlink someone else put
+/// there in advance receives the image.
+fn temp_file(dir: &Path, target: &Path) -> Result<(PathBuf, File)> {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    for attempt in 0..100 {
+        let temp = dir.join(format!(".{name}.kit-{}-{attempt}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", temp.display()));
+            }
+        }
+    }
+    bail!("{}: no free name for a temporary file", dir.display())
+}
+
+/// Encodes `image` with 8 bits per channel, so kit reads back what it writes within its pixel
+/// limit. JPEG has no transparency, so transparent pixels go on white.
+fn encode(image: &DynamicImage, file: File, format: Format) -> Result<()> {
+    let mut writer = BufWriter::new(file);
     match format {
-        Format::Png => image.write_with_encoder(PngEncoder::new(&mut writer))?,
+        Format::Png => {
+            let color = image.color();
+            if color.bytes_per_pixel() == color.channel_count() {
+                image.write_with_encoder(PngEncoder::new(&mut writer))?;
+            } else if color.has_alpha() {
+                image.to_rgba8().write_with_encoder(PngEncoder::new(&mut writer))?;
+            } else {
+                image.to_rgb8().write_with_encoder(PngEncoder::new(&mut writer))?;
+            }
+        }
         Format::Webp => {
             image.to_rgba8().write_with_encoder(WebPEncoder::new_lossless(&mut writer))?;
         }
         Format::Jpeg(quality) => {
-            let rgb = if image.color().has_alpha() { on_white(image) } else { image.to_rgb8() };
+            let rgb = if see_through(image) { on_white(image) } else { image.to_rgb8() };
             rgb.write_with_encoder(JpegEncoder::new_with_quality(&mut writer, quality))?;
         }
     }
@@ -499,9 +553,15 @@ fn on_white(image: &DynamicImage) -> RgbImage {
     rgb
 }
 
-/// The absolute path of a file the user named, folded by name.
+/// The absolute form of a path the user named. Only `.` parts go: `..` stays for the kernel to
+/// resolve, because after a symlinked directory it leads somewhere else than its name says.
 fn shown(path: &Path) -> Result<PathBuf> {
-    Ok(absolute(&std::env::current_dir()?.join(path)))
+    Ok(std::env::current_dir()?.join(path).components().collect())
+}
+
+/// The device and inode of the file a path leads to, if it exists.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
 }
 
 fn stem(path: &Path) -> String {

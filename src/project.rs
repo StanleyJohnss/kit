@@ -229,7 +229,7 @@ fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn uid() -> u32 {
+pub fn uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
