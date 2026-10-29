@@ -1,15 +1,19 @@
 mod browser;
 mod doctor;
 mod gallery;
+mod gitea;
 mod img;
 mod output;
 mod page;
+mod pr;
 mod probe;
+mod process;
 mod project;
 mod shot;
 mod slot;
 mod test;
 mod tools;
+mod wait;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -46,6 +50,11 @@ enum Command {
     Img(img::Command),
     /// Put images, SVG or HTML fragments on one page as options to pick from.
     Gallery(gallery::Args),
+    /// Wait until a URL answers, a port accepts connections, a file appears or a process exits.
+    Wait(wait::Args),
+    /// Gitea pull requests: open, update, show and merge.
+    #[command(subcommand)]
+    Pr(pr::Command),
     /// Run the test stages from kit.toml that a change touches, or all of them.
     Test(test::Args),
 }
@@ -64,6 +73,8 @@ fn main() -> ExitCode {
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
         Command::Gallery(args) => gallery::run(&ctx, args),
+        Command::Wait(args) => wait::run(&ctx, args),
+        Command::Pr(command) => pr::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
     });
     output::exit(result)
