@@ -148,11 +148,13 @@ pub fn capture_sheet(captures: Vec<Capture>, cols: usize, path: &Path) -> Result
         for ((input, capture), &(width, height)) in inputs.iter().zip(&captures).zip(&css) {
             let size = (scale_side(width, scale), scale_side(height, scale));
             // The rows of the capture that fill the cell at the capture's own scale. A capture
-            // a rounding taller than the cell that keeps every row is whole, not cut.
+            // a rounding taller than the cell that keeps every row is whole, not cut, at the
+            // height its width's scale gives.
             let factor = f64::from(size.0) / f64::from(input.width);
             let kept = ((f64::from(cell) / factor) as u32).clamp(1, input.height);
             if size.1 <= cell || kept == input.height {
-                sizes.push((size.0, size.1.min(cell)));
+                let whole = (f64::from(input.height) * factor).round() as u32;
+                sizes.push((size.0, if size.1 <= cell { size.1 } else { whole }));
                 shown.push(input.height);
                 labels.push(capture.label.clone());
                 continue;
@@ -254,12 +256,15 @@ pub(super) fn draw(
         let (x, cell) = layout.columns[index % cols];
         let row = index / cols;
         let y = side(layout.tops[row]);
-        for (number, line) in (0..).zip(label.splitn(lines as usize, '\n')) {
-            match svg::label(line, cell, text, theme.text)? {
-                Some(line) => blend(&mut sheet, &line, x, y + number * (text * 5 / 4)),
-                None if warnings.is_empty() => warnings.push("no fonts for the labels".to_owned()),
-                None => {}
+        let label: Vec<&str> = label.splitn(lines as usize, '\n').collect();
+        match svg::label(&label, cell, text, theme.text)? {
+            Some(images) => {
+                for (number, line) in (0..).zip(&images) {
+                    blend(&mut sheet, line, x, y + number * (text * 5 / 4));
+                }
             }
+            None if warnings.is_empty() => warnings.push("no fonts for the labels".to_owned()),
+            None => {}
         }
         let (to_width, to_height) = sizes[index];
         input.draw_at((to_width, to_height));

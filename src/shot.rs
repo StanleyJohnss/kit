@@ -553,11 +553,8 @@ fn output_paths(
         return Ok(vec![dir.join(out.file_name().unwrap_or_default())]);
     }
     let paths = views.iter().map(|view| {
-        let scheme = match (view.dark, several_schemes) {
-            (true, _) => "-dark",
-            (false, true) => "-light",
-            (false, false) => "",
-        };
+        let scheme = scheme_name(view.dark, several_schemes);
+        let scheme = scheme.map_or(String::new(), |name| format!("-{name}"));
         dir.join(format!("{stem}-{}{scheme}.{extension}", view.width))
     });
     let paths: Vec<PathBuf> = paths.collect();
@@ -651,25 +648,29 @@ fn sheet(plan: &Plan, paths: &[PathBuf]) -> Result<FileResult> {
     let mut captures = Vec::new();
     for row in 0..schemes {
         for (view, path) in plan.views.iter().zip(paths).skip(row).step_by(schemes) {
-            // A single light scheme goes without saying.
-            let label = match (view.dark, schemes > 1) {
-                (true, _) => format!("{} dark", view.width),
-                (false, true) => format!("{} light", view.width),
-                (false, false) => view.width.to_string(),
+            let label = match scheme_name(view.dark, schemes > 1) {
+                Some(scheme) => format!("{} {scheme}", view.width),
+                None => view.width.to_string(),
             };
             captures.push(img::Capture { path: path.clone(), dpr: view.dpr, label });
         }
     }
     let view = plan.views[0];
-    let scheme = match (view.dark, schemes > 1) {
-        (true, _) => "-dark",
-        (false, true) => "-light",
-        (false, false) => "",
-    };
+    let scheme =
+        scheme_name(view.dark, schemes > 1).map_or(String::new(), |name| format!("-{name}"));
     let stem = paths[0].file_stem().unwrap_or_default().to_string_lossy();
     let stem = stem.strip_suffix(&format!("-{}{scheme}", view.width)).unwrap_or(&stem);
     let path = paths[0].with_file_name(format!("{stem}-sheet.png"));
     img::capture_sheet(captures, plan.views.len() / schemes, &path)
+}
+
+/// The scheme in a capture's name and sheet label: none for a single light scheme.
+fn scheme_name(dark: bool, several: bool) -> Option<&'static str> {
+    match (dark, several) {
+        (true, _) => Some("dark"),
+        (false, true) => Some("light"),
+        (false, false) => None,
+    }
 }
 
 /// Writes the screenshot as the capture and, with `--slice`, its strips from the same pixels.
