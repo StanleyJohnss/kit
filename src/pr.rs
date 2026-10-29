@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::gitea::{Repo, fetch, git, read_text, replace_once};
-use crate::output::{print_json, usage};
+use crate::output::{deadline, print_json, usage};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -279,6 +279,8 @@ struct Merged {
 
 fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     let typed = full_sha(&args.head).map_err(usage)?;
+    // Before the update, so a --timeout the clock cannot hold changes nothing.
+    let deadline = deadline(Duration::from_secs(args.timeout))?;
     let number = args.number;
     let mut pr = read(repo, number)?;
     if pr.merged || pr.state != "open" {
@@ -312,7 +314,6 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
         }
     }
     let waiting = args.wait || args.update;
-    let deadline = Instant::now() + Duration::from_secs(args.timeout);
     while !pr.mergeable {
         if !waiting {
             bail!("#{number} is not mergeable: conflicts, or Gitea is still checking (--wait)");
