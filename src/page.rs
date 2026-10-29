@@ -17,8 +17,7 @@ use chromiumoxide::cdp::browser_protocol::page::{
     EventLifecycleEvent, FrameId, GetFrameTreeParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
-    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown,
-    RemoteObject, StackTrace,
+    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
 };
 use chromiumoxide::error::CdpError;
 use futures::StreamExt;
@@ -338,11 +337,6 @@ impl Drop for Listeners {
 struct Navigations {
     requests: Vec<(String, Instant)>,
     failed: Vec<(String, String)>,
-    /// The document requests that a dev server's client script started, as its reload after a
-    /// file changes does.
-    dev: HashSet<String>,
-    /// The document requests that a script kit ran started.
-    kit: HashSet<String>,
 }
 
 impl Navigations {
@@ -358,8 +352,7 @@ impl Navigations {
     }
 }
 
-/// Follows the requests of the main frame's documents, with the scripts that started them,
-/// and the requests that fail.
+/// Follows the requests of the main frame's documents and the requests that fail.
 async fn navigation_failures(
     page: &Page,
     frame: FrameId,
@@ -375,16 +368,8 @@ async fn navigation_failures(
             {
                 // A redirect keeps the request's id.
                 let mut sink = sink.lock().unwrap();
-                let id = event.request_id.inner();
-                if !sink.requested(id) {
-                    sink.requests.push((id.clone(), Instant::now()));
-                    let frames = script_frames(event.initiator.stack.as_ref());
-                    if frames.iter().any(|(url, function)| dev_client(url, function)) {
-                        sink.dev.insert(id.clone());
-                    }
-                    if frames.iter().any(|(url, _)| url.ends_with(KIT_SCRIPT)) {
-                        sink.kit.insert(id.clone());
-                    }
+                if !sink.requested(event.request_id.inner()) {
+                    sink.requests.push((event.request_id.inner().clone(), Instant::now()));
                 }
             }
         }
@@ -401,45 +386,6 @@ async fn navigation_failures(
     }));
     Ok(navigations)
 }
-
-/// The URL and function of every frame of a stack, its async parents included.
-fn script_frames(mut stack: Option<&StackTrace>) -> Vec<(&str, &str)> {
-    let mut frames = Vec::new();
-    while let Some(trace) = stack {
-        let calls = trace.call_frames.iter();
-        frames.extend(calls.map(|frame| (frame.url.as_str(), frame.function_name.as_str())));
-        stack = trace.parent.as_deref();
-    }
-    frames
-}
-
-/// Whether a script frame is a dev server's client, which reloads the page after a file
-/// changes: Vite's (Astro's too), webpack's dev server and hot module replacement, livereload,
-/// or Next.js's hot reloader. webpack names each module in its URL; Turbopack's chunk of Next's
-/// client code does not, so its reloading functions are named.
-fn dev_client(url: &str, function: &str) -> bool {
-    const CLIENTS: [&str; 6] = [
-        "/@vite/client",
-        "webpack-dev-server",
-        "webpack/hot",
-        "hot-reloader",
-        "hot-middleware-client",
-        "livereload",
-    ];
-    const NEXT: [&str; 5] = [
-        "handleMessage",
-        "handleDisconnect",
-        "processMessage",
-        "performFullReload",
-        "handleApplyUpdates",
-    ];
-    CLIENTS.iter().any(|client| url.contains(client))
-        || ((url.contains("next/dist/client") || url.contains("next_dist_client"))
-            && NEXT.contains(&function))
-}
-
-/// The source URL of the scripts kit runs in the page.
-pub const KIT_SCRIPT: &str = "kit-script.js";
 
 /// Opens `load.url` in `tab`, waits until it is ready and runs `work` on it. A document other
 /// than the one that went idle at the end, or the one `work` followed to, is a reload.
@@ -577,24 +523,6 @@ impl Watch {
         *self.document.lock().unwrap() = (Some(document), requests);
         self.ready(page, deadline, "the new page").await?;
         Ok(true)
-    }
-
-    /// Whether a dev server's client script started the pending navigation, as its reload
-    /// after a file changes does.
-    pub fn dev_reload(&self) -> bool {
-        self.pending_is(|navigations| &navigations.dev)
-    }
-
-    /// Whether a script kit ran started the pending navigation.
-    pub fn by_kit(&self) -> bool {
-        self.pending_is(|navigations| &navigations.kit)
-    }
-
-    fn pending_is(&self, set: impl Fn(&Navigations) -> &HashSet<String>) -> bool {
-        let seen = self.document.lock().unwrap().1;
-        let navigations = self.navigations.lock().unwrap();
-        let pending = navigations.requests.get(seen);
-        pending.is_some_and(|(id, _)| set(&navigations).contains(id))
     }
 
     async fn ready(&self, page: &Page, deadline: Instant, name: &str) -> Result<(), Stop> {
