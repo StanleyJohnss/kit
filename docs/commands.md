@@ -59,7 +59,7 @@ Flags, with what agents used in ~480 scratch scripts:
   and 1500 ms most often).
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
   `--out` means JPEG. polyshop shoots its screens in JPEG q66–70
-  (`~/dev/polyshop/design/qa/*.mjs`).
+  (`~/dev/polyshop/design/qa/*.mjs`). WebP comes from `kit img convert`.
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` gets at least 5 seconds more.
@@ -148,20 +148,50 @@ The output is JSON. There are 73 scratch copies of such measurements: `measure.m
 
 ## kit img — image operations
 
-Subcommands:
+`kit img` reads PNG, JPEG and WebP and writes PNG, JPEG or lossless WebP without Pillow,
+ImageMagick or `sips`. Box has ~140 scratch copies of these operations (vaultly alone has 53
+different `split.py`), the Mac has ~98 more grid scripts, and box transcripts hold 957 more
+inline Pillow snippets.
 
-- `info`: dimensions and size in bytes;
-- `crop --box|--frac`;
-- `zoom`, including nearest-neighbour for 16–48 px icons;
-- `slice --height 2400 --overlap N --scale`: strips of 2400 px were the most common, and pages
-  reach ~17,000 px. Parts get the suffix `-partN`;
-- `sheet`: a grid with labels (light and dark theme, before and after, video frames);
+- `info FILE...`: width×height and size of each file.
+- `crop FILE --box X,Y,W,H` in pixels, or `--frac X,Y,W,H` in fractions of the image. A box
+  outside the image exits with 2.
+- `zoom FILE... --scale N` or `--width W`: nearest-neighbour when it enlarges an image of up to
+  64 px, such as an icon of 16–48 px, and Lanczos otherwise; `--filter nearest|smooth` picks
+  one. Lanczos works on colours premultiplied by alpha, so transparent edges get no dark
+  fringe.
+- `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
+
+Results go to `img/` in the output directory, named after the input with a suffix: `-crop`,
+`-x8` or `-w720`, and none for `convert`. A `--out` with an image extension is the file for a
+single input, and its extension sets the format; any other `--out` is a directory. Without such
+an `--out` a result keeps the input's format, and a JPEG input is written at quality 90. JPEG
+has no transparency, so transparent pixels go on white.
+
+kit checks every input and result before it writes a result, and exits with 2 for:
+
+- an input that is missing or is not an image, or a path with `..` after a directory that does
+  not exist;
+- a result that would replace an input, also through a symlink, a hard link or, on the Mac,
+  another case of the name, unless `--out` names the single input itself;
+- two results with one name, or two names that turn out to be one file;
+- a result with more than 100 million pixels, which kit could not read back, or more than
+  WebP's 16384 or JPEG's 65535 px on a side.
+
+Results have 8 bits per channel. Each goes to a new temporary file that is then renamed, so a
+failed write leaves the old file as it was. An existing file keeps its permissions without
+set-id bits. A symlink of yours at the result is written where it points, also when that file
+does not exist yet; somebody else's symlink is replaced. The files written before a failure are
+listed before the error. `--json` prints the files.
+
+Next, in separate PRs:
+
+- `slice FILE... --height 2400 --overlap N --scale`: strips of 2400 px were the most common,
+  and pages reach ~17,000 px. Parts get the suffix `-partN`;
 - `diff A B --threshold 24`: highlights the difference and reports the share of differing
   pixels;
-- `convert --webp|--jpeg q`.
-
-Box has ~140 scratch copies of these (vaultly alone has 53 different `split.py`), the Mac has
-~98 more grid scripts, and box transcripts hold 957 more inline Pillow snippets.
+- `sheet`: a grid with labels (light and dark theme, before and after, video frames), and SVG
+  input through `resvg`.
 
 ## kit gallery — options to choose from
 

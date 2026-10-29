@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +23,7 @@ use serde::de::DeserializeOwned;
 
 use crate::Ctx;
 use crate::browser::{self, Browser, Tab, View};
+use crate::img::Format;
 use crate::output::{FileResult, missing, print_files, usage};
 use crate::project::{absolute, default_out};
 use crate::{slot, tools};
@@ -65,7 +65,7 @@ pub struct Args {
     #[arg(long, value_name = "MS")]
     settle: Option<u64>,
     /// png, or jpeg with an optional quality such as jpeg:70 [default: png, or jpeg for a .jpg --out].
-    #[arg(long)]
+    #[arg(long, value_parser = capture_format)]
     format: Option<Format>,
     /// Take defaults from `[shot.preset.NAME]` in kit.toml.
     #[arg(long)]
@@ -103,42 +103,22 @@ where
     Ok(Some(list))
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Format {
-    Png,
-    Jpeg(u8),
+/// `--format` of kit shot: PNG or JPEG, the formats Chromium captures.
+fn capture_format(text: &str) -> Result<Format, String> {
+    let name = text.split(':').next().unwrap_or(text);
+    if !["png", "jpeg", "jpg"].iter().any(|known| name.eq_ignore_ascii_case(known)) {
+        return Err(format!("{text}: use png, jpeg or jpeg:QUALITY; kit img convert writes webp"));
+    }
+    text.parse()
 }
 
-impl FromStr for Format {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Format, String> {
-        let (name, quality) = text.split_once(':').map_or((text, None), |(n, q)| (n, Some(q)));
-        match (name.to_ascii_lowercase().as_str(), quality) {
-            ("png", None) => Ok(Format::Png),
-            ("jpeg" | "jpg", None) => Ok(Format::Jpeg(80)),
-            ("jpeg" | "jpg", Some(quality)) => match quality.parse() {
-                Ok(quality @ 1..=100) => Ok(Format::Jpeg(quality)),
-                _ => Err(format!("JPEG quality must be 1 to 100, not {quality}")),
-            },
-            _ => Err(format!("{text}: use png, jpeg or jpeg:QUALITY")),
-        }
-    }
-}
-
-impl Format {
-    fn extension(self) -> &'static str {
-        match self {
-            Format::Png => "png",
-            Format::Jpeg(_) => "jpg",
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Format {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Format, D::Error> {
-        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
-    }
+/// `format` in `[shot]` and its presets.
+fn capture_format_setting<'de, D>(deserializer: D) -> Result<Option<Format>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    capture_format(&text).map(Some).map_err(serde::de::Error::custom)
 }
 
 /// `[shot]` in kit.toml: defaults for every shot, consent and presets.
@@ -154,6 +134,7 @@ pub struct ShotConfig {
     scheme: Option<Vec<Scheme>>,
     full: Option<bool>,
     settle: Option<u64>,
+    #[serde(default, deserialize_with = "capture_format_setting")]
     format: Option<Format>,
     /// `false` turns consent off; a table sets the localStorage key and value.
     consent: Option<ConsentSetting>,
@@ -174,6 +155,7 @@ pub struct Preset {
     scheme: Option<Vec<Scheme>>,
     full: Option<bool>,
     settle: Option<u64>,
+    #[serde(default, deserialize_with = "capture_format_setting")]
     format: Option<Format>,
 }
 
@@ -268,17 +250,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let schemes = schemes.unwrap_or_else(|| vec![Scheme::Light]);
     // A file name in --out picks the format unless --format says otherwise.
     let named = args.out.as_deref().map(named_format).transpose()?.flatten();
-    let configured = pick!(format);
-    let format = match (args.format, named) {
-        (Some(format), Some(named)) if format.extension() != named.extension() => {
-            return Err(usage("--format does not match the extension of --out"));
-        }
-        (Some(format), _) => format,
-        (None, Some(named)) => {
-            configured.filter(|format| format.extension() == named.extension()).unwrap_or(named)
-        }
-        (None, None) => configured.unwrap_or(Format::Png),
-    };
+    let format = Format::choose(args.format, named, pick!(format).unwrap_or(Format::Png))?;
     let mut views = Vec::new();
     for &width in &widths {
         for &scheme in &schemes {
@@ -338,14 +310,11 @@ fn target_url(target: &str) -> Result<String> {
 
 /// The format a file name in `--out` asks for; `None` when `--out` names a directory.
 fn named_format(out: &Path) -> Result<Option<Format>> {
-    let extension = out.extension().and_then(|extension| extension.to_str());
-    match extension.map(str::to_ascii_lowercase).as_deref() {
-        Some("png") => Ok(Some(Format::Png)),
-        Some("jpg" | "jpeg") => Ok(Some(Format::Jpeg(80))),
-        Some("webp" | "gif" | "avif" | "bmp" | "tif" | "tiff") => {
+    match Format::of_path(out) {
+        Ok(Some(Format::Webp)) | Err(_) => {
             Err(usage(format!("--out {}: kit shot writes .png or .jpg", out.display())))
         }
-        _ => Ok(None),
+        named => named,
     }
 }
 
@@ -629,6 +598,7 @@ async fn screenshot(page: &chromiumoxide::Page, plan: &Plan, view: View) -> Resu
     let (format, quality) = match plan.format {
         Format::Png => (CaptureScreenshotFormat::Png, None),
         Format::Jpeg(quality) => (CaptureScreenshotFormat::Jpeg, Some(i64::from(quality))),
+        Format::Webp => unreachable!("capture_format and named_format refuse WebP"),
     };
     let params = CaptureScreenshotParams {
         format: Some(format),
