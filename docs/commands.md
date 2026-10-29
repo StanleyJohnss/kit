@@ -863,7 +863,8 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
   sets it when it pushes);
 - with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
-  with the patterns and then checks the branch out, as acme needs;
+  with the patterns and then checks the branch out, as acme needs; when either fails, it
+  removes the new worktree and branch, so a rerun can start afresh, and exits 1;
 - runs the `bootstrap` commands with their output on stderr; a failing one exits 1 and leaves
   the worktree in place;
 - prints the path and the branch (`--json` adds the base and the head SHA):
@@ -876,19 +877,26 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 branch in this repository, or else the most recently updated one in any state, and
 
 - refuses with exit 2 when the current directory is inside the task's worktree (6 times
-  removing it broke the cwd), and with exit 1, deleting nothing, when the PR is not merged;
+  removing it broke the cwd) or when the branch is origin's default branch or the one the main
+  checkout is on, and with exit 1, deleting nothing, when the PR is not merged;
 - runs `git fetch --prune origin`;
 - deletes the remote branch only when `git ls-remote --heads` still shows it (13 times the
   deletion failed because the server had already deleted it), and only at the PR's merged head
-  or a commit in the base;
+  or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
+  push in between keeps the branch;
 - removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
   too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
-  task with the same name stays; a PR head missing locally (Gitea's merge commit from
-  `kit pr merge --update`) is fetched from `refs/pull/N/head`; `git worktree remove` runs
-  without `--force`, so changes and untracked files keep it;
+  task with the same name stays once it has commits of its own (one started from a base that
+  fast-forwarded to the PR's head, with no commits yet, is removed); a PR head missing locally
+  (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
+  `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
+  ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
   `origin/BASE`, so the branch of a squash merge stays;
-- removes `runtime/NAME/` when it exists and git ignores it;
+- removes `runtime/NAME/` when it exists and git ignores it; keeps it when a worktree stays
+  for its HEAD (it may belong to a later task), when the current directory is inside it, or
+  when it or `runtime/` is a symbolic link, and never touches `runtime/kit/`, kit's own
+  output directory, which a task named `kit` skips;
 - prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
   and exits 1 when something was kept:
 
