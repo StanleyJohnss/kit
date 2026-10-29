@@ -177,17 +177,19 @@ pub struct ProxyUrl {
 
 /// Parses a proxy variable; a value without a scheme is an HTTP proxy, as in curl.
 pub fn proxy_url(value: &str) -> Option<ProxyUrl> {
-    let url = if value.contains("://") {
-        url::Url::parse(value)
-    } else {
-        url::Url::parse(&format!("http://{value}"))
+    let (scheme, rest) = value.split_once("://").unwrap_or(("http", value));
+    // The login ends at the last `@`, since a host has none, and is cut off before parsing:
+    // a raw password may hold a `/` or other characters a URL refuses.
+    let (login, rest) = match rest.rsplit_once('@') {
+        Some((_, rest)) => (true, rest),
+        None => (false, rest),
     };
-    let url = url.ok()?;
+    let url = url::Url::parse(&format!("{scheme}://{rest}")).ok()?;
     let host = url.host_str().filter(|host| !host.is_empty())?;
     Some(ProxyUrl {
         scheme: url.scheme().to_owned(),
         host: url.port().map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
-        login: !url.username().is_empty() || url.password().is_some(),
+        login,
     })
 }
 

@@ -33,18 +33,21 @@ come from the transcript study described there.
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a
   Chromium of its own. Chromium gets no `TMPDIR`, which may lie in a job's directory that goes
-  away while Chromium runs on. The first command starts it through the hidden
-  `kit browser-keeper`, which leads a process group of its own with Chromium in it and has the pidfile
-  `<state>/pids/browser-<hash>.json`. Chromium writes its DevTools endpoint into its profile,
-  `<state>/browser/<hash>/profile/DevToolsActivePort`, and later commands connect there. They
-  connect one at a time under the flock `<state>/browser/<hash>/launch.lock`, so two never
-  start two browsers. A keeper that is gone, or a Chromium that does not answer, is replaced:
-  kit stops its process group, Chromium with it, removes the profile and starts anew. On Linux
-  Chromium also dies with a keeper that was killed outright, and a keeper whose Chromium exits
-  removes the profile and its pidfile and exits too. It first writes Chromium's exit status
-  into `<state>/browser/<hash>/exited`, so a command waiting for a Chromium that exits at
-  start fails within a second with that status. Chromium's output is in
-  `<state>/browser/<hash>/chromium.log`.
+  away while Chromium runs on. The hash is FNV-1a, so kit builds from any Rust release name the
+  same browser. The first command starts it through the hidden `kit browser-keeper`, which
+  skips the project lookup, leads a process group of its own with Chromium in it and has the
+  pidfile `<state>/pids/browser-<hash>.json`. Chromium writes its DevTools endpoint into its
+  profile, `<state>/browser/<hash>/profile/DevToolsActivePort`, and later commands connect
+  there. They connect one at a time under the flock `<state>/browser/<hash>/launch.lock`, so
+  two never start two browsers. A keeper that is gone, or a Chromium that does not answer, is
+  replaced: kit stops its process group, Chromium with it, removes the profile and starts
+  anew; a signal still stops the command while it waits for that. Chromium also dies with a
+  keeper that was killed outright: on Linux at once, on the Mac within a second, through a
+  watchdog the keeper forks into its group. A keeper whose Chromium exits removes the profile
+  and its pidfile and exits too. It first writes Chromium's exit status into
+  `<state>/browser/<hash>/exited`, so a command waiting for a Chromium that exits at start
+  fails within a second with that status. Chromium's output is in
+  `<state>/browser/<hash>/chromium.log`, which the keeper empties when it passes 16 MB.
 - Each command works in browser contexts of its own, a fresh one per page, and disposes them
   when it ends; it never closes the shared Chromium. A command that is killed outright loses
   its connection, and Chromium disposes its contexts by itself.
@@ -52,7 +55,8 @@ come from the transcript study described there.
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds
   old (default 120, read by the command that starts the keeper), it ends Chromium (SIGTERM,
-  then SIGKILL after 5 s), removes the profile and its pidfile, and exits. The next command
+  then SIGKILL after 5 s), removes the profile, the log, `use.lock` and its pidfile, and exits;
+  the empty `launch.lock` stays, since a command may already hold it open. The next command
   starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
 - Commands that use the browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
