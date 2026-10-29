@@ -464,9 +464,29 @@ project's bootstrap (`uv sync`, `pnpm install`).
 
 General cleanup stays with `box-hygiene`.
 
-**`issue`**: `show N [--comments]`, `comment N --file F`, `edit N --replace OLD NEW | --tick
-TEXT`, `close N [--comment F]`, `new --title T --body-file F`. Agents wrote `issue_edit.py` 53
-times.
+**`kit issue`** shows, edits and opens issues; agents wrote `issue_edit.py` 53 times. Each
+write prints one line: the number, what it did, the URL and, for `edit`, what changed or, for
+`close --comment`, the comment's URL. With `--json` it prints the same as an object whose
+`detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
+the issue endpoints too, and kit would otherwise close or rewrite the PR.
+
+```
+#14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
+```
+
+- `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
+  each comment under a line with its author, time and URL.
+- `comment N --file F` adds a comment with the file's text.
+- `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
+  `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
+  `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
+  update` does. `--tick` checks the one `- [ ]` line (at any indent) that contains `TEXT`; it
+  exits 2 when no unticked line or several contain it, and says so when the matching item is
+  already ticked.
+- `close N [--comment F]` comments first, then closes; an issue that is not open exits 1. The
+  close sends no `content_version`: it changes only the state, and Gitea would refuse it with
+  409 after an edit made since the read, with the comment already posted.
+- `new --title T --body-file F` opens an issue.
 
 **`issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label bug] [--to N | --new]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
