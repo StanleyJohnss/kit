@@ -287,6 +287,30 @@ pub fn interrupted() -> i32 {
     CAUGHT.load(Ordering::SeqCst)
 }
 
+/// Starts `command` as the leader of a process group of its own, which a Ctrl-C or a kill of
+/// kit's group does not reach, so kit decides when it stops. Out of kit's group it would
+/// outlive a kit killed by a signal kit cannot catch, or a panic, so on Linux it dies with the
+/// thread that started it; a kit killed before prctl runs leaves the child reparented, so the
+/// child checks its parent and exits.
+pub fn own_group(command: &mut Command) -> &mut Command {
+    command.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: prctl, getppid and _exit are async-signal-safe and touch no memory.
+        unsafe {
+            command.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if u32::try_from(libc::getppid()).ok() != Some(parent) {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    command
+}
+
 /// Sends `signal` to the process group `pgid`; groups 0 and 1 are refused.
 pub fn signal_group(pgid: i32, signal: i32) {
     if pgid > 1 {
