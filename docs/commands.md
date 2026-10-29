@@ -545,7 +545,12 @@ Flags:
   page or hidden by its containers, as an item scrolled out of view in a list, gets none.
   Files go to `probe/PAGE-WIDTH-N.png` in the output
   directory, or to `--out DIR`, and each path ends its line:
-  `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`.
+  `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`. Each width this run
+  measures first removes the `PAGE-WIDTH-N.png` files an earlier run left for that width, also
+  those of another URL with the same PAGE, so its crops in the directory are current; crops of
+  other widths stay. Crops end at `--timeout`, and the first crop that fails ends them for its
+  width: the lines from it on have no path, a warning says
+  `no crop for 4 of 6 findings at 390px, from a.btn on: …`, and the width's measurements stay.
 
 Each finding is a line that starts with its width:
 
@@ -1448,9 +1453,13 @@ seconds (30 by default):
   (Rust `regex` syntax). Both flags repeat, and the wait ends at the first marker found, the
   earliest line first, then the order `--contains` before `--match`. A line ends at `\n`,
   `\r\n` or `\r`, and the unfinished last line counts once it holds a character, so an empty
-  file has no lines. The first check reads the whole file, a later
-  one only what it gained, and the whole file again when it shrank or another file took its
-  name. A marker that was already there before the wait ends it at once;
+  file has no lines. The first check reads the whole file, a later one only what it gained,
+  and the whole file again when it shrank, another file took its name or the first or last 64
+  bytes the checks read changed, as when a log is cut and written again past its old end; a
+  rewrite that keeps both goes unseen. A line still unfinished at a check is kept for the next
+  one up to its last 64 KiB, so a regular expression may miss a match that spans more of a
+  longer line, and `^` does not match where the kept part starts. A marker that was already
+  there before the wait ends it at once;
 - `--pid N`: the process has exited; a zombie counts as exited.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
@@ -2040,19 +2049,22 @@ command and quotes every value itself, so a pattern or path with spaces and quot
 quoting of its own:
 
 - `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
-  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep` the
-  journal is filtered by `--grep=REGEX` (PCRE) and cut with `tail -n N`, since journalctl 255
-  prints `-n` with `-g` newest first. No entries, also for a unit that does not exist, print
-  `-- No entries --` and exit 0; a bad pattern exits 1.
+  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep`
+  journalctl keeps the N newest entries that match `--grep=REGEX` (PCRE) and stops there,
+  newest first with `-r`, since journalctl 255 prints `-n` with `-g` that way anyway, and kit
+  turns them back to oldest first, without the `-- Boot ID --` lines; N counts entries, so an
+  entry of several lines prints all of them. No entries, also for a unit that does not exist,
+  print `-- No entries --` and exit 0; a bad pattern exits 1.
 - `--container` runs `docker logs --timestamps --tail N [--since] [--until] -- C 2>&1`, stdout
   and stderr together. With `--grep` kit checks the container exists, then keeps the last N
-  lines of `docker logs` through `grep -E`.
+  lines of `docker logs` through `grep -E`, which reads the whole log since `--since`.
 - `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
   path, or one starting with `~/`, is in the ssh user's home directory.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
-  (also with `T`) on the host's clock; any other form, and either with `--file`, exits 2.
-  `-i` matches `--grep` regardless of case. A filter that matches nothing exits 0; a missing
-  container or file exits 1 with the host's message.
+  (also with `T`) on the host's clock; any other form, an impossible date or time such as
+  `2026-02-30` or `24:00`, a date before 1970, and either with `--file`, exit 2. `-i` matches `--grep` regardless
+  of case. A filter that matches nothing exits 0; a missing container or file fails with the
+  host's message and its exit code (grep's 2 for a missing file with `--grep`).
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
 `--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
