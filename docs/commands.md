@@ -60,6 +60,11 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
   `--out` means JPEG. polyshop shoots its screens in JPEG q66–70
   (`~/dev/polyshop/design/qa/*.mjs`). WebP comes from `kit img convert`.
+- `--slice PX` also cuts each capture taller than PX into strips of PX pixels, like
+  `kit img slice`: they are listed after the capture, named `<capture>-part1`, `-part2`… and
+  keep its format. A JPEG capture to slice comes from Chromium as a PNG, and kit compresses the
+  capture and each strip once. kit's JPEG keeps colour at full resolution and is about 1.4 times
+  larger than Chromium's at the same quality.
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` gets at least 5 seconds more.
@@ -70,7 +75,9 @@ Flags, with what agents used in ~480 scratch scripts:
   directory the name starts with the URL's path: `/` at 1440 is `index-1440.png`,
   `/docs/intro/` is `docs-intro-1440.png`, and a local `my report.v2.html` is
   `my-report-v2-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
-  the name before the width is cut to 60 characters.
+  the name before the width is cut to 60 characters. Captures and strips are written like the
+  results of `kit img`: through a temporary file, keeping the old file's permissions, and
+  through your own symlinks only.
 
 Each capture:
 
@@ -116,7 +123,6 @@ Next, in separate PRs:
   at a chosen moment.
 - `--steps FILE` for clicks and typing step by step. The example is the Mini App scenario below.
 - `--serve`, which starts the project through `kit dev`.
-- `--slice H`: slice a long capture right away, like `kit img slice`.
 
 The Mini App scenario (box review session, the scratch `shoot.mjs` of job `6e09b2d3`): a
 393×852 viewport at DPR 3 with isMobile and touch, both themes, eleven named screens. For each
@@ -160,11 +166,26 @@ inline Pillow snippets.
   64 px, such as an icon of 16–48 px, and Lanczos otherwise; `--filter nearest|smooth` picks
   one. Lanczos works on colours premultiplied by alpha, so transparent edges get no dark
   fringe.
+- `slice FILE... --height 2400 --overlap N --scale F`: strips of 2400 px were the most common,
+  and pages reach ~17,000 px. A strip repeats the last `--overlap` pixels of the one before,
+  and `--scale` resizes each strip. Strips that a longer image left in the same place earlier
+  get a warning on the last line.
+- `diff A B --threshold 24` compares pixels as they show: by their largest channel difference,
+  with colours weighed by alpha, so transparent pixels match whatever colour they hide.
+  Identical images print `A = B: identical`, with a warning when a picture of an earlier run
+  lies where this one would go. Otherwise kit writes a picture of the difference: red where a
+  pixel differs by more than the threshold, amber where it differs by that much or less, and A
+  in light grey elsewhere. Images of different sizes lie over each other from the top left
+  corner, and the pixels only one of them has are red. The line gives the sizes when they
+  differ, the counts, their share of the pixels and the box around the red pixels. Red pixels
+  exit with 1.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
 
 Results go to `img/` in the output directory, named after the input with a suffix: `-crop`,
-`-x8` or `-w720`, and none for `convert`. A `--out` with an image extension is the file for a
-single input, and its extension sets the format; any other `--out` is a directory. Without such
+`-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, and none for `convert`. A `--out` with an image
+extension is the file for a single input (for `slice`, the name the strips start with), and
+its extension sets the format; any other `--out` is a directory. The picture of `diff` is a
+PNG unless `--out` names another format, and `--out` may name neither A nor B. Without such
 an `--out` a result keeps the input's format, and a JPEG input is written at quality 90. JPEG
 has no transparency, so transparent pixels go on white.
 
@@ -182,16 +203,11 @@ Results have 8 bits per channel. Each goes to a new temporary file that is then 
 failed write leaves the old file as it was. An existing file keeps its permissions without
 set-id bits. A symlink of yours at the result is written where it points, also when that file
 does not exist yet; somebody else's symlink is replaced. The files written before a failure are
-listed before the error. `--json` prints the files.
+listed before the error. `--json` prints the files, and for `diff` the sizes, the counts, the
+box and the picture.
 
-Next, in separate PRs:
-
-- `slice FILE... --height 2400 --overlap N --scale`: strips of 2400 px were the most common,
-  and pages reach ~17,000 px. Parts get the suffix `-partN`;
-- `diff A B --threshold 24`: highlights the difference and reports the share of differing
-  pixels;
-- `sheet`: a grid with labels (light and dark theme, before and after, video frames), and SVG
-  input through `resvg`.
+Next, in a separate PR: `sheet`, a grid with labels (light and dark theme, before and after,
+video frames), and SVG input through `resvg`.
 
 ## kit gallery — options to choose from
 
