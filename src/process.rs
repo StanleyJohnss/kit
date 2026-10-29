@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
@@ -233,9 +233,12 @@ fn exists(target: i32) -> bool {
 
 /// The last of SIGINT, SIGTERM and SIGHUP kit caught, or 0.
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
+/// How many of them kit caught.
+static COUNT: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn caught(signal: libc::c_int) {
     CAUGHT.store(signal, Ordering::SeqCst);
+    COUNT.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Catches SIGINT, SIGTERM and SIGHUP for the rest of the run, for a command that has to stop
@@ -285,6 +288,11 @@ impl Drop for Signals {
 /// The signal `catch_signals` or `Signals` caught, or 0.
 pub fn interrupted() -> i32 {
     CAUGHT.load(Ordering::SeqCst)
+}
+
+/// How many signals `catch_signals` or `Signals` caught.
+pub fn caught_count() -> u32 {
+    COUNT.load(Ordering::SeqCst)
 }
 
 /// Starts `command` as the leader of a process group of its own, which a Ctrl-C or a kill of
