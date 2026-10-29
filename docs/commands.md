@@ -15,11 +15,32 @@ come from the transcript study described there.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
   exit 2, except `kit doctor`, which reports it, and `kit sessions`, which does not read it. Keys:
   - `name`: the project name, for the consent key among others;
-  - `[page]`: how the browser commands open the project's pages. `consent` is the cookie
-    consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
-    stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
-    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `hide`
-    is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
+  - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
+    included), `kit probe`, `kit site check` and `kit render` put in place before the page's
+    scripts run:
+    - `consent`, the cookie consent item in `localStorage`, so the cookie banner stays hidden:
+      by default `<project>:consent` = `essential`, `false` turns it off, and a table such as
+      `{ key = "cookie-consent", value = "accepted" }` sets another item;
+    - `storage`, more `localStorage` items, set after consent at the start of every document,
+      so a page that changes them gets kit's values back on its next load;
+    - `cookies`, session cookies with the path `/` for the origin of each http or https page
+      kit opens, set before it loads, and Secure on https and loopback origins, so
+      `__Secure-` and `__Host-` names work there;
+    - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
+      `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
+
+    A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
+    a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
+    name or value, or `=` in its name:
+
+    ```toml
+    [page]
+    storage = { "acme.locale" = "en", "verifio:lang" = "en" }
+    cookies = { site_consent = "all" }
+    reduced_motion = true
+    ```
+
+    `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
     lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check` and
     `kit shot --pages`;
   - `[shot]`: defaults and presets of `kit shot`;
@@ -149,6 +170,8 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--dpr N`: by default 2 for widths under 600, else 1.
 - `--mobile`: isMobile and touch (47 scripts).
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
+- `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
+  times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
@@ -211,8 +234,8 @@ Flags, with what agents used in ~480 scratch scripts:
 
 Each capture:
 
-1. opens the target in a fresh browser context; cookie consent is in `localStorage` before the
-   page's scripts run, so the cookie banner stays hidden;
+1. opens the target in a fresh browser context with the `[page]` setup in place before the
+   page's scripts run: consent and `storage` in `localStorage`, `cookies`, reduced motion;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and the
    `--hide` elements, unsticks with `--unstick`, then for each screenshot scrolls to the match
@@ -412,7 +435,7 @@ Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pag
 ## kit probe — layout measurements
 
 `kit probe TARGET [flags]` opens the page at each width the way `kit shot` does (a fresh
-browser context, cookie consent from `[page]`, network idle, `--wait-for`, fonts, `--settle`,
+browser context, the `[page]` setup, network idle, `--wait-for`, fonts, `--settle`,
 a fresh start when the dev server reloads the page) and measures its layout with one script in
 the page. It replaces 73 scratch copies of such measurements: `measure.mjs`, `overflow.mjs`,
 `probe.mjs`, `px.mjs`.
@@ -421,7 +444,7 @@ Flags:
 
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
   and 1440 with 390 26 times). `--height` is 900, `--mobile` emulates a phone, and the device
-  pixel ratio is 2 under 600 px, as in `kit shot`.
+  pixel ratio is 2 under 600 px, as in `kit shot`. `--reduced-motion` works as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
@@ -720,8 +743,9 @@ The scene contract of the four project renderers stays:
   video, is an error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop
   the downloads and the mix too;
 - film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
-  `trackDrop`, the second of the drop in the audio file, and `drop`, the film's second it lands
-  on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit` (0.84) and `leadLowpass` (Hz).
+  `trackDrop`, the second of the drop in the audio file, which `kit film music` measures, and
+  `drop`, the film's second it lands on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit`
+  (0.84) and `leadLowpass` (Hz).
 
 `FILM` is film.json with the flags applied: `--no-captions` sets `FILM.captions = false`,
 `--param KEY=VALUE` sets a dotted path such as `music.bpm=148` (the value is JSON when it parses,
@@ -920,7 +944,50 @@ $ kit film sound ~/dev/polyshop/design/video/films/results --no-music --measure
 -15.4 LUFS, true peak -1.4 dBTP, range 10.7 LU
 ```
 
-Next, in a separate PR: music analysis (BPM, drops).
+**`kit film music AUDIO… [--near T]`** measures what film.json's `music` needs from an audio
+file: the tempo (`bpm`), the second of the drop in the file (`trackDrop`) and `offset`, the
+seconds from the drop to the drums' next beat when the slam is off their grid. It is the method
+of polyshop's `runtime/music/analysis/pool_measure.py`, which started from a scout's guess of
+the drop and the tempo; kit finds both itself. One line per file, then three more drop
+candidates after `also`:
+
+```
+$ kit film music runtime/music/drake-21-savage-rich-flex.m4a runtime/music/travis-scott-dumbo.m4a
+runtime/music/drake-21-savage-rich-flex.m4a bpm 153.2, drop 32.02 s (low +35.1 dB, mix +18.2 dB), offset 0.00 s; also 85.28 s (low +28.9 dB, mix +13.3 dB), 60.21 s (low +25.5 dB, mix +12.0 dB), 132.28 s (low +20.6 dB, mix +13.2 dB)
+runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +15.3 dB), offset 0.22 s; also 176.00 s (low +16.6 dB, mix +6.7 dB), 225.05 s (low +12.3 dB, mix +6.1 dB), 77.68 s (low +11.1 dB, mix +2.7 dB)
+```
+
+- ffmpeg decodes the file to mono at 22,050 Hz. kit takes the power of the mix and of the band
+  under 150 Hz (a 4th-order Butterworth run forwards and backwards) in 20 ms windows, and an
+  onset curve: the rise of a log spectrum in 24 bands, a 23 ms window every 2.9 ms, whose
+  peaks are the hits;
+- the candidates: every 0.1 s from 1 s in, the 3 s after against the 3 s before, scored by the
+  low band's jump (at most 40 dB) plus twice the mix's. The 3 s after must be within 9 dB of
+  the track's loud level, and a mix 50 dB under it before is the file starting. The strongest
+  is the drop; the others score 12 or more and lie 4 s apart;
+- the slam: within 1 s of the candidate, the rise of the low band to within 6 dB of its level
+  in the 2 s after, nearest the candidate, moved onto the strongest onset within 80 ms;
+- the tempo: the grid from 88 to 176 BPM, at its best phase, that collects the most onset
+  strength over up to 40 s after the slam, then a least-squares line through the onset peaks
+  on its beats over up to 120 s; a whole number when within 0.03 of one. The octave is fixed,
+  so a track felt at 75 reads 150. Trap's kicks on dotted beats make the grid at 2/3 of the
+  tempo nearly as strong as the real one, so of two tempos 3:2 apart the faster wins when it
+  scores 75 % of the slower;
+- the drop is the grid's beat when the slam is within 45 ms of one, and `offset` is 0.
+  Otherwise the drop stays on the slam, lined up on the hits a whole number of beats after it,
+  and `offset` is the time to the drums' next beat;
+- `low` and `mix` are the power of the 2 s after the drop over the 2 s before;
+- `--near T` measures the candidate nearest T instead of the strongest one, or, with none
+  within 1 s of T, the low band's rise nearest T. A T past the end exits with 2. A file under
+  8 s or a silent one is an error, and with under 5 s after the drop, or no hits in them, the
+  line says `no tempo`;
+- `--json` prints an array: `path`, `duration`, `bpm` (null for `no tempo`), `drop`, `offset`,
+  `low_db`, `mix_db` (both null for a drop in the first 0.25 s, `at the start` in the line) and
+  `others`, each `{ drop, low_db, mix_db }`;
+- on the 31 tracks of polyshop's `pool.json` and `round2.json` (October 2026) every tempo
+  came within 0.5 BPM of the record, and `--near` put 30 drops within 50 ms of it. The
+  strongest candidate was the recorded drop in 22 tracks, and 7 more list it after `also`. A
+  4-minute track takes about 1 s.
 
 The film commands share a Chromium started with the switches of `kit shot` plus
 `--allow-file-access-from-files`, which the Sundial, polyshop and ratecard renderers pass so
@@ -930,7 +997,7 @@ glyph edges may differ by a hair from their renders.
 Sources:
 
 - `~/dev/Sundial/design/video/{render,soundtrack}.mjs` and `site-files.sh`;
-- `~/dev/polyshop/design/video/*`;
+- `~/dev/polyshop/design/video/*` and `runtime/music/analysis/pool_measure.py`;
 - `~/dev/ratecard/design/video/render.mjs`;
 - `~/dev/folio/scripts/render-scenes.mjs`.
 
@@ -1264,8 +1331,9 @@ request short and it times out, kit names what the attempt before it saw. `--jso
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--timeout 30]` opens every page of a site at 1440, 390
-and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do.
+`kit site check [TARGET] [--live URL] [--reduced-motion] [--timeout 30]` opens every page of a
+site at 1440, 390 and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
+`tests/a11y.spec.ts` do.
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
 site over HTTP as well, or alone without TARGET. The pages are, in order:
 
@@ -1275,9 +1343,9 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
   listed sitemap that is missing or is not a sitemap stops the check with exit 1;
 - TARGET alone, with a note on stderr.
 
-Each page opens as in `kit probe` (a fresh browser context, cookie consent from `[page]`,
-network idle, fonts, a fresh start when the dev server reloads the page). The problems, one
-line each, after the page's path:
+Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
+`--reduced-motion`, network idle, fonts, a fresh start when the dev server reloads the page). The
+problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"

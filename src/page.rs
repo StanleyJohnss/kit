@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
-    EventLoadingFailed, EventRequestWillBeSent, ResourceType,
+    CookieParam, EventLoadingFailed, EventRequestWillBeSent, ResourceType, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     EventLifecycleEvent, FrameId, GetFrameTreeParams,
@@ -38,6 +38,15 @@ pub const SETTLE: Duration = Duration::from_millis(400);
 pub struct PageConfig {
     /// `false` turns consent off; a table sets the localStorage key and value.
     consent: Option<ConsentSetting>,
+    /// localStorage items put in place before the page's scripts run.
+    #[serde(default, deserialize_with = "strings")]
+    storage: Vec<(String, String)>,
+    /// Cookies for the target's origin, set before it loads.
+    #[serde(default, deserialize_with = "cookies")]
+    cookies: Vec<(String, String)>,
+    /// prefers-reduced-motion: reduce, unless a command's --reduced-motion=false says otherwise.
+    #[serde(default)]
+    reduced_motion: bool,
     /// CSS selectors of the elements `kit shot` hides.
     #[serde(default)]
     hide: Vec<String>,
@@ -61,9 +70,68 @@ struct ConsentItem {
     value: String,
 }
 
-/// The scripts the project's pages run before their own.
-pub fn init_scripts(project: Option<&Project>) -> Vec<String> {
-    project.and_then(consent_script).into_iter().collect()
+/// A table of strings in the file's order; a value of another type is an error that names
+/// its key.
+fn strings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, String)>, D::Error> {
+    let table = toml::Table::deserialize(deserializer)?;
+    table
+        .into_iter()
+        .map(|(key, value)| match value {
+            toml::Value::String(value) => Ok((key, value)),
+            other => Err(serde::de::Error::custom(format!(
+                "{key}: the value must be a string, not {}",
+                other.type_str()
+            ))),
+        })
+        .collect()
+}
+
+/// The table of `strings`, with the names and values Chromium accepts as cookies: no `;`,
+/// control characters or whitespace at the ends, and no `=` in a name.
+fn cookies<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, String)>, D::Error> {
+    let cookies = strings(deserializer)?;
+    let bad = |text: &str| {
+        text.contains(';') || text.chars().any(char::is_control) || text.trim() != text
+    };
+    for (name, value) in &cookies {
+        let problem = if bad(name) || name.contains('=') {
+            "the name must have no `=`, `;`, control characters or whitespace at its ends"
+        } else if bad(value) {
+            "the value must have no `;`, control characters or whitespace at its ends"
+        } else {
+            continue;
+        };
+        return Err(serde::de::Error::custom(format!("{name}: {problem}")));
+    }
+    Ok(cookies)
+}
+
+/// What the project's pages get before their own scripts run.
+#[derive(Clone, Default)]
+pub struct Setup {
+    /// Scripts that run before the scripts of every document.
+    pub scripts: Vec<String>,
+    /// Cookies, name and value, for the origin of each http or https page opened.
+    pub cookies: Vec<(String, String)>,
+    /// prefers-reduced-motion: reduce instead of no-preference.
+    pub reduced_motion: bool,
+}
+
+/// The setup of the project's pages from `[page]`: consent and storage items, cookies and
+/// reduced motion, which `reduced_motion` from a command's flag turns on or off.
+pub fn setup(project: Option<&Project>, reduced_motion: Option<bool>) -> Setup {
+    let config = project.map(|project| &project.config.page);
+    Setup {
+        scripts: project.and_then(storage_script).into_iter().collect(),
+        cookies: config.map(|config| config.cookies.clone()).unwrap_or_default(),
+        reduced_motion: reduced_motion
+            .or(config.map(|config| config.reduced_motion))
+            .unwrap_or(false),
+    }
 }
 
 /// The selectors of the elements `kit shot` hides on the project's pages.
@@ -71,18 +139,31 @@ pub fn hidden(project: Option<&Project>) -> Vec<String> {
     project.map(|project| project.config.page.hide.clone()).unwrap_or_default()
 }
 
-/// The script that records cookie consent before the page loads, so no banner covers it:
-/// `<project>:consent` = `essential` unless kit.toml says otherwise.
-fn consent_script(project: &Project) -> Option<String> {
-    let (key, value) = match &project.config.page.consent {
-        Some(ConsentSetting::Enabled(false)) => return None,
-        Some(ConsentSetting::Item(ConsentItem { key, value })) => (key.clone(), value.clone()),
+/// The script that puts the localStorage items in place before the page loads: cookie
+/// consent, `<project>:consent` = `essential` unless kit.toml says otherwise, so no banner
+/// covers the page, then the items of `storage`.
+fn storage_script(project: &Project) -> Option<String> {
+    let config = &project.config.page;
+    let consent = match &config.consent {
+        Some(ConsentSetting::Enabled(false)) => None,
+        Some(ConsentSetting::Item(ConsentItem { key, value })) => {
+            Some((key.clone(), value.clone()))
+        }
         Some(ConsentSetting::Enabled(true)) | None => {
-            (format!("{}:consent", project.name), "essential".to_owned())
+            Some((format!("{}:consent", project.name), "essential".to_owned()))
         }
     };
-    let (key, value) = (serde_json::to_string(&key).ok()?, serde_json::to_string(&value).ok()?);
-    Some(format!("try {{ localStorage.setItem({key}, {value}); }} catch {{}}"))
+    let items: Vec<String> = (consent.iter().chain(&config.storage))
+        .map(|(key, value)| {
+            let (key, value) =
+                (serde_json::Value::from(key.as_str()), serde_json::Value::from(value.as_str()));
+            format!("localStorage.setItem({key}, {value});")
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some(format!("try {{ {} }} catch {{}}", items.join(" ")))
 }
 
 /// The page to open and when it is ready.
@@ -95,8 +176,8 @@ pub struct Load {
     pub settle: Duration,
     /// The bound on the load and network idle.
     pub timeout: Duration,
-    /// Scripts that run before the scripts of every document.
-    pub init_scripts: Vec<String>,
+    /// Scripts, cookies and emulation the page gets before it loads.
+    pub setup: Setup,
 }
 
 impl Load {
@@ -187,23 +268,22 @@ pub async fn visit<T>(
     work: impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<Visit<T>> {
     let deadline = Instant::now() + load.timeout;
-    let init_scripts = &load.init_scripts;
-    retry(browser, view, init_scripts, deadline, async |tab| open(tab, load, deadline, &work).await)
+    retry(browser, view, &load.setup, deadline, async |tab| open(tab, load, deadline, &work).await)
         .await
 }
 
-/// Runs `work` in a fresh tab emulated as `view`, and starts over in a new tab, up to three
-/// times in all and until `deadline`, when the dev server reloads the page.
+/// Runs `work` in a fresh tab emulated as `view` with `setup`, and starts over in a new tab, up
+/// to three times in all and until `deadline`, when the dev server reloads the page.
 pub async fn retry<T>(
     browser: &Browser,
     view: View,
-    init_scripts: &[String],
+    setup: &Setup,
     deadline: Instant,
     work: impl AsyncFn(&Tab) -> Result<T, Stop>,
 ) -> Result<T> {
     let mut attempt = 1;
     loop {
-        let tab = browser.page(view, init_scripts).await?;
+        let tab = browser.page(view, setup).await?;
         let result = work(&tab).await;
         tab.close(browser).await;
         let cause = match result {
@@ -322,6 +402,7 @@ pub async fn open<T>(
         }
     }));
     let errors = collect_errors(tab, &mut listeners).await?;
+    set_cookies(page, load).await?;
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
     let shown = page.execute(GetFrameTreeParams::default()).await?.result.frame_tree.frame;
@@ -395,6 +476,34 @@ pub async fn open<T>(
     tokio::task::yield_now().await;
     let errors = errors.lock().unwrap().clone();
     Ok(Visit { value, warnings, errors })
+}
+
+/// Sets the cookies of the setup for the origin of an http or https `load.url`, for the whole
+/// site, before the page loads. They are Secure on the origins a browser trusts, https and
+/// loopback, so `__Secure-` and `__Host-` names work there.
+async fn set_cookies(page: &Page, load: &Load) -> Result<(), Stop> {
+    let cookies = &load.setup.cookies;
+    let Ok(url) = url::Url::parse(&load.url) else { return Ok(()) };
+    if cookies.is_empty() || !matches!(url.scheme(), "http" | "https") {
+        return Ok(());
+    }
+    let secure = url.scheme() == "https"
+        || match url.host() {
+            Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+    let cookies = cookies.iter().map(|(name, value)| {
+        let cookie = CookieParam::builder().name(name).value(value).url(&load.url).path("/");
+        let cookie = cookie.secure(secure);
+        cookie.build().map_err(|error| Stop::Failed(anyhow!("[page] cookies: {name}: {error}")))
+    });
+    let cookies = cookies.collect::<Result<Vec<_>, Stop>>()?;
+    page.execute(SetCookiesParams::new(cookies))
+        .await
+        .map_err(|error| Stop::Failed(anyhow!("[page] cookies: {error}")))?;
+    Ok(())
 }
 
 /// Whether opening `url` from `shown` is a fragment navigation within the document, as Chromium
