@@ -106,13 +106,16 @@ pub struct SliceArgs {
     out: Option<PathBuf>,
 }
 
+/// The default `--threshold` of `kit img diff`.
+const THRESHOLD: u8 = 24;
+
 #[derive(clap::Args)]
 pub struct DiffArgs {
     /// An image, or a folder whose images are paired with B's by relative path.
     a: PathBuf,
     b: PathBuf,
     /// The largest channel difference, 0 to 255, that still counts as the same.
-    #[arg(long, default_value_t = 24)]
+    #[arg(long, default_value_t = THRESHOLD)]
     threshold: u8,
     /// The file or directory for the picture of the difference; for folders, the directory of
     /// the pictures and the sheet [default: kit's output directory].
@@ -538,7 +541,7 @@ struct DiffReport {
 /// `kit img diff DIR_A DIR_B --out OUT` with the default threshold.
 pub fn diff_dirs(ctx: &Ctx, a: &Path, b: &Path, out: &Path) -> Result<()> {
     let (a, b, out) = (a.to_owned(), b.to_owned(), Some(out.to_owned()));
-    dirs::diff(ctx, DiffArgs { a, b, threshold: 24, out })
+    dirs::diff(ctx, DiffArgs { a, b, threshold: THRESHOLD, out })
 }
 
 fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
