@@ -531,13 +531,46 @@ wrappers (flock, a temporary HOME, a log, an exit marker).
 
 ## kit ssh run, kit deploy
 
-**`ssh run ALIAS SCRIPT [--out F] [--timeout S]`**
+**`ssh run ALIAS SCRIPT [--write] [--out F] [--timeout 60] [--lines 80]`** runs a local script
+on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
+`-` or holds a space exits 2, so it cannot pass an ssh option.
 
-- only reads by default;
-- changes go through `--write` or a separate subcommand, so that auto mode can tell them
-  apart: the classifier refused 80 commands, 37 of them on remote hosts;
-- the script goes through stdin (`bash -s`, `python3 -`) with `BatchMode=yes`, and the output is
-  saved.
+- The script goes through stdin to `ssh -o BatchMode=yes -T -- ALIAS bash -s`, or `python3 -`
+  for a `.py` file or a python shebang (`#!/usr/bin/env python3`). A `bash` or `sh` shebang and
+  none run with bash; any other shebang, and a script that cannot be read, exit 2. The script's
+  own stdin is therefore not free. BatchMode makes ssh fail at once where it would ask for a
+  password or to accept a new host key.
+- stdout and stderr go to one file: `--out F` (replaced if it exists), else
+  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write].log` in kit's output directory. kit prints all the lines
+  when there are at most `--lines`, else the first half and the last half around a line naming
+  the file, each line cut to 200 characters, then a summary line:
+
+```
+$ kit ssh run web check-nginx.sh --lines 4
+/dev/vda2       394G  145G  229G  39% /
+-- No entries --
+[118 lines cut, all of them in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log]
+GET /api/119 200
+GET /api/120 200
+web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log
+```
+
+- ssh runs in a process group of its own. After `--timeout` seconds, or on Ctrl-C, SIGTERM or
+  SIGHUP, kit kills the group with SIGKILL, ssh and a `ProxyCommand` it started together. A
+  command already running on the host gets no signal (sshd sends SIGHUP only with a
+  terminal): it runs until it ends or writes to the closed connection. A timeout exits 1 with
+  `stopped after Ns`; a signal exits 128 + the signal.
+- The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
+  255 means no connection or login, or a script that exited 255. `--json` prints `host`,
+  `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`
+  and the `shown` lines.
+
+Reading is the default; `--write` declares that the script changes the host: files, packages,
+services, users, data. It changes how kit runs nothing: kit cannot see what a script does. It
+puts `write` instead of `read` in the summary line and in `--json`, and `-write` in the default
+log name. The flag is for auto mode, which refused 80 commands, 37 of them on remote hosts: a
+`kit ssh run` without `--write` is a read-only inspection, and an agent that passes no
+`--write` for a script that writes misleads it.
 
 **`deploy`**:
 

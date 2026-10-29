@@ -11,6 +11,7 @@ mod process;
 mod project;
 mod shot;
 mod slot;
+mod ssh;
 mod tools;
 mod wait;
 
@@ -54,6 +55,9 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
+    /// Run a script on a host over ssh and save its output.
+    #[command(subcommand)]
+    Ssh(ssh::Command),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -72,6 +76,7 @@ fn main() -> ExitCode {
         Command::Gallery(args) => gallery::run(&ctx, args),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
+        Command::Ssh(command) => ssh::run(&ctx, command),
     });
     output::exit(result)
 }
