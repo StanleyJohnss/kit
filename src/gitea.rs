@@ -106,3 +106,19 @@ pub fn fetch(dir: &Path, branch: &str) -> Result<String> {
     git(dir, &["fetch", "-q", "origin", &format!("+refs/heads/{branch}:{remote}")])?;
     Ok(remote)
 }
+
+/// A file's text, or exit 2 naming the file.
+pub fn read_text(file: &Path) -> Result<String> {
+    std::fs::read_to_string(file).map_err(|error| usage(format!("{}: {error}", file.display())))
+}
+
+/// `body` with its one occurrence of `old` replaced by `new`; exit 2 when `old` is empty, missing
+/// or repeated in #`number`.
+pub fn replace_once(body: &str, old: &str, new: &str, number: u64) -> Result<String> {
+    match body.matches(old).count() {
+        _ if old.is_empty() => Err(usage("--replace: OLD is empty")),
+        1 => Ok(body.replacen(old, new, 1)),
+        0 => Err(usage(format!("--replace: #{number} has no {old:?}"))),
+        n => Err(usage(format!("--replace: {old:?} is in #{number} {n} times"))),
+    }
+}
