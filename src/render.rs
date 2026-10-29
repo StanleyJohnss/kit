@@ -424,15 +424,10 @@ fn capture_html(ctx: &Ctx, args: &Args, preset: &Defaults, dpr: f64) -> Result<V
             }
             let object: serde_json::Map<String, serde_json::Value> =
                 values.into_iter().map(|(key, value)| (key, value.into())).collect();
-            let mut init_scripts = page::init_scripts(ctx.project.as_ref());
-            init_scripts.push(format!("window.KIT_PARAMS = {};", serde_json::Value::from(object)));
-            let load = Load {
-                url: url.into(),
-                wait_for: None,
-                settle: page::SETTLE,
-                timeout,
-                init_scripts,
-            };
+            let mut setup = page::setup(ctx.project.as_ref(), None);
+            setup.scripts.push(format!("window.KIT_PARAMS = {};", serde_json::Value::from(object)));
+            let load =
+                Load { url: url.into(), wait_for: None, settle: page::SETTLE, timeout, setup };
             let view = View::new(width, height, Some(dpr), false, dark);
             // The visit's own deadline: window.ready gets what the load leaves of it.
             let deadline = Instant::now() + timeout;

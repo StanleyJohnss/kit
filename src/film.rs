@@ -26,7 +26,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, short, size, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
@@ -242,7 +242,7 @@ impl Scene {
             wait_for: None,
             settle: Duration::ZERO,
             timeout: self.timeout,
-            init_scripts: vec![format!("window.FILM = {film};")],
+            setup: Setup { scripts: vec![format!("window.FILM = {film};")], ..Setup::default() },
         };
         let view = View::new(self.width, self.height, Some(self.scale), false, false);
         let _slot = slot::browser(self.timeout)?;
