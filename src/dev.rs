@@ -234,7 +234,16 @@ pub fn serve_in(
 ) -> Result<Served> {
     // A signal then ends the waits early, and kit stops a server it started before it exits.
     process::catch_signals();
-    let up = up(project, root, name, START_TIMEOUT)?;
+    let up = match up(project, root, name, START_TIMEOUT) {
+        Ok(up) => up,
+        Err(error) => {
+            // The temporary worktree's key is new each run, so nothing else would remove them.
+            if at.is_some() {
+                remove_files(&key(root, name)?);
+            }
+            return Err(error);
+        }
+    };
     let (seen, base) = (up.seen(), up.record.url.clone().unwrap_or_default());
     // Built before anything else can fail, so a server kit started is stopped on any error.
     let mut served = Served { url: String::new(), key: None, lock: None };
@@ -275,11 +284,16 @@ fn stop_started(started: Started) {
     if let Err(error) = process::stop(&started.key, GRACE) {
         note(&format!("kit: warning: stopping {}: {error:#}", started.name));
     }
-    if started.temporary
-        && let Ok(state) = state_dir()
-    {
-        let _ = fs::remove_file(state.join("logs").join(format!("{}.log", started.key)));
-        let _ = fs::remove_file(state.join("pids").join(format!("{}.lock", started.key)));
+    if started.temporary {
+        remove_files(&started.key);
+    }
+}
+
+/// Removes the log and the start lock of the server `key` names.
+fn remove_files(key: &str) {
+    if let Ok(state) = state_dir() {
+        let _ = fs::remove_file(state.join("logs").join(format!("{key}.log")));
+        let _ = fs::remove_file(state.join("pids").join(format!("{key}.lock")));
     }
 }
 

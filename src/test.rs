@@ -843,7 +843,7 @@ fn run_stage(
         let _ = child.wait();
         return Err(error);
     }
-    let finished = finish(&mut child, started, started + timeout);
+    let finished = finish(&mut child, started, Some(started + timeout));
     let forgotten = process::forget(key, pid);
     let (end, status, seconds) = finished?;
     forgotten?;
@@ -910,18 +910,19 @@ fn writable(dir: &Path) {
     }
 }
 
-enum End {
+pub(crate) enum End {
     Exited,
     TimedOut,
     Interrupted,
 }
 
-/// Waits for the stage's shell until `deadline` or a signal, then ends what is left of its
-/// process group. Returns how the wait ended, the shell's status and the seconds until then.
-fn finish(
+/// Waits for the shell `child`, which leads its own process group, until `deadline` or a
+/// signal, then ends what is left of the group. Returns how the wait ended, the shell's status
+/// and the seconds until then.
+pub(crate) fn finish(
     child: &mut Child,
     started: Instant,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<(End, ExitStatus, f64)> {
     let pid = child.id() as libc::pid_t;
     let end = wait(pid, deadline);
@@ -965,7 +966,7 @@ fn finish(
 }
 
 /// Waits until the stage's shell exits, `deadline` passes or kit gets a signal.
-fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
+fn wait(pid: libc::pid_t, deadline: Option<Instant>) -> Result<End> {
     loop {
         if exited(pid)? {
             return Ok(End::Exited);
@@ -973,7 +974,7 @@ fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
         if process::interrupted() != 0 {
             return Ok(End::Interrupted);
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(End::TimedOut);
         }
         thread::sleep(Duration::from_millis(50));

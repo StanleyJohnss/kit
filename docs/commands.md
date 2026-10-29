@@ -158,9 +158,13 @@ compares the two folders as `kit img diff DIR_A DIR_B` does, with the pictures a
 of the pages that differ in `OUT/diff/`. It prints that comparison's lines instead of the
 captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
 output directory. kit then stops the servers it started and removes the worktree (`git worktree
-remove --force`, then `git worktree prune`), also after an error, Ctrl-C, SIGTERM or SIGHUP; this
-worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in
-`worktrees/` of kit's state directory. `--compare` without `--pages` and `--serve`, outside git
+remove --force --force`, which also takes the lock an interrupted add leaves; when git cannot
+remove the folder, kit removes it and has git drop the entry, and other worktrees' entries stay),
+also after an error, Ctrl-C, SIGTERM or SIGHUP; a bootstrap command still running gets SIGTERM
+and its group SIGKILL 5 s later. The server's log and start lock in kit's state directory go
+with the worktree, also when the server fails to start. This worktree's files and checkout stay
+as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
+directory. `--compare` without `--pages` and `--serve`, outside git
 or with a REF that is not a commit exits with 2.
 
 ```

@@ -6,8 +6,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -16,8 +15,8 @@ use crate::Ctx;
 use crate::gitea::{Repo, fetch, git};
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
-use crate::process;
 use crate::project::{self, root_hash, state_dir};
+use crate::{process, test};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -216,7 +215,8 @@ fn sparse_checkout(path: &Path, target: &str, config: &TaskConfig) -> Result<()>
 
 /// Runs the `[task] bootstrap` commands in the worktree at `path`, their output on stderr so
 /// stdout keeps kit's lines. With `own_group` each runs in a process group of its own, which kit
-/// stops when it catches a signal, as a Ctrl-C reaches only kit then.
+/// stops when it catches a signal, as a Ctrl-C reaches only kit then: SIGTERM, and SIGKILL to
+/// what is left 5 s later.
 fn bootstrap(path: &Path, commands: &[String], own_group: bool) -> Result<()> {
     for command in commands {
         eprintln!("kit: {command}");
@@ -227,17 +227,13 @@ fn bootstrap(path: &Path, commands: &[String], own_group: bool) -> Result<()> {
             shell.process_group(0);
         }
         let mut child = shell.spawn().with_context(|| format!("starting {command}"))?;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if own_group && process::interrupted() != 0 {
-                let pgid = i32::try_from(child.id())?;
-                process::signal_group(pgid, libc::SIGTERM);
-                let _ = child.wait();
-                bail!("bootstrap `{command}`: interrupted");
-            }
-            thread::sleep(Duration::from_millis(100));
+        // On a signal its group gets SIGTERM and then SIGKILL, as a kit test stage's does.
+        let status = match own_group {
+            true => match test::finish(&mut child, Instant::now(), None)? {
+                (test::End::Exited, status, _) => status,
+                _ => bail!("bootstrap `{command}`: interrupted"),
+            },
+            false => child.wait().with_context(|| format!("waiting for {command}"))?,
         };
         if !status.success() {
             bail!("bootstrap `{command}` failed ({status})");
@@ -302,18 +298,23 @@ fn temporary_lock() -> MutexGuard<'static, Option<(PathBuf, PathBuf)>> {
 }
 
 /// Removes the temporary worktree if kit has not yet: when it is dropped, and when a signal
-/// interrupts the browser, which exits without dropping it. Then prunes what git lists of it.
+/// interrupts the browser, which exits without dropping it. Twice `--force` also removes the
+/// lock an interrupted add leaves; when git cannot remove the folder, kit does, and then git
+/// drops its entry for the missing folder. Other worktrees' entries stay.
 pub fn remove_temporary() {
     let Some((path, root)) = temporary_lock().take() else { return };
     let path_text = path.to_string_lossy();
-    let removed = git(&root, &["worktree", "remove", "--force", &path_text]);
-    if path.exists()
-        && let Err(error) = fs::remove_dir_all(&path)
-    {
-        let error = removed.err().map_or(error.to_string(), |removed| format!("{removed:#}"));
-        let _ = writeln!(std::io::stderr(), "kit: warning: removing {path_text}: {error}");
+    let remove = ["worktree", "remove", "--force", "--force", &path_text];
+    let removed = git(&root, &remove);
+    if path.exists() {
+        match fs::remove_dir_all(&path) {
+            Ok(()) => drop(git(&root, &remove)),
+            Err(error) => {
+                let error = removed.err().map_or(error.to_string(), |error| format!("{error:#}"));
+                let _ = writeln!(std::io::stderr(), "kit: warning: removing {path_text}: {error}");
+            }
+        }
     }
-    let _ = git(&root, &["worktree", "prune"]);
     // The folder of temporary worktrees goes once it is empty.
     if let Some(dir) = path.parent() {
         let _ = fs::remove_dir(dir);
@@ -760,9 +761,16 @@ mod tests {
         let root = &fixture.task.root;
         let worktree = add_temporary(root, path.clone(), &fixture.head, &config).unwrap();
         assert!(path.join("work").exists() && path.join("made").exists());
+        // Another worktree whose folder is gone, as on an unmounted volume, stays registered;
+        // a lock, as an interrupted add leaves, does not keep kit's own.
+        let gone = fixture.dir.join("gone");
+        run(root, &["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
+        fs::remove_dir_all(&gone).unwrap();
+        run(root, &["worktree", "lock", path.to_str().unwrap()]);
         drop(worktree);
         assert!(!path.exists());
-        assert!(!run(root, &["worktree", "list"]).contains("detached-run"));
+        let list = run(root, &["worktree", "list"]);
+        assert!(!list.contains("detached-run") && list.contains("gone"));
         assert!(fixture.worktree.exists());
     }
 
