@@ -140,6 +140,13 @@ Errors are printed per screen.
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
 
+Next, with `kit img diff` of two folders: `--pages` shoots the page list of `kit.toml` (`pages`
+in the `[page]` table, shared with `kit site check`) against the base URL from `--base` (later
+from `kit dev`), at the widths and schemes of the settings, with today's file names, into one
+folder. The scenario: shoot on main, change, shoot on the branch, diff the two folders; with
+`--serve` kit starts and stops the server. It replaces acme-dashboard's `capture-app.sh` (98
+runs), which stopped Studio with `pkill -f`, and `compare.mjs` (~230 runs).
+
 ## kit probe — layout measurements
 
 `kit probe TARGET [flags]` opens the page at each width the way `kit shot` does (a fresh
@@ -242,6 +249,9 @@ inline Pillow snippets.
   corner, and the pixels only one of them has are red. The line gives the sizes when they
   differ, the counts, their share of the pixels and the box around the red pixels. Red pixels
   exit with 1.
+- Next, `diff DIR_A DIR_B` pairs the files of two folders by relative path, prints a line per
+  pair as above, lists the files without a pair, and builds a sheet of the changed pairs: A, B
+  and the difference under labels. Differences or unpaired files exit with 1.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
@@ -457,6 +467,18 @@ General cleanup stays with `box-hygiene`.
 TEXT`, `close N [--comment F]`, `new --title T --body-file F`. Agents wrote `issue_edit.py` 53
 times.
 
+**`issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label bug] [--to N | --new]`**
+files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
+issue in 26.
+
+- `--repo toolkit` means `owner/toolkit`; without `--repo` the repository comes from origin.
+- kit first searches the open issues by the title's words. With none similar it creates the
+  issue and prints `#N created URL`. With similar ones it writes nothing, prints the candidates
+  (number, title, date) and exits 1; the agent repeats with `--to N`, a comment on N, or
+  `--new`.
+- It sets the label when the repository has it, else warns, and appends to the body where the
+  bug was found: the slug and SHA of the current project.
+
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
 rules of its own, in a separate box PR.
@@ -529,6 +551,62 @@ the changes against the base touch are run. Also:
 Models: `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh`
 wrappers (flock, a temporary HOME, a log, an exit marker).
 
+## kit sessions — transcripts
+
+`kit sessions` only reads: it searches and counts the transcripts of Claude Code and Codex.
+About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
+a parser again.
+
+- **`sessions grep PATTERN [--since 14d] [--project NAME] [--in prompts|replies|commands|output]`**
+  prints the matches newest first, one line each: time, project, short session id, role and a
+  fragment of ~160 characters. It prints 50 lines by default, then the count of the rest.
+- **`sessions cmds [--since] [--project] [--match REGEX]`** groups shell commands by program and
+  subcommand (`git diff`, `tea api`, `kit shot`) with their count, share of errors and output
+  size. With `--match` it prints the matching commands per day and project, and three examples.
+- **`sessions scripts [--since] [--project]`** lists the agents' scratch scripts, written with
+  Write or a heredoc into `/tmp`, a scratchpad, `runtime/` or a job folder, grouped by name
+  without digits (`shot`, `split`, `crop`, `measure`), with their run counts: the second half of
+  the adoption check.
+
+The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
+`~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders included and a file reached through
+symlinks counted once, and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`. The Mac holds
+9.6 GB of Claude transcripts and 1 GB of Codex, box 7.5 GB and 153 MB. Token usage is left out:
+box has it (`claude-usage`, usage in `box-info`), design rule 14.
+
+The formats:
+
+- Claude puts `tool_use` (`id`, `name`, `input`) in assistant lines and `tool_result`
+  (`tool_use_id`, `content`, `is_error`) in user lines, and a `timestamp` on every line. After
+  a resume the same line can appear in several files, so a call counts once by its id.
+- Codex lines are `{"type":"response_item","payload":...}`. Shell is a `function_call` named
+  `exec_command` (JSON arguments `cmd` and `workdir`), with its output in
+  `function_call_output` ("Process exited with code N", "Wall time"). Newer sessions wrap calls
+  in a `custom_tool_call` named `exec` whose input is JS with one or more
+  `tools.exec_command({"cmd": ...})`, and `custom_tool_call_output` has no exit code. Files
+  created by `apply_patch` show as `*** Add File: PATH`.
+
+## kit replace — text in files
+
+`kit replace` changes multi-line text in files without a heredoc, `sed -i` or a scratch script.
+`sed -i` and `perl -i` appear in ~8,900 commands, ~270 scratch scripts have `edit` in their
+name, and box's worktree isolation refused `sed` with a computed value 76 times.
+
+- **`kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--count N]
+  [--regex]`** replaces the old text with the new; `--regex` reads the old text as a regular
+  expression.
+- **`kit replace DOC.md --section '## Heading' --new-file F`** replaces the section from the
+  heading to the next heading of the same or a higher level.
+
+A PATH is a file, a folder (only its files under git) or a quoted glob that kit expands itself,
+since zsh fails on a glob without matches.
+
+All or nothing: kit checks every file first. When the matches are not as many as expected
+(`--count N` for all files together; without it, at least one in each named file), it writes
+nothing, prints the count per file and exits 1. Otherwise it prints `path: N` per changed file
+and a total, and writes each file through a temporary file that keeps its permissions, like
+`kit img`.
+
 ## kit ssh run, kit deploy
 
 **`ssh run ALIAS SCRIPT [--out F] [--timeout S]`**
@@ -538,6 +616,8 @@ wrappers (flock, a temporary HOME, a log, an exit marker).
   apart: the classifier refused 80 commands, 37 of them on remote hosts;
 - the script goes through stdin (`bash -s`, `python3 -`) with `BatchMode=yes`, and the output is
   saved.
+
+`ssh run` is built and merged on its own, before `deploy`.
 
 **`deploy`**:
 
