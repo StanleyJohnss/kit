@@ -351,6 +351,23 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
         }
         Some("custom_tool_call") => {
             let input = self::text(&payload["input"]);
+            // An `exec` call's patches are apply_patch calls of their own, so their files count
+            // as written.
+            let patches = if payload["name"] == "exec" { patches(input) } else { Vec::new() };
+            for (n, patch) in patches.into_iter().enumerate() {
+                emit(Item {
+                    time: time.to_owned(),
+                    project: meta.project.clone(),
+                    session: meta.session.clone(),
+                    role: Role::Command,
+                    tool: Some("apply_patch".to_owned()),
+                    error: false,
+                    key: format!("{call}:patch{n}"),
+                    text: patch,
+                    shell: false,
+                    path: None,
+                });
+            }
             let commands = (payload["name"] == "exec").then(|| commands(input)).flatten();
             shell = commands.is_some();
             let input = commands.unwrap_or_else(|| input.to_owned());
@@ -419,38 +436,58 @@ fn commands(input: &str) -> Option<String> {
         else {
             continue;
         };
-        let literal = value.trim_start().strip_prefix('"')?;
-        let mut command = String::new();
-        let mut closed = false;
-        let mut chars = literal.char_indices();
-        while let Some((at, c)) = chars.next() {
-            match c {
-                '"' => {
-                    rest = &literal[at + 1..];
-                    closed = true;
-                    break;
-                }
-                '\\' => match chars.next().map(|(_, c)| c) {
-                    Some('n') => command.push('\n'),
-                    Some('t') => command.push('\t'),
-                    Some('r') => command.push('\r'),
-                    Some('u') => {
-                        let hex = chars.by_ref().take(4).map(|(_, c)| c).collect::<String>();
-                        command.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
-                    }
-                    Some(c) => command.push(c),
-                    None => {}
-                },
-                c => command.push(c),
-            }
-        }
+        let (command, after) = literal(value.trim_start())?;
+        rest = after;
         // The literal must be the whole value, followed by the next key or the object's end.
-        if !closed || !rest.trim_start().starts_with([',', '}']) {
+        if !rest.trim_start().starts_with([',', '}']) {
             return None;
         }
         commands.push(command);
     }
     (!commands.is_empty()).then(|| commands.join("\n"))
+}
+
+/// The patches of a Codex `exec` call's `tools.apply_patch("...")`, unescaped. A patch passed
+/// another way (a variable, a template literal) is left in the raw input.
+fn patches(input: &str) -> Vec<String> {
+    let mut patches = Vec::new();
+    let mut rest = input;
+    while let Some(at) = rest.find("apply_patch(") {
+        rest = &rest[at + "apply_patch(".len()..];
+        if let Some((patch, after)) = literal(rest.trim_start())
+            && after.trim_start().starts_with(')')
+        {
+            patches.push(patch);
+            rest = after;
+        }
+    }
+    patches
+}
+
+/// The double-quoted JavaScript string literal at the start of `code`, unescaped, and the code
+/// after it; None when `code` does not start with one or it is not closed.
+fn literal(code: &str) -> Option<(String, &str)> {
+    let literal = code.strip_prefix('"')?;
+    let mut text = String::new();
+    let mut chars = literal.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return Some((text, &literal[at + 1..])),
+            '\\' => match chars.next().map(|(_, c)| c) {
+                Some('n') => text.push('\n'),
+                Some('t') => text.push('\t'),
+                Some('r') => text.push('\r'),
+                Some('u') => {
+                    let hex = chars.by_ref().take(4).map(|(_, c)| c).collect::<String>();
+                    text.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+                }
+                Some(c) => text.push(c),
+                None => {}
+            },
+            c => text.push(c),
+        }
+    }
+    None
 }
 
 /// A tool's output or a message: a string, or the text of its blocks.

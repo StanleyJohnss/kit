@@ -1239,7 +1239,9 @@ the transcript entries that hold PATTERN, newest first:
   another tool, such as Write's path and content) and `output` (what a call returned). A Codex
   `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
   one per line, when each `cmd` is a lone string literal. A `cmd` built another way
-  (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search.
+  (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search. Each
+  `tools.apply_patch("...")` in it whose patch is a lone string literal is also searched on its
+  own, unescaped, as an `apply_patch` command.
 - An entry repeated in several files (a resumed or forked session) prints once: a call and its
   output by the call id, text by the line's id.
 
@@ -1350,7 +1352,8 @@ The formats, as of October 2026:
   `input` is JS with one or more `tools.exec_command({cmd:"..."})`, unquoted keys, and
   `custom_tool_call_output` has `input_text` blocks: the first starts with "Script completed",
   "Script failed" or "Script error", and each command's result follows as JSON with its
-  `"exit_code"` (`{"chunk_id":...,"exit_code":0,"output":...}`). Files created by
+  `"exit_code"` (`{"chunk_id":...,"exit_code":0,"output":...}`). The same JS calls
+  `tools.apply_patch("...")` with the patch as a string literal. Files created by
   `apply_patch` show as `*** Add File: PATH`, changed ones as `*** Update File: PATH`.
 
 ## kit replace — text in files
