@@ -72,6 +72,7 @@ fn consent_script(project: &Project) -> Option<String> {
 }
 
 /// The page to open and when it is ready.
+#[derive(Clone)]
 pub struct Load {
     pub url: String,
     /// A CSS selector of an element to wait for.
