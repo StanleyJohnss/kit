@@ -1675,6 +1675,9 @@ exit "$code"
         assert!(third.removed.is_empty());
         assert!(others.iter().all(|dir| dir.is_dir()));
         assert_eq!(bench.rollback(&target).unwrap().release, first.release);
+        // The first release has none before it: `0-old` is no release to go back to.
+        assert!(bench.rollback(&target).is_err());
+        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 

@@ -190,7 +190,8 @@ transact() {
 }
 
 # Whether $1 is a release directory kit named: the UTC time of the deploy, then the commit.
-# They sort by the time in any locale, and other directories in releases/ stay out of prune.
+# They sort by the time in any locale, and other directories in releases/ stay out of prune,
+# list and rollback.
 named() {
     case ${1##*/} in
     *.partial | *[!A-Za-z0-9._-]*) return 1 ;;
@@ -358,16 +359,15 @@ unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock 
     fi
     unlock "$@"
     ;;
-list) # The live release and every release, one per line with a prefix, since a login
-    # script on the host may print lines of its own.
+list) # The live release and every release kit named, one per line with a prefix, since a
+    # login script on the host may print lines of its own.
     current=$(live)
     echo "live $current"
     if [ -n "$current" ] && [ -f "$base/releases/$current.previous" ]; then
         echo "before $(cat "$base/releases/$current.previous")"
     fi
     for dir in "$base"/releases/*; do
-        case $dir in *.partial) continue ;; esac
-        if [ -d "$dir" ]; then echo "release ${dir##*/}"; fi
+        if named "$dir"; then echo "release ${dir##*/}"; fi
     done
     ;;
 remove) # NAME...: never the live one.

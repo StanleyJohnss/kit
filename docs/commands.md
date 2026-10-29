@@ -2123,7 +2123,8 @@ release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at 
 **`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
 **`deploy unlock`** removes the lock that a deploy or rollback left on the host when it was
 stopped before its switch started, or that a switch which ended without a result left. It
-refuses while a switch still runs on the host.
+refuses while a switch still runs on the host. A release is a directory in `releases/` with
+a name kit gives, `YYYYMMDDTHHMMSSZ-SHA`: `list`, `rollback` and pruning see no other.
 
 ```toml
 [deploy]
