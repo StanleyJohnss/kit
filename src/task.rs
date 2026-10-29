@@ -124,8 +124,18 @@ fn start(ctx: &Ctx, name: &str) -> Result<()> {
     if !config.sparse.is_empty() {
         let mut set = vec!["sparse-checkout", "set", "--no-cone"];
         set.extend(config.sparse.iter().map(String::as_str));
-        git(&path, &set)?;
-        git(&path, &["checkout", "-q", branch])?;
+        let checkout = git(&path, &set).and_then(|_| git(&path, &["checkout", "-q", branch]));
+        if let Err(error) = checkout {
+            // Nothing is in the new worktree yet, so undoing it lets a rerun start afresh.
+            let removed = git(root, &["worktree", "remove", "--force", &path_text]);
+            bail!(match removed.and_then(|_| git(root, &["branch", "-q", "-D", branch])) {
+                Ok(_) => format!("{error}; removed the new worktree and the branch {branch}"),
+                Err(_) if path.exists() => {
+                    format!("{error}; the worktree {path_text} and the branch {branch} stay")
+                }
+                Err(_) => format!("{error}; removed the new worktree, the branch {branch} stays"),
+            });
+        }
     }
     for command in &config.bootstrap {
         eprintln!("kit: {command}");
@@ -189,6 +199,16 @@ struct Step {
     reason: Option<String>,
 }
 
+/// Whether `a` and `b` are one directory, which their spellings do not show where the file
+/// system ignores case.
+fn same(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
 fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -> Step {
     Step { action, what: what.into(), reason }
 }
@@ -222,6 +242,14 @@ fn land(
             )));
         }
     }
+    // Landing origin's default branch or the main checkout's would delete it. Other long-lived
+    // branches are not detected.
+    let checked_out = worktrees(root)?.into_iter().next().and_then(|main| main.branch);
+    if checked_out.as_deref() == Some(branch) || default_branch(root)? == branch {
+        return Err(usage(format!(
+            "{branch} is origin's default branch or the main checkout's branch, not a task"
+        )));
+    }
     let pr = lookup(branch)?.ok_or_else(|| anyhow!("{branch} has no PR"))?;
     if !pr.merged {
         bail!("#{} from {branch} is {}, not merged: nothing deleted", pr.number, pr.state);
@@ -241,7 +269,9 @@ fn land(
         None => step("skipped", remote, Some("not on origin".into())),
         // The head the PR merged, or a commit in the base: deleting it loses nothing.
         Some(sha) if sha == pr.head_sha || in_base(&sha) => {
-            match git(root, &["push", "-q", "origin", "--delete", branch]) {
+            // The lease refuses a push that landed on the branch after ls-remote.
+            let lease = format!("--force-with-lease=refs/heads/{branch}:{sha}");
+            match git(root, &["push", "-q", "origin", &lease, "--delete", branch]) {
                 Ok(_) => step("deleted", remote, None),
                 Err(error) => step("kept", remote, Some(error.to_string())),
             }
@@ -263,6 +293,8 @@ fn land(
             format!("the PR's head {} is not in this repository: {error}", pr.head_sha)
         })
     };
+    // A worktree kept for its HEAD may belong to a later task, which owns runtime/NAME/ too.
+    let mut later = false;
     for path in found {
         let what = path.display().to_string();
         // Only a HEAD the PR contains: the worktree of a later task with the same name stays.
@@ -270,9 +302,16 @@ fn land(
         let in_pr =
             |head: &str| git(root, &["merge-base", "--is-ancestor", head, &pr.head_sha]).is_ok();
         steps.push(match (head, &pr_head) {
-            (Err(error), _) => step("kept", what, Some(error.to_string())),
-            (_, Err(reason)) => step("kept", what, Some(reason.clone())),
+            (Err(error), _) => {
+                later = true;
+                step("kept", what, Some(error.to_string()))
+            }
+            (_, Err(reason)) => {
+                later = true;
+                step("kept", what, Some(reason.clone()))
+            }
             (Ok(head), _) if !in_pr(&head) => {
+                later = true;
                 step("kept", what, Some(format!("HEAD {head} is not in #{}", pr.number)))
             }
             (Ok(_), _) => match git(root, &["worktree", "remove", &what]) {
@@ -297,8 +336,19 @@ fn land(
 
     let relative = format!("runtime/{}/", task.name);
     let runtime = root.join(&relative);
+    let link = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
     steps.push(if fs::symlink_metadata(&runtime).is_err() {
         step("skipped", relative, Some("none".into()))
+    } else if same(&runtime, &root.join("runtime/kit")) {
+        // By file: on macOS, which ignores case, runtime/KIT/ is runtime/kit/.
+        step("skipped", relative, Some("kit's own output directory".into()))
+    } else if later {
+        step("kept", relative, Some("its worktree stays".into()))
+    } else if real(cwd).starts_with(real(&runtime)) {
+        step("kept", relative, Some("the current directory is inside it".into()))
+    } else if link(&root.join("runtime")) || link(&runtime) {
+        // git check-ignore refuses a path beyond a symbolic link.
+        step("kept", relative, Some("a symbolic link".into()))
     } else if git(root, &["check-ignore", "-q", &relative]).is_err() {
         step("kept", relative, Some("git does not ignore it".into()))
     } else {
@@ -374,6 +424,10 @@ mod tests {
 
     impl Fixture {
         fn land(&self, merged: bool) -> Result<Vec<Step>> {
+            self.land_as(&self.task, merged)
+        }
+
+        fn land_as(&self, task: &Task, merged: bool) -> Result<Vec<Step>> {
             let pr = Landing {
                 number: 1,
                 merged,
@@ -381,7 +435,7 @@ mod tests {
                 base: "main".into(),
                 head_sha: self.head.clone(),
             };
-            land(&self.task, &self.dir, |_| Ok(Some(pr)))
+            land(task, &self.dir, |_| Ok(Some(pr)))
         }
 
         fn actions(steps: &[Step]) -> Vec<&str> {
@@ -443,8 +497,31 @@ mod tests {
         run(&fixture.worktree, &["checkout", "-q", "--detach"]);
         run(&fixture.worktree, &["commit", "-q", "--allow-empty", "-m", "later"]);
         let steps = fixture.land(true).unwrap();
-        assert_eq!(Fixture::actions(&steps), ["deleted", "kept", "deleted", "deleted"]);
-        assert!(fixture.worktree.exists());
+        // The worktree may now hold a later task with the same name, so its runtime/t1/ stays.
+        assert_eq!(Fixture::actions(&steps), ["deleted", "kept", "deleted", "kept"]);
+        assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
+    }
+
+    #[test]
+    fn base_branch_is_no_task() {
+        let fixture = fixture("base", true);
+        let task = Task::new(&fixture.task.root, &TaskConfig::default(), "main").unwrap();
+        let result = land(&task, &fixture.dir, |_| panic!("looked up the PR"));
+        assert!(result.is_err());
+        assert!(fixture.branches().1.contains("refs/heads/main"));
+    }
+
+    #[test]
+    fn kit_output_directory_stays() {
+        let fixture = fixture("kit-output", true);
+        let root = &fixture.task.root;
+        fs::create_dir_all(root.join("runtime/kit")).unwrap();
+        fs::write(root.join("runtime/kit/shot.png"), "x").unwrap();
+        // "Kit": macOS ignores case, so runtime/Kit/ is runtime/kit/ there.
+        let task = Task { root: root.clone(), name: "Kit".into(), branch: "t1".into() };
+        let steps = fixture.land_as(&task, true).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["deleted", "deleted", "deleted", "skipped"]);
+        assert!(root.join("runtime/kit/shot.png").exists());
     }
 
     #[test]
