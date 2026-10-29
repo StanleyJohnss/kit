@@ -659,6 +659,77 @@ $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --she
 /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
 ```
 
+The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
+ffprobe (exit 3 without them). A missing file and one ffprobe cannot read as a video exit
+with 2. They pass the file to ffmpeg as `file:PATH`, so a name that starts with `-` or holds a
+colon stays a file name. The video's size is the picture's after the stream's rotation, as
+ffmpeg decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's,
+up to the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C,
+SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its temporary file and exits with
+128 plus the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays
+ignored, and the encode goes on.
+
+**`kit film look MP4 --at T1,T2… | --every S [--crop X,Y,W,H] [--zoom F] [--sheet] [--out DIR]`**
+saves the frames at those times as `look-T.png` in `film/NAME/` of kit's output directory, NAME
+being the file name without `.mp4`, or in `--out DIR`. Each frame comes from its own
+`ffmpeg -ss T -i MP4 -frames:v 1` through a pipe, without a glob or `-vsync`; a time inside
+the last frame's span gives that frame. `--crop` cuts a
+box in the video's pixels, `--zoom` then scales by the factor with `kit img zoom`'s filters,
+and `--sheet` lays the frames out on `look-sheet.png` like `stills --sheet`. Times follow the
+rules of `stills`; a time at or past the end, a box outside the video and a frame over 16,384
+pixels a side exit with 2.
+
+```
+$ kit film look /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/look-2.00.png 960x540 97 KB
+```
+
+**`kit film probe MP4 [--sources PATH,…]`** prints what a check of a finished film needs:
+
+```
+$ kit film probe /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4 1080x1920 30 fps 3.00s h264 yuv420p 3.0 MB
+audio: aac 48000 Hz 2 ch
+loudness: -20.2 LUFS, range 20 LU, true peak -1.4 dBTP
+black: none
+frozen: none
+```
+
+- the size, frame rate, length, codec, pixel format and file size from ffprobe, and the first
+  audio stream or `none`;
+- one decoding pass of ffmpeg: `ebur128=peak=true` gives the integrated loudness, the
+  loudness range and the true peak of the audio; `blackdetect=d=0.1:pix_th=0.1` the spans of
+  black frames; `freezedetect=d=1` the spans where the picture stands still for a second or
+  more, a span still open at the end lasting to the end;
+- `--sources` names the files and directories the video is made from. kit walks them, skipping
+  hidden names, symlinked directories, dangling symlinks and the video itself, and prints `fresh` when every file
+  is older than the video, or `stale` with the count and the newest file, and then exits
+  with 1. A source that does not exist exits with 2.
+
+Black and frozen spans and the loudness are facts for the agent to judge, since a fade from
+black or a held title card is often intended, so they do not change the exit code.
+
+**`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]`** encodes
+the video for a site, the step `site-files.sh` repeats in Sundial and polyshop:
+
+```
+$ kit film web /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.mp4 1920x1080 536 KB
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.jpg 1920x1080 155 KB
+```
+
+- the profiles are 16x9 at 1920×1080 and crf 26, 9x16 at 1080×1920 and crf 24, and clip at
+  720×1280 and crf 26; `--crf` overrides the profile's;
+- the video goes through `scale=W:H:flags=lanczos`, libx264 `-preset slow -pix_fmt yuv420p
+  -movflags +faststart` and AAC 128k;
+- `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
+  through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
+- a video whose aspect ratio is not the profile's, a poster time at or past the end and an
+  `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
+- the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
+  written to a new hidden file next to it and renamed over it when ffmpeg succeeds and wrote
+  something.
+
 **`kit film sound FILM [--out F.m4a | --measure]`** takes the scene flags and `--music F |
 --no-music`, opens the scene for its cues and mixes the soundtrack alone into `film/NAME.m4a` of
 kit's output directory. `--measure` mixes it to a temporary file and prints the loudness of what
@@ -677,11 +748,8 @@ Next, in separate PRs:
 - **`--jobs N`**: several tabs drawing frames side by side with a reordering window, as
   polyshop does. polyshop starts a browser per job, because screenshots of pages in one
   browser queue behind one another; this waits for the shared browser.
-- `check --pure t,…`: the frame at time t does not change when rendered again.
-- `look MP4 --at|--every [--crop --zoom --sheet]`.
-- `probe MP4`: ffprobe, R128 loudness, black and frozen frames, freshness against the sources.
-- `web MP4 --profile 16x9|9x16|clip --poster t`: sizes 1920:1080, 1080:1920 and 720:1280, crf
-  24–28, AAC 128k, the poster through `-ss t -frames:v 1 -q:v 3`.
+- `check --pure t,…`: the frame at time t does not change when drawn again after other
+  frames, which `--jobs` relies on.
 - Music analysis (BPM, drops).
 
 The film commands share a Chromium started with the switches of `kit shot` plus
