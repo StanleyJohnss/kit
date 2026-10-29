@@ -1302,6 +1302,30 @@ in bytes:
   (with `count`, `errors` and the total output `bytes`), `calls`, `total` and `rest`.
 
 ```
+$ kit sessions cmds --match '^tea api' --since 10d --limit 3
+day          count  errors  project
+2026-10-29      34    8.8%  acme-dashboard
+2026-10-29      14   21.4%  box
+2026-10-29      11    0.0%  toolkit
+2026-10-29 16:25 toolkit a5a71fe7: tea api --login selfhost --repo owner/toolkit repos/owner/toolkit/pulls/37
+2026-10-29 16:12 toolkit a5a71fe7: tea api --login selfhost repos/owner/vaultly/pulls/4
+2026-10-29 16:09 toolkit a5a71fe7: tea api -i --login selfhost --repo owner/toolkit repos/{owner}/{repo}/pulls/999999
+408 commands in 289 calls, 732 files; 18 more rows, raise --limit
+```
+
+**`sessions cmds --match REGEX`** counts only the commands the regular expression finds (Rust
+`regex` syntax, case-sensitive; an invalid one exits 2), per UTC day and project:
+
+- It runs on the commands counted above, each one's words joined by single spaces with the
+  quotes gone, the wrappers and the program's folder kept: `'^tea api'` misses `env X=1 tea
+  api`, and `(^|/)kit shot` finds `target/debug/kit shot`.
+- Rows go newest day first, then by count. A call's error counts for every command it found.
+- After the rows come three examples: the newest three different commands, ~160 characters
+  around the match, with the time, the project and the session as in `grep`.
+- `--json` prints `days` (`day`, `project`, `count`, `errors`), `examples` (`time`, `project`,
+  the full `session`, `command`), `calls`, `total` and `rest`.
+
+```
 $ kit sessions scripts --since 7d --limit 3
  files   runs  name  newest
     74     74  edit  /Users/me/.claude-2/jobs/3a7c91e5/tmp/toolkit-kit-shot-serve/edit.py
@@ -1333,9 +1357,6 @@ agents wrote, the second half of the adoption check:
 
 `cmds` and `scripts` parse every line. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.
-
-Next: `sessions cmds --match REGEX`, which prints the matching commands per day and project,
-and three examples.
 
 The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
 `~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders (`subagents/`) included and a file or
