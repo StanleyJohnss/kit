@@ -386,7 +386,8 @@ The actions:
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.
 - `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view
-  and neither covered by another element nor off the screen, as Playwright's click waits.
+  and neither covered by another element nor off the screen, as Playwright's click waits; a
+  link that wraps onto two lines gets the middle of its first line.
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
   ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way.
 - `fill = "CSS"` with `text = "..."` focuses the field, selects what it holds and types the

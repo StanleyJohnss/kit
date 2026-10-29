@@ -1257,7 +1257,10 @@ const CLICK: &str = "if (!shown(element)) return null;
 /// input events take and a zoomed-out mobile page moves, or null with `why`.
 const POINT: &str = "  const point = () => {
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    const box = element.getBoundingClientRect();
+    // The first box with an area, as Playwright clicks the first quad: the middle of the
+    // bounding box of a link that wraps can fall between its lines.
+    const boxes = [...element.getClientRects()].filter((box) => box.width > 0 && box.height > 0);
+    const box = boxes[0] ?? element.getBoundingClientRect();
     const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
     const view = visualViewport;
     const [left, top] = [x - view.offsetLeft, y - view.offsetTop];
