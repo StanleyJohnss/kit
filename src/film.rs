@@ -4,6 +4,8 @@
 //! `film.json` next to it sets the size, the length and the frame rate and reaches the scene
 //! as `window.FILM`.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -18,9 +20,10 @@ use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, Viewport,
 };
 use serde_json::{Map, Value};
+use tokio::sync::{Notify, mpsc};
 
 use crate::Ctx;
-use crate::browser::{self, View};
+use crate::browser::{self, Browser, View};
 use crate::img::{self, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, short, size, usage};
 use crate::page::{self, Load, Stop, evaluate};
@@ -37,6 +40,8 @@ pub enum Command {
     Render(RenderArgs),
     /// Save frames at chosen times as PNG, optionally on one labelled sheet.
     Stills(StillsArgs),
+    /// Check that the scene draws each chosen frame the same after drawing other frames.
+    Check(CheckArgs),
     /// Save frames of an MP4 at chosen times as PNG, cropped, zoomed or on one sheet.
     Look(video::LookArgs),
     /// Report an MP4's streams, loudness, black and frozen spans and freshness.
@@ -79,6 +84,10 @@ pub struct RenderArgs {
     /// x264 quality from 0 to 51, lower is better.
     #[arg(long, default_value_t = 18, value_parser = clap::value_parser!(u8).range(0..=51))]
     crf: u8,
+    /// Tabs drawing frames side by side, each taking a browser slot, at most the machine's
+    /// slots. The scene must draw a frame the same whatever it drew before: see `film check`.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
+    jobs: u16,
     #[command(flatten)]
     music: MusicArgs,
 }
@@ -120,6 +129,20 @@ pub struct StillsArgs {
     out: Option<PathBuf>,
 }
 
+#[derive(clap::Args)]
+pub struct CheckArgs {
+    #[command(flatten)]
+    scene: SceneArgs,
+    /// Times in seconds, comma-separated: the frame at each is drawn, then other frames, then
+    /// it again, and the two drawings must match.
+    #[arg(long, value_delimiter = ',', required = true)]
+    pure: Vec<f64>,
+    /// The directory for both drawings of a frame that changed [default: kit's output
+    /// directory, film/NAME].
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
 /// The most stills one call takes.
 const MAX_STILLS: usize = 200;
 
@@ -130,6 +153,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Render(args) => render(ctx, args),
         Command::Stills(args) => stills(ctx, args),
+        Command::Check(args) => check(ctx, args),
         Command::Look(args) => video::look(ctx, args),
         Command::Probe(args) => video::probe(ctx, args),
         Command::Web(args) => video::web(ctx, args),
@@ -221,7 +245,36 @@ impl Scene {
     /// Opens the scene, waits for its assets and runs `work` with the page and the box of
     /// `#stage`. The browser and its slot are kit's for the whole run.
     fn open<T>(&self, work: impl AsyncFn(&Page, Viewport) -> Result<T, Stop>) -> Result<Visit<T>> {
+        self.open_tabs(1, async |_, _, page, stage| work(page, stage).await)
+    }
+
+    /// `open` with `jobs` browser slots, at most the machine's, for `work` to open that many
+    /// tabs of the scene in all with `visit`. `work` also gets the browser and the tab count.
+    fn open_tabs<T>(
+        &self,
+        jobs: usize,
+        work: impl AsyncFn(&Browser, usize, &Page, Viewport) -> Result<T, Stop>,
+    ) -> Result<Visit<T>> {
         let chromium = tools::chromium().map_err(missing)?;
+        let (jobs, _slots) = slot::browsers(jobs, self.timeout)?;
+        // The project renderers pass it too: scenes read their sibling files with XHR and fetch.
+        let switches = ["allow-file-access-from-files"];
+        browser::run(&chromium.path, self.timeout, &switches, async |browser| {
+            let visit =
+                self.visit(browser, async |page, stage| work(browser, jobs, page, stage).await);
+            let visit = visit.await?;
+            let mut warnings = visit.warnings;
+            warnings.extend(visit.errors);
+            Ok(Visit { value: visit.value, warnings })
+        })?
+    }
+
+    /// Opens the scene in a new tab, waits for its assets and runs `work` there.
+    async fn visit<T>(
+        &self,
+        browser: &Browser,
+        work: impl AsyncFn(&Page, Viewport) -> Result<T, Stop>,
+    ) -> Result<page::Visit<T>> {
         let film = serde_json::to_string(&self.film)?;
         let load = Load {
             url: self.url.clone(),
@@ -231,19 +284,11 @@ impl Scene {
             init_scripts: vec![format!("window.FILM = {film};")],
         };
         let view = View::new(self.width, self.height, Some(self.scale), false, false);
-        let _slot = slot::browser(self.timeout)?;
-        // The project renderers pass it too: scenes read their sibling files with XHR and fetch.
-        let switches = ["allow-file-access-from-files"];
-        browser::run(&chromium.path, self.timeout, &switches, async |browser| {
-            let visit = page::visit(browser, &load, view, async |page| {
-                let [x, y, width, height]: [f64; 4] = evaluate(page, READY.into()).await?;
-                work(page, enclosing(x, y, width, height)).await
-            })
-            .await?;
-            let mut warnings = visit.warnings;
-            warnings.extend(visit.errors);
-            Ok(Visit { value: visit.value, warnings })
-        })?
+        page::visit(browser, &load, view, async |page| {
+            let [x, y, width, height]: [f64; 4] = evaluate(page, READY.into()).await?;
+            work(page, enclosing(x, y, width, height)).await
+        })
+        .await
     }
 }
 
@@ -347,8 +392,8 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     };
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let total = (scene.duration * f64::from(scene.fps)).round().max(1.0) as usize;
-    let started = Instant::now();
-    let visit = scene.open(async |page, stage| {
+    let jobs = usize::from(args.jobs).min(total);
+    let visit = scene.open_tabs(jobs, async |browser, jobs, page, stage| {
         // The video and the size kit reports are the film's, so the frames must be its size.
         if (stage.width, stage.height) != (f64::from(scene.width), f64::from(scene.height)) {
             return Err(Stop::Failed(usage(format!(
@@ -369,19 +414,14 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             Some(audio)
         };
         let mut encoder = Encoder::start(&ffmpeg, &scene, args.crf, &out)?;
-        for index in 0..total {
-            let t = index as f64 / f64::from(scene.fps);
-            encoder.write(&frame(page, &stage, t, CaptureScreenshotFormat::Jpeg).await?)?;
-            if (index + 1) % PROGRESS == 0 {
-                let seconds = started.elapsed().as_secs();
-                eprintln!("kit: frame {}/{total}, {seconds}s", index + 1);
-            }
-        }
-        Ok((encoder, audio))
+        let tabs = Tabs { scene: &scene, browser, jobs, total };
+        let warnings = tabs.draw(page, &stage, &mut encoder).await?;
+        Ok((encoder, audio, warnings))
     })?;
-    let bytes = match visit.value {
-        (encoder, None) => encoder.finish(&out)?,
-        (encoder, Some(audio)) => {
+    let (encoder, audio, tab_warnings) = visit.value;
+    let bytes = match audio {
+        None => encoder.finish(&out)?,
+        Some(audio) => {
             // The video goes to one temporary file, the video with the soundtrack to another.
             let (video, film) = (Temp::new(dir)?, Temp::new(dir)?);
             encoder.finish(&video.0)?;
@@ -392,9 +432,114 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     let (width, height) = (scene.width, scene.height);
     let mut warnings = mix.warnings;
     warnings.extend(visit.warnings);
+    warnings.extend(tab_warnings);
+    // Every tab reports the same broken asset or page error.
+    let mut seen = HashSet::new();
+    warnings.retain(|warning| seen.insert(warning.clone()));
     let file = FileResult { path: out, width, height, bytes, warnings };
     print_files(ctx.json, &[file])
 }
+
+/// Frames a tab may draw past the one the encoder takes next, so that finished frames do not
+/// pile up in memory behind a slow tab.
+const AHEAD: usize = 48;
+
+/// The film's frames drawn in `jobs` tabs of the scene at once.
+struct Tabs<'a> {
+    scene: &'a Scene,
+    browser: &'a Browser,
+    jobs: usize,
+    total: usize,
+}
+
+impl Tabs<'_> {
+    /// Draws every frame in `page` and `jobs - 1` more tabs and writes them to `encoder` in
+    /// order. Gives the warnings and page errors of the other tabs.
+    async fn draw(
+        &self,
+        page: &Page,
+        stage: &Viewport,
+        encoder: &mut Encoder,
+    ) -> Result<Vec<String>, Stop> {
+        let (total, fps, started) = (self.total, f64::from(self.scene.fps), Instant::now());
+        // The next frame no tab has taken, and frames a tab took and failed to draw.
+        let (next, dropped) = (Cell::new(0), RefCell::new(Vec::new()));
+        let (written, moved) = (Cell::new(0), Notify::new());
+        let (sender, mut receiver) = mpsc::unbounded_channel::<(usize, Vec<u8>)>();
+        let tab = async |page: &Page, stage: &Viewport, sender: &Sender| -> Result<(), Stop> {
+            loop {
+                let index = match dropped.borrow_mut().pop() {
+                    Some(index) => index,
+                    None if next.get() == total => return Ok(()),
+                    None => next.replace(next.get() + 1),
+                };
+                while index >= written.get() + AHEAD {
+                    moved.notified().await;
+                }
+                match frame(page, stage, index as f64 / fps, CaptureScreenshotFormat::Jpeg).await {
+                    Ok(jpeg) => drop(sender.send((index, jpeg))),
+                    Err(stop) => {
+                        // A tab that starts over after a reload draws it again.
+                        dropped.borrow_mut().push(index);
+                        return Err(stop);
+                    }
+                }
+            }
+        };
+        let warnings = RefCell::new(Vec::new());
+        let (tab, warnings_ref) = (&tab, &warnings);
+        let others: Vec<_> = (1..self.jobs)
+            .map(|_| {
+                let sender = sender.clone();
+                async move {
+                    let visit = self.scene.visit(self.browser, async |other, box_| {
+                        if box_ != *stage {
+                            let message = format!("#stage moved to {box_:?} in another tab");
+                            return Err(Stop::Failed(anyhow!(message)));
+                        }
+                        tab(other, stage, &sender).await
+                    });
+                    let visit = visit.await.map_err(Stop::Failed)?;
+                    warnings_ref
+                        .borrow_mut()
+                        .extend(visit.warnings.into_iter().chain(visit.errors));
+                    Ok::<_, Stop>(())
+                }
+            })
+            .collect();
+        let first = async {
+            let sender = sender;
+            tab(page, stage, &sender).await
+        };
+        let write = async {
+            let mut waiting = BTreeMap::new();
+            for index in 0..total {
+                let jpeg = loop {
+                    if let Some(jpeg) = waiting.remove(&index) {
+                        break jpeg;
+                    }
+                    let Some((drawn, jpeg)) = receiver.recv().await else {
+                        let message = format!("the tabs stopped before frame {index}");
+                        return Err(Stop::Failed(anyhow!(message)));
+                    };
+                    waiting.insert(drawn, jpeg);
+                };
+                encoder.write(&jpeg)?;
+                written.set(index + 1);
+                moved.notify_waiters();
+                if (index + 1) % PROGRESS == 0 {
+                    let seconds = started.elapsed().as_secs();
+                    eprintln!("kit: frame {}/{total}, {seconds}s", index + 1);
+                }
+            }
+            Ok(())
+        };
+        futures::try_join!(write, first, futures::future::try_join_all(others))?;
+        Ok(warnings.into_inner())
+    }
+}
+
+type Sender = mpsc::UnboundedSender<(usize, Vec<u8>)>;
 
 /// ffmpeg encoding the JPEG frames piped to it into a temporary file next to the MP4. Dropped
 /// before `finish`, it kills ffmpeg and removes the file, so a failed render leaves the old MP4.
@@ -525,6 +670,107 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
         files.push(img::draw_sheet(ctx, sheet)?);
     }
     print_files(ctx.json, &files)
+}
+
+/// The frames drawn between the two drawings of each time `check --pure` names: this many,
+/// spread over the film.
+const BETWEEN: usize = 10;
+
+fn check(ctx: &Ctx, args: CheckArgs) -> Result<()> {
+    let scene = Scene::load(&args.scene, None)?;
+    if args.pure.len() > MAX_STILLS || args.pure.iter().any(|t| !(t.is_finite() && *t >= 0.0)) {
+        return Err(usage(format!("--pure takes up to {MAX_STILLS} times of 0 seconds or more")));
+    }
+    let (times, stamps) = moments(args.pure, None, scene.duration)?;
+    let dir = match args.out {
+        Some(dir) => dir,
+        None => default_out(ctx.project.as_ref(), "film")?.join(&scene.name),
+    };
+    let between: Vec<f64> =
+        (0..BETWEEN).map(|index| scene.duration * index as f64 / BETWEEN as f64).collect();
+    let png = CaptureScreenshotFormat::Png;
+    // The times in order, frames over the whole film, then the times again backwards, so each
+    // is drawn again after all the others.
+    let visit = scene.open(async |page, stage| {
+        let mut first = Vec::new();
+        for &t in &times {
+            first.push(frame(page, &stage, t, png.clone()).await?);
+        }
+        for &t in &between {
+            frame(page, &stage, t, CaptureScreenshotFormat::Jpeg).await?;
+        }
+        let mut again = Vec::new();
+        for &t in times.iter().rev() {
+            again.push(frame(page, &stage, t, png.clone()).await?);
+        }
+        again.reverse();
+        Ok((first, again))
+    })?;
+    let (first, again) = visit.value;
+    let mut results = Vec::new();
+    for ((&t, stamp), (a, b)) in times.iter().zip(&stamps).zip(first.iter().zip(&again)) {
+        let (differing, area) = if a == b { (0, None) } else { changed(a, b)? };
+        let paths = match differing {
+            0 => None,
+            _ => {
+                let (a_path, b_path) = (
+                    dir.join(format!("pure-{stamp}-first.png")),
+                    dir.join(format!("pure-{stamp}-again.png")),
+                );
+                img::write_file(&a_path, |mut file| Ok(file.write_all(a)?))?;
+                img::write_file(&b_path, |mut file| Ok(file.write_all(b)?))?;
+                Some([a_path, b_path])
+            }
+        };
+        results.push((t, stamp, differing, area, paths));
+    }
+    let impure = results.iter().filter(|result| result.2 > 0).count();
+    if ctx.json {
+        let frames: Vec<Value> = results
+            .iter()
+            .map(|(t, _, differing, area, paths)| {
+                serde_json::json!({ "t": t, "pure": *differing == 0, "differing": differing,
+                    "box": area, "drawings": paths })
+            })
+            .collect();
+        print_json(&serde_json::json!({ "frames": frames, "warnings": visit.warnings }))?;
+    } else {
+        for (index, (_, stamp, differing, area, paths)) in results.iter().enumerate() {
+            let line = match (area, paths) {
+                (Some([x, y, w, h]), Some([a, b])) => format!(
+                    "{stamp}s: {differing} pixels changed, box {x},{y} {w}x{h}: {} {}",
+                    a.display(),
+                    b.display()
+                ),
+                _ => format!("{stamp}s: pure"),
+            };
+            print_line(line, if index == 0 { &visit.warnings } else { &[] })?;
+        }
+    }
+    match impure {
+        0 => Ok(()),
+        _ => bail!("{impure} of {} frames changed when drawn again", results.len()),
+    }
+}
+
+/// The pixels that differ between two PNG frames of one size, and the box around them.
+fn changed(a: &[u8], b: &[u8]) -> Result<(u64, Option<[u32; 4]>)> {
+    let decode = |png: &[u8]| {
+        image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .context("reading a frame")
+            .map(|image| image.into_rgba8())
+    };
+    let (a, b) = (decode(a)?, decode(b)?);
+    let mut differing = 0;
+    let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+    for ((x, y, pa), pb) in a.enumerate_pixels().zip(b.pixels()) {
+        if pa != pb {
+            differing += 1;
+            (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x), bottom.max(y));
+        }
+    }
+    let area = (differing > 0).then(|| [left, top, right - left + 1, bottom - top + 1]);
+    Ok((differing, area))
 }
 
 /// The times `--at` lists, or one every `every` seconds from 0 to `duration`, each with the
