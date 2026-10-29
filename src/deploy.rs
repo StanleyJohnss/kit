@@ -27,7 +27,7 @@ use crate::{process, tools, wait};
 
 const SCRIPT: &str = include_str!("deploy.sh");
 const KEEP: usize = 5;
-/// How long kit waits for the host past `--timeout`, when `timeout` on the host stops `after`.
+/// How long kit waits for the host past `--timeout`, when the host stops `after` with `setsid`.
 const AFTER_GRACE: Duration = Duration::from_secs(5);
 /// The bound of a call to the host other than the upload and the state's polls.
 const CALL: Duration = Duration::from_secs(60);
@@ -1532,6 +1532,38 @@ exit "$code"
         let done = format!("done rolled-back {}\n", first.release);
         assert!(bench.state().starts_with("switched ") && bench.state().ends_with(&done));
         assert!(!bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn slow_after_is_stopped_with_its_children() {
+        let bench = Bench::new("slow");
+        let first = bench.deploy(&bench.target(None), "1");
+        // Version 2's `after` outlives --timeout, and so does a child of it that ignores SIGTERM.
+        let child = bench.dir.join("child");
+        let after = format!(
+            "cat version > ../../after; [ \"$(cat version)\" = 1 ] || \
+             {{ sh -c 'trap \"\" TERM; echo $$ > {}; exec sleep 30' & sleep 30; }}",
+            child.display()
+        );
+        let failed = bench.deploy(&Target { after, ..bench.target(None) }, "2");
+        assert!(failed.failure.as_deref().unwrap().contains("after did not finish in 1s"));
+        assert!(failed.settled && failed.rolled_back);
+        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
+        assert_eq!(bench.releases(), vec![first.release]);
+        // The child died with `after`'s group; whoever adopted it reaps it in a moment.
+        let pid: i32 = fs::read_to_string(&child).unwrap().trim().parse().unwrap();
+        // SAFETY: kill has no memory effects.
+        let alive = || unsafe { libc::kill(pid, 0) } == 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if alive() {
+            // SAFETY: as above.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("a child of after outlived the switch back");
+        }
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 

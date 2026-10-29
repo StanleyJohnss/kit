@@ -33,30 +33,37 @@ switch() {
     fi
 }
 
-# Runs `after` ($2) in the live release, in a subshell of its own; `timeout`, where the host
-# has it, stops it after $1 seconds, and it then exits 124.
+# Runs `after` ($2) in the live release, in a subshell of its own. Where the host has `setsid`,
+# `after` runs in a process group of its own: once it runs past $1 seconds, the whole group
+# gets SIGTERM, and SIGKILL 3 seconds later, and `after` exits 124. What `after` leaves running
+# when it ends in time, such as a server it started, stays.
 after() (
     if [ -z "$2" ]; then exit 0; fi
     echo "== kit deploy after $(live)"
     cd "$base/current" || exit 1
-    start=$(date +%s)
-    code=0
-    limit=$1
-    if timeout --version >/dev/null 2>&1; then
-        # GNU's: SIGTERM to the command's process group, SIGKILL 3 seconds later.
-        timeout -k 3 "$1" sh -c "$2" || code=$?
-    elif command -v timeout >/dev/null 2>&1; then
-        # BusyBox's: SIGTERM to `sh -c` alone, which leaves its 143 rather than 124.
-        timeout "$1" sh -c "$2" || code=$?
-    else
-        limit=
-        sh -c "$2" || code=$?
+    if ! command -v setsid >/dev/null 2>&1; then
+        sh -c "$2"
+        exit
     fi
-    case $code in 124 | 137 | 143)
-        if [ -n "$limit" ] && [ $(($(date +%s) - start)) -ge "$limit" ]; then exit 124; fi
-        ;;
-    esac
-    exit "$code"
+    # A background job is no group leader, so setsid makes its pid the id of a new group.
+    setsid sh -c "$2" &
+    pid=$!
+    # A second more, as `date +%s` counts whole seconds.
+    end=$(($(date +%s) + $1 + 1))
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$end" ]; then
+            kill -TERM "-$pid" 2>/dev/null
+            end=$(($(date +%s) + 3))
+            while kill -0 "-$pid" 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do
+                sleep 0.2 2>/dev/null || sleep 1
+            done
+            kill -KILL "-$pid" 2>/dev/null
+            wait "$pid"
+            exit 124
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    wait "$pid"
 )
 
 # Removes release $1, out of the list first, so a delete that fails partway leaves no half
