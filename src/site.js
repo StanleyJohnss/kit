@@ -1,7 +1,8 @@
 // kit site check's checks of the page as it is now, a function of the forbidden words. It
-// returns the response status (0 when the browser does not know it, as for file://) and one
-// line per problem. The text checks read visible text only: hidden and screen-reader text,
-// [role=img] mockups, [inert] and aria-hidden boxes are left out.
+// returns the response status (0 when the browser does not know it, as for file://), the URL
+// the page ended at after redirects, without its fragment, and one line per problem. The text
+// checks read visible text only: hidden and screen-reader text, [role=img] mockups, [inert] and
+// aria-hidden boxes are left out.
 (({ forbidden }) => {
   const status = performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0;
   const problems = [];
@@ -75,7 +76,9 @@
   const links = 'header a[href], nav a[href], [role=banner] a[href], [role=navigation] a[href]';
   const checked = new Set();
   for (const link of document.querySelectorAll(links)) {
-    const [page, hash] = link.href.split('#');
+    // An SVG link's href is an SVGAnimatedString, so the attribute is resolved by hand.
+    const href = URL.parse(link.getAttribute('href'), document.baseURI)?.href ?? '';
+    const [page, hash] = href.split('#');
     if (page !== here || !hash || checked.has(hash) || link.closest('[role=img]')) continue;
     checked.add(hash);
     let id = hash;
@@ -87,5 +90,5 @@
     }
     problems.push(`anchor: ${name(link)} ${quoted(line(link.textContent))} -> #${hash}: no such element`);
   }
-  return { status, problems };
+  return { status, url: here, problems };
 })

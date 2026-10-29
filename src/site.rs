@@ -56,6 +56,8 @@ pub struct SiteConfig {
 struct Checked {
     /// 0 when the browser does not know it.
     status: u16,
+    /// Where the page ended up after redirects, without the fragment.
+    url: String,
     problems: Vec<String>,
 }
 
@@ -115,11 +117,13 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
                         report.problems.push(format!("status {}", checked.status));
                     }
                 }
-                // A page that is missing or failing logs its own load as a console error too.
-                let own = format!("({url})");
+                // A page that is missing or failing logs its own load as a console error too,
+                // with the URL it ended up at after redirects.
+                let own = [format!("({url})"), format!("({})", checked.url)];
                 let failed = report.status.is_some_and(|status| status != 200);
-                let errors =
-                    visit.errors.into_iter().filter(|error| !failed || !error.ends_with(&own));
+                let errors = visit.errors.into_iter().filter(|error| {
+                    !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
+                });
                 let found = overflow.map(|line| format!("{width} {line}"));
                 for problem in errors.chain(checked.problems).chain(found) {
                     once(&mut report.problems, problem);
@@ -170,6 +174,10 @@ fn pages(base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Url>> {
     for path in SITEMAPS {
         let sitemap = base.join(path)?;
         let Some(xml) = fetch(&sitemap)? else { continue };
+        // A site that answers every path with its HTML page has no sitemap there.
+        if !xml.contains("<urlset") && !xml.contains("<sitemapindex") {
+            continue;
+        }
         let mut found = locs(&xml);
         // An index lists sitemaps, which list the pages.
         if xml.contains("<sitemapindex") {
