@@ -72,14 +72,21 @@ pub fn check(
     let expiry = certificates.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for (host, (expires, date)) in expiry.iter() {
         let days = expires.saturating_sub(now) / 86_400;
-        let on_host = format!("https://{host}/");
-        let report = reports.iter_mut().find(|report| report.url.starts_with(&on_host));
+        let report = reports.iter_mut().find(|report| on_host(&report.url, host));
         if let Some(report) = report.filter(|_| days < EXPIRING_DAYS) {
             let warning = format!("certificate for {host} expires on {date}, in {days} days");
             report.warnings.push(warning);
         }
     }
     Ok(reports)
+}
+
+/// Whether URL is https:// on HOST, the TLS server name: whatever the port, and with an IPv6
+/// literal's brackets.
+fn on_host(url: &str, host: &str) -> bool {
+    let Ok(url) = Url::parse(url) else { return false };
+    let name = url.host_str().unwrap_or_default();
+    url.scheme() == "https" && name.trim_start_matches('[').trim_end_matches(']') == host
 }
 
 fn reports(live: &Live, site: &Url, listed: &[String], indexable: bool) -> Result<Vec<Report>> {
