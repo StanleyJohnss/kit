@@ -39,10 +39,10 @@ pub struct Args {
     #[arg(long, value_name = "CSS")]
     selector: Option<String>,
     /// The viewport width of an HTML template, or the width an SVG is drawn at.
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     width: Option<u32>,
     /// The viewport height of an HTML template.
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     height: Option<u32>,
     /// Device pixel ratio.
     #[arg(long)]
@@ -196,7 +196,22 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         (Some(Preset::Icons), true) if named.is_some() => {
             return Err(usage("--preset icons writes several files: --out takes a directory"));
         }
-        (Some(Preset::Icons), true) => icons(template, &args.params, format)?,
+        (Some(Preset::Icons), true) => {
+            let dark = args.params.iter().any(|param| param.dark);
+            if args.width.is_some()
+                || args.height.is_some()
+                || args.dpr.is_some()
+                || !args.scheme.is_empty()
+                || args.selector.is_some()
+                || dark
+            {
+                return Err(usage(
+                    "--preset icons has fixed sizes and one version: --width, --height, --dpr, \
+                     --scheme, --selector and --param dark:K=V do not apply",
+                ));
+            }
+            icons(template, &args.params, format)?
+        }
         (_, true) => {
             if !args.scheme.is_empty() || args.selector.is_some() || args.height.is_some() {
                 return Err(usage(
@@ -214,13 +229,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut files = Vec::new();
     let paths = output_paths(ctx, template, args.out.as_deref(), named.is_some(), &drawn, format)?;
     let mut over = Vec::new();
+    // The files written before a failed save are on disk, so they are listed too.
+    let mut failure = None;
     for (drawn, path) in drawn.into_iter().zip(paths) {
-        let mut file = img::save(&drawn.image, &path, format)?;
+        let mut file = match img::save(&drawn.image, &path, format) {
+            Ok(file) => file,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        };
         file.warnings = drawn.warnings;
         if args.preset == Some(Preset::Og) && (file.width, file.height) != (1200, 630) {
             file.warnings.push("a link preview is 1200x630".into());
         }
-        if max_kb > 0 && file.bytes > max_kb * 1024 {
+        if max_kb > 0 && file.bytes > max_kb.saturating_mul(1024) {
             file.warnings.push(format!("over {max_kb} KB"));
             over.push(path.display().to_string());
         }
@@ -242,6 +265,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 None => println!("{}", file_line(&rendered.file)),
             }
         }
+    }
+    if let Some(error) = failure {
+        return Err(error);
     }
     if !over.is_empty() {
         return Err(anyhow!("over {max_kb} KB: {}", over.join(", ")));
@@ -274,9 +300,10 @@ fn fill_svg(source: &str, values: &[(String, String)]) -> Result<String> {
             None if !name.is_empty() && name.chars().all(word) => {
                 return Err(usage(format!("the template needs --param {name}=VALUE")));
             }
+            // Not a placeholder: one brace on, so the `{{K}}` in `{{{K}}}` is still found.
             None => {
-                filled.push_str("{{");
-                rest = &rest[2..];
+                filled.push('{');
+                rest = &rest[1..];
             }
         }
     }
@@ -332,21 +359,24 @@ fn draw_svg(
 }
 
 /// The icon files from a square SVG. iOS fills the transparent pixels of a home-screen icon
-/// with black, so the 180 px one warns about them.
+/// with black, so the 180 px one warns about them unless JPEG puts them on white.
 fn icons(path: &Path, params: &[Param], format: Format) -> Result<Vec<Drawn>> {
     let source = read_svg(path)?;
     let filled = fill_svg(&source, &values(params, false))?;
-    let mut drawn = Vec::new();
+    let opaque = matches!(format, Format::Jpeg(_));
+    let mut drawn: Vec<Drawn> = Vec::new();
     for &(name, side) in ICONS {
         let mut warnings = Vec::new();
+        let first = drawn.is_empty();
         let image = img::draw_svg(path, filled.as_bytes(), |width, height| {
-            if (width - height).abs() > 0.01 {
+            if first && (width - height).abs() > 0.01 {
                 warnings.push(format!("the SVG is {width}x{height}, stretched to a square"));
             }
             img::check_size(side, side, format)?;
             Ok((side, side))
         })?;
-        if name == "apple-touch-icon" && image.pixels().any(|pixel| pixel[3] < u8::MAX) {
+        let transparent = || image.pixels().any(|pixel| pixel[3] < u8::MAX);
+        if name == "apple-touch-icon" && !opaque && transparent() {
             warnings.push("transparent pixels, which iOS shows black".into());
         }
         let image = DynamicImage::ImageRgba8(image);
@@ -361,8 +391,22 @@ fn capture_html(ctx: &Ctx, args: &Args, preset: &Defaults, dpr: f64) -> Result<V
     let (width, height) =
         (args.width.unwrap_or(preset.width), args.height.unwrap_or(preset.height));
     browser::check_sizes(&[width], height)?;
-    let schemes =
-        if args.scheme.is_empty() { preset.schemes.to_vec() } else { args.scheme.clone() };
+    // A `dark:` parameter adds the dark version, as it does for an SVG.
+    let dark = args.params.iter().any(|param| param.dark);
+    let wanted = match args.scheme.is_empty() {
+        true if dark => vec![preset.schemes[0], Scheme::Dark],
+        true => preset.schemes.to_vec(),
+        false => args.scheme.clone(),
+    };
+    let mut schemes = Vec::new();
+    for scheme in wanted {
+        if !schemes.contains(&scheme) {
+            schemes.push(scheme);
+        }
+    }
+    if dark && !schemes.contains(&Scheme::Dark) {
+        return Err(usage("--param dark:K=V needs the dark scheme: add dark to --scheme"));
+    }
     let selector = args.selector.as_deref().or(preset.selector);
     let file = absolute(&std::env::current_dir()?.join(&args.template));
     let timeout = Duration::from_secs(args.timeout);
@@ -393,10 +437,11 @@ fn capture_html(ctx: &Ctx, args: &Args, preset: &Defaults, dpr: f64) -> Result<V
             // The visit's own deadline: window.ready gets what the load leaves of it.
             let deadline = Instant::now() + timeout;
             let visit = page::visit(browser, &load, view, async |page| {
-                capture(page, selector, view, deadline, timeout).await
+                capture(page, selector, view, deadline).await
             });
             let visit = visit.await.with_context(|| if dark { "dark" } else { "light" })?;
-            let ((bytes, css), mut warnings) = (visit.value, visit.warnings);
+            let ((bytes, css, late), mut warnings) = (visit.value, visit.warnings);
+            warnings.extend(late);
             warnings.extend(visit.errors);
             let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
                 .context("decoding the screenshot")?;
@@ -409,27 +454,34 @@ fn capture_html(ctx: &Ctx, args: &Args, preset: &Defaults, dpr: f64) -> Result<V
     drawn
 }
 
-/// Waits for `window.ready` (a promise, or a function that returns one) and fonts, then takes
-/// the element or the viewport as PNG, transparent where the template paints no background, as
-/// an SVG is. Returns the bytes and the size in CSS pixels.
+/// Waits for `window.ready` (a promise, or a function that returns one) and the fonts it adds,
+/// then takes the element or the viewport as PNG, transparent where the template paints no
+/// background, as an SVG is. Returns the bytes, the size in CSS pixels and the warnings.
 async fn capture(
     page: &Page,
     selector: Option<&str>,
     view: View,
     deadline: Instant,
-    timeout: Duration,
-) -> Result<(Vec<u8>, (u32, u32)), Stop> {
+) -> Result<(Vec<u8>, (u32, u32), Vec<String>), Stop> {
     // A page that never goes idle has used the timeout up; window.ready still gets 5 s, as
     // fonts do.
-    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
+    let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
+    let wait = left();
     let ready = evaluate::<bool>(page, READY.into());
-    match tokio::time::timeout(left, ready).await {
+    match tokio::time::timeout(wait, ready).await {
         Ok(ready) => ready?,
         Err(_) => {
-            let seconds = timeout.as_secs();
-            return Err(Stop::Failed(anyhow!("window.ready did not settle in {seconds}s")));
+            let seconds = wait.as_secs_f64();
+            return Err(Stop::Failed(anyhow!("window.ready did not settle in {seconds:.0}s")));
         }
     };
+    // As in page::visit, a font request that never ends is a warning.
+    let mut warnings = Vec::new();
+    let fonts = evaluate::<bool>(page, "document.fonts.ready.then(() => true)".into());
+    match tokio::time::timeout(left(), fonts).await {
+        Ok(loaded) => _ = loaded?,
+        Err(_) => warnings.push("fonts were still loading".into()),
+    }
     let (clip, fits) = match selector {
         Some(selector) => element_clip(page, selector, view).await?,
         None => {
@@ -450,14 +502,13 @@ async fn capture(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
-    Ok((bytes, css))
+    Ok((bytes, css, warnings))
 }
 
 const READY: &str = "(async () => {
   const ready = window.ready;
   if (typeof ready === 'function') await ready(window.KIT_PARAMS);
   else await ready;
-  await document.fonts.ready;
   return true;
 })()";
 
@@ -488,7 +539,10 @@ fn output_paths(
     }
     let stem = match stem {
         stem if !stem.is_empty() => stem,
-        _ => words(&template.file_stem().unwrap_or_default().to_string_lossy()),
+        _ => match words(&template.file_stem().unwrap_or_default().to_string_lossy()) {
+            stem if stem.is_empty() => "render".into(),
+            stem => stem,
+        },
     };
     // A named --out keeps its own extension, .jpeg or .PNG as given.
     let extension = match out.and_then(Path::extension) {
