@@ -36,7 +36,8 @@ pub struct PageConfig {
     /// CSS selectors of the elements `kit shot` hides.
     #[serde(default)]
     hide: Vec<String>,
-    /// The paths of the project's pages, for `kit site check` instead of the sitemap's.
+    /// The paths of the project's pages: `kit site check` takes them instead of the sitemap's,
+    /// and `kit shot --pages` shoots them.
     #[serde(default)]
     pub pages: Vec<String>,
 }
@@ -80,6 +81,7 @@ fn consent_script(project: &Project) -> Option<String> {
 }
 
 /// The page to open and when it is ready.
+#[derive(Clone)]
 pub struct Load {
     pub url: String,
     /// A CSS selector of an element to wait for.
