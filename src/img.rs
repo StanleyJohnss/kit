@@ -216,7 +216,7 @@ impl Format {
 }
 
 /// Parses `X,Y,W,H`.
-fn four<T: FromStr>(text: &str) -> Result<[T; 4], String> {
+pub fn four<T: FromStr>(text: &str) -> Result<[T; 4], String> {
     let wrong = || format!("{text}: use X,Y,W,H");
     let parts: Vec<T> = text
         .split(',')
