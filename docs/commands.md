@@ -1065,21 +1065,25 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   in the 2 s after, nearest the candidate, moved onto the strongest onset within 80 ms;
 - the tempo: the grid from 88 to 176 BPM, at its best phase, that collects the most onset
   strength over up to 40 s after the slam, then a least-squares line through the onset peaks
-  on its beats over up to 120 s; a whole number when within 0.03 of one. The octave is fixed,
-  so a track felt at 75 reads 150. Trap's kicks on dotted beats make the grid at 2/3 of the
-  tempo nearly as strong as the real one, so of two tempos 3:2 apart the faster wins when it
-  scores 75 % of the slower;
+  on its beats over 40 s and over up to 120 s, each kept when within 0.3 BPM of the grid, so
+  the tempo agrees with the grid of the drop and `offset`; a whole number when within 0.03 of
+  one. The octave is fixed, so a track felt at 75 reads 150. Trap's kicks on dotted beats make
+  the grid at 2/3 of the tempo nearly as strong as the real one, so of two tempos 3:2 apart the
+  faster wins when it scores 75 % of the slower;
 - the drop is the grid's beat when the slam is within 45 ms of one, and `offset` is 0.
   Otherwise the drop stays on the slam, lined up on the hits a whole number of beats after it,
   and `offset` is the time to the drums' next beat;
 - `low` and `mix` are the power of the 2 s after the drop over the 2 s before;
 - `--near T` measures the candidate nearest T instead of the strongest one, or, with none
-  within 1 s of T, the low band's rise nearest T. A T past the end exits with 2. A file under
-  8 s or a silent one is an error, and with under 5 s after the drop, or no hits in them, the
-  line says `no tempo`;
+  within 1 s of T, the low band's rise nearest T. A T past the end, a file ffmpeg cannot
+  decode, one under 8 s and a silent one exit with 2. With several files kit measures them
+  all, prints the error of each one that fails on stderr and exits with the worst code;
+- with under 5 s after the drop, or under 8 beats there with a hit (an onset peak within 30 ms
+  at least a tenth as high as the highest, and above the flicker of a steady tone), the line
+  says `no tempo`: a steady tone with one onset has one hit;
 - `--json` prints an array: `path`, `duration`, `bpm` (null for `no tempo`), `drop`, `offset`,
   `low_db`, `mix_db` (both null for a drop in the first 0.25 s, `at the start` in the line) and
-  `others`, each `{ drop, low_db, mix_db }`;
+  `others`, each `{ drop, low_db, mix_db }`. A file that fails is `{ path, error }`;
 - on the 31 tracks of polyshop's `pool.json` and `round2.json` (October 2026) every tempo
   came within 0.5 BPM of the record, and `--near` put 30 drops within 50 ms of it. The
   strongest candidate was the recorded drop in 22 tracks, and 7 more list it after `also`. A
