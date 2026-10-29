@@ -2,6 +2,7 @@
 //! projects' `scripts/shot.mjs` takes them with Playwright.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -453,12 +454,13 @@ fn write_capture(
             .context("decoding the screenshot")
     };
     let (mut capture, image) = if plan.format == sent_format(plan) {
-        std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
         let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
             .with_guessed_format()?
-            .into_dimensions()?;
+            .into_dimensions()
+            .context("reading the screenshot")?;
+        let size = img::write_file(path, |mut file| Ok(file.write_all(bytes)?))?;
         let path = path.to_path_buf();
-        (FileResult { path, width, height, bytes: bytes.len() as u64, warnings: Vec::new() }, None)
+        (FileResult { path, width, height, bytes: size, warnings: Vec::new() }, None)
     } else {
         // With --slice a JPEG capture comes as a PNG, and kit compresses it.
         let image = decode()?;

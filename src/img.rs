@@ -816,15 +816,22 @@ fn see_through(image: &DynamicImage) -> bool {
     }
 }
 
-/// Writes `image` as `format` to a new temporary file next to the result and renames it over the
-/// result, so a failed write leaves the old file, which may be the input, as it was. An existing
-/// file keeps its permissions, without set-id bits.
+/// Writes `image` as `format` to `path` through `write_file`.
 pub fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileResult> {
+    let bytes = write_file(path, |file| encode(image, file, format))?;
+    let (width, height) = image.dimensions();
+    Ok(FileResult { path: path.to_path_buf(), width, height, bytes, warnings: Vec::new() })
+}
+
+/// Writes a file through `write` to a new temporary file next to `path` and renames it over
+/// `path`, so a failed write leaves the old file, which may be the input, as it was. An existing
+/// file keeps its permissions, without set-id bits. Returns the size written.
+pub fn write_file(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<u64> {
     let target = link_target(path)?;
     let dir = parent(&target);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let (temp, file) = temp_file(&dir)?;
-    let written = encode(image, file, format).and_then(|()| {
+    let written = write(file).and_then(|()| {
         if let Ok(meta) = fs::symlink_metadata(&target)
             && meta.is_file()
         {
@@ -836,9 +843,7 @@ pub fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileRes
         let _ = fs::remove_file(&temp);
     }
     written.with_context(|| format!("writing {}", path.display()))?;
-    let bytes = fs::metadata(&target)?.len();
-    let (width, height) = image.dimensions();
-    Ok(FileResult { path: path.to_path_buf(), width, height, bytes, warnings: Vec::new() })
+    Ok(fs::metadata(&target)?.len())
 }
 
 /// Where a write to `path` goes: through the symlinks of this user, as other image tools write,

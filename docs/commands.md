@@ -75,7 +75,9 @@ Flags, with what agents used in ~480 scratch scripts:
   directory the name starts with the URL's path: `/` at 1440 is `index-1440.png`,
   `/docs/intro/` is `docs-intro-1440.png`, and a local `my report.v2.html` is
   `my-report-v2-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
-  the name before the width is cut to 60 characters.
+  the name before the width is cut to 60 characters. Captures and strips are written like the
+  results of `kit img`: through a temporary file, keeping the old file's permissions, and
+  through your own symlinks only.
 
 Each capture:
 
