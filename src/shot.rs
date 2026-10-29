@@ -414,24 +414,7 @@ const HIDE_CARET: &str = "(() => {
 
 async fn screenshot(page: &chromiumoxide::Page, plan: &Plan, view: View) -> Result<Vec<u8>, Stop> {
     let (clip, fits) = if let Some(selector) = &plan.selector {
-        let script = format!(
-            "(() => {{
-  const element = document.querySelector({selector});
-  if (!element) return null;
-  element.scrollIntoViewIfNeeded(true);
-  const box = element.getBoundingClientRect();
-  return [box.x + scrollX, box.y + scrollY, box.width, box.height];
-}})()",
-            selector = serde_json::to_string(selector).unwrap_or_default()
-        );
-        let found: Option<[f64; 4]> = evaluate(page, script).await?;
-        let [x, y, width, height] =
-            found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {selector}")))?;
-        if width == 0.0 || height == 0.0 {
-            return Err(Stop::Failed(anyhow!("{selector} has no size")));
-        }
-        let fits = width <= f64::from(view.width) && height <= f64::from(view.height);
-        (enclosing(x, y, width, height), fits)
+        element_clip(page, selector, view).await?
     } else if plan.full {
         let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
         let fits = width <= f64::from(view.width) && height <= f64::from(view.height);
@@ -467,6 +450,33 @@ async fn screenshot(page: &chromiumoxide::Page, plan: &Plan, view: View) -> Resu
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
     Ok(bytes)
+}
+
+/// The whole-pixel box of the first element that matches `selector`, scrolled into view, and
+/// whether it fits the viewport.
+pub async fn element_clip(
+    page: &chromiumoxide::Page,
+    selector: &str,
+    view: View,
+) -> Result<(Viewport, bool), Stop> {
+    let script = format!(
+        "(() => {{
+  const element = document.querySelector({selector});
+  if (!element) return null;
+  element.scrollIntoViewIfNeeded(true);
+  const box = element.getBoundingClientRect();
+  return [box.x + scrollX, box.y + scrollY, box.width, box.height];
+}})()",
+        selector = serde_json::to_string(selector).unwrap_or_default()
+    );
+    let found: Option<[f64; 4]> = evaluate(page, script).await?;
+    let [x, y, width, height] =
+        found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {selector}")))?;
+    if width == 0.0 || height == 0.0 {
+        return Err(Stop::Failed(anyhow!("{selector} has no size")));
+    }
+    let fits = width <= f64::from(view.width) && height <= f64::from(view.height);
+    Ok((enclosing(x, y, width, height), fits))
 }
 
 /// Playwright's full-page size: the largest of the body's and the root's scroll, offset and

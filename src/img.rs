@@ -24,7 +24,7 @@ mod sheet;
 mod svg;
 
 pub use sheet::SheetArgs;
-pub use svg::size as svg_size;
+pub use svg::{draw_source as draw_svg, is_svg, size as svg_size};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -795,7 +795,7 @@ fn too_many_pixels(width: u32, height: u32) -> bool {
 }
 
 /// Refuses a result that kit could not read back or its format cannot hold.
-fn check_size(width: u32, height: u32, format: Format) -> Result<()> {
+pub fn check_size(width: u32, height: u32, format: Format) -> Result<()> {
     let problem = if u64::from(width) * u64::from(height) == 0 {
         "has no pixels".to_owned()
     } else if too_many_pixels(width, height) {

@@ -9,6 +9,7 @@ mod pr;
 mod probe;
 mod process;
 mod project;
+mod render;
 mod shot;
 mod slot;
 mod test;
@@ -50,6 +51,8 @@ enum Command {
     Img(img::Command),
     /// Put images, SVG or HTML fragments on one page as options to pick from.
     Gallery(gallery::Args),
+    /// Render an HTML or SVG template to PNG, JPEG or WebP: link previews, email images, icons.
+    Render(render::Args),
     /// Wait until a URL answers, a port accepts connections, a file appears or a process exits.
     Wait(wait::Args),
     /// Gitea pull requests: open, update, show and merge.
@@ -73,6 +76,7 @@ fn main() -> ExitCode {
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
         Command::Gallery(args) => gallery::run(&ctx, args),
+        Command::Render(args) => render::run(&ctx, args),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
