@@ -7,17 +7,19 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::img;
 use crate::output::usage;
 use crate::project::{cache_dir, words};
+use crate::tools::ffmpeg_url;
 
 #[derive(clap::Args)]
 pub struct MusicArgs {
@@ -109,17 +111,9 @@ impl Mix {
             Some(music) => serde_json::from_value(music.clone())
                 .map_err(|error| usage(format!("film.json music: {error}")))?,
         };
-        if cut.fade_out.is_some_and(|s| s < 0.0) || cut.gain.is_some_and(|g| g < 0.0) {
-            return Err(usage("film.json music: fadeOut and gain cannot be negative"));
-        }
+        // The limiter finishes the effects too.
         if cut.limit.is_some_and(|limit| !(0.0625..=1.0).contains(&limit)) {
             return Err(usage("film.json music: limit must be 0.0625 to 1"));
-        }
-        if cut.lead_lowpass.is_some_and(|hz| hz <= 0.0) {
-            return Err(usage("film.json music: leadLowpass must be over 0 Hz"));
-        }
-        if cut.drop - cut.track_drop >= duration {
-            return Err(usage("film.json music: the track would start after the film's end"));
         }
         let mut warnings = Vec::new();
         let music = match (&args.music, &cut.file) {
@@ -140,6 +134,18 @@ impl Mix {
                 found
             }
         };
+        // The cut's values matter only when music plays.
+        if music.is_some() {
+            if cut.fade_out.is_some_and(|s| s < 0.0) || cut.gain.is_some_and(|g| g < 0.0) {
+                return Err(usage("film.json music: fadeOut and gain cannot be negative"));
+            }
+            if cut.lead_lowpass.is_some_and(|hz| hz <= 0.0) {
+                return Err(usage("film.json music: leadLowpass must be over 0 Hz"));
+            }
+            if cut.drop - cut.track_drop >= duration {
+                return Err(usage("film.json music: the track would start after the film's end"));
+            }
+        }
         let dir = dir.to_path_buf();
         Ok(Mix { duration, cut, music, effects: Vec::new(), dir, warnings })
     }
@@ -153,6 +159,9 @@ impl Mix {
         };
         if cues.is_empty() {
             return Ok(());
+        }
+        if cues.iter().any(|cue| cue.t < 0.0 || cue.gain.is_some_and(|gain| gain < 0.0)) {
+            return Err(usage("window.CUES: t and gain cannot be negative"));
         }
         // Next to the film or above it, up to its repository: the projects keep one for all films.
         let top = root(&self.dir).or(self.dir.parent()).unwrap_or(&self.dir);
@@ -218,7 +227,7 @@ impl Mix {
         args.extend(
             ["-ar", "48000", "-c:a", "aac", "-b:a", "192k", "-f", "mp4"].map(OsString::from),
         );
-        args.push(out.into());
+        args.push(ffmpeg_url(out));
         run(ffmpeg, "error", args, MIX).await?;
         Ok(())
     }
@@ -237,10 +246,10 @@ impl Mix {
             args.extend(
                 ["-ss", &start.max(0.0).to_string(), "-t", &length, "-i"].map(OsString::from),
             );
-            args.push(music.into());
+            args.push(ffmpeg_url(music));
         }
         for (file, ..) in &self.effects {
-            args.extend(["-i".into(), file.into()]);
+            args.extend(["-i".into(), ffmpeg_url(file)]);
         }
         args
     }
@@ -289,19 +298,20 @@ impl Mix {
 
 /// Measures a sound file the way the platforms do: integrated loudness, true peak and range.
 pub async fn measure(ffmpeg: &Path, file: &Path) -> Result<Measured> {
-    let mut args: Vec<OsString> = vec!["-i".into(), file.into()];
+    let mut args: Vec<OsString> = vec!["-i".into(), ffmpeg_url(file)];
     args.extend(["-af", "loudnorm=print_format=json", "-f", "null", "-"].map(OsString::from));
     loudnorm(&run(ffmpeg, "info", args, "to measure the soundtrack").await?)
 }
 
 /// Writes `video` with the soundtrack `audio` to `out`, both streams copied.
 pub fn mux(ffmpeg: &Path, video: &Path, audio: &Path, out: &Path) -> Result<()> {
-    let mut args: Vec<OsString> = vec!["-i".into(), video.into(), "-i".into(), audio.into()];
+    let mut args: Vec<OsString> =
+        vec!["-i".into(), ffmpeg_url(video), "-i".into(), ffmpeg_url(audio)];
     args.extend(
         ["-map", "0:v", "-map", "1:a", "-c", "copy", "-movflags", "+faststart", "-f", "mp4"]
             .map(OsString::from),
     );
-    args.push(out.into());
+    args.push(ffmpeg_url(out));
     let output = ffmpeg_command(ffmpeg, "error", args).output();
     checked(output, ffmpeg, "to add the soundtrack to the video")?;
     Ok(())
@@ -354,6 +364,9 @@ fn root(dir: &Path) -> Option<&Path> {
     dir.ancestors().find(|dir| dir.join(".git").exists())
 }
 
+/// The largest effect kit downloads: Mixkit's are well under a megabyte.
+const MAX_SFX: u64 = 20 << 20;
+
 /// The effect's file: next to sfx.json, or fetched from its URL once into kit's cache. A
 /// download ffmpeg cannot decode, such as a challenge page served with 200, is not cached.
 async fn fetch(
@@ -395,15 +408,29 @@ async fn fetch(
     };
     // Mixkit, where the projects' effects come from, refuses clients without a browser's name.
     let response = client.get(parsed).header("User-Agent", "Mozilla/5.0").send().await;
-    let response = response.with_context(|| format!("fetching {name} from {url}"))?;
+    let mut response = response.with_context(|| format!("fetching {name} from {url}"))?;
     if !response.status().is_success() {
         bail!("fetching {name} from {url}: HTTP {}", response.status());
     }
-    let bytes = response.bytes().await.with_context(|| format!("fetching {name} from {url}"))?;
+    let too_big = || anyhow!("fetching {name} from {url}: over {} MB", MAX_SFX >> 20);
+    if response.content_length().is_some_and(|length| length > MAX_SFX) {
+        return Err(too_big());
+    }
     let temp = Temp::new(path.parent().unwrap_or(Path::new(".")))?;
-    fs::write(&temp.0, &bytes).with_context(|| format!("writing {}", temp.0.display()))?;
+    let mut file = fs::OpenOptions::new().write(true).open(&temp.0)?;
+    let mut written = 0;
+    while let Some(chunk) =
+        response.chunk().await.with_context(|| format!("fetching {name} from {url}"))?
+    {
+        written += chunk.len() as u64;
+        if written > MAX_SFX {
+            return Err(too_big());
+        }
+        file.write_all(&chunk).with_context(|| format!("writing {}", temp.0.display()))?;
+    }
+    drop(file);
     // `-map 0:a` fails on a file with no audio stream, such as an image or a silent video.
-    let mut args = vec!["-i".into(), temp.0.clone().into()];
+    let mut args = vec!["-i".into(), ffmpeg_url(&temp.0)];
     args.extend(["-map", "0:a", "-f", "null", "-"].map(OsString::from));
     run(ffmpeg, "error", args, &format!("to read {name} from {url}")).await?;
     temp.keep(&path)?;
@@ -419,10 +446,9 @@ impl Temp {
         Ok(Temp(img::temp_file(dir)?.0))
     }
 
-    /// Moves the file to `out` and gives its size.
+    /// Moves the file to `out`, with the permissions of the file it replaces, and gives its size.
     pub fn keep(self, out: &Path) -> Result<u64> {
-        fs::rename(&self.0, out).with_context(|| format!("writing {}", out.display()))?;
-        Ok(fs::metadata(out)?.len())
+        img::rename_over(&self.0, out)
     }
 }
 
