@@ -1,0 +1,186 @@
+//! `kit wait`: waits until a URL answers, a port accepts connections, a file appears or a
+//! process exits, so agents need no `sleep` or `until curl` loop. Each check repeats every
+//! 200 ms until `--timeout`.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use clap::ArgGroup;
+use serde::Serialize;
+
+use crate::Ctx;
+use crate::output::{print_json, size, usage};
+use crate::process;
+
+const POLL: Duration = Duration::from_millis(200);
+
+/// The longest a single HTTP request or connection attempt may take.
+const ATTEMPT: Duration = Duration::from_secs(5);
+
+#[derive(clap::Args)]
+#[command(group(ArgGroup::new("target").required(true).args(["url", "port", "file", "pid"])))]
+pub struct Args {
+    /// Wait until a URL answers with --status, following redirects.
+    #[arg(long)]
+    url: Option<String>,
+    /// The HTTP status --url must answer with [default: 200].
+    #[arg(long, value_parser = clap::value_parser!(u16).range(100..=599))]
+    status: Option<u16>,
+    /// Wait until 127.0.0.1 or ::1 accepts TCP connections on a port.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    port: Option<u16>,
+    /// Wait until a file exists.
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// Wait until the --file holds this text.
+    #[arg(long, value_name = "TEXT")]
+    contains: Option<String>,
+    /// Wait until a process exits.
+    #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+    pid: Option<i32>,
+    /// Seconds to wait before giving up.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+}
+
+enum Target {
+    Url { url: String, status: u16, client: reqwest::blocking::Client },
+    Port(u16),
+    File { path: PathBuf, contains: Option<String> },
+    Pid(i32),
+}
+
+#[derive(Serialize)]
+struct Outcome {
+    target: String,
+    ready: bool,
+    seconds: f64,
+    /// What made the target ready, or the last thing kit saw before it gave up.
+    last: String,
+}
+
+pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
+    let timeout = Duration::from_secs(args.timeout);
+    let target = Target::new(args)?;
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let (ready, last) = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match target.check(left) {
+            Ok(ready) => break (true, ready),
+            Err(seen) if Instant::now() >= deadline => break (false, seen),
+            Err(_) => thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now()))),
+        }
+    };
+    let outcome =
+        Outcome { target: target.label(), ready, seconds: start.elapsed().as_secs_f64(), last };
+    if ctx.json {
+        print_json(&outcome)?;
+    } else if ready {
+        println!("{} {} after {:.1}s", outcome.target, outcome.last, outcome.seconds);
+    }
+    if !ready {
+        bail!("{}: gave up after {}s: {}", outcome.target, timeout.as_secs(), outcome.last);
+    }
+    Ok(())
+}
+
+impl Target {
+    fn new(args: Args) -> Result<Target> {
+        if args.status.is_some() && args.url.is_none() {
+            return Err(usage("--status goes with --url"));
+        }
+        if args.contains.is_some() && args.file.is_none() {
+            return Err(usage("--contains goes with --file"));
+        }
+        if let Some(url) = args.url {
+            let scheme = url::Url::parse(&url).map(|parsed| parsed.scheme().to_owned());
+            if !matches!(scheme.as_deref(), Ok("http" | "https")) {
+                return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
+            }
+            // ring rather than reqwest's default aws-lc, which would build a second C library.
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            // reqwest takes the proxy from HTTPS_PROXY, HTTP_PROXY and ALL_PROXY, and leaves
+            // out the hosts in NO_PROXY.
+            let client = reqwest::blocking::Client::builder().connect_timeout(ATTEMPT).build()?;
+            return Ok(Target::Url { url, status: args.status.unwrap_or(200), client });
+        }
+        if let Some(port) = args.port {
+            return Ok(Target::Port(port));
+        }
+        if let Some(path) = args.file {
+            return Ok(Target::File { path, contains: args.contains });
+        }
+        // Clap requires one of the four.
+        Ok(Target::Pid(args.pid.unwrap_or_default()))
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Target::Url { url, .. } => url.clone(),
+            Target::Port(port) => format!("port {port}"),
+            Target::File { path, .. } => path.display().to_string(),
+            Target::Pid(pid) => format!("pid {pid}"),
+        }
+    }
+
+    /// What became ready, or what kit saw instead; `left` bounds a request.
+    fn check(&self, left: Duration) -> Result<String, String> {
+        let attempt = left.clamp(Duration::from_millis(100), ATTEMPT);
+        match self {
+            Target::Url { url, status, client } => {
+                let response = client.get(url).timeout(attempt).send().map_err(|error| {
+                    if error.is_timeout() { "no answer in time".into() } else { root(&error) }
+                })?;
+                let answered = format!("answered {}", response.status());
+                if response.status() == *status { Ok(answered) } else { Err(answered) }
+            }
+            Target::Port(port) => {
+                let mut refused = Vec::new();
+                for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
+                    match TcpStream::connect_timeout(&SocketAddr::new(ip, *port), attempt) {
+                        Ok(_) => return Ok(format!("accepts connections on {ip}")),
+                        Err(error) => refused.push(format!("{} on {ip}", error.kind())),
+                    }
+                }
+                Err(refused.join(", "))
+            }
+            Target::File { path, contains } => {
+                let bytes = fs::read(path).map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => "missing".to_owned(),
+                    _ => error.to_string(),
+                })?;
+                match contains {
+                    None => Ok("exists".into()),
+                    Some(text) if find(&bytes, text.as_bytes()) => Ok(format!("contains {text:?}")),
+                    Some(text) => Err(format!("no {text:?} in {}", size(bytes.len() as u64))),
+                }
+            }
+            Target::Pid(pid) => {
+                if process::alive(*pid) {
+                    Err("still running".into())
+                } else {
+                    Ok("exited".into())
+                }
+            }
+        }
+    }
+}
+
+/// The innermost cause of a request error, such as "Connection refused (os error 111)".
+fn root(error: &reqwest::Error) -> String {
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|window| window == needle)
+}

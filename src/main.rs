@@ -5,10 +5,12 @@ mod img;
 mod output;
 mod page;
 mod probe;
+mod process;
 mod project;
 mod shot;
 mod slot;
 mod tools;
+mod wait;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -45,6 +47,8 @@ enum Command {
     Img(img::Command),
     /// Put images, SVG or HTML fragments on one page as options to pick from.
     Gallery(gallery::Args),
+    /// Wait until a URL answers, a port accepts connections, a file appears or a process exits.
+    Wait(wait::Args),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -61,6 +65,7 @@ fn main() -> ExitCode {
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
         Command::Gallery(args) => gallery::run(&ctx, args),
+        Command::Wait(args) => wait::run(&ctx, args),
     });
     output::exit(result)
 }
