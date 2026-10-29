@@ -103,7 +103,7 @@ impl Target {
             if !matches!(scheme.as_deref(), Ok("http" | "https")) {
                 return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
             }
-            // ring rather than reqwest's default aws-lc, which would build a second C library.
+            // ring, a smaller build than reqwest's default provider, aws-lc.
             let _ = rustls::crypto::ring::default_provider().install_default();
             // reqwest takes the proxy from HTTPS_PROXY, HTTP_PROXY and ALL_PROXY, and leaves
             // out the hosts in NO_PROXY.
