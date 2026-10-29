@@ -651,8 +651,12 @@ fn sheet(plan: &Plan, paths: &[PathBuf]) -> Result<FileResult> {
     let mut captures = Vec::new();
     for row in 0..schemes {
         for (view, path) in plan.views.iter().zip(paths).skip(row).step_by(schemes) {
-            let scheme = if view.dark { "dark" } else { "light" };
-            let label = format!("{} {scheme}", view.width);
+            // A single light scheme goes without saying.
+            let label = match (view.dark, schemes > 1) {
+                (true, _) => format!("{} dark", view.width),
+                (false, true) => format!("{} light", view.width),
+                (false, false) => view.width.to_string(),
+            };
             captures.push(img::Capture { path: path.clone(), dpr: view.dpr, label });
         }
     }

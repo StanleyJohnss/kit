@@ -147,18 +147,19 @@ pub fn capture_sheet(captures: Vec<Capture>, cols: usize, path: &Path) -> Result
         let mut labels = Vec::new();
         for ((input, capture), &(width, height)) in inputs.iter().zip(&captures).zip(&css) {
             let size = (scale_side(width, scale), scale_side(height, scale));
-            if size.1 <= cell {
-                sizes.push(size);
+            // The rows of the capture that fill the cell at the capture's own scale. A capture
+            // a rounding taller than the cell that keeps every row is whole, not cut.
+            let factor = f64::from(size.0) / f64::from(input.width);
+            let kept = ((f64::from(cell) / factor) as u32).clamp(1, input.height);
+            if size.1 <= cell || kept == input.height {
+                sizes.push((size.0, size.1.min(cell)));
                 shown.push(input.height);
                 labels.push(capture.label.clone());
                 continue;
             }
-            // The rows of the capture that fill the cell at the capture's own scale.
-            let factor = f64::from(size.0) / f64::from(input.width);
-            let rows = ((f64::from(cell) / factor) as u32).clamp(1, input.height);
             sizes.push((size.0, cell));
-            shown.push(rows);
-            let top = (f64::from(rows) / capture.dpr).round();
+            shown.push(kept);
+            let top = (f64::from(kept) / capture.dpr).round();
             labels.push(format!("{}\ntop {top} of {} px", capture.label, height.round()));
         }
         if lines == 1 && shown.iter().zip(&inputs).any(|(&rows, input)| rows < input.height) {

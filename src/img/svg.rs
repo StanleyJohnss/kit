@@ -82,7 +82,8 @@ fn lazy_fonts() -> usvg::FontResolver<'static> {
     }
 }
 
-/// Draws `text` on one line of `size` px type, `width` px wide: what does not fit is cut off.
+/// Draws `text` on one line of `size` px type, `width` px wide. A line that does not fit is set
+/// smaller, down to half the size, and what still does not fit is cut off.
 /// Returns `None` when the machine has no font for it.
 pub fn label(text: &str, width: u32, size: u32, [r, g, b]: [u8; 3]) -> Result<Option<RgbaImage>> {
     // The label asks for sans-serif, and usvg falls back to serif.
@@ -104,13 +105,22 @@ pub fn label(text: &str, width: u32, size: u32, [r, g, b]: [u8; 3]) -> Result<Op
     });
     // A line is 1.25 of the type size, which leaves room for descenders.
     let height = size * 5 / 4;
-    let svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\">\
-         <text x=\"0\" y=\"{size}\" xml:space=\"preserve\" font-family=\"sans-serif\" \
-         font-size=\"{size}\" fill=\"rgb({r},{g},{b})\">{text}</text></svg>"
-    );
+    let svg = |type_size: f32| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\">\
+             <text x=\"0\" y=\"{size}\" xml:space=\"preserve\" font-family=\"sans-serif\" \
+             font-size=\"{type_size}\" fill=\"rgb({r},{g},{b})\">{text}</text></svg>"
+        )
+    };
     let options = usvg::Options { fontdb: fonts, ..Default::default() };
-    Ok(Some(render(&usvg::Tree::from_str(&svg, &options)?, width, height)?))
+    let mut tree = usvg::Tree::from_str(&svg(size as f32), &options)?;
+    // A line wider than the column is set smaller, down to half the size, before it is cut.
+    let right = tree.root().bounding_box().right();
+    if right > width as f32 {
+        let smaller = (size as f32 * width as f32 / right).max(size as f32 / 2.0);
+        tree = usvg::Tree::from_str(&svg(smaller.floor()), &options)?;
+    }
+    Ok(Some(render(&tree, width, height)?))
 }
 
 fn render(tree: &usvg::Tree, width: u32, height: u32) -> Result<RgbaImage> {

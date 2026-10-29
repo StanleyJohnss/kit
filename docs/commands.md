@@ -242,11 +242,11 @@ Flags, with what agents used in ~480 scratch scripts:
   patches of 32 px: a 1440 wide image may be 1568 tall (2205 patches). Agents looked at 4 to 8
   separate images per check, and at full pages shrunk until the text was unreadable.
 - `--sheet` adds one PNG after a target's captures, `<name>-sheet.png` next to them, with every
-  capture under its label: widths across, schemes down, each scaled by one factor of its CSS
-  pixels so the widths compare, the sheet within the budget. A capture taller than its cell
-  shows its top, and a second line of its label says how much in CSS pixels:
-  `top 878 of 17192 px`.
-  With `--pages` each page gets its sheet. `--sheet` does not go with `--all` or `--steps`.
+  capture under its label, the width and, unless the only scheme is light, the scheme: widths
+  across, schemes down, each scaled by one factor of its CSS pixels so the widths compare, the
+  sheet within the budget. A capture taller than its cell shows its top, and a second line of
+  its label says how much in CSS pixels: `top 878 of 17192 px`. With `--pages` each page gets
+  its sheet. `--sheet` does not go with `--all` or `--steps`.
 - `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
   instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
   then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
@@ -662,7 +662,8 @@ transcripts hold 957 more inline Pillow snippets.
   to 4, `--width` scales every image to W px wide (icons up to 64 px with nearest-neighbour),
   and `--dark` puts the sheet on a dark background, for dark themes and light icons. A thin
   line frames each image, so a white page stays visible on white. The type grows with the
-  images, so the labels stay readable when the sheet is shown smaller. Labels use the first
+  images, so the labels stay readable when the sheet is shown smaller; a label wider than its
+  column is set smaller, down to half the size, and cut beyond that. Labels use the first
   installed of Helvetica, Arial, Noto Sans, DejaVu Sans and Liberation Sans, or else the first
   system face that is not monospaced, emoji or symbols; on a machine without fonts the sheet
   has no labels and a warning says so.
