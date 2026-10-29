@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::output::{print_json, usage};
 use crate::project::{default_out, root_hash, stamp, state_dir};
-use crate::{process, slot};
+use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
 #[command(group = clap::ArgGroup::new("pick").required(true).args(["changed", "all", "rerun_failed"]))]
@@ -366,6 +366,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     let stages: Vec<&Stage> =
         all.iter().filter(|stage| picked.contains(&stage.name.as_str())).collect();
+    // The commit and tree the stages start on, for the repository's record of runs.
+    let before = if project.git { checks::state(root).ok() } else { None };
 
     let base = match &args.out {
         Some(dir) => dir.clone(),
@@ -479,6 +481,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         .collect();
     // The stages that ran before an error or a signal still count for --rerun-failed.
     let recorded = record(&state, root, &dir, all, &results);
+    if let Some(before) = before {
+        remember(root, before, &args, &results);
+    }
     if let Some(error) = error {
         return Err(error);
     }
@@ -500,6 +505,41 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         bail!("failed: {}", failed.join(", "));
     }
     Ok(())
+}
+
+/// Adds the run to the repository's record that `kit pr` reads; a failure is a warning. A tree
+/// that changed while the stages ran is not the one they saw, so it counts as dirty.
+fn remember(root: &Path, (head, tree): (String, String), args: &Args, results: &[StageResult]) {
+    if results.is_empty() {
+        return;
+    }
+    let tree = match checks::state(root) {
+        Ok(after) if after.0 == head && after.1 == tree => tree,
+        _ => "dirty, changed during the run".to_owned(),
+    };
+    let pick = match (args.changed, args.all) {
+        (true, _) => "changed",
+        (_, true) => "all",
+        _ => "rerun-failed",
+    };
+    let selection = checks::Selection {
+        pick: pick.to_owned(),
+        profile: args.profile.clone(),
+        base: args.base.clone(),
+    };
+    let stages = results
+        .iter()
+        .map(|result| checks::StageRun {
+            name: result.name.clone(),
+            status: result.status.to_owned(),
+            seconds: result.seconds,
+        })
+        .collect();
+    let (time, machine) = (stamp(true), checks::machine());
+    let run = checks::Run { time, machine, head, tree, selection, stages };
+    if let Err(error) = checks::append(root, &run) {
+        let _ = writeln!(io::stderr(), "kit: {error:#}");
+    }
 }
 
 fn print_stage(result: &StageResult) {
