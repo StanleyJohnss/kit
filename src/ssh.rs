@@ -8,7 +8,6 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -93,7 +92,8 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
     let (path, file) = open_out(ctx, &args)?;
     let errors = file.try_clone()?;
-    catch_signals();
+    // ssh runs in a group of its own, so kit catches the signals and stops ssh's group itself.
+    let signals = process::Signals::catch();
     let start = Instant::now();
     // BatchMode fails at once where ssh would ask for a password or a new host key. The
     // process group lets kit stop ssh together with a ProxyCommand it started.
@@ -115,7 +115,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        let signal = CAUGHT.load(Ordering::SeqCst);
+        let signal = process::interrupted();
         if signal != 0 || Instant::now() >= deadline {
             // End the whole group before reaping the leader: until then its pid, which is the
             // group id, cannot be reused by an unrelated process.
@@ -130,6 +130,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         }
         thread::sleep(POLL);
     };
+    drop(signals);
     let _ = writer.join();
     let seconds = start.elapsed().as_secs_f64();
     let (lines, shown) = read_capped(&path, args.lines)?;
@@ -316,20 +317,4 @@ fn local_time() -> String {
         tm.tm_min,
         tm.tm_sec
     )
-}
-
-/// The first of SIGINT, SIGTERM and SIGHUP kit received, or 0.
-static CAUGHT: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn caught(signal: libc::c_int) {
-    CAUGHT.store(signal, Ordering::SeqCst);
-}
-
-/// ssh runs in a group of its own, out of reach of a Ctrl-C or a kill of kit's group, so kit
-/// catches those signals and stops ssh's group itself.
-fn catch_signals() {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
-        unsafe { libc::signal(signal, caught as *const () as libc::sighandler_t) };
-    }
 }

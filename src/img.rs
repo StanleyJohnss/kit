@@ -952,6 +952,15 @@ pub struct Staged {
 /// The first half of `write_file`: writes the temporary file and gives it the permissions of
 /// the existing file, without renaming it.
 pub fn stage_file(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<Staged> {
+    let staged = stage(path, write)?;
+    staged.keep_mode()?;
+    Ok(staged)
+}
+
+/// Writes the temporary file through `write` with its own permissions, for a writer such as
+/// ffmpeg that opens it again by name and could not open a read-only copy of the old mode;
+/// `Staged::keep_mode` copies that mode once the file is written.
+pub fn stage(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<Staged> {
     let staged = (|| -> Result<Staged> {
         let target = link_target(path)?;
         let dir = parent(&target);
@@ -959,18 +968,28 @@ pub fn stage_file(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result
         let (temp, file) = temp_file(&dir)?;
         let staged = Staged { path: path.to_path_buf(), target, temp: Some(temp) };
         write(file)?;
-        let temp = staged.temp.as_ref().expect("set above");
-        if let Ok(meta) = fs::symlink_metadata(&staged.target)
-            && meta.is_file()
-        {
-            fs::set_permissions(temp, fs::Permissions::from_mode(meta.mode() & 0o777))?;
-        }
         Ok(staged)
     })();
     staged.with_context(|| format!("writing {}", path.display()))
 }
 
 impl Staged {
+    /// The temporary file.
+    pub fn temp(&self) -> &Path {
+        self.temp.as_deref().expect("set until commit")
+    }
+
+    /// Gives the temporary file the permissions of the existing file, without set-id bits.
+    pub fn keep_mode(&self) -> Result<()> {
+        if let Ok(meta) = fs::symlink_metadata(&self.target)
+            && meta.is_file()
+        {
+            fs::set_permissions(self.temp(), fs::Permissions::from_mode(meta.mode() & 0o777))
+                .with_context(|| format!("writing {}", self.path.display()))?;
+        }
+        Ok(())
+    }
+
     /// Renames the temporary file over the path and returns the size written.
     pub fn commit(mut self) -> Result<u64> {
         let temp = self.temp.take().expect("taken only here");
