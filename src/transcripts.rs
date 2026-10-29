@@ -560,11 +560,15 @@ fn cmd_keys(code: &str, quoted_key: bool) -> (usize, bool) {
 }
 
 /// Whether a `/` after `code` starts a regular expression rather than a division: nothing, an
-/// operator, a bracket, a comma or a keyword such as `return` comes before it.
+/// operator, a bracket, a comma or a keyword such as `return` comes before it. A postfix `++` or
+/// `--` ends a value, so a `/` after it divides.
 fn starts_value(code: &str) -> bool {
     let code = code.trim_end();
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let last = code.rsplit(|c: char| !word(c)).next().unwrap_or_default();
+    if code.ends_with("++") || code.ends_with("--") {
+        return false;
+    }
     code.is_empty()
         || code.ends_with([
             '(', '[', '{', '}', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '<',
