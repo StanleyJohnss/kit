@@ -1,20 +1,24 @@
 //! `kit wait`: waits until a URL answers, a port accepts connections, a file appears or a
 //! process exits, so agents need no `sleep` or `until curl` loop. Each check repeats every
-//! 200 ms until `--timeout`.
+//! 200 ms until `--timeout`. A wait for markers in a file reads only what the file gained
+//! since the last check.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::ArgGroup;
+use regex::bytes::Regex;
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::output::{deadline, print_json, size, usage};
+use crate::output::{deadline, print_json, short, size, usage};
 use crate::process;
 
 pub const POLL: Duration = Duration::from_millis(200);
@@ -24,6 +28,9 @@ const ATTEMPT: Duration = Duration::from_secs(5);
 
 /// What a request that timed out saw.
 const NO_ANSWER: &str = "no answer in time";
+
+/// The most of a file a wait for markers reads at once.
+const CHUNK: u64 = 1 << 20;
 
 #[derive(clap::Args)]
 #[command(group(ArgGroup::new("target").required(true).args(["url", "port", "file", "pid"])))]
@@ -40,9 +47,13 @@ pub struct Args {
     /// Wait until a file exists.
     #[arg(long)]
     file: Option<PathBuf>,
-    /// Wait until the --file holds this text.
+    /// Wait until a line of the --file holds this text; repeat it to wait for the first of
+    /// several.
     #[arg(long, value_name = "TEXT")]
-    contains: Option<String>,
+    contains: Vec<String>,
+    /// Wait until a line of the --file matches this regular expression; may repeat.
+    #[arg(long = "match", value_name = "REGEX")]
+    matches: Vec<String>,
     /// Wait until a process exits.
     #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
     pid: Option<i32>,
@@ -55,8 +66,25 @@ pub struct Args {
 pub enum Target {
     Url { url: String, status: Option<u16>, client: reqwest::blocking::Client },
     Port(u16),
-    File { path: PathBuf, contains: Option<String> },
+    File { path: PathBuf, markers: Vec<Marker>, scan: Mutex<Scan> },
     Pid(i32),
+}
+
+/// A text or a regular expression a line of the file must hold.
+pub enum Marker {
+    Text(String),
+    Regex(Regex),
+}
+
+/// How far the checks have read a file: its inode, the bytes read, the line they ended in the
+/// middle of, the count of whole lines and the last line that was not blank.
+#[derive(Default)]
+pub struct Scan {
+    inode: u64,
+    read: u64,
+    partial: Vec<u8>,
+    lines: usize,
+    last: String,
 }
 
 #[derive(Serialize)]
@@ -94,8 +122,8 @@ impl Target {
         if args.status.is_some() && args.url.is_none() {
             return Err(usage("--status goes with --url"));
         }
-        if args.contains.is_some() && args.file.is_none() {
-            return Err(usage("--contains goes with --file"));
+        if args.file.is_none() && !(args.contains.is_empty() && args.matches.is_empty()) {
+            return Err(usage("--contains and --match go with --file"));
         }
         if let Some(url) = args.url {
             return Target::url(url, Some(args.status.unwrap_or(200)));
@@ -104,7 +132,19 @@ impl Target {
             return Ok(Target::Port(port));
         }
         if let Some(path) = args.file {
-            return Ok(Target::File { path, contains: args.contains });
+            let mut markers = Vec::new();
+            for text in args.contains {
+                if text.contains(['\n', '\r']) {
+                    return Err(usage(format!("--contains {text:?}: a marker is one line")));
+                }
+                markers.push(Marker::Text(text));
+            }
+            for pattern in args.matches {
+                let regex = Regex::new(&pattern)
+                    .map_err(|error| usage(format!("--match {pattern}: {error}")))?;
+                markers.push(Marker::Regex(regex));
+            }
+            return Ok(Target::File { path, markers, scan: Mutex::default() });
         }
         // Clap requires one of the four.
         Ok(Target::Pid(args.pid.unwrap_or_default()))
@@ -186,21 +226,17 @@ impl Target {
                 }
                 Err(refused.join(", "))
             }
-            Target::File { path, contains } => {
+            Target::File { path, markers, scan } => {
                 let seen = |error: std::io::Error| match error.kind() {
                     ErrorKind::NotFound => "missing".to_owned(),
                     _ => error.to_string(),
                 };
-                // Only a wait for text reads the file; a directory exists as well.
-                let Some(text) = contains else {
+                // Only a wait for markers reads the file; a directory exists as well.
+                if markers.is_empty() {
                     return fs::metadata(path).map(|_| "exists".into()).map_err(seen);
-                };
-                let bytes = fs::read(path).map_err(seen)?;
-                if find(&bytes, text.as_bytes()) {
-                    Ok(format!("contains {text:?}"))
-                } else {
-                    Err(format!("no {text:?} in {}", size(bytes.len() as u64)))
                 }
+                let mut scan = scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                scan.read_on(path, markers).map_err(seen)?
             }
             Target::Pid(pid) => {
                 if process::alive(*pid) {
@@ -230,4 +266,102 @@ fn root(error: &reqwest::Error) -> String {
 
 fn find(haystack: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+impl Marker {
+    fn hits(&self, line: &[u8]) -> bool {
+        match self {
+            Marker::Text(text) => find(line, text.as_bytes()),
+            Marker::Regex(regex) => regex.is_match(line),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Marker::Text(text) => format!("{text:?}"),
+            Marker::Regex(regex) => format!("/{regex}/"),
+        }
+    }
+}
+
+impl Scan {
+    /// Reads what `path` gained since the last call, or all of it when it shrank or another
+    /// file took its name, and looks for the markers line by line, a line ending at \n, \r\n or
+    /// \r, the unfinished last line included. Ok holds the first marker found or what kit saw
+    /// instead; Err is an I/O error.
+    fn read_on(&mut self, path: &Path, markers: &[Marker]) -> io::Result<Result<String, String>> {
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        if meta.ino() != self.inode || meta.len() < self.read {
+            *self = Scan { inode: meta.ino(), ..Scan::default() };
+        }
+        file.seek(SeekFrom::Start(self.read))?;
+        loop {
+            let gained = (&mut file).take(CHUNK).read_to_end(&mut self.partial)?;
+            self.read += gained as u64;
+            if let Some(found) = self.scan(markers) {
+                return Ok(Ok(found));
+            }
+            if gained < CHUNK as usize {
+                break;
+            }
+        }
+        let names: Vec<String> = markers.iter().map(Marker::name).collect();
+        let mut seen = format!("no {} in {}", names.join(" or "), size(self.read));
+        if !self.last.is_empty() {
+            seen += &format!(", last line: {}", self.last);
+        }
+        Ok(Err(seen))
+    }
+
+    /// Looks for the markers in the lines of `partial`, keeps the unfinished last line there
+    /// and returns the first marker found with its line.
+    fn scan(&mut self, markers: &[Marker]) -> Option<String> {
+        let buffer = std::mem::take(&mut self.partial);
+        let mut rest = &buffer[..];
+        let mut last = None;
+        loop {
+            let end = rest.iter().position(|&byte| byte == b'\n' || byte == b'\r');
+            let line = &rest[..end.unwrap_or(rest.len())];
+            // The unfinished last line counts once it holds a byte, so nothing matches the
+            // empty space after the final line break.
+            if end.is_none() && line.is_empty() {
+                break;
+            }
+            if let Some(marker) = markers.iter().find(|marker| marker.hits(line)) {
+                let how = if matches!(marker, Marker::Text(_)) { "contains" } else { "matches" };
+                let line_number = self.lines + 1;
+                return Some(format!(
+                    "{how} {} on line {line_number}: {}",
+                    marker.name(),
+                    text(line)
+                ));
+            }
+            if line.iter().any(|byte| !byte.is_ascii_whitespace()) {
+                last = Some(line);
+            }
+            let Some(end) = end else { break };
+            // \r\n ends one line, so a \r at the end keeps its line until the next byte shows.
+            let mut next = end + 1;
+            if rest[end] == b'\r' {
+                match rest.get(next) {
+                    Some(b'\n') => next += 1,
+                    None => break,
+                    Some(_) => {}
+                }
+            }
+            self.lines += usize::from(rest[next - 1] == b'\n');
+            rest = &rest[next..];
+        }
+        if let Some(line) = last {
+            self.last = text(line);
+        }
+        self.partial = rest.to_vec();
+        None
+    }
+}
+
+/// A line of the file as one line of output.
+fn text(line: &[u8]) -> String {
+    short(String::from_utf8_lossy(line).trim())
 }
