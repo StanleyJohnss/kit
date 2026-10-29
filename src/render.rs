@@ -3,7 +3,7 @@
 //! it is ready; resvg draws an SVG.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
@@ -208,6 +208,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
         (_, false) => capture_html(ctx, &args, &preset, dpr)?,
     };
+    for drawn in &drawn {
+        img::check_size(drawn.image.width(), drawn.image.height(), format)?;
+    }
     let mut files = Vec::new();
     let paths = output_paths(ctx, template, args.out.as_deref(), named.is_some(), &drawn, format)?;
     let mut over = Vec::new();
@@ -246,27 +249,54 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// The template's SVG source with `{{K}}` replaced by each value, escaped for XML. A `{{NAME}}`
-/// left without a value is an error.
+/// The template's SVG source with each `{{K}}`, or `{{ K }}`, replaced by its value, escaped for
+/// XML. A `{{NAME}}` left without a value is an error.
 fn fill_svg(source: &str, values: &[(String, String)]) -> Result<String> {
-    let mut filled = source.to_owned();
-    for (key, value) in values {
-        let escaped = value
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;");
-        filled = filled.replace(&format!("{{{{{key}}}}}"), &escaped);
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut filled = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("{{") {
+        filled.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some((inside, tail)) = rest[2..].split_once("}}") else { break };
+        let name = inside.trim();
+        match values.iter().find(|(key, _)| key == name) {
+            Some((_, value)) => {
+                let escaped = value
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&apos;");
+                filled.push_str(&escaped);
+                rest = tail;
+            }
+            None if !name.is_empty() && name.chars().all(word) => {
+                return Err(usage(format!("the template needs --param {name}=VALUE")));
+            }
+            None => {
+                filled.push_str("{{");
+                rest = &rest[2..];
+            }
+        }
     }
-    let name = |rest: &str| -> Option<String> {
-        let name = rest.split_once("}}")?.0.trim();
-        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-        (!name.is_empty() && name.chars().all(word)).then(|| name.to_owned())
-    };
-    if let Some(name) = filled.split("{{").skip(1).find_map(name) {
-        return Err(usage(format!("the template needs --param {name}=VALUE")));
-    }
+    filled.push_str(rest);
     Ok(filled)
+}
+
+/// The SVG source of a template, gunzipped when it is an `.svgz`.
+fn read_svg(path: &Path) -> Result<String> {
+    let read = || -> Result<String> {
+        let data = std::fs::read(path)?;
+        let data = match data.starts_with(&[0x1f, 0x8b]) {
+            true => resvg::usvg::decompress_svgz(&data).map_err(|error| anyhow!("{error}"))?,
+            false => data,
+        };
+        Ok(String::from_utf8(data)?)
+    };
+    read()
+        .with_context(|| format!("reading {}", path.display()))
+        .map_err(|error| usage(format!("{error:#}")))
 }
 
 /// The SVG drawn at `width` CSS pixels, or its own size, times `dpr`: the light version, and a
@@ -278,9 +308,7 @@ fn draw_svg(
     dpr: f64,
     format: Format,
 ) -> Result<Vec<Drawn>> {
-    let source = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))
-        .map_err(|error| usage(format!("{error:#}")))?;
+    let source = read_svg(path)?;
     let dark = params.iter().any(|param| param.dark);
     let mut drawn = Vec::new();
     for (scheme, suffix) in [(false, ""), (true, "-dark")].into_iter().take(1 + usize::from(dark)) {
@@ -306,9 +334,7 @@ fn draw_svg(
 /// The icon files from a square SVG. iOS fills the transparent pixels of a home-screen icon
 /// with black, so the 180 px one warns about them.
 fn icons(path: &Path, params: &[Param], format: Format) -> Result<Vec<Drawn>> {
-    let source = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))
-        .map_err(|error| usage(format!("{error:#}")))?;
+    let source = read_svg(path)?;
     let filled = fill_svg(&source, &values(params, false))?;
     let mut drawn = Vec::new();
     for &(name, side) in ICONS {
@@ -364,8 +390,10 @@ fn capture_html(ctx: &Ctx, args: &Args, preset: &Defaults, dpr: f64) -> Result<V
                 init_scripts,
             };
             let view = View::new(width, height, Some(dpr), false, dark);
+            // The visit's own deadline: window.ready gets what the load leaves of it.
+            let deadline = Instant::now() + timeout;
             let visit = page::visit(browser, &load, view, async |page| {
-                capture(page, selector, view, timeout).await
+                capture(page, selector, view, deadline, timeout).await
             });
             let visit = visit.await.with_context(|| if dark { "dark" } else { "light" })?;
             let ((bytes, css), mut warnings) = (visit.value, visit.warnings);
@@ -388,10 +416,14 @@ async fn capture(
     page: &Page,
     selector: Option<&str>,
     view: View,
+    deadline: Instant,
     timeout: Duration,
 ) -> Result<(Vec<u8>, (u32, u32)), Stop> {
+    // A page that never goes idle has used the timeout up; window.ready still gets 5 s, as
+    // fonts do.
+    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
     let ready = evaluate::<bool>(page, READY.into());
-    match tokio::time::timeout(timeout, ready).await {
+    match tokio::time::timeout(left, ready).await {
         Ok(ready) => ready?,
         Err(_) => {
             let seconds = timeout.as_secs();
@@ -458,10 +490,15 @@ fn output_paths(
         stem if !stem.is_empty() => stem,
         _ => words(&template.file_stem().unwrap_or_default().to_string_lossy()),
     };
+    // A named --out keeps its own extension, .jpeg or .PNG as given.
+    let extension = match out.and_then(Path::extension) {
+        Some(extension) if named => extension.to_string_lossy().into_owned(),
+        _ => format.extension().to_owned(),
+    };
     let paths = drawn.iter().map(|drawn| {
         let icon = ICONS.iter().any(|(name, _)| *name == drawn.name);
         let name = if icon { drawn.name.clone() } else { format!("{stem}{}", drawn.name) };
-        dir.join(format!("{name}.{}", format.extension()))
+        dir.join(format!("{name}.{extension}"))
     });
     Ok(paths.collect())
 }

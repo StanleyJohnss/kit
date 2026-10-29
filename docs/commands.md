@@ -347,22 +347,25 @@ $ kit render lockup.html --preset email --param name=AppDock
 - **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
   string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for
   `window.ready` (a promise, or a function kit calls with the parameters) and
-  `document.fonts.ready`, all within `--timeout`. A `window.ready` that rejects, for a
-  headline longer than the card holds, fails the command. kit captures the viewport
+  `document.fonts.ready`, all within `--timeout`; a network still busy at the end leaves them
+  5 s each. A `window.ready` that rejects, for a headline longer than the card holds, fails
+  the command. kit captures the viewport
   (`--width`, `--height`, `--dpr`) or the element `--selector` names, transparent where the
   template paints no background. `--scheme light,dark` renders each scheme, the dark one as
   `NAME-dark`.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
-  `{{K}}` in the source is replaced by the value of `--param K=V`, escaped for XML; a `{{K}}`
-  left without a value exits with 2. `--param dark:K=V` adds a dark version with that value.
+  `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
+  XML; a `{{K}}` left without a value exits with 2. An `.svgz` template is read gunzipped. `--param dark:K=V` adds a dark version with that value.
 - `--param dark:K=V` also sets a value for the dark version of an HTML template only.
 - The size limit: `--max-kb N` warns on every file larger than N KB and exits with 1 after
   printing them; `--max-kb 0` turns a preset's limit off.
-- `--format png|jpeg[:Q]|webp`, or the extension of `--out`, picks the format. JPEG and WebP
-  have no transparency here, so transparent pixels go on white, and kit's WebP is lossless.
+- `--format png|jpeg[:Q]|webp`, or the extension of `--out`, picks the format. JPEG has no
+  transparency, so transparent pixels go on white; PNG and kit's WebP, which is lossless, keep
+  them.
 - Files go to `render/` in the output directory, named after the template. A `--out` with an
   image extension is the file of a single image, and several images put their suffix (`-dark`)
-  before its extension; any other `--out` is a directory.
+  before its extension; any other `--out` is a directory. An image too large for its format
+  exits with 2 before any file is written.
 
 Presets set defaults that the flags override:
 
