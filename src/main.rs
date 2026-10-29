@@ -13,6 +13,7 @@ mod project;
 mod shot;
 mod site;
 mod slot;
+mod ssh;
 mod test;
 mod tools;
 mod wait;
@@ -57,6 +58,9 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
+    /// Run a script on a host over ssh and save its output.
+    #[command(subcommand)]
+    Ssh(ssh::Command),
     /// Site checks: every page's response, errors, sideways overflow and text.
     #[command(subcommand)]
     Site(site::Command),
@@ -83,6 +87,7 @@ fn main() -> ExitCode {
         Command::Gallery(args) => gallery::run(&ctx, args),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
+        Command::Ssh(command) => ssh::run(&ctx, command),
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
