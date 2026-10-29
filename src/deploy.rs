@@ -36,6 +36,8 @@ const CALL: Duration = Duration::from_secs(60);
 const POLL_WAIT: u64 = 10;
 /// How long the host waits for kit's verdict past `--timeout`, which bounds the health check.
 const MARGIN: Duration = Duration::from_secs(60);
+/// What to do about a lock a second signal left.
+const UNLOCK: &str = "run kit deploy unlock once nothing deploys";
 /// The line kit writes to the log before the build and each call to the host.
 const HEADER: &str = "== kit deploy ";
 /// How often kit checks on a call to the host, and for a signal.
@@ -262,7 +264,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 margin: MARGIN,
             };
             let deployed = deploy(&remote, &project.root, uncommitted, timeout, &say);
-            let outcome = deployed.inspect_err(|error| record(&log, &format!("{error:#}")))?;
+            let outcome = deployed.map_err(|error| stopped_by(error, &log))?;
             if ctx.json {
                 print(&outcome)?;
             }
@@ -288,7 +290,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 margin: MARGIN,
             };
             let rolled = rollback(&remote, release.as_deref(), timeout, &say);
-            let outcome = rolled.inspect_err(|error| record(&log, &format!("{error:#}")))?;
+            let outcome = rolled.map_err(|error| stopped_by(error, &log))?;
             if ctx.json {
                 print(&serde_json::json!({
                     "release": outcome.release, "previous": outcome.previous,
@@ -402,6 +404,20 @@ fn unsettled(outcome: &Outcome, what: &str) -> String {
 fn record(log: &Path, line: &str) {
     if let Ok(mut file) = File::options().append(true).create(true).open(log) {
         let _ = writeln!(file, "{HEADER}outcome\n{line}");
+    }
+}
+
+/// Records an error that ended a deploy or rollback before its outcome. After a signal it
+/// prints the error, which `output::exit` would replace with "interrupted", and exits with
+/// 128 + the signal.
+fn stopped_by(error: anyhow::Error, log: &Path) -> anyhow::Error {
+    let line = format!("{error:#}");
+    match process::interrupted() {
+        0 => {
+            record(log, &line);
+            error
+        }
+        signal => interrupted(Interrupt(signal), &line, None, log),
     }
 }
 
@@ -1064,7 +1080,12 @@ impl Remote<'_> {
         let checked = self.check("lock", code);
         // ssh can fail after the host made the lock, so kit lets go of what may be its own; the
         // host's side cleans up after its own failures.
-        if checked.is_err() && matches!(code, None | Some(255)) && !self.hurried() {
+        if checked.is_err() && matches!(code, None | Some(255)) {
+            if self.hurried() {
+                return checked.map_err(|error| {
+                    anyhow!("{error:#}; the lock may stay after a second signal: {UNLOCK}")
+                });
+            }
             let _ = self.unlock(Some(owner));
         }
         checked
@@ -1076,7 +1097,13 @@ impl Remote<'_> {
         if self.hurried() {
             outcome.fail("the lock stays after a second signal: run kit deploy unlock".to_owned());
         } else if let Err(error) = self.unlock(Some(owner)) {
-            outcome.fail(format!("{error:#}"));
+            // A second signal stops the unlock under way.
+            let stays = if self.hurried() {
+                format!("; the lock may stay: {UNLOCK}")
+            } else {
+                String::new()
+            };
+            outcome.fail(format!("{error:#}{stays}"));
         }
     }
 
