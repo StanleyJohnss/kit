@@ -424,10 +424,16 @@ impl Encoder {
         let mut command = Process::new(ffmpeg);
         command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
         command.args(["-f", "image2pipe", "-framerate", &fps, "-c:v", "mjpeg", "-i", "-"]);
-        // Frames drawn at a higher pixel ratio are scaled down to the film's size.
-        if scene.scale != 1.0 {
-            command.arg("-vf").arg(format!("scale={}:{}:flags=lanczos", scene.width, scene.height));
-        }
+        // Frames drawn at a higher pixel ratio are scaled down to the film's size. The JPEG
+        // frames are full range, which ffmpeg 9 keeps in the H.264 stream (6.1 converted them),
+        // so the filter converts them to the limited range players expect and -color_range
+        // tags the stream.
+        let scale = if scene.scale != 1.0 {
+            format!("scale={}:{}:flags=lanczos:out_range=tv", scene.width, scene.height)
+        } else {
+            "scale=out_range=tv".to_owned()
+        };
+        command.args(["-vf", &scale, "-color_range", "tv"]);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string()]);
         command.args(["-pix_fmt", "yuv420p", "-profile:v", "high", "-fps_mode", "cfr"]);
         command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(temp);

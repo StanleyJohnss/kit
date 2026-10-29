@@ -289,10 +289,13 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         None => default_out(ctx.project.as_ref(), "film")?
             .join(format!("{}-{name}.mp4", stem(&args.video))),
     };
+    // The poster is a JPEG and stays full range; the video is converted to the limited range,
+    // which ffmpeg 9 does not do by itself for a full-range source.
     let scale = format!("scale={width}:{height}:flags=lanczos");
+    let video_scale = format!("{scale}:out_range=tv");
     let crf = args.crf.unwrap_or(crf).to_string();
     let bytes = write_with(&ffmpeg, &out, |command| {
-        command.arg("-i").arg(url(&args.video)).args(["-vf", &scale]);
+        command.arg("-i").arg(url(&args.video)).args(["-vf", &video_scale, "-color_range", "tv"]);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
         command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
     })?;
