@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command as Process, Stdio};
+use std::process::{Child, ChildStdout, Command as Process, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,7 +45,7 @@ pub struct DeployConfig {
 pub struct Args {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Seconds the health check waits for a 2xx answer.
+    /// Seconds `after` may run, and the health check waits for a 2xx answer.
     #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 }
@@ -87,6 +87,9 @@ struct Outcome {
     failure: Option<String>,
     rolled_back: bool,
     removed: Vec<String>,
+    /// What went wrong after the switch besides `failure`: switching back, `after` for the
+    /// release switched back to, removing releases.
+    error: Option<String>,
     log: PathBuf,
 }
 
@@ -113,15 +116,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             if ctx.json {
                 print_json(&outcome)?;
             }
-            match (&outcome.failure, &outcome.previous) {
-                (None, _) => Ok(()),
-                (Some(_), Some(previous)) => {
-                    bail!("the release failed; {previous} is live again, log in {}", log.display())
+            let live = match (&outcome.failure, outcome.rolled_back, &outcome.previous) {
+                (None, ..) => format!("{} is live", outcome.release),
+                (Some(_), true, Some(previous)) => {
+                    format!("the release failed; {previous} is live again")
                 }
-                (Some(_), None) => bail!(
-                    "the release failed and stays live: there is none to roll back to, log in {}",
-                    log.display()
-                ),
+                (Some(_), false, Some(_)) => "the release failed and stays live".to_owned(),
+                (Some(_), _, None) => {
+                    "the release failed and stays live: there is none to roll back to".to_owned()
+                }
+            };
+            match (&outcome.failure, &outcome.error) {
+                (None, None) => Ok(()),
+                (_, Some(error)) => bail!("{live}, but {error}; log in {}", log.display()),
+                (Some(_), None) => bail!("{live}, log in {}", log.display()),
             }
         }
         Some(Command::Rollback { release }) => {
@@ -137,7 +145,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
         Some(Command::List) => {
             let remote = Remote { ssh: &ssh, target: &target, log: None };
-            let (live, releases) = remote.list()?;
+            let (live, _, releases) = remote.list()?;
             if ctx.json {
                 return print_json(&serde_json::json!({ "live": live, "releases": releases }));
             }
@@ -163,6 +171,20 @@ fn deploy(
     say: &dyn Fn(String),
 ) -> Result<Outcome> {
     let target = remote.target;
+    // git archive takes globs as well; kit checks the plain paths before it reaches the host.
+    for path in target.paths.iter().filter(|path| !path.contains(['*', '?', '['])) {
+        let object = format!("HEAD:./{}", path.trim_end_matches('/'));
+        let found = Process::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["cat-file", "-e", &object])
+            .stderr(Stdio::null())
+            .status()
+            .context("running git")?;
+        if !found.success() {
+            return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
+        }
+    }
     if !git(root, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
         say("uncommitted changes stay out: kit deploys HEAD".into());
     }
@@ -178,10 +200,12 @@ fn deploy(
         .context("starting git archive")?;
     let input = archive.stdout.take().context("git archive without stdout")?;
     let (code, bytes, _) = remote.call("unpack", &[&release], Some(input))?;
-    if !archive.wait()?.success() {
+    let archived = archive.wait()?;
+    // The host's error first: when the host stops reading, git archive dies of SIGPIPE.
+    remote.check("unpack", code)?;
+    if !archived.success() {
         bail!("git archive failed");
     }
-    remote.check("unpack", code)?;
     say(format!(
         "{}:{}/releases/{release}: {} in {:.1}s",
         target.host,
@@ -195,15 +219,21 @@ fn deploy(
         log: remote.log.map(Path::to_path_buf).unwrap_or_default(),
         ..Outcome::default()
     };
-    let switched = remote.switch(&release)?;
-    outcome.previous = switched.previous.clone();
+    outcome.previous = match remote.switch(&release) {
+        Ok(previous) => previous,
+        // A release that never went live leaves the list, so a later rollback cannot pick it.
+        Err(error) => match remote.remove(&[&release]) {
+            Ok(()) => return Err(error),
+            Err(removing) => bail!("{error:#}; {release} stays in releases/: {removing:#}"),
+        },
+    };
     say(format!(
         "{}:{}/current -> {release}, was {}",
         target.host,
         target.base,
-        switched.previous.as_deref().unwrap_or("none")
+        outcome.previous.as_deref().unwrap_or("none")
     ));
-    outcome.failure = switched.failure;
+    outcome.failure = remote.after(timeout).unwrap_or_else(|error| Some(format!("{error:#}")));
     if outcome.failure.is_none()
         && let Some(url) = &target.health
     {
@@ -222,31 +252,45 @@ fn deploy(
     if let Some(failure) = &outcome.failure {
         say(short(failure));
         let Some(previous) = outcome.previous.clone() else { return Ok(outcome) };
-        let back = remote.switch(&previous)?;
-        // A failed release leaves the list, so a later rollback cannot pick it.
-        let (code, _, _) = remote.call("remove", &[&release], None)?;
-        remote.check("remove", code)?;
-        say(format!("{}:{}/current -> {previous}, removed {release}", target.host, target.base));
-        if let Some(failure) = back.failure {
-            bail!("{previous} is live again, but {failure}");
+        if let Err(error) = remote.switch(&previous) {
+            outcome.error = Some(format!("switching back to {previous} failed: {error:#}"));
+            return Ok(outcome);
         }
         outcome.rolled_back = true;
+        say(format!("{}:{}/current -> {previous}, was {release}", target.host, target.base));
+        let mut errors = Vec::new();
+        match remote.after(timeout) {
+            Ok(None) => {}
+            Ok(Some(failure)) => errors.push(failure),
+            Err(error) => errors.push(format!("{error:#}")),
+        }
+        // A failed release leaves the list, so a later rollback cannot pick it.
+        match remote.remove(&[&release]) {
+            Ok(()) => say(format!("removed {release}")),
+            Err(error) => errors.push(format!("removing {release} failed: {error:#}")),
+        }
+        outcome.error = (!errors.is_empty()).then(|| errors.join("; "));
         return Ok(outcome);
     }
-    let (live, releases) = remote.list()?;
-    let old = stale(&releases, live.as_deref(), target.keep);
-    if !old.is_empty() {
-        let names: Vec<&str> = old.iter().map(String::as_str).collect();
-        let (code, _, _) = remote.call("remove", &names, None)?;
-        remote.check("remove", code)?;
-        say(format!("removed {} old releases, kept {}", old.len(), releases.len() - old.len()));
+    let prune = || -> Result<Vec<String>> {
+        let (live, _, releases) = remote.list()?;
+        let old = stale(&releases, live.as_deref(), target.keep);
+        if !old.is_empty() {
+            remote.remove(&old.iter().map(String::as_str).collect::<Vec<_>>())?;
+            say(format!("removed {} old releases, kept {}", old.len(), releases.len() - old.len()));
+        }
+        Ok(old)
+    };
+    match prune() {
+        Ok(old) => outcome.removed = old,
+        Err(error) => outcome.error = Some(format!("removing old releases failed: {error:#}")),
     }
-    outcome.removed = old;
     Ok(outcome)
 }
 
-/// Points `current` at `wanted`, or at the newest release older than the live one, runs
-/// `after` and the health check. A failure is an error: kit does not switch forward again.
+/// Points `current` at `wanted`, or at the release that was live before the live one was
+/// deployed, or else at the newest release older than it; runs `after` and the health check.
+/// A failure is an error: kit does not switch forward again.
 /// Returns the release that was live, the one now live and what the health check saw.
 fn rollback(
     remote: &Remote,
@@ -255,27 +299,28 @@ fn rollback(
     say: &dyn Fn(String),
 ) -> Result<(Option<String>, String, Option<String>)> {
     let target = remote.target;
-    let (live, releases) = remote.list()?;
+    let (live, before, releases) = remote.list()?;
     let release = match wanted {
         Some(name) if releases.iter().any(|release| release == name) => name.to_owned(),
         Some(name) => {
             return Err(usage(format!("{name}: no such release on {}", target.host)));
         }
-        None => releases
-            .iter()
-            .rev()
-            .find(|release| live.as_ref().is_some_and(|live| *release < live))
-            .cloned()
+        None => before
+            .filter(|before| releases.contains(before) && live.as_ref() != Some(before))
+            .or_else(|| {
+                let older = |release: &&String| live.as_ref().is_some_and(|live| *release < live);
+                releases.iter().rev().find(older).cloned()
+            })
             .with_context(|| format!("{}: no release older than the live one", target.host))?,
     };
-    let switched = remote.switch(&release)?;
+    let previous = remote.switch(&release)?;
     say(format!(
         "{}:{}/current -> {release}, was {}",
         target.host,
         target.base,
-        switched.previous.as_deref().unwrap_or("none")
+        previous.as_deref().unwrap_or("none")
     ));
-    if let Some(failure) = switched.failure {
+    if let Some(failure) = remote.after(timeout)? {
         bail!(failure);
     }
     let seen = match &target.health {
@@ -288,7 +333,7 @@ fn rollback(
         }
         None => None,
     };
-    Ok((switched.previous, release, seen))
+    Ok((previous, release, seen))
 }
 
 /// The releases past the newest `keep`, oldest first, never the live one.
@@ -307,12 +352,6 @@ fn stale(releases: &[String], live: Option<&str>, keep: usize) -> Vec<String> {
     old
 }
 
-struct Switched {
-    previous: Option<String>,
-    /// Why `after` failed, once `current` points at the release.
-    failure: Option<String>,
-}
-
 impl Remote<'_> {
     /// Runs ACTION of deploy.sh with `args`, `input` on its stdin. Returns the exit code, the
     /// bytes of input sent and the stdout.
@@ -322,6 +361,18 @@ impl Remote<'_> {
         args: &[&str],
         input: Option<ChildStdout>,
     ) -> Result<(Option<i32>, u64, String)> {
+        let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+        let mut child = self.spawn(action, args, stdin, Stdio::piped())?;
+        let writer = input.zip(child.stdin.take()).map(|(mut input, mut stdin)| {
+            thread::spawn(move || io::copy(&mut input, &mut stdin).unwrap_or(0))
+        });
+        let output = child.wait_with_output()?;
+        let bytes = writer.map_or(0, |writer| writer.join().unwrap_or(0));
+        Ok((output.status.code(), bytes, String::from_utf8_lossy(&output.stdout).into_owned()))
+    }
+
+    /// Starts ssh running ACTION of deploy.sh with `args`.
+    fn spawn(&self, action: &str, args: &[&str], stdin: Stdio, stdout: Stdio) -> Result<Child> {
         // ssh hands the command to the login shell on the host, which splits it into words.
         let mut command =
             format!("sh -c {} kit {action} {}", quote(SCRIPT), quote(&self.target.base));
@@ -342,21 +393,57 @@ impl Remote<'_> {
             }
             None => Stdio::inherit(),
         };
-        // BatchMode fails at once where ssh would ask; the keepalives end a dead connection.
-        let mut child = Process::new(self.ssh)
-            .args(["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-T", "--"])
+        // BatchMode fails at once where ssh would ask; ConnectTimeout bounds an unreachable
+        // host, and the keepalives end a dead connection.
+        let options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"];
+        Process::new(self.ssh)
+            .args(options)
+            .args(["-o", "ServerAliveInterval=15", "-T", "--"])
             .args([&self.target.host, &command])
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
+            .stdin(stdin)
+            .stdout(stdout)
             .stderr(stderr)
             .spawn()
-            .context("starting ssh")?;
-        let writer = input.zip(child.stdin.take()).map(|(mut input, mut stdin)| {
-            thread::spawn(move || io::copy(&mut input, &mut stdin).unwrap_or(0))
-        });
-        let output = child.wait_with_output()?;
-        let bytes = writer.map_or(0, |writer| writer.join().unwrap_or(0));
-        Ok((output.status.code(), bytes, String::from_utf8_lossy(&output.stdout).into_owned()))
+            .context("starting ssh")
+    }
+
+    /// Runs `after` in `current` for at most `timeout`. Returns why it failed, or None.
+    fn after(&self, timeout: Duration) -> Result<Option<String>> {
+        if self.target.after.is_empty() {
+            return Ok(None);
+        }
+        let mut child = self.spawn("after", &[&self.target.after], Stdio::null(), Stdio::null())?;
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let host = &self.target.host;
+        Ok(match status {
+            Some(status) if status.success() => None,
+            Some(status) => {
+                let code = status.code().map_or("a signal".to_owned(), |code| code.to_string());
+                Some(format!("{host}: after exited with {code}{}", self.last_line()))
+            }
+            // kit stops waiting; the command may still run on the host.
+            None => Some(format!(
+                "{host}: after did not finish in {}s{}",
+                timeout.as_secs(),
+                self.last_line()
+            )),
+        })
+    }
+
+    fn remove(&self, names: &[&str]) -> Result<()> {
+        let (code, _, _) = self.call("remove", names, None)?;
+        self.check("remove", code)
     }
 
     /// An error naming the action and the last line it wrote, unless it exited 0.
@@ -384,32 +471,31 @@ impl Remote<'_> {
         last.map_or(String::new(), |line| format!(": {}", short(&line)))
     }
 
-    fn switch(&self, release: &str) -> Result<Switched> {
-        let (code, _, stdout) = self.call("switch", &[release, &self.target.after], None)?;
+    /// Points `current` at `release`; returns the release that was live.
+    fn switch(&self, release: &str) -> Result<Option<String>> {
+        let (code, _, stdout) = self.call("switch", &[release], None)?;
+        self.check("switch", code)?;
         let Some(previous) = stdout.lines().find_map(|line| line.strip_prefix("switched ")) else {
-            self.check("switch", code)?;
             bail!("{}: switch printed no result", self.target.host);
         };
-        let previous = Some(previous.trim()).filter(|name| !name.is_empty()).map(str::to_owned);
-        let failure = (code != Some(0)).then(|| {
-            let code = code.map_or("a signal".to_owned(), |code| code.to_string());
-            format!("{}: after exited with {code}{}", self.target.host, self.last_line())
-        });
-        Ok(Switched { previous, failure })
+        Ok(Some(previous.trim()).filter(|name| !name.is_empty()).map(str::to_owned))
     }
 
-    /// The live release and every release, oldest first.
-    fn list(&self) -> Result<(Option<String>, Vec<String>)> {
+    /// The live release, the one live before it was deployed, and every release, oldest first.
+    fn list(&self) -> Result<(Option<String>, Option<String>, Vec<String>)> {
         let (code, _, stdout) = self.call("list", &[], None)?;
         self.check("list", code)?;
-        let live = stdout.lines().find_map(|line| line.strip_prefix("live "));
-        let live = live.filter(|name| !name.is_empty()).map(str::to_owned);
+        let named = |prefix: &str| {
+            let name = stdout.lines().find_map(|line| line.strip_prefix(prefix));
+            name.map(str::trim).filter(|name| release_name(name)).map(str::to_owned)
+        };
+        let (live, before) = (named("live "), named("before "));
         let names = stdout.lines().filter_map(|line| line.strip_prefix("release "));
         let mut releases: Vec<String> =
             names.filter(|name| release_name(name)).map(str::to_owned).collect();
         // Names start with the UTC time of the deploy.
         releases.sort();
-        Ok((live, releases))
+        Ok((live, before, releases))
     }
 }
 
@@ -591,8 +677,12 @@ mod tests {
 
         fn releases(&self) -> Vec<String> {
             let names = fs::read_dir(self.dir.join("host/releases")).unwrap();
-            let mut names: Vec<String> =
-                names.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            // Directories only: each release has a `.previous` file beside it.
+            let mut names: Vec<String> = names
+                .map(Result::unwrap)
+                .filter(|entry| entry.path().is_dir())
+                .map(|entry| entry.file_name().into_string().unwrap())
+                .collect();
             names.sort();
             names
         }
@@ -627,7 +717,8 @@ mod tests {
         assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
         assert_eq!(fs::read_to_string(bench.dir.join("host/after")).unwrap(), "1");
         assert_eq!(bench.releases(), vec![first.release.clone()]);
-        let target = bench.target(None);
+        // Keeps the first release through the fourth deploy below.
+        let target = Target { keep: 3, ..bench.target(None) };
         let second = bench.deploy(&target, "3");
         let remote = Remote { ssh: &bench.ssh, target: &target, log: None };
         let (previous, release, _) =
@@ -635,6 +726,10 @@ mod tests {
         assert_eq!((previous, release), (Some(second.release), first.release.clone()));
         assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
         assert!(rollback(&remote, None, Duration::from_secs(1), &|_| {}).is_err());
+        // The release rolled back from is newer, but the one live before the deploy wins.
+        bench.deploy(&target, "4");
+        let (_, release, _) = rollback(&remote, None, Duration::from_secs(1), &|_| {}).unwrap();
+        assert_eq!(release, first.release);
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 }
