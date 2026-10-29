@@ -98,9 +98,13 @@ pub fn run(ctx: &Ctx) -> Result<()> {
 
 /// The proxy URL without the user name and password it may carry.
 fn redact(url: &str) -> String {
-    let Some(at) = url.rfind('@') else { return url.to_owned() };
-    let scheme = url.find("://").map_or("", |end| &url[..end + 3]);
-    format!("{scheme}***@{}", &url[at + 1..])
+    match tools::proxy_url(url) {
+        Some(proxy) => {
+            let login = if proxy.login { "***@" } else { "" };
+            format!("{}://{login}{}", proxy.scheme, proxy.host)
+        }
+        None => "a URL kit cannot parse".to_owned(),
+    }
 }
 
 fn program(name: &'static str) -> Result<(PathBuf, Option<String>), String> {

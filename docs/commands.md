@@ -20,18 +20,47 @@ come from the transcript study described there.
     stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
     table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `hide`
     is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
-    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
+    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check` and
+    `kit shot --pages`;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
-  - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
+  - `[deploy]`: the host, directory and checks of `kit deploy`;
+  - `[site]`: `forbidden`, the words `kit site check` reports in visible text, and
+    `indexable`, whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
-- Commands that start a browser take one of the machine's browser slots, a flock on
-  `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
-  slots, by default half the cores and at least 2. A command that waits for a slot says so on
-  stderr and gives up after its `--timeout`.
+- The browser commands share one Chromium per machine, one per executable, switches (the proxy
+  among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
+  which Chromium takes from the command that starts it, so a command with other values gets a
+  Chromium of its own. Chromium gets no `TMPDIR`, which may lie in a job's directory that goes
+  away while Chromium runs on. The first command starts it through the hidden
+  `kit browser-keeper`, which leads a process group of its own with Chromium in it and has the pidfile
+  `<state>/pids/browser-<hash>.json`. Chromium writes its DevTools endpoint into its profile,
+  `<state>/browser/<hash>/profile/DevToolsActivePort`, and later commands connect there. They
+  connect one at a time under the flock `<state>/browser/<hash>/launch.lock`, so two never
+  start two browsers. A keeper that is gone, or a Chromium that does not answer, is replaced:
+  kit stops its process group, Chromium with it, removes the profile and starts anew. On Linux
+  Chromium also dies with a keeper that was killed outright, and a keeper whose Chromium exits
+  removes the profile and its pidfile and exits too. It first writes Chromium's exit status
+  into `<state>/browser/<hash>/exited`, so a command waiting for a Chromium that exits at
+  start fails within a second with that status. Chromium's output is in
+  `<state>/browser/<hash>/chromium.log`.
+- Each command works in browser contexts of its own, a fresh one per page, and disposes them
+  when it ends; it never closes the shared Chromium. A command that is killed outright loses
+  its connection, and Chromium disposes its contexts by itself.
+- Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
+  is connected and sets the file's time when it lets go. The keeper checks every second; when
+  nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds
+  old (default 120, read by the command that starts the keeper), it ends Chromium (SIGTERM,
+  then SIGKILL after 5 s), removes the profile and its pidfile, and exits. The next command
+  starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
+- Commands that use the browser take one of the machine's browser slots, a flock on
+  `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
+  Chromium at once. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
+  least 2. A command that waits for a slot says so on stderr and gives up after its
+  `--timeout`.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
-  cannot use. On Ctrl-C, SIGTERM or SIGHUP kit closes Chromium, removes its profile and exits
+  cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
 
 ## kit doctor
@@ -53,6 +82,28 @@ script's.
 The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file, opened as
 `file://` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
 proxy).
+
+`kit shot --pages --base URL` takes no target: it shoots every page of `pages` in `[page]` of
+`kit.toml`, the list `kit site check` reads, on the site at URL, page after page in one
+browser, with the same flags and settings for each. The pages are paths joined to URL as in
+`kit site check`, and their files are named as a target with the page's URL would name them,
+all in one directory:
+
+```
+$ kit shot --pages --base localhost:4321 --out /tmp/main
+/tmp/main/index-1440.png 1440x900 11 KB
+/tmp/main/index-390.png 780x1800 19 KB
+/tmp/main/pricing-1440.png 1440x900 11 KB
+/tmp/main/pricing-390.png 780x1800 20 KB
+```
+
+The scenario: shoot main into one directory, change the code, shoot the branch into another
+and compare the two directories with `kit img diff DIR_A DIR_B`. It replaces acme-dashboard's
+`capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
+`https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `kit.toml` without `pages`, a path
+that does not join to the base and two pages that would write the same file, such as `/a/` and
+`/a.html`, exit with 2. A page that fails stops the run as a failing capture does, with the
+page's URL in the error.
 
 Flags, with what agents used in ~480 scratch scripts:
 
@@ -257,12 +308,8 @@ Next, in separate PRs:
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
 
-Next, with `kit img diff` of two folders: `--pages` shoots the page list of `kit.toml` (`pages`
-in the `[page]` table, shared with `kit site check`) against the base URL from `--base` (later
-from `kit dev`), at the widths and schemes of the settings, with today's file names, into one
-folder. The scenario: shoot on main, change, shoot on the branch, diff the two folders; with
-`--serve` kit starts and stops the server. It replaces acme-dashboard's `capture-app.sh` (98
-runs), which stopped Studio with `pkill -f`, and `compare.mjs` (~230 runs).
+Next for `--pages`: with `--serve`, the base URL comes from the server `kit dev` starts, and kit
+stops it after the run; `capture-app.sh` stopped Studio with `pkill -f`.
 
 ## kit probe — layout measurements
 
@@ -538,7 +585,17 @@ The scene contract of the four project renderers stays:
   `#stage`, which for `render` must sit on whole pixels and have the film's size;
 - `film.json` next to the scene sets `width`, `height`, `duration`, `fps` (30 by default) and
   `scale` (1), and reaches the scene as `window.FILM` before its own scripts run;
-- `window.CUES` and `sfx.json` set the sounds (not used yet).
+- `window.CUES`, read once the assets are ready, lists the sound effects as
+  `{ sfx, t, gain = 0.5 }`: the effect `sfx.json` names `sfx` peaks at film time `t`. kit takes
+  the first `sfx.json` in the film's directory or above it, up to its repository. An entry
+  `{ url | file, peak }` is a URL fetched once into `$XDG_CACHE_HOME/kit/sfx/` (`~/.cache/kit`)
+  or a file next to sfx.json, and `peak` is the second of its peak. A download with no audio
+  ffmpeg can decode, such as an HTML page served with 200, an image or a silent video, is an
+  error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop the downloads
+  and the mix too;
+- film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
+  `trackDrop`, the second of the drop in the audio file, and `drop`, the film's second it lands
+  on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit` (0.84) and `leadLowpass` (Hz).
 
 `FILM` is film.json with the flags applied: `--no-captions` sets `FILM.captions = false`,
 `--param KEY=VALUE` sets a dotted path such as `music.bpm=148` (the value is JSON when it parses,
@@ -548,8 +605,8 @@ pixel ratio. A missing scene, a film.json that is not an object and a film witho
 height or duration exit with 2.
 
 **`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--scale S] [--param K=V]
-[--no-captions]`**, where FILM is the film's directory (with `scene.html`) or a scene's HTML
-file, renders the film without sound:
+[--no-captions] [--music F | --no-music]`**, where FILM is the film's directory (with
+`scene.html`) or a scene's HTML file, renders the film with its soundtrack:
 
 ```
 $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
@@ -565,6 +622,21 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
 - the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
   succeeds, so a failed or interrupted render leaves the old MP4; ffmpeg runs in its own
   process group and is killed with it;
+- the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
+  so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
+  more ffmpeg run copies the video and the soundtrack into the MP4:
+  - the music starts at `trackDrop − drop` in the file, so its drop lands on the film's, with
+    silence before it when `trackDrop` is less than `drop`; it fades in over 0.04 s and out over
+    `fadeOut`, and with `leadLowpass` it is low-passed until the drop;
+  - each cue's effect starts at `t − peak` through `adelay`, at its `gain`;
+  - `amix normalize=0` over silence of the film's length, then `loudnorm I=-14 TP=-1.5 LRA=11`,
+    or with `"loudness": "linear"` one gain measured first that brings the mix to -14 LUFS, so
+    a quiet build stays quiet; then `alimiter` at `limit`, cut to the film's length;
+  - AAC 192k at 48 kHz;
+- `--music F` takes another audio file for the same cut, `--no-music` leaves the effects alone.
+  A music file film.json names and nobody has fetched is a warning, and the film gets its
+  effects only; a missing `--music` file, bad `music` values, a cue sfx.json does not name and
+  cues without sfx.json exit with 2;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
   directory; `--out` must end in `.mp4`. Every 300 frames kit prints the progress to stderr;
 - missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
@@ -587,24 +659,102 @@ $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --she
 /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
 ```
 
+The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
+ffprobe (exit 3 without them). A missing file and one ffprobe cannot read as a video exit
+with 2. They pass the file to ffmpeg as `file:PATH`, so a name that starts with `-` or holds a
+colon stays a file name. The video's size is the picture's after the stream's rotation, as
+ffmpeg decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's,
+up to the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C,
+SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its temporary file and exits with
+128 plus the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays
+ignored, and the encode goes on.
+
+**`kit film look MP4 --at T1,T2… | --every S [--crop X,Y,W,H] [--zoom F] [--sheet] [--out DIR]`**
+saves the frames at those times as `look-T.png` in `film/NAME/` of kit's output directory, NAME
+being the file name without `.mp4`, or in `--out DIR`. Each frame comes from its own
+`ffmpeg -ss T -i MP4 -frames:v 1` through a pipe, without a glob or `-vsync`; a time inside
+the last frame's span gives that frame. `--crop` cuts a
+box in the video's pixels, `--zoom` then scales by the factor with `kit img zoom`'s filters,
+and `--sheet` lays the frames out on `look-sheet.png` like `stills --sheet`. Times follow the
+rules of `stills`; a time at or past the end, a box outside the video and a frame over 16,384
+pixels a side exit with 2.
+
+```
+$ kit film look /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/look-2.00.png 960x540 97 KB
+```
+
+**`kit film probe MP4 [--sources PATH,…]`** prints what a check of a finished film needs:
+
+```
+$ kit film probe /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4 1080x1920 30 fps 3.00s h264 yuv420p 3.0 MB
+audio: aac 48000 Hz 2 ch
+loudness: -20.2 LUFS, range 20 LU, true peak -1.4 dBTP
+black: none
+frozen: none
+```
+
+- the size, frame rate, length, codec, pixel format and file size from ffprobe, and the first
+  audio stream or `none`;
+- one decoding pass of ffmpeg: `ebur128=peak=true` gives the integrated loudness, the
+  loudness range and the true peak of the audio; `blackdetect=d=0.1:pix_th=0.1` the spans of
+  black frames; `freezedetect=d=1` the spans where the picture stands still for a second or
+  more, a span still open at the end lasting to the end;
+- `--sources` names the files and directories the video is made from. kit walks them, skipping
+  hidden names, symlinked directories, dangling symlinks and the video itself, and prints `fresh` when every file
+  is older than the video, or `stale` with the count and the newest file, and then exits
+  with 1. A source that does not exist exits with 2.
+
+Black and frozen spans and the loudness are facts for the agent to judge, since a fade from
+black or a held title card is often intended, so they do not change the exit code.
+
+**`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]`** encodes
+the video for a site, the step `site-files.sh` repeats in Sundial and polyshop:
+
+```
+$ kit film web /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.mp4 1920x1080 536 KB
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.jpg 1920x1080 155 KB
+```
+
+- the profiles are 16x9 at 1920×1080 and crf 26, 9x16 at 1080×1920 and crf 24, and clip at
+  720×1280 and crf 26; `--crf` overrides the profile's;
+- the video goes through `scale=W:H:flags=lanczos`, libx264 `-preset slow -pix_fmt yuv420p
+  -movflags +faststart` and AAC 128k;
+- `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
+  through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
+- a video whose aspect ratio is not the profile's, a poster time at or past the end and an
+  `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
+- the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
+  written to a new hidden file next to it and renamed over it when ffmpeg succeeds and wrote
+  something.
+
+**`kit film sound FILM [--out F.m4a | --measure]`** takes the scene flags and `--music F |
+--no-music`, opens the scene for its cues and mixes the soundtrack alone into `film/NAME.m4a` of
+kit's output directory. `--measure` mixes it to a temporary file and prints the loudness of what
+the film would get, AAC encode included, which can push the true peak over the limiter's
+ceiling. A film with no music and no cues exits with 2.
+
+```
+$ kit film sound ~/dev/polyshop/design/video/films/results
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.m4a 12s 100 KB  music runtime/music/drake-idgaf.m4a not found: effects only
+$ kit film sound ~/dev/polyshop/design/video/films/results --no-music --measure
+-15.4 LUFS, true peak -1.4 dBTP, range 10.7 LU
+```
+
 Next, in separate PRs:
 
 - **`--jobs N`**: several tabs drawing frames side by side with a reordering window, as
   polyshop does. polyshop starts a browser per job, because screenshots of pages in one
   browser queue behind one another; this waits for the shared browser.
-- **Sound**: `--music F|--no-music` and `sound [--measure]`. AAC 192k, 48 kHz; the music is cut
-  so that `trackDrop` falls on the film's drop; the cues are laid on with `adelay` and
-  `amix normalize=0`, then `loudnorm I=-14 TP=-1.5` and `alimiter 0.84`.
-- `check --pure t,…`: the frame at time t does not change when rendered again.
-- `look MP4 --at|--every [--crop --zoom --sheet]`.
-- `probe MP4`: ffprobe, R128 loudness, black and frozen frames, freshness against the sources.
-- `web MP4 --profile 16x9|9x16|clip --poster t`: sizes 1920:1080, 1080:1920 and 720:1280, crf
-  24–28, AAC 128k, the poster through `-ss t -frames:v 1 -q:v 3`.
+- `check --pure t,…`: the frame at time t does not change when drawn again after other
+  frames, which `--jobs` relies on.
 - Music analysis (BPM, drops).
 
-kit launches Chromium with the switches of `kit shot` plus `--allow-file-access-from-files`,
-which the Sundial, polyshop and ratecard renderers pass so that a scene can read its sibling
-files. polyshop and Sundial also pass `--font-render-hinting=none`, which kit does not, so
+The film commands share a Chromium started with the switches of `kit shot` plus
+`--allow-file-access-from-files`, which the Sundial, polyshop and ratecard renderers pass so
+that a scene can read its sibling files. polyshop and Sundial also pass `--font-render-hinting=none`, which kit does not, so
 glyph edges may differ by a hair from their renders.
 
 Sources:
@@ -878,9 +1028,10 @@ request short and it times out, kit names what the attempt before it saw. `--jso
 
 ## kit site check — site checks
 
-`kit site check TARGET [--timeout 30]` opens every page of a site at 1440, 390 and 360 and
-checks it the way `~/dev/appdock/tests/smoke.spec.ts` does. TARGET is a site such as
-`localhost:4321` or `https://example.com`. The pages are, in order:
+`kit site check [TARGET] [--live URL] [--timeout 30]` opens every page of a site at 1440, 390
+and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do.
+TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
+site over HTTP as well, or alone without TARGET. The pages are, in order:
 
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
@@ -899,6 +1050,7 @@ line each, after the page's path:
 / anchor: a "Pricing" -> #pricing: no such element
 / 360 overflow 28px: div +28
 / console error: analytics failed to load
+/ axe color-contrast: main > p and 2 more: Element has insufficient color contrast of 1.91 (…
 /gone.html status 404
 /about.html no problems
 kit: problems on 4 of 22 pages
@@ -915,6 +1067,13 @@ kit: problems on 4 of 22 pages
   page shows more than once;
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or `name` (`#top` is fine), as on a one-page site whose section was renamed;
+- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at 1440, one line per rule:
+  the first element, how many more there are, and what is wrong with the first. axe-core 4.13.0
+  is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
+  frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
+  sandboxed frames, where axe cannot run and would hold the audit up;
+- `axe failed`: the audit itself failed, such as when the page's own axe-core is running; the
+  width's other checks stand;
 - `did not load`: the page did not open within `--timeout`; its other widths are skipped.
 
 The text checks read visible text, as `kit probe` does: text inside `[role=img]` mockups,
@@ -924,12 +1083,45 @@ fonts still loading) print as `warning:` lines and leave the exit code alone. Pr
 page exit 1. `--json` prints an array with one object per page: `url`, `status`, `problems`
 and `warnings`. `--timeout` bounds the browser slot, each sitemap and each page load.
 
+`--live URL` takes an `https://` URL and checks the site as search engines and link previews
+meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
+The certificate is checked on every request: an expired one, or one for another host, shows as
+`did not load`. The results come after TARGET's, one per URL, with paths on URL:
+
+```
+$ kit site check --live https://verifio.example
+http://verifio.example/ no problems
+https://www.verifio.example/ no problems
+/robots.txt no Sitemap line
+/sitemap.xml no sitemap, here or at /sitemap-index.xml
+/ noindex: X-Robots-Tag "noindex, nofollow, noarchive, nosnippet, noimageindex"
+kit: problems on 3 of 5 pages
+```
+
+- `http://HOST/` and the www twin (`www.HOST`, or HOST without `www.`, when its name resolves;
+  `www.HOST` only when a made-up name under HOST does not, as under the wildcards of github.io
+  and netlify.app) must reach URL's origin over https with 200, in at most 2 redirects, each
+  permanent; a 302, 303 or 307 is reported as `temporary redirect`;
+- `/robots.txt` must answer 200, name the sitemap in a `Sitemap:` line and not
+  `Disallow: /` for `User-agent: *`. When the site is not indexable, a missing robots.txt and
+  sitemap are fine;
+- the sitemaps robots.txt names, else the first of `/sitemap.xml` and `/sitemap-index.xml`
+  that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
+  sitemaps are checked in its report;
+- every page, from `[page] pages`, else the sitemap, else URL alone, must answer 200 without a
+  redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
+  may say `noindex` or `none`; with `indexable = false` one of them must. Its
+  `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
+  once.
+
+When `/robots.txt` does not load at all, the live check stops there. Pages are fetched one at a
+time: the 344 pages of astro.build take about two minutes.
+
 Next:
 
-- accessibility by axe WCAG 2.2 AA, without the `[role=img]` mockups and sandboxed frames, as
-  in `~/dev/appdock/scripts/axe.mjs` and `tests/a11y.spec.ts`; axe-core embedded in the binary
-  and run in the page;
-- `--live URL`: noindex and robots, the sitemap, OG images, TLS and redirects.
+- `--live`: a certificate that expires within 14 days. reqwest gives no certificate through the
+  proxy tunnel, so it needs a TLS verifier of kit's own that records it;
+- `--live`: fetch pages in parallel.
 
 ## kit test — test selection
 
@@ -1238,16 +1430,70 @@ log name. The flag is for auto mode, which refused 80 commands, 37 of them on re
 `kit ssh run` without `--write` is a read-only inspection, and an agent that passes no
 `--write` for a script that writes misleads it.
 
-`ssh run` is built and merged on its own, before `deploy`.
+**`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
+release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
+and **`deploy list`** prints the releases, oldest first, with ` live` after the live one.
 
-**`deploy`**:
+```toml
+[deploy]
+host = "web"                    # an alias from ~/.ssh/config, or USER@HOST
+path = "/srv/app"               # holds releases/ and current
+paths = ["dist", "server"]      # the paths of the commit to publish; all of it by default
+keep = 5                        # releases kept, the default
+after = "systemctl reload app"  # run on the host in current after a switch
+health = "https://app.example/health"
+```
 
-1. an archive of what is committed (`git archive`);
-2. upload and unpack into `releases/<stamp>-<sha>`;
-3. an atomic switch (`current.next` and `mv -Tf`);
-4. a health check;
-5. the last N releases kept, and a rollback.
+```
+$ kit deploy
+web:/srv/app/releases/20261029T141616Z-442bf4d: 358 B in 0.4s
+web:/srv/app/current -> 20261029T141616Z-442bf4d, was 20261028T090102Z-b484e48
+https://app.example/health: answered 200 OK
+removed 1 old releases, kept 5
+```
 
-Models: `~/dev/ratecard/deploy/deploy.sh`, `~/dev/verifio/docs/deployment.md`,
-`~/dev/box/setup/push-to-server`. Only the owner runs a deploy; a merge needs a review at
-`xhigh` first.
+1. `git archive --format=tar.gz HEAD -- PATHS` goes to the host over ssh; uncommitted changes
+   stay out, and kit says so. On the host it unpacks into `releases/NAME.partial` and renames
+   that to `releases/NAME`, where NAME is the UTC time and the short SHA, so names sort by the
+   time of the deploy, and records the live release in `releases/NAME.previous`. A name that
+   exists, or an archive that fails, stops the deploy with the live release untouched, and the
+   error quotes the host's side first. A path in `paths` that HEAD lacks exits 2 before kit
+   reaches the host; kit leaves globs and pathspec magic (`:!docs`) to git.
+2. The switch makes `current.next`, a relative link to the release, and renames it over
+   `current` (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A
+   `current` that is a directory rather than a link stops it. A failed switch removes the
+   release it was given, so a rollback cannot pick a release that was never live.
+3. kit prints the switch, then runs `after`, when set, with `sh -c` in `current` as a call of
+   its own. It waits for it up to `--timeout`; past that it stops waiting, though the command
+   may still run on the host, and counts it as a failure. Then the health URL must answer with
+   a 2xx status, asked every half second through the proxy until `--timeout`.
+4. A failed `after` or health check switches `current` back to the release that was live,
+   runs `after` again for it, removes the failed release and exits 1. On a first deploy there
+   is nothing to go back to: the failed release stays live, and kit exits 1.
+5. After a good deploy kit removes the releases older than the newest `keep`, never the live
+   one or the one live before it, which a rollback goes back to. A removal renames the release
+   to `NAME.partial` first, so a delete that fails partway leaves no half release in the list.
+
+When switching back, `after` for the release switched back to, or a removal fails, kit still
+prints the outcome, and the error says which release is live. When switching back fails, kit
+asks the host which release is live, since ssh can fail after the switch, and says when it
+cannot tell. `rollback` without RELEASE picks the release that was live before the live one
+was deployed, or, when that one is gone, the newest release older than the live one; it
+switches to it, runs `after` and the health check, and a failure there exits 1 and stays on
+that release. Every call is
+`ssh -o BatchMode=yes -o ConnectTimeout=15 -T -- HOST sh -c SCRIPT kit ACTION ...` with kit's
+script and its arguments quoted for the host's shell, so the host needs a POSIX `sh`, `tar`
+and `gzip`, and nothing of kit. The host's stderr, `after`'s output among it, goes to
+`deploy/HOST-TIME-deploy.log` (`-rollback.log`) in kit's output directory, and an error quotes
+its last line. `--json` prints `release`, `bytes`, `previous`, `health`, `failure`, `live`
+(null when kit cannot tell), `rolled_back`, `removed`, `error` and `log`; for `rollback`,
+`release`, `previous`, `health` and `log`; for `list`, `live` and `releases`. Settings
+missing or wrong exit 2.
+
+Only the owner runs a deploy; a merge needs a review at `xhigh` first.
+
+Next: a lock against two deploys of one host at once, a local build step before the archive
+(verifio publishes `dist/`), files shared between releases (`.env`, data), removing
+`.partial` directories an interrupted upload or a failed removal leaves, stopping `after` on
+the host when it runs past `--timeout`, and switching back when kit is interrupted after the
+switch.

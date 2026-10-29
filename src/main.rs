@@ -1,4 +1,5 @@
 mod browser;
+mod deploy;
 mod dev;
 mod doctor;
 mod film;
@@ -19,6 +20,7 @@ mod shell;
 mod shot;
 mod site;
 mod slot;
+mod soundtrack;
 mod ssh;
 mod task;
 mod test;
@@ -71,7 +73,7 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
-    /// Video from an HTML scene: render it to MP4 or take stills.
+    /// Video from an HTML scene: render it or take stills; look at, probe and encode an MP4.
     #[command(subcommand)]
     Film(film::Command),
     /// Tasks in worktrees of their own: start one, land it after its PR merged.
@@ -88,6 +90,11 @@ enum Command {
     Issue(issue::Command),
     /// Run the test stages from kit.toml that a change touches, or all of them.
     Test(test::Args),
+    /// Publish HEAD to the host in kit.toml as a new release, or roll back or list releases.
+    Deploy(deploy::Args),
+    /// Run the shared Chromium until it stands idle; the browser commands start it.
+    #[command(name = "browser-keeper", hide = true)]
+    BrowserKeeper(browser::KeeperArgs),
     /// Replace text, a regular expression or a Markdown section in files, all or nothing.
     Replace(replace::Args),
     /// Search and count the transcripts of Claude Code and Codex.
@@ -119,6 +126,8 @@ fn main() -> ExitCode {
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
+        Command::Deploy(args) => deploy::run(&ctx, args),
+        Command::BrowserKeeper(args) => browser::keep(args),
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
     });

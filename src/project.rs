@@ -11,6 +11,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::deploy::DeployConfig;
 use crate::dev::DevConfig;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
@@ -24,6 +25,8 @@ use crate::test::TestConfig;
 pub struct Config {
     /// The project name; by default the directory of the main worktree.
     pub name: Option<String>,
+    #[serde(default)]
+    pub deploy: DeployConfig,
     #[serde(default)]
     pub page: PageConfig,
     #[serde(default)]
@@ -182,6 +185,14 @@ pub fn state_dir() -> Result<PathBuf> {
     }
 }
 
+/// Where kit keeps the downloads it reuses: `$XDG_CACHE_HOME/kit` or `~/.cache/kit`.
+pub fn cache_dir() -> Result<PathBuf> {
+    match env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute()) {
+        Some(dir) => Ok(dir.join("kit")),
+        None => Ok(home()?.join(".cache/kit")),
+    }
+}
+
 /// Why results go where they go without `--out`.
 #[derive(Clone, Copy, PartialEq)]
 pub enum OutBase {
@@ -214,13 +225,6 @@ pub fn out_base(project: Option<&Project>) -> (PathBuf, OutBase) {
 
 fn temp_base() -> PathBuf {
     env::temp_dir().join(format!("kit-{}", uid()))
-}
-
-/// kit's directory in the system temporary directory, created for this user alone.
-pub fn private_temp() -> Result<PathBuf> {
-    let dir = temp_base();
-    private_dir(&dir)?;
-    Ok(dir)
 }
 
 /// The directory for `command`'s results without `--out`, created if missing.
