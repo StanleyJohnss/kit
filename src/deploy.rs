@@ -1582,13 +1582,14 @@ exit "$code"
             bench
         }
 
-        /// The host waits a second for kit's verdict past `--timeout`.
+        /// The host waits 3 seconds for kit's verdict past `--timeout`, room for a slow host
+        /// shell such as BusyBox's between `ready` and the verdict.
         fn remote<'a>(
             &'a self,
             target: &'a Target,
             signal: &'a dyn Fn() -> (i32, u32),
         ) -> Remote<'a> {
-            let margin = Duration::from_secs(1);
+            let margin = Duration::from_secs(3);
             let polled = Cell::default();
             Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin, polled }
         }
@@ -1886,7 +1887,7 @@ exit "$code"
         let unlocked = bench.remote(&target, &calm).unlock(None);
         assert!(unlocked.unwrap_err().to_string().contains("a switch still runs"));
         assert!(bench.locked());
-        // The host waits a second past --timeout for the verdict, then switches back.
+        // The host waits 3 seconds past --timeout for the verdict, then switches back.
         let deadline = Instant::now() + Duration::from_secs(10);
         while !bench.state().contains("done ") && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(100));
