@@ -1264,7 +1264,9 @@ recently updated one in any state, and
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
 - removes the task's worktree `.claude/worktrees/NAME` (a detached HEAD too), and no other,
-  only when its HEAD is in the PR's head, so the worktree of a later task with the same name
+  only when its HEAD, as git records it, is in the PR's head; one whose folder was deleted by
+  hand, which `git worktree list` shows as prunable, is the task's too and loses only git's
+  entry, so the worktree of a later task with the same name
   stays once it has commits of its own (one started from a base that fast-forwarded to the
   PR's head, with no commits yet, is removed); a PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;

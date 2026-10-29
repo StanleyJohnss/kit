@@ -102,7 +102,7 @@ impl Task {
     fn checked_out(self, has_config: bool) -> Result<Task> {
         let home = self.home();
         let mut linked = worktrees(&self.root)?.into_iter().skip(1);
-        if let Some(worktree) = linked.find(|worktree| same(&worktree.path, &home)) {
+        if let Some(worktree) = linked.find(|worktree| worktree.at(&home)) {
             if let Some(branch) = worktree.branch {
                 return Ok(Task { branch, ..self });
             }
@@ -337,7 +337,16 @@ fn default_branch(root: &Path) -> Result<String> {
 
 struct Worktree {
     path: PathBuf,
+    head: Option<String>,
     branch: Option<String>,
+}
+
+impl Worktree {
+    /// Whether this is the worktree at `home`; git keeps listing one whose folder was deleted,
+    /// at the path it had.
+    fn at(&self, home: &Path) -> bool {
+        same(&self.path, home) || (self.path == home && fs::symlink_metadata(home).is_err())
+    }
 }
 
 /// The repository's worktrees, the main one first.
@@ -347,7 +356,9 @@ fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     let mut found: Vec<Worktree> = Vec::new();
     for line in list.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
-            found.push(Worktree { path: PathBuf::from(path), branch: None });
+            found.push(Worktree { path: PathBuf::from(path), head: None, branch: None });
+        } else if let (Some(head), Some(last)) = (line.strip_prefix("HEAD "), found.last_mut()) {
+            last.head = Some(head.to_owned());
         } else if let (Some(branch), Some(last)) =
             (line.strip_prefix("branch refs/heads/"), found.last_mut())
         {
@@ -381,8 +392,9 @@ fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -
 }
 
 /// Removes the task's worktree only when its HEAD is in the merged PR, so the worktree of a
-/// later task with the same name stays; otherwise the reason it stays.
-fn remove_worktree(root: &Path, path: &Path, pr: &Landing) -> Result<(), String> {
+/// later task with the same name stays; otherwise the reason it stays. A worktree whose folder
+/// was deleted loses only git's entry.
+fn remove_worktree(root: &Path, worktree: &Worktree, pr: &Landing) -> Result<(), String> {
     // Gitea's merge commit from `kit pr merge --update` can be the PR's head and exist only on
     // origin; Gitea keeps it at refs/pull/N/head after deleting the branch.
     let commit = format!("{}^{{commit}}", pr.head_sha);
@@ -392,11 +404,11 @@ fn remove_worktree(root: &Path, path: &Path, pr: &Landing) -> Result<(), String>
             format!("the PR's head {} is not in this repository: {error}", pr.head_sha)
         })?;
     }
-    let head = git(path, &["rev-parse", "HEAD"]).map_err(|error| error.to_string())?;
-    if git(root, &["merge-base", "--is-ancestor", &head, &pr.head_sha]).is_err() {
+    let head = worktree.head.as_deref().ok_or("git lists no HEAD for it")?;
+    if git(root, &["merge-base", "--is-ancestor", head, &pr.head_sha]).is_err() {
         return Err(format!("HEAD {head} is not in #{}", pr.number));
     }
-    let path = path.to_string_lossy();
+    let path = worktree.path.to_string_lossy();
     git(root, &["worktree", "remove", &path]).map(drop).map_err(|error| error.to_string())
 }
 
@@ -413,14 +425,14 @@ fn land(
     // Only the linked worktree at the task's path is removed, even on a detached HEAD; another
     // one with the task's branch checked out stays, and keeps the branch.
     let (own, others): (Vec<Worktree>, Vec<Worktree>) =
-        worktrees(root)?.into_iter().skip(1).partition(|worktree| same(&worktree.path, &home));
-    let own = own.into_iter().next().map(|worktree| worktree.path);
+        worktrees(root)?.into_iter().skip(1).partition(|worktree| worktree.at(&home));
+    let own = own.into_iter().next();
     let others: Vec<PathBuf> = others
         .into_iter()
         .filter(|worktree| worktree.branch.as_deref() == Some(branch))
         .map(|worktree| worktree.path)
         .collect();
-    if let Some(path) = &own
+    if let Some(Worktree { path, .. }) = &own
         && real(cwd).starts_with(real(path))
     {
         return Err(usage(format!(
@@ -472,9 +484,9 @@ fn land(
             steps.push(step("skipped", home.display().to_string(), Some("none".into())));
             false
         }
-        Some(path) => {
-            let what = path.display().to_string();
-            let (removed, stays) = match remove_worktree(root, &path, &pr) {
+        Some(worktree) => {
+            let what = worktree.path.display().to_string();
+            let (removed, stays) = match remove_worktree(root, &worktree, &pr) {
                 Ok(()) => (step("deleted", what, None), false),
                 Err(reason) => (step("kept", what, Some(reason)), true),
             };
@@ -772,6 +784,16 @@ mod tests {
         let list = run(root, &["worktree", "list"]);
         assert!(!list.contains("detached-run") && list.contains("gone"));
         assert!(fixture.worktree.exists());
+    }
+
+    #[test]
+    fn worktree_deleted_by_hand_is_the_tasks() {
+        let fixture = fixture("deleted", true);
+        fs::remove_dir_all(&fixture.worktree).unwrap();
+        let steps = fixture.land(true).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["deleted"; 4]);
+        assert!(fixture.branches().0.is_empty());
+        assert!(!run(&fixture.task.root, &["worktree", "list"]).contains("t1"));
     }
 
     #[test]
