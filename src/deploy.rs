@@ -1079,7 +1079,8 @@ impl Remote<'_> {
 
     /// The log opened for appending, with a header for `action` written: the header separates
     /// the steps, so an error quotes its own step's lines. It stays one line when an argument,
-    /// such as `after`, has several. None without a log.
+    /// such as `after`, has several. Polls of a run that brought nothing share one header.
+    /// None without a log.
     fn log_file(&self, action: &str, args: &[&str]) -> Result<Option<File>> {
         let Some(log) = self.log else { return Ok(None) };
         let mut file = File::options()
@@ -1087,6 +1088,13 @@ impl Remote<'_> {
             .append(true)
             .open(log)
             .with_context(|| format!("writing {}", log.display()))?;
+        if action == "status" {
+            let polled = format!("{HEADER}status {} ", args.first().unwrap_or(&""));
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            if text.lines().last().is_some_and(|line| line.starts_with(&polled)) {
+                return Ok(Some(file));
+            }
+        }
         let args = args.join(" ").replace(['\n', '\r'], " ");
         writeln!(file, "{HEADER}{action} {args}")?;
         Ok(Some(file))
