@@ -235,8 +235,9 @@ impl Parser {
 
 /// The program of a simple command, and its subcommand: the next word when it is a bare
 /// lowercase word (`git diff`, `tea api`). Assignments (`A=1`), `sudo`, `env`, `time`,
-/// `nohup`, `timeout DURATION` and the shell's keywords before it are passed over, and so are
-/// git's `-C DIR` and `-c NAME=VALUE` after it. `cd`, `pushd`, `popd` and keywords that end a
+/// `nohup`, `timeout DURATION` with their options and the options' values, and the shell's
+/// keywords before it are passed over, and so are git's `-C DIR` and `-c NAME=VALUE` after it.
+/// `command -v X` is `command`. `cd`, `pushd`, `popd` and keywords that end a
 /// block or open a loop are not counted: None.
 pub fn program(words: &[String]) -> Option<(String, Option<String>)> {
     let mut words = words.iter().map(String::as_str).peekable();
@@ -250,7 +251,14 @@ pub fn program(words: &[String]) -> Option<(String, Option<String>)> {
             _ if assignment => {}
             "sudo" | "env" | "time" | "nohup" | "exec" | "command" | "nice" | "timeout" | "!"
             | "{" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" => {
-                while words.next_if(|word| word.starts_with('-')).is_some() {}
+                while let Some(option) = words.next_if(|word| word.starts_with('-')) {
+                    if word == "command" && matches!(option, "-v" | "-V") {
+                        return Some(("command".to_owned(), None));
+                    }
+                    if valued(word).contains(&option) {
+                        words.next();
+                    }
+                }
                 if word == "timeout" {
                     words.next();
                 }
@@ -272,4 +280,19 @@ pub fn program(words: &[String]) -> Option<(String, Option<String>)> {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_:".contains(c))
     });
     Some((program.to_owned(), sub.map(str::to_owned)))
+}
+
+/// A wrapper's options that take the next word as their value: `env -u NAME`, `nice -n 10`.
+fn valued(wrapper: &str) -> &'static [&'static str] {
+    match wrapper {
+        "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+        "sudo" => {
+            &["-u", "--user", "-g", "--group", "-U", "-C", "-D", "-R", "-p", "-r", "-t", "-T"]
+        }
+        "nice" => &["-n", "--adjustment"],
+        "timeout" => &["-s", "--signal", "-k", "--kill-after"],
+        "time" => &["-f", "--format", "-o", "--output"],
+        "exec" => &["-a"],
+        _ => &[],
+    }
 }

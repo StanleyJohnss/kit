@@ -208,6 +208,8 @@ struct Scratch {
     key: String,
     time: String,
     writes: Vec<String>,
+    /// The file names of every script it writes or patches, in any folder.
+    wrote: Vec<String>,
     text: Option<String>,
 }
 
@@ -227,8 +229,8 @@ const SCRIPTS: [&str; 11] =
 
 /// Scripts written with Write, a heredoc (`cat > F <<EOF`, `tee F <<EOF`) or apply_patch's
 /// `*** Add File:` into a scratch folder. A file counts once per agent; its runs are the
-/// agent's shell commands that name its file name, the one that wrote it only when it names it
-/// twice.
+/// agent's shell commands that name its file name, one that writes or patches a script of
+/// that name only when it names it twice.
 fn scripts(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
     let sources = sources(args.since)?;
     let found = transcripts::scan(&sources, None, |source, item| {
@@ -245,33 +247,43 @@ fn scripts(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
             let tee = tee.filter(|word| !word.starts_with('-')).cloned().collect::<Vec<_>>();
             writes.extend(command.targets.into_iter().chain(tee));
         }
+        let mut patched = Vec::new();
         if item.shell || item.tool.as_deref() == Some("apply_patch") {
-            let added = item.text.lines().filter_map(|line| line.strip_prefix("*** Add File: "));
-            writes.extend(added.map(|path| path.trim().to_owned()));
+            for line in item.text.lines() {
+                if let Some(path) = line.strip_prefix("*** Add File: ") {
+                    writes.push(path.trim().to_owned());
+                } else if let Some(path) = line.strip_prefix("*** Update File: ") {
+                    patched.push(path.trim().to_owned());
+                }
+            }
         }
-        writes.retain(|path| scratch(path) && SCRIPTS.iter().any(|ext| path.ends_with(ext)));
+        writes.retain(|path| SCRIPTS.iter().any(|ext| path.ends_with(ext)));
+        patched.retain(|path| SCRIPTS.iter().any(|ext| path.ends_with(ext)));
+        let wrote = writes.iter().chain(&patched).map(|path| file_name(path).to_owned()).collect();
+        writes.retain(|path| scratch(path));
         let runs = item.shell && SCRIPTS.iter().any(|ext| item.text.contains(ext));
-        // Claude's subagents share their session's id and have a file each.
-        let subagent = source.path.parent().is_some_and(|dir| dir.ends_with("subagents"));
+        // Claude's subagents share their session's id and have a file each, in `subagents/`
+        // or a workflow's folder under it.
+        let subagent = source.path.components().any(|part| part.as_os_str() == "subagents");
         (runs || !writes.is_empty()).then(|| Scratch {
             scope: if subagent { source.path.to_string_lossy().into() } else { item.session },
             key: item.key,
             time: item.time,
             writes,
+            wrote,
             text: runs.then_some(item.text),
         })
     });
-    let found = found.into_iter().map(|scratch| (scratch.key.clone(), scratch));
-    let found = found.collect::<HashMap<_, _>>();
+    let found = one_scope(found);
     let mut commands: HashMap<&str, Vec<&Scratch>> = HashMap::new();
     let mut files: HashMap<(&str, &str), &Scratch> = HashMap::new();
-    for scratch in found.values() {
+    for scratch in &found {
         if scratch.text.is_some() {
             commands.entry(&scratch.scope).or_default().push(scratch);
         }
         for path in &scratch.writes {
             let first = files.entry((&scratch.scope, path)).or_insert(scratch);
-            if scratch.time < first.time {
+            if (&scratch.time, &scratch.key) < (&first.time, &first.key) {
                 *first = scratch;
             }
         }
@@ -280,17 +292,17 @@ fn scripts(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
     // The commands that ran each file name of an agent, counted once for two folders.
     let mut runs: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
     for ((scope, path), writer) in files {
-        let file = path.rsplit('/').next().unwrap_or(path);
+        let file = file_name(path);
         let ran = runs.entry((scope, file)).or_default();
         for command in commands.get(scope).into_iter().flatten() {
             let named = mentions(command.text.as_deref().unwrap_or_default(), file);
-            if named > usize::from(command.key == writer.key) {
+            if named > usize::from(command.wrote.iter().any(|wrote| wrote == file)) {
                 ran.insert(&command.key);
             }
         }
         let group = groups.entry(name(file)).or_default();
         group.files += 1;
-        if writer.time > group.time {
+        if (writer.time.as_str(), path) > (group.time.as_str(), group.example.as_str()) {
             group.time.clone_from(&writer.time);
             group.example = path.to_owned();
         }
@@ -320,6 +332,51 @@ fn scripts(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
     let more = if rest > 0 { format!("; {rest} more names, raise --limit") } else { String::new() };
     println!("{files} scripts run {runs} times, {} files{more}", sources.len());
     Ok(())
+}
+
+/// The calls once each, under one scope per agent. A resumed or forked session repeats earlier
+/// calls under its own id, and a subagent's file can sit in two folders, so scopes that share a
+/// call are one agent.
+fn one_scope(found: Vec<Scratch>) -> Vec<Scratch> {
+    let mut scopes: HashMap<String, usize> = HashMap::new();
+    let mut parents: Vec<usize> = Vec::new();
+    let mut calls: HashMap<String, (usize, Scratch)> = HashMap::new();
+    fn root(parents: &mut [usize], mut at: usize) -> usize {
+        while parents[at] != at {
+            parents[at] = parents[parents[at]];
+            at = parents[at];
+        }
+        at
+    }
+    for scratch in found {
+        let next = scopes.len();
+        let scope = *scopes.entry(scratch.scope.clone()).or_insert(next);
+        if scope == next {
+            parents.push(next);
+        }
+        match calls.get(&scratch.key) {
+            Some(&(other, _)) => {
+                let (a, b) = (root(&mut parents, scope), root(&mut parents, other));
+                parents[a.max(b)] = a.min(b);
+            }
+            None => {
+                calls.insert(scratch.key.clone(), (scope, scratch));
+            }
+        }
+    }
+    let mut names = vec![String::new(); scopes.len()];
+    for (name, at) in scopes {
+        names[at] = name;
+    }
+    let calls = calls.into_values().map(|(scope, scratch)| {
+        let root = root(&mut parents, scope);
+        Scratch { scope: names[root].clone(), ..scratch }
+    });
+    calls.collect()
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// Whether a path is in a scratch folder: `/tmp`, the Mac's temporary folders, a scratchpad,

@@ -1047,9 +1047,11 @@ in bytes:
   `git diff` and `head`. Heredoc bodies and the commands inside `$(...)` and backticks are not
   counted.
 - The program is the first word after assignments (`A=1`), `sudo`, `env`, `time`, `nohup`,
-  `exec`, `nice`, `timeout DURATION` and keywords such as `if`, `then` and `do`, without its
-  folder (`target/debug/kit` is `kit`). `cd`, `pushd`, `popd`, `for`, `case` and block ends
-  (`fi`, `done`, `}`) are not counted.
+  `exec`, `command`, `nice`, `timeout DURATION` with their options and the options' values
+  (`env -u NAME`, `nice -n 10`, `sudo -u USER`, `timeout -s KILL`), and keywords such as `if`,
+  `then` and `do`, without its folder (`target/debug/kit` is `kit`). `command -v X` counts as
+  `command`. `cd`, `pushd`, `popd`, `for`, `case` and block ends (`fi`, `done`, `}`) are not
+  counted.
 - The subcommand is the next word when it is lowercase letters, digits, `-`, `_` and `:`
   (`git diff`, `tea api`, `kit shot`); git's `-C DIR` and `-c NAME=VALUE` before it are
   skipped. A program is split by subcommand only when at least two in three of its commands
@@ -1064,10 +1066,10 @@ in bytes:
 ```
 $ kit sessions scripts --since 7d --limit 3
  files   runs  name  newest
-    74     78  edit  /Users/me/.claude-2/jobs/3a7c91e5/tmp/toolkit-kit-shot-serve/edit.py
-    59    159  probe  /tmp/review-fu-966df6e2/bin/probe.py
-    37     91  split  /Users/me/dev/acme-dashboard/.claude/worktrees/brand-horned-star/runtime/codex-brand-horned-star/scripts/split.py
-2160 scripts run 7357 times, 1390 files; 1162 more names, raise --limit
+    74     74  edit  /Users/me/.claude-2/jobs/3a7c91e5/tmp/toolkit-kit-shot-serve/edit.py
+    59    150  probe  /tmp/review-fu-966df6e2/bin/probe.py
+    41     85  split  /Users/me/dev/acme-dashboard/.claude/worktrees/brand-horned-star/runtime/codex-brand-horned-star/scripts/split.py
+2168 scripts run 5420 times, 1393 files; 1160 more names, raise --limit
 ```
 
 **`sessions scripts [--since 14d] [--project NAME] [--limit 50]`** counts the scratch scripts
@@ -1081,10 +1083,14 @@ agents wrote, the second half of the adoption check:
   `$CLAUDE_JOB_DIR`.
 - Scripts group by file name without the extension and digits: `shot2.mjs` and `shot-390.mjs`
   are `shot`. The newest one's path is printed.
-- A file counts once per agent (a Claude subagent has a file of its own, else the session).
-  Its runs are the agent's shell commands that name its file name; the command that wrote it
-  counts only when it names it twice. A file name run from two folders counts each command
-  once, and a committed script with the same name (`scripts/shot.mjs`) counts as well.
+- A file counts once per agent: a Claude subagent has a file of its own (in `subagents/` or a
+  workflow's folder under it), else the session. Files that share a call are one agent: a
+  resumed or forked session repeats earlier calls under its own id, and a subagent's file can
+  sit in two folders. Each call counts once.
+- A file's runs are the agent's shell commands that name its file name. A command that writes
+  or patches a script of that name (a heredoc, `*** Add File:`, `*** Update File:`) counts only
+  when it names it twice. A file name run from two folders counts each command once, and a
+  committed script with the same name (`scripts/shot.mjs`) counts as well.
 - `--json` prints `scripts` (`name`, `files`, `runs`, `example`), `files`, `runs` and `rest`.
 
 `cmds` and `scripts` parse every line. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
@@ -1122,8 +1128,10 @@ The formats, as of October 2026:
   `cmd` and `workdir`), with its output in `function_call_output` ("Process exited with code
   N", "Wall time"). Newer sessions wrap calls in a `custom_tool_call` named `exec` whose
   `input` is JS with one or more `tools.exec_command({cmd:"..."})`, unquoted keys, and
-  `custom_tool_call_output` has `input_text` blocks and no exit code. Files created by
-  `apply_patch` show as `*** Add File: PATH`.
+  `custom_tool_call_output` has `input_text` blocks: the first starts with "Script completed",
+  "Script failed" or "Script error", and each command's result follows as JSON with its
+  `"exit_code"` (`{"chunk_id":...,"exit_code":0,"output":...}`). Files created by
+  `apply_patch` show as `*** Add File: PATH`, changed ones as `*** Update File: PATH`.
 
 ## kit replace — text in files
 
