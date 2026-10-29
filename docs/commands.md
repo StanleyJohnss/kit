@@ -15,6 +15,10 @@ come from the transcript study described there.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
   exit 2. Keys:
   - `name`: the project name, for the consent key among others;
+  - `[page]`: how the browser commands open the project's pages. `consent` is the cookie
+    consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
+    stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
+    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item;
   - `[shot]`: defaults and presets of `kit shot`.
 - Commands that start a browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
@@ -101,7 +105,6 @@ win over the preset, the preset over `[shot]`:
 [shot]
 width = [1440, 390]
 scheme = ["light", "dark"]
-consent = { key = "cookie-consent", value = "accepted" }
 
 [shot.preset.phone]
 width = [390]
@@ -111,9 +114,7 @@ full = true
 ```
 
 The keys are `width`, `height`, `dpr`, `mobile`, `scheme`, `full`, `settle` and `format`, in a
-preset too; `width` and `scheme` need at least one value. `consent` is only in `[shot]`: by
-default `<project>:consent` = `essential`, `false` turns it off, and a table with `key` and
-`value` sets another item.
+preset too; `width` and `scheme` need at least one value.
 
 Next, in separate PRs:
 

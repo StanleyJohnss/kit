@@ -4,28 +4,20 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use base64::Engine;
-use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, EventLifecycleEvent, GetLayoutMetricsParams,
-    Viewport,
+    CaptureScreenshotFormat, CaptureScreenshotParams, GetLayoutMetricsParams, Viewport,
 };
-use chromiumoxide::cdp::js_protocol::runtime::{
-    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
-};
-use chromiumoxide::error::CdpError;
-use futures::StreamExt;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 
 use crate::Ctx;
-use crate::browser::{self, Browser, Tab, View};
+use crate::browser::{self, Browser, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, missing, print_files, usage};
+use crate::page::{self, Load, Stop, evaluate};
 use crate::project::{absolute, default_out};
 use crate::{slot, tools};
 
@@ -125,7 +117,7 @@ where
     capture_format(&text).map(Some).map_err(serde::de::Error::custom)
 }
 
-/// `[shot]` in kit.toml: defaults for every shot, consent and presets.
+/// `[shot]` in kit.toml: defaults for every shot and presets.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShotConfig {
@@ -140,8 +132,6 @@ pub struct ShotConfig {
     settle: Option<u64>,
     #[serde(default, deserialize_with = "capture_format_setting")]
     format: Option<Format>,
-    /// `false` turns consent off; a table sets the localStorage key and value.
-    consent: Option<ConsentSetting>,
     #[serde(default)]
     preset: HashMap<String, Preset>,
 }
@@ -163,42 +153,24 @@ pub struct Preset {
     format: Option<Format>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged, expecting = "true, false or a table with key and value")]
-enum ConsentSetting {
-    Enabled(bool),
-    Item(ConsentItem),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConsentItem {
-    key: String,
-    value: String,
-}
-
 /// Everything one run needs, resolved from the flags, the preset, `[shot]` and the defaults.
 struct Plan {
-    url: String,
+    load: Load,
     views: Vec<View>,
     full: bool,
     selector: Option<String>,
-    wait_for: Option<String>,
-    settle: Duration,
     format: Format,
     slice: Option<u32>,
-    timeout: Duration,
-    init_scripts: Vec<String>,
     paths: Vec<PathBuf>,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let plan = plan(ctx, args)?;
     let chromium = tools::chromium().map_err(missing)?;
-    let slot = slot::browser(plan.timeout)?;
+    let slot = slot::browser(plan.load.timeout)?;
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
-    let (files, failure) = browser::run(&chromium.path, plan.timeout, async |browser| {
+    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, async |browser| {
         let mut files = Vec::new();
         for (&view, path) in plan.views.iter().zip(&plan.paths) {
             if let Err(error) = capture(browser, &plan, view, path, &mut files).await {
@@ -262,55 +234,25 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             views.push(View { width, height, dpr, mobile, dark: scheme == Scheme::Dark });
         }
     }
-    let url = target_url(&args.target)?;
+    let url = page::target_url(&args.target)?;
     let out = args.out.as_deref().map(|out| (out, named.is_some()));
     let paths = output_paths(ctx, out, &url, &views, schemes.len() > 1, format)?;
-    Ok(Plan {
+    let load = Load {
         url,
+        wait_for: args.wait_for,
+        settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
+        timeout: Duration::from_secs(args.timeout),
+        init_scripts: page::init_scripts(ctx.project.as_ref()),
+    };
+    Ok(Plan {
+        load,
         views,
         full: args.full.or(pick!(full)).unwrap_or(false),
         selector: args.selector,
-        wait_for: args.wait_for,
-        settle: Duration::from_millis(args.settle.or(pick!(settle)).unwrap_or(400)),
         format,
         slice: args.slice,
-        timeout: Duration::from_secs(args.timeout),
-        init_scripts: consent_script(ctx, shot).into_iter().collect(),
         paths,
     })
-}
-
-/// The script that records cookie consent before the page loads, so no banner covers it:
-/// `<project>:consent` = `essential` unless kit.toml says otherwise.
-fn consent_script(ctx: &Ctx, shot: &ShotConfig) -> Option<String> {
-    let (key, value) = match &shot.consent {
-        Some(ConsentSetting::Enabled(false)) => return None,
-        Some(ConsentSetting::Item(ConsentItem { key, value })) => (key.clone(), value.clone()),
-        Some(ConsentSetting::Enabled(true)) | None => {
-            (format!("{}:consent", ctx.project.as_ref()?.name), "essential".to_owned())
-        }
-    };
-    let (key, value) = (serde_json::to_string(&key).ok()?, serde_json::to_string(&value).ok()?);
-    Some(format!("try {{ localStorage.setItem({key}, {value}); }} catch {{}}"))
-}
-
-/// A URL as given, `localhost:4321/…` with http:// added, or an existing file as a file:// URL.
-fn target_url(target: &str) -> Result<String> {
-    if target.contains("://") || target.starts_with("about:") || target.starts_with("data:") {
-        return Ok(target.to_owned());
-    }
-    let path = Path::new(target);
-    if path.is_file() {
-        let path = absolute(&std::env::current_dir()?.join(path));
-        let url = url::Url::from_file_path(&path)
-            .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", path.display()))?;
-        return Ok(url.into());
-    }
-    let host_port = target.split('/').next().unwrap_or_default();
-    if host_port.split_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok()) {
-        return Ok(format!("http://{target}"));
-    }
-    Err(usage(format!("{target}: not a URL or an existing file")))
 }
 
 /// The format a file name in `--out` asks for; `None` when `--out` names a directory.
@@ -394,32 +336,7 @@ fn words(text: &str) -> String {
     words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join("-")
 }
 
-/// Why an attempt stopped: the dev server reloaded the page, or something else failed.
-enum Stop {
-    Reloaded,
-    Failed(anyhow::Error),
-}
-
-impl From<anyhow::Error> for Stop {
-    fn from(error: anyhow::Error) -> Stop {
-        let text = format!("{error:#}");
-        let reloaded = ["context was destroyed", "Cannot find context", "frame was detached"];
-        if reloaded.iter().any(|sign| text.contains(sign)) {
-            Stop::Reloaded
-        } else {
-            Stop::Failed(error)
-        }
-    }
-}
-
-impl From<CdpError> for Stop {
-    fn from(error: CdpError) -> Stop {
-        anyhow::Error::from(error).into()
-    }
-}
-
-/// Takes one view and lists it in `files`, followed by its strips. Starts over up to three times
-/// when the dev server reloads the page.
+/// Takes one view and lists it in `files`, followed by its strips.
 async fn capture(
     browser: &Browser,
     plan: &Plan,
@@ -427,18 +344,23 @@ async fn capture(
     path: &Path,
     files: &mut Vec<FileResult>,
 ) -> Result<()> {
-    for attempt in 1..=3 {
-        let tab = browser.page(view, &plan.init_scripts).await?;
-        let result = attempt_capture(&tab, plan, view).await;
-        tab.close(browser).await;
-        match result {
-            Ok((bytes, warnings)) => return write_capture(&bytes, warnings, plan, path, files),
-            Err(Stop::Reloaded) if attempt < 3 => continue,
-            Err(Stop::Reloaded) => bail!("the page reloaded during each of 3 attempts"),
-            Err(Stop::Failed(error)) => return Err(error),
-        }
+    let visit = page::visit(browser, &plan.load, view, async |page| {
+        let _: bool = evaluate(page, HIDE_CARET.into()).await?;
+        let bytes = screenshot(page, plan, view).await?;
+        let overflow: i64 = evaluate(
+            page,
+            "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
+        )
+        .await?;
+        Ok((bytes, overflow))
+    })
+    .await?;
+    let ((bytes, overflow), mut warnings) = (visit.value, visit.warnings);
+    if overflow > 0 {
+        warnings.push(format!("horizontal overflow {overflow}px"));
     }
-    unreachable!("the last attempt returns")
+    warnings.extend(visit.errors);
+    write_capture(&bytes, warnings, plan, path, files)
 }
 
 /// Writes the screenshot as the capture and, with `--slice`, its strips from the same pixels.
@@ -477,106 +399,6 @@ fn write_capture(
 /// its strips are each compressed once from the same pixels.
 fn sent_format(plan: &Plan) -> Format {
     if plan.slice.is_some() { Format::Png } else { plan.format }
-}
-
-/// The documents the main frame loaded and which of them reached network idle.
-#[derive(Default)]
-struct Loads {
-    current: Option<String>,
-    idle: HashSet<String>,
-}
-
-async fn attempt_capture(
-    tab: &Tab,
-    plan: &Plan,
-    view: View,
-) -> Result<(Vec<u8>, Vec<String>), Stop> {
-    let page = &tab.page;
-    let frame = page.mainframe().await?.context("the page has no main frame")?;
-    let loads = Arc::new(Mutex::new(Loads::default()));
-    let mut lifecycle = page.event_listener::<EventLifecycleEvent>().await?;
-    let sink = loads.clone();
-    tokio::spawn(async move {
-        while let Some(event) = lifecycle.next().await {
-            if event.frame_id != frame {
-                continue;
-            }
-            let mut loads = sink.lock().unwrap();
-            let loader = event.loader_id.inner().clone();
-            match event.name.as_str() {
-                "init" => loads.current = Some(loader),
-                "networkIdle" => drop(loads.idle.insert(loader)),
-                _ => {}
-            }
-        }
-    });
-    let errors = collect_errors(tab).await?;
-    let deadline = Instant::now() + plan.timeout;
-    let not_loaded =
-        || Stop::Failed(anyhow!("{} did not load in {}s", plan.url, plan.timeout.as_secs()));
-    // goto waits for the load event, and chromiumoxide stops waiting for any navigation after
-    // 30 s while Chromium goes on loading. Either way the network-idle wait below decides: it
-    // fails when no document arrived and captures a busy page with a warning.
-    match tokio::time::timeout(plan.timeout, page.goto(plan.url.as_str())).await {
-        Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
-        Ok(Err(error)) => Err(anyhow!("opening {}: {error}", plan.url))?,
-    };
-    let mut warnings = Vec::new();
-    // Like Playwright's networkidle: no requests for 500 ms in the document now shown.
-    let document = loop {
-        let state = {
-            let loads = loads.lock().unwrap();
-            (
-                loads.current.clone(),
-                loads.current.as_ref().is_some_and(|current| loads.idle.contains(current)),
-            )
-        };
-        match state {
-            (current, true) => break current,
-            (None, false) if Instant::now() >= deadline => return Err(not_loaded()),
-            (current, false) if Instant::now() >= deadline => {
-                warnings
-                    .push(format!("the network was still busy after {}s", plan.timeout.as_secs()));
-                break current;
-            }
-            _ => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
-    };
-    // A navigation that fails after chromiumoxide stopped waiting shows Chromium's error page.
-    let location: String = evaluate(page, "location.href".into()).await?;
-    if location.starts_with("chrome-error:") {
-        return Err(Stop::Failed(anyhow!("{} did not load", plan.url)));
-    }
-    if let Some(selector) = &plan.wait_for {
-        // A page that never goes idle has used the timeout up; the element still gets 5 s.
-        let until = deadline.max(Instant::now() + Duration::from_secs(5));
-        wait_visible(page, selector, until).await?;
-    }
-    // A font request that never ends holds fonts.ready; the capture goes on with a warning.
-    let fonts = evaluate(page, "document.fonts.ready.then(() => true)".into());
-    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
-    match tokio::time::timeout(left, fonts).await {
-        Ok(loaded) => {
-            let _: bool = loaded?;
-        }
-        Err(_) => warnings.push("fonts were still loading".into()),
-    }
-    tokio::time::sleep(plan.settle).await;
-    let _: bool = evaluate(page, HIDE_CARET.into()).await?;
-    let bytes = screenshot(page, plan, view).await?;
-    let overflow: i64 = evaluate(
-        page,
-        "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
-    )
-    .await?;
-    if loads.lock().unwrap().current != document {
-        return Err(Stop::Reloaded);
-    }
-    if overflow > 0 {
-        warnings.push(format!("horizontal overflow {overflow}px"));
-    }
-    warnings.extend(errors.lock().unwrap().iter().cloned());
-    Ok((bytes, warnings))
 }
 
 /// What Playwright does before a screenshot: a style without the text caret in the document,
@@ -672,106 +494,4 @@ fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
     let (left, top) = ((x + 1e-3).floor(), (y + 1e-3).floor());
     let (right, bottom) = ((x + width - 1e-3).ceil(), (y + height - 1e-3).ceil());
     Viewport { x: left, y: top, width: right - left, height: bottom - top, scale: 1.0 }
-}
-
-/// Waits until an element that matches `selector` is visible, as Playwright's `visible` state:
-/// a box that is not empty and no `visibility: hidden`.
-async fn wait_visible(
-    page: &chromiumoxide::Page,
-    selector: &str,
-    deadline: Instant,
-) -> Result<(), Stop> {
-    let script = format!(
-        "(() => {{
-  const element = document.querySelector({});
-  if (!element) return false;
-  const box = element.getBoundingClientRect();
-  return getComputedStyle(element).visibility !== 'hidden' && box.width > 0 && box.height > 0;
-}})()",
-        serde_json::to_string(selector).unwrap_or_default()
-    );
-    while !evaluate::<bool>(page, script.clone()).await? {
-        if Instant::now() >= deadline {
-            return Err(Stop::Failed(anyhow!("{selector} did not become visible")));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Ok(())
-}
-
-/// Evaluates an expression in the page's current document and returns its value.
-async fn evaluate<T: DeserializeOwned>(
-    page: &chromiumoxide::Page,
-    expression: String,
-) -> Result<T, Stop> {
-    let params = EvaluateParams::builder()
-        .expression(expression)
-        .await_promise(true)
-        .return_by_value(true)
-        .build()
-        .map_err(|error| Stop::Failed(anyhow!(error)))?;
-    let reply = page.execute(params).await?.result;
-    if let Some(exception) = reply.exception_details {
-        return Err(anyhow!(
-            "script failed: {}",
-            exception_text(&exception.exception, &exception.text)
-        )
-        .into());
-    }
-    let value = reply.result.value.unwrap_or(serde_json::Value::Null);
-    serde_json::from_value(value)
-        .map_err(|error| Stop::Failed(anyhow!("unexpected script result: {error}")))
-}
-
-/// Page errors and console errors, as Playwright's `pageerror` and `console` events give them.
-async fn collect_errors(tab: &Tab) -> Result<Arc<Mutex<Vec<String>>>, Stop> {
-    let errors = Arc::new(Mutex::new(Vec::new()));
-    let mut thrown = tab.page.event_listener::<EventExceptionThrown>().await?;
-    let sink = errors.clone();
-    tokio::spawn(async move {
-        while let Some(event) = thrown.next().await {
-            let details = &event.exception_details;
-            let text = exception_text(&details.exception, &details.text);
-            sink.lock().unwrap().push(format!("page error: {text}"));
-        }
-    });
-    let mut console = tab.page.event_listener::<EventConsoleApiCalled>().await?;
-    let sink = errors.clone();
-    tokio::spawn(async move {
-        while let Some(event) = console.next().await {
-            if event.r#type == ConsoleApiCalledType::Error {
-                let parts: Vec<String> = event.args.iter().map(remote_text).collect();
-                sink.lock().unwrap().push(format!("console error: {}", parts.join(" ")));
-            }
-        }
-    });
-    let mut log = tab.page.event_listener::<EventEntryAdded>().await?;
-    let sink = errors.clone();
-    tokio::spawn(async move {
-        while let Some(event) = log.next().await {
-            let entry = &event.entry;
-            if entry.level == LogEntryLevel::Error && entry.source != LogEntrySource::Worker {
-                let url = entry.url.as_deref().map(|url| format!(" ({url})")).unwrap_or_default();
-                sink.lock().unwrap().push(format!("console error: {}{url}", entry.text));
-            }
-        }
-    });
-    Ok(errors)
-}
-
-fn exception_text(exception: &Option<RemoteObject>, text: &str) -> String {
-    exception
-        .as_ref()
-        .and_then(|exception| exception.description.as_deref())
-        .and_then(|description| description.lines().next())
-        .unwrap_or(text)
-        .to_owned()
-}
-
-fn remote_text(object: &RemoteObject) -> String {
-    match &object.value {
-        Some(serde_json::Value::String(text)) => text.clone(),
-        Some(value) => value.to_string(),
-        None => object.description.clone().unwrap_or_default(),
-    }
 }

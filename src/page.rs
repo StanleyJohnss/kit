@@ -1,0 +1,399 @@
+//! Opening a page and waiting until it is ready, the same way for every browser command:
+//! network idle, an element to wait for, fonts and a pause, and a fresh start when the dev
+//! server reloads the page.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use chromiumoxide::Page;
+use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
+use chromiumoxide::cdp::browser_protocol::page::{EventLifecycleEvent, GetFrameTreeParams};
+use chromiumoxide::cdp::js_protocol::runtime::{
+    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
+};
+use chromiumoxide::error::CdpError;
+use futures::StreamExt;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use tokio::task::JoinHandle;
+
+use crate::browser::{Browser, Tab, View};
+use crate::output::usage;
+use crate::project::{Project, absolute};
+
+/// The pause once fonts have loaded, unless a command is told otherwise.
+pub const SETTLE: Duration = Duration::from_millis(400);
+
+/// `[page]` in kit.toml: how the browser commands open the project's pages.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageConfig {
+    /// `false` turns consent off; a table sets the localStorage key and value.
+    consent: Option<ConsentSetting>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, expecting = "true, false or a table with key and value")]
+enum ConsentSetting {
+    Enabled(bool),
+    Item(ConsentItem),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsentItem {
+    key: String,
+    value: String,
+}
+
+/// The scripts the project's pages run before their own.
+pub fn init_scripts(project: Option<&Project>) -> Vec<String> {
+    project.and_then(consent_script).into_iter().collect()
+}
+
+/// The script that records cookie consent before the page loads, so no banner covers it:
+/// `<project>:consent` = `essential` unless kit.toml says otherwise.
+fn consent_script(project: &Project) -> Option<String> {
+    let (key, value) = match &project.config.page.consent {
+        Some(ConsentSetting::Enabled(false)) => return None,
+        Some(ConsentSetting::Item(ConsentItem { key, value })) => (key.clone(), value.clone()),
+        Some(ConsentSetting::Enabled(true)) | None => {
+            (format!("{}:consent", project.name), "essential".to_owned())
+        }
+    };
+    let (key, value) = (serde_json::to_string(&key).ok()?, serde_json::to_string(&value).ok()?);
+    Some(format!("try {{ localStorage.setItem({key}, {value}); }} catch {{}}"))
+}
+
+/// The page to open and when it is ready.
+pub struct Load {
+    pub url: String,
+    /// A CSS selector of an element to wait for.
+    pub wait_for: Option<String>,
+    /// The pause once fonts have loaded.
+    pub settle: Duration,
+    /// The bound on the load and network idle.
+    pub timeout: Duration,
+    /// Scripts that run before the scripts of every document.
+    pub init_scripts: Vec<String>,
+}
+
+/// What a visit gives: the work's value, warnings about the load and the page's errors.
+pub struct Visit<T> {
+    pub value: T,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// A URL as given, `localhost:4321/…` with http:// added, or an existing file as a file:// URL.
+pub fn target_url(target: &str) -> Result<String> {
+    if target.contains("://") || target.starts_with("about:") || target.starts_with("data:") {
+        return Ok(target.to_owned());
+    }
+    let path = Path::new(target);
+    if path.is_file() {
+        let path = absolute(&std::env::current_dir()?.join(path));
+        let url = url::Url::from_file_path(&path)
+            .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", path.display()))?;
+        return Ok(url.into());
+    }
+    // The port ends the host, which may be an IPv6 address in brackets.
+    let host_port = target.split(['/', '?', '#']).next().unwrap_or_default();
+    let url = format!("http://{target}");
+    if host_port.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+        && url::Url::parse(&url).is_ok()
+    {
+        return Ok(url);
+    }
+    Err(usage(format!("{target}: not a URL or an existing file")))
+}
+
+/// Why an attempt stopped: the dev server reloaded the page, with what failed on the new
+/// document if anything did, or something else failed.
+pub enum Stop {
+    Reloaded(Option<anyhow::Error>),
+    Failed(anyhow::Error),
+}
+
+/// An error that comes from a document going away, a CDP error or one with it inside, is a
+/// reload; any other error fails the visit.
+impl From<anyhow::Error> for Stop {
+    fn from(error: anyhow::Error) -> Stop {
+        let text = format!("{error:#}");
+        let reloaded = ["context was destroyed", "Cannot find context", "frame was detached"];
+        if reloaded.iter().any(|sign| text.contains(sign)) {
+            Stop::Reloaded(None)
+        } else {
+            Stop::Failed(error)
+        }
+    }
+}
+
+impl From<CdpError> for Stop {
+    fn from(error: CdpError) -> Stop {
+        anyhow::Error::from(error).into()
+    }
+}
+
+/// Opens the page in a fresh tab emulated as `view` and runs `work` on it once it is ready.
+/// Starts over, up to three times in all and within the one timeout, when the dev server
+/// reloads the page, so `work` may run more than once and should only read the page.
+pub async fn visit<T>(
+    browser: &Browser,
+    load: &Load,
+    view: View,
+    work: impl AsyncFn(&Page) -> Result<T, Stop>,
+) -> Result<Visit<T>> {
+    let deadline = Instant::now() + load.timeout;
+    let mut attempt = 1;
+    loop {
+        let tab = browser.page(view, &load.init_scripts).await?;
+        let result = open(&tab, load, deadline, &work).await;
+        tab.close(browser).await;
+        let cause = match result {
+            Ok(visit) => return Ok(visit),
+            Err(Stop::Failed(error)) => return Err(error),
+            Err(Stop::Reloaded(cause)) => cause,
+        };
+        if attempt == 3 || Instant::now() >= deadline {
+            let reloaded = match attempt {
+                1 => "the page reloaded".to_owned(),
+                attempts => format!("the page reloaded during each of {attempts} attempts"),
+            };
+            return Err(match cause {
+                Some(error) => error.context(reloaded),
+                None => anyhow!(reloaded),
+            });
+        }
+        attempt += 1;
+    }
+}
+
+/// The documents the main frame loaded and which of them reached network idle.
+#[derive(Default)]
+struct Loads {
+    current: Option<String>,
+    idle: HashSet<String>,
+}
+
+/// The tasks that follow one attempt's page events, stopped when the attempt ends.
+#[derive(Default)]
+struct Listeners(Vec<JoinHandle<()>>);
+
+impl Drop for Listeners {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+async fn open<T>(
+    tab: &Tab,
+    load: &Load,
+    deadline: Instant,
+    work: &impl AsyncFn(&Page) -> Result<T, Stop>,
+) -> Result<Visit<T>, Stop> {
+    let page = &tab.page;
+    let frame = page.mainframe().await?.context("the page has no main frame")?;
+    let loads = Arc::new(Mutex::new(Loads::default()));
+    let mut listeners = Listeners::default();
+    let mut lifecycle = page.event_listener::<EventLifecycleEvent>().await?;
+    let sink = loads.clone();
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = lifecycle.next().await {
+            if event.frame_id != frame {
+                continue;
+            }
+            let mut loads = sink.lock().unwrap();
+            let loader = event.loader_id.inner().clone();
+            match event.name.as_str() {
+                "init" => loads.current = Some(loader),
+                "networkIdle" => drop(loads.idle.insert(loader)),
+                _ => {}
+            }
+        }
+    }));
+    let errors = collect_errors(tab, &mut listeners).await?;
+    let not_loaded =
+        || Stop::Failed(anyhow!("{} did not load in {}s", load.url, load.timeout.as_secs()));
+    // goto waits for the load event, and chromiumoxide stops waiting for any navigation after
+    // 30 s while Chromium goes on loading. Either way the network-idle wait below decides: it
+    // fails when no document arrived and goes on with a busy page and a warning.
+    let left = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(left, page.goto(load.url.as_str())).await {
+        Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
+        Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.url))?,
+    };
+    let mut warnings = Vec::new();
+    // Like Playwright's networkidle: no requests for 500 ms in the document now shown.
+    let document = loop {
+        let state = {
+            let loads = loads.lock().unwrap();
+            (
+                loads.current.clone(),
+                loads.current.as_ref().is_some_and(|current| loads.idle.contains(current)),
+            )
+        };
+        match state {
+            (current, true) => break current,
+            (None, false) if Instant::now() >= deadline => return Err(not_loaded()),
+            (current, false) if Instant::now() >= deadline => {
+                warnings
+                    .push(format!("the network was still busy after {}s", load.timeout.as_secs()));
+                break current;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    let value = ready(page, load, deadline, &mut warnings, work).await;
+    // The document the frame shows now decides whether a reload replaced the one that went
+    // idle; a step may have failed on the new one. The events may still be on their way.
+    let tree = match page.execute(GetFrameTreeParams::default()).await {
+        Ok(reply) => reply.result.frame_tree,
+        // A step that failed says more than this.
+        Err(error) => return Err(value.err().unwrap_or_else(|| error.into())),
+    };
+    if document.as_ref() != Some(tree.frame.loader_id.inner()) {
+        return Err(Stop::Reloaded(match value {
+            Err(Stop::Failed(error)) => Some(error),
+            _ => None,
+        }));
+    }
+    let value = value?;
+    // The listeners take the errors already sent before the list is read.
+    tokio::task::yield_now().await;
+    let errors = errors.lock().unwrap().clone();
+    Ok(Visit { value, warnings, errors })
+}
+
+/// The steps once the network is idle: Chromium's error page, the element to wait for, fonts,
+/// the pause and the work.
+async fn ready<T>(
+    page: &Page,
+    load: &Load,
+    deadline: Instant,
+    warnings: &mut Vec<String>,
+    work: &impl AsyncFn(&Page) -> Result<T, Stop>,
+) -> Result<T, Stop> {
+    // A navigation that fails after chromiumoxide stopped waiting shows Chromium's error page.
+    let location: String = evaluate(page, "location.href".into()).await?;
+    if location.starts_with("chrome-error:") {
+        return Err(Stop::Failed(anyhow!("{} did not load", load.url)));
+    }
+    if let Some(selector) = &load.wait_for {
+        // A page that never goes idle has used the timeout up; the element still gets 5 s.
+        let until = deadline.max(Instant::now() + Duration::from_secs(5));
+        wait_visible(page, selector, until).await?;
+    }
+    // A font request that never ends holds fonts.ready; the work goes on with a warning.
+    let fonts = evaluate(page, "document.fonts.ready.then(() => true)".into());
+    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
+    match tokio::time::timeout(left, fonts).await {
+        Ok(loaded) => {
+            let _: bool = loaded?;
+        }
+        Err(_) => warnings.push("fonts were still loading".into()),
+    }
+    tokio::time::sleep(load.settle).await;
+    work(page).await
+}
+
+/// Waits until an element that matches `selector` is visible, as Playwright's `visible` state:
+/// a box that is not empty and no `visibility: hidden`.
+async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Result<(), Stop> {
+    let script = format!(
+        "(() => {{
+  const element = document.querySelector({});
+  if (!element) return false;
+  const box = element.getBoundingClientRect();
+  return getComputedStyle(element).visibility !== 'hidden' && box.width > 0 && box.height > 0;
+}})()",
+        serde_json::to_string(selector).unwrap_or_default()
+    );
+    while !evaluate::<bool>(page, script.clone()).await? {
+        if Instant::now() >= deadline {
+            return Err(Stop::Failed(anyhow!("{selector} did not become visible")));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+/// Evaluates an expression in the page's current document and returns its value.
+pub async fn evaluate<T: DeserializeOwned>(page: &Page, expression: String) -> Result<T, Stop> {
+    let params = EvaluateParams::builder()
+        .expression(expression)
+        .await_promise(true)
+        .return_by_value(true)
+        .build()
+        .map_err(|error| Stop::Failed(anyhow!(error)))?;
+    let reply = page.execute(params).await?.result;
+    // The page's own exception, whatever its text; a reload shows in the document instead.
+    if let Some(exception) = reply.exception_details {
+        let text = exception_text(&exception.exception, &exception.text);
+        return Err(Stop::Failed(anyhow!("script failed: {text}")));
+    }
+    let value = reply.result.value.unwrap_or(serde_json::Value::Null);
+    serde_json::from_value(value)
+        .map_err(|error| Stop::Failed(anyhow!("unexpected script result: {error}")))
+}
+
+/// Page errors and console errors, as Playwright's `pageerror` and `console` events give them.
+async fn collect_errors(
+    tab: &Tab,
+    listeners: &mut Listeners,
+) -> Result<Arc<Mutex<Vec<String>>>, Stop> {
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut thrown = tab.page.event_listener::<EventExceptionThrown>().await?;
+    let sink = errors.clone();
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = thrown.next().await {
+            let details = &event.exception_details;
+            let text = exception_text(&details.exception, &details.text);
+            sink.lock().unwrap().push(format!("page error: {text}"));
+        }
+    }));
+    let mut console = tab.page.event_listener::<EventConsoleApiCalled>().await?;
+    let sink = errors.clone();
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = console.next().await {
+            if event.r#type == ConsoleApiCalledType::Error {
+                let parts: Vec<String> = event.args.iter().map(remote_text).collect();
+                sink.lock().unwrap().push(format!("console error: {}", parts.join(" ")));
+            }
+        }
+    }));
+    let mut log = tab.page.event_listener::<EventEntryAdded>().await?;
+    let sink = errors.clone();
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = log.next().await {
+            let entry = &event.entry;
+            if entry.level == LogEntryLevel::Error && entry.source != LogEntrySource::Worker {
+                let url = entry.url.as_deref().map(|url| format!(" ({url})")).unwrap_or_default();
+                sink.lock().unwrap().push(format!("console error: {}{url}", entry.text));
+            }
+        }
+    }));
+    Ok(errors)
+}
+
+fn exception_text(exception: &Option<RemoteObject>, text: &str) -> String {
+    exception
+        .as_ref()
+        .and_then(|exception| exception.description.as_deref())
+        .and_then(|description| description.lines().next())
+        .unwrap_or(text)
+        .to_owned()
+}
+
+fn remote_text(object: &RemoteObject) -> String {
+    match &object.value {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+        None => object.description.clone().unwrap_or_default(),
+    }
+}

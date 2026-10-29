@@ -197,7 +197,8 @@ impl Browser {
     }
 
     /// A blank page in a fresh browser context, emulated as `view`, that runs `init_scripts`
-    /// before the scripts of every document it loads.
+    /// before the scripts of every document it loads. A page that fails to start is closed
+    /// with its context.
     pub async fn page(&self, view: View, init_scripts: &[String]) -> Result<Tab> {
         let context = self
             .cdp
@@ -206,14 +207,26 @@ impl Browser {
                 ..Default::default()
             })
             .await?;
-        let target = CreateTargetParams::builder()
-            .url("about:blank")
-            .browser_context_id(context.clone())
-            .build()
-            .map_err(|error| anyhow!(error))?;
-        let page = self.cdp.new_page(target).await?;
+        let page = async {
+            let target = CreateTargetParams::builder()
+                .url("about:blank")
+                .browser_context_id(context.clone())
+                .build()
+                .map_err(|error| anyhow!(error))?;
+            Ok(self.cdp.new_page(target).await?)
+        };
+        let page = match page.await {
+            Ok(page) => page,
+            Err(error) => {
+                briefly(self.cdp.dispose_browser_context(context)).await;
+                return Err(error);
+            }
+        };
         let tab = Tab { page, context };
-        tab.emulate(view, init_scripts).await?;
+        if let Err(error) = tab.emulate(view, init_scripts).await {
+            tab.close(self).await;
+            return Err(error);
+        }
         Ok(tab)
     }
 
@@ -306,9 +319,15 @@ impl Tab {
     }
 
     pub async fn close(self, browser: &Browser) {
-        let _ = self.page.close().await;
-        let _ = browser.cdp.dispose_browser_context(self.context).await;
+        briefly(self.page.close()).await;
+        briefly(browser.cdp.dispose_browser_context(self.context)).await;
     }
+}
+
+/// Cleanup that waits 5 seconds at most, so a browser that stopped answering does not hold up
+/// the error or the result.
+async fn briefly(cleanup: impl Future) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
 }
 
 /// The proxy URL as `--proxy-server` takes it. Chromium cannot log in with a user name and
