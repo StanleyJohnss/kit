@@ -1556,6 +1556,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
   with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
   left running in its group.
+- Each run removes the oldest run directories of `test/`, or of `--out DIR`, beyond the newest
+  `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
+  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, and
+  other files and directories there stay. The current run's directory stays, and so does one
+  that another run still holds, by a shared flock on the directory for the length of the run.
 - While a stage runs, its group has the pidfile
   `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
   signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree, also one that
@@ -1574,8 +1579,6 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   the clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
-
-Next: removal of old runs.
 
 ## kit sessions — transcripts
 

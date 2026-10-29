@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -315,6 +315,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }) {
         return Err(usage(format!("stage {}: timeout too long", stage.name)));
     }
+    let keep = keep()?;
     let hash = root_hash(root);
     let state = state_dir()?.join("test").join(format!("{hash}.json"));
     // Before the stage selection, so a run that has nothing to do also cleans up.
@@ -372,7 +373,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
-    let dir = run_dir(&base)?;
+    let (dir, _held) = run_dir(&base)?;
+    prune(&base, &dir, keep);
     let started = Instant::now();
     // After SIGHUP the terminal may be gone, and println! would panic.
     let show = |result: &StageResult| {
@@ -520,22 +522,103 @@ fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
     StageResult { name: stage.name.clone(), status: "skipped", seconds: 0.0, log: None, note }
 }
 
-/// A new directory for this run's logs, named by the local time.
-fn run_dir(base: &Path) -> Result<PathBuf> {
+/// How many run directories `prune` keeps: `KIT_TEST_KEEP`, by default 20.
+fn keep() -> Result<usize> {
+    match std::env::var("KIT_TEST_KEEP") {
+        Ok(value) => value
+            .parse()
+            .ok()
+            .filter(|&keep: &usize| keep > 0)
+            .ok_or_else(|| usage(format!("KIT_TEST_KEEP={value} is not a positive number"))),
+        Err(_) => Ok(20),
+    }
+}
+
+/// A new directory for this run's logs, named by the local time, and a shared lock on it that
+/// keeps `prune` in other runs from removing it while this run holds the lock.
+fn run_dir(base: &Path) -> Result<(PathBuf, File)> {
     fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
     let stamp = stamp(false);
-    for n in 1.. {
+    // After the runs of this second, also those `prune` removed, so names keep their order.
+    let names = dirs(base).with_context(|| format!("reading {}", base.display()))?;
+    let after = names.iter().filter_map(|name| run_key(name)).filter(|key| key.0 == stamp);
+    for n in after.map(|key| key.1).max().unwrap_or(0) + 1.. {
         let dir = match n {
             1 => base.join(&stamp),
             n => base.join(format!("{stamp}-{n}")),
         };
         match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                let held =
+                    File::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
+                held.lock_shared().with_context(|| format!("locking {}", dir.display()))?;
+                return Ok((dir, held));
+            }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
         }
     }
     unreachable!()
+}
+
+/// The run directory's place in time: its stamp, then the number after a second run in the
+/// same second. None for a name `run_dir` does not make.
+fn run_key(name: &str) -> Option<(&str, u32)> {
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let stamp = name.get(..15)?;
+    if !(digits(&stamp[..8]) && &stamp[8..9] == "-" && digits(&stamp[9..])) {
+        return None;
+    }
+    let n = match &name[15..] {
+        "" => 1,
+        rest => rest.strip_prefix('-').filter(|n| digits(n))?.parse().ok().filter(|&n| n > 1)?,
+    };
+    Some((stamp, n))
+}
+
+/// The run directories in `names` beyond the newest `keep`, oldest first, never `current`.
+/// Names that are not runs stay.
+fn stale<'a>(names: &'a [String], current: &str, keep: usize) -> Vec<&'a str> {
+    let mut runs: Vec<((&str, u32), &str)> =
+        names.iter().filter_map(|name| Some((run_key(name)?, name.as_str()))).collect();
+    runs.sort_unstable();
+    let extra = runs.len().saturating_sub(keep);
+    runs.into_iter().take(extra).map(|(_, name)| name).filter(|&name| name != current).collect()
+}
+
+/// Removes the oldest run directories in `base` beyond the newest `keep`, except this run's
+/// and those another run still holds. A failure is a warning: the stages run anyway.
+fn prune(base: &Path, current: &Path, keep: usize) {
+    let warn = |path: &Path, error: &dyn fmt::Display| {
+        let _ = writeln!(io::stderr(), "kit: removing {}: {error}", path.display());
+    };
+    let names = match dirs(base) {
+        Ok(names) => names,
+        Err(error) => return warn(base, &error),
+    };
+    let current = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    for name in stale(&names, current, keep) {
+        let dir = base.join(name);
+        // Another run's directory stays while that run holds its lock.
+        match File::open(&dir).map(|file| file.try_lock().map(|()| file)) {
+            Ok(Ok(_lock)) => {
+                if let Err(error) = fs::remove_dir_all(&dir) {
+                    warn(&dir, &error);
+                }
+            }
+            Ok(Err(TryLockError::WouldBlock)) => {}
+            Ok(Err(TryLockError::Error(error))) | Err(error) => warn(&dir, &error),
+        }
+    }
+}
+
+/// The names of the directories in `base`, symlinks left out.
+fn dirs(base: &Path) -> io::Result<Vec<String>> {
+    Ok(fs::read_dir(base)?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect())
 }
 
 /// The base and the files changed against its merge base with HEAD: commits, staged and
@@ -812,4 +895,53 @@ fn exited(pid: libc::pid_t) -> Result<bool> {
 fn group_alive(pgid: libc::pid_t) -> bool {
     // SAFETY: kill with signal 0 only checks that the group exists.
     unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_runs_are_the_oldest_beyond_keep_and_never_the_current_or_other_names() {
+        let names: Vec<String> = [
+            "20261029-120000-2",
+            "20261029-120000-10",
+            "20261029-120000",
+            "20261028-235959",
+            "20261029-130000",
+            "notes",
+            "20261029-1200",
+            "20261029-120000-1",
+            "20261029-120000-x",
+        ]
+        .map(String::from)
+        .into();
+        // Five runs: -10 sorts after -2 by number, and keep 2 leaves the two newest.
+        let removed = stale(&names, "20261029-130000", 2);
+        assert_eq!(removed, ["20261028-235959", "20261029-120000", "20261029-120000-2"]);
+        // A current run that sorts among the oldest, after the clock went back, stays.
+        let removed = stale(&names, "20261028-235959", 2);
+        assert_eq!(removed, ["20261029-120000", "20261029-120000-2"]);
+        assert!(stale(&names, "20261029-130000", 5).is_empty());
+    }
+
+    #[test]
+    fn prune_leaves_runs_another_run_holds() {
+        let base = std::env::temp_dir().join(format!("kit-test-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for name in ["20261029-100000", "20261029-110000", "20261029-120000", "notes"] {
+            fs::create_dir_all(base.join(name)).unwrap();
+        }
+        fs::write(base.join("20261029-100000/unit.log"), "x").unwrap();
+        let held = File::open(base.join("20261029-110000")).unwrap();
+        held.lock_shared().unwrap();
+        prune(&base, &base.join("20261029-120000"), 1);
+        let mut left: Vec<String> = fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(left, ["20261029-110000", "20261029-120000", "notes"]);
+    }
 }
