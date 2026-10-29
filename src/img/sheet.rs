@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use image::{DynamicImage, GenericImageView, Rgb, RgbImage, Rgba};
+use image::{DynamicImage, GenericImageView, Rgb, RgbImage, Rgba, RgbaImage, imageops};
 
 use super::{
     Format, Input, Job, check_paths, check_size, filter_for, finish, name_results, resize, save,
@@ -98,7 +98,7 @@ pub fn sheet(ctx: &Ctx, args: SheetArgs) -> Result<()> {
         let x = gap + column * (cell + gap);
         let y = side(tops[row]);
         match svg::label(label, cell, text, theme.text)? {
-            Some(label) => paint(&mut sheet, &label, x, y),
+            Some(label) => blend(&mut sheet, &label, x, y),
             None if warnings.is_empty() => warnings.push("no fonts for the labels".to_owned()),
             None => {}
         }
@@ -118,9 +118,21 @@ pub fn sheet(ctx: &Ctx, args: SheetArgs) -> Result<()> {
     finish(ctx, (vec![file], None))
 }
 
-/// Paints `image` onto the sheet at `x`, `y`, over the background where it is transparent.
-fn paint(sheet: &mut RgbImage, image: &impl GenericImageView<Pixel = Rgba<u8>>, x: u32, y: u32) {
-    for (dx, dy, Rgba([r, g, b, alpha])) in image.pixels() {
+/// Paints `image` onto the sheet at `x`, `y`: an opaque one row by row, one with transparency
+/// over the background.
+fn paint(sheet: &mut RgbImage, image: &DynamicImage, x: u32, y: u32) {
+    match image {
+        DynamicImage::ImageRgb8(rgb) => imageops::replace(sheet, rgb, i64::from(x), i64::from(y)),
+        image if !image.color().has_alpha() => {
+            imageops::replace(sheet, &image.to_rgb8(), i64::from(x), i64::from(y));
+        }
+        image => blend(sheet, &image.to_rgba8(), x, y),
+    }
+}
+
+/// Lays `image` over the sheet at `x`, `y`, weighing its colours by alpha.
+fn blend(sheet: &mut RgbImage, image: &RgbaImage, x: u32, y: u32) {
+    for (dx, dy, &Rgba([r, g, b, alpha])) in image.enumerate_pixels() {
         let under = sheet.get_pixel_mut(x + dx, y + dy);
         let alpha = u16::from(alpha);
         for (channel, over) in under.0.iter_mut().zip([r, g, b]) {

@@ -32,28 +32,42 @@ pub fn size(path: &Path) -> Result<(f64, f64)> {
 /// Draws an SVG file at `width`×`height`, stretched from its own size.
 pub fn draw(path: &Path, (width, height): (u32, u32)) -> Result<RgbaImage> {
     let data = std::fs::read(path).map_err(|error| unreadable(path, &error))?;
-    // Only text needs the system fonts, which take a while to load. A compressed SVG cannot be
-    // searched for text, so it gets them.
-    let has = |word: &[u8]| data.windows(word.len()).any(|window| window == word);
-    let text = data.starts_with(&[0x1f, 0x8b]) || has(b"<text") || has(b":text");
-    let fonts = if text { fonts() } else { Arc::new(fontdb::Database::new()) };
     let options = usvg::Options {
         // Images an SVG links to are found next to it.
         resources_dir: path.parent().map(Path::to_path_buf),
-        font_family: fonts.family_name(&fontdb::Family::SansSerif).to_owned(),
-        fontdb: fonts,
+        font_resolver: lazy_fonts(),
         ..Default::default()
     };
     render(&parse(path, &data, &options)?, width, height)
 }
 
-/// Draws `text` on one line of `size` px type, `width` px wide: what does not fit is cut off.
-/// Returns `None` when the machine has no fonts.
-pub fn label(text: &str, width: u32, size: u32, [r, g, b]: [u8; 3]) -> Result<Option<RgbaImage>> {
-    let fonts = fonts();
-    if fonts.is_empty() {
-        return Ok(None);
+/// usvg's font choice, with the system fonts loaded when text first asks for a font: they take
+/// a while to load, and only text needs them, also in the SVGs an SVG links to.
+fn lazy_fonts() -> usvg::FontResolver<'static> {
+    let (select, fallback) = (
+        usvg::FontResolver::default_font_selector(),
+        usvg::FontResolver::default_fallback_selector(),
+    );
+    let load = |fonts: &mut Arc<fontdb::Database>| {
+        if fonts.is_empty() {
+            *fonts = system_fonts();
+        }
+    };
+    usvg::FontResolver {
+        select_font: Box::new(move |font, fonts| {
+            load(fonts);
+            select(font, fonts)
+        }),
+        select_fallback: Box::new(move |c, used, fonts| {
+            load(fonts);
+            fallback(c, used, fonts)
+        }),
     }
+}
+
+/// Draws `text` on one line of `size` px type, `width` px wide: what does not fit is cut off.
+/// Returns `None` when no font on the machine draws it.
+pub fn label(text: &str, width: u32, size: u32, [r, g, b]: [u8; 3]) -> Result<Option<RgbaImage>> {
     // XML has no place for control characters, U+FFFE and U+FFFF.
     let allowed = |c: &char| !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}');
     let text = text.chars().filter(allowed).fold(String::new(), |mut text, c| {
@@ -72,8 +86,13 @@ pub fn label(text: &str, width: u32, size: u32, [r, g, b]: [u8; 3]) -> Result<Op
          <text x=\"0\" y=\"{size}\" xml:space=\"preserve\" font-family=\"sans-serif\" \
          font-size=\"{size}\" fill=\"rgb({r},{g},{b})\">{text}</text></svg>"
     );
-    let options = usvg::Options { fontdb: fonts, ..Default::default() };
-    Ok(Some(render(&usvg::Tree::from_str(&svg, &options)?, width, height)?))
+    let options = usvg::Options { fontdb: system_fonts(), ..Default::default() };
+    let tree = usvg::Tree::from_str(&svg, &options)?;
+    // usvg leaves out text that no font can draw, and blank text, which needs none.
+    match tree.root().has_children() || text.trim().is_empty() {
+        true => Ok(Some(render(&tree, width, height)?)),
+        false => Ok(None),
+    }
 }
 
 fn parse(path: &Path, data: &[u8], options: &usvg::Options) -> Result<usvg::Tree> {
@@ -92,7 +111,7 @@ fn render(tree: &usvg::Tree, width: u32, height: u32) -> Result<RgbaImage> {
 
 /// The system fonts, loaded once. The generic families point at an installed sans-serif face,
 /// since usvg falls back to the serif family and Times New Roman is often missing.
-fn fonts() -> Arc<fontdb::Database> {
+fn system_fonts() -> Arc<fontdb::Database> {
     static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     let load = || {
         let mut fonts = fontdb::Database::new();
@@ -102,15 +121,17 @@ fn fonts() -> Arc<fontdb::Database> {
         };
         let preferred = ["Helvetica", "Arial", "Noto Sans", "DejaVu Sans", "Liberation Sans"];
         let sans = preferred.into_iter().find(|name| installed(&fonts, name)).map(str::to_owned);
-        // Else a face for running text: not monospaced, emoji or symbols.
-        let plain = || {
-            let face = fonts.faces().find(|face| {
-                let name = face.families.first().map_or("", |(name, _)| name.as_str());
-                !face.monospaced && !name.contains("Emoji") && !name.contains("Symbol")
-            })?;
-            Some(face.families.first()?.0.clone())
+        // Else a face for text rather than pictures, proportional if there is one.
+        let pictures = ["Emoji", "Symbol", "Icons", "Awesome", "Dingbat", "Wingding", "Webding"];
+        let family = |face: &fontdb::FaceInfo| face.families.first().map(|(name, _)| name.clone());
+        let text = |face: &&fontdb::FaceInfo| {
+            family(face).is_some_and(|name| !pictures.iter().any(|word| name.contains(word)))
         };
-        if let Some(sans) = sans.or_else(plain) {
+        let other = || {
+            let proportional = fonts.faces().filter(text).find(|face| !face.monospaced);
+            proportional.or_else(|| fonts.faces().find(text)).and_then(family)
+        };
+        if let Some(sans) = sans.or_else(other) {
             if !installed(&fonts, fonts.family_name(&fontdb::Family::Serif)) {
                 fonts.set_serif_family(sans.clone());
             }

@@ -355,9 +355,7 @@ pub fn slice_capture(
     }
     let image = pixels()?;
     let (width, total) = image.dimensions();
-    let exact = (f64::from(width), f64::from(total));
-    let input =
-        Input { path: path.to_path_buf(), format, width, height: total, exact, drawn: None };
+    let input = Input { path: path.to_path_buf(), format, width, height: total, svg: None };
     let base = Job { input, path: path.to_path_buf(), format, rows: None, warnings: Vec::new() };
     let jobs = strip_jobs(vec![base], height, 0, None)?;
     check_paths(&jobs, &[], false)?;
@@ -599,10 +597,16 @@ struct Input {
     format: Format,
     width: u32,
     height: u32,
-    /// The size before rounding: an SVG declares fractions of a pixel.
-    exact: (f64, f64),
-    /// For an SVG: the size `load` draws it at, its own unless a command scales it.
-    drawn: Option<(u32, u32)>,
+    svg: Option<Svg>,
+}
+
+/// What an SVG input adds.
+#[derive(Clone, Copy)]
+struct Svg {
+    /// The size it declares, in fractions of a pixel.
+    size: (f64, f64),
+    /// The size `load` draws it at: its own unless a command scales it.
+    drawn: (u32, u32),
 }
 
 impl Input {
@@ -610,10 +614,10 @@ impl Input {
     /// missing or is not an image is a usage error. Results of an SVG are PNG.
     fn open(path: &Path) -> Result<Input> {
         if svg::is_svg(path) {
-            let exact = svg::size(path)?;
-            let (width, height) = (scale_side(exact.0, 1.0), scale_side(exact.1, 1.0));
-            let (path, drawn) = (shown(path)?, Some((width, height)));
-            return Ok(Input { path, format: Format::Png, width, height, exact, drawn });
+            let size = svg::size(path)?;
+            let (width, height) = (scale_side(size.0, 1.0), scale_side(size.1, 1.0));
+            let svg = Some(Svg { size, drawn: (width, height) });
+            return Ok(Input { path: shown(path)?, format: Format::Png, width, height, svg });
         }
         let reader = reader(path)?;
         let format = match reader.format() {
@@ -622,29 +626,35 @@ impl Input {
             _ => Format::Png,
         };
         let (width, height) = reader.into_dimensions().map_err(|error| unreadable(path, &error))?;
-        let (path, exact) = (shown(path)?, (f64::from(width), f64::from(height)));
-        Ok(Input { path, format, width, height, exact, drawn: None })
+        Ok(Input { path: shown(path)?, format, width, height, svg: None })
+    }
+
+    /// The size before rounding, which an SVG declares in fractions of a pixel.
+    fn exact(&self) -> (f64, f64) {
+        self.svg.map_or((f64::from(self.width), f64::from(self.height)), |svg| svg.size)
     }
 
     /// The size scaled by `scale`.
     fn scaled(&self, scale: f64) -> (u32, u32) {
-        (scale_side(self.exact.0, scale), scale_side(self.exact.1, scale))
+        let (width, height) = self.exact();
+        (scale_side(width, scale), scale_side(height, scale))
     }
 
     /// The size scaled to `width`, of the same shape.
-    fn at_width(&self, width: u32) -> (u32, u32) {
-        (width, scale_side(self.exact.1, f64::from(width) / self.exact.0))
+    fn at_width(&self, to_width: u32) -> (u32, u32) {
+        let (width, height) = self.exact();
+        (to_width, scale_side(height, f64::from(to_width) / width))
     }
 
     /// Makes `load` draw an SVG at `size` rather than at its own size to be scaled after.
     fn draw_at(&mut self, size: (u32, u32)) {
-        if let Some(drawn) = &mut self.drawn {
-            *drawn = size;
+        if let Some(svg) = &mut self.svg {
+            svg.drawn = size;
         }
     }
 
     fn load(&self) -> Result<DynamicImage> {
-        if let Some((width, height)) = self.drawn {
+        if let Some(Svg { drawn: (width, height), .. }) = self.svg {
             // The image crate limits what it decodes; an SVG that declares a huge size gets the
             // limit of results.
             if too_many_pixels(width, height) {
