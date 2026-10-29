@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::output::usage;
+use crate::process;
 use crate::project::state_dir;
 
 /// Held slots. Dropping them, or the process ending, frees them.
@@ -105,6 +106,9 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
     // several is not overtaken by others that need one.
     let mut turn = None;
     loop {
+        if process::interrupted() != 0 {
+            bail!("interrupted while waiting for {kind} slots");
+        }
         if turn.is_none() {
             turn = try_lock(&dir.join(format!("{kind}-turn.lock")))?;
         }

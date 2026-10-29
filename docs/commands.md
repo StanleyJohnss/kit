@@ -105,6 +105,32 @@ that does not join to the base and two pages that would write the same file, suc
 `/a.html`, exit with 2. A page that fails stops the run as a failing capture does, with the
 page's URL in the error.
 
+`--serve` shoots the project's dev server, the `web` server of `kit dev`: the target is a path
+on it such as `/pricing`, `/` when there is none, and `--pages --serve` takes the server as the
+base. When the worktree already runs the server, kit waits until it answers and leaves it
+running; otherwise it starts it as `kit dev start` does, waits up to 120 seconds for it, and
+stops it when the command ends, after a failure, Ctrl-C, SIGTERM or SIGHUP too; kit then exits
+with 128 + the signal. One line on stderr says which:
+
+```
+$ git checkout main
+$ kit shot --pages --serve --out /tmp/main
+kit: web http://localhost:44451/ ready after 0.2s, kit stops it after the run
+/tmp/main/index-1440.png 1440x900 12 KB
+/tmp/main/pricing-1440.png 1440x900 13 KB
+$ git checkout my-change
+$ kit shot --pages --serve --out /tmp/branch
+$ kit img diff /tmp/main /tmp/branch
+```
+
+While a command uses a server it started, other starts of that server in the worktree, `kit dev
+start` and another `--serve`, wait for it to end, up to their `--timeout` (120 seconds for
+`--serve`); a server a `kit` killed with SIGKILL left behind is reused by the next `--serve`
+and stopped with `kit dev stop`. A target that is not a path on the server, such as one
+starting with `//` or `/\`, which URL parsing reads as another host, `--serve` with `--base`
+and `--serve` outside a project exit with 2, before anything starts. `capture-app.sh` stopped
+Studio with `pkill -f`.
+
 Flags, with what agents used in ~480 scratch scripts:
 
 - `--width 1440,390`: viewport widths, 1440 by default. The most common widths are 1440, 390,
@@ -301,15 +327,8 @@ text "Остановить шаг" showed up`. A reload starts the view over in 
 times, and deletes the captures of the attempt it cut short. So a click that navigates fails the
 view, naming the stage it was in and leaving none of that stage's captures: open the URL instead.
 
-Next, in separate PRs:
-
-- `--serve`, which starts the project through `kit dev`.
-
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
-
-Next for `--pages`: with `--serve`, the base URL comes from the server `kit dev` starts, and kit
-stops it after the run; `capture-app.sh` stopped Studio with `pkill -f`.
 
 ## kit probe — layout measurements
 
@@ -326,6 +345,8 @@ Flags:
   pixel ratio is 2 under 600 px, as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
+- `--serve` measures a path on the project's dev server, as in `kit shot`: `kit probe --serve
+  /pricing`.
 - `--wait-for`, `--settle` and `--timeout` work as in `kit shot`. A selector the browser
   cannot parse and an unknown `--style` property exit 2.
 
@@ -982,14 +1003,18 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   compiled on its first request can take longer than `kit wait`'s 5 seconds. When the server
   exits first or the time runs out, kit prints the last 20 lines of the log, stops the group and
   exits with 1. A timeout too large for the clock exits with 2 before anything starts.
-- Starts of the same server in the same worktree take turns under a flock, and `--timeout`
-  counts from the moment a start gets it. A second `start` waits the same way until the running
+- Starts of the same server in the same worktree take turns under a flock, which `--serve` also
+  holds while it uses a server it started. kit prints a line when it has to wait for the flock,
+  waits up to `--timeout` seconds for it and exits with 1 after that; the start's own `--timeout`
+  counts from the moment it gets the flock. A second `start` waits the same way until the running
   server answers and prints its URL, so a start that was cut off before it answered is never
   reported as ready. When the server never answered, kit stops it as above. When it answered
   once (the pidfile records `"ready": true`), kit prints the log and exits with 1 but leaves it
   running, since an agent may be using it and a compile error can fail its page for a while.
 - `--open` puts the server in front of the owner through box's `show --port PORT`; where `show`
   is missing or fails, kit prints a warning and still exits with 0.
+- `kit shot --serve` and `kit probe --serve` start `web` the same way and stop it when they
+  end, unless it was already running.
 
 **`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
 and removes its pidfile. It never matches processes by name.

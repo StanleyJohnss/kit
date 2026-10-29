@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
@@ -214,6 +215,28 @@ fn exists(target: i32) -> bool {
     // SAFETY: signal 0 only checks that the target exists and may be signalled.
     let sent = unsafe { libc::kill(target, 0) } == 0;
     sent || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// The last of SIGINT, SIGTERM and SIGHUP kit received since `catch_signals`, or 0.
+static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn caught(signal: libc::c_int) {
+    CAUGHT.store(signal, Ordering::SeqCst);
+}
+
+/// Catches SIGINT, SIGTERM and SIGHUP for a command that has to stop a process it started
+/// before it exits: its waits end early once `interrupted` is set, and `output::exit` then
+/// exits with 128 + the signal. The browser's handling of the signals chains to this handler.
+pub fn catch_signals() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+        unsafe { libc::signal(signal, caught as *const () as libc::sighandler_t) };
+    }
+}
+
+/// The signal `catch_signals` caught, or 0.
+pub fn interrupted() -> i32 {
+    CAUGHT.load(Ordering::SeqCst)
 }
 
 /// Sends `signal` to the process group `pgid`; groups 0 and 1 are refused.

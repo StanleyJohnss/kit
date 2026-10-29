@@ -14,7 +14,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{missing, print_json, short, usage};
 use crate::page::{self, Load, Stop, evaluate};
-use crate::{slot, tools};
+use crate::{dev, slot, tools};
 
 /// The measurements: a function of `{selects, styles}` that returns a `Report`.
 const PROBE: &str = include_str!("probe.js");
@@ -24,8 +24,13 @@ const SHOWN: usize = 10;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// A URL or a local HTML file.
-    target: String,
+    /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
+    #[arg(required_unless_present = "serve")]
+    target: Option<String>,
+    /// Measure the project's dev server: the one this worktree runs, or one kit dev starts and
+    /// kit stops after the run.
+    #[arg(long)]
+    serve: bool,
     /// Viewport widths, comma-separated [default: 360,390,768,1024,1440].
     #[arg(long, value_delimiter = ',')]
     width: Vec<u32>,
@@ -146,8 +151,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if !styles.is_empty() && args.select.is_empty() {
         return Err(usage("--style needs --select"));
     }
+    // Kept to the end of the run, when a server kit started stops.
+    let server = args.serve.then(|| dev::serve(ctx, args.target.as_deref().unwrap_or("/")));
+    let server = server.transpose()?;
     let load = Load {
-        url: page::target_url(&args.target)?,
+        url: match &server {
+            Some(server) => server.url.clone(),
+            None => page::target_url(args.target.as_deref().unwrap_or_default())?,
+        },
         wait_for: args.wait_for.clone(),
         settle: args.settle.map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),

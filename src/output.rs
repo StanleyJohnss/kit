@@ -1,10 +1,13 @@
 //! Exit codes and printing shared by the commands.
 
 use std::fmt;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde::Serialize;
+
+use crate::process;
 
 /// Errors with exit codes of their own; any other error exits with 1.
 #[derive(Debug)]
@@ -34,10 +37,16 @@ pub fn missing(message: impl Into<String>) -> anyhow::Error {
 }
 
 /// Exit 0 on success. A check that found problems returns an error after printing its
-/// results, so it exits with 1 like a failed operation.
+/// results, so it exits with 1 like a failed operation. An error after a signal that
+/// `process::catch_signals` caught exits with 128 + the signal.
 pub fn exit(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(_) if process::interrupted() != 0 => {
+            // After SIGHUP the terminal may be gone, and eprintln! would panic.
+            let _ = writeln!(std::io::stderr(), "kit: interrupted");
+            ExitCode::from(128 + process::interrupted() as u8)
+        }
         Err(error) => {
             eprintln!("kit: {error:#}");
             match error.downcast_ref::<Fail>() {
