@@ -9,6 +9,7 @@ mod pr;
 mod probe;
 mod process;
 mod project;
+mod replace;
 mod shot;
 mod slot;
 mod tools;
@@ -54,6 +55,8 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
+    /// Replace text, a regular expression or a Markdown section in files, all or nothing.
+    Replace(replace::Args),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -72,6 +75,7 @@ fn main() -> ExitCode {
         Command::Gallery(args) => gallery::run(&ctx, args),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
+        Command::Replace(args) => replace::run(&ctx, args),
     });
     output::exit(result)
 }
