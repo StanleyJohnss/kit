@@ -535,6 +535,12 @@ struct DiffReport {
     earlier_picture: Option<PathBuf>,
 }
 
+/// `kit img diff DIR_A DIR_B --out OUT` with the default threshold.
+pub fn diff_dirs(ctx: &Ctx, a: &Path, b: &Path, out: &Path) -> Result<()> {
+    let (a, b, out) = (a.to_owned(), b.to_owned(), Some(out.to_owned()));
+    dirs::diff(ctx, DiffArgs { a, b, threshold: 24, out })
+}
+
 fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     if args.a.is_dir() || args.b.is_dir() {
         return dirs::diff(ctx, args);

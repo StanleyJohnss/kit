@@ -123,13 +123,10 @@ $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
 /tmp/main/pricing-390.png 780x1800 20 KB
 ```
 
-The scenario: shoot main into one directory, change the code, shoot the branch into another
-and compare the two directories with `kit img diff DIR_A DIR_B`. It replaces acme-dashboard's
-`capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
-`https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `--base`
-that is not such a site, a `kit.toml` without `pages`, a page that is not a path (an absolute
-URL or `//host` names a host, even the base's) and two pages that would write the
-same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
+`--base` is an `http://` or `https://` site, and `--out` is a directory; `--steps` does not go
+with `--pages`. A `--base` that is not such a site, a `kit.toml` without `pages`, a page that
+is not a path (an absolute URL or `//host` names a host, even the base's) and two pages that
+would write the same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
 fails stops the run as a failing capture does, with the page's URL in the error. A page that
 answers with an HTTP error status such as 404 does not fail: kit captures what the server
 sent, and Chromium's console error about the status is the line's warning.
@@ -144,14 +141,38 @@ stops it when the command ends, after a failure, Ctrl-C, SIGTERM or SIGHUP too; 
 with 128 + the signal. One line on stderr says which:
 
 ```
-$ git checkout main
-$ kit shot --pages --serve --out /tmp/main
+$ kit shot --pages --serve --out /tmp/pages
 kit: web http://localhost:44451/ ready after 0.2s, kit stops it after the run
-/tmp/main/index-1440.png 1440x900 12 KB
-/tmp/main/pricing-1440.png 1440x900 13 KB
-$ git checkout my-change
-$ kit shot --pages --serve --out /tmp/branch
-$ kit img diff /tmp/main /tmp/branch
+/tmp/pages/index-1440.png 1440x900 12 KB
+/tmp/pages/pricing-1440.png 1440x900 13 KB
+```
+
+`--pages --serve --compare REF` shoots the pages of this worktree and of commit REF and compares
+them, in place of acme-dashboard's `capture-app.sh` (98 runs) on two checkouts and
+`compare.mjs` (~230 runs). kit adds a detached worktree of REF under its state directory, with
+the `[task]` sparse patterns and bootstrap commands of `kit.toml` as `kit task start` does, and
+starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
+every page with the same flags into `OUT/current/` and `OUT/<REF>/` (REF as a file name:
+`main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there, and
+compares the two folders as `kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png`
+of the pages that differ in `OUT/diff/`. It prints that comparison's lines instead of the
+captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
+output directory. kit then stops the servers it started and removes the worktree (`git worktree
+remove --force`, then `git worktree prune`), also after an error, Ctrl-C, SIGTERM or SIGHUP; this
+worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in
+`worktrees/` of kit's state directory. `--compare` without `--pages` and `--serve`, outside git
+or with a REF that is not a commit exits with 2.
+
+```
+$ kit shot --pages --serve --compare main~4
+kit: web http://localhost:34205/ ready after 7.0s, kit stops it after the run
+kit: pnpm install --frozen-lockfile
+kit: web at main~4 http://localhost:42939/ ready after 7.6s, kit stops it after the run
+.../compare-main-4/diff/account-sign-in-1440-diff.png 1440x900 19 KB  261317 of 1296000 pixels (20.16%) differ by more than 24, box 0,14 1440x886; 885110 more by 24 or less
+.../compare-main-4/current/pricing-1440.png = .../compare-main-4/main-4/pricing-1440.png: identical, 1440x900
+...
+.../compare-main-4/diff/sheet.png 2232x9906 2.8 MB
+kit: 10 of 50 pairs differ, 0 files have no pair
 ```
 
 While a command uses a server it started, other starts of that server in the worktree, `kit dev
@@ -1154,6 +1175,9 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 - reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
   sets it when it pushes);
+- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, since the
+  checkout may predate it (box's main checkout named a task `kit-adoption` instead of
+  `feat/kit-adoption`), and the defaults when origin has none either;
 - with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
   with the patterns and then checks the branch out, as acme needs; when either fails, it
   removes the new worktree and branch, so a rerun can start afresh, and exits 1;
@@ -1165,8 +1189,13 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 ```
 
-**`kit task land NAME`** cleans up after the task's PR merged. It finds the open PR from the
-branch in this repository, or else the most recently updated one in any state, and
+**`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
+checked out in `.claude/worktrees/NAME`, or on a detached HEAD the `branch_prefix` of that
+worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current
+directory count, or origin's when that directory has none, as in `start`, because a main
+checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
+`feat/NAME`. land finds the open PR from the branch in this repository, or else the most
+recently updated one in any state, and
 
 - refuses with exit 2 when the current directory is inside the task's worktree (6 times
   removing it broke the cwd) or when the branch is origin's default branch or the one the main
@@ -1176,19 +1205,22 @@ branch in this repository, or else the most recently updated one in any state, a
   deletion failed because the server had already deleted it), and only at the PR's merged head
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
-- removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
-  too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
-  task with the same name stays once it has commits of its own (one started from a base that
-  fast-forwarded to the PR's head, with no commits yet, is removed); a PR head missing locally
+- removes the task's worktree `.claude/worktrees/NAME` (a detached HEAD too), and no other,
+  only when its HEAD is in the PR's head, so the worktree of a later task with the same name
+  stays once it has commits of its own (one started from a base that fast-forwarded to the
+  PR's head, with no commits yet, is removed); a PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
+- keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
+  naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
   `origin/BASE`, so the branch of a squash merge stays;
-- removes `runtime/NAME/` when it exists and git ignores it; keeps it when a worktree stays
-  for its HEAD (it may belong to a later task), when the current directory is inside it, or
-  when it or `runtime/` is a symbolic link, and never touches `runtime/kit/`, kit's own
-  output directory, which a task named `kit` skips (on macOS, which ignores case, `KIT` too);
+- removes `runtime/NAME/` when it exists, git ignores it, and land removed the task's worktree
+  or there was none; keeps it when that worktree stays for any reason (it may belong to a
+  later task) or another one has the branch, when the current directory is inside it, or when
+  it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
+  directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
   and exits 1 when something was kept:
 
@@ -1990,7 +2022,8 @@ web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
 **`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
-**`deploy unlock`** removes the lock an interrupted deploy or rollback left on the host.
+**`deploy unlock`** removes the lock that a deploy or rollback killed with SIGKILL left on the
+host.
 
 ```toml
 [deploy]
@@ -2019,10 +2052,10 @@ removed 1 old releases, kept 5
    line, and only `deploy list` runs past it. Under the lock kit removes the
    `releases/*.partial` directories that an interrupted upload or a failed removal left; one
    it cannot remove stays, with a warning in the log, and the deploy goes on. kit lets the lock
-   go when the deploy ends, also after a failure, and when taking it fails partway, ssh
-   dropping among the causes; an interrupted kit leaves it, and `deploy unlock` removes it once
-   nothing deploys any more. With `build` set, changes that are not committed, untracked files
-   among them, stop the deploy before the lock.
+   go when the deploy ends, also after a failure or a signal (step 8), and when taking it fails
+   partway, ssh dropping among the causes; a kit killed with SIGKILL leaves it, and
+   `deploy unlock` removes it once nothing deploys any more. With `build` set, changes that are
+   not committed, untracked files among them, stop the deploy before the lock.
 2. `build`, when set, runs under the lock, so a second deploy cannot rewrite the files this one
    packs, with `sh -c` in the project root, its output in the log. A build that fails stops the
    deploy with the build's last line. kit runs it to the end: `--timeout` does not bound it.
@@ -2063,6 +2096,32 @@ removed 1 old releases, kept 5
 7. After a good deploy kit removes the releases older than the newest `keep`, never the live
    one or the one live before it, which a rollback goes back to. A removal renames the release
    to `NAME.partial` first, so a delete that fails partway leaves no half release in the list.
+8. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
+   run in a process group of their own, so a signal reaches kit alone, and kit decides:
+   - before the switch, it kills the build or the upload under way and removes what the
+     deploy made, `releases/NAME.partial` or `releases/NAME`; `current` stays as it was;
+   - after the switch and until the health check passed, it stops `after` or the check under
+     way and switches back as in step 6; on a first deploy the release stays live;
+   - after the health check passed, the release is good; a signal before the removal of old
+     releases skips it, and one during it lets it finish.
+
+   kit then lets the lock go, prints the outcome, with `--json` too, and the release that is
+   live, and exits with 128 + the signal (130, 143, 129). The switch and every call after the
+   decision, the switch back, `after` for the release switched back to, the removals and the
+   unlock, run to the end: a second or third signal changes nothing. Only SIGKILL stops kit
+   there; it leaves the lock and maybe the new release live, which `deploy list` shows. A
+   killed call may leave its command running on the host, as a timed-out `after` does. A
+   signal kit ignored at start, such as SIGINT in a script's background job, stays ignored.
+
+```
+$ kit deploy        # SIGTERM while after runs; exit 143
+web:/srv/app/releases/20261029T181147Z-891cc13: 418 B in 0.4s
+web:/srv/app/current -> 20261029T181147Z-891cc13, was 20261029T181110Z-291003b
+interrupted by SIGTERM
+web:/srv/app/current -> 20261029T181110Z-291003b, was 20261029T181147Z-891cc13
+removed 20261029T181147Z-891cc13
+kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runtime/kit/deploy/web-20261029-201147-deploy.log
+```
 
 When switching back, `after` for the release switched back to, or a removal fails, kit still
 prints the outcome, and the error says which release is live. When switching back fails, kit
@@ -2070,7 +2129,8 @@ asks the host which release is live, since ssh can fail after the switch, and sa
 cannot tell. `rollback` without RELEASE picks the release that was live before the live one
 was deployed, or, when that one is gone, the newest release older than the live one; it
 switches to it, runs `after` and the health check, and a failure there exits 1 and stays on
-that release. Every call is
+that release. A signal stops `after` or the check, and the rollback stays where it got: kit
+lets the lock go, says which release is live and exits with 128 + the signal. Every call is
 `ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT
 kit ACTION ...` with kit's script and its arguments quoted for the host's shell. The host needs
 nothing of kit, but it needs:
@@ -2087,13 +2147,12 @@ it. The build's output and the host's stderr, `after`'s output among it, go to
 `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log` (`-rollback.log`) in kit's output directory, named in
 local time with `-2`, `-3` added for a second run in the same second, and an error quotes its
 last line. `--json` prints `release`, `bytes`, `uncommitted`, `previous`, `health`, `failure`,
-`live` (null when kit cannot tell), `rolled_back`, `removed` (the old releases, or the failed
-one after a switch back), `error` and `log`; for `rollback`, `release`, `previous`, `health`
-and `log`; for `list`, `live` and `releases`; for `unlock`, `unlocked`. A lock that kit cannot
+`live` (null when kit cannot tell, or after a signal before the switch), `rolled_back`,
+`removed` (the old releases, or the failed one after a switch back), `error`, `interrupted`
+(the signal's name, or null) and `log`; for `rollback`, `release`, `previous`, `health`,
+`live`, `interrupted` and `log`; for `list`, `live` and `releases`; for `unlock`, `unlocked`. A lock that kit cannot
 let go makes a good deploy exit 1 with the reason in `error`, and a good rollback exit 1 after
 its output. Settings
 missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
-
-Next: switching back when kit is interrupted after the switch.

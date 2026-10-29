@@ -98,7 +98,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     let project = project(ctx)?;
     let name = args.name.as_deref().unwrap_or(DEFAULT);
-    let up = up(project, name, args.timeout)?;
+    let up = up(project, &project.root, name, args.timeout)?;
     report(ctx, name, &up, args.open)
 }
 
@@ -120,10 +120,10 @@ impl Up {
     }
 }
 
-/// Starts server `name` of the project and waits until it answers, or waits for the one this
-/// worktree already runs.
-fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
-    let key = key(&project.root, name)?;
+/// Starts server `name` of the project in the worktree at `root` and waits until it answers, or
+/// waits for the one that worktree already runs.
+fn up(project: &Project, root: &Path, name: &str, timeout: u64) -> Result<Up> {
+    let key = key(root, name)?;
     let (command, ready) = spec(project, name)?;
     // One start at a time per server, so two calls never start it twice; a `--serve` run holds
     // the lock while it uses a server it started. The wait for the lock has a --timeout of its
@@ -156,7 +156,7 @@ fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
     // Guessed only now, so a running server is found even when the guess would fail.
     let command = match command {
         Some(command) => command,
-        None => guess(&project.root)?,
+        None => guess(root)?,
     };
     let (port, port_slot) = slot::port()?;
     let url = format!("http://localhost:{port}/");
@@ -168,8 +168,7 @@ fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
     let shell = ["sh".to_owned(), "-c".to_owned(), command];
     // The server holds the port's lock as long as it runs, so a start that is cut off before
     // the server binds its port does not free the port for another worktree.
-    let spawned =
-        process::spawn(&key, &shell, &project.root, &log, Some(&url), Some(port_slot.file()));
+    let spawned = process::spawn(&key, &shell, root, &log, Some(&url), Some(port_slot.file()));
     let mut record = spawned?;
     let begun = Instant::now();
     let ready = format!("http://localhost:{port}{ready}");
@@ -182,12 +181,22 @@ fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
 /// kit started it.
 pub struct Served {
     pub url: String,
+    /// The pidfile name of a server kit started.
+    key: Option<String>,
     /// The lock that keeps other starts waiting while kit uses a server it started.
     lock: Option<File>,
 }
 
-/// The key and name of the server `--serve` started, for `stop_served`.
-static SERVED: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// A server `--serve` started and has not stopped yet.
+struct Started {
+    key: String,
+    name: String,
+    /// In a temporary worktree: its log and lock go with it.
+    temporary: bool,
+}
+
+/// The servers `--serve` started, for `stop_served`.
+static SERVED: Mutex<Vec<Started>> = Mutex::new(Vec::new());
 
 /// `path` on a stand-in server, or exit 2 for a target that is not a path there, so a command
 /// checks its target before a server starts.
@@ -211,18 +220,33 @@ pub fn serve(ctx: &Ctx, name: &str, path: &str) -> Result<Served> {
     // Checked on a stand-in base first, so a target that leaves the server starts nothing.
     stand_in(path)?;
     let project = served_project(ctx, name)?;
+    serve_in(project, &project.root, name, path, None)
+}
+
+/// As `serve`, in the worktree at `root`; `at` names the commit of a temporary worktree, whose
+/// server kit always starts and whose log goes when it stops.
+pub fn serve_in(
+    project: &Project,
+    root: &Path,
+    name: &str,
+    path: &str,
+    at: Option<&str>,
+) -> Result<Served> {
     // A signal then ends the waits early, and kit stops a server it started before it exits.
     process::catch_signals();
-    let up = up(project, name, START_TIMEOUT)?;
+    let up = up(project, root, name, START_TIMEOUT)?;
     let (seen, base) = (up.seen(), up.record.url.clone().unwrap_or_default());
     // Built before anything else can fail, so a server kit started is stopped on any error.
-    let mut served = Served { url: String::new(), lock: None };
+    let mut served = Served { url: String::new(), key: None, lock: None };
     if up.started.is_some() {
-        *served_key() = Some((up.key, name.to_owned()));
+        let (key, name, temporary) = (up.key.clone(), name.to_owned(), at.is_some());
+        served_keys().push(Started { key, name, temporary });
+        served.key = Some(up.key);
         served.lock = Some(up.lock);
     }
     let after = if served.lock.is_some() { "kit stops it after the run" } else { "it stays" };
-    note(&format!("kit: {name} {base} {seen}, {after}"));
+    let at = at.map(|at| format!(" at {at}")).unwrap_or_default();
+    note(&format!("kit: {name}{at} {base} {seen}, {after}"));
     let base =
         url::Url::parse(&base).map_err(|_| anyhow!("{name} {base:?}: cannot open {path} on it"))?;
     served.url = on_server(&base, path)?.into();
@@ -236,16 +260,26 @@ fn on_server(base: &url::Url, path: &str) -> Result<url::Url> {
         .ok_or_else(|| usage(format!("{path}: with --serve the target is a path such as /pricing")))
 }
 
-fn served_key() -> MutexGuard<'static, Option<(String, String)>> {
+fn served_keys() -> MutexGuard<'static, Vec<Started>> {
     SERVED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Stops the server `--serve` started, if it has not been stopped yet: when the command ends, and
-/// when a signal interrupts the browser, which exits without dropping `Served`.
+/// Stops the servers `--serve` started that have not been stopped yet: when a signal interrupts
+/// the browser, which exits without dropping `Served`.
 pub fn stop_served() {
-    let Some((key, name)) = served_key().take() else { return };
-    if let Err(error) = process::stop(&key, GRACE) {
-        note(&format!("kit: warning: stopping {name}: {error:#}"));
+    let started = std::mem::take(&mut *served_keys());
+    started.into_iter().for_each(stop_started);
+}
+
+fn stop_started(started: Started) {
+    if let Err(error) = process::stop(&started.key, GRACE) {
+        note(&format!("kit: warning: stopping {}: {error:#}", started.name));
+    }
+    if started.temporary
+        && let Ok(state) = state_dir()
+    {
+        let _ = fs::remove_file(state.join("logs").join(format!("{}.log", started.key)));
+        let _ = fs::remove_file(state.join("pids").join(format!("{}.lock", started.key)));
     }
 }
 
@@ -256,7 +290,14 @@ fn note(line: &str) {
 
 impl Drop for Served {
     fn drop(&mut self) {
-        stop_served();
+        let Some(key) = &self.key else { return };
+        let mut keys = served_keys();
+        let at = keys.iter().position(|started| &started.key == key);
+        let started = at.map(|at| keys.remove(at));
+        drop(keys);
+        if let Some(started) = started {
+            stop_started(started);
+        }
     }
 }
 
