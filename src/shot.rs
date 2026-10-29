@@ -440,7 +440,7 @@ fn page_files(
 /// The format a file name in `--out` asks for; `None` when `--out` names a directory.
 fn named_format(out: &Path) -> Result<Option<Format>> {
     match Format::of_path(out) {
-        Ok(Some(Format::Webp)) | Err(_) => {
+        Ok(Some(Format::Webp(_))) | Err(_) => {
             Err(usage(format!("--out {}: kit shot writes .png or .jpg", out.display())))
         }
         named => named,
@@ -731,7 +731,9 @@ async fn grab(
     let (format, quality) = match sent_format(plan) {
         Format::Png => (CaptureScreenshotFormat::Png, None),
         Format::Jpeg(quality) => (CaptureScreenshotFormat::Jpeg, Some(i64::from(quality))),
-        Format::Webp => unreachable!("capture_format and named_format refuse WebP"),
+        Format::Png8 | Format::Webp(_) => {
+            unreachable!("capture_format and named_format refuse png8 and WebP")
+        }
     };
     let params = CaptureScreenshotParams {
         format: Some(format),

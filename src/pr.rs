@@ -1,4 +1,4 @@
-//! `kit pr`: open, update, show and merge a branch's pull request on Gitea.
+//! `kit pr`: open, update, list, show, comment on and merge pull requests on Gitea.
 
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::gitea::{Repo, fetch, git, read_text, replace_once};
+use crate::gitea::{
+    Repo, User, comment, comments, fetch, git, minute, print_comments, read_text, replace_once,
+};
+use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
 
 #[derive(clap::Subcommand)]
@@ -25,10 +28,26 @@ pub enum Command {
         #[arg(long)]
         title: Option<String>,
     },
-    /// Change a PR's body or base, guarded by the content_version kit reads first.
+    /// Change a PR's title, body or base, guarded by the content_version kit reads first.
     Update(UpdateArgs),
+    /// List PRs, newest first: number, head, base, title, author and last update.
+    Ls {
+        #[arg(long, value_enum, default_value_t = State::Open)]
+        state: State,
+    },
     /// Print whether a PR is merged and mergeable, its head and base SHAs and its URL.
-    Show { number: u64 },
+    Show {
+        /// [default: the PR of the current branch]
+        number: Option<u64>,
+        #[arg(long)]
+        comments: bool,
+    },
+    /// Add a comment with this file's text.
+    Comment {
+        number: u64,
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
+    },
     /// Merge a PR at the full head SHA your checks ran on.
     Merge(MergeArgs),
 }
@@ -37,6 +56,8 @@ pub enum Command {
 #[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
 pub struct UpdateArgs {
     number: u64,
+    #[arg(long, group = "change")]
+    title: Option<String>,
     /// Replace the body with this file's text.
     #[arg(long, value_name = "FILE", group = "change", conflicts_with = "replace")]
     body_file: Option<PathBuf>,
@@ -98,9 +119,44 @@ struct Branch {
     repo: Option<RepoName>,
 }
 
+impl Branch {
+    /// The branch name, also after Gitea moved `ref` of a deleted branch.
+    fn branch(&self) -> &str {
+        self.label.as_deref().filter(|label| !label.is_empty()).unwrap_or(&self.name)
+    }
+}
+
 #[derive(Deserialize)]
 struct RepoName {
     full_name: String,
+}
+
+/// A PR in `kit pr ls`.
+#[derive(Deserialize)]
+struct Listed {
+    number: u64,
+    title: String,
+    state: String,
+    merged: bool,
+    user: User,
+    updated_at: String,
+    html_url: String,
+    head: Branch,
+    base: Branch,
+}
+
+/// A line of `kit pr ls --json`.
+#[derive(Serialize)]
+struct Row<'a> {
+    number: u64,
+    title: &'a str,
+    /// `open`, `closed` or `merged`.
+    state: &'a str,
+    head: &'a str,
+    base: &'a str,
+    user: &'a str,
+    updated_at: &'a str,
+    html_url: &'a str,
 }
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
@@ -108,10 +164,30 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Open { body_file, base, title } => open(ctx, &repo, &body_file, &base, title),
         Command::Update(args) => update(ctx, &repo, args),
-        Command::Show { number } => {
-            let pr = read(&repo, number)?;
+        Command::Ls { state } => list(ctx, &repo, state),
+        Command::Comment { number, file } => {
+            let text = read_text(&file)?;
+            read(&repo, number)?;
+            comment(&repo, number, &text)?.print(ctx.json)
+        }
+        Command::Show { number, comments: with_comments } => {
+            let pr = match number {
+                Some(number) => read(&repo, number)?,
+                None => {
+                    let branch = git(&repo.root, &["symbolic-ref", "--short", "-q", "HEAD"])
+                        .map_err(|_| usage("HEAD is detached: give the PR number"))?;
+                    of_branch(&repo, &branch)?.ok_or_else(|| {
+                        usage(format!("{branch} has no PR in {}: give the PR number", repo.slug))
+                    })?
+                }
+            };
+            let comments = if with_comments { comments(&repo, pr.number)? } else { Vec::new() };
             if ctx.json {
-                return print_json(&pr);
+                let mut value = serde_json::to_value(&pr)?;
+                if with_comments {
+                    value["comments"] = serde_json::to_value(&comments)?;
+                }
+                return print_json(&value);
             }
             let status = match &pr.merge_commit_sha {
                 Some(sha) if pr.merged => format!("merged {sha}"),
@@ -123,8 +199,14 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let (head, base) = (&pr.head, &pr.base);
             println!(
                 "#{} {status}  head {} {}  base {} {}  {}",
-                pr.number, head.name, head.sha, base.name, base.sha, pr.html_url
+                pr.number,
+                head.branch(),
+                head.sha,
+                base.name,
+                base.sha,
+                pr.html_url
             );
+            print_comments(&comments);
             Ok(())
         }
         Command::Merge(args) => merge(ctx, &repo, args),
@@ -135,8 +217,20 @@ fn path(number: u64) -> String {
     format!("repos/{{owner}}/{{repo}}/pulls/{number}")
 }
 
+/// PR `number`; exit 2 when it is an issue, as `kit issue` exits 2 on a PR.
 fn read(repo: &Repo, number: u64) -> Result<Pull> {
-    serde_json::from_value(repo.get(&path(number))?).context("reading the pull request")
+    let value = match repo.get(&path(number)) {
+        Ok(value) => value,
+        Err(error) if error.to_string().contains(": 404 ") => {
+            let issue = repo.get(&format!("repos/{{owner}}/{{repo}}/issues/{number}"));
+            if issue.is_ok_and(|issue| issue["pull_request"].is_null()) {
+                return Err(usage(format!("#{number} is an issue; use kit issue")));
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    serde_json::from_value(value).context("reading the pull request")
 }
 
 /// Sends a change to a PR with the content_version it was read at, so a concurrent edit fails
@@ -220,18 +314,61 @@ pub struct Landing {
 /// The open PR from `branch` of this repository, or else the most recently updated one in any
 /// state: an open PR means the branch's latest work has not merged, however old the merged one.
 pub fn latest(repo: &Repo, branch: &str) -> Result<Option<Landing>> {
-    let from = |pr: &Pull| pr.head.name == branch || pr.head.label.as_deref() == Some(branch);
-    let pr = match find(repo, "open", from)? {
-        Some(pr) => Some(pr),
-        None => find(repo, "all", from)?,
-    };
-    Ok(pr.map(|pr| Landing {
+    Ok(of_branch(repo, branch)?.map(|pr| Landing {
         number: pr.number,
         merged: pr.merged,
         state: pr.state,
         base: pr.base.name,
         head_sha: pr.head.sha,
     }))
+}
+
+/// The open PR from `branch` of this repository, or else the most recently updated one in any
+/// state.
+fn of_branch(repo: &Repo, branch: &str) -> Result<Option<Pull>> {
+    let from = |pr: &Pull| pr.head.name == branch || pr.head.label.as_deref() == Some(branch);
+    match find(repo, "open", from)? {
+        Some(pr) => Ok(Some(pr)),
+        None => find(repo, "all", from),
+    }
+}
+
+fn list(ctx: &Ctx, repo: &Repo, state: State) -> Result<()> {
+    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls?state={}", state.query());
+    let mut pulls: Vec<Listed> = repo.pages(&endpoint)?;
+    pulls.sort_by_key(|pr| std::cmp::Reverse(pr.number));
+    let rows: Vec<Row> = pulls
+        .iter()
+        .map(|pr| Row {
+            number: pr.number,
+            title: &pr.title,
+            state: if pr.merged { "merged" } else { &pr.state },
+            head: pr.head.branch(),
+            base: &pr.base.name,
+            user: &pr.user.login,
+            updated_at: &pr.updated_at,
+            html_url: &pr.html_url,
+        })
+        .collect();
+    if ctx.json {
+        return print_json(&rows);
+    }
+    for row in &rows {
+        let mut line = format!(
+            "#{} {} -> {} {}  {} {}",
+            row.number,
+            row.head,
+            row.base,
+            row.title,
+            row.user,
+            minute(row.updated_at)
+        );
+        if row.state != "open" {
+            line.push_str(&format!(" {}", row.state));
+        }
+        println!("{line}");
+    }
+    Ok(())
 }
 
 /// The first PR in `state` from this repository that `matches`, the most recently updated
@@ -258,6 +395,12 @@ fn find(repo: &Repo, state: &str, matches: impl Fn(&Pull) -> bool) -> Result<Opt
 fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     let pr = read(repo, args.number)?;
     let mut change = json!({});
+    if let Some(title) = &args.title {
+        if title.trim().is_empty() {
+            return Err(usage("--title is empty"));
+        }
+        change["title"] = title.as_str().into();
+    }
     if let Some(file) = &args.body_file {
         change["body"] = read_text(file)?.into();
     }

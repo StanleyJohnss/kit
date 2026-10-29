@@ -8,10 +8,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::output::{missing, usage};
+use crate::output::{missing, print_json, usage};
 use crate::tools;
 
 /// The Gitea repository of the project's origin.
@@ -73,6 +75,21 @@ impl Repo {
 
     pub fn send(&self, method: &str, endpoint: &str, body: &Value) -> Result<Value> {
         self.call(method, endpoint, Some(body))
+    }
+
+    /// Every page of a list `endpoint`, which already has a query string.
+    pub fn pages<T: DeserializeOwned>(&self, endpoint: &str) -> Result<Vec<T>> {
+        let mut all = Vec::new();
+        for page in 1.. {
+            let list = self.get(&format!("{endpoint}&limit=50&page={page}"))?;
+            let items: Vec<T> =
+                serde_json::from_value(list).with_context(|| format!("reading {endpoint}"))?;
+            if items.is_empty() {
+                break;
+            }
+            all.extend(items);
+        }
+        Ok(all)
     }
 
     /// One request, `{owner}/{repo}` filled in by tea. The body goes as JSON on stdin, so text
@@ -179,6 +196,73 @@ fn said(stderr: &str) -> String {
     lines.join("\n").trim().to_owned()
 }
 
+/// A comment on an issue or a pull request: Gitea keeps both under `issues/N/comments`.
+#[derive(Deserialize, Serialize)]
+pub struct Comment {
+    html_url: String,
+    #[serde(default)]
+    body: String,
+    created_at: String,
+    user: User,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct User {
+    pub login: String,
+}
+
+fn comments_path(number: u64) -> String {
+    format!("repos/{{owner}}/{{repo}}/issues/{number}/comments")
+}
+
+/// All comments on issue or pull request `number`, oldest first; Gitea does not page them.
+pub fn comments(repo: &Repo, number: u64) -> Result<Vec<Comment>> {
+    serde_json::from_value(repo.get(&comments_path(number))?).context("reading the comments")
+}
+
+/// Each comment under a line with its author, time and URL.
+pub fn print_comments(comments: &[Comment]) {
+    for comment in comments {
+        println!("\n--- {} {}  {}", comment.user.login, comment.created_at, comment.html_url);
+        println!("{}", comment.body.trim_end());
+    }
+}
+
+/// Adds a comment to issue or pull request `number`.
+pub fn comment(repo: &Repo, number: u64, text: &str) -> Result<Done> {
+    let comment = repo.send("POST", &comments_path(number), &json!({ "body": text }))?;
+    let url = comment["html_url"].as_str().context("reading the new comment")?;
+    Ok(Done { number, action: "commented", url: url.to_owned(), detail: None })
+}
+
+/// What a write did: one line, or one object with `--json`.
+#[derive(Serialize)]
+pub struct Done {
+    pub number: u64,
+    pub action: &'static str,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Done {
+    pub fn print(&self, json: bool) -> Result<()> {
+        if json {
+            return print_json(self);
+        }
+        match &self.detail {
+            Some(detail) => println!("#{} {} {} {detail}", self.number, self.action, self.url),
+            None => println!("#{} {} {}", self.number, self.action, self.url),
+        }
+        Ok(())
+    }
+}
+
+/// A Gitea time, `2026-10-29T20:13:49+03:00`, as `2026-10-29 20:13` in the server's zone.
+pub fn minute(time: &str) -> String {
+    time.get(..16).unwrap_or(time).replacen('T', " ", 1)
+}
+
 /// The longest one tea call may take: a proxy stall would otherwise block kit for good, past
 /// `kit pr merge --timeout`, which bounds only the waits between calls.
 const TEA_TIMEOUT: Duration = Duration::from_secs(60);
@@ -212,7 +296,7 @@ pub fn read_text(file: &Path) -> Result<String> {
 
 /// The long options of `kit pr update` and `kit issue edit`, global ones included.
 const OPTIONS: &[&str] =
-    &["--base", "--body-file", "--replace", "--tick", "--json", "--project", "--help"];
+    &["--base", "--body-file", "--title", "--replace", "--tick", "--json", "--project", "--help"];
 
 /// `body` with its one occurrence of `old` replaced by `new`; exit 2 when `old` is empty, missing
 /// or repeated in #`number`.

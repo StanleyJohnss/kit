@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -19,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::output::{deadline, missing, print_json, usage};
 use crate::process::{self, Record};
-use crate::project::{Project, state_dir};
+use crate::project::{Project, root_hash, state_dir};
 use crate::{page, slot, tools, wait};
 
 /// The name of the server `[dev]` describes, or kit guesses.
@@ -440,8 +439,7 @@ fn key(root: &Path, name: &str) -> Result<String> {
     if name.is_empty() || !name.chars().all(valid) {
         return Err(usage(format!("{name:?}: a server name takes letters, digits, - and _")));
     }
-    let hash = fnv1a(root.as_os_str().as_bytes());
-    Ok(format!("{PREFIX}{hash:016x}-{name}"))
+    Ok(format!("{PREFIX}{}-{name}", root_hash(root)))
 }
 
 /// FNV-1a of `bytes`, stable across Rust releases, unlike DefaultHasher.
