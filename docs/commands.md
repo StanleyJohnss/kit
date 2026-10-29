@@ -1396,13 +1396,27 @@ command = "cargo test"
 paths = ["src/**", "Cargo.*"]
 profiles = ["quick"]
 
+[test.build]
+command = "pnpm build"
+paths = ["site/**"]
+
 [test.e2e]
-command = "pnpm exec playwright test"
+command = "PORT={port} pnpm exec playwright test"
 paths = ["site/**", "tests/**"]
+needs = ["build"]
 weight = 2
+timeout = 1200
+env = { CI = "1" }
+home = "temp"
+
+[test.containers]
+command = "tests/containers.sh"
+manual = true
+profiles = ["full"]
 ```
 
-- A stage is `[test.NAME]`, run in the order of the file. The name takes ASCII letters,
+- A stage is `[test.NAME]`, run in the order of the file, except that a stage moves after the
+  stages it needs. The name takes ASCII letters,
   digits, `-` and `_`, and two names that differ only in case exit 2, since their logs would
   be one file on the Mac. `command` is a shell line, run with `sh -c` at the project root, so
   `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
@@ -1412,6 +1426,20 @@ weight = 2
   Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
   `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
   slots the stage takes.
+- `timeout = S` replaces `--timeout` for the stage. `env` adds variables to its environment.
+  `home = "temp"` gives it a new HOME under the system temporary directory, as box's `suite.sh`
+  does, removed after the stage; a kit killed with SIGKILL leaves it there. `{port}` in
+  `command` or an `env` value takes a free loopback port under kit's port lock, as `kit dev`
+  does, so stages in two worktrees get different ports; the stage gets it as `{port}` and as
+  `KIT_TEST_PORT`, and holds it until its group has ended. The log's first lines name the
+  port and the HOME.
+- `needs = ["build"]` names stages that must pass earlier in the same run: picking a stage, by
+  `--changed`, `--rerun-failed` or `--profile`, picks what it needs, and a stage whose need
+  failed prints `skipped  needs build`. An unknown name or a cycle exits 2.
+- `manual = true` keeps a stage, such as a container suite of 30 minutes, out of `--all`,
+  `--changed` and `--rerun-failed`: it runs only through a `--profile` that lists it, or as
+  the need of a picked stage. When every stage is manual, a run without `--profile` says so
+  and runs nothing.
 - `--changed` takes the files changed since the merge base with origin's default branch
   (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
   unstaged changes, both names of a rename, and untracked files that git does not ignore. It
@@ -1439,7 +1467,7 @@ weight = 2
   is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
   the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
   positive number exits 2.
-- `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
+- `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
   SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
   exits with 128 + the signal; a signal during that grace, between stages or while a stage
@@ -1448,8 +1476,7 @@ weight = 2
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
 
-Next: a stage's own timeout and environment (a temporary HOME as in `suite.sh`), stages in
-parallel, removal of old runs.
+Next: stages in parallel, removal of old runs.
 
 ## kit sessions — transcripts
 
