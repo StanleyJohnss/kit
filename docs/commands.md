@@ -337,14 +337,25 @@ The actions:
   function, and its exception fails the step. A value other than `undefined` prints on a line
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.
-- `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view.
+- `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view
+  and neither covered by another element nor off the screen, as Playwright's click waits.
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
-  ignoring case and runs of spaces.
+  ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way.
 - `fill = "CSS"` with `text = "..."` focuses the field, selects what it holds and types the
   text over it, so the page gets its input events; an empty text clears the field.
-- `press = "Enter"` presses a key (Enter, Tab, Escape, ArrowDown…) in the focused element, or
-  in the element of `on = "CSS"` after focusing it.
+- `press = "Enter"` presses a key (Enter, Tab, Escape, ArrowDown, a letter…) or a combo of
+  Control, Shift, Alt and Meta with one, joined with `+` (`Control+A`, `Shift+Tab`, `Meta+K`),
+  in the focused element, or in the element of `on = "CSS"` after focusing it.
+- `select = "CSS"` with `option = "..."` picks the option of a select whose value or label is
+  the text, with input and change events. `check = "CSS"` and `uncheck = "CSS"` click a
+  checkbox or radio (an input, or an element with its role and `aria-checked`) only when its
+  state differs, and fail when the click did not change it.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
+- `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
+  the new page is ready as after `open`, and `on-open` runs. A move within the document, such
+  as back to a `#fragment`, waits for no load.
+- `viewport = "390x844"` resizes the view for the rest of the run: later captures, `kit.width`
+  and `kit.height` take the new size.
 - `scroll = "bottom"` or `"top"` scrolls the page and every element that scrolls vertically;
   `scroll = "CSS"` brings a visible element to the middle of the viewport. Scrolls and the
   scroll of a click happen at once, also on pages with `scroll-behavior: smooth`.
@@ -358,8 +369,9 @@ A step waits up to `--timeout` for its element to be visible; `dispatch` only fo
 `timeout = MS` in a step that waits for an element, or in a check, sets its own limit. A
 mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
 step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
-do a key name `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
-`open`, `wait = MS`, `js`, `shot` or `scroll = "top"`/`"bottom"`, two captures that write one
+do a key or combo `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
+`open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`, `viewport` or
+`scroll = "top"`/`"bottom"`, two captures that write one
 file, an `--out` file name and a target that is not a URL. A file with no `shot` step writes
 no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
@@ -368,10 +380,35 @@ next `open`; the other stages and views go on, and kit lists the captures and ex
 line per failed stage: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
 text "Остановить шаг" showed up`, or `... is there but stayed hidden` for an element that
 exists; a failed `on-open` names the open it followed, `393px, on-open after step 5 (open
-"/chat")`. A reload starts the view over in a fresh tab, up to three times, and deletes the
-captures of the attempt it cut short; when the last attempt reloads too, the line of the reload
-follows the stages that failed before it. So a click that navigates fails the view, naming the
-stage it was in and leaving none of that stage's captures: open the URL instead.
+"/chat")`.
+
+A navigation that starts while a step acts on the page (`js`, a click, `hover`, `fill`,
+`press`, `dispatch`, `select`, `check`, `uncheck`, `reload`, `back`, `forward`) or in the
+5 seconds after it is the step's: a link, a form that submits, or a script that moves on after
+its API answers. kit waits until the new page is ready as after `open`, runs `on-open` and goes
+on with the next step; a later step that the navigation cut short runs again on the new page.
+A navigation that brings no page, such as a `mailto:` link, changes nothing. Any other new
+document is the dev server reloading the page: it starts the view over in a fresh tab, up to
+three times, and deletes the captures of the attempt it cut short; when the last attempt
+reloads too, the line of the reload follows the stages that failed before it.
+
+In the example appdock's invite form moves to the code page once its API answers:
+
+```toml
+# kit shot "localhost:4321/account/invite/?token=sample-invite-token" --steps invite.toml
+[[steps]]
+fill = "#invite-password"
+text = "sample-password-1"
+[[steps]]
+press = "Enter"
+[[steps]]
+expect-url = "**/account/verify/"
+[[steps]]
+back = true
+[[steps]]
+expect-visible = "#invite-form"
+# OK 1440px step 5 (expect-visible "#invite-form"): form#invite-form.acct-form "Work email…"
+```
 
 #### Checks
 
