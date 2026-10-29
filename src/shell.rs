@@ -1,0 +1,298 @@
+//! Splits shell command lines for `kit sessions` into simple commands, close enough to the
+//! POSIX grammar to count programs and find the files a heredoc writes. It runs nothing.
+
+/// One simple command: a pipe, `&&`, `||`, `;`, `&`, a parenthesis or a newline ends it.
+#[derive(Default)]
+pub struct Simple {
+    /// The words without quotes, redirections left out. A `$(...)` or backtick substitution
+    /// stays inside its word as written.
+    pub words: Vec<String>,
+    /// The files of `>`, `>>` and `&>`.
+    pub targets: Vec<String>,
+    /// Whether it reads a heredoc (`<<`).
+    pub heredoc: bool,
+}
+
+/// What the next word is.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    Word,
+    Target,
+    Delimiter,
+    Skip,
+}
+
+struct Parser {
+    chars: Vec<char>,
+    at: usize,
+    commands: Vec<Simple>,
+    current: Simple,
+    word: String,
+    started: bool,
+    next: Next,
+    heredocs: Vec<String>,
+}
+
+/// The simple commands of a shell line, in order. Heredoc bodies are skipped.
+pub fn split(line: &str) -> Vec<Simple> {
+    let mut parser = Parser {
+        chars: line.chars().collect(),
+        at: 0,
+        commands: Vec::new(),
+        current: Simple::default(),
+        word: String::new(),
+        started: false,
+        next: Next::Word,
+        heredocs: Vec::new(),
+    };
+    while let Some(c) = parser.take() {
+        parser.step(c);
+    }
+    parser.end_command();
+    parser.commands
+}
+
+impl Parser {
+    fn take(&mut self) -> Option<char> {
+        let c = self.chars.get(self.at).copied();
+        self.at += 1;
+        c
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.at).copied()
+    }
+
+    fn push(&mut self, c: char) {
+        self.word.push(c);
+        self.started = true;
+    }
+
+    fn step(&mut self, c: char) {
+        match c {
+            ' ' | '\t' | '\r' => self.end_word(),
+            '\n' => {
+                self.end_command();
+                self.skip_heredocs();
+            }
+            '#' if !self.started => {
+                while self.peek().is_some_and(|c| c != '\n') {
+                    self.at += 1;
+                }
+            }
+            '\'' => {
+                self.started = true;
+                while let Some(c) = self.take().filter(|&c| c != '\'') {
+                    self.word.push(c);
+                }
+            }
+            '"' => {
+                self.started = true;
+                while let Some(c) = self.take().filter(|&c| c != '"') {
+                    match (c, self.peek()) {
+                        ('\\', Some(next @ ('"' | '\\' | '$' | '`'))) => {
+                            self.at += 1;
+                            self.word.push(next);
+                        }
+                        ('$', Some('(')) | ('`', _) => self.substitution(c),
+                        _ => self.word.push(c),
+                    }
+                }
+            }
+            '\\' => match self.take() {
+                Some('\n') | None => {}
+                Some(next) => self.push(next),
+            },
+            '$' if self.peek() == Some('(') => self.substitution(c),
+            '`' => self.substitution(c),
+            '<' => {
+                self.end_redirect_word();
+                match (self.peek(), self.chars.get(self.at + 1)) {
+                    (Some('<'), Some('<')) => {
+                        self.at += 2;
+                        self.next = Next::Skip;
+                    }
+                    (Some('<'), _) => {
+                        self.at += 1;
+                        if self.peek() == Some('-') {
+                            self.at += 1;
+                        }
+                        self.current.heredoc = true;
+                        self.next = Next::Delimiter;
+                    }
+                    (Some('('), _) => self.substitution(c),
+                    _ => self.next = Next::Skip,
+                }
+            }
+            '>' => {
+                self.end_redirect_word();
+                if matches!(self.peek(), Some('>' | '|')) {
+                    self.at += 1;
+                }
+                self.redirect();
+            }
+            '&' if self.peek() == Some('>') => {
+                self.end_word();
+                self.at += 1;
+                if self.peek() == Some('>') {
+                    self.at += 1;
+                }
+                self.next = Next::Target;
+            }
+            '|' | '&' | ';' | '(' | ')' => self.end_command(),
+            c => self.push(c),
+        }
+    }
+
+    /// After `>`: `>&2` and `>&-` duplicate a descriptor, anything else names a file.
+    fn redirect(&mut self) {
+        if self.peek() == Some('&') {
+            self.at += 1;
+            let start = self.at;
+            while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '-') {
+                self.at += 1;
+            }
+            if self.at > start {
+                return;
+            }
+        }
+        self.next = Next::Target;
+    }
+
+    /// Ends the word before a redirection; a descriptor number such as the `2` of `2>` is dropped.
+    fn end_redirect_word(&mut self) {
+        if self.started && self.word.chars().all(|c| c.is_ascii_digit()) {
+            self.word.clear();
+            self.started = false;
+        } else {
+            self.end_word();
+        }
+    }
+
+    /// Copies a `$(...)`, `<(...)` or backtick substitution into the word as written. Only
+    /// parentheses are counted, so an apostrophe in a heredoc inside it does no harm.
+    fn substitution(&mut self, open: char) {
+        self.push(open);
+        if open == '`' {
+            while let Some(c) = self.take() {
+                self.word.push(c);
+                if c == '`' {
+                    break;
+                }
+            }
+            return;
+        }
+        let mut depth = 0;
+        while let Some(c) = self.take() {
+            self.word.push(c);
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 1 => break,
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn end_word(&mut self) {
+        if !self.started {
+            return;
+        }
+        let word = std::mem::take(&mut self.word);
+        match self.next {
+            Next::Word => self.current.words.push(word),
+            Next::Target => self.current.targets.push(word),
+            Next::Delimiter => self.heredocs.push(word),
+            Next::Skip => {}
+        }
+        self.next = Next::Word;
+        self.started = false;
+    }
+
+    fn end_command(&mut self) {
+        self.end_word();
+        let current = std::mem::take(&mut self.current);
+        if !current.words.is_empty() || !current.targets.is_empty() || current.heredoc {
+            self.commands.push(current);
+        }
+    }
+
+    /// Skips the bodies of the heredocs the line opened, each up to its delimiter line.
+    fn skip_heredocs(&mut self) {
+        for delimiter in std::mem::take(&mut self.heredocs) {
+            while self.at < self.chars.len() {
+                let end = self.chars[self.at..].iter().position(|&c| c == '\n');
+                let end = end.map_or(self.chars.len(), |end| self.at + end);
+                let line = self.chars[self.at..end].iter().collect::<String>();
+                self.at = end + 1;
+                if line.trim() == delimiter {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The program of a simple command, and its subcommand: the next word when it is a bare
+/// lowercase word (`git diff`, `tea api`). Assignments (`A=1`), `sudo`, `env`, `time`,
+/// `nohup`, `timeout DURATION` with their options and the options' values, and the shell's
+/// keywords before it are passed over, and so are git's `-C DIR` and `-c NAME=VALUE` after it.
+/// `command -v X` is `command`. `cd`, `pushd`, `popd` and keywords that end a
+/// block or open a loop are not counted: None.
+pub fn program(words: &[String]) -> Option<(String, Option<String>)> {
+    let mut words = words.iter().map(String::as_str).peekable();
+    let program = loop {
+        let word = words.next()?;
+        let assignment = word.split_once('=').is_some_and(|(name, _)| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        match word {
+            _ if assignment => {}
+            "sudo" | "env" | "time" | "nohup" | "exec" | "command" | "nice" | "timeout" | "!"
+            | "{" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" => {
+                while let Some(option) = words.next_if(|word| word.starts_with('-')) {
+                    if word == "command" && matches!(option, "-v" | "-V") {
+                        return Some(("command".to_owned(), None));
+                    }
+                    if valued(word).contains(&option) {
+                        words.next();
+                    }
+                }
+                if word == "timeout" {
+                    words.next();
+                }
+            }
+            "cd" | "pushd" | "popd" | "}" | "fi" | "done" | "esac" | "for" | "case" | "in"
+            | "select" | "function" => return None,
+            _ => break word,
+        }
+    };
+    let program = program.rsplit('/').find(|part| !part.is_empty()).unwrap_or(program);
+    while program == "git" && words.next_if(|word| matches!(*word, "-C" | "-c")).is_some() {
+        words.next();
+    }
+    let sub = words.next().filter(|word| {
+        word.len() <= 32
+            && word.starts_with(|c: char| c.is_ascii_lowercase())
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_:".contains(c))
+    });
+    Some((program.to_owned(), sub.map(str::to_owned)))
+}
+
+/// A wrapper's options that take the next word as their value: `env -u NAME`, `nice -n 10`.
+fn valued(wrapper: &str) -> &'static [&'static str] {
+    match wrapper {
+        "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+        "sudo" => {
+            &["-u", "--user", "-g", "--group", "-U", "-C", "-D", "-R", "-p", "-r", "-t", "-T"]
+        }
+        "nice" => &["-n", "--adjustment"],
+        "timeout" => &["-s", "--signal", "-k", "--kill-after"],
+        "time" => &["-f", "--format", "-o", "--output"],
+        "exec" => &["-a"],
+        _ => &[],
+    }
+}

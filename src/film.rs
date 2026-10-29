@@ -29,12 +29,20 @@ use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
 use crate::{doctor, slot, soundtrack, tools};
 
+mod video;
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Render the scene to an H.264 MP4 with its soundtrack.
     Render(RenderArgs),
     /// Save frames at chosen times as PNG, optionally on one labelled sheet.
     Stills(StillsArgs),
+    /// Save frames of an MP4 at chosen times as PNG, cropped, zoomed or on one sheet.
+    Look(video::LookArgs),
+    /// Report an MP4's streams, loudness, black and frozen spans and freshness.
+    Probe(video::ProbeArgs),
+    /// Encode an MP4 for a site at a fixed size, with AAC 128k and an optional JPEG poster.
+    Web(video::WebArgs),
     /// Mix the soundtrack alone to an M4A, or measure its loudness.
     Sound(SoundArgs),
 }
@@ -122,6 +130,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Render(args) => render(ctx, args),
         Command::Stills(args) => stills(ctx, args),
+        Command::Look(args) => video::look(ctx, args),
+        Command::Probe(args) => video::probe(ctx, args),
+        Command::Web(args) => video::web(ctx, args),
         Command::Sound(args) => sound(ctx, args),
     }
 }
@@ -475,36 +486,7 @@ impl Drop for Encoder {
 
 fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
     let scene = Scene::load(&args.scene, None)?;
-    let times = match args.every {
-        Some(every) if !(every.is_finite() && every > 0.0) => {
-            return Err(usage("--every must be over 0 seconds"));
-        }
-        Some(every) => {
-            let count = (scene.duration / every).ceil() as usize;
-            if count > MAX_STILLS {
-                let message = format!("--every {every} gives {count} stills, at most {MAX_STILLS}");
-                return Err(usage(message));
-            }
-            (0..count).map(|index| index as f64 * every).collect()
-        }
-        None if args.at.iter().any(|t| !(t.is_finite() && *t >= 0.0)) => {
-            return Err(usage("--at takes times of 0 seconds or more"));
-        }
-        None if args.at.len() > MAX_STILLS => {
-            return Err(usage(format!("--at gives over {MAX_STILLS} stills")));
-        }
-        None => args.at,
-    };
-    // A still is named by its time to two decimals, so two times that round alike would write
-    // one file.
-    let mut stamps: Vec<String> = Vec::new();
-    for t in &times {
-        let stamp = format!("{t:.2}");
-        if stamps.contains(&stamp) {
-            return Err(usage(format!("two of the times give still-{stamp}.png")));
-        }
-        stamps.push(stamp);
-    }
+    let (times, stamps) = moments(args.at, args.every, scene.duration)?;
     let dir = match args.out {
         Some(dir) => dir,
         None => default_out(ctx.project.as_ref(), "film")?.join(&scene.name),
@@ -537,6 +519,42 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
         files.push(img::draw_sheet(ctx, sheet)?);
     }
     print_files(ctx.json, &files)
+}
+
+/// The times `--at` lists, or one every `every` seconds from 0 to `duration`, each with the
+/// name it gives a file: its seconds to two decimals.
+fn moments(at: Vec<f64>, every: Option<f64>, duration: f64) -> Result<(Vec<f64>, Vec<String>)> {
+    let times = match every {
+        Some(every) if !(every.is_finite() && every > 0.0) => {
+            return Err(usage("--every must be over 0 seconds"));
+        }
+        Some(every) => {
+            let count = (duration / every).ceil() as usize;
+            if count > MAX_STILLS {
+                let message = format!("--every {every} gives {count} frames, at most {MAX_STILLS}");
+                return Err(usage(message));
+            }
+            (0..count).map(|index| index as f64 * every).collect()
+        }
+        None if at.iter().any(|t| !(t.is_finite() && *t >= 0.0)) => {
+            return Err(usage("--at takes times of 0 seconds or more"));
+        }
+        None if at.len() > MAX_STILLS => {
+            return Err(usage(format!("--at gives over {MAX_STILLS} frames")));
+        }
+        None => at,
+    };
+    // A file is named by its time to two decimals, so two times that round alike would write
+    // one file.
+    let mut stamps: Vec<String> = Vec::new();
+    for t in &times {
+        let stamp = format!("{t:.2}");
+        if stamps.contains(&stamp) {
+            return Err(usage(format!("two of the times round to {stamp} seconds")));
+        }
+        stamps.push(stamp);
+    }
+    Ok((times, stamps))
 }
 
 fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {

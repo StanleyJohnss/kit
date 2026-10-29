@@ -680,6 +680,77 @@ $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --she
 /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
 ```
 
+The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
+ffprobe (exit 3 without them). A missing file and one ffprobe cannot read as a video exit
+with 2. They pass the file to ffmpeg as `file:PATH`, so a name that starts with `-` or holds a
+colon stays a file name. The video's size is the picture's after the stream's rotation, as
+ffmpeg decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's,
+up to the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C,
+SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its temporary file and exits with
+128 plus the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays
+ignored, and the encode goes on.
+
+**`kit film look MP4 --at T1,T2… | --every S [--crop X,Y,W,H] [--zoom F] [--sheet] [--out DIR]`**
+saves the frames at those times as `look-T.png` in `film/NAME/` of kit's output directory, NAME
+being the file name without `.mp4`, or in `--out DIR`. Each frame comes from its own
+`ffmpeg -ss T -i MP4 -frames:v 1` through a pipe, without a glob or `-vsync`; a time inside
+the last frame's span gives that frame. `--crop` cuts a
+box in the video's pixels, `--zoom` then scales by the factor with `kit img zoom`'s filters,
+and `--sheet` lays the frames out on `look-sheet.png` like `stills --sheet`. Times follow the
+rules of `stills`; a time at or past the end, a box outside the video and a frame over 16,384
+pixels a side exit with 2.
+
+```
+$ kit film look /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/look-2.00.png 960x540 97 KB
+```
+
+**`kit film probe MP4 [--sources PATH,…]`** prints what a check of a finished film needs:
+
+```
+$ kit film probe /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4 1080x1920 30 fps 3.00s h264 yuv420p 3.0 MB
+audio: aac 48000 Hz 2 ch
+loudness: -20.2 LUFS, range 20 LU, true peak -1.4 dBTP
+black: none
+frozen: none
+```
+
+- the size, frame rate, length, codec, pixel format and file size from ffprobe, and the first
+  audio stream or `none`;
+- one decoding pass of ffmpeg: `ebur128=peak=true` gives the integrated loudness, the
+  loudness range and the true peak of the audio; `blackdetect=d=0.1:pix_th=0.1` the spans of
+  black frames; `freezedetect=d=1` the spans where the picture stands still for a second or
+  more, a span still open at the end lasting to the end;
+- `--sources` names the files and directories the video is made from. kit walks them, skipping
+  hidden names, symlinked directories, dangling symlinks and the video itself, and prints `fresh` when every file
+  is older than the video, or `stale` with the count and the newest file, and then exits
+  with 1. A source that does not exist exits with 2.
+
+Black and frozen spans and the loudness are facts for the agent to judge, since a fade from
+black or a held title card is often intended, so they do not change the exit code.
+
+**`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]`** encodes
+the video for a site, the step `site-files.sh` repeats in Sundial and polyshop:
+
+```
+$ kit film web /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.mp4 1920x1080 536 KB
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.jpg 1920x1080 155 KB
+```
+
+- the profiles are 16x9 at 1920×1080 and crf 26, 9x16 at 1080×1920 and crf 24, and clip at
+  720×1280 and crf 26; `--crf` overrides the profile's;
+- the video goes through `scale=W:H:flags=lanczos`, libx264 `-preset slow -pix_fmt yuv420p
+  -movflags +faststart` and AAC 128k;
+- `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
+  through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
+- a video whose aspect ratio is not the profile's, a poster time at or past the end and an
+  `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
+- the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
+  written to a new hidden file next to it and renamed over it when ffmpeg succeeds and wrote
+  something.
+
 **`kit film sound FILM [--out F.m4a | --measure]`** takes the scene flags and `--music F |
 --no-music`, opens the scene for its cues and mixes the soundtrack alone into `film/NAME.m4a` of
 kit's output directory. `--measure` mixes it to a temporary file and prints the loudness of what
@@ -698,11 +769,8 @@ Next, in separate PRs:
 - **`--jobs N`**: several tabs drawing frames side by side with a reordering window, as
   polyshop does. polyshop starts a browser per job, because screenshots of pages in one
   browser queue behind one another; this waits for the shared browser.
-- `check --pure t,…`: the frame at time t does not change when rendered again.
-- `look MP4 --at|--every [--crop --zoom --sheet]`.
-- `probe MP4`: ffprobe, R128 loudness, black and frozen frames, freshness against the sources.
-- `web MP4 --profile 16x9|9x16|clip --poster t`: sizes 1920:1080, 1080:1920 and 720:1280, crf
-  24–28, AAC 128k, the poster through `-ss t -frames:v 1 -q:v 3`.
+- `check --pure t,…`: the frame at time t does not change when drawn again after other
+  frames, which `--jobs` relies on.
 - Music analysis (BPM, drops).
 
 The film commands share a Chromium started with the switches of `kit shot` plus
@@ -1176,15 +1244,77 @@ On box, `kit sessions grep 'kit shot' --since 14d` reads 2,150 files and 7.3 GB,
 it, in ~1.5 s from the page cache on 16 cores (release build, 56 MB of memory), and in ~10 s
 when a build has pushed the files out of the cache.
 
-Next, in separate PRs:
+```
+$ kit sessions cmds --since 7d --project acme-dashboard --limit 3
+   count  errors  avg bytes  command
+   15409    1.1%       2239  head
+   10137    1.4%       1797  grep
+    9026    0.7%       4282  sed
+82275 commands in 22386 calls, 1390 files; 359 more rows, raise --limit
+```
 
-- **`sessions cmds [--since] [--project] [--match REGEX]`** groups shell commands by program and
-  subcommand (`git diff`, `tea api`, `kit shot`) with their count, share of errors and output
-  size. With `--match` it prints the matching commands per day and project, and three examples.
-- **`sessions scripts [--since] [--project]`** lists the agents' scratch scripts, written with
-  Write or a heredoc into `/tmp`, a scratchpad, `runtime/` or a job folder, grouped by name
-  without digits (`shot`, `split`, `crop`, `measure`), with their run counts: the second half of
-  the adoption check.
+**`sessions cmds [--since 14d] [--project NAME] [--limit 50]`** counts shell commands by
+program and subcommand, most frequent first, with the share of errors and the average output
+in bytes:
+
+- Shell calls are Claude's Bash, Codex's `exec_command` and the commands of an `exec` call; an
+  `exec` whose `cmd` is not a string literal is left out.
+- A call is split into simple commands at `|`, `||`, `&&`, `;`, `&`, parentheses and newlines,
+  outside quotes, and each one counts by its program: `cd x && git diff | head` counts
+  `git diff` and `head`. Heredoc bodies and the commands inside `$(...)` and backticks are not
+  counted.
+- The program is the first word after assignments (`A=1`), `sudo`, `env`, `time`, `nohup`,
+  `exec`, `command`, `nice`, `timeout DURATION` with their options and the options' values
+  (`env -u NAME`, `nice -n 10`, `sudo -u USER`, `timeout -s KILL`), and keywords such as `if`,
+  `then` and `do`, without its folder (`target/debug/kit` is `kit`). `command -v X` counts as
+  `command`. `cd`, `pushd`, `popd`, `for`, `case` and block ends (`fi`, `done`, `}`) are not
+  counted.
+- The subcommand is the next word when it is lowercase letters, digits, `-`, `_` and `:`
+  (`git diff`, `tea api`, `kit shot`); git's `-C DIR` and `-c NAME=VALUE` before it are
+  skipped. A program is split by subcommand only when at least two in three of its commands
+  have one, so `head -50` and `grep foo` stay `head` and `grep`.
+- A call is an error when Claude marks its result `is_error`, or Codex reports "Process exited
+  with code N", an `exec` "Script failed" or "Script error", or an `"exit_code"` that is not 0.
+  A call's error and output size count for every command in it, so `head` after a failing
+  command shares its error.
+- The last line gives the commands, the calls and the files read; `--json` prints `commands`
+  (with `count`, `errors` and the total output `bytes`), `calls`, `total` and `rest`.
+
+```
+$ kit sessions scripts --since 7d --limit 3
+ files   runs  name  newest
+    74     74  edit  /Users/me/.claude-2/jobs/3a7c91e5/tmp/toolkit-kit-shot-serve/edit.py
+    59    150  probe  /tmp/review-fu-966df6e2/bin/probe.py
+    41     85  split  /Users/me/dev/acme-dashboard/.claude/worktrees/brand-horned-star/runtime/codex-brand-horned-star/scripts/split.py
+2168 scripts run 5420 times, 1393 files; 1160 more names, raise --limit
+```
+
+**`sessions scripts [--since 14d] [--project NAME] [--limit 50]`** counts the scratch scripts
+agents wrote, the second half of the adoption check:
+
+- A script is a file with the extension `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.sh`,
+  `.bash`, `.zsh`, `.rb` or `.pl` written with Claude's Write, a heredoc (`cat > F <<EOF`,
+  `tee F <<EOF`) or apply_patch's `*** Add File: F` into a scratch folder: `/tmp`, the Mac's
+  `/var/folders`, a `scratchpad/`, a `runtime/` at the root of a project or worktree (or a
+  relative `runtime/...`), a Claude job folder (`~/.claude*/jobs/`), `$TMPDIR` or
+  `$CLAUDE_JOB_DIR`.
+- Scripts group by file name without the extension and digits: `shot2.mjs` and `shot-390.mjs`
+  are `shot`. The newest one's path is printed.
+- A file counts once per agent: a Claude subagent has a file of its own (in `subagents/` or a
+  workflow's folder under it), else the session. Files that share a call are one agent: a
+  resumed or forked session repeats earlier calls under its own id, and a subagent's file can
+  sit in two folders. Each call counts once.
+- A file's runs are the agent's shell commands that name its file name. A command that writes
+  or patches a script of that name (a heredoc, `*** Add File:`, `*** Update File:`) counts only
+  when it names it twice. A file name run from two folders counts each command once, and a
+  committed script with the same name (`scripts/shot.mjs`) counts as well.
+- `--json` prints `scripts` (`name`, `files`, `runs`, `example`), `files`, `runs` and `rest`.
+
+`cmds` and `scripts` parse every line. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
+in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.
+
+Next: `sessions cmds --match REGEX`, which prints the matching commands per day and project,
+and three examples.
 
 The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
 `~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders (`subagents/`) included and a file or
@@ -1215,8 +1345,10 @@ The formats, as of October 2026:
   `cmd` and `workdir`), with its output in `function_call_output` ("Process exited with code
   N", "Wall time"). Newer sessions wrap calls in a `custom_tool_call` named `exec` whose
   `input` is JS with one or more `tools.exec_command({cmd:"..."})`, unquoted keys, and
-  `custom_tool_call_output` has `input_text` blocks and no exit code. Files created by
-  `apply_patch` show as `*** Add File: PATH`.
+  `custom_tool_call_output` has `input_text` blocks: the first starts with "Script completed",
+  "Script failed" or "Script error", and each command's result follows as JSON with its
+  `"exit_code"` (`{"chunk_id":...,"exit_code":0,"output":...}`). Files created by
+  `apply_patch` show as `*** Add File: PATH`, changed ones as `*** Update File: PATH`.
 
 ## kit replace — text in files
 

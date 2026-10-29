@@ -16,6 +16,7 @@ mod project;
 mod render;
 mod replace;
 mod sessions;
+mod shell;
 mod shot;
 mod site;
 mod slot;
@@ -72,7 +73,7 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
-    /// Video from an HTML scene: render it to MP4 or take stills.
+    /// Video from an HTML scene: render it or take stills; look at, probe and encode an MP4.
     #[command(subcommand)]
     Film(film::Command),
     /// Tasks in worktrees of their own: start one, land it after its PR merged.
@@ -96,7 +97,7 @@ enum Command {
     BrowserKeeper(browser::KeeperArgs),
     /// Replace text, a regular expression or a Markdown section in files, all or nothing.
     Replace(replace::Args),
-    /// Search the transcripts of Claude Code and Codex.
+    /// Search and count the transcripts of Claude Code and Codex.
     #[command(subcommand)]
     Sessions(sessions::Command),
 }
