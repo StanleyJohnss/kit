@@ -101,6 +101,8 @@ Flags, with what agents used in ~480 scratch scripts:
   capture and each strip once. kit's JPEG keeps colour at full resolution and is about 1.4 times
   larger than Chromium's at the same quality.
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
+- `--steps FILE` runs a scenario of opens, clicks and typing and saves the captures it names;
+  see "Steps" below.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` gets at least 5 seconds more.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
@@ -152,22 +154,105 @@ full = true
 The keys are `width`, `height`, `dpr`, `mobile`, `scheme`, `full`, `settle` and `format`, in a
 preset too; `width` and `scheme` need at least one value.
 
+### Steps
+
+`kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme and saves the
+captures the file names. The file is TOML: an optional `on-open` script and a list of
+`[[steps]]`, one action each. The example is the Mini App screens of a box review session (the
+scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
+
+```toml
+# kit shot http://localhost:5173/ --steps miniapp.toml --width 393 --height 852 --dpr 3
+#   --mobile --scheme light,dark
+on-open = """
+document.documentElement.dataset.theme = kit.scheme;
+Telegram.WebView.receiveEvent("safe_area_changed", { top: 59, bottom: 34, left: 0, right: 0 });
+Telegram.WebView.receiveEvent("content_safe_area_changed", { top: 46, bottom: 0, left: 0, right: 0 });
+"""
+
+[[steps]]
+open = "?scenario=main"
+
+[[steps]]
+open = "?s=chat"
+[[steps]]
+wait = 500
+[[steps]]
+shot = "chat"
+[[steps]]
+scroll = "bottom"
+[[steps]]
+shot = "chat-end"
+
+[[steps]]
+open = "?s=running"
+[[steps]]
+click-text = "Остановить шаг"
+[[steps]]
+wait = 300
+[[steps]]
+shot = "stopped"
+
+[[steps]]
+open = "?s=compose"
+[[steps]]
+fill = "textarea"
+text = "Привет"
+[[steps]]
+dispatch = "input"
+on = "textarea"
+[[steps]]
+click = ".send"
+[[steps]]
+wait = ".message.sent"
+[[steps]]
+shot = "sent"
+```
+
+The actions:
+
+- `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
+  idle, `--wait-for`, fonts and `--settle`. A URL that differs from the page's only by its
+  `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same document: the
+  page's `hashchange` handlers run, and there is no load or network wait. Then `on-open` runs.
+  The steps before the first `open` run on the target, opened the same way; a file that starts
+  with `open` does not load the target.
+- `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
+- `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
+  `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
+  function, and its exception fails the step.
+- `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view.
+  `click-text = "..."` clicks the innermost visible element whose text contains the string,
+  ignoring case and runs of spaces.
+- `fill = "CSS"` with `text = "..."` focuses the field, selects what it holds and types the
+  text over it, so the page gets its input events; an empty text clears the field.
+- `press = "Enter"` presses a key (Enter, Tab, Escape, ArrowDown…) in the focused element, or
+  in the element of `on = "CSS"` after focusing it.
+- `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
+- `scroll = "bottom"` or `"top"` scrolls the page and every element that scrolls vertically;
+  `scroll = "CSS"` brings a visible element to the middle of the viewport. Scrolls and the
+  scroll of a click happen at once, also on pages with `scroll-behavior: smooth`.
+- `shot = "NAME"` takes a capture the way `kit shot` does (`--full`, `--selector`, `--clip`,
+  `--format` and `--slice` apply; `--all`, `--hide`, `--unstick`, `--freeze` and `--at` do not
+  go with `--steps`) and saves `NAME.png` in the `--out` directory. Several widths add
+  `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
+  `chat-dark.png`, `chat-end-light.png` and so on.
+
+A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist. A
+mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
+step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
+do a key name `press` does not know, two captures that write one file and an `--out` file name.
+Names that differ only in case write one file on the Mac, and with `--slice` the capture
+`a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
+next `open`; the other stages and views go on, and kit lists the captures and exits with 1, one
+line per failed stage: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
+text "Остановить шаг" showed up`. A reload starts the view over in a fresh tab, up to three
+times, and deletes the captures of the attempt it cut short. So a click that navigates fails the
+view, naming the stage it was in and leaving none of that stage's captures: open the URL instead.
+
 Next, in separate PRs:
 
-- `--steps FILE` for clicks and typing step by step. The example is the Mini App scenario below.
 - `--serve`, which starts the project through `kit dev`.
-
-The Mini App scenario (box review session, the scratch `shoot.mjs` of job `6e09b2d3`): a
-393×852 viewport at DPR 3 with isMobile and touch, both themes, eleven named screens. For each
-screen and theme it opens `BASE/?scenario=main`, then `BASE/?s=<id>` until `networkidle`, and
-runs a function in the page that sets `document.documentElement.dataset.theme`, sends
-Telegram's insets (`Telegram.WebView.receiveEvent("safe_area_changed", {top: 59, bottom: 34,
-left: 0, right: 0})` and `"content_safe_area_changed"` with `top: 46`) and draws a fixed layer
-with the 9:41 clock and the «‹ Назад» and «⌄ ⋯» pills. Then it waits for fonts and 500 ms and
-may act: click a text («Остановить шаг», «Сообщение Claude»), fill the `textarea` and click
-`.send`, dispatch `input`, then wait 300–600 ms. After 200 ms more it saves `<name>-<theme>.png`;
-a screen without an action is also scrolled to the bottom and saved as `<name>-<theme>-end.png`.
-Errors are printed per screen.
 
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.

@@ -21,6 +21,8 @@ use crate::page::{self, Load, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
 use crate::{slot, tools};
 
+mod steps;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// A URL or a local HTML file.
@@ -84,6 +86,10 @@ pub struct Args {
     /// Take defaults from `[shot.preset.NAME]` in kit.toml.
     #[arg(long)]
     preset: Option<String>,
+    /// Run the steps of a TOML file (opens, waits, scripts, clicks, typing) in one tab per
+    /// width and scheme, and save the captures it names.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at"])]
+    steps: Option<PathBuf>,
     /// Seconds to wait for a browser slot, the page and network idle; --wait-for gets at least
     /// 5 more.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
@@ -198,6 +204,7 @@ struct Plan {
     format: Format,
     slice: Option<u32>,
     paths: Vec<PathBuf>,
+    steps: Option<steps::Steps>,
 }
 
 /// What kit changes on the page before it captures it.
@@ -216,6 +223,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
     let (files, failure) = browser::run(&chromium.path, plan.load.timeout, &[], async |browser| {
+        if let Some(steps) = &plan.steps {
+            return steps::run(browser, &plan, steps).await;
+        }
         let mut files = Vec::new();
         for (&view, path) in plan.views.iter().zip(&plan.paths) {
             if let Err(error) = capture(browser, &plan, view, path, &mut files).await {
@@ -277,6 +287,14 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         }
     }
     let url = page::target_url(&args.target)?;
+    if args.steps.is_some() && named.is_some() {
+        return Err(usage("--out with --steps is a directory: the steps name the files"));
+    }
+    let steps = args
+        .steps
+        .as_deref()
+        .map(|path| steps::read(path, &url, args.slice.is_some()))
+        .transpose()?;
     let out = args.out.as_deref().map(|out| (out, named.is_some()));
     let paths = output_paths(ctx, out, &url, &views, schemes.len() > 1, format)?;
     let load = Load {
@@ -302,6 +320,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         format,
         slice: args.slice,
         paths,
+        steps,
     })
 }
 
