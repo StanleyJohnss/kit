@@ -507,7 +507,9 @@ async fn screenshot(
         } else {
             1
         };
-        // With --all a match with no size is skipped.
+        // With --all a match with no size is skipped. --freeze stops the animations before the
+        // match is measured, so that an animated match is captured where it was measured.
+        let freeze = freeze(plan);
         let mut shots = Vec::new();
         for index in 0..count {
             let script = format!(
@@ -515,6 +517,7 @@ async fn screenshot(
   const element = document.querySelectorAll({quoted})[{index}];
   if (!element) return null;
   element.scrollIntoViewIfNeeded(true);
+  {freeze};
   const box = element.getBoundingClientRect();
   return [box.x + scrollX, box.y + scrollY, box.width, box.height];
 }})()"
@@ -568,6 +571,15 @@ async fn screenshot(
     Ok(vec![grab(page, plan, clip, fits).await?])
 }
 
+/// The call of `FREEZE` with `--freeze` and `--at`, or nothing.
+fn freeze(plan: &Plan) -> String {
+    if !plan.prepare.freeze {
+        return String::new();
+    }
+    let at = plan.prepare.at.map_or("null".to_owned(), |at| at.to_string());
+    format!("({FREEZE})({at})")
+}
+
 /// Captures `clip`, beyond the viewport unless it `fits`, after `--freeze` stops the
 /// animations again: a scroll to a match may have started new ones.
 async fn grab(
@@ -577,8 +589,7 @@ async fn grab(
     fits: bool,
 ) -> Result<Vec<u8>, Stop> {
     if plan.prepare.freeze {
-        let at = plan.prepare.at.map_or("null".to_owned(), |at| at.to_string());
-        let _: bool = evaluate(page, format!("({FREEZE})({at})")).await?;
+        let _: bool = evaluate(page, freeze(plan)).await?;
     }
     let (format, quality) = match sent_format(plan) {
         Format::Png => (CaptureScreenshotFormat::Png, None),
@@ -600,9 +611,12 @@ async fn grab(
 }
 
 /// `--hide`, the `[page]` hide list and `--unstick`, given the page's size. A hidden element
-/// keeps its space (`visibility: hidden`). Sticky elements become static. Fixed ones become
-/// absolute with their height, at the same distance from the top of the page as from the top of
-/// the viewport, or from the bottom when their middle is in the lower half of the viewport.
+/// keeps its space (`visibility: hidden`). Sticky elements become static. Fixed ones in the
+/// viewport become absolute with their size, without transitions, as far from the left of the
+/// page as from the left of the viewport and at the same distance from the top of the page as
+/// from the top of the viewport, or from the bottom when their middle is in the lower half of
+/// the viewport. A fixed element parked outside the viewport, such as a closed drawer, stays
+/// fixed: as absolute it would enlarge the page.
 const PREPARE: &str = "(options, [, pageHeight]) => {
   if (options.hide.length) {
     const sheet = new CSSStyleSheet();
@@ -621,16 +635,25 @@ const PREPARE: &str = "(options, [, pageHeight]) => {
     for (const element of document.querySelectorAll('*')) {
       const style = getComputedStyle(element);
       if (style.position === 'sticky') element.style.setProperty('position', 'static', 'important');
-      if (style.position === 'fixed') fixed.push([element, element.getBoundingClientRect(), style.height]);
+      if (style.position !== 'fixed') continue;
+      const box = element.getBoundingClientRect();
+      const outside = box.right <= 0 || box.bottom <= 0 || box.left >= innerWidth || box.top >= innerHeight;
+      if (!outside) fixed.push([element, box, style.width, style.height]);
     }
-    for (const [element, box, height] of fixed) {
+    for (const [element, box, width, height] of fixed) {
       const set = (name, value) => element.style.setProperty(name, value, 'important');
       const y = box.top + box.height / 2 < innerHeight / 2 ? box.top : pageHeight - innerHeight + box.top;
+      set('transition', 'none');
       set('position', 'absolute');
+      set('width', width);
       set('height', height);
+      set('right', 'auto');
       set('bottom', 'auto');
+      set('left', '0px');
       set('top', '0px');
-      set('top', `${y - element.getBoundingClientRect().top - scrollY}px`);
+      const moved = element.getBoundingClientRect();
+      set('left', `${box.left - moved.left - scrollX}px`);
+      set('top', `${y - moved.top - scrollY}px`);
     }
   }
   return true;
@@ -638,11 +661,13 @@ const PREPARE: &str = "(options, [, pageHeight]) => {
 
 /// `--freeze` and `--at`: every animation of the document (CSS animations and transitions and
 /// Web Animations) is paused, then set to `at` milliseconds when given: the time set after
-/// `pause` holds, while a pause alone takes effect on the next frame.
+/// `pause` holds, while a pause alone takes effect on the next frame. A scroll-driven animation
+/// keeps its scroll position: its time is a progress, and a number is refused.
 const FREEZE: &str = "(at) => {
   for (const animation of document.getAnimations()) {
     animation.pause();
-    if (at !== null) animation.currentTime = at;
+    const timed = !animation.timeline || animation.timeline instanceof DocumentTimeline;
+    if (at !== null && timed) animation.currentTime = at;
   }
   return true;
 }";

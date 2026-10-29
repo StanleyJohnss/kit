@@ -69,15 +69,18 @@ Flags, with what agents used in ~480 scratch scripts:
   error.
 - `--unstick` keeps sticky and fixed elements from covering content when the page is captured
   beyond the viewport or scrolled to a `--selector` match. Sticky elements become static and
-  stay where they are in the flow. Fixed elements become absolute with their height: one
-  whose middle is in the upper half of the viewport goes as far from the top of the page as it
-  was from the top of the viewport, the others as far from the bottom of the page as from the
-  bottom of the viewport. A full-page capture then has the header once at the top and a bottom
-  bar once at the end.
+  stay where they are in the flow. Fixed elements in the viewport become absolute with their
+  width and height and without transitions, as far from the left of the page as from the left
+  of the viewport: one whose middle is in the upper half of the viewport goes as far from the
+  top of the page as it was from the top of the viewport, the others as far from the bottom of
+  the page as from the bottom of the viewport. A full-page capture then has the header once at
+  the top and a bottom bar once at the end. A fixed element parked outside the viewport, such
+  as a closed drawer or bottom sheet, stays fixed and out of the capture.
 - `--freeze` pauses every animation in `document.getAnimations()`: CSS animations, CSS
   transitions and Web Animations, just before each capture. `--at MS` implies it and sets
   every animation to MS milliseconds from its start, so two captures with the same `--at` are
-  identical. The text caret is always hidden.
+  identical; a scroll-driven animation keeps its scroll position. With `--selector` the
+  animations stop before the match is measured. The text caret is always hidden.
 - `--wait-for CSS` waits until an element is visible: a box that is not empty and no
   `visibility: hidden`.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
