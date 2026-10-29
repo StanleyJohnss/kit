@@ -227,7 +227,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // they are listed too.
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
-    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, async |browser| {
+    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, &[], async |browser| {
         let mut files = Vec::new();
         for (url, paths) in targets {
             let load = Load { url: url.clone(), ..plan.load.clone() };
@@ -758,7 +758,7 @@ const FULL_PAGE_SIZE: &str = "(() => {
 })()";
 
 /// The smallest whole-pixel rectangle around a box, as Playwright's `enclosingIntRect`.
-fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
+pub fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
     let (left, top) = ((x + 1e-3).floor(), (y + 1e-3).floor());
     let (right, bottom) = ((x + width - 1e-3).ceil(), (y + height - 1e-3).ceil());
     Viewport { x: left, y: top, width: right - left, height: bottom - top, scale: 1.0 }

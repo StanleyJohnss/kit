@@ -1,6 +1,7 @@
 mod browser;
 mod dev;
 mod doctor;
+mod film;
 mod gallery;
 mod gitea;
 mod img;
@@ -63,6 +64,9 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
+    /// Video from an HTML scene: render it to MP4 or take stills.
+    #[command(subcommand)]
+    Film(film::Command),
     /// Tasks in worktrees of their own: start one, land it after its PR merged.
     #[command(subcommand)]
     Task(task::Command),
@@ -96,6 +100,7 @@ fn main() -> ExitCode {
         Command::Dev(command) => dev::run(&ctx, command),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
+        Command::Film(command) => film::run(&ctx, command),
         Command::Task(command) => task::run(&ctx, command),
         Command::Ssh(command) => ssh::run(&ctx, command),
         Command::Site(command) => site::run(&ctx, command),

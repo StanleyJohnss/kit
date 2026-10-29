@@ -10,7 +10,7 @@ use super::{
     stem, svg,
 };
 use crate::Ctx;
-use crate::output::usage;
+use crate::output::{FileResult, usage};
 
 #[derive(clap::Args)]
 pub struct SheetArgs {
@@ -46,7 +46,21 @@ const LIGHT: Theme =
 const DARK: Theme =
     Theme { background: Rgb([30, 30, 34]), text: [230, 230, 230], border: Rgb([72, 72, 78]) };
 
+impl SheetArgs {
+    /// A sheet of `files` under `labels`, each scaled to `width`, written to `out`.
+    pub fn new(files: Vec<PathBuf>, labels: Vec<String>, width: u32, out: PathBuf) -> SheetArgs {
+        let (width, labels, out) = (Some(width), Some(labels), Some(out));
+        SheetArgs { files, cols: None, width, labels, dark: false, out }
+    }
+}
+
 pub fn sheet(ctx: &Ctx, args: SheetArgs) -> Result<()> {
+    let file = draw_sheet(ctx, args)?;
+    finish(ctx, (vec![file], None))
+}
+
+/// Draws and writes the sheet without printing it.
+pub fn draw_sheet(ctx: &Ctx, args: SheetArgs) -> Result<FileResult> {
     // The sheet is named after the first image and replaces none of them.
     let first = std::slice::from_ref(&args.files[0]);
     let out = args.out.as_deref();
@@ -115,7 +129,7 @@ pub fn sheet(ctx: &Ctx, args: SheetArgs) -> Result<()> {
     }
     let mut file = save(&DynamicImage::ImageRgb8(sheet), &path, format)?;
     file.warnings = warnings;
-    finish(ctx, (vec![file], None))
+    Ok(file)
 }
 
 /// Paints `image` onto the sheet at `x`, `y`: an opaque one row by row, one with transparency
