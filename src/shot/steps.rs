@@ -272,8 +272,8 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
     let timeout = run.plan.load.timeout;
     let deadline = Instant::now() + timeout * run.steps.stages.len() as u32;
     let failures = RefCell::new(Vec::new());
-    let scripts = &run.plan.load.init_scripts;
-    let result = page::retry(browser, run.view, scripts, deadline, async |tab| {
+    let setup = &run.plan.load.setup;
+    let result = page::retry(browser, run.view, setup, deadline, async |tab| {
         forget(run.files, start);
         failures.borrow_mut().clear();
         for stage in &run.steps.stages {
@@ -282,7 +282,7 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
                 wait_for: run.plan.load.wait_for.clone(),
                 settle: run.plan.load.settle,
                 timeout,
-                init_scripts: run.plan.load.init_scripts.clone(),
+                setup: setup.clone(),
             };
             let first = run.files.borrow().len();
             let work = async |page: &Page| run.stage(page, stage).await;

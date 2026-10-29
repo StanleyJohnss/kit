@@ -72,6 +72,11 @@ pub struct Args {
     /// robots.txt, the sitemap, noindex and Open Graph images.
     #[arg(long, value_name = "URL")]
     live: Option<String>,
+    /// Emulate prefers-reduced-motion: reduce in the browser. --reduced-motion=false turns off
+    /// kit.toml's [page] reduced_motion.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = "true")]
+    reduced_motion: Option<bool>,
     /// Seconds to wait for a browser slot, a sitemap, and each page and its network idle.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -127,7 +132,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let timeout = Duration::from_secs(args.timeout);
     let mut groups = Vec::new();
     if let Some(base) = base {
-        let reports = browse(ctx, &base, listed, timeout)?;
+        let reports = browse(ctx, &base, listed, timeout, args.reduced_motion)?;
         groups.push((base, reports));
     }
     if let Some(live) = live {
@@ -152,7 +157,13 @@ fn site_url(target: &str) -> Result<Url> {
 }
 
 /// Every page of the site at `base` in the browser, at each width.
-fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Report>> {
+fn browse(
+    ctx: &Ctx,
+    base: &Url,
+    listed: &[String],
+    timeout: Duration,
+    reduced_motion: Option<bool>,
+) -> Result<Vec<Report>> {
     let config = ctx.project.as_ref().map(|project| &project.config);
     let forbidden = config.map_or(&[][..], |config| &config.site.forbidden);
     // An empty word would match beside every punctuation mark.
@@ -161,7 +172,7 @@ fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result
     }
     let urls = pages(base, listed, timeout)?;
     let script = format!("({CHECKS})({})", serde_json::json!({ "forbidden": forbidden }));
-    let init_scripts = page::init_scripts(ctx.project.as_ref());
+    let setup = page::setup(ctx.project.as_ref(), reduced_motion);
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
     let reports = browser::run(&chromium.path, timeout, &[], async |browser| {
@@ -172,10 +183,10 @@ fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result
                 wait_for: None,
                 settle: page::SETTLE,
                 timeout,
-                init_scripts: init_scripts.clone(),
+                setup: setup.clone(),
             };
             let mut audited = load.clone();
-            audited.init_scripts.push(AXE.to_owned());
+            audited.setup.scripts.push(AXE.to_owned());
             let mut report = Report::new(bare(url).as_str());
             for width in WIDTHS {
                 let view = View::new(width, 900, None, false, false);

@@ -15,11 +15,32 @@ come from the transcript study described there.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
   exit 2, except `kit doctor`, which reports it, and `kit sessions`, which does not read it. Keys:
   - `name`: the project name, for the consent key among others;
-  - `[page]`: how the browser commands open the project's pages. `consent` is the cookie
-    consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
-    stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
-    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `hide`
-    is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
+  - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
+    included), `kit probe`, `kit site check` and `kit render` put in place before the page's
+    scripts run:
+    - `consent`, the cookie consent item in `localStorage`, so the cookie banner stays hidden:
+      by default `<project>:consent` = `essential`, `false` turns it off, and a table such as
+      `{ key = "cookie-consent", value = "accepted" }` sets another item;
+    - `storage`, more `localStorage` items, set after consent at the start of every document,
+      so a page that changes them gets kit's values back on its next load;
+    - `cookies`, session cookies with the path `/` for the origin of each http or https page
+      kit opens, set before it loads, and Secure on https and loopback origins, so
+      `__Secure-` and `__Host-` names work there;
+    - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
+      `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
+
+    A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
+    a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
+    name or value, or `=` in its name:
+
+    ```toml
+    [page]
+    storage = { "acme.locale" = "en", "verifio:lang" = "en" }
+    cookies = { site_consent = "all" }
+    reduced_motion = true
+    ```
+
+    `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
     lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check` and
     `kit shot --pages`;
   - `[shot]`: defaults and presets of `kit shot`;
@@ -149,6 +170,8 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--dpr N`: by default 2 for widths under 600, else 1.
 - `--mobile`: isMobile and touch (47 scripts).
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
+- `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
+  times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
@@ -211,8 +234,8 @@ Flags, with what agents used in ~480 scratch scripts:
 
 Each capture:
 
-1. opens the target in a fresh browser context; cookie consent is in `localStorage` before the
-   page's scripts run, so the cookie banner stays hidden;
+1. opens the target in a fresh browser context with the `[page]` setup in place before the
+   page's scripts run: consent and `storage` in `localStorage`, `cookies`, reduced motion;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and the
    `--hide` elements, unsticks with `--unstick`, then for each screenshot scrolls to the match
@@ -351,7 +374,7 @@ Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pag
 ## kit probe — layout measurements
 
 `kit probe TARGET [flags]` opens the page at each width the way `kit shot` does (a fresh
-browser context, cookie consent from `[page]`, network idle, `--wait-for`, fonts, `--settle`,
+browser context, the `[page]` setup, network idle, `--wait-for`, fonts, `--settle`,
 a fresh start when the dev server reloads the page) and measures its layout with one script in
 the page. It replaces 73 scratch copies of such measurements: `measure.mjs`, `overflow.mjs`,
 `probe.mjs`, `px.mjs`.
@@ -360,7 +383,7 @@ Flags:
 
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
   and 1440 with 390 26 times). `--height` is 900, `--mobile` emulates a phone, and the device
-  pixel ratio is 2 under 600 px, as in `kit shot`.
+  pixel ratio is 2 under 600 px, as in `kit shot`. `--reduced-motion` works as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
@@ -1247,8 +1270,9 @@ request short and it times out, kit names what the attempt before it saw. `--jso
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--timeout 30]` opens every page of a site at 1440, 390
-and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do.
+`kit site check [TARGET] [--live URL] [--reduced-motion] [--timeout 30]` opens every page of a
+site at 1440, 390 and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
+`tests/a11y.spec.ts` do.
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
 site over HTTP as well, or alone without TARGET. The pages are, in order:
 
@@ -1258,9 +1282,9 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
   listed sitemap that is missing or is not a sitemap stops the check with exit 1;
 - TARGET alone, with a note on stderr.
 
-Each page opens as in `kit probe` (a fresh browser context, cookie consent from `[page]`,
-network idle, fonts, a fresh start when the dev server reloads the page). The problems, one
-line each, after the page's path:
+Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
+`--reduced-motion`, network idle, fonts, a fresh start when the dev server reloads the page). The
+problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"
