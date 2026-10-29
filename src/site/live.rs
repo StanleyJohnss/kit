@@ -113,14 +113,21 @@ impl Live {
         }
     }
 
-    /// http:// on the site's host, and the www twin when its name resolves.
+    /// http:// on the site's host, and the www twin when its name resolves. Under a wildcard,
+    /// such as *.github.io or *.netlify.app, every name resolves and the hosting's certificate
+    /// does not cover www, so `www.HOST` counts only when a made-up name beside it does not
+    /// resolve.
     fn entries(&self) -> Vec<Url> {
         let Some(host) = self.site.domain().filter(|host| host.contains('.')) else {
             return vec![];
         };
-        let twin = host.strip_prefix("www.").map_or_else(|| format!("www.{host}"), str::to_owned);
+        let (twin, www) = match host.strip_prefix("www.") {
+            Some(bare) => (bare.to_owned(), false),
+            None => (format!("www.{host}"), true),
+        };
+        let resolves = |name: &str| (name, 443).to_socket_addrs().is_ok();
         let mut urls: Vec<Url> = Url::parse(&format!("http://{host}/")).into_iter().collect();
-        if (twin.as_str(), 443).to_socket_addrs().is_ok() {
+        if resolves(&twin) && !(www && resolves(&format!("kit-no-such-host.{host}"))) {
             urls.extend(Url::parse(&format!("https://{twin}/")));
         }
         urls
@@ -250,10 +257,10 @@ impl Live {
                 if off.len() > 1 { format!(" and {} more", off.len() - 1) } else { String::new() };
             report.problems.push(format!("{at}off the site: {first}{more}"));
         }
+        if locs.is_empty() {
+            report.problems.push(format!("{at}lists no pages"));
+        }
         if !(index && xml.contains("<sitemapindex")) {
-            if locs.is_empty() {
-                report.problems.push(format!("{at}lists no pages"));
-            }
             return Some(locs);
         }
         let mut pages = Vec::new();

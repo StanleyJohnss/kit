@@ -709,6 +709,8 @@ kit: problems on 4 of 22 pages
   is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
   sandboxed frames, where axe cannot run and would hold the audit up;
+- `axe failed`: the audit itself failed, such as when the page's own axe-core is running; the
+  width's other checks stand;
 - `did not load`: the page did not open within `--timeout`; its other widths are skipped.
 
 The text checks read visible text, as `kit probe` does: text inside `[role=img]` mockups,
@@ -719,9 +721,9 @@ page exit 1. `--json` prints an array with one object per page: `url`, `status`,
 and `warnings`. `--timeout` bounds the browser slot, each sitemap and each page load.
 
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
-meet it, with plain HTTP requests and no browser. The certificate is checked on every request:
-an expired one, or one for another host, shows as `did not load`. The results come after
-TARGET's, one per URL, with paths on URL:
+meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
+The certificate is checked on every request: an expired one, or one for another host, shows as
+`did not load`. The results come after TARGET's, one per URL, with paths on URL:
 
 ```
 $ kit site check --live https://verifio.example
@@ -733,9 +735,10 @@ https://www.verifio.example/ no problems
 kit: problems on 3 of 5 pages
 ```
 
-- `http://HOST/` and the www twin (`www.HOST`, or HOST without `www.`, when its name resolves)
-  must reach URL's origin over https with 200, in at most 2 redirects, each permanent; a 302,
-  303 or 307 is reported as `temporary redirect`;
+- `http://HOST/` and the www twin (`www.HOST`, or HOST without `www.`, when its name resolves;
+  `www.HOST` only when a made-up name under HOST does not, as under the wildcards of github.io
+  and netlify.app) must reach URL's origin over https with 200, in at most 2 redirects, each
+  permanent; a 302, 303 or 307 is reported as `temporary redirect`;
 - `/robots.txt` must answer 200, name the sitemap in a `Sitemap:` line and not
   `Disallow: /` for `User-agent: *`. When the site is not indexable, a missing robots.txt and
   sitemap are fine;

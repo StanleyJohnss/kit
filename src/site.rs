@@ -15,7 +15,7 @@ use url::Url;
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{missing, print_json, short, usage};
-use crate::page::{self, Load, evaluate};
+use crate::page::{self, Load, Stop, evaluate};
 use crate::{probe, slot, tools};
 
 /// The checks of one width: a function of `{forbidden}` that returns `Checked`.
@@ -176,8 +176,13 @@ fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result
                 let visit = page::visit(browser, load, view, async |page| {
                     let checked: Checked = evaluate(page, script.clone()).await?;
                     let overflow = probe::overflow(page).await?;
+                    // A failed audit, such as the page's own axe-core already running, is one
+                    // problem and keeps what the width found.
                     let axe: Vec<String> = match width {
-                        AUDITED => evaluate(page, AUDIT.to_owned()).await?,
+                        AUDITED => match evaluate(page, AUDIT.to_owned()).await {
+                            Err(Stop::Failed(error)) => vec![format!("axe failed: {error:#}")],
+                            axe => axe?,
+                        },
                         _ => vec![],
                     };
                     Ok((checked, overflow, axe))
@@ -282,10 +287,13 @@ fn joined(base: &Url, listed: &[String]) -> Result<Vec<Url>> {
 }
 
 /// An HTTP client with ring, a smaller build than reqwest's default provider, aws-lc. reqwest
-/// takes the proxy from the proxy variables and leaves out the hosts in NO_PROXY.
+/// takes the proxy from the proxy variables and leaves out the hosts in NO_PROXY. It names
+/// itself as crawlers do: sites such as wikipedia.org answer 403 to a request without a
+/// User-Agent.
 fn http(timeout: Duration) -> reqwest::blocking::ClientBuilder {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::blocking::Client::builder().timeout(timeout)
+    let agent = concat!("Mozilla/5.0 (compatible; kit/", env!("CARGO_PKG_VERSION"), ")");
+    reqwest::blocking::Client::builder().timeout(timeout).user_agent(agent)
 }
 
 /// The `<loc>` values of a sitemap.
