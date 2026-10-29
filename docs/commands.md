@@ -70,12 +70,13 @@ $ kit shot --pages --base localhost:4321 --out /tmp/main
 ```
 
 The scenario: shoot main into one directory, change the code, shoot the branch into another
-and compare the two directories with `kit img diff`. It replaces acme-dashboard's
-`capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
-`https://` site, and `--out` is a directory. A `kit.toml` without `pages`, a path that does not
-join to the base and two pages that would write the same file, such as `/a/` and `/a.html`,
-exit with 2. A page that fails stops the run as a failing capture does, with the page's URL in
-the error.
+and compare the files of the same name with `kit img diff A B`, one pair per call. It replaces
+acme-dashboard's `capture-app.sh` (98 runs); `compare.mjs` (~230 runs) waits for the next
+`kit img diff DIR_A DIR_B`, which compares two directories in one call. `--base` is an
+`http://` or `https://` site, and `--out` is a directory. A `kit.toml` without `pages`, a path
+that does not join to the base and two pages that would write the same file, such as `/a/` and
+`/a.html`, exit with 2. A page that fails stops the run as a failing capture does, with the
+page's URL in the error.
 
 Flags, with what agents used in ~480 scratch scripts:
 
