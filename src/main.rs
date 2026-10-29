@@ -2,6 +2,7 @@ mod browser;
 mod doctor;
 mod img;
 mod output;
+mod page;
 mod project;
 mod shot;
 mod slot;
