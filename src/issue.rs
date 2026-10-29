@@ -404,14 +404,14 @@ fn label(repo: &Repo, name: &str) -> Result<Option<u64>> {
         id: u64,
         name: String,
     }
+    let name = name.to_lowercase();
     for page in 1.. {
         let list = repo.get(&format!("repos/{{owner}}/{{repo}}/labels?limit=50&page={page}"))?;
         let labels: Vec<Label> = serde_json::from_value(list).context("reading the labels")?;
         if labels.is_empty() {
             break;
         }
-        if let Some(label) = labels.into_iter().find(|label| label.name.eq_ignore_ascii_case(name))
-        {
+        if let Some(label) = labels.into_iter().find(|label| label.name.to_lowercase() == name) {
             return Ok(Some(label.id));
         }
     }
