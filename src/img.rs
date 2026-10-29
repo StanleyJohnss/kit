@@ -24,6 +24,7 @@ mod sheet;
 mod svg;
 
 pub use sheet::SheetArgs;
+pub use svg::size as svg_size;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -669,6 +670,13 @@ impl Input {
     }
 }
 
+/// An image's size from its header, or the size an SVG declares in whole pixels, and the format
+/// of its results: a missing file or one that is not an image is a usage error.
+pub fn describe(path: &Path) -> Result<(u32, u32, Format)> {
+    let Input { width, height, format, .. } = Input::open(path)?;
+    Ok((width, height, format))
+}
+
 fn reader(path: &Path) -> Result<ImageReader<BufReader<File>>> {
     let reader = ImageReader::open(path).map_err(|error| unreadable(path, &error))?;
     reader.with_guessed_format().map_err(|error| unreadable(path, &error))
@@ -999,7 +1007,7 @@ fn on_white(image: &DynamicImage) -> RgbImage {
 /// symlinked one it stays, because the kernel follows the link first and lands somewhere else
 /// than the name says; after a name that does not exist it is refused, so that creating the
 /// result's directory creates no other.
-fn shown(path: &Path) -> Result<PathBuf> {
+pub fn shown(path: &Path) -> Result<PathBuf> {
     let mut shown = PathBuf::new();
     for part in std::env::current_dir()?.join(path).components() {
         if part == Component::ParentDir {
@@ -1020,6 +1028,12 @@ fn shown(path: &Path) -> Result<PathBuf> {
 /// The device and inode of the file a path leads to, if it exists.
 fn identity(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Whether two existing paths lead to one file: through a symlink, a hard link, or a name in
+/// another case on a volume that ignores case.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    identity(a).is_some_and(|file| identity(b) == Some(file))
 }
 
 fn stem(path: &Path) -> String {

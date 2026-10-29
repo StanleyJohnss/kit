@@ -18,7 +18,7 @@ use crate::browser::{self, Browser, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, missing, print_files, usage};
 use crate::page::{self, Load, Stop, evaluate};
-use crate::project::{absolute, default_out};
+use crate::project::{absolute, default_out, words};
 use crate::{slot, tools};
 
 #[derive(clap::Args)]
@@ -325,12 +325,6 @@ fn url_stem(url: &str) -> String {
     };
     let stem: String = stem.chars().take(60).collect();
     if stem.is_empty() { "index".into() } else { stem }
-}
-
-/// The letters, digits and underscores of `text`, with a dash between the runs.
-fn words(text: &str) -> String {
-    let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
-    words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join("-")
 }
 
 /// Takes one view and lists it in `files`, followed by its strips.

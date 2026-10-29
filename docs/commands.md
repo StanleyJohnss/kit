@@ -289,15 +289,35 @@ box and the picture.
 
 ## kit gallery — options to choose from
 
-Turns a folder of images or HTML fragments into one HTML page:
+`kit gallery FILE|DIR... [--title TEXT] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
+HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
+prints `PATH N options SIZE`. Show it to the owner with `show PATH`. ~40 times in nine projects
+the owner asked for "10 variations… make a site with these variations, I'll look and pick". The
+models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly and folio.
 
-- labels A, B, C;
-- light and dark backgrounds;
-- icons at 16/24/32/48 px.
-
-The page opens for the owner through `show`. ~40 times in nine projects the owner asked for "10
-variations… make a site with these variations, I'll look and pick". The models are
-`design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly and folio.
+- Options are labelled A, B, C … (after Z come AA, AB …) in order: files as given, and a
+  folder's images and HTML files by name, numbers counted (`v2` before `v10`), without kit's own
+  gallery pages. An option is named by its file stem. Where stems repeat, each option is named
+  by its path from the folder that holds them all (`kit gallery logos/*/mark.svg` gives
+  `L01-thrown-bolt/mark`), with extensions when only those tell them apart.
+- An image up to 128 px is an icon: large, and at 16, 24, 32 and 48 px, on light and on dark.
+  An SVG draws `currentColor`, and the fill of a mark that sets none, in each background's ink.
+  A larger SVG shows on light and on dark, a larger raster image as it is, and an HTML fragment
+  in a frame as tall as its content. A fragment whose boxes grow or move with the frame's
+  height, as a `100vh` hero or a bar fixed to the bottom does, or that has a fixed box that is
+  not hidden, as a header, gets a frame 720 px tall to scroll in. A frame fits when it loads,
+  once its fonts load and when the page's width changes. In between it grows with its content
+  and takes the 720 px frame when a fixed box shows, as a dialog that opens; content that
+  outgrows its fit by more than 720 px keeps the 720 px frame. A fragment carries its styles
+  and images in itself.
+- A card's button picks the option, and the bar at the bottom shows the choice as
+  `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
+  choice when it reloads, for the same set of options, and follows the system's light or dark
+  theme, with a button to switch.
+- `--title` names the page, the folder of the first option by default. The page goes to
+  `gallery/TITLE.html` in kit's output directory, or to `--out`: an `.html` file, or a
+  directory for `TITLE.html` (any other name, or one that ends in `/`). A page that would
+  replace an option, also through a link, exits 2.
 
 ## kit render — assets from templates
 
