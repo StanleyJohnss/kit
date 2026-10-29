@@ -2,10 +2,11 @@
 //! Checks section `kit pr` builds from it for a commit.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::dev::fnv1a;
@@ -50,20 +51,53 @@ const CLEAN: &str = "clean";
 /// The full HEAD SHA and the tree state of the worktree at `root`.
 pub fn state(root: &Path) -> Result<(String, String)> {
     let head = git(root, &["rev-parse", "HEAD"])?;
-    // Tracked changes with their content, then the untracked files git does not ignore.
-    let diff = git(root, &["diff", "HEAD", "--binary", "--no-ext-diff", "--no-renames"])?;
+    // Tracked changes with their content, then the untracked files git does not ignore, hashed
+    // as they stream in.
+    let mut hash = Fnv(fnv1a(&[]));
+    let args = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-renames"];
+    let mut diff = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("running git diff")?;
+    let copied = io::copy(&mut diff.stdout.take().context("git diff's output")?, &mut hash);
+    let status = diff.wait().context("running git diff")?;
+    if !status.success() {
+        bail!("git {}: {status}", args.join(" "));
+    }
+    let changed = copied.context("reading git diff")?;
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    if diff.is_empty() && untracked.is_empty() {
+    if changed == 0 && untracked.is_empty() {
         return Ok((head, CLEAN.to_owned()));
     }
-    let mut bytes = diff.into_bytes();
     for file in untracked.split('\0').filter(|file| !file.is_empty()) {
-        bytes.extend_from_slice(file.as_bytes());
-        bytes.push(0);
-        bytes.extend(fs::read(root.join(file)).unwrap_or_default());
-        bytes.push(0);
+        hash.write_all(file.as_bytes())?;
+        hash.write_all(&[0])?;
+        if let Ok(mut content) = File::open(root.join(file)) {
+            let _ = io::copy(&mut content, &mut hash);
+        }
+        hash.write_all(&[0])?;
     }
-    Ok((head, format!("dirty {:012x}", fnv1a(&bytes) >> 16)))
+    Ok((head, format!("dirty {:012x}", hash.0 >> 16)))
+}
+
+/// FNV-1a, as `dev::fnv1a`, fed in pieces.
+struct Fnv(u64);
+
+impl Write for Fnv {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = bytes
+            .iter()
+            .fold(self.0, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The repository's record file, keyed by the git directory its worktrees share.
@@ -73,8 +107,12 @@ fn store(root: &Path) -> Result<PathBuf> {
     Ok(state_dir()?.join("test").join(format!("runs-{}.jsonl", root_hash(&common))))
 }
 
+/// How large the record grows before `append` drops its older half.
+const KEEP_BYTES: usize = 1 << 20;
+
 /// Adds `run` to the repository's record, a JSON line under a lock, so parallel runs in its
-/// worktrees each add theirs whole.
+/// worktrees each add theirs whole. Past `KEEP_BYTES` the oldest lines go, through a rename,
+/// so a reader without the lock sees the old file or the new one.
 pub fn append(root: &Path, run: &Run) -> Result<()> {
     let path = store(root)?;
     let write = || -> std::io::Result<()> {
@@ -83,7 +121,18 @@ pub fn append(root: &Path, run: &Run) -> Result<()> {
         lock.lock()?;
         let mut line = serde_json::to_string(run)?;
         line.push('\n');
-        File::options().create(true).append(true).open(&path)?.write_all(line.as_bytes())
+        let mut file = File::options().create(true).append(true).open(&path)?;
+        file.write_all(line.as_bytes())?;
+        if file.metadata()?.len() as usize > KEEP_BYTES {
+            let bytes = fs::read(&path)?;
+            let cut = bytes.len() - KEEP_BYTES / 2;
+            let start =
+                bytes[cut..].iter().position(|&byte| byte == b'\n').map_or(cut, |at| cut + at + 1);
+            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+            fs::write(&temp, &bytes[start..])?;
+            fs::rename(&temp, &path)?;
+        }
+        Ok(())
     };
     write().with_context(|| format!("writing {}", path.display()))
 }

@@ -1722,7 +1722,7 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
   stages `--all` runs by the kit.toml of the run, what `kit pr merge` checks) and per picked
   stage `name`, `status` and `seconds`. A run cut short records the stages it ran, and those it
-  did not start as `not run`. A failure
+  did not start as `not run`. Past 1 MiB the next run drops the file's older half. A failure
   to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
