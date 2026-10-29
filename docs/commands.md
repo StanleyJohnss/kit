@@ -1263,9 +1263,12 @@ weight = 2
 ```
 
 - A stage is `[test.NAME]`, run in the order of the file. The name takes ASCII letters,
-  digits, `-` and `_`. `command` is a shell line, run with `sh -c` at the project root, so
+  digits, `-` and `_`, and two names that differ only in case exit 2, since their logs would
+  be one file on the Mac. `command` is a shell line, run with `sh -c` at the project root, so
   `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
   relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one.
+  Unlike in .gitignore, a pattern without a slash matches from the root: `*.md` takes only
+  top-level files, `**/*.md` takes them all.
   Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
   `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
   slots the stage takes.
@@ -1275,14 +1278,22 @@ weight = 2
   runs the stages whose paths match one of them; without changes or matches it says so and
   exits 0.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
-  worktree's runs and have not passed since, kept in `<state>/test/`: each run records the
-  stages it ran and keeps the earlier record of the others. `--profile P` keeps the stages of
-  profile P; a profile no stage has exits 2.
+  worktree's runs and have not passed since, kept in `<state>/test/<worktree hash>.json`: each
+  run records the stages it ran, also when an error or a signal cuts it short, with the stage
+  it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
+  stages of profile P; a profile no stage has exits 2.
 - A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
   kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
-  with `kit: exit N after S s`. When the stage's shell exits, kit kills what it left running
-  in its group.
+  with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
+  counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
+  with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
+  left running in its group.
+- While a stage runs, its group has the pidfile
+  `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
+  signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree, also one that
+  finds nothing to run, stops the groups whose kit is gone, as `kit dev stop` does, and prints
+  a line for each.
 - A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
   all at once. Waiters poll, so they get no fixed order, but one that waits for several slots
   is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
@@ -1291,7 +1302,9 @@ weight = 2
 - `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
   SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
-  exits with 128 + the signal.
+  exits with 128 + the signal; a signal during that grace, between stages or while a stage
+  waits for its slots ends the run too, and no further stage starts. A timeout too large for
+  the clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
 
