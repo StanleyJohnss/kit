@@ -21,6 +21,7 @@ come from the transcript study described there.
     table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `pages`
     lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
   - `[shot]`: defaults and presets of `kit shot`;
+  - `[dev]`: the dev server of `kit dev`;
   - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
   - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
@@ -549,16 +550,62 @@ rules of its own, in a separate box PR.
 
 ## kit dev, kit wait — local runs
 
-**`dev start [NAME]`**
+**`kit dev start [NAME]`** starts the project's dev server on a free port, waits until it
+answers and prints its URL:
 
-- takes the command from `kit.toml`: astro dev, next dev, vite `--strictPort`,
-  `python -m http.server`;
-- picks a free port under a lock and writes the log into the state directory;
-- waits until the server answers over HTTP and prints the URL. `--open` opens it through
-  `show --port`;
-- a second `start` returns the server this worktree already runs.
+```
+$ kit dev start
+web http://localhost:38367/ ready after 0.2s, pid 274530, log /Users/me/.local/state/kit/logs/dev-fa7cc30fec1ddc98-web.log
+$ kit dev start
+web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/state/kit/logs/dev-fa7cc30fec1ddc98-web.log
+```
 
-**`dev stop [NAME]`** and **`dev ls`** stop and list the servers.
+- The command comes from `[dev]` in `kit.toml`: `command` is a shell command with `{port}`
+  where the port goes, `ready` the path that answers 200 once the server is ready (`/` by
+  default). `[dev.servers.NAME]` adds servers of the same shape, started as `kit dev start
+  NAME`; `[dev]` itself is `web`. A command without `{port}` or an unknown key exits with 2.
+  ```toml
+  [dev]
+  command = "pnpm astro dev --port {port} --ignore-lock"
+  ready = "/"
+  [dev.servers.api]
+  command = "uv run uvicorn app:app --port {port}"
+  ready = "/health"
+  ```
+- Without `[dev] command` kit guesses from the project: a package.json `dev` script that runs
+  `astro` gets `--port {port} --ignore-lock` (Astro 7 moves itself to the background when it
+  detects an agent, and `--ignore-lock` keeps it in the foreground), `next` gets
+  `--port {port} --hostname 127.0.0.1` (Next listens on every interface by default), `vite`
+  gets `--port {port} --strictPort`. It runs through pnpm, yarn or bun when their lock file is
+  there, else `npm run dev --`. A folder with `index.html` gets
+  `python3 -m http.server {port} --bind 127.0.0.1`. A missing package manager or python3 exits
+  with 3.
+- The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` that the
+  server inherits and holds as long as it runs, so two worktrees starting at once never pick
+  the same one, even when the start that picked it is cut off.
+- The server runs through `sh -c` in its own process group, with the project root as its
+  directory. Its pidfile is `<state>/pids/dev-<worktree hash>-NAME.json` and its log
+  `<state>/logs/dev-<worktree hash>-NAME.log`, emptied at each start.
+- kit waits until `http://localhost:PORT<ready>` answers 200, checking every 200 ms, for
+  `--timeout S` seconds (120 by default). A request may take all the time left, since a page
+  compiled on its first request can take longer than `kit wait`'s 5 seconds. When the server
+  exits first or the time runs out, kit prints the last 20 lines of the log, stops the group and
+  exits with 1. A timeout too large for the clock exits with 2 before anything starts.
+- Starts of the same server in the same worktree take turns under a flock, and `--timeout`
+  counts from the moment a start gets it. A second `start` waits the same way until the running
+  server answers and prints its URL, so a start that was cut off before it answered is never
+  reported as ready. When the server never answered, kit stops it as above. When it answered
+  once (the pidfile records `"ready": true`), kit prints the log and exits with 1 but leaves it
+  running, since an agent may be using it and a compile error can fail its page for a while.
+- `--open` puts the server in front of the owner through box's `show --port PORT`; where `show`
+  is missing or fails, kit prints a warning and still exits with 0.
+
+**`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
+and removes its pidfile. It never matches processes by name.
+
+**`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
+worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended.
+`--json` prints the results of all three commands as structured data.
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
 and 296 times with an `until grep` loop over a log.

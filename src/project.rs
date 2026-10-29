@@ -11,6 +11,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::dev::DevConfig;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
 use crate::site::SiteConfig;
@@ -28,7 +29,10 @@ pub struct Config {
     #[serde(default)]
     pub shot: ShotConfig,
     #[serde(default)]
+    pub dev: DevConfig,
+    #[serde(default)]
     pub task: TaskConfig,
+    #[serde(default)]
     pub site: SiteConfig,
     #[serde(default)]
     pub test: TestConfig,
