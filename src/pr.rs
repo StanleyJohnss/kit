@@ -1,0 +1,378 @@
+//! `kit pr`: open, update, show and merge a branch's pull request on Gitea.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::Ctx;
+use crate::gitea::{Repo, fetch, git};
+use crate::output::{print_json, usage};
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// Push the branch and open its PR, or update the open PR with the same head and base.
+    Open {
+        /// The PR description.
+        #[arg(long, value_name = "FILE")]
+        body_file: PathBuf,
+        #[arg(long, default_value = "main")]
+        base: String,
+        /// [default: the subject of the branch's first commit]
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Change a PR's body or base, guarded by the content_version kit reads first.
+    Update(UpdateArgs),
+    /// Print whether a PR is merged and mergeable, its head and base SHAs and its URL.
+    Show { number: u64 },
+    /// Merge a PR at the full head SHA your checks ran on.
+    Merge(MergeArgs),
+}
+
+#[derive(clap::Args)]
+#[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
+pub struct UpdateArgs {
+    number: u64,
+    /// Replace the body with this file's text.
+    #[arg(long, value_name = "FILE", group = "change", conflicts_with = "replace")]
+    body_file: Option<PathBuf>,
+    /// Replace the one occurrence of OLD in the body with NEW.
+    #[arg(long, num_args = 2, value_names = ["OLD", "NEW"], group = "change")]
+    replace: Option<Vec<String>>,
+    /// Move the PR onto another base branch.
+    #[arg(long, group = "change")]
+    base: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct MergeArgs {
+    number: u64,
+    /// The full 40-character head SHA your checks ran on; never one read from the server.
+    #[arg(long, value_name = "FULLSHA")]
+    head: String,
+    /// Merge the base into the branch first (Gitea's update), then merge that merge commit.
+    #[arg(long)]
+    update: bool,
+    /// Wait until Gitea finds the PR mergeable.
+    #[arg(long)]
+    wait: bool,
+    /// Seconds to wait for mergeable with --wait or --update.
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+}
+
+/// The fields of a Gitea pull request kit uses.
+#[derive(Deserialize, Serialize)]
+struct Pull {
+    number: u64,
+    state: String,
+    merged: bool,
+    #[serde(default)]
+    mergeable: bool,
+    html_url: String,
+    #[serde(skip_serializing)]
+    body: Option<String>,
+    #[serde(skip_serializing)]
+    content_version: Option<u64>,
+    merge_base: Option<String>,
+    merge_commit_sha: Option<String>,
+    head: Branch,
+    base: Branch,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Branch {
+    #[serde(rename = "ref")]
+    name: String,
+    sha: String,
+    #[serde(skip_serializing)]
+    repo: Option<RepoName>,
+}
+
+#[derive(Deserialize)]
+struct RepoName {
+    full_name: String,
+}
+
+pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    let repo = Repo::find(ctx)?;
+    match command {
+        Command::Open { body_file, base, title } => open(ctx, &repo, &body_file, &base, title),
+        Command::Update(args) => update(ctx, &repo, args),
+        Command::Show { number } => {
+            let pr = read(&repo, number)?;
+            if ctx.json {
+                return print_json(&pr);
+            }
+            let status = match &pr.merge_commit_sha {
+                Some(sha) if pr.merged => format!("merged {sha}"),
+                _ if pr.state != "open" => pr.state.clone(),
+                _ if pr.mergeable => "open mergeable".into(),
+                _ => "open not mergeable".into(),
+            };
+            let (head, base) = (&pr.head, &pr.base);
+            println!(
+                "#{} {status}  head {} {}  base {} {}  {}",
+                pr.number, head.name, head.sha, base.name, base.sha, pr.html_url
+            );
+            Ok(())
+        }
+        Command::Merge(args) => merge(ctx, &repo, args),
+    }
+}
+
+fn path(number: u64) -> String {
+    format!("repos/{{owner}}/{{repo}}/pulls/{number}")
+}
+
+fn read(repo: &Repo, number: u64) -> Result<Pull> {
+    serde_json::from_value(repo.get(&path(number))?).context("reading the pull request")
+}
+
+/// Sends a change to a PR with the content_version it was read at, so a concurrent edit fails
+/// instead of being overwritten.
+fn patch(repo: &Repo, pr: &Pull, mut change: Value) -> Result<Pull> {
+    if let Some(version) = pr.content_version {
+        change["content_version"] = version.into();
+    }
+    serde_json::from_value(repo.send("PATCH", &path(pr.number), &change)?)
+        .context("reading the pull request")
+}
+
+fn read_body(file: &Path) -> Result<String> {
+    fs::read_to_string(file).map_err(|error| usage(format!("{}: {error}", file.display())))
+}
+
+#[derive(Serialize)]
+struct Opened {
+    number: u64,
+    action: &'static str,
+    url: String,
+    head_sha: String,
+}
+
+fn open(ctx: &Ctx, repo: &Repo, body_file: &Path, base: &str, title: Option<String>) -> Result<()> {
+    let body = read_body(body_file)?;
+    let root = &repo.root;
+    let branch = git(root, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .map_err(|_| usage("HEAD is detached: check out the task branch"))?;
+    if branch == base {
+        return Err(usage(format!("{branch} is the base: check out the task branch")));
+    }
+    let remote_base = fetch(root, base)?;
+    let subjects =
+        git(root, &["log", "--reverse", "--format=%s", &format!("{remote_base}..HEAD")])?;
+    let Some(first) = subjects.lines().next() else {
+        return Err(usage(format!("{branch} has no commits ahead of origin/{base}")));
+    };
+    // An open PR keeps its title unless --title gives one.
+    let new_title = title.clone();
+    let title = title.unwrap_or_else(|| first.to_owned());
+    git(root, &["push", "-q", "-u", "origin", &branch])?;
+    let head_sha = git(root, &["rev-parse", "HEAD"])?;
+    let (pr, action) = match find_open(repo, &branch, base)? {
+        Some(pr) => {
+            let mut change = json!({ "body": body });
+            if let Some(title) = new_title {
+                change["title"] = title.into();
+            }
+            (patch(repo, &pr, change)?, "updated")
+        }
+        None => {
+            let new = json!({ "title": title, "head": branch, "base": base, "body": body });
+            let pr = repo.send("POST", "repos/{owner}/{repo}/pulls", &new)?;
+            (serde_json::from_value(pr).context("reading the new pull request")?, "opened")
+        }
+    };
+    let opened = Opened { number: pr.number, action, url: pr.html_url, head_sha };
+    if ctx.json {
+        return print_json(&opened);
+    }
+    println!("#{} {action} {} {}", opened.number, opened.url, opened.head_sha);
+    Ok(())
+}
+
+/// The open PR from `branch` of this repository into `base`, looked for on every page.
+fn find_open(repo: &Repo, branch: &str, base: &str) -> Result<Option<Pull>> {
+    for page in 1.. {
+        let list =
+            repo.get(&format!("repos/{{owner}}/{{repo}}/pulls?state=open&limit=50&page={page}"))?;
+        let pulls: Vec<Pull> = serde_json::from_value(list).context("reading the pull requests")?;
+        if pulls.is_empty() {
+            break;
+        }
+        let same = |pr: &Pull| {
+            pr.head.name == branch
+                && pr.base.name == base
+                && pr
+                    .head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
+        };
+        if let Some(pr) = pulls.into_iter().find(same) {
+            return Ok(Some(pr));
+        }
+    }
+    Ok(None)
+}
+
+fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
+    let pr = read(repo, args.number)?;
+    let mut change = json!({});
+    if let Some(file) = &args.body_file {
+        change["body"] = read_body(file)?.into();
+    }
+    if let Some([old, new]) = args.replace.as_deref() {
+        let body = pr.body.as_deref().unwrap_or_default();
+        match body.matches(old.as_str()).count() {
+            _ if old.is_empty() => return Err(usage("--replace: OLD is empty")),
+            1 => change["body"] = body.replacen(old.as_str(), new, 1).into(),
+            0 => return Err(usage(format!("--replace: #{} has no {old:?}", pr.number))),
+            n => return Err(usage(format!("--replace: {old:?} is in #{} {n} times", pr.number))),
+        }
+    }
+    if let Some(base) = &args.base {
+        change["base"] = base.as_str().into();
+    }
+    let pr = patch(repo, &pr, change)?;
+    if ctx.json {
+        return print_json(&pr);
+    }
+    println!("#{} updated {}", pr.number, pr.html_url);
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct Merged {
+    number: u64,
+    merge_commit_sha: String,
+    base: String,
+}
+
+fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
+    let typed = full_sha(&args.head).map_err(usage)?;
+    let number = args.number;
+    let mut pr = read(repo, number)?;
+    if pr.merged || pr.state != "open" {
+        bail!("#{number} is {}", if pr.merged { "already merged" } else { &pr.state });
+    }
+    same_head(&typed, &pr.head.sha).map_err(|error| anyhow!("#{number}: {error}"))?;
+    // The head kit will merge: the SHA typed, or the update's merge commit on top of it.
+    let mut head = typed.clone();
+    if args.update && pr.merge_base.as_deref() != Some(pr.base.sha.as_str()) {
+        repo.send("POST", &format!("{}/update?style=merge", path(number)), &json!({}))?;
+        pr = read(repo, number)?;
+        if pr.head.sha != typed {
+            let commit =
+                repo.get(&format!("repos/{{owner}}/{{repo}}/git/commits/{}", pr.head.sha))?;
+            let parents: Vec<String> = commit["parents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|parent| Some(parent["sha"].as_str()?.to_owned()))
+                .collect();
+            if !update_accepted(&typed, &parents, &pr.base.sha) {
+                bail!(
+                    "#{number}: after the update the head is {}, with parents {}, not a merge of \
+                     {typed} and base {}",
+                    pr.head.sha,
+                    parents.join(" "),
+                    pr.base.sha
+                );
+            }
+            head = pr.head.sha.clone();
+        }
+    }
+    let waiting = args.wait || args.update;
+    let deadline = Instant::now() + Duration::from_secs(args.timeout);
+    while !pr.mergeable {
+        if !waiting {
+            bail!("#{number} is not mergeable: conflicts, or Gitea is still checking (--wait)");
+        }
+        if Instant::now() >= deadline {
+            bail!("#{number} is not mergeable after {}s", args.timeout);
+        }
+        thread::sleep(Duration::from_secs(2));
+        pr = read(repo, number)?;
+        if pr.head.sha != head {
+            bail!("#{number}: the head moved to {} while kit waited", pr.head.sha);
+        }
+    }
+    let settings = repo.get("repos/{owner}/{repo}")?;
+    let style = settings["default_merge_style"].as_str().unwrap_or("merge");
+    let request = json!({ "Do": style, "head_commit_id": head });
+    repo.send("POST", &format!("{}/merge", path(number)), &request)?;
+    let pr = read(repo, number)?;
+    let sha = match pr.merge_commit_sha {
+        Some(sha) if pr.merged => sha,
+        _ => bail!("#{number}: Gitea accepted the merge, but the PR is not merged"),
+    };
+    let base = pr.base.name;
+    let remote = fetch(&repo.root, &base)?;
+    git(&repo.root, &["merge-base", "--is-ancestor", &sha, &remote])
+        .map_err(|_| anyhow!("#{number}: {sha} is not in origin/{base} after a fetch"))?;
+    let merged = Merged { number, merge_commit_sha: sha, base };
+    if ctx.json {
+        return print_json(&merged);
+    }
+    println!("#{number} merged {} into {}", merged.merge_commit_sha, merged.base);
+    Ok(())
+}
+
+/// The SHA the agent typed, in lower case, when it is a full 40-character one.
+fn full_sha(text: &str) -> Result<String, String> {
+    if text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(text.to_ascii_lowercase())
+    } else {
+        Err(format!("--head {text}: not a full 40-character SHA; pass the one your checks ran on"))
+    }
+}
+
+fn same_head(typed: &str, server: &str) -> Result<(), String> {
+    if typed == server {
+        Ok(())
+    } else {
+        Err(format!("the head on the server is {server}, not the {typed} you checked"))
+    }
+}
+
+/// Whether the head after `--update` is what the update should make: a merge commit whose
+/// first parent is the SHA the agent checked and whose second is the base's head. Anything
+/// else (another push, a rebase) carries changes nobody checked.
+fn update_accepted(typed: &str, parents: &[String], base_head: &str) -> bool {
+    matches!(parents, [first, second] if first == typed && second == base_head)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "0123456789abcdef0123456789abcdef01234567";
+    const B: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn head_guard() {
+        assert_eq!(full_sha(&A.to_uppercase()).as_deref(), Ok(A));
+        assert!(full_sha(&A[..8]).is_err());
+        assert!(full_sha(&format!("{}g", &A[..39])).is_err());
+        assert!(full_sha(&format!("{A}0")).is_err());
+        assert!(same_head(A, A).is_ok());
+        assert!(same_head(A, B).is_err());
+    }
+
+    #[test]
+    fn update_parents() {
+        let parents = |list: &[&str]| list.iter().map(|sha| sha.to_string()).collect::<Vec<_>>();
+        assert!(update_accepted(A, &parents(&[A, B]), B));
+        assert!(!update_accepted(A, &parents(&[B, A]), B));
+        assert!(!update_accepted(A, &parents(&[A]), B));
+        assert!(!update_accepted(A, &parents(&[A, B, B]), B));
+        assert!(!update_accepted(A, &parents(&[A, A]), B));
+    }
+}
