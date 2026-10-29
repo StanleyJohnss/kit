@@ -11,7 +11,7 @@ use crate::Ctx;
 use crate::gitea::{Repo, fetch, git};
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
-use crate::project::{self, Config};
+use crate::project;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -41,8 +41,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Start { name } => start(ctx, &name),
         Command::Land { name } => {
             let repo = Repo::find(ctx)?;
-            let config = &ctx.project.as_ref().context("no project")?.config.task;
-            let task = Task::new(&repo.root, config, &name)?.checked_out()?;
+            let project = ctx.project.as_ref().context("no project")?;
+            let task = Task::new(&repo.root, &project.config.task, &name)?;
+            let task = task.checked_out(project.config_path.is_some())?;
             let cwd = std::env::current_dir().context("reading the current directory")?;
             let steps = land(&task, &cwd, |branch| pr::latest(&repo, branch))?;
             if ctx.json {
@@ -91,23 +92,27 @@ impl Task {
 
     /// The task as its worktree has it: the branch checked out there, or on a detached HEAD
     /// the `branch_prefix` of the worktree's kit.toml. The main checkout may predate a kit.toml
-    /// the task itself adds, so its settings count only when the worktree is gone.
-    fn checked_out(self) -> Result<Task> {
+    /// the task itself adds, so its settings count only without those, and a checkout without
+    /// kit.toml (`has_config` false) takes origin's, as `start` did.
+    fn checked_out(self, has_config: bool) -> Result<Task> {
         let home = self.home();
         let mut linked = worktrees(&self.root)?.into_iter().skip(1);
-        let Some(worktree) = linked.find(|worktree| same(&worktree.path, &home)) else {
-            return Ok(self);
-        };
-        if let Some(branch) = worktree.branch {
-            return Ok(Task { branch, ..self });
+        if let Some(worktree) = linked.find(|worktree| same(&worktree.path, &home)) {
+            if let Some(branch) = worktree.branch {
+                return Ok(Task { branch, ..self });
+            }
+            let file = worktree.path.join("kit.toml");
+            if file.is_file() {
+                let config = project::load(&file)
+                    .map_err(|error| usage(format!("{}: {error}", file.display())))?;
+                return Task::new(&self.root, &config.task, &self.name);
+            }
         }
-        let file = worktree.path.join("kit.toml");
-        let config = if file.is_file() {
-            project::load(&file).map_err(|error| usage(format!("{}: {error}", file.display())))?
-        } else {
-            Config::default()
-        };
-        Task::new(&self.root, &config.task, &self.name)
+        if has_config {
+            return Ok(self);
+        }
+        let remote = fetch(&self.root, &default_branch(&self.root)?)?;
+        Task::new(&self.root, &remote_config(&self.root, &remote)?, &self.name)
     }
 }
 
@@ -392,6 +397,8 @@ fn land(
         step("kept", relative, Some("kit's own output directory".into()))
     } else if worktree_stays {
         step("kept", relative, Some("its worktree stays".into()))
+    } else if let Some(path) = others.first() {
+        step("kept", relative, Some(format!("{branch} is checked out in {}", path.display())))
     } else if real(cwd).starts_with(real(&runtime)) {
         step("kept", relative, Some("the current directory is inside it".into()))
     } else if link(&root.join("runtime")) || link(&runtime) {
@@ -548,8 +555,9 @@ mod tests {
         let (from, to) = (fixture.worktree.to_str().unwrap(), elsewhere.to_str().unwrap());
         run(&fixture.task.root, &["worktree", "move", from, to]);
         let steps = fixture.land(true).unwrap();
-        assert_eq!(Fixture::actions(&steps), ["deleted", "skipped", "kept", "kept", "deleted"]);
+        assert_eq!(Fixture::actions(&steps), ["deleted", "skipped", "kept", "kept", "kept"]);
         assert!(elsewhere.join("work").exists() && !fixture.branches().0.is_empty());
+        assert!(fixture.task.root.join("runtime/t1/log").exists());
     }
 
     #[test]
@@ -557,12 +565,22 @@ mod tests {
         // The main checkout has no kit.toml with the task's branch_prefix.
         let fixture = fixture("checked-out", true);
         let (root, worktree) = (&fixture.task.root, &fixture.worktree);
-        let task = || Task::new(root, &TaskConfig::default(), "t1").unwrap().checked_out();
+        let task = |has_config| {
+            Task::new(root, &TaskConfig::default(), "t1").unwrap().checked_out(has_config)
+        };
         run(worktree, &["branch", "-m", "feat/t1"]);
-        assert_eq!(task().unwrap().branch, "feat/t1");
+        assert_eq!(task(true).unwrap().branch, "feat/t1");
         run(worktree, &["checkout", "-q", "--detach"]);
         fs::write(worktree.join("kit.toml"), "[task]\nbranch_prefix = \"ag/\"\n").unwrap();
-        assert_eq!(task().unwrap().branch, "ag/t1");
+        assert_eq!(task(true).unwrap().branch, "ag/t1");
+        // Without the worktree, a checkout without kit.toml takes origin's, as start did.
+        run(root, &["worktree", "remove", "--force", worktree.to_str().unwrap()]);
+        fs::write(root.join("kit.toml"), "[task]\nbranch_prefix = \"op/\"\n").unwrap();
+        run(root, &["add", "kit.toml"]);
+        run(root, &["commit", "-q", "-m", "kit.toml"]);
+        run(root, &["push", "-q", "origin", "main"]);
+        assert_eq!(task(false).unwrap().branch, "op/t1");
+        assert_eq!(task(true).unwrap().branch, "t1");
     }
 
     #[test]
