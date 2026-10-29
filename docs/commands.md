@@ -393,7 +393,9 @@ The actions:
   text over it, so the page gets its input events; an empty text clears the field.
 - `press = "Enter"` presses a key (Enter, Tab, Escape, ArrowDown, a letter…) or a combo of
   Control, Shift, Alt and Meta with one, joined with `+` (`Control+A`, `Shift+Tab`, `Meta+K`),
-  in the focused element, or in the element of `on = "CSS"` after focusing it.
+  in the focused element, or in the element of `on = "CSS"` after focusing it. Shift with a
+  letter or a symbol gives the shifted key of a US keyboard: `Shift+a` types `A`, `Shift+1`
+  types `!`.
 - `select = "CSS"` with `option = "..."` picks the option of a select whose value or label is
   the text, with input and change events, once the select is enabled and holds the option
   enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an

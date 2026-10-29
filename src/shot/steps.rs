@@ -963,6 +963,7 @@ async fn press(page: &Page, text: &str) -> Result<(), Stop> {
         let key = get_key_definition(name).expect("combo checked the name");
         page.execute(event(DispatchKeyEventType::RawKeyDown, key, bits, None)?).await?;
     }
+    let key = if bits & 8 != 0 { shifted(key) } else { key };
     let typed = key.text.or((key.key.chars().count() == 1).then_some(key.key));
     let typed = typed.filter(|_| bits & !8 == 0);
     let down = if typed.is_some() {
@@ -978,6 +979,20 @@ async fn press(page: &Page, text: &str) -> Result<(), Stop> {
         page.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
     }
     Ok(())
+}
+
+/// The key Shift makes of a letter or a symbol on a US keyboard: `a` gives `A`, `1` gives `!`.
+fn shifted(key: &'static KeyDefinition) -> &'static KeyDefinition {
+    const PLAIN: &str = "`1234567890-=[]\\;',./";
+    const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
+    let mut chars = key.key.chars();
+    let (Some(char), None) = (chars.next(), chars.next()) else { return key };
+    let shift = if char.is_ascii_lowercase() {
+        Some(char.to_ascii_uppercase())
+    } else {
+        PLAIN.find(char).and_then(|at| SHIFTED.chars().nth(at))
+    };
+    shift.and_then(|char| get_key_definition(char.to_string())).unwrap_or(key)
 }
 
 /// What `check` and `uncheck` see of a checkbox or radio: its state, where to click to change
