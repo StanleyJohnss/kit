@@ -33,7 +33,11 @@ pub const SETTLE: Duration = Duration::from_millis(400);
 pub struct PageConfig {
     /// `false` turns consent off; a table sets the localStorage key and value.
     consent: Option<ConsentSetting>,
-    /// The paths of the project's pages, for `kit site check` instead of the sitemap's.
+    /// CSS selectors of the elements `kit shot` hides.
+    #[serde(default)]
+    hide: Vec<String>,
+    /// The paths of the project's pages: `kit site check` takes them instead of the sitemap's,
+    /// and `kit shot --pages` shoots them.
     #[serde(default)]
     pub pages: Vec<String>,
 }
@@ -57,6 +61,11 @@ pub fn init_scripts(project: Option<&Project>) -> Vec<String> {
     project.and_then(consent_script).into_iter().collect()
 }
 
+/// The selectors of the elements `kit shot` hides on the project's pages.
+pub fn hidden(project: Option<&Project>) -> Vec<String> {
+    project.map(|project| project.config.page.hide.clone()).unwrap_or_default()
+}
+
 /// The script that records cookie consent before the page loads, so no banner covers it:
 /// `<project>:consent` = `essential` unless kit.toml says otherwise.
 fn consent_script(project: &Project) -> Option<String> {
@@ -72,6 +81,7 @@ fn consent_script(project: &Project) -> Option<String> {
 }
 
 /// The page to open and when it is ready.
+#[derive(Clone)]
 pub struct Load {
     pub url: String,
     /// A CSS selector of an element to wait for.
@@ -151,13 +161,27 @@ pub async fn visit<T>(
     work: impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<Visit<T>> {
     let deadline = Instant::now() + load.timeout;
+    let init_scripts = &load.init_scripts;
+    retry(browser, view, init_scripts, deadline, async |tab| open(tab, load, deadline, &work).await)
+        .await
+}
+
+/// Runs `work` in a fresh tab emulated as `view`, and starts over in a new tab, up to three
+/// times in all and until `deadline`, when the dev server reloads the page.
+pub async fn retry<T>(
+    browser: &Browser,
+    view: View,
+    init_scripts: &[String],
+    deadline: Instant,
+    work: impl AsyncFn(&Tab) -> Result<T, Stop>,
+) -> Result<T> {
     let mut attempt = 1;
     loop {
-        let tab = browser.page(view, &load.init_scripts).await?;
-        let result = open(&tab, load, deadline, &work).await;
+        let tab = browser.page(view, init_scripts).await?;
+        let result = work(&tab).await;
         tab.close(browser).await;
         let cause = match result {
-            Ok(visit) => return Ok(visit),
+            Ok(value) => return Ok(value),
             Err(Stop::Failed(error)) => return Err(error),
             Err(Stop::Reloaded(cause)) => cause,
         };
@@ -194,7 +218,9 @@ impl Drop for Listeners {
     }
 }
 
-async fn open<T>(
+/// Opens `load.url` in `tab`, waits until it is ready and runs `work` on it. A document other
+/// than the one that went idle at the end is a reload.
+pub async fn open<T>(
     tab: &Tab,
     load: &Load,
     deadline: Instant,
@@ -221,19 +247,42 @@ async fn open<T>(
         }
     }));
     let errors = collect_errors(tab, &mut listeners).await?;
+    // A URL that differs from the shown one only by its #fragment stays in the same document,
+    // which sends no lifecycle events and is ready already.
+    let shown = page.execute(GetFrameTreeParams::default()).await?.result.frame_tree.frame;
+    let shown_url = format!("{}{}", shown.url, shown.url_fragment.as_deref().unwrap_or_default());
+    let same_document = same_document(&shown_url, &load.url);
     let not_loaded =
         || Stop::Failed(anyhow!("{} did not load in {}s", load.url, load.timeout.as_secs()));
-    // goto waits for the load event, and chromiumoxide stops waiting for any navigation after
-    // 30 s while Chromium goes on loading. Either way the network-idle wait below decides: it
-    // fails when no document arrived and goes on with a busy page and a warning.
-    let left = deadline.saturating_duration_since(Instant::now());
-    match tokio::time::timeout(left, page.goto(load.url.as_str())).await {
-        Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
-        Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.url))?,
-    };
+    if same_document {
+        // chromiumoxide's goto, and any Page.navigate sent through it, waits for a load that a
+        // fragment never brings, so the page moves itself, and the hashchange handlers run.
+        let url = serde_json::to_string(&load.url).unwrap_or_default();
+        let script = format!(
+            "new Promise((resolve) => {{
+  const before = location.href;
+  addEventListener('hashchange', () => resolve(true), {{ once: true }});
+  location.href = {url};
+  if (location.href === before) resolve(true);
+}})"
+        );
+        let _: bool = evaluate(page, script).await?;
+    } else {
+        // goto waits for the load event, and chromiumoxide stops waiting for any navigation
+        // after 30 s while Chromium goes on loading. Either way the network-idle wait below
+        // decides: it fails when no document arrived and goes on with a busy page and a warning.
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, page.goto(load.url.as_str())).await {
+            Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
+            Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.url))?,
+        };
+    }
     let mut warnings = Vec::new();
     // Like Playwright's networkidle: no requests for 500 ms in the document now shown.
     let document = loop {
+        if same_document {
+            break Some(shown.loader_id.inner().clone());
+        }
         let state = {
             let loads = loads.lock().unwrap();
             (
@@ -273,6 +322,20 @@ async fn open<T>(
     Ok(Visit { value, warnings, errors })
 }
 
+/// Whether opening `url` from `shown` is a fragment navigation within the document, as Chromium
+/// decides it: a #fragment in `url` and the same URL otherwise.
+fn same_document(shown: &str, url: &str) -> bool {
+    let (Ok(mut shown), Ok(mut url)) = (url::Url::parse(shown), url::Url::parse(url)) else {
+        return false;
+    };
+    if url.fragment().is_none() {
+        return false;
+    }
+    shown.set_fragment(None);
+    url.set_fragment(None);
+    shown == url
+}
+
 /// The steps once the network is idle: Chromium's error page, the element to wait for, fonts,
 /// the pause and the work.
 async fn ready<T>(
@@ -307,7 +370,7 @@ async fn ready<T>(
 
 /// Waits until an element that matches `selector` is visible, as Playwright's `visible` state:
 /// a box that is not empty and no `visibility: hidden`.
-async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Result<(), Stop> {
+pub async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Result<(), Stop> {
     let script = format!(
         "(() => {{
   const element = document.querySelector({});
