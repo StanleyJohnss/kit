@@ -319,11 +319,8 @@ impl Tab {
     }
 
     pub async fn close(self, browser: &Browser) {
-        briefly(async {
-            let _ = self.page.close().await;
-            let _ = browser.cdp.dispose_browser_context(self.context).await;
-        })
-        .await;
+        briefly(self.page.close()).await;
+        briefly(browser.cdp.dispose_browser_context(self.context)).await;
     }
 }
 

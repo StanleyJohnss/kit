@@ -118,7 +118,8 @@ pub enum Stop {
     Failed(anyhow::Error),
 }
 
-/// A CDP error, or an error with one in it, that comes from a document going away.
+/// An error that comes from a document going away, a CDP error or one with it inside, is a
+/// reload; any other error fails the visit.
 impl From<anyhow::Error> for Stop {
     fn from(error: anyhow::Error) -> Stop {
         let text = format!("{error:#}");
@@ -251,7 +252,11 @@ async fn open<T>(
     let value = ready(page, load, deadline, &mut warnings, work).await;
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
-    let tree = page.execute(GetFrameTreeParams::default()).await?.result.frame_tree;
+    let tree = match page.execute(GetFrameTreeParams::default()).await {
+        Ok(reply) => reply.result.frame_tree,
+        // A step that failed says more than this.
+        Err(error) => return Err(value.err().unwrap_or_else(|| error.into())),
+    };
     if document.as_ref() != Some(tree.frame.loader_id.inner()) {
         return Err(Stop::Reloaded(match value {
             Err(Stop::Failed(error)) => Some(error),
