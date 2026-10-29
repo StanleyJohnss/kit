@@ -651,22 +651,28 @@ height or duration exit with 2.
 
 ```
 $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 1920x1080 1.2 MB
+/tmp/kit/film/mac-demo.mp4 1920x1080 1.2 MB
 ```
 
 - for each frame `i` of `round(duration × fps)` it calls `renderFrame(i / fps)`, waits for the
   images still loading and takes a JPEG q95 screenshot of `#stage`;
 - the frames go through a pipe to `ffmpeg -f image2pipe -c:v mjpeg -i -` and libx264 with
   `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -fps_mode cfr -movflags +faststart`;
-  `scale=out_range=tv` and `-color_range tv` turn the full-range JPEG frames into the limited
-  range players expect, which ffmpeg 9 no longer does by itself (6.1 did); with `--scale`
-  other than 1, the filter is `scale=W:H:flags=lanczos:out_range=tv` and also brings the video
-  back to the film's size. There is no glob in `-i`, no `-vsync` and no `drawtext`;
-- the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
-  succeeds, so a failed or interrupted render leaves the old MP4; the encoding ffmpeg runs in
-  its own process group and is killed with it, also when Ctrl-C, SIGTERM or SIGHUP comes after
-  the last frame, while ffmpeg finishes; a signal while the soundtrack goes in stops the render
-  when that stream copy ends;
+  `scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709`
+  with `-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709` turns the
+  full-range BT.601 JPEG frames into the limited-range BT.709 video players assume for HD:
+  ffmpeg 9 no longer converts the range by itself (6.1 did), and it takes the primaries and
+  transfer from the frames rather than from the flags; with `--scale` other than 1, the scale
+  is `scale=W:H:flags=lanczos:…` and also brings the video back to the film's size. There is
+  no glob in `-i`, no `-vsync` and no `drawtext`;
+- the video is written to a new hidden file `.kit-PID-N.tmp` next to `--out` and renamed over
+  it when ffmpeg succeeds, keeping the old MP4's permissions, so a failed or interrupted render
+  leaves the old MP4; the encoding ffmpeg runs in its own process group and is killed with it.
+  The frames go to ffmpeg through an asynchronous pipe, so Ctrl-C, SIGTERM and SIGHUP stop the
+  render also while ffmpeg is not reading, and after the last frame, while ffmpeg finishes; a
+  signal while the soundtrack goes in stops the render when that stream copy ends. A kit killed
+  with SIGKILL leaves the hidden file behind, since ffmpeg then sees the end of its input and
+  finishes it;
 - the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
   so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
   more ffmpeg run copies the video and the soundtrack into the MP4:
@@ -684,25 +690,31 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   cues without sfx.json exit with 2. Of the `music` values only `limit` is checked when no
   music plays, since the limiter finishes the effects too;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
-  directory; `--out` must end in `.mp4`. Every 300 frames kit prints the progress to stderr;
+  directory, or `DIR-STEM` when FILM is an HTML file other than `scene.html`, STEM being its
+  name without `.html`, so the scenes of one directory get files of their own; `--out` must end
+  in `.mp4`, and the path is printed absolute. Every 300 frames kit prints the progress to stderr;
 - missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
   whose box is not the film's width and height, exit with 2. The page's errors are printed as
   warnings after the file.
 
 **`kit film stills FILM --at T1,T2… | --every S [--sheet] [--out DIR]`** takes the same scene
 flags and saves PNG frames, `still-T.png` with T to two decimals, in `film/NAME/` of kit's
-output directory or in `--out DIR`. `--every S` takes a frame every S seconds from 0 to the end.
+output directory or in `--out DIR`, NAME as for `render`; the paths are printed absolute.
+`--every S` takes a frame every S seconds from 0 to the end.
 `--sheet` also lays them out on `sheet.png`, each under its time, through `kit img sheet`'s
 code, scaled to at most 480 pixels wide. A call takes 200 stills at most, and two times that
-give the same file name, such as 0.501 and 0.504, exit with 2. This was the most
+give the same file name, such as 0.501 and 0.504, or 0 and -0, exit with 2. Stills do not
+use the frame rate, so a film.json `fps` such as 29.97, which `render` refuses, does not stop
+them. Two calls that write stills of one film at once, with different `--param` values,
+need their own `--out`. This was the most
 common run: 283 of 551 render runs in polyshop.
 
 ```
 $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --sheet
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-1.00.png 1920x1080 728 KB
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-4.50.png 1920x1080 476 KB
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-10.00.png 1920x1080 663 KB
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
+/tmp/kit/film/mac-demo/still-1.00.png 1920x1080 728 KB
+/tmp/kit/film/mac-demo/still-4.50.png 1920x1080 476 KB
+/tmp/kit/film/mac-demo/still-10.00.png 1920x1080 663 KB
+/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
 ```
 
 The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
@@ -725,15 +737,15 @@ then scales by the factor with `kit img zoom`'s filters, and `--sheet` lays the 
 the end, a box outside the video and a frame over 16,384 pixels a side exit with 2.
 
 ```
-$ kit film look /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/look-2.00.png 960x540 97 KB
+$ kit film look /tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
+/tmp/kit/film/mac-demo/look-2.00.png 960x540 97 KB
 ```
 
 **`kit film probe MP4 [--sources PATH,…]`** prints what a check of a finished film needs:
 
 ```
-$ kit film probe /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4 1080x1920 30 fps 3.00s h264 yuv420p 3.0 MB
+$ kit film probe /tmp/kit/film/results.mp4
+/tmp/kit/film/results.mp4 1080x1920 30 fps 3.00s h264 yuv420p 3.0 MB
 audio: aac 48000 Hz 2 ch
 loudness: -20.2 LUFS, range 20 LU, true peak -1.4 dBTP
 black: none
@@ -764,16 +776,18 @@ code.
 the video for a site, the step `site-files.sh` repeats in Sundial and polyshop:
 
 ```
-$ kit film web /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.mp4 1920x1080 536 KB
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.jpg 1920x1080 155 KB
+$ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
+/tmp/kit/film/mac-demo-16x9.mp4 1920x1080 536 KB
+/tmp/kit/film/mac-demo-16x9.jpg 1920x1080 155 KB
 ```
 
 - the profiles are 16x9 at 1920×1080 and crf 26, 9x16 at 1080×1920 and crf 24, and clip at
   720×1280 and crf 26; `--crf` overrides the profile's;
-- the video goes through `scale=W:H:flags=lanczos:out_range=tv`, libx264 `-preset slow
-  -pix_fmt yuv420p -color_range tv -movflags +faststart` and AAC 128k, so a full-range source
-  comes out in the limited range;
+- the video goes through `scale=W:H:flags=lanczos` with `render`'s conversion to
+  limited-range BT.709 and its color flags, libx264 `-preset slow -pix_fmt yuv420p -movflags
+  +faststart` and AAC 128k, so a full-range or BT.601 source comes out as limited-range
+  BT.709. An untagged source is taken as BT.709 and only gets the tags. A BT.2020 or HDR (PQ,
+  HLG) source is scaled with its own matrix and tags and a warning, as kit does not tone-map;
 - `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
   through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
 - a video whose aspect ratio is not the profile's, a poster time at or past the end and an
@@ -784,14 +798,14 @@ $ kit film web /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --pro
 
 **`kit film sound FILM [--out F.m4a | --measure]`** takes the scene flags and `--music F |
 --no-music`, opens the scene for its cues and mixes the soundtrack alone into `film/NAME.m4a` of
-kit's output directory. `--measure` mixes it to a temporary file and prints the loudness of what
+kit's output directory, NAME as for `render`. `--measure` mixes it to a temporary file and prints the loudness of what
 the film would get, AAC encode included, which can push the true peak over the limiter's
 ceiling. A film with no music and no cues exits with 2, and the message names film.json's music
 file when it was not found.
 
 ```
 $ kit film sound ~/dev/polyshop/design/video/films/results
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.m4a 12s 100 KB  music runtime/music/drake-idgaf.m4a not found: effects only
+/tmp/kit/film/results.m4a 12s 100 KB  music runtime/music/drake-idgaf.m4a not found: effects only
 $ kit film sound ~/dev/polyshop/design/video/films/results --no-music --measure
 -15.4 LUFS, true peak -1.4 dBTP, range 10.7 LU
 ```

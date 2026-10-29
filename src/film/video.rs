@@ -14,7 +14,7 @@ use image::GenericImageView;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::moments;
+use super::{BT709, TO_BT709, moments};
 use crate::Ctx;
 use crate::img::{self, Format, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, size, usage};
@@ -116,6 +116,9 @@ struct Media {
     color_range: Option<String>,
     bytes: u64,
     audio: Option<String>,
+    /// The stream's matrix, primaries and transfer tags, `None` where it has none.
+    #[serde(skip)]
+    color: [Option<String>; 3],
 }
 
 impl Media {
@@ -306,16 +309,32 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
             .join(format!("{}-{name}.mp4", stem(&args.video))),
     };
     // The poster is a JPEG and stays full range; the video is converted to the limited range,
-    // which ffmpeg 9 does not do by itself for a full-range source.
+    // which ffmpeg 9 does not do by itself for a full-range source, and to the BT.709 matrix
+    // players assume for HD. An untagged video is taken as BT.709 already, so it only gets the
+    // tags. A BT.2020 or HDR video keeps its own matrix and tags: relabelling them BT.709
+    // without tone mapping would wash its colours out.
     let scale = format!("scale={width}:{height}:flags=lanczos");
-    let video_scale = format!("{scale}:out_range=tv");
+    let [matrix, primaries, transfer] = media.color.each_ref().map(Option::as_deref);
+    let wide =
+        [matrix, primaries].iter().any(|tag| tag.is_some_and(|tag| tag.starts_with("bt2020")))
+            || matches!(transfer, Some("smpte2084" | "arib-std-b67"));
+    let video_scale = match matrix {
+        _ if wide => scale.clone(),
+        None => format!("{scale}:in_color_matrix=bt709:{TO_BT709}"),
+        Some(_) => format!("{scale}:{TO_BT709}"),
+    };
+    let flags: &[&str] = if wide { &[] } else { &BT709 };
     let crf = args.crf.unwrap_or(crf).to_string();
     let bytes = write_with(&ffmpeg, &out, |command| {
-        command.arg("-i").arg(url(&args.video)).args(["-vf", &video_scale, "-color_range", "tv"]);
+        command.arg("-i").arg(url(&args.video)).args(["-vf", &video_scale]).args(flags);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
         command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
     })?;
     let mut warnings = Vec::new();
+    if wide {
+        warnings
+            .push("a BT.2020 or HDR video keeps its colour tags: kit does not tone-map it".into());
+    }
     if media.width < width {
         warnings.push(format!("upscaled from {}x{}", media.width, media.height));
     }
@@ -439,8 +458,8 @@ fn media(path: &Path) -> Result<Media> {
         "json",
         "-show_entries",
         "format=duration,start_time:stream=codec_type,codec_name,width,height,pix_fmt,\
-         color_range,avg_frame_rate,sample_rate,channels:stream_side_data=rotation:\
-         stream_tags=rotate",
+         color_range,color_space,color_primaries,color_transfer,avg_frame_rate,sample_rate,\
+         channels:stream_side_data=rotation:stream_tags=rotate",
     ])?;
     let json: Value = serde_json::from_slice(&output.stdout).context("reading ffprobe's report")?;
     let streams = json["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -516,6 +535,9 @@ fn media(path: &Path) -> Result<Media> {
         color_range: video["color_range"].as_str().map(str::to_owned),
         bytes: fs::metadata(path)?.len(),
         audio,
+        color: ["color_space", "color_primaries", "color_transfer"].map(|key| {
+            video[key].as_str().filter(|tag| !tag.is_empty() && *tag != "unknown").map(Into::into)
+        }),
     })
 }
 

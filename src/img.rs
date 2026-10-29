@@ -973,6 +973,28 @@ pub fn stage(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<Stag
     staged.with_context(|| format!("writing {}", path.display()))
 }
 
+/// Gives `temp` the permissions of the regular file at `target`, if there is one, so that
+/// renaming it over `target` keeps them.
+fn keep_mode(temp: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_file() => {
+            fs::set_permissions(temp, fs::Permissions::from_mode(meta.mode() & 0o777))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Renames a finished temporary file over `path`, keeping the permissions of the file it
+/// replaces, and returns the size written.
+pub fn rename_over(temp: &Path, path: &Path) -> Result<u64> {
+    (|| -> std::io::Result<u64> {
+        keep_mode(temp, path)?;
+        fs::rename(temp, path)?;
+        Ok(fs::metadata(path)?.len())
+    })()
+    .with_context(|| format!("writing {}", path.display()))
+}
+
 impl Staged {
     /// The temporary file.
     pub fn temp(&self) -> &Path {
@@ -981,13 +1003,8 @@ impl Staged {
 
     /// Gives the temporary file the permissions of the existing file, without set-id bits.
     pub fn keep_mode(&self) -> Result<()> {
-        if let Ok(meta) = fs::symlink_metadata(&self.target)
-            && meta.is_file()
-        {
-            fs::set_permissions(self.temp(), fs::Permissions::from_mode(meta.mode() & 0o777))
-                .with_context(|| format!("writing {}", self.path.display()))?;
-        }
-        Ok(())
+        keep_mode(self.temp(), &self.target)
+            .with_context(|| format!("writing {}", self.path.display()))
     }
 
     /// Renames the temporary file over the path and returns the size written.
