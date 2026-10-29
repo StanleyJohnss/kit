@@ -8,8 +8,10 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +47,9 @@ pub struct Args {
     /// Run the remaining stages after a failure.
     #[arg(long)]
     keep_going: bool,
+    /// Run up to N stages at once, each under its slots and after the stages it needs.
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    jobs: u64,
     /// The directory for the runs' logs [default: test/ in kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -369,55 +374,101 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     process::catch_signals();
     let dir = run_dir(&base)?;
     let started = Instant::now();
-    let mut results = Vec::new();
+    // After SIGHUP the terminal may be gone, and println! would panic.
+    let show = |result: &StageResult| {
+        if !ctx.json && process::interrupted() == 0 {
+            print_stage(result);
+        }
+    };
+    // Each stage's result, in run order; None for a stage not started yet.
+    let mut done: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
+    let mut started_at = vec![false; stages.len()];
+    let mut running: u64 = 0;
     let mut error = None;
     let mut stop = false;
-    let mut passed: Vec<&str> = Vec::new();
-    for stage in stages {
-        if process::interrupted() != 0 {
-            error = Some(anyhow!("interrupted"));
-            break;
-        }
-        // Every stage it needs ran before it in this run.
-        let failed_need = stage.needs.iter().find(|need| !passed.contains(&need.as_str()));
-        let result = if stop || failed_need.is_some() {
-            StageResult {
-                name: stage.name.clone(),
-                status: "skipped",
-                seconds: 0.0,
-                log: None,
-                note: failed_need.filter(|_| !stop).map(|need| format!("needs {need}")),
+    let (send, receive) = mpsc::channel();
+    thread::scope(|scope| {
+        loop {
+            if process::interrupted() != 0 && error.is_none() {
+                error = Some(anyhow!("interrupted"));
             }
-        } else {
-            let log = dir.join(format!("{}.log", stage.name));
-            let key = format!("{pids}{}-{}", std::process::id(), stage.name);
-            let timeout = Duration::from_secs(stage.timeout.unwrap_or(args.timeout));
-            match run_stage(stage, root, &log, &key, timeout) {
+            // Starts the first stages in run order whose needs passed, up to --jobs at once.
+            for (index, &stage) in stages.iter().enumerate() {
+                if stop || error.is_some() {
+                    break;
+                }
+                if started_at[index] {
+                    continue;
+                }
+                // The stages it needs come earlier in run order, so they are in `done` or running.
+                let mut waiting = false;
+                let mut failed_need = None;
+                for need in &stage.needs {
+                    let need_index = stages.iter().position(|s| s.name == *need);
+                    match need_index.and_then(|i| done[i].as_ref()) {
+                        Some(result) if result.status == "ok" => {}
+                        Some(_) => failed_need = failed_need.or(Some(need)),
+                        None => waiting = true,
+                    }
+                }
+                if let Some(need) = failed_need {
+                    started_at[index] = true;
+                    let result = skipped(stage, Some(format!("needs {need}")));
+                    show(&result);
+                    done[index] = Some(result);
+                    continue;
+                }
+                if waiting || running >= args.jobs {
+                    continue;
+                }
+                started_at[index] = true;
+                running += 1;
+                let log = dir.join(format!("{}.log", stage.name));
+                let key = format!("{pids}{}-{}", std::process::id(), stage.name);
+                let timeout = Duration::from_secs(stage.timeout.unwrap_or(args.timeout));
+                let send = send.clone();
+                scope.spawn(move || {
+                    // A panic still reports, or the loop would wait for this stage forever.
+                    let stage_run = || run_stage(stage, root, &log, &key, timeout);
+                    let outcome = panic::catch_unwind(AssertUnwindSafe(stage_run))
+                        .unwrap_or_else(|_| Err(anyhow!("the stage's thread panicked")));
+                    let _ = send.send((index, log, outcome));
+                });
+            }
+            if running == 0 {
+                break;
+            }
+            let Ok((index, log, outcome)) = receive.recv() else { break };
+            running -= 1;
+            let result = match outcome {
                 Ok(result) => result,
                 Err(stage_error) => {
                     // A stage cut short has not passed, so --rerun-failed runs it again.
-                    results.push(StageResult {
-                        name: stage.name.clone(),
-                        status: "failed",
-                        seconds: 0.0,
-                        log: Some(log),
-                        note: Some(format!("{stage_error:#}")),
-                    });
-                    error = Some(stage_error);
-                    break;
+                    let note = Some(format!("{stage_error:#}"));
+                    error.get_or_insert(stage_error);
+                    let name = stages[index].name.clone();
+                    let log = Some(log);
+                    let failed = StageResult { name, status: "failed", seconds: 0.0, log, note };
+                    done[index] = Some(failed);
+                    continue;
                 }
+            };
+            stop |= result.status == "failed" && !args.keep_going;
+            show(&result);
+            done[index] = Some(result);
+        }
+    });
+    // After a failure the stages not started print skipped; after an error the run just ends.
+    if stop && error.is_none() {
+        for (index, &stage) in stages.iter().enumerate() {
+            if done[index].is_none() {
+                let result = skipped(stage, None);
+                show(&result);
+                done[index] = Some(result);
             }
-        };
-        stop |= result.status == "failed" && !args.keep_going;
-        if result.status == "ok" {
-            passed.push(&stage.name);
         }
-        // After SIGHUP the terminal may be gone, and println! would panic.
-        if !ctx.json && process::interrupted() == 0 {
-            print_stage(&result);
-        }
-        results.push(result);
     }
+    let results: Vec<StageResult> = done.into_iter().flatten().collect();
 
     let failed: Vec<String> = results
         .iter()
@@ -463,6 +514,10 @@ fn print_stage(result: &StageResult) {
     }
     println!("{line}");
     let _ = io::stdout().flush();
+}
+
+fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
+    StageResult { name: stage.name.clone(), status: "skipped", seconds: 0.0, log: None, note }
 }
 
 /// A new directory for this run's logs, named by the local time.

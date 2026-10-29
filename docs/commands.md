@@ -1470,9 +1470,9 @@ time and print in sitemap order: the 344 pages of astro.build take about 15 seco
 
 ## kit test — test selection
 
-`kit test --changed | --all | --rerun-failed [--profile P] [--keep-going]` runs the project's
-test stages from `kit.toml` and prints one line per stage: name, `ok` or `FAILED`, seconds and
-the log, then a summary. It exits 1 when a stage failed. The models are
+`kit test --changed | --all | --rerun-failed [--profile P] [--keep-going] [--jobs N]` runs the
+project's test stages from `kit.toml` and prints one line per stage as it ends: name, `ok` or
+`FAILED`, seconds and the log, then a summary. It exits 1 when a stage failed. The models are
 `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
 (flock, a log, an exit marker).
 
@@ -1499,6 +1499,14 @@ home = "temp"
 command = "tests/containers.sh"
 manual = true
 profiles = ["full"]
+```
+
+```
+$ kit test --all --jobs 3
+unit ok 41.2s runtime/kit/test/20261029-200418/unit.log
+build ok 63.0s runtime/kit/test/20261029-200418/build.log
+e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
+3 ok, 0 failed in 158.6s, logs in runtime/kit/test/20261029-200418
 ```
 
 - A stage is `[test.NAME]`, run in the order of the file, except that a stage moves after the
@@ -1536,7 +1544,12 @@ profiles = ["full"]
   run records the stages it ran, also when an error or a signal cuts it short, with the stage
   it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
   stages of profile P; a profile no stage has exits 2.
-- A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
+- `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
+  the stages it needs have passed, the first such in run order; it still waits for its weight
+  of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
+  as stages end; the summary and `--json` keep the run order.
+- A failure starts no new stage: the running ones finish, and the stages not started print
+  `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
   kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
   with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
@@ -1555,14 +1568,14 @@ profiles = ["full"]
   positive number exits 2.
 - `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
-  SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
+  SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends every running stage's group the same way and
   exits with 128 + the signal; a signal during that grace, between stages or while a stage
   waits for its slots ends the run too, and no further stage starts. A timeout too large for
   the clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
 
-Next: stages in parallel, removal of old runs.
+Next: removal of old runs.
 
 ## kit sessions — transcripts
 
