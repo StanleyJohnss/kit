@@ -94,7 +94,7 @@ browser, with the same flags and settings for each. The pages are paths joined t
 all in one directory:
 
 ```
-$ kit shot --pages --base localhost:4321 --out /tmp/main
+$ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
 /tmp/main/index-1440.png 1440x900 11 KB
 /tmp/main/index-390.png 780x1800 19 KB
 /tmp/main/pricing-1440.png 1440x900 11 KB
@@ -104,14 +104,19 @@ $ kit shot --pages --base localhost:4321 --out /tmp/main
 The scenario: shoot main into one directory, change the code, shoot the branch into another
 and compare the two directories with `kit img diff DIR_A DIR_B`. It replaces acme-dashboard's
 `capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
-`https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `kit.toml` without `pages`, a path
-that does not join to the base and two pages that would write the same file, such as `/a/` and
-`/a.html`, exit with 2. A page that fails stops the run as a failing capture does, with the
-page's URL in the error.
+`https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `--base`
+that is not such a site, a `kit.toml` without `pages`, a page that is not a path (an absolute
+URL or `//host` names a host, even the base's) and two pages that would write the
+same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
+fails stops the run as a failing capture does, with the page's URL in the error. A page that
+answers with an HTTP error status such as 404 does not fail: kit captures what the server
+sent, and Chromium's console error about the status is the line's warning.
 
-`--serve` shoots the project's dev server, the `web` server of `kit dev`: the target is a path
-on it such as `/pricing`, `/` when there is none, and `--pages --serve` takes the server as the
-base. When the worktree already runs the server, kit waits until it answers and leaves it
+`--serve` shoots the project's dev server, `web` (the `[dev]` server of `kit dev`), or with
+`--serve=NAME` the server of `[dev.servers.NAME]`: the target is a path on it such as
+`/pricing`, `/` when there is none, and `--pages --serve` takes the server as the base. NAME
+needs the `=`, so `--serve /pricing` still names the target. When the worktree already runs
+the server, kit waits until it answers and leaves it
 running; otherwise it starts it as `kit dev start` does, waits up to 120 seconds for it, and
 stops it when the command ends, after a failure, Ctrl-C, SIGTERM or SIGHUP too; kit then exits
 with 128 + the signal. One line on stderr says which:
@@ -131,9 +136,11 @@ While a command uses a server it started, other starts of that server in the wor
 start` and another `--serve`, wait for it to end, up to their `--timeout` (120 seconds for
 `--serve`); a server a `kit` killed with SIGKILL left behind is reused by the next `--serve`
 and stopped with `kit dev stop`. A target that is not a path on the server, such as one
-starting with `//` or `/\`, which URL parsing reads as another host, `--serve` with `--base`
-and `--serve` outside a project exit with 2, before anything starts. `capture-app.sh` stopped
-Studio with `pkill -f`.
+starting with `//` or `/\`, which URL parsing reads as another host, `--serve` with `--base`,
+an unknown NAME and `--serve` outside a project exit with 2, before anything starts. So do the
+other mistakes of the run (the steps file, the pages, `--out`), and a missing Chromium exits
+with 3: kit checks them all on a stand-in URL before it starts the server, since a start can
+take up to 120 seconds. `capture-app.sh` stopped Studio with `pkill -f`.
 
 Flags, with what agents used in ~480 scratch scripts:
 
@@ -214,7 +221,8 @@ Each capture:
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
 still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
-page with no document by the timeout, a `--wait-for` element that does not show up, a
+page with no document by the timeout, a page that failed to load (with Chromium's network error
+such as `net::ERR_EMPTY_RESPONSE`), a `--wait-for` element that does not show up, a
 `--selector` with no match or no size and a `--clip` box outside the page are errors: kit lists
 the captures already taken and exits with 1 (2 for a `--hide` selector the browser does not
 parse).
@@ -355,8 +363,8 @@ Flags:
   pixel ratio is 2 under 600 px, as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
-- `--serve` measures a path on the project's dev server, as in `kit shot`: `kit probe --serve
-  /pricing`.
+- `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
+  `kit probe --serve /pricing`.
 - `--wait-for`, `--settle` and `--timeout` work as in `kit shot`. A selector the browser
   cannot parse and an unknown `--style` property exit 2.
 
@@ -1070,12 +1078,13 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   counts from the moment it gets the flock. A second `start` waits the same way until the running
   server answers and prints its URL, so a start that was cut off before it answered is never
   reported as ready. When the server never answered, kit stops it as above. When it answered
-  once (the pidfile records `"ready": true`), kit prints the log and exits with 1 but leaves it
+  once (the pidfile records `"ready": true`), kit prints the log (except after a signal)
+  and exits with 1 but leaves it
   running, since an agent may be using it and a compile error can fail its page for a while.
 - `--open` puts the server in front of the owner through box's `show --port PORT`; where `show`
   is missing or fails, kit prints a warning and still exits with 0.
-- `kit shot --serve` and `kit probe --serve` start `web` the same way and stop it when they
-  end, unless it was already running.
+- `kit shot --serve` and `kit probe --serve` start `web`, and `--serve=NAME` the server NAME,
+  the same way and stop it when they end, unless it was already running.
 
 **`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
 and removes its pidfile. It never matches processes by name.
