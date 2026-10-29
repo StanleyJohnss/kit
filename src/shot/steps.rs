@@ -87,14 +87,14 @@ pub struct Steps {
 }
 
 /// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
-/// capture also writes strips named `-part1`, `-part2`…
+/// capture of the one view also writes strips named `-part1`, `-part2`…
 pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
     let file_name = path.display();
     let text = std::fs::read_to_string(path)
         .map_err(|error| usage(format!("--steps {file_name}: {error}")))?;
     let file: File =
         toml::from_str(&text).map_err(|error| usage(format!("{file_name}: {error}")))?;
-    let base = url::Url::parse(target)?;
+    let base = url::Url::parse(target).map_err(|error| usage(format!("{target}: {error}")))?;
     let first = Stage { label: "the target".into(), url: target.into(), steps: Vec::new() };
     let mut stages = vec![first];
     // Names in lower case, since the Mac's file system ignores case, and their steps.
@@ -136,6 +136,9 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
             action => stages.last_mut().unwrap().steps.push((label, action)),
         }
     }
+    if names.is_empty() {
+        return Err(usage(format!("{file_name}: no shot step, so the steps save nothing")));
+    }
     // A file that opens its first page itself needs no load of the target.
     if stages.len() > 1 && stages[0].steps.is_empty() {
         stages.remove(0);
@@ -173,6 +176,9 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
     }
     if let Some(text) = click_text {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return Err("click-text is blank, and every element contains it".into());
+        }
         actions.push(("click-text", quoted(&text), Action::Click(Target::Text(text))));
     }
     if let Some(css) = fill {
@@ -247,10 +253,8 @@ pub async fn run(
         }
         let name = format!("{}px{}", view.width, if view.dark { " dark" } else { "" });
         let run = Run { plan, steps, view, dir, suffix, files: &files };
-        match run_view(browser, &run).await {
-            Ok(errors) => failures.extend(errors.iter().map(|error| format!("{name}, {error:#}"))),
-            Err(error) => failures.push(format!("{name}: {error:#}")),
-        }
+        let errors = run_view(browser, &run).await;
+        failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
     let failure = match failures.len() {
         0 => None,
@@ -260,15 +264,18 @@ pub async fn run(
     (files.into_inner(), failure)
 }
 
-/// Runs every stage in one tab and returns the failed steps. A reload starts the view over in a
-/// fresh tab, which takes the place of the captures already listed and deletes their files.
-async fn run_view(browser: &Browser, run: &Run<'_>) -> Result<Vec<anyhow::Error>> {
+/// Runs every stage in one tab and returns the failed steps, followed by the reload or other
+/// error that stopped the view. A reload starts the view over in a fresh tab, which takes the
+/// place of the captures and failures already listed and deletes the captures' files.
+async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
     let start = run.files.borrow().len();
     let timeout = run.plan.load.timeout;
     let deadline = Instant::now() + timeout * run.steps.stages.len() as u32;
-    page::retry(browser, run.view, &run.plan.load.init_scripts, deadline, async |tab| {
+    let failures = RefCell::new(Vec::new());
+    let scripts = &run.plan.load.init_scripts;
+    let result = page::retry(browser, run.view, scripts, deadline, async |tab| {
         forget(run.files, start);
-        let mut failures = Vec::new();
+        failures.borrow_mut().clear();
         for stage in &run.steps.stages {
             let load = Load {
                 url: stage.url.clone(),
@@ -286,9 +293,11 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Result<Vec<anyhow::Error>
                     for file in &mut run.files.borrow_mut()[first..] {
                         file.warnings.extend(notes.iter().cloned());
                     }
-                    failures.extend(visit.value.err());
+                    failures.borrow_mut().extend(visit.value.err());
                 }
-                Err(Stop::Failed(error)) => failures.push(error.context(stage.label.clone())),
+                Err(Stop::Failed(error)) => {
+                    failures.borrow_mut().push(error.context(stage.label.clone()))
+                }
                 // The stage's captures after the change show another document.
                 Err(Stop::Reloaded(cause)) => {
                     forget(run.files, first);
@@ -299,9 +308,12 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Result<Vec<anyhow::Error>
                 }
             }
         }
-        Ok(failures)
+        Ok(())
     })
-    .await
+    .await;
+    let mut failures = failures.into_inner();
+    failures.extend(result.err());
+    failures
 }
 
 /// Drops the captures from `from` on from the list and deletes their files, which show a
@@ -318,7 +330,9 @@ impl Run<'_> {
     async fn stage(&self, page: &Page, stage: &Stage) -> Result<Result<()>, Stop> {
         if let Some(script) = &self.steps.on_open {
             match self.js(page, script).await {
-                Err(Stop::Failed(error)) => return Ok(Err(error.context("on-open"))),
+                Err(Stop::Failed(error)) => {
+                    return Ok(Err(error.context(format!("on-open after {}", stage.label))));
+                }
                 result => result?,
             }
         }
@@ -424,15 +438,23 @@ async fn find<T: DeserializeOwned>(
         Target::Css(css) => (serde_json::json!({ "css": css }), css.clone()),
         Target::Text(text) => (serde_json::json!({ "text": text }), format!("the text {text:?}")),
     };
+    // Whether the element exists, and the action's value: null while the element is hidden.
     let script = format!(
-        "(() => {{\n  const target = {json};\n{FIND}\n  if (!element) return null;\n  {action}\n}})()"
+        "(() => {{\n  const target = {json};\n{FIND}\n  if (!element) return [false, null];\n  \
+         return [true, (() => {{\n  {action}\n}})()];\n}})()"
     );
     loop {
-        if let Some(value) = evaluate::<Option<T>>(page, script.clone()).await? {
+        let (exists, value) = evaluate::<(bool, Option<T>)>(page, script.clone()).await?;
+        if let Some(value) = value {
             return Ok(value);
         }
         if Instant::now() >= deadline {
-            return Err(Stop::Failed(anyhow!("no element with {shown} showed up")));
+            let error = if exists {
+                anyhow!("{shown} is there but stayed hidden")
+            } else {
+                anyhow!("no element with {shown} showed up")
+            };
+            return Err(Stop::Failed(error));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
