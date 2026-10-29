@@ -1174,7 +1174,7 @@ impl Remote<'_> {
             Ok(_) => Started::Yes,
             Err(asking) => Started::Unknown(format!(
                 "{error:#}; kit cannot tell whether the switch to {release} started ({asking:#}): \
-                 see kit deploy list, and once no switch runs, kit deploy unlock"
+                 see kit deploy list, then kit deploy unlock, which refuses while the switch runs"
             )),
         }
     }
