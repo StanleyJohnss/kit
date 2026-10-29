@@ -1,4 +1,5 @@
 mod browser;
+mod deploy;
 mod dev;
 mod doctor;
 mod gallery;
@@ -77,6 +78,8 @@ enum Command {
     Issue(issue::Command),
     /// Run the test stages from kit.toml that a change touches, or all of them.
     Test(test::Args),
+    /// Publish HEAD to the host in kit.toml as a new release, or roll back or list releases.
+    Deploy(deploy::Args),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -101,6 +104,7 @@ fn main() -> ExitCode {
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
+        Command::Deploy(args) => deploy::run(&ctx, args),
     });
     output::exit(result)
 }
