@@ -25,14 +25,6 @@
   const rtl = getComputedStyle(body || root).direction === 'rtl';
   const range = document.createRange();
   const round = (value) => Math.round(value * 10) / 10;
-  // A box in page pixels for --crops, with the x that a crop narrower than the box keeps.
-  const area = (rect, focus) => ({
-    x: rect.left + scrollX,
-    y: rect.top + scrollY,
-    width: rect.width,
-    height: rect.height,
-    focus,
-  });
 
   // An element as tag#id.class, with up to three classes.
   const name = (element) => {
@@ -147,6 +139,31 @@
     }
     return parent;
   };
+  // The part of an element's `rect` that its scrolling and clipping containers show, in page
+  // pixels for --crops, with the x that a crop narrower than it keeps; null when none of it
+  // shows, as for an item scrolled out of view in a list. The body's overflow belongs to the
+  // viewport, and no container clips a fixed box.
+  const area = (element, rect, focus) => {
+    let [left, top, right, bottom] = [rect.left, rect.top, rect.right, rect.bottom];
+    for (let node = element; node; ) {
+      const style = getComputedStyle(node);
+      if (style.position === 'fixed') break;
+      node = absolute(style) ? anchorOf(node) : up(node);
+      if (!node || node === body || node === root) break;
+      const outer = getComputedStyle(node);
+      if (['inline', 'contents'].includes(outer.display)) continue;
+      const box = node.getBoundingClientRect();
+      const [x, y] = [box.left + node.clientLeft, box.top + node.clientTop];
+      if (outer.overflowX !== 'visible') {
+        [left, right] = [Math.max(left, x), Math.min(right, x + node.clientWidth)];
+      }
+      if (outer.overflowY !== 'visible') {
+        [top, bottom] = [Math.max(top, y), Math.min(bottom, y + node.clientHeight)];
+      }
+    }
+    if (right < left || bottom < top) return null;
+    return { x: left + scrollX, y: top + scrollY, width: right - left, height: bottom - top, focus };
+  };
   // The nearest element with a box above a node: a slot and display: contents have none.
   const boxOf = (node) => {
     let element = up(node);
@@ -254,7 +271,7 @@
       x: round(rect.left),
       width: round(rect.width),
       out: round(past(rect)),
-      area: area(rect, (rtl ? 0 : width) + scrollX),
+      area: area(node, rect, (rtl ? 0 : width) + scrollX),
     }))
     .sort((a, b) => b.out - a.out);
 
@@ -344,7 +361,7 @@
       element: name(box),
       text: snippet(node.data),
       cut: round(cut),
-      area: area(box.getBoundingClientRect(), edge + scrollX),
+      area: area(box, box.getBoundingClientRect(), edge + scrollX),
     };
     // The container draws an ellipsis on its own lines, not in a flex item or a block inside it.
     const dots = style.textOverflow === 'ellipsis' && blockOf(parent, () => true, box) === box;
@@ -376,7 +393,7 @@
     }
     if (most > 1) {
       const found = { element: name(element), text: snippet(label), lines: most };
-      wraps.push({ ...found, area: area(element.getBoundingClientRect()) });
+      wraps.push({ ...found, area: area(element, element.getBoundingClientRect()) });
     }
   }
 
@@ -406,7 +423,7 @@
         element: name(heading),
         text: snippet(readable(heading)),
         word: last[0].word,
-        area: area(heading.getBoundingClientRect()),
+        area: area(heading, heading.getBoundingClientRect()),
       });
     }
   }
@@ -424,6 +441,7 @@
         width: round(box.width),
         height: round(box.height),
         styles: Object.fromEntries(styles.map((property) => [property, style.getPropertyValue(property)])),
+        area: area(element, box),
       };
     }),
   }));

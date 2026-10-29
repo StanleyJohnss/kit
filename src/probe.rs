@@ -121,8 +121,8 @@ struct Culprit {
     x: f64,
     width: f64,
     out: f64,
-    #[serde(skip_serializing)]
-    area: Area,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
     /// The `--crops` picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crop: Option<String>,
@@ -134,8 +134,8 @@ struct Cut {
     element: String,
     text: String,
     cut: f64,
-    #[serde(skip_serializing)]
-    area: Area,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
     /// The `--crops` picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crop: Option<String>,
@@ -146,8 +146,8 @@ struct Wrap {
     element: String,
     text: String,
     lines: u32,
-    #[serde(skip_serializing)]
-    area: Area,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
     /// The `--crops` picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crop: Option<String>,
@@ -159,8 +159,8 @@ struct Orphan {
     element: String,
     text: String,
     word: String,
-    #[serde(skip_serializing)]
-    area: Area,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
     /// The `--crops` picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crop: Option<String>,
@@ -181,6 +181,8 @@ struct Measured {
     width: f64,
     height: f64,
     styles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crop: Option<String>,
 }
@@ -286,10 +288,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 /// `STEM-N.png`, and keeps its path in the finding.
 async fn take_crops(page: &Page, report: &mut Report, view: View, stem: &Path) -> Result<(), Stop> {
     let [page_width, page_height, left, top] = report.frame;
-    let mut spots: Vec<(Area, &mut Option<String>)> = Vec::new();
+    let mut spots: Vec<(Option<Area>, &mut Option<String>)> = Vec::new();
     // What overflow-x on html and body cuts off may lie wholly past the edge.
     let shown = |area: &Area| area.x < page_width && area.x + area.width > 0.0;
-    if let Some(first) = report.culprits.iter_mut().find(|culprit| shown(&culprit.area)) {
+    let first = report.culprits.iter_mut().find(|found| found.area.as_ref().is_some_and(shown));
+    if let Some(first) = first {
         spots.push((first.area, &mut first.crop));
     }
     let cuts = report.clipped.iter_mut().take(SHOWN).map(|cut| (cut.area, &mut cut.crop));
@@ -300,19 +303,12 @@ async fn take_crops(page: &Page, report: &mut Report, view: View, stem: &Path) -
     let orphans = report.orphans.iter_mut().take(SHOWN);
     spots.extend(orphans.map(|orphan| (orphan.area, &mut orphan.crop)));
     for selected in &mut report.selected {
-        spots.extend(selected.elements.iter_mut().take(SHOWN).map(|found| {
-            let area = Area {
-                x: found.x,
-                y: found.y,
-                width: found.width,
-                height: found.height,
-                focus: None,
-            };
-            (area, &mut found.crop)
-        }));
+        let found = selected.elements.iter_mut().take(SHOWN);
+        spots.extend(found.map(|found| (found.area, &mut found.crop)));
     }
     let mut count = 0;
-    for (area, crop) in spots {
+    // A box that its containers hide wholly gets none, as one wholly outside the page.
+    for (area, crop) in spots.into_iter().filter_map(|(area, crop)| Some((area?, crop))) {
         let x = span(area.x, area.width, area.focus, page_width, MOST[0]);
         let y = span(area.y, area.height, None, page_height, MOST[1]);
         let (Some((x, right)), Some((y, bottom))) = (x, y) else { continue };

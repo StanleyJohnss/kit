@@ -499,11 +499,13 @@ Flags:
 - `--wait-for`, `--settle` and `--timeout` work as in `kit shot`. A selector the browser
   cannot parse and an unknown `--style` property exit 2.
 - `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
-  element without a full-page shot to search: the element's box and 24 CSS px around it,
-  inside the page, up to 800×600 CSS px at the probe's device pixel ratio, taken beyond the
-  viewport where needed. The overflow line gets the first culprit the page shows, a crop too
-  wide for the limit keeps the edge of the viewport or of the clipping container in view, and
-  a box wholly outside the page gets none. Files go to `probe/PAGE-WIDTH-N.png` in the output
+  element without a full-page shot to search: the part of the element's box that its
+  scrolling and clipping containers show and 24 CSS px around it, inside the page, up to
+  800×600 CSS px at the probe's device pixel ratio, taken beyond the viewport where needed.
+  The overflow line gets the first culprit the page shows, a crop too wide for the limit keeps
+  the edge of the viewport or of the clipping container in view, and a box wholly outside the
+  page or hidden by its containers, as an item scrolled out of view in a list, gets none.
+  Files go to `probe/PAGE-WIDTH-N.png` in the output
   directory, or to `--out DIR`, and each path ends its line:
   `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`.
 
