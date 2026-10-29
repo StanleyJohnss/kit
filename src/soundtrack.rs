@@ -419,10 +419,9 @@ impl Temp {
         Ok(Temp(img::temp_file(dir)?.0))
     }
 
-    /// Moves the file to `out` and gives its size.
+    /// Moves the file to `out`, with the permissions of the file it replaces, and gives its size.
     pub fn keep(self, out: &Path) -> Result<u64> {
-        fs::rename(&self.0, out).with_context(|| format!("writing {}", out.display()))?;
-        Ok(fs::metadata(out)?.len())
+        img::rename_over(&self.0, out)
     }
 }
 

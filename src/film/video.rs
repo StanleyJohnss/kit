@@ -16,7 +16,7 @@ use image::GenericImageView;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::moments;
+use super::{BT709, TO_BT709, moments};
 use crate::Ctx;
 use crate::img::{self, Format, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, size, usage};
@@ -290,12 +290,13 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
             .join(format!("{}-{name}.mp4", stem(&args.video))),
     };
     // The poster is a JPEG and stays full range; the video is converted to the limited range,
-    // which ffmpeg 9 does not do by itself for a full-range source.
+    // which ffmpeg 9 does not do by itself for a full-range source, and to the BT.709 matrix
+    // players assume for HD.
     let scale = format!("scale={width}:{height}:flags=lanczos");
-    let video_scale = format!("{scale}:out_range=tv");
+    let video_scale = format!("{scale}:{TO_BT709}");
     let crf = args.crf.unwrap_or(crf).to_string();
     let bytes = write_with(&ffmpeg, &out, |command| {
-        command.arg("-i").arg(url(&args.video)).args(["-vf", &video_scale, "-color_range", "tv"]);
+        command.arg("-i").arg(url(&args.video)).args(["-vf", &video_scale]).args(BT709);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
         command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
     })?;
@@ -452,13 +453,12 @@ fn write_with(ffmpeg: &Path, out: &Path, args: impl FnOnce(&mut Process)) -> Res
         if fs::metadata(&temp)?.len() == 0 {
             bail!("ffmpeg wrote nothing for {}", out.display());
         }
-        fs::rename(&temp, out).with_context(|| format!("writing {}", out.display()))
+        img::rename_over(&temp, out)
     });
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    written?;
-    Ok(fs::metadata(out)?.len())
+    written
 }
 
 /// The first video stream, the length and the first audio stream, from ffprobe. A file that is
