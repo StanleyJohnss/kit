@@ -197,7 +197,8 @@ impl Browser {
     }
 
     /// A blank page in a fresh browser context, emulated as `view`, that runs `init_scripts`
-    /// before the scripts of every document it loads.
+    /// before the scripts of every document it loads. A page that fails to start is closed
+    /// with its context.
     pub async fn page(&self, view: View, init_scripts: &[String]) -> Result<Tab> {
         let context = self
             .cdp
@@ -210,10 +211,23 @@ impl Browser {
             .url("about:blank")
             .browser_context_id(context.clone())
             .build()
-            .map_err(|error| anyhow!(error))?;
-        let page = self.cdp.new_page(target).await?;
+            .map_err(|error| anyhow!(error));
+        let page = match target {
+            Ok(target) => self.cdp.new_page(target).await.map_err(anyhow::Error::from),
+            Err(error) => Err(error),
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                let _ = self.cdp.dispose_browser_context(context).await;
+                return Err(error);
+            }
+        };
         let tab = Tab { page, context };
-        tab.emulate(view, init_scripts).await?;
+        if let Err(error) = tab.emulate(view, init_scripts).await {
+            tab.close(self).await;
+            return Err(error);
+        }
         Ok(tab)
     }
 

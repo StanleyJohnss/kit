@@ -16,11 +16,57 @@ use chromiumoxide::cdp::js_protocol::runtime::{
 };
 use chromiumoxide::error::CdpError;
 use futures::StreamExt;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use tokio::task::JoinHandle;
 
 use crate::browser::{Browser, Tab, View};
 use crate::output::usage;
-use crate::project::absolute;
+use crate::project::{Project, absolute};
+
+/// The pause once fonts have loaded, unless a command is told otherwise.
+pub const SETTLE: Duration = Duration::from_millis(400);
+
+/// `[page]` in kit.toml: how the browser commands open the project's pages.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageConfig {
+    /// `false` turns consent off; a table sets the localStorage key and value.
+    consent: Option<ConsentSetting>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, expecting = "true, false or a table with key and value")]
+enum ConsentSetting {
+    Enabled(bool),
+    Item(ConsentItem),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsentItem {
+    key: String,
+    value: String,
+}
+
+/// The scripts the project's pages run before their own.
+pub fn init_scripts(project: Option<&Project>) -> Vec<String> {
+    project.and_then(consent_script).into_iter().collect()
+}
+
+/// The script that records cookie consent before the page loads, so no banner covers it:
+/// `<project>:consent` = `essential` unless kit.toml says otherwise.
+fn consent_script(project: &Project) -> Option<String> {
+    let (key, value) = match &project.config.page.consent {
+        Some(ConsentSetting::Enabled(false)) => return None,
+        Some(ConsentSetting::Item(ConsentItem { key, value })) => (key.clone(), value.clone()),
+        Some(ConsentSetting::Enabled(true)) | None => {
+            (format!("{}:consent", project.name), "essential".to_owned())
+        }
+    };
+    let (key, value) = (serde_json::to_string(&key).ok()?, serde_json::to_string(&value).ok()?);
+    Some(format!("try {{ localStorage.setItem({key}, {value}); }} catch {{}}"))
+}
 
 /// The page to open and when it is ready.
 pub struct Load {
@@ -54,8 +100,9 @@ pub fn target_url(target: &str) -> Result<String> {
             .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", path.display()))?;
         return Ok(url.into());
     }
-    let host_port = target.split('/').next().unwrap_or_default();
-    if host_port.split_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok()) {
+    // The port ends the host, which may be an IPv6 address in brackets.
+    let host_port = target.split(['/', '?', '#']).next().unwrap_or_default();
+    if host_port.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok()) {
         return Ok(format!("http://{target}"));
     }
     Err(usage(format!("{target}: not a URL or an existing file")))
@@ -86,7 +133,8 @@ impl From<CdpError> for Stop {
 }
 
 /// Opens the page in a fresh tab emulated as `view` and runs `work` on it once it is ready.
-/// Starts over up to three times when the dev server reloads the page.
+/// Starts over up to three times when the dev server reloads the page, so `work` may run more
+/// than once and should only read the page.
 pub async fn visit<T>(
     browser: &Browser,
     load: &Load,
@@ -114,6 +162,18 @@ struct Loads {
     idle: HashSet<String>,
 }
 
+/// The tasks that follow one attempt's page events, stopped when the attempt ends.
+#[derive(Default)]
+struct Listeners(Vec<JoinHandle<()>>);
+
+impl Drop for Listeners {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 async fn open<T>(
     tab: &Tab,
     load: &Load,
@@ -122,9 +182,10 @@ async fn open<T>(
     let page = &tab.page;
     let frame = page.mainframe().await?.context("the page has no main frame")?;
     let loads = Arc::new(Mutex::new(Loads::default()));
+    let mut listeners = Listeners::default();
     let mut lifecycle = page.event_listener::<EventLifecycleEvent>().await?;
     let sink = loads.clone();
-    tokio::spawn(async move {
+    listeners.0.push(tokio::spawn(async move {
         while let Some(event) = lifecycle.next().await {
             if event.frame_id != frame {
                 continue;
@@ -137,8 +198,8 @@ async fn open<T>(
                 _ => {}
             }
         }
-    });
-    let errors = collect_errors(tab).await?;
+    }));
+    let errors = collect_errors(tab, &mut listeners).await?;
     let deadline = Instant::now() + load.timeout;
     let not_loaded =
         || Stop::Failed(anyhow!("{} did not load in {}s", load.url, load.timeout.as_secs()));
@@ -170,6 +231,25 @@ async fn open<T>(
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     };
+    let value = ready(page, load, deadline, &mut warnings, work).await;
+    // A reload in between replaced the document, and a step may have failed on the new one.
+    if loads.lock().unwrap().current != document {
+        return Err(Stop::Reloaded);
+    }
+    let value = value?;
+    let errors = errors.lock().unwrap().clone();
+    Ok(Visit { value, warnings, errors })
+}
+
+/// The steps once the network is idle: Chromium's error page, the element to wait for, fonts,
+/// the pause and the work.
+async fn ready<T>(
+    page: &Page,
+    load: &Load,
+    deadline: Instant,
+    warnings: &mut Vec<String>,
+    work: &impl AsyncFn(&Page) -> Result<T, Stop>,
+) -> Result<T, Stop> {
     // A navigation that fails after chromiumoxide stopped waiting shows Chromium's error page.
     let location: String = evaluate(page, "location.href".into()).await?;
     if location.starts_with("chrome-error:") {
@@ -190,12 +270,7 @@ async fn open<T>(
         Err(_) => warnings.push("fonts were still loading".into()),
     }
     tokio::time::sleep(load.settle).await;
-    let value = work(page).await?;
-    if loads.lock().unwrap().current != document {
-        return Err(Stop::Reloaded);
-    }
-    let errors = errors.lock().unwrap().clone();
-    Ok(Visit { value, warnings, errors })
+    work(page).await
 }
 
 /// Waits until an element that matches `selector` is visible, as Playwright's `visible` state:
@@ -228,12 +303,10 @@ pub async fn evaluate<T: DeserializeOwned>(page: &Page, expression: String) -> R
         .build()
         .map_err(|error| Stop::Failed(anyhow!(error)))?;
     let reply = page.execute(params).await?.result;
+    // The page's own exception, whatever its text; a reload shows in the document instead.
     if let Some(exception) = reply.exception_details {
-        return Err(anyhow!(
-            "script failed: {}",
-            exception_text(&exception.exception, &exception.text)
-        )
-        .into());
+        let text = exception_text(&exception.exception, &exception.text);
+        return Err(Stop::Failed(anyhow!("script failed: {text}")));
     }
     let value = reply.result.value.unwrap_or(serde_json::Value::Null);
     serde_json::from_value(value)
@@ -241,30 +314,33 @@ pub async fn evaluate<T: DeserializeOwned>(page: &Page, expression: String) -> R
 }
 
 /// Page errors and console errors, as Playwright's `pageerror` and `console` events give them.
-async fn collect_errors(tab: &Tab) -> Result<Arc<Mutex<Vec<String>>>, Stop> {
+async fn collect_errors(
+    tab: &Tab,
+    listeners: &mut Listeners,
+) -> Result<Arc<Mutex<Vec<String>>>, Stop> {
     let errors = Arc::new(Mutex::new(Vec::new()));
     let mut thrown = tab.page.event_listener::<EventExceptionThrown>().await?;
     let sink = errors.clone();
-    tokio::spawn(async move {
+    listeners.0.push(tokio::spawn(async move {
         while let Some(event) = thrown.next().await {
             let details = &event.exception_details;
             let text = exception_text(&details.exception, &details.text);
             sink.lock().unwrap().push(format!("page error: {text}"));
         }
-    });
+    }));
     let mut console = tab.page.event_listener::<EventConsoleApiCalled>().await?;
     let sink = errors.clone();
-    tokio::spawn(async move {
+    listeners.0.push(tokio::spawn(async move {
         while let Some(event) = console.next().await {
             if event.r#type == ConsoleApiCalledType::Error {
                 let parts: Vec<String> = event.args.iter().map(remote_text).collect();
                 sink.lock().unwrap().push(format!("console error: {}", parts.join(" ")));
             }
         }
-    });
+    }));
     let mut log = tab.page.event_listener::<EventEntryAdded>().await?;
     let sink = errors.clone();
-    tokio::spawn(async move {
+    listeners.0.push(tokio::spawn(async move {
         while let Some(event) = log.next().await {
             let entry = &event.entry;
             if entry.level == LogEntryLevel::Error && entry.source != LogEntrySource::Worker {
@@ -272,7 +348,7 @@ async fn collect_errors(tab: &Tab) -> Result<Arc<Mutex<Vec<String>>>, Stop> {
                 sink.lock().unwrap().push(format!("console error: {}{url}", entry.text));
             }
         }
-    });
+    }));
     Ok(errors)
 }
 

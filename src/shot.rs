@@ -117,7 +117,7 @@ where
     capture_format(&text).map(Some).map_err(serde::de::Error::custom)
 }
 
-/// `[shot]` in kit.toml: defaults for every shot, consent and presets.
+/// `[shot]` in kit.toml: defaults for every shot and presets.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShotConfig {
@@ -132,8 +132,6 @@ pub struct ShotConfig {
     settle: Option<u64>,
     #[serde(default, deserialize_with = "capture_format_setting")]
     format: Option<Format>,
-    /// `false` turns consent off; a table sets the localStorage key and value.
-    consent: Option<ConsentSetting>,
     #[serde(default)]
     preset: HashMap<String, Preset>,
 }
@@ -153,20 +151,6 @@ pub struct Preset {
     settle: Option<u64>,
     #[serde(default, deserialize_with = "capture_format_setting")]
     format: Option<Format>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged, expecting = "true, false or a table with key and value")]
-enum ConsentSetting {
-    Enabled(bool),
-    Item(ConsentItem),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConsentItem {
-    key: String,
-    value: String,
 }
 
 /// Everything one run needs, resolved from the flags, the preset, `[shot]` and the defaults.
@@ -256,9 +240,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let load = Load {
         url,
         wait_for: args.wait_for,
-        settle: Duration::from_millis(args.settle.or(pick!(settle)).unwrap_or(400)),
+        settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        init_scripts: consent_script(ctx, shot).into_iter().collect(),
+        init_scripts: page::init_scripts(ctx.project.as_ref()),
     };
     Ok(Plan {
         load,
@@ -269,20 +253,6 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         slice: args.slice,
         paths,
     })
-}
-
-/// The script that records cookie consent before the page loads, so no banner covers it:
-/// `<project>:consent` = `essential` unless kit.toml says otherwise.
-fn consent_script(ctx: &Ctx, shot: &ShotConfig) -> Option<String> {
-    let (key, value) = match &shot.consent {
-        Some(ConsentSetting::Enabled(false)) => return None,
-        Some(ConsentSetting::Item(ConsentItem { key, value })) => (key.clone(), value.clone()),
-        Some(ConsentSetting::Enabled(true)) | None => {
-            (format!("{}:consent", ctx.project.as_ref()?.name), "essential".to_owned())
-        }
-    };
-    let (key, value) = (serde_json::to_string(&key).ok()?, serde_json::to_string(&value).ok()?);
-    Some(format!("try {{ localStorage.setItem({key}, {value}); }} catch {{}}"))
 }
 
 /// The format a file name in `--out` asks for; `None` when `--out` names a directory.
