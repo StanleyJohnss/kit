@@ -1,6 +1,8 @@
 //! `kit ssh run`: runs a local bash or Python script on a host over ssh, feeding it through
 //! stdin, saves the whole output to a file and prints its first and last lines. `--write`
 //! marks a run that changes the host, so a reader of the command line can tell it from a read.
+//! `kit ssh read`: reads a unit's journal, a container's log or a file on a host the same way,
+//! with a remote command kit builds and quotes itself.
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -26,6 +28,8 @@ const POLL: Duration = Duration::from_millis(50);
 pub enum Command {
     /// Run a bash or Python script on a host and save its output; reads unless --write.
     Run(RunArgs),
+    /// Print the last lines of a unit's journal, a docker container's log or a file on a host.
+    Read(ReadArgs),
 }
 
 #[derive(clap::Args)]
@@ -49,10 +53,113 @@ pub struct RunArgs {
     write: bool,
 }
 
+#[derive(clap::Args)]
+#[command(group = clap::ArgGroup::new("source").required(true).args(["unit", "container", "file"]))]
+pub struct ReadArgs {
+    /// The host: an alias from ~/.ssh/config, or USER@HOST.
+    alias: String,
+    /// Read this systemd unit's journal.
+    #[arg(long, value_name = "UNIT")]
+    unit: Option<String>,
+    /// The unit is the ssh user's own (journalctl --user).
+    #[arg(long, requires = "unit")]
+    user: bool,
+    /// Read this docker container's log, stdout and stderr.
+    #[arg(long, value_name = "NAME")]
+    container: Option<String>,
+    /// Read this file; a relative path or one starting with ~/ is in the home directory.
+    #[arg(long, value_name = "PATH")]
+    file: Option<String>,
+    /// Lines from this time: 15m, 2h, 1d ago, or YYYY-MM-DD[ HH:MM[:SS]] on the host's clock.
+    #[arg(long, value_name = "TIME", value_parser = parse_time, conflicts_with = "file")]
+    since: Option<Time>,
+    /// Lines before this time, in the same forms as --since.
+    #[arg(long, value_name = "TIME", value_parser = parse_time, conflicts_with = "file")]
+    until: Option<Time>,
+    /// Keep the lines that match this regular expression: extended for grep, PCRE for a journal.
+    #[arg(long, value_name = "REGEX")]
+    grep: Option<String>,
+    /// Match --grep regardless of case.
+    #[arg(short = 'i', long, requires = "grep")]
+    ignore_case: bool,
+    /// Keep the last N lines, after --grep; entries for a journal.
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    lines: u64,
+    /// Save the output to this file [default: ssh/ALIAS-TIME.log in kit's output directory].
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Seconds before kit stops ssh.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+}
+
+/// A `--since` or `--until` time: an amount and a unit of s, m, h or d ago, or a date with an
+/// optional time of day.
+#[derive(Clone)]
+enum Time {
+    Ago(u64, char),
+    At(String, Option<String>),
+}
+
+impl Time {
+    /// The form journalctl takes: `-15min`, `2026-10-29 14:00:00`.
+    fn journal(&self) -> String {
+        match self {
+            Time::Ago(amount, 'm') => format!("-{amount}min"),
+            Time::Ago(amount, unit) => format!("-{amount}{unit}"),
+            Time::At(date, time) => format!("{date} {}", time.as_deref().unwrap_or("00:00:00")),
+        }
+    }
+
+    /// The form docker takes: a Go duration without days, `2026-10-29T14:00:00`.
+    fn docker(&self) -> String {
+        match self {
+            Time::Ago(amount, 'd') => format!("{}h", amount.saturating_mul(24)),
+            Time::Ago(amount, unit) => format!("{amount}{unit}"),
+            Time::At(date, time) => format!("{date}T{}", time.as_deref().unwrap_or("00:00:00")),
+        }
+    }
+}
+
+fn parse_time(text: &str) -> Result<Time, String> {
+    let digits =
+        |text: &str, len: usize| text.len() == len && text.bytes().all(|b| b.is_ascii_digit());
+    if let Some(unit) = text.chars().last().filter(|unit| "smhd".contains(*unit))
+        && let Ok(amount) = text[..text.len() - 1].parse::<u64>()
+        && text.as_bytes()[0].is_ascii_digit()
+    {
+        return Ok(Time::Ago(amount, unit));
+    }
+    let (date, time) = match text.split_once([' ', 'T']) {
+        Some((date, time)) => (date, Some(time)),
+        None => (text, None),
+    };
+    let date_ok = matches!(date.split('-').collect::<Vec<_>>()[..],
+        [year, month, day] if digits(year, 4) && digits(month, 2) && digits(day, 2));
+    let time = match time.map(|time| time.split(':').collect::<Vec<_>>()) {
+        None => Some(None),
+        Some(parts) if parts.iter().all(|part| digits(part, 2)) => match parts.len() {
+            2 => Some(Some(format!("{}:00", parts.join(":")))),
+            3 => Some(Some(parts.join(":"))),
+            _ => None,
+        },
+        Some(_) => None,
+    };
+    match time {
+        Some(time) if date_ok => Ok(Time::At(date.to_string(), time)),
+        _ => Err("expected 15m, 2h, 1d, YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS]".to_string()),
+    }
+}
+
 #[derive(Serialize)]
 struct Outcome {
     host: String,
-    script: PathBuf,
+    /// The local script of `kit ssh run`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    script: Option<PathBuf>,
+    /// The commands `kit ssh read` ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
     interpreter: String,
     write: bool,
     /// The exit code of ssh: the script's, or 255 when ssh could not connect or log in.
@@ -69,6 +176,7 @@ struct Outcome {
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Run(args) => run_script(ctx, args),
+        Command::Read(args) => read(ctx, args),
     }
 }
 
@@ -94,12 +202,144 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     } else {
         script
     };
+    let out = args.out.clone();
+    let job = Job {
+        host: args.alias,
+        script: Some(args.script),
+        command: None,
+        interpreter,
+        input: script,
+        write: args.write,
+        timeout: args.timeout,
+        lines: args.lines,
+    };
+    execute(ctx, job, out.as_deref())
+}
+
+fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
+    if !host_name(&args.alias) {
+        return Err(usage(format!("{:?}: not a host", args.alias)));
+    }
+    let named = [("--unit", &args.unit), ("--container", &args.container), ("--file", &args.file)];
+    if let Some((flag, _)) = named.iter().find(|(_, value)| value.as_deref() == Some("")) {
+        return Err(usage(format!("{flag}: empty")));
+    }
+    let command = remote_command(&args);
+    let out = args.out.clone();
+    let job = Job {
+        host: args.alias,
+        script: None,
+        input: [b"{ ", command.as_bytes(), b"\n}\n"].concat(),
+        command: Some(command),
+        interpreter: "bash -s".to_string(),
+        write: false,
+        timeout: args.timeout,
+        // Room for a journal's boot lines and the errors the host prints besides the N lines.
+        lines: args.lines + 20,
+    };
+    execute(ctx, job, out.as_deref())
+}
+
+/// The bash commands that print the last lines: every value from the arguments is one quoted
+/// word, so the host's shell reads it back as it was given. A filter that matches nothing exits
+/// 0; an error, such as a missing file or container or a bad pattern, keeps its code.
+fn remote_command(args: &ReadArgs) -> String {
+    let lines = args.lines;
+    let grep = args.grep.as_deref().map(|pattern| {
+        let case = if args.ignore_case { " -i" } else { "" };
+        format!("{{ grep -E{case} -e {} ", quote(pattern))
+    });
+    // grep exits 1 when no line matched, 2 on an error.
+    let matched = "|| [ $? = 1 ]; }";
+    let times = |form: fn(&Time) -> String| {
+        let mut flags = String::new();
+        for (flag, time) in [("--since", &args.since), ("--until", &args.until)] {
+            if let Some(time) = time {
+                flags.push_str(&format!(" {flag}={}", quote(&form(time))));
+            }
+        }
+        flags
+    };
+    if let Some(unit) = &args.unit {
+        let user = if args.user { " --user" } else { "" };
+        let since = times(Time::journal);
+        let journal =
+            format!("journalctl --no-pager -o short-iso{user} --unit={}{since}", quote(unit));
+        let Some(pattern) = &args.grep else {
+            return format!("{journal} -n {lines}");
+        };
+        // journalctl 255 prints the entries of -n with -g newest first, so tail keeps the last
+        // ones. -g exits 1 both when nothing matched, saying `-- No entries --`, and on a bad
+        // pattern; only the output tells them apart.
+        let case = if args.ignore_case { "no" } else { "yes" };
+        return format!(
+            "set -o pipefail\n\
+             out=$({journal} --grep={} --case-sensitive={case} 2>&1 | tail -n {lines})\n\
+             status=$?\n\
+             [ -n \"$out\" ] && printf '%s\\n' \"$out\"\n\
+             last=${{out##*$'\\n'}}\n\
+             [ $status = 1 ] && [ \"$last\" = '-- No entries --' ] && status=0\n\
+             exit $status",
+            quote(pattern)
+        );
+    }
+    if let Some(container) = &args.container {
+        let container = quote(container);
+        let since = times(Time::docker);
+        let Some(grep) = grep else {
+            return format!("docker logs --timestamps --tail {lines}{since} -- {container} 2>&1");
+        };
+        // grep would filter out docker's own error for a missing container.
+        return format!(
+            "set -o pipefail\n\
+             docker inspect --type container --format . -- {container} >/dev/null || exit\n\
+             docker logs --timestamps{since} -- {container} 2>&1 | {grep}{matched} | tail -n {lines}"
+        );
+    }
+    let path = args.file.as_deref().unwrap_or_default();
+    // The local shell expands an unquoted ~ to the local home; a quoted one is the host's.
+    let path = match path.strip_prefix('~') {
+        Some("") => "\"$HOME\"".to_string(),
+        Some(rest) if rest.starts_with('/') => format!("\"$HOME\"{}", quote(rest)),
+        _ => quote(path),
+    };
+    match grep {
+        Some(grep) => {
+            format!("set -o pipefail\n{grep}-- {path} {matched} | tail -n {lines}")
+        }
+        None => format!("tail -n {lines} -- {path}"),
+    }
+}
+
+/// A word the host's shell reads back as `text`.
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// What kit runs on a host: the input it feeds to `interpreter` through stdin.
+struct Job {
+    host: String,
+    /// The local script of `kit ssh run`.
+    script: Option<PathBuf>,
+    /// The commands `kit ssh read` built.
+    command: Option<String>,
+    interpreter: String,
+    input: Vec<u8>,
+    write: bool,
+    timeout: u64,
+    lines: u64,
+}
+
+/// Runs the job over ssh, saves its output to `--out` or a new log, prints the output's first
+/// and last lines and a summary, and fails unless the job exited 0.
+fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
+    let what = if job.script.is_some() { "script" } else { "command" };
     let start = Instant::now();
     let deadline = start
-        .checked_add(Duration::from_secs(args.timeout))
-        .ok_or_else(|| usage(format!("--timeout {}: too long", args.timeout)))?;
+        .checked_add(Duration::from_secs(job.timeout))
+        .ok_or_else(|| usage(format!("--timeout {}: too long", job.timeout)))?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
-    let (path, file) = open_out(ctx, &args)?;
+    let (path, file) = open_out(ctx, &job, out)?;
     let errors = file.try_clone()?;
     // ssh runs in a group of its own, so kit catches the signals and stops ssh's group itself.
     let signals = process::Signals::catch();
@@ -107,7 +347,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     // process group lets kit stop ssh together with a ProxyCommand it started.
     let mut command = Process::new(ssh);
     command
-        .args(["-o", "BatchMode=yes", "-T", "--", &args.alias, &interpreter])
+        .args(["-o", "BatchMode=yes", "-T", "--", &job.host, &job.interpreter])
         .stdin(Stdio::piped())
         .stdout(file)
         .stderr(errors)
@@ -132,8 +372,9 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     let mut child = command.spawn().context("starting ssh")?;
     let mut stdin = child.stdin.take().context("ssh without stdin")?;
     // A script larger than the pipe would block until the host reads it.
+    let input = job.input;
     let writer = thread::spawn(move || {
-        let _ = stdin.write_all(&script);
+        let _ = stdin.write_all(&input);
     });
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -161,12 +402,13 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     }
     let _ = writer.join();
     let seconds = start.elapsed().as_secs_f64();
-    let (lines, shown) = read_capped(&path, args.lines)?;
+    let (lines, shown) = read_capped(&path, job.lines)?;
     let outcome = Outcome {
-        host: args.alias,
-        script: args.script,
-        interpreter,
-        write: args.write,
+        host: job.host,
+        script: job.script,
+        command: job.command,
+        interpreter: job.interpreter,
+        write: job.write,
         exit: status.and_then(|status| status.code()),
         timed_out: status.is_none(),
         seconds,
@@ -183,7 +425,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         }
         let mode = if outcome.write { "write" } else { "read" };
         let ended = match (status, outcome.exit) {
-            (None, _) => format!("ssh stopped after {}s", args.timeout),
+            (None, _) => format!("ssh stopped after {}s", job.timeout),
             (_, Some(code)) => format!("exit {code} after {seconds:.1}s"),
             (Some(status), None) => format!("{} after {seconds:.1}s", signalled(status)),
         };
@@ -198,17 +440,17 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     match (status, outcome.exit) {
         (_, Some(0)) => Ok(()),
         (None, _) => bail!(
-            "{}: ssh stopped after {}s; the script may still be running on the host",
+            "{}: ssh stopped after {}s; the {what} may still be running on the host",
             outcome.host,
-            args.timeout
+            job.timeout
         ),
         (_, Some(255)) => {
             bail!(
-                "{}: ssh exited with 255: no connection or login, or the script's 255",
+                "{}: ssh exited with 255: no connection or login, or the {what}'s 255",
                 outcome.host
             )
         }
-        (_, Some(code)) => bail!("{}: the script exited with {code}", outcome.host),
+        (_, Some(code)) => bail!("{}: the {what} exited with {code}", outcome.host),
         (Some(status), None) => bail!("{}: ssh {}", outcome.host, signalled(status)),
     }
 }
@@ -257,12 +499,12 @@ fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
 
 /// The output file: `--out`, replaced if it exists and is not a symbolic link, or a new file
 /// named by the host and the local time in kit's output directory.
-fn open_out(ctx: &Ctx, args: &RunArgs) -> Result<(PathBuf, File)> {
-    if let Some(path) = &args.out {
+fn open_out(ctx: &Ctx, job: &Job, out: Option<&Path>) -> Result<(PathBuf, File)> {
+    if let Some(path) = out {
         if path.is_dir() {
             return Err(usage(format!("--out {}: a directory, not a file", path.display())));
         }
-        if img::same_file(path, &args.script) {
+        if job.script.as_ref().is_some_and(|script| img::same_file(path, script)) {
             return Err(usage(format!(
                 "--out {}: the output would replace the script",
                 path.display()
@@ -282,11 +524,11 @@ fn open_out(ctx: &Ctx, args: &RunArgs) -> Result<(PathBuf, File)> {
                 Some(libc::ELOOP) => usage(format!("--out {}: a symbolic link", path.display())),
                 _ => anyhow::Error::new(error).context(format!("writing {}", path.display())),
             })?;
-        return Ok((path.clone(), file));
+        return Ok((path.to_path_buf(), file));
     }
     let dir = default_out(ctx.project.as_ref(), "ssh")?;
-    let mode = if args.write { "-write" } else { "" };
-    new_log(&dir, &format!("{}-{}{mode}", words(&args.alias), stamp(false)))
+    let mode = if job.write { "-write" } else { "" };
+    new_log(&dir, &format!("{}-{}{mode}", words(&job.host), stamp(false)))
 }
 
 /// The number of lines in the file and the ones to print: all of them when there are at most

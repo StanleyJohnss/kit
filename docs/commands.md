@@ -1698,7 +1698,7 @@ run, kit writes nothing and exits 1. Right before each rename kit checks the siz
 more; a change found then stops the run, and kit lists the files it wrote before it. A write
 that lands between that last check and the rename is lost.
 
-## kit ssh run, kit deploy
+## kit ssh run, kit ssh read, kit deploy
 
 **`ssh run ALIAS SCRIPT [--write] [--out F] [--timeout 60] [--lines 80]`** runs a local script
 on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
@@ -1765,6 +1765,41 @@ passes no `--write` for a script that writes misleads them. Read-Only Inspection
 `kit ssh run`: on the owner's servers only Acme Server Operations does, once the owner has
 allowed server work in the session, and it excludes a script that prints database rows, logs,
 mail or other user data, which kit would keep in its log on box.
+
+**`ssh read ALIAS (--unit U [--user] | --container C | --file PATH) [--since T] [--until T]
+[--grep REGEX] [-i] [--lines 50] [--out F] [--timeout 60]`** prints the last lines of a
+systemd unit's journal, a docker container's log or a file on a host. kit builds the remote
+command and quotes every value itself, so a pattern or path with spaces and quotes needs no
+quoting of its own:
+
+- `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
+  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep` the
+  journal is filtered by `--grep=REGEX` (PCRE) and cut with `tail -n N`, since journalctl 255
+  prints `-n` with `-g` newest first. No entries, also for a unit that does not exist, print
+  `-- No entries --` and exit 0; a bad pattern exits 1.
+- `--container` runs `docker logs --timestamps --tail N [--since] [--until] -- C 2>&1`, stdout
+  and stderr together. With `--grep` kit checks the container exists, then keeps the last N
+  lines of `docker logs` through `grep -E`.
+- `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
+  path, or one starting with `~/`, is in the ssh user's home directory.
+- `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
+  (also with `T`) on the host's clock; any other form, and either with `--file`, exits 2.
+  `-i` matches `--grep` regardless of case. A filter that matches nothing exits 0; a missing
+  container or file exits 1 with the host's message.
+
+The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
+`--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
+before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
+`bash -s` reading kit's own command, which only reads, so auto mode can take `ssh read` for a
+read; what it reads stays in kit's log on box, so logs that hold user data on the owner's
+servers still need the owner's go-ahead.
+
+```
+$ kit ssh read web --unit nginx --since 2h --grep "upstream timed out" -i --lines 2
+2026-10-29T13:02:11+02:00 web nginx[811]: upstream timed out (110) while reading response
+2026-10-29T14:15:40+02:00 web nginx[811]: upstream timed out (110) while reading response
+web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log
+```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,

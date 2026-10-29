@@ -80,7 +80,7 @@ enum Command {
     /// Tasks in worktrees of their own: start one, land it after its PR merged.
     #[command(subcommand)]
     Task(task::Command),
-    /// Run a script on a host over ssh and save its output.
+    /// Run a script on a host over ssh, or read a journal, container log or file there.
     #[command(subcommand)]
     Ssh(ssh::Command),
     /// Site checks: every page's response, errors, sideways overflow and text.
