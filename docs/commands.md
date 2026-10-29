@@ -859,19 +859,48 @@ The formats:
 name, and box's worktree isolation refused `sed` with a computed value 76 times.
 
 - **`kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--count N]
-  [--regex]`** replaces the old text with the new; `--regex` reads the old text as a regular
-  expression.
-- **`kit replace DOC.md --section '## Heading' --new-file F`** replaces the section from the
-  heading to the next heading of the same or a higher level.
+  [--regex]`** replaces every match of the old text with the new, byte for byte, so files
+  that are not UTF-8 work too. `--regex` reads the old text as a regular expression (Rust
+  `regex` syntax; `(?m)` makes `^` and `$` match at lines), and the new text may then use
+  `$1` and `${name}`. An empty old text exits 2.
+- **`kit replace DOC.md --section '## Heading' (--new TEXT | --new-file F)`** replaces the
+  section from the heading line to the last line that is not blank before the next heading of
+  the same or a higher level, or the end of the file. The new text replaces the heading too,
+  so it starts with the heading, kept or renamed; its trailing blank lines are dropped and the
+  file keeps the blank lines it had before the next heading. Lines in fenced code blocks are
+  not headings; a fence closes only with a bare line of its own character, at least as long,
+  so a three-backtick example inside a four-backtick block stays inside it. `--section` takes
+  neither `--regex` nor `--count`.
 
-A PATH is a file, a folder (only its files under git) or a quoted glob that kit expands itself,
-since zsh fails on a glob without matches.
+A PATH is a file, a folder or a quoted glob that kit expands itself, since zsh fails on a glob
+without matches. A folder and a glob cover only regular files under git (`git ls-files`, so no
+build output, symlinks or submodules); a glob follows git's glob pathspec, where `*` stays
+within a folder and `**/` crosses folders. A folder name is taken literally, so `app/[id]`
+is that folder only. git runs in the folder, or for a glob in the folder before its first part
+with a wildcard, so a path into another repository or worktree uses that repository. Paths are
+relative to the current directory. A folder or glob without files under git, a missing file
+and a folder outside git exit 2. A file named twice is edited once.
 
-All or nothing: kit checks every file first. When the matches are not as many as expected
-(`--count N` for all files together; without it, at least one in each named file), it writes
-nothing, prints the count per file and exits 1. Otherwise it prints `path: N` per changed file
-and a total, and writes each file through a temporary file that keeps its permissions, like
-`kit img`.
+All or nothing: kit reads every file and applies the change in memory first. The matches must
+be as many as expected: `--count N` for all files together; without it, at least one in each
+named file and in all files together; with `--section`, one heading per file and at least one
+in each named file. Otherwise kit writes nothing, prints the count of each named file and each
+file with matches, and exits 1:
+
+```
+$ kit replace a.txt b.txt --old alpha --new ALPHA
+a.txt: 2
+b.txt: 0
+total: 2 in 1 file
+kit: nothing written: b.txt: no match
+```
+
+On success it prints `path: N` per changed file and a total. kit writes every changed file to a
+temporary file next to it that keeps its permissions, as `kit img` does, and renames them over
+the files only when all are written; a write that fails, such as a read-only folder or a full
+disk, removes the temporary files, writes nothing and exits 1, and so does a failure of the
+first rename. If a rename fails after others, kit lists the files it wrote before the error. `--json` prints the files with their counts, the
+total and whether kit wrote them.
 
 ## kit ssh run, kit deploy
 
