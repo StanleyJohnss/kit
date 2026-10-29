@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -251,6 +251,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);
+            // The visit's own deadline, which its work does not see.
+            let deadline = Instant::now() + load.timeout;
             let visit = page::visit(browser, &load, view, async |page| {
                 let mut report = match evaluate(page, script.clone()).await? {
                     Answer::Report(report) => report,
@@ -259,7 +261,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 let mut failed = Vec::new();
                 if let Some(dir) = &crops {
                     let stem = dir.join(format!("{stem}-{width}"));
-                    failed = take_crops(page, &mut report, view, &stem).await?;
+                    failed = take_crops(page, &mut report, view, &stem, deadline).await?;
                 }
                 Ok((report, failed))
             });
@@ -289,21 +291,24 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 }
 
 /// Saves a crop of each finding the text output shows, in the order of its lines, as
-/// `STEM-N.png`, keeps its path in the finding and returns a warning for each crop that failed.
-/// The crops an earlier run left for the stem go first, so none of them looks current.
+/// `STEM-N.png`, keeps its path in the finding and returns the warnings: crops of an earlier
+/// run it could not remove, and the first crop that failed, after which it takes no more, as
+/// a renderer that hangs would make each of them wait for the CDP request timeout.
 async fn take_crops(
     page: &Page,
     report: &mut Report,
     view: View,
     stem: &Path,
+    deadline: Instant,
 ) -> Result<Vec<String>, Stop> {
-    remove_crops(stem).map_err(Stop::Failed)?;
+    // The crops an earlier run left for the stem go first, so none of them looks current.
+    let mut warnings: Vec<String> =
+        remove_crops(stem).err().map(|error| format!("{error:#}")).into_iter().collect();
     let [page_width, page_height, left, top] = report.frame;
     let mut spots: Vec<(Option<Area>, &str, &mut Option<String>)> = Vec::new();
-    // What overflow-x on html and body cuts off may lie wholly past the edge.
-    let shown = |area: &Area| area.x < page_width && area.x + area.width > 0.0;
-    let first = report.culprits.iter_mut().find(|found| found.area.as_ref().is_some_and(shown));
-    if let Some(first) = first {
+    // probe.js gives an area only to the first culprit the page shows: what overflow-x on html
+    // and body cuts off may lie wholly past the edge.
+    if let Some(first) = report.culprits.iter_mut().find(|found| found.area.is_some()) {
         spots.push((first.area, &first.element, &mut first.crop));
     }
     let cuts = report.clipped.iter_mut().take(SHOWN);
@@ -318,11 +323,10 @@ async fn take_crops(
         let found = selected.elements.iter_mut().take(SHOWN);
         spots.extend(found.map(|found| (found.area, &*found.element, &mut found.crop)));
     }
-    let mut count = 0;
-    let mut failed = Vec::new();
     // A box that its containers hide wholly gets none, as one wholly outside the page.
-    let spots = spots.into_iter().filter_map(|(area, element, crop)| Some((area?, element, crop)));
+    let mut clips = Vec::new();
     for (area, element, crop) in spots {
+        let Some(area) = area else { continue };
         let x = span(area.x, area.width, area.focus, page_width, MOST[0]);
         let y = span(area.y, area.height, None, page_height, MOST[1]);
         let (Some((x, right)), Some((y, bottom))) = (x, y) else { continue };
@@ -331,20 +335,42 @@ async fn take_crops(
             && y >= top
             && right <= left + f64::from(view.width)
             && bottom <= top + f64::from(view.height);
-        count += 1;
-        let path = PathBuf::from(format!("{}-{count}.png", stem.display()));
-        // A crop that fails costs its picture, not the width's measurements.
-        let saved = match capture(page, clip, fits).await {
-            Ok(png) => fs::write(&path, png).with_context(|| format!("writing {}", path.display())),
-            Err(Stop::Failed(error)) => Err(error),
-            Err(reloaded) => return Err(reloaded),
+        clips.push((clip, fits, element, crop));
+    }
+    let total = clips.len();
+    for (index, (clip, fits, element, crop)) in clips.into_iter().enumerate() {
+        let path = PathBuf::from(format!("{}-{}.png", stem.display(), index + 1));
+        // A crop that fails costs the pictures, not the width's measurements.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let saved = match tokio::time::timeout(left, capture(page, clip, fits)).await {
+            Ok(Ok(png)) => save(&path, &png),
+            Ok(Err(Stop::Failed(error))) => Err(error),
+            Ok(Err(reloaded)) => return Err(reloaded),
+            Err(_) => Err(anyhow!("--timeout ran out")),
         };
         match saved {
             Ok(()) => *crop = Some(path.display().to_string()),
-            Err(error) => failed.push(format!("no crop of {element}: {error:#}")),
+            Err(error) => {
+                let missed = total - index;
+                warnings.push(format!(
+                    "no crop for {missed} of {total} findings at {}px, from {element} on: {error:#}",
+                    view.width
+                ));
+                break;
+            }
         }
     }
-    Ok(failed)
+    Ok(warnings)
+}
+
+/// Writes `png` to a temporary name and renames it to `path`, so that a write cut short leaves
+/// no picture that looks whole.
+fn save(path: &Path, png: &[u8]) -> Result<()> {
+    let part = path.with_extension("png.part");
+    let written = fs::write(&part, png).and_then(|()| fs::rename(&part, path));
+    written.with_context(|| format!("writing {}", path.display())).inspect_err(|_| {
+        let _ = fs::remove_file(&part);
+    })
 }
 
 /// Removes the files `STEM-N.png` in the stem's directory.

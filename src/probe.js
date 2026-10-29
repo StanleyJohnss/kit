@@ -450,20 +450,22 @@
   // The page's size and scroll, where --crops are taken. The body's own scroll size counts
   // what overflow-x on html and body cuts off, which no capture shows.
   const frame = [root.scrollWidth, root.scrollHeight, scrollX, scrollY];
-  // The areas of the first `crops` findings of a kind, and of the culprits up to the first one
-  // the page shows, the one the overflow line gets.
-  const place = (found, count, until = () => false) => {
-    for (const item of found) {
-      if (count > 0) {
-        item.area = item.spot();
-        count = item.area && until(item.area) ? 0 : count - 1;
-      }
+  // The areas of the first `crops` findings of a kind, and of the first culprit the page shows,
+  // which the overflow line gets: what overflow-x on html and body cuts off may lie wholly past
+  // the edge.
+  const place = (found, count) => {
+    found.forEach((item, index) => {
+      if (index < count) item.area = item.spot();
       delete item.spot;
-    }
+    });
   };
-  const inside = ({ x, width }) => x < frame[0] && x + width > 0;
-  place(culprits, crops ? culprits.length : 0, inside);
   for (const found of [clipped, ellipsis, wraps, orphans]) place(found, crops);
   for (const { elements } of selected) place(elements, crops);
+  let placed = !crops;
+  for (const item of culprits) {
+    const spot = placed ? null : item.spot();
+    delete item.spot;
+    if (spot && spot.x < frame[0] && spot.x + spot.width > 0) [item.area, placed] = [spot, true];
+  }
   return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected, frame };
 })
