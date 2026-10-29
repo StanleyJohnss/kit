@@ -558,27 +558,30 @@ $ kit render lockup.html --preset email --param name=AppDock
 ```
 
 - **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
-  string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for
-  `window.ready` (a promise, or a function kit calls with the parameters) and
-  `document.fonts.ready`, all within `--timeout`; a network still busy at the end leaves them
-  5 s each. A `window.ready` that rejects, for a headline longer than the card holds, fails
-  the command. kit captures the viewport
-  (`--width`, `--height`, `--dpr`) or the element `--selector` names, transparent where the
-  template paints no background. `--scheme light,dark` renders each scheme, the dark one as
-  `NAME-dark`.
+  string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for fonts,
+  `window.ready` (a promise, or a function kit calls with the parameters) and the fonts it
+  adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
+  or a short `--timeout` has used the time up. Fonts still loading are a warning. A
+  `window.ready` that rejects or does not settle, for a headline longer than the card holds,
+  fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
+  `--selector` names, transparent where the template paints no background. `--scheme
+  light,dark` renders each scheme once, the dark one as `NAME-dark`.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
-  XML; a `{{K}}` left without a value exits with 2. An `.svgz` template is read gunzipped. `--param dark:K=V` adds a dark version with that value.
-- `--param dark:K=V` also sets a value for the dark version of an HTML template only.
+  XML; values are not searched for placeholders again, and a `{{K}}` left without a value
+  exits with 2. An `.svgz` template is read gunzipped.
+- `--param dark:K=V` sets a value for the dark version only and adds that version to an SVG,
+  and to an HTML template without `--scheme`. A `--scheme` without `dark` exits with 2.
 - The size limit: `--max-kb N` warns on every file larger than N KB and exits with 1 after
   printing them; `--max-kb 0` turns a preset's limit off.
 - `--format png|jpeg[:Q]|webp`, or the extension of `--out`, picks the format. JPEG has no
   transparency, so transparent pixels go on white; PNG and kit's WebP, which is lossless, keep
   them.
-- Files go to `render/` in the output directory, named after the template. A `--out` with an
-  image extension is the file of a single image, and several images put their suffix (`-dark`)
-  before its extension; any other `--out` is a directory. An image too large for its format
-  exits with 2 before any file is written.
+- Files go to `render/` in the output directory, named after the template (`render` when its
+  name has no letters, digits or underscores). A `--out` with an image extension is the file of
+  a single image, and several images put their suffix (`-dark`) before its extension; any other
+  `--out` is a directory. An image too large for its format exits with 2 before any file is
+  written. A save that fails stops the command after the files already written are listed.
 
 Presets set defaults that the flags override:
 
@@ -596,8 +599,9 @@ Presets set defaults that the flags override:
   larger; `--format jpeg:86` gives a lossy file.
 - `icons` draws a square SVG, such as `favicon.svg`, to `favicon-16.png`, `favicon-32.png`,
   `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. It warns
-  about an SVG that is not square and about transparent pixels in the 180 px icon, which iOS
-  shows black.
+  once about an SVG that is not square and, unless JPEG puts them on white, about transparent
+  pixels in the 180 px icon, which iOS shows black. `--width`, `--height`, `--dpr`,
+  `--scheme`, `--selector` and `dark:` parameters exit with 2.
 
 Next, in separate PRs:
 
