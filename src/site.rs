@@ -251,8 +251,14 @@ fn pages(base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Url>> {
         if !response.status().is_success() {
             return Ok(None);
         }
-        let text = response.text().map_err(reqwest::Error::without_url);
-        Ok(Some(text.with_context(|| format!("reading {}", bare(url)))?))
+        let body = response.bytes().map_err(reqwest::Error::without_url);
+        let mut body = body.with_context(|| format!("reading {}", bare(url)))?.to_vec();
+        // A listed sitemap may be a gzip file, such as sitemap-1.xml.gz.
+        if body.starts_with(&[0x1f, 0x8b]) {
+            body = resvg::usvg::decompress_svgz(&body)
+                .map_err(|error| anyhow!("{}: {error}", bare(url)))?;
+        }
+        Ok(Some(String::from_utf8_lossy(&body).into_owned()))
     };
     for path in SITEMAPS {
         let sitemap = base.join(path)?;
@@ -288,8 +294,8 @@ fn pages(base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Url>> {
         }
         return Ok(urls);
     }
-    let (sitemap, base) = (bare(&base.join(SITEMAPS[0])?), bare(base));
-    eprintln!("kit: no sitemap at {sitemap}: checking {base} alone");
+    let sitemap = bare(&base.join(SITEMAPS[0])?);
+    eprintln!("kit: no sitemap at {sitemap}: checking {} alone", bare(base));
     Ok(vec![base.clone()])
 }
 

@@ -1063,8 +1063,8 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
 
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
-  with their production host replaced by TARGET's; a listed sitemap that is missing or is not
-  a sitemap stops the check with exit 1;
+  with their production host replaced by TARGET's; a gzipped sitemap is read unpacked, and a
+  listed sitemap that is missing or is not a sitemap stops the check with exit 1;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, cookie consent from `[page]`,
@@ -1113,12 +1113,12 @@ kit: problems on 4 of 22 pages
 The text checks read the visible text of the document: text inside `[role=img]` mockups,
 `[inert]` and `aria-hidden` boxes and hidden text are left out. Unlike `kit probe`, they do not
 enter shadow roots. A user name and password in TARGET reach the browser and stay out of the
-output. Each problem prints once per
-page, 20 at most, and a page without problems prints `no problems`. Warnings (a busy network,
-fonts still loading) print as `warning:` lines and leave the exit code alone. Problems on any
-page exit 1. `--json` prints an array with one object per page: `url`, `status`, `problems`
-and `warnings`; `status` is left out when the page did not load at its first width or the
-browser does not know it, as for `file://`. `--timeout` bounds the browser slot, each sitemap and each page load.
+output. Each problem prints once per page, 20 at most, and a page without problems prints
+`no problems`. Warnings (a busy network, fonts still loading) print as `warning:` lines and
+leave the exit code alone. Problems on any page exit 1. `--json` prints an array with one
+object per page: `url`, `status`, `problems` and `warnings`; `status` is left out when the page
+did not load at its first width or the browser does not know it, as for `file://`. `--timeout`
+bounds the browser slot, each sitemap and each page load.
 
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.

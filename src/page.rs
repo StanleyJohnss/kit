@@ -94,6 +94,16 @@ pub struct Load {
     pub init_scripts: Vec<String>,
 }
 
+impl Load {
+    /// The URL for messages: without a user name and password.
+    fn bare_url(&self) -> String {
+        let Ok(mut url) = url::Url::parse(&self.url) else { return self.url.clone() };
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.into()
+    }
+}
+
 /// What a visit gives: the work's value, warnings about the load and the page's errors.
 pub struct Visit<T> {
     pub value: T,
@@ -253,7 +263,7 @@ pub async fn open<T>(
     let shown_url = format!("{}{}", shown.url, shown.url_fragment.as_deref().unwrap_or_default());
     let same_document = same_document(&shown_url, &load.url);
     let not_loaded =
-        || Stop::Failed(anyhow!("{} did not load in {}s", load.url, load.timeout.as_secs()));
+        || Stop::Failed(anyhow!("{} did not load in {}s", load.bare_url(), load.timeout.as_secs()));
     if same_document {
         // chromiumoxide's goto, and any Page.navigate sent through it, waits for a load that a
         // fragment never brings, so the page moves itself, and the hashchange handlers run.
@@ -274,7 +284,7 @@ pub async fn open<T>(
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left, page.goto(load.url.as_str())).await {
             Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
-            Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.url))?,
+            Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.bare_url()))?,
         };
     }
     let mut warnings = Vec::new();
@@ -348,7 +358,7 @@ async fn ready<T>(
     // A navigation that fails after chromiumoxide stopped waiting shows Chromium's error page.
     let location: String = evaluate(page, "location.href".into()).await?;
     if location.starts_with("chrome-error:") {
-        return Err(Stop::Failed(anyhow!("{} did not load", load.url)));
+        return Err(Stop::Failed(anyhow!("{} did not load", load.bare_url())));
     }
     if let Some(selector) = &load.wait_for {
         // A page that never goes idle has used the timeout up; the element still gets 5 s.
