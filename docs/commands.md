@@ -332,16 +332,65 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
 
 ## kit render — assets from templates
 
-The scheme: an HTML or SVG template, a screenshot of an element after `fonts.ready` (or
-`window.ready`) or a rasterized SVG, then PNG, JPEG or WebP and a check of the size limit.
+`kit render TEMPLATE [--preset og|email|card|icons] [--param K=V]...` makes an image from an
+HTML or SVG template and prints one line per file: path, width×height, size, warnings and, at a
+pixel ratio other than 1, the `<img width height>` to show it at.
 
-Presets:
+```
+$ kit render design/og/og.html --preset og --param 'headline=Pricing for teams and enterprises' --param image=../../public/images/art/feathers-1600.webp
+…/kit/render/og.png 1200x630 231 KB
+$ kit render lockup.html --preset email --param name=AppDock
+…/kit/render/lockup.png 276x100 5 KB  <img width="138" height="50">
+…/kit/render/lockup-dark.png 276x100 4 KB  <img width="138" height="50">
+```
 
-- **OG 1200×630.** In folio it is a palette PNG up to 250 KB and an error when the title is
-  longer than four lines; in Sundial it is JPEG q90.
-- **Email images:** 2x PNG with light and dark versions, the dimensions for `<img>` printed.
-- **Cards:** WebP q86.
-- **Icons:** favicon.svg with a dark scheme, 16 and 32 px, apple-touch 180, 1024.
+- **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
+  string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for
+  `window.ready` (a promise, or a function kit calls with the parameters) and
+  `document.fonts.ready`, all within `--timeout`. A `window.ready` that rejects, for a
+  headline longer than the card holds, fails the command. kit captures the viewport
+  (`--width`, `--height`, `--dpr`) or the element `--selector` names, transparent where the
+  template paints no background. `--scheme light,dark` renders each scheme, the dark one as
+  `NAME-dark`.
+- **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
+  `{{K}}` in the source is replaced by the value of `--param K=V`, escaped for XML; a `{{K}}`
+  left without a value exits with 2. `--param dark:K=V` adds a dark version with that value.
+- `--param dark:K=V` also sets a value for the dark version of an HTML template only.
+- The size limit: `--max-kb N` warns on every file larger than N KB and exits with 1 after
+  printing them; `--max-kb 0` turns a preset's limit off.
+- `--format png|jpeg[:Q]|webp`, or the extension of `--out`, picks the format. JPEG and WebP
+  have no transparency here, so transparent pixels go on white, and kit's WebP is lossless.
+- Files go to `render/` in the output directory, named after the template. A `--out` with an
+  image extension is the file of a single image, and several images put their suffix (`-dark`)
+  before its extension; any other `--out` is a directory.
+
+Presets set defaults that the flags override:
+
+| Preset  | Viewport  | Ratio | Schemes     | Captures                 | Format | Limit  |
+|---------|-----------|-------|-------------|--------------------------|--------|--------|
+| none    | 1200×630  | 1     | light       | the viewport             | PNG    | none   |
+| `og`    | 1200×630  | 1     | light       | the viewport             | PNG    | 250 KB |
+| `email` | 600×600   | 2     | light, dark | the body's first element | PNG    | none   |
+| `card`  | 1080×1920 | 1     | light       | the body's first element | WebP   | none   |
+
+- `og` warns about a file that is not 1200×630. folio quantizes its cards to a 256-colour
+  palette and Sundial writes JPEG q90; kit writes full-colour PNG, and `--format jpeg:90`
+  gives Sundial's.
+- `card` writes lossless WebP where the projects' cards were WebP q86, so its files are
+  larger; `--format jpeg:86` gives a lossy file.
+- `icons` draws a square SVG, such as `favicon.svg`, to `favicon-16.png`, `favicon-32.png`,
+  `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. It warns
+  about an SVG that is not square and about transparent pixels in the 180 px icon, which iOS
+  shows black.
+
+Next, in separate PRs:
+
+- a palette PNG for `og`, so folio's art cards keep under 250 KB with room to spare;
+- lossy WebP at a quality, for `card`;
+- the dark icon set: the icons of an SVG's `prefers-color-scheme: dark` style, which resvg
+  does not apply;
+- several outputs from one template in one browser, such as folio's cards for every page and
+  post.
 
 Sources:
 
