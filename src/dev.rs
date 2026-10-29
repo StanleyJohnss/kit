@@ -95,17 +95,27 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     let name = args.name.as_deref().unwrap_or(DEFAULT);
     let key = key(&project.root, name)?;
     let (command, ready) = spec(project, name)?;
-    let deadline = Instant::now().checked_add(Duration::from_secs(args.timeout));
-    let deadline =
-        deadline.ok_or_else(|| usage(format!("--timeout {}: too long", args.timeout)))?;
-    // One start at a time per server, so two calls never start it twice.
+    deadline(args.timeout)?;
+    // One start at a time per server, so two calls never start it twice. The time spent waiting
+    // for another start does not count against --timeout.
     let _guard = lock(&key)?;
-    if let Some(record) = process::read(&key)? {
+    let deadline = deadline(args.timeout)?;
+    if let Some(mut record) = process::read(&key)? {
         if record.running() {
-            // A start cut off before the server answered leaves it running unchecked.
             if let Some(url) = &record.url {
                 let url = format!("{}{ready}", url.trim_end_matches('/'));
-                ready_or_stop(&key, &record, &url, deadline, args.timeout)?;
+                if record.ready {
+                    // A server that answered once stays up when it fails now: an agent may be
+                    // using it, and a compile error can fail its page for a while.
+                    if let Err(error) = until_ready(&record, &url, deadline, args.timeout) {
+                        eprintln!("{}", tail(&record.log));
+                        return Err(error);
+                    }
+                } else {
+                    // A start cut off before the server answered leaves it running unchecked.
+                    ready_or_stop(&key, &record, &url, deadline, args.timeout)?;
+                    mark_ready(&key, &mut record)?;
+                }
             }
             return report(ctx, name, &record, "already running", args.open);
         }
@@ -123,12 +133,25 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     // the server binds its port does not free the port for another worktree.
     let spawned =
         process::spawn(&key, &shell, &project.root, &log, Some(&url), Some(port_slot.file()));
-    let record = spawned?;
+    let mut record = spawned?;
     let begun = Instant::now();
     let ready = format!("http://localhost:{port}{ready}");
     ready_or_stop(&key, &record, &ready, deadline, args.timeout)?;
+    mark_ready(&key, &mut record)?;
     let seen = format!("ready after {:.1}s", begun.elapsed().as_secs_f64());
     report(ctx, name, &record, &seen, args.open)
+}
+
+/// The moment `timeout` seconds from now; exits with 2 when the clock cannot hold it.
+fn deadline(timeout: u64) -> Result<Instant> {
+    let deadline = Instant::now().checked_add(Duration::from_secs(timeout));
+    deadline.ok_or_else(|| usage(format!("--timeout {timeout}: too long")))
+}
+
+/// Records in the pidfile that the server has answered, so a later start never stops it.
+fn mark_ready(key: &str, record: &mut Record) -> Result<()> {
+    record.ready = true;
+    process::save(key, record)
 }
 
 /// Waits until `url` answers 200; prints the end of the log and stops the server when it exits

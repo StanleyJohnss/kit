@@ -32,6 +32,9 @@ pub struct Record {
     /// Where the process answers, for a server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Whether the server has answered at its URL, so kit knows it works.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ready: bool,
 }
 
 /// Starts `command` in `cwd` as the leader of a new process group, with stdin from /dev/null
@@ -84,6 +87,7 @@ pub fn spawn(
         cwd: cwd.to_owned(),
         log: log.to_owned(),
         url: url.map(str::to_owned),
+        ready: false,
     };
     if let Err(error) = save(name, &record) {
         // A process without a pidfile could not be stopped by name later.
@@ -209,7 +213,7 @@ fn pidfile(name: &str) -> Result<PathBuf> {
 }
 
 /// Writes the pidfile through a temporary file, so a reader never sees half of it.
-fn save(name: &str, record: &Record) -> Result<()> {
+pub fn save(name: &str, record: &Record) -> Result<()> {
     let path = pidfile(name)?;
     let dir = path.parent().context("a pidfile without a directory")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;

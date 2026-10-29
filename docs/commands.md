@@ -527,9 +527,12 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   compiled on its first request can take longer than `kit wait`'s 5 seconds. When the server
   exits first or the time runs out, kit prints the last 20 lines of the log, stops the group and
   exits with 1. A timeout too large for the clock exits with 2 before anything starts.
-- A second `start` of the same server in the same worktree waits the same way until the running
-  server answers, so a start that was cut off before it answered is never reported as ready, and
-  prints its URL.
+- Starts of the same server in the same worktree take turns under a flock, and `--timeout`
+  counts from the moment a start gets it. A second `start` waits the same way until the running
+  server answers and prints its URL, so a start that was cut off before it answered is never
+  reported as ready. When the server never answered, kit stops it as above. When it answered
+  once (the pidfile records `"ready": true`), kit prints the log and exits with 1 but leaves it
+  running, since an agent may be using it and a compile error can fail its page for a while.
 - `--open` puts the server in front of the owner through box's `show --port PORT`; where `show`
   is missing or fails, kit prints a warning and still exits with 0.
 
