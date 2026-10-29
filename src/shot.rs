@@ -104,8 +104,8 @@ pub struct Args {
     /// Take defaults from `[shot.preset.NAME]` in kit.toml.
     #[arg(long)]
     preset: Option<String>,
-    /// Run the steps of a TOML file (opens, waits, scripts, clicks, typing) in one tab per
-    /// width and scheme, and save the captures it names.
+    /// Run the steps of a TOML file (opens, waits, scripts, clicks, typing, checks) in one tab
+    /// per width and scheme, print its checks and save the captures it names.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at", "pages"])]
     steps: Option<PathBuf>,
     /// Seconds to wait for a browser slot, the page and network idle; --wait-for gets at least
@@ -244,14 +244,18 @@ struct Prepare {
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let plan = plan(ctx, args)?;
     let slot = slot::browser(plan.load.timeout)?;
+    if let Some(steps) = &plan.steps {
+        let (entries, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], {
+            async |browser| steps::run(browser, &plan, steps).await
+        })?;
+        drop(slot);
+        return steps::print(ctx.json, &entries, failure);
+    }
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
     let (files, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], async |browser| {
-        if let Some(steps) = &plan.steps {
-            return steps::run(browser, &plan, steps).await;
-        }
         let mut files = Vec::new();
         for (url, paths) in targets {
             let load = Load { url: url.clone(), ..plan.load.clone() };
@@ -348,8 +352,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let slice = args.slice.is_some() && views.len() == 1;
     let resolve = |url: &str| -> Result<_> {
         let steps = args.steps.as_deref().map(|path| steps::read(path, url, slice)).transpose()?;
+        // Steps that take no capture need no output directory.
         let (paths, pages) = if args.pages {
             (Vec::new(), page_files(ctx, url, out, &views, several_schemes, format)?)
+        } else if steps.as_ref().is_some_and(|steps| !steps.shoots) {
+            (Vec::new(), Vec::new())
         } else {
             (output_paths(ctx, out, url, &views, several_schemes, format)?, Vec::new())
         };
