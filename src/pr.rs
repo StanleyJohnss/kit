@@ -217,8 +217,20 @@ fn path(number: u64) -> String {
     format!("repos/{{owner}}/{{repo}}/pulls/{number}")
 }
 
+/// PR `number`; exit 2 when it is an issue, as `kit issue` exits 2 on a PR.
 fn read(repo: &Repo, number: u64) -> Result<Pull> {
-    serde_json::from_value(repo.get(&path(number))?).context("reading the pull request")
+    let value = match repo.get(&path(number)) {
+        Ok(value) => value,
+        Err(error) if error.to_string().contains(": 404 ") => {
+            let issue = repo.get(&format!("repos/{{owner}}/{{repo}}/issues/{number}"));
+            if issue.is_ok_and(|issue| issue["pull_request"].is_null()) {
+                return Err(usage(format!("#{number} is an issue; use kit issue")));
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    serde_json::from_value(value).context("reading the pull request")
 }
 
 /// Sends a change to a PR with the content_version it was read at, so a concurrent edit fails

@@ -897,7 +897,8 @@ line with its author, time and URL, as `kit issue show --comments` does; `--json
 
 **`kit pr comment N --file F`** adds a comment with the file's text and prints `#N commented
 URL`. Agents read and posted PR comments through `issues/N/comments` ~100 times on the Mac and
-~480 on box; `kit issue comment` refuses a PR number.
+~480 on box; `kit issue comment` refuses a PR number. Every `kit pr` command given an issue
+number exits 2.
 
 **`kit pr merge N --head FULLSHA [--update] [--wait] [--timeout 120]`**
 
@@ -977,9 +978,8 @@ deleted runtime/kit-pr/
 General cleanup stays with `box-hygiene`.
 
 **`kit issue`** lists, shows, edits, opens and files issues; agents wrote `issue_edit.py` 53
-times. Each
-write prints one line: the number, what it did, the URL and, for `edit`, what changed or, for
-`close --comment`, the comment's URL. With `--json` it prints the same as an object whose
+times. Each write prints one line: the number, what it did, the URL and, for `edit`, what
+changed or, for `close --comment`, the comment's URL. With `--json` it prints the same as an object whose
 `detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
 the issue endpoints too, and kit would otherwise close or rewrite the PR.
 
