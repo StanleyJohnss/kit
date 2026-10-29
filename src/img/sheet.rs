@@ -87,8 +87,7 @@ pub fn draw_sheet(ctx: &Ctx, args: SheetArgs) -> Result<FileResult> {
         .collect();
     let layout = Layout::new(&sizes, args.cols.unwrap_or(4));
     check_size(layout.width, layout.height, format)?;
-    let file = draw(inputs, &labels, &sizes, &layout, args.dark, &path, format)?;
-    finish(ctx, (vec![file], None))
+    draw(inputs, &labels, &sizes, &layout, args.dark, &path, format)
 }
 
 /// Where a sheet puts its images.
