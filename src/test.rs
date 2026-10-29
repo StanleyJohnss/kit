@@ -149,12 +149,46 @@ struct StageResult {
     note: Option<String>,
 }
 
-/// What `--rerun-failed` reads: the last run in a worktree.
+/// What `--rerun-failed` reads: a worktree's last run and the stages that failed or were
+/// skipped in its runs and have not passed since.
 #[derive(Serialize, Deserialize)]
 struct LastRun {
     root: PathBuf,
     run: PathBuf,
     failed: Vec<String>,
+}
+
+/// Records the stages this run failed or skipped, and keeps the earlier record of the stages
+/// it did not run. A lock makes parallel runs in one worktree add up, and a rename keeps a
+/// reader from seeing half a file.
+fn record(
+    state: &Path,
+    root: &Path,
+    run: &Path,
+    all: &[Stage],
+    results: &[StageResult],
+) -> io::Result<()> {
+    fs::create_dir_all(state.parent().unwrap_or(state))?;
+    let lock = File::options().create(true).append(true).open(state.with_extension("lock"))?;
+    lock.lock()?;
+    let earlier = fs::read_to_string(state)
+        .ok()
+        .and_then(|text| serde_json::from_str::<LastRun>(&text).ok())
+        .filter(|last| last.root == root)
+        .map_or_else(Vec::new, |last| last.failed);
+    let failed = all
+        .iter()
+        .map(|stage| &stage.name)
+        .filter(|&name| match results.iter().find(|result| result.name == *name) {
+            Some(result) => result.status != "ok",
+            None => earlier.contains(name),
+        })
+        .cloned()
+        .collect();
+    let last = LastRun { root: root.to_owned(), run: run.to_owned(), failed };
+    let temp = state.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temp, serde_json::to_string(&last)?)?;
+    fs::rename(&temp, state)
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -210,7 +244,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
         stages.retain(|stage| last.failed.contains(&stage.name));
         if stages.is_empty() {
-            return nothing(format!("no failed stages in {}", last.run.display()));
+            return nothing(format!("nothing to rerun after {}", last.run.display()));
         }
     }
 
@@ -247,9 +281,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         .filter(|result| result.status == "failed")
         .map(|result| result.name.clone())
         .collect();
-    let last = LastRun { root: root.clone(), run: dir.clone(), failed: failed.clone() };
-    fs::create_dir_all(state.parent().unwrap_or(&state))
-        .and_then(|()| fs::write(&state, serde_json::to_string(&last)?))
+    record(&state, root, &dir, all, &results)
         .with_context(|| format!("writing {}", state.display()))?;
     let count = |status| results.iter().filter(|result| result.status == status).count();
     let (ok, skipped) = (count("ok"), count("skipped"));
@@ -373,10 +405,11 @@ fn run_stage(stage: &Stage, root: &Path, log: &Path, timeout: Duration) -> Resul
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let _slots = match slot::test(stage.weight, timeout) {
         Ok(slots) => slots,
-        Err(error) => {
+        Err(error) if error.is::<slot::Busy>() => {
             let _ = writeln!(&file, "kit: {error:#}");
             return Ok(result("failed", 0.0, Some(format!("{error:#}"))));
         }
+        Err(error) => return Err(error),
     };
     let started = Instant::now();
     let signals = Signals::catch();
@@ -392,18 +425,33 @@ fn run_stage(stage: &Stage, root: &Path, log: &Path, timeout: Duration) -> Resul
         .context("starting sh")?;
     let pid = child.id() as libc::pid_t;
     let end = wait(pid, started + timeout)?;
+    let mut status = None;
     if !matches!(end, End::Exited) {
+        // The whole group gets SIGTERM and 5 s for its cleanup, not just the shell.
         // SAFETY: kill takes plain integers and touches no memory of ours.
         unsafe { libc::kill(-pid, libc::SIGTERM) };
         let grace = Instant::now() + Duration::from_secs(5);
-        while !exited(pid)? && Instant::now() < grace {
+        while Instant::now() < grace {
+            if status.is_none() && exited(pid)? {
+                // Reaped, the shell leaves its group, and no new process takes the group's id
+                // while the group has members, so -pid still names only the stage's processes.
+                status = Some(child.wait().context("waiting for the stage")?);
+            }
+            if status.is_some() && !group_alive(pid) {
+                break;
+            }
             thread::sleep(Duration::from_millis(50));
         }
     }
-    // The shell is not reaped yet, so its pid still names its group: end what it left behind.
-    // SAFETY: as above.
-    unsafe { libc::kill(-pid, libc::SIGKILL) };
-    let status = child.wait().context("waiting for the stage")?;
+    // Unless it is reaped above, the shell still names its group: end what it left behind.
+    if status.is_none() || group_alive(pid) {
+        // SAFETY: as above.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let status = match status {
+        Some(status) => status,
+        None => child.wait().context("waiting for the stage")?,
+    };
     let seconds = started.elapsed().as_secs_f64();
     let note = match (&end, status.code(), status.signal()) {
         (End::Signal(_), ..) => "interrupted".to_owned(),
@@ -458,6 +506,12 @@ fn exited(pid: libc::pid_t) -> Result<bool> {
     }
     // SAFETY: waitid filled in the pid of an exited child, or left it zero.
     Ok(unsafe { info.si_pid() } != 0)
+}
+
+/// Whether a process is left in the group `pgid`.
+fn group_alive(pgid: libc::pid_t) -> bool {
+    // SAFETY: kill with signal 0 only checks that the group exists.
+    unsafe { libc::kill(-pgid, 0) == 0 }
 }
 
 /// The signal kit got while a stage ran, or 0.

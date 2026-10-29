@@ -502,20 +502,24 @@ weight = 2
   unstaged changes, both names of a rename, and untracked files that git does not ignore. It
   runs the stages whose paths match one of them; without changes or matches it says so and
   exits 0.
-- `--all` runs every stage. `--rerun-failed` runs the stages that failed in the worktree's last
-  run, kept in `<state>/test/`. `--profile P` keeps the stages of profile P; a profile no stage
-  has exits 2.
+- `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
+  worktree's runs and have not passed since, kept in `<state>/test/`: each run records the
+  stages it ran and keeps the earlier record of the others. `--profile P` keeps the stages of
+  profile P; a profile no stage has exits 2.
 - A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
   kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
   with `kit: exit N after S s`. When the stage's shell exits, kit kills what it left running
   in its group.
 - A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
-  all at once, in the order the stages asked. There are `KIT_TEST_SLOTS` slots, by default half
-  the cores and at least 2; a heavier stage takes them all.
+  all at once. Waiters poll, so they get no fixed order, but one that waits for several slots
+  is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
+  the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
+  positive number exits 2.
 - `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
-  runs out of time gets SIGTERM, SIGKILL 5 s later, and fails. On Ctrl-C, SIGTERM or SIGHUP kit
-  ends the running stage's group the same way and exits with 128 + the signal.
+  runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
+  SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
+  exits with 128 + the signal.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
 

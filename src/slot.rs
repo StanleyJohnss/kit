@@ -1,12 +1,13 @@
 //! Machine-wide slots on flock for heavy work, so parallel agents on one machine take turns
 //! instead of all starting a browser or a test suite at once.
 
+use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::output::usage;
 use crate::project::state_dir;
@@ -15,6 +16,18 @@ use crate::project::state_dir;
 pub struct Slot {
     _locks: Vec<File>,
 }
+
+/// The slots stayed busy until the timeout: the one error a test stage reports as its failure.
+#[derive(Debug)]
+pub struct Busy(String);
+
+impl fmt::Display for Busy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
 
 /// One of the machine's browser slots: `KIT_BROWSER_SLOTS`, by default half the cores.
 pub fn browser(timeout: Duration) -> Result<Slot> {
@@ -66,7 +79,8 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
             }
         }
         if Instant::now() >= deadline {
-            bail!("{count} of {capacity} {kind} slots stayed busy for {}s", timeout.as_secs());
+            let busy = format!("{count} of {capacity} {kind} slots stayed busy");
+            return Err(Busy(format!("{busy} for {}s", timeout.as_secs())).into());
         }
         if !waiting {
             eprintln!("kit: waiting for {count} of {capacity} {kind} slots in {}", dir.display());
