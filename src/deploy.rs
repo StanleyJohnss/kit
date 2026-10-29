@@ -1136,7 +1136,7 @@ impl Remote<'_> {
         let keep = self.target.keep.to_string();
         let args = [id, mode, release, owner, &seconds, &wait, &keep, &self.target.after];
         let error = match self.call("start", &args, None, 2, Some(CALL)) {
-            Ok((Some(0), _, stdout)) if stdout.lines().any(|line| line == "started") => {
+            Ok((Some(0), _, stdout)) if stdout.lines().any(|line| line == "run started") => {
                 return Started::Yes;
             }
             Ok((Some(code), ..)) if code != 255 && code != 0 => {
@@ -1153,7 +1153,7 @@ impl Remote<'_> {
                 .and_then(|(code, _, stdout)| self.check("status", code).map(|()| stdout))
         };
         match asked {
-            Ok(stdout) if stdout.lines().any(|line| line == "none") => Started::No(error),
+            Ok(stdout) if stdout.lines().any(|line| line == "run none") => Started::No(error),
             Ok(_) => Started::Yes,
             Err(asking) => Started::Unknown(format!(
                 "{error:#}; kit cannot tell whether the switch to {release} started ({asking:#}): \
@@ -1217,8 +1217,8 @@ impl Remote<'_> {
             if lines.len() > run.lines.len() {
                 run.lines = lines;
             }
-            // `none`: the state is gone, which only another run removes.
-            run.gone |= stdout.lines().any(|line| line == "gone" || line == "none");
+            // `run none`: the state is gone, which only another run removes.
+            run.gone |= stdout.lines().any(|line| line == "run gone" || line == "run none");
         }
     }
 
@@ -1425,6 +1425,8 @@ mod tests {
     /// ran it.
     const SSH: &str = r#"#!/bin/sh
 while [ "$1" != -- ]; do shift; done
+# A login script on the host may print lines of its own.
+echo started; echo none; echo gone
 perl -e 'setpgrp(0, 0); exec @ARGV' sh -c "$3"
 code=$?
 case $3 in *"' kit start '"*)

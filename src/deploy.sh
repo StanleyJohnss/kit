@@ -245,7 +245,8 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
     live >"$name.previous"
     ;;
 start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detached from the
-    # connection: HUP ignored, as nohup does, stdin from /dev/null and output to ID.out.
+    # connection: HUP ignored, as nohup does, stdin from /dev/null and output to ID.out; then
+    # `run started`.
     if [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$4" ]; then
         echo "kit: $base/deploy.lock is not this deploy's" >&2
         exit 1
@@ -271,14 +272,15 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
     ) </dev/null >"$runs/$1.out" 2>&1 &
     echo "$!" >"$runs/$1.pid"
     : >>"$runs/$1.state"
-    echo started
+    echo "run started"
     ;;
 status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after SECONDS; then
-    # `gone` when the transaction ended without its last line. With that line, or gone, its
-    # output goes to stderr.
+    # `run gone` when the transaction ended without its last line, or `run none` without a
+    # state. With that line, or gone, its output goes to stderr. Answers have a prefix, since a
+    # login script on the host may print lines of its own.
     state=$runs/$1.state
     if [ ! -f "$state" ]; then
-        echo none
+        echo "run none"
         exit 0
     fi
     alive() {
@@ -297,7 +299,7 @@ status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after 
         echo "state $line"
         case $line in done\ *) finished=1 ;; esac
     done <"$state"
-    if [ -z "$finished" ] && [ -z "$running" ]; then echo gone; fi
+    if [ -z "$finished" ] && [ -z "$running" ]; then echo "run gone"; fi
     if [ -n "$finished" ] || [ -z "$running" ]; then cat "$runs/$1.out" >&2 2>/dev/null || :; fi
     ;;
 verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
