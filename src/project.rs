@@ -185,6 +185,14 @@ pub fn state_dir() -> Result<PathBuf> {
     }
 }
 
+/// Where kit keeps the downloads it reuses: `$XDG_CACHE_HOME/kit` or `~/.cache/kit`.
+pub fn cache_dir() -> Result<PathBuf> {
+    match env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute()) {
+        Some(dir) => Ok(dir.join("kit")),
+        None => Ok(home()?.join(".cache/kit")),
+    }
+}
+
 /// Why results go where they go without `--out`.
 #[derive(Clone, Copy, PartialEq)]
 pub enum OutBase {

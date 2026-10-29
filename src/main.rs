@@ -19,6 +19,7 @@ mod sessions;
 mod shot;
 mod site;
 mod slot;
+mod soundtrack;
 mod ssh;
 mod task;
 mod test;
