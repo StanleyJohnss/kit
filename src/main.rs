@@ -3,6 +3,7 @@ mod doctor;
 mod gallery;
 mod gitea;
 mod img;
+mod issue;
 mod output;
 mod page;
 mod pr;
@@ -54,6 +55,9 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
+    /// Gitea issues: show, comment, edit, close and open.
+    #[command(subcommand)]
+    Issue(issue::Command),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -72,6 +76,7 @@ fn main() -> ExitCode {
         Command::Gallery(args) => gallery::run(&ctx, args),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
+        Command::Issue(command) => issue::run(&ctx, command),
     });
     output::exit(result)
 }
