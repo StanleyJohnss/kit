@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +13,8 @@ use std::time::SystemTime;
 
 use anyhow::Result;
 use memchr::memmem::{self, Finder};
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -167,8 +169,8 @@ fn read(
 ) -> io::Result<()> {
     let file = File::open(&source.path)?;
     let mut reader: Box<dyn BufRead> = if source.path.extension().is_some_and(|ext| ext == "zst") {
-        let decoder = ruzstd::decoding::StreamingDecoder::new(file).map_err(io::Error::other)?;
-        Box::new(BufReader::with_capacity(1 << 20, decoder))
+        let zstd = Zstd { source: BufReader::new(file), decoder: FrameDecoder::new() };
+        Box::new(BufReader::with_capacity(1 << 20, zstd))
     } else {
         Box::new(BufReader::with_capacity(1 << 20, file))
     };
@@ -194,6 +196,48 @@ fn read(
         }
     }
     Ok(())
+}
+
+/// A zstd file decoded to its end. ruzstd's `StreamingDecoder` stops after the first frame,
+/// and a file may hold several (pzstd writes them, and so does appending); skippable frames
+/// are passed over.
+struct Zstd {
+    source: BufReader<File>,
+    decoder: FrameDecoder,
+}
+
+impl Zstd {
+    /// Starts the next frame; false at the end of the file.
+    fn next_frame(&mut self) -> io::Result<bool> {
+        while !self.source.fill_buf()?.is_empty() {
+            match self.decoder.init(&mut self.source) {
+                Ok(()) => return Ok(true),
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    io::copy(&mut (&mut self.source).take(length.into()), &mut io::sink())?;
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Read for Zstd {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
+                let blocks = BlockDecodingStrategy::UptoBlocks(1);
+                self.decoder.decode_blocks(&mut self.source, blocks).map_err(io::Error::other)?;
+            }
+            let read = self.decoder.read(buf)?;
+            if read > 0 || buf.is_empty() || !self.next_frame()? {
+                return Ok(read);
+            }
+        }
+    }
 }
 
 /// Lines Claude starts with a `type` that holds no conversation, such as `api-request-blob`,
@@ -287,7 +331,12 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
             (Role::Command, call, Some(&payload["name"]), self::arguments(&arguments, "cmd"))
         }
         Some("custom_tool_call") => {
-            (Role::Command, call, Some(&payload["name"]), self::text(&payload["input"]).to_owned())
+            let input = self::text(&payload["input"]);
+            let input = match payload["name"].as_str() {
+                Some("exec") => commands(input).unwrap_or_else(|| input.to_owned()),
+                _ => input.to_owned(),
+            };
+            (Role::Command, call, Some(&payload["name"]), input)
         }
         Some("function_call_output" | "custom_tool_call_output") => {
             (Role::Output, call, None, output(&payload["output"]))
@@ -316,6 +365,52 @@ fn arguments(input: &Value, command: &str) -> String {
     }
     let values = input.as_object().into_iter().flat_map(|map| map.values());
     values.filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
+}
+
+/// The shell commands of a Codex `exec` call, one per line. Its input is JavaScript that calls
+/// `tools.exec_command({cmd:"..."})`, so each `cmd` string literal is unescaped. None when the
+/// input holds no such literal.
+fn commands(input: &str) -> Option<String> {
+    let mut commands = Vec::new();
+    let mut rest = input;
+    while let Some(at) = rest.find("cmd") {
+        rest = &rest[at + 3..];
+        let Some(literal) = rest
+            .strip_prefix('"')
+            .unwrap_or(rest)
+            .trim_start()
+            .strip_prefix(':')
+            .and_then(|value| value.trim_start().strip_prefix('"'))
+        else {
+            continue;
+        };
+        let mut command = String::new();
+        // Past the closing quote, or nothing left when the literal is not closed.
+        rest = "";
+        let mut chars = literal.char_indices();
+        while let Some((at, c)) = chars.next() {
+            match c {
+                '"' => {
+                    rest = &literal[at + 1..];
+                    break;
+                }
+                '\\' => match chars.next().map(|(_, c)| c) {
+                    Some('n') => command.push('\n'),
+                    Some('t') => command.push('\t'),
+                    Some('r') => command.push('\r'),
+                    Some('u') => {
+                        let hex = chars.by_ref().take(4).map(|(_, c)| c).collect::<String>();
+                        command.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+                    }
+                    Some(c) => command.push(c),
+                    None => {}
+                },
+                c => command.push(c),
+            }
+        }
+        commands.push(command);
+    }
+    (!commands.is_empty()).then(|| commands.join("\n"))
 }
 
 /// A tool's output or a message: a string, or the text of its blocks.

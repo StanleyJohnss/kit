@@ -1,6 +1,7 @@
 //! `kit sessions`: searches the transcripts of Claude Code and Codex. It only reads them.
 
 use std::collections::HashSet;
+use std::env;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,6 +12,7 @@ use serde_json::json;
 
 use crate::Ctx;
 use crate::output::{print_json, usage};
+use crate::project::{absolute, home};
 use crate::transcripts::{self, Role};
 
 #[derive(clap::Subcommand)]
@@ -48,11 +50,20 @@ struct Match {
 }
 
 /// `project` is the global `--project`: a project's name, or a folder whose project kit finds.
+/// A folder is named by the rule transcripts are, from the project's root or else the folder.
 pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
-    let project = project.map(|value| match &ctx.project {
-        Some(found) if value.is_dir() => found.name.clone(),
-        _ => value.file_name().unwrap_or(value.as_os_str()).to_string_lossy().into_owned(),
-    });
+    let project = match project {
+        Some(value) if value.is_dir() => {
+            let root = match &ctx.project {
+                Some(found) => found.root.clone(),
+                None => absolute(&env::current_dir()?.join(value)),
+            };
+            let home = home()?.to_string_lossy().into_owned();
+            Some(transcripts::project(&root.to_string_lossy(), &home))
+        }
+        Some(value) => Some(value.to_string_lossy().into_owned()),
+        None => None,
+    };
     match command {
         Command::Grep(args) => grep(ctx, args, project),
     }

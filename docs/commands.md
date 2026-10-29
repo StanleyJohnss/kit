@@ -639,12 +639,15 @@ the transcript entries that hold PATTERN, newest first:
   `--json` prints `matches` (with the full session id and the file) and `rest`.
 - `--since` takes `14d`, `12h` or a UTC date (`2026-10-20`). Files modified earlier are not
   opened, and entries older than that are left out.
-- `--project` takes a project's name, or a folder whose project kit finds. A transcript's
-  project is the folder under `~/dev` of its working directory, else the last folder; a worktree
-  under `.claude/worktrees/` belongs to its repository.
+- `--project` takes a project's name, or a folder. A transcript's project is the folder under
+  `~/dev` of its working directory, else the last folder; a worktree under `.claude/worktrees/`
+  belongs to its repository. A folder is named by the same rule, from the root of the project
+  kit finds there, else from the folder itself.
 - `--in` limits the search to `prompts` (what the user or the launching agent typed),
   `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
-  another tool, such as Write's path and content) and `output` (what a call returned).
+  another tool, such as Write's path and content) and `output` (what a call returned). A Codex
+  `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
+  one per line.
 - An entry repeated in several files (a resumed or forked session) prints once: a call and its
   output by the call id, text by the line's id.
 
