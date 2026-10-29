@@ -14,7 +14,7 @@ use std::process::Command as Process;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use super::video::{program, run};
+use super::video::{Failed, program, run};
 use crate::output::{Fail, print_json, usage};
 use crate::{Ctx, tools};
 
@@ -57,7 +57,7 @@ struct Report {
     path: PathBuf,
     duration: f64,
     /// Beats per minute after the drop; None when under 5 s follow it or under 8 of the beats
-    /// in them have a hit (`Track::hit_beats`).
+    /// in them, half of fewer than 16, have a hit (`Track::hit_beats`).
     bpm: Option<f64>,
     /// Seconds in the file where the drop hits, a beat of the grid unless `offset` is over 0.
     drop: f64,
@@ -102,7 +102,7 @@ pub fn measure(ctx: &Ctx, args: Args) -> Result<()> {
                 entries.push(Entry::Measured(report));
             }
             Err(error) => {
-                if several {
+                if several && !ctx.json {
                     eprintln!("kit: {error:#}");
                 }
                 entries.push(Entry::Failed { path: path.clone(), error: format!("{error:#}") });
@@ -163,8 +163,8 @@ fn jumps(low: Option<f64>, mix: Option<f64>) -> String {
     }
 }
 
-/// The file as mono samples at `SR`. A file ffmpeg cannot decode, or one under 8 s, is a bad
-/// argument; ffmpeg failing to start is not.
+/// The file as mono samples at `SR`. A file ffmpeg exits with an error on, or one under 8 s, is
+/// a bad argument; ffmpeg failing to start or killed by a signal is not.
 fn decode(ffmpeg: &Path, path: &Path) -> Result<Vec<f32>> {
     let mut command = Process::new(ffmpeg);
     command
@@ -173,8 +173,11 @@ fn decode(ffmpeg: &Path, path: &Path) -> Result<Vec<f32>> {
     command.args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "-"]);
     let bytes = match run(&mut command, None) {
         Ok(output) => output.stdout,
-        Err(error) if error.downcast_ref::<std::io::Error>().is_some() => return Err(error),
-        Err(error) => return Err(usage(format!("{}: {error:#}", path.display()))),
+        Err(error) => {
+            let exited = error.downcast_ref::<Failed>().is_some_and(|f| f.status.code().is_some());
+            let error = format!("{}: {error:#}", path.display());
+            return Err(if exited { usage(error) } else { anyhow!(error) });
+        }
     };
     let samples: Vec<f32> =
         bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
@@ -345,10 +348,12 @@ impl Track {
 
     /// The strongest onset within 80 ms of `t`, else `t`.
     fn onset(&self, t: f64) -> f64 {
-        self.peaks_in(t - 0.08, t + 0.08)
-            .iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map_or(t, |peak| peak.0)
+        self.strongest(t - 0.08, t + 0.08).map_or(t, |peak| peak.0)
+    }
+
+    /// The highest onset peak between `from` and `to`: seconds, height.
+    fn strongest(&self, from: f64, to: f64) -> Option<(f64, f32)> {
+        self.peaks_in(from, to).iter().max_by(|a, b| a.1.total_cmp(&b.1)).copied()
     }
 
     fn peaks_in(&self, from: f64, to: f64) -> &[(f64, f32)] {
@@ -368,23 +373,28 @@ impl Track {
         let (phase, _) = self.phases(slam, searched, span, 0.001);
         let mut first = slam + phase;
         let mut beat = 60.0 / searched;
-        // A line counts when within 0.3 BPM of the searched tempo over 40 s, more over a
-        // shorter span, where the search is coarser: over 5 s it was 0.3 BPM off a 120 track.
-        let close =
-            |line: &Line| (60.0 / line.beat - searched).abs() <= 0.3 * (40.0 / span_long).max(1.0);
-        if let Some(line) = self.line(first, beat, span_long, 0.03, true).filter(close) {
+        // A line over `span` s counts when within 0.3 BPM of the searched tempo over 40 s or
+        // more, 0.3 × 40 / span over a shorter span, where the search is coarser: over 5 s it
+        // was 0.3 BPM off a 120 track.
+        let close = |line: Line, span: f64| {
+            let near = (60.0 / line.beat - searched).abs() <= 0.3 * (40.0 / span).max(1.0);
+            near.then_some(line)
+        };
+        let line = self.line(first, beat, span_long, 0.03, true);
+        if let Some(line) = line.and_then(|line| close(line, span_long)) {
             (first, beat) = (line.first, line.beat);
         }
-        // A tempo needs hits on several beats: a steady tone with one onset has none.
-        let hits = self.hit_beats(first, beat, span_long);
-        if hits < 8 {
+        // A tempo needs hits on several beats, 8 or half the beats of a short span: a steady
+        // tone with one onset has one.
+        let beats = (span_long / beat) as usize + 1;
+        if self.hit_beats(first, beat, beats) < beats.div_ceil(2).min(8) {
             return None;
         }
         // The same line over up to 120 s: a steady track gives its tempo to about 0.01 BPM. It
         // must count as the line above does, or the tempo differs from the grid of the drop and
         // the offset.
         let span_x = (self.duration - first - 1.0).min(120.0);
-        let tempo = self.line(first, beat, span_x, 0.03, true).filter(close);
+        let tempo = self.line(first, beat, span_x, 0.03, true).and_then(|line| close(line, span_x));
         let tempo = tempo.map_or(beat, |line| line.beat);
         let mut bpm = round(60.0 / tempo, 2);
         if (bpm - bpm.round()).abs() <= 0.03 {
@@ -434,16 +444,16 @@ impl Track {
             .map(|best| best.0)
     }
 
-    /// How many beats of `first + n × beat` over `span` seconds have an onset peak within 30 ms
-    /// at least a tenth as high as the highest in the span, and at least `HIT` high.
-    fn hit_beats(&self, first: f64, beat: f64, span: f64) -> usize {
-        let height = |peaks: &[(f64, f32)]| peaks.iter().map(|peak| peak.1).fold(0.0, f32::max);
-        let floor = (0.1 * height(self.peaks_in(first - 0.03, first + span + 0.03))).max(HIT);
-        let beats = (span / beat) as usize + 1;
-        (0..beats)
+    /// How many of `beats` beats from `first` have an onset peak within 30 ms at least a tenth
+    /// as high as the beats' 75th percentile, which a slam far above the drums does not move,
+    /// and at least `HIT` high.
+    fn hit_beats(&self, first: f64, beat: f64, beats: usize) -> usize {
+        let heights: Vec<f64> = (0..beats)
             .map(|n| first + n as f64 * beat)
-            .filter(|&g| height(self.peaks_in(g - 0.03, g + 0.03)) >= floor)
-            .count()
+            .map(|g| self.strongest(g - 0.03, g + 0.03).map_or(0.0, |peak| f64::from(peak.1)))
+            .collect();
+        let floor = (0.1 * percentile(&heights, 75.0)).max(f64::from(HIT));
+        heights.iter().filter(|&&height| height >= floor).count()
     }
 
     /// The best phase (seconds from `t0`, within half a beat) of a `bpm` grid and its mean
@@ -484,10 +494,7 @@ impl Track {
             let mut hits: Vec<(f64, f64, f64)> = (0..count)
                 .filter_map(|n| {
                     let g = a + n as f64 * b;
-                    let peak = self
-                        .peaks_in(g - tol, g + tol)
-                        .iter()
-                        .max_by(|x, y| x.1.total_cmp(&y.1))?;
+                    let peak = self.strongest(g - tol, g + tol)?;
                     Some((n as f64, peak.0, f64::from(peak.1)))
                 })
                 .collect();

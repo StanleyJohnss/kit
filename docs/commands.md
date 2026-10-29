@@ -1068,9 +1068,10 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   in the 2 s after, nearest the candidate, moved onto the strongest onset within 80 ms;
 - the tempo: the grid from 88 to 176 BPM, at its best phase, that collects the most onset
   strength over up to 40 s after the slam, then a least-squares line through the onset peaks
-  on its beats over 40 s and over up to 120 s, each kept when within 0.3 BPM of the grid, so
-  the tempo agrees with the grid of the drop and `offset`; a whole number when within 0.03 of
-  one. The octave is fixed, so a track felt at 75 reads 150. Trap's kicks on dotted beats make
+  on its beats over 40 s and over up to 120 s. Each line is kept when within 0.3 BPM of the
+  grid's tempo, or 0.3 × 40 / S over a span of S < 40 s (up to 3 BPM over 4 s), where the grid
+  is coarser, so the tempo agrees with the grid of the drop and `offset`; a whole number when
+  within 0.03 of one. The octave is fixed, so a track felt at 75 reads 150. Trap's kicks on dotted beats make
   the grid at 2/3 of the tempo nearly as strong as the real one, so of two tempos 3:2 apart the
   faster wins when it scores 75 % of the slower;
 - the drop is the grid's beat when the slam is within 45 ms of one, and `offset` is 0.
@@ -1078,12 +1079,15 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   and `offset` is the time to the drums' next beat;
 - `low` and `mix` are the power of the 2 s after the drop over the 2 s before;
 - `--near T` measures the candidate nearest T instead of the strongest one, or, with none
-  within 1 s of T, the low band's rise nearest T. A T past the end, a file ffmpeg cannot
-  decode, one under 8 s and a silent one exit with 2. With several files kit measures them
-  all, prints the error of each one that fails on stderr and exits with the worst code;
-- with under 5 s after the drop, or under 8 beats there with a hit (an onset peak within 30 ms
-  at least a tenth as high as the highest, and above the flicker of a steady tone), the line
-  says `no tempo`: a steady tone with one onset has one hit;
+  within 1 s of T, the low band's rise nearest T. A T past the end, a file ffmpeg exits with
+  an error on, one under 8 s and a silent one exit with 2; ffmpeg killed by a signal exits
+  with 1. With several files kit measures them all, prints the error of each one that fails
+  on stderr (in the array with `--json`) and exits with the worst code;
+- with under 5 s after the drop, or with hits on under 8 of the beats there (half of them when
+  there are fewer than 16), the line says `no tempo`. A hit is an onset peak within 30 ms of
+  the beat, at least a tenth as high as the beats' 75th percentile, so a slam far above the
+  drums does not raise it, and above the flicker of a steady tone: a steady tone with one onset
+  has one hit;
 - `--json` prints an array: `path`, `duration`, `bpm` (null for `no tempo`), `drop`, `offset`,
   `low_db`, `mix_db` (both null for a drop in the first 0.25 s, `at the start` in the line) and
   `others`, each `{ drop, low_db, mix_db }`. A file that fails is `{ path, error }`;
