@@ -1,0 +1,91 @@
+// kit site check's checks of the page as it is now, a function of the forbidden words. It
+// returns the response status (0 when the browser does not know it, as for file://) and one
+// line per problem. The text checks read visible text only: hidden and screen-reader text,
+// [role=img] mockups, [inert] and aria-hidden boxes are left out.
+(({ forbidden }) => {
+  const status = performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0;
+  const problems = [];
+
+  // An element as tag#id.class, with up to three classes, as kit probe names it.
+  const name = (element) => {
+    let text = element.localName;
+    if (element.id) text += `#${element.id}`;
+    for (const name of [...element.classList].slice(0, 3)) text += `.${name}`;
+    return text;
+  };
+  const line = (text) => text.replace(/\s+/g, ' ').trim();
+  // Up to 40 characters of text around `at`.
+  const around = (text, at) => {
+    const start = Math.max(0, at - 20);
+    const cut = text.slice(start, start + 40);
+    return (start > 0 ? '…' : '') + cut + (start + 40 < text.length ? '…' : '');
+  };
+  const quoted = (text) => JSON.stringify(text);
+  const silent = 'script, style, noscript, template, [role=img], [inert], [aria-hidden=true]';
+  const visible = (element) => {
+    if (element.closest(silent)) return false;
+    const box = element.getBoundingClientRect();
+    return (
+      box.width >= 2 &&
+      box.height >= 2 &&
+      element.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    );
+  };
+
+  // Dashes and forbidden words in the text nodes, each finding once.
+  const words = forbidden.map((word) => [
+    word,
+    new RegExp(`(?<![\\p{L}\\p{N}_])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'iu'),
+  ]);
+  const seen = new Set();
+  const add = (found) => {
+    if (!seen.has(found)) problems.push(found);
+    seen.add(found);
+  };
+  const walker = document.createTreeWalker(document.body ?? document.documentElement, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const element = node.parentElement;
+    const text = line(node.data);
+    if (!text || !element || !visible(element)) continue;
+    const dash = text.search(/[–—]/);
+    if (dash >= 0) add(`dash: ${name(element)} ${quoted(around(text, dash))}`);
+    for (const [word, pattern] of words) {
+      const match = pattern.exec(text);
+      if (match) add(`forbidden ${quoted(word)}: ${name(element)} ${quoted(around(text, match.index))}`);
+    }
+  }
+
+  // Identical blocks of text: the innermost paragraphs, headings and quotes of 40 characters
+  // or more that the page shows more than once.
+  const blocks = 'p, h1, h2, h3, h4, h5, h6, blockquote, figcaption, dd';
+  const counts = new Map();
+  for (const element of document.querySelectorAll(blocks)) {
+    if (element.querySelector(blocks) || !visible(element)) continue;
+    const text = line(element.innerText);
+    if (text.length < 40) continue;
+    const [first, count] = counts.get(text) ?? [element, 0];
+    counts.set(text, [first, count + 1]);
+  }
+  for (const [text, [element, count]] of counts) {
+    if (count > 1) problems.push(`duplicate: ${name(element)} ${quoted(around(text, 0))} ${count} times`);
+  }
+
+  // Header and menu links to an anchor on this page that no element has, shown or not.
+  const here = location.href.split('#')[0];
+  const links = 'header a[href], nav a[href], [role=banner] a[href], [role=navigation] a[href]';
+  const checked = new Set();
+  for (const link of document.querySelectorAll(links)) {
+    const [page, hash] = link.href.split('#');
+    if (page !== here || !hash || checked.has(hash) || link.closest('[role=img]')) continue;
+    checked.add(hash);
+    let id = hash;
+    try {
+      id = decodeURIComponent(hash);
+    } catch {}
+    if (id.toLowerCase() === 'top' || document.getElementById(id) || document.getElementsByName(id).length) {
+      continue;
+    }
+    problems.push(`anchor: ${name(link)} ${quoted(line(link.textContent))} -> #${hash}: no such element`);
+  }
+  return { status, problems };
+})
