@@ -52,7 +52,12 @@ pub struct RunArgs {
 #[derive(Serialize)]
 struct Outcome {
     host: String,
-    script: PathBuf,
+    /// The local script of `kit ssh run`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    script: Option<PathBuf>,
+    /// The commands `kit ssh read` ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
     interpreter: String,
     write: bool,
     /// The exit code of ssh: the script's, or 255 when ssh could not connect or log in.
@@ -94,12 +99,44 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     } else {
         script
     };
+    let out = args.out.clone();
+    let job = Job {
+        host: args.alias,
+        script: Some(args.script),
+        command: None,
+        interpreter,
+        input: script,
+        write: args.write,
+        timeout: args.timeout,
+        lines: args.lines,
+    };
+    execute(ctx, job, out.as_deref())
+}
+
+/// What kit runs on a host: the input it feeds to `interpreter` through stdin.
+struct Job {
+    host: String,
+    /// The local script of `kit ssh run`.
+    script: Option<PathBuf>,
+    /// The commands `kit ssh read` built.
+    command: Option<String>,
+    interpreter: String,
+    input: Vec<u8>,
+    write: bool,
+    timeout: u64,
+    lines: u64,
+}
+
+/// Runs the job over ssh, saves its output to `--out` or a new log, prints the output's first
+/// and last lines and a summary, and fails unless the job exited 0.
+fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
+    let what = if job.script.is_some() { "script" } else { "command" };
     let start = Instant::now();
     let deadline = start
-        .checked_add(Duration::from_secs(args.timeout))
-        .ok_or_else(|| usage(format!("--timeout {}: too long", args.timeout)))?;
+        .checked_add(Duration::from_secs(job.timeout))
+        .ok_or_else(|| usage(format!("--timeout {}: too long", job.timeout)))?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
-    let (path, file) = open_out(ctx, &args)?;
+    let (path, file) = open_out(ctx, &job, out)?;
     let errors = file.try_clone()?;
     // ssh runs in a group of its own, so kit catches the signals and stops ssh's group itself.
     let signals = process::Signals::catch();
@@ -107,7 +144,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     // process group lets kit stop ssh together with a ProxyCommand it started.
     let mut command = Process::new(ssh);
     command
-        .args(["-o", "BatchMode=yes", "-T", "--", &args.alias, &interpreter])
+        .args(["-o", "BatchMode=yes", "-T", "--", &job.host, &job.interpreter])
         .stdin(Stdio::piped())
         .stdout(file)
         .stderr(errors)
@@ -132,8 +169,9 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     let mut child = command.spawn().context("starting ssh")?;
     let mut stdin = child.stdin.take().context("ssh without stdin")?;
     // A script larger than the pipe would block until the host reads it.
+    let input = job.input;
     let writer = thread::spawn(move || {
-        let _ = stdin.write_all(&script);
+        let _ = stdin.write_all(&input);
     });
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -161,12 +199,13 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     }
     let _ = writer.join();
     let seconds = start.elapsed().as_secs_f64();
-    let (lines, shown) = read_capped(&path, args.lines)?;
+    let (lines, shown) = read_capped(&path, job.lines)?;
     let outcome = Outcome {
-        host: args.alias,
-        script: args.script,
-        interpreter,
-        write: args.write,
+        host: job.host,
+        script: job.script,
+        command: job.command,
+        interpreter: job.interpreter,
+        write: job.write,
         exit: status.and_then(|status| status.code()),
         timed_out: status.is_none(),
         seconds,
@@ -183,7 +222,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         }
         let mode = if outcome.write { "write" } else { "read" };
         let ended = match (status, outcome.exit) {
-            (None, _) => format!("ssh stopped after {}s", args.timeout),
+            (None, _) => format!("ssh stopped after {}s", job.timeout),
             (_, Some(code)) => format!("exit {code} after {seconds:.1}s"),
             (Some(status), None) => format!("{} after {seconds:.1}s", signalled(status)),
         };
@@ -198,17 +237,17 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     match (status, outcome.exit) {
         (_, Some(0)) => Ok(()),
         (None, _) => bail!(
-            "{}: ssh stopped after {}s; the script may still be running on the host",
+            "{}: ssh stopped after {}s; the {what} may still be running on the host",
             outcome.host,
-            args.timeout
+            job.timeout
         ),
         (_, Some(255)) => {
             bail!(
-                "{}: ssh exited with 255: no connection or login, or the script's 255",
+                "{}: ssh exited with 255: no connection or login, or the {what}'s 255",
                 outcome.host
             )
         }
-        (_, Some(code)) => bail!("{}: the script exited with {code}", outcome.host),
+        (_, Some(code)) => bail!("{}: the {what} exited with {code}", outcome.host),
         (Some(status), None) => bail!("{}: ssh {}", outcome.host, signalled(status)),
     }
 }
@@ -257,12 +296,12 @@ fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
 
 /// The output file: `--out`, replaced if it exists and is not a symbolic link, or a new file
 /// named by the host and the local time in kit's output directory.
-fn open_out(ctx: &Ctx, args: &RunArgs) -> Result<(PathBuf, File)> {
-    if let Some(path) = &args.out {
+fn open_out(ctx: &Ctx, job: &Job, out: Option<&Path>) -> Result<(PathBuf, File)> {
+    if let Some(path) = out {
         if path.is_dir() {
             return Err(usage(format!("--out {}: a directory, not a file", path.display())));
         }
-        if img::same_file(path, &args.script) {
+        if job.script.as_ref().is_some_and(|script| img::same_file(path, script)) {
             return Err(usage(format!(
                 "--out {}: the output would replace the script",
                 path.display()
@@ -282,11 +321,11 @@ fn open_out(ctx: &Ctx, args: &RunArgs) -> Result<(PathBuf, File)> {
                 Some(libc::ELOOP) => usage(format!("--out {}: a symbolic link", path.display())),
                 _ => anyhow::Error::new(error).context(format!("writing {}", path.display())),
             })?;
-        return Ok((path.clone(), file));
+        return Ok((path.to_path_buf(), file));
     }
     let dir = default_out(ctx.project.as_ref(), "ssh")?;
-    let mode = if args.write { "-write" } else { "" };
-    new_log(&dir, &format!("{}-{}{mode}", words(&args.alias), stamp(false)))
+    let mode = if job.write { "-write" } else { "" };
+    new_log(&dir, &format!("{}-{}{mode}", words(&job.host), stamp(false)))
 }
 
 /// The number of lines in the file and the ones to print: all of them when there are at most
