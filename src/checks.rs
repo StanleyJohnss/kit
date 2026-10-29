@@ -23,6 +23,9 @@ pub struct Run {
     /// `clean`, or `dirty` and a fingerprint of the changed and untracked files.
     pub tree: String,
     pub selection: Selection,
+    /// The stages `kit test --all` runs by the kit.toml of the run: those a merge needs passed.
+    #[serde(default)]
+    pub required: Vec<String>,
     pub stages: Vec<StageRun>,
 }
 
@@ -37,7 +40,7 @@ pub struct Selection {
 #[derive(Serialize, Deserialize)]
 pub struct StageRun {
     pub name: String,
-    /// ok, failed or skipped.
+    /// ok, failed, skipped, or `not run` when the run was cut short before the stage started.
     pub status: String,
     pub seconds: f64,
 }
@@ -97,35 +100,50 @@ pub fn load(root: &Path) -> Result<Vec<Run>> {
     Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
 }
 
-/// Whether a run on `sha` with a clean tree passed every stage it ran: what `kit pr merge`
-/// takes as proof.
-pub fn passed(runs: &[Run], sha: &str) -> bool {
-    runs.iter().any(|run| {
-        run.head == sha
-            && run.tree == CLEAN
-            && run.stages.iter().any(|stage| stage.status == "ok")
-            && run.stages.iter().all(|stage| stage.status != "failed")
-    })
-}
-
-/// The `## Checks` section for `sha`: the newest result of each stage that passed or failed in
-/// runs on it with a clean tree, and how many runs on it had a dirty tree.
-pub fn section(runs: &[Run], sha: &str) -> String {
-    let on_sha: Vec<&Run> = runs.iter().filter(|run| run.head == sha).collect();
-    let dirty = on_sha.iter().filter(|run| run.tree != CLEAN).count();
+/// The newest result of each stage that passed or failed in the runs on `sha` with a clean
+/// tree, in the order the stages first ran, and the stages those runs require that have none.
+fn newest<'a>(runs: &'a [Run], sha: &str) -> (Vec<(&'a StageRun, &'a Run)>, Vec<&'a str>) {
+    let clean = runs.iter().filter(|run| run.head == sha && run.tree == CLEAN);
     let mut newest: Vec<(&StageRun, &Run)> = Vec::new();
-    for run in on_sha.iter().filter(|run| run.tree == CLEAN) {
-        for stage in run.stages.iter().filter(|stage| stage.status != "skipped") {
+    let mut required: Vec<&str> = Vec::new();
+    for run in clean {
+        for name in &run.required {
+            if !required.contains(&name.as_str()) {
+                required.push(name);
+            }
+        }
+        for stage in run.stages.iter().filter(|stage| ["ok", "failed"].contains(&&*stage.status)) {
             match newest.iter_mut().find(|(seen, _)| seen.name == stage.name) {
                 Some(entry) => *entry = (stage, run),
                 None => newest.push((stage, run)),
             }
         }
     }
+    required.retain(|name| !newest.iter().any(|(stage, _)| stage.name == *name));
+    (newest, required)
+}
+
+/// Whether, in the runs on `sha` with a clean tree, every stage `kit test --all` runs has
+/// passed and no stage's newest result is a failure: what `kit pr merge` takes as proof. The
+/// stages may pass in several runs.
+pub fn passed(runs: &[Run], sha: &str) -> bool {
+    let (newest, missing) = newest(runs, sha);
+    let required =
+        runs.iter().any(|run| run.head == sha && run.tree == CLEAN && !run.required.is_empty());
+    required && missing.is_empty() && newest.iter().all(|(stage, _)| stage.status == "ok")
+}
+
+/// The `## Checks` section for `sha`: the newest result of each stage that passed or failed in
+/// runs on it with a clean tree, the stages `--all` runs that have none, and how many runs on
+/// it had a dirty tree.
+pub fn section(runs: &[Run], sha: &str) -> String {
+    let on_sha: Vec<&Run> = runs.iter().filter(|run| run.head == sha).collect();
+    let dirty = on_sha.iter().filter(|run| run.tree != CLEAN).count();
+    let (newest, missing) = newest(runs, sha);
     let mut text = String::from("## Checks\n\n");
     if on_sha.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha}.\n"));
-    } else if newest.is_empty() {
+    } else if newest.is_empty() && missing.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha} with a clean tree.\n"));
     } else {
         text.push_str(&format!("`kit test` on {sha}, clean tree:\n\n"));
@@ -133,6 +151,9 @@ pub fn section(runs: &[Run], sha: &str) -> String {
             let status = if stage.status == "ok" { "ok" } else { "FAILED" };
             let (name, seconds, when) = (&stage.name, stage.seconds, time(&run.time));
             text.push_str(&format!("- {name} {status} {seconds:.1}s, {when} on {}\n", run.machine));
+        }
+        for name in missing {
+            text.push_str(&format!("- {name} not run\n"));
         }
     }
     match dirty {
@@ -235,6 +256,7 @@ mod tests {
             head: head.into(),
             tree: tree.into(),
             selection: Selection { pick: "all".into(), profile: None, base: None },
+            required: stages.iter().map(|(name, _)| (*name).into()).collect(),
             stages: stages
                 .iter()
                 .map(|(name, status)| StageRun {
@@ -257,6 +279,27 @@ mod tests {
         assert!(!passed(&[run(A, CLEAN, &[])], A));
         // An earlier failure does not undo a later run that passed.
         assert!(passed(&[run(A, CLEAN, &[("test", "failed")]), run(A, CLEAN, &ok)], A));
+    }
+
+    #[test]
+    fn a_run_cut_short_proves_nothing_about_the_stages_it_did_not_start() {
+        assert!(!passed(&[run(A, CLEAN, &[("fmt", "ok"), ("test", "not run")])], A));
+    }
+
+    #[test]
+    fn merge_proof_needs_the_newest_result_of_every_required_stage_ok() {
+        let required = vec!["fmt".to_owned(), "test".to_owned()];
+        let subset = |stages| Run { required: required.clone(), ..run(A, CLEAN, stages) };
+        // A --changed or --profile run that left a required stage out.
+        assert!(!passed(&[subset(&[("fmt", "ok")])], A));
+        // Results add up across runs, and the newest of each stage counts.
+        let full = run(A, CLEAN, &[("fmt", "ok"), ("test", "failed")]);
+        assert!(passed(&[full, subset(&[("test", "ok")])], A));
+        let full = run(A, CLEAN, &[("fmt", "ok"), ("test", "ok")]);
+        assert!(!passed(&[full, subset(&[("test", "failed")])], A));
+        // The section shows what the rule sees.
+        let text = section(&[subset(&[("fmt", "ok")])], A);
+        assert!(text.contains("- fmt ok") && text.contains("- test not run"));
     }
 
     #[test]

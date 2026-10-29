@@ -356,16 +356,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             return nothing(format!("nothing to rerun after {}", last.run.display()));
         }
     }
-    // A picked stage brings the stages it needs. `all` is in run order, so backwards a stage
-    // comes before what it needs.
-    let mut picked: Vec<&str> = stages.iter().map(|stage| stage.name.as_str()).collect();
-    for stage in all.iter().rev() {
-        if picked.contains(&stage.name.as_str()) {
-            picked.extend(stage.needs.iter().map(String::as_str));
-        }
-    }
-    let stages: Vec<&Stage> =
-        all.iter().filter(|stage| picked.contains(&stage.name.as_str())).collect();
+    let stages = with_needs(all, &stages);
     // The commit and tree the stages start on, for the repository's record of runs.
     let before = if project.git { checks::state(root).ok() } else { None };
 
@@ -482,7 +473,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // The stages that ran before an error or a signal still count for --rerun-failed.
     let recorded = record(&state, root, &dir, all, &results);
     if let Some(before) = before {
-        remember(root, before, &args, &results);
+        remember(root, before, &args, all, &stages, &results);
     }
     if let Some(error) = error {
         return Err(error);
@@ -507,9 +498,29 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
+/// `chosen` and the stages they need, in run order. `all` is in run order, so backwards a
+/// stage comes before what it needs.
+fn with_needs<'a>(all: &'a [Stage], chosen: &[&'a Stage]) -> Vec<&'a Stage> {
+    let mut picked: Vec<&str> = chosen.iter().map(|stage| stage.name.as_str()).collect();
+    for stage in all.iter().rev() {
+        if picked.contains(&stage.name.as_str()) {
+            picked.extend(stage.needs.iter().map(String::as_str));
+        }
+    }
+    all.iter().filter(|stage| picked.contains(&stage.name.as_str())).collect()
+}
+
 /// Adds the run to the repository's record that `kit pr` reads; a failure is a warning. A tree
-/// that changed while the stages ran is not the one they saw, so it counts as dirty.
-fn remember(root: &Path, (head, tree): (String, String), args: &Args, results: &[StageResult]) {
+/// that changed while the stages ran is not the one they saw, so it counts as dirty. The
+/// picked stages that did not start are `not run`, and `required` names what `--all` runs.
+fn remember(
+    root: &Path,
+    (head, tree): (String, String),
+    args: &Args,
+    all: &[Stage],
+    picked: &[&Stage],
+    results: &[StageResult],
+) {
     if results.is_empty() {
         return;
     }
@@ -527,16 +538,23 @@ fn remember(root: &Path, (head, tree): (String, String), args: &Args, results: &
         profile: args.profile.clone(),
         base: args.base.clone(),
     };
-    let stages = results
+    let stages = picked
         .iter()
-        .map(|result| checks::StageRun {
-            name: result.name.clone(),
-            status: result.status.to_owned(),
-            seconds: result.seconds,
+        .map(|stage| match results.iter().find(|result| result.name == stage.name) {
+            Some(result) => (result.status, result.seconds),
+            None => ("not run", 0.0),
+        })
+        .zip(picked)
+        .map(|((status, seconds), stage)| checks::StageRun {
+            name: stage.name.clone(),
+            status: status.to_owned(),
+            seconds,
         })
         .collect();
+    let every: Vec<&Stage> = all.iter().filter(|stage| !stage.manual).collect();
+    let required = with_needs(all, &every).iter().map(|stage| stage.name.clone()).collect();
     let (time, machine) = (stamp(true), checks::machine());
-    let run = checks::Run { time, machine, head, tree, selection, stages };
+    let run = checks::Run { time, machine, head, tree, selection, required, stages };
     if let Err(error) = checks::append(root, &run) {
         let _ = writeln!(io::stderr(), "kit: {error:#}");
     }

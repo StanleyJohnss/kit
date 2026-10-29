@@ -1128,8 +1128,10 @@ is no CI, so the evidence of checks goes into the PR body: `--checks` builds it 
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
-newest result, with the seconds, the UTC time and the machine. Runs on the SHA with a dirty
-tree are counted in one line and nothing more; without any run the section says so. A
+newest result, with the seconds, the UTC time and the machine, and as `not run` each stage
+that `kit test --all` runs, by the kit.toml of those runs, without such a result. Runs on the
+SHA with a dirty tree are counted in one line and nothing more; without any run the section
+says so. A
 `## Checks` heading already in the body, outside a code fence, is replaced up to the next
 heading of level 1 or 2; the rest of the body stays byte for byte. Without one the section goes
 at the end, after a blank line.
@@ -1197,9 +1199,12 @@ number exits 2.
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   A head that moves while kit waits stops it;
-- prints `kit: warning: no kit test run on FULLSHA with a clean tree passed every stage it
-  ran` on stderr when no run `kit test` recorded on FULLSHA with a clean tree passed at least
-  one stage and failed none, before the head check, and merges anyway;
+- prints `kit: warning: kit test on FULLSHA with a clean tree has not passed every stage of
+  --all` on stderr, before the head check, and merges anyway, unless the runs `kit test`
+  recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
+  `--all` runs is `ok`, and no stage's newest result is a failure. A subset run
+  (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
+  section of the SHA shows the same newest results and `not run` stages;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
@@ -1714,9 +1719,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
   `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
-  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`) and per stage
-  `name`, `status` and `seconds`. A run cut short records the stages it ran. A failure to write
-  it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
+  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
+  stages `--all` runs by the kit.toml of the run, what `kit pr merge` checks) and per picked
+  stage `name`, `status` and `seconds`. A run cut short records the stages it ran, and those it
+  did not start as `not run`. A failure
+  to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
 
