@@ -114,15 +114,14 @@ pub fn capture_sheet(captures: Vec<Capture>, cols: usize, path: &Path) -> Result
         })
         .collect();
     let rows = captures.len().div_ceil(cols) as u32;
-    let column_widths =
-        |scale: f64| -> Vec<u32> {
-            (0..cols)
-                .map(|column| {
-                    let widest = css.iter().skip(column).step_by(cols).map(|&(width, _)| width);
-                    scale_side(widest.fold(1.0, f64::max), scale)
-                })
-                .collect()
-        };
+    let column_widths = |scale: f64| -> Vec<u32> {
+        (0..cols)
+            .map(|column| {
+                let widest = css.iter().skip(column).step_by(cols).map(|&(width, _)| width);
+                scale_side(widest.fold(1.0, f64::max), scale)
+            })
+            .collect()
+    };
     // The type and gaps shrink with the columns, so a scale that fits stays fitting.
     let total: f64 = column_widths(1.0).iter().map(|&width| f64::from(width)).sum();
     let mut scale = (f64::from(LOOK_SIDE) / total).min(1.0);
