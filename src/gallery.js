@@ -74,11 +74,13 @@
   // The fragment's elements, those in open shadow roots too.
   const elements = (root) => [...root.querySelectorAll('*')]
     .flatMap((box) => (box.shadowRoot ? [box, ...elements(box.shadowRoot)] : [box]));
-  // A fixed box has no offset parent, nor has a hidden one: these are the boxes that are or may
-  // become fixed boxes that show.
+  // A page's boxes: its elements but the body, so that a box a script puts into html counts.
+  const boxesOf = (doc) => elements(doc.documentElement).filter((box) => box !== doc.body);
+  // A fixed box has no offset parent, nor has a hidden one or one outside the body: these are
+  // the boxes that are or may become fixed boxes that show.
   const loose = (boxes) => boxes.filter((box) => box.offsetParent === null);
-  const fixedShown = (boxes, width) =>
-    boxes.some((box) => box.offsetParent === null && seen(box, width));
+  const fixedShown = (boxes, width) => boxes.some((box) => box.offsetParent === null
+    && seen(box, width) && getComputedStyle(box).position === 'fixed');
   const fit = (frame) => {
     const doc = frame.contentDocument;
     if (doc?.URL !== 'about:srcdoc' || !doc.body) return;
@@ -90,7 +92,7 @@
     const view = frame.contentWindow;
     const [x, y] = [view.scrollX, view.scrollY];
     // The lower edges of the content's boxes, fixed ones too.
-    const boxes = elements(doc.body);
+    const boxes = boxesOf(doc);
     const bottoms = () => boxes.map((box) => box.getBoundingClientRect().bottom);
     // In a frame of no height the page would get a vertical scrollbar and wrap narrower than it
     // shows, so it is measured without one, unless it always shows one or keeps room for it.
@@ -125,7 +127,7 @@
     const [doc, state] = [frame.contentDocument, fitted.get(frame)];
     if (doc?.URL !== 'about:srcdoc' || !doc.body || !state || state.screen) return;
     const page = doc.documentElement;
-    if (rescan && changed.delete(frame)) state.loose = loose(elements(doc.body));
+    if (rescan && changed.delete(frame)) state.loose = loose(boxesOf(doc));
     if (fixedShown(state.loose, page.clientWidth)) state.screen = true;
     else if (page.scrollHeight <= page.clientHeight + 1) return;
     else if (page.scrollHeight > state.most) state.screen = state.kept = true;
