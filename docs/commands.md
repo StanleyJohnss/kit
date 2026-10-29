@@ -20,7 +20,8 @@ come from the transcript study described there.
     stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
     table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `hide`
     is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
-    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
+    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check` and
+    `kit shot --pages`;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
   - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
@@ -53,6 +54,28 @@ script's.
 The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file, opened as
 `file://` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
 proxy).
+
+`kit shot --pages --base URL` takes no target: it shoots every page of `pages` in `[page]` of
+`kit.toml`, the list `kit site check` reads, on the site at URL, page after page in one
+browser, with the same flags and settings for each. The pages are paths joined to URL as in
+`kit site check`, and their files are named as a target with the page's URL would name them,
+all in one directory:
+
+```
+$ kit shot --pages --base localhost:4321 --out /tmp/main
+/tmp/main/index-1440.png 1440x900 11 KB
+/tmp/main/index-390.png 780x1800 19 KB
+/tmp/main/pricing-1440.png 1440x900 11 KB
+/tmp/main/pricing-390.png 780x1800 20 KB
+```
+
+The scenario: shoot main into one directory, change the code, shoot the branch into another
+and compare the two directories with `kit img diff`. It replaces acme-dashboard's
+`capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
+`https://` site, and `--out` is a directory. A `kit.toml` without `pages`, a path that does not
+join to the base and two pages that would write the same file, such as `/a/` and `/a.html`,
+exit with 2. A page that fails stops the run as a failing capture does, with the page's URL in
+the error.
 
 Flags, with what agents used in ~480 scratch scripts:
 
@@ -172,12 +195,8 @@ Errors are printed per screen.
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
 
-Next, with `kit img diff` of two folders: `--pages` shoots the page list of `kit.toml` (`pages`
-in the `[page]` table, shared with `kit site check`) against the base URL from `--base` (later
-from `kit dev`), at the widths and schemes of the settings, with today's file names, into one
-folder. The scenario: shoot on main, change, shoot on the branch, diff the two folders; with
-`--serve` kit starts and stops the server. It replaces acme-dashboard's `capture-app.sh` (98
-runs), which stopped Studio with `pkill -f`, and `compare.mjs` (~230 runs).
+Next for `--pages`: with `--serve`, the base URL comes from the server `kit dev` starts, and kit
+stops it after the run; `capture-app.sh` stopped Studio with `pkill -f`.
 
 ## kit probe — layout measurements
 
