@@ -16,6 +16,7 @@ mod project;
 mod render;
 mod replace;
 mod sessions;
+mod shell;
 mod shot;
 mod site;
 mod slot;
@@ -96,7 +97,7 @@ enum Command {
     BrowserKeeper(browser::KeeperArgs),
     /// Replace text, a regular expression or a Markdown section in files, all or nothing.
     Replace(replace::Args),
-    /// Search the transcripts of Claude Code and Codex.
+    /// Search and count the transcripts of Claude Code and Codex.
     #[command(subcommand)]
     Sessions(sessions::Command),
 }
