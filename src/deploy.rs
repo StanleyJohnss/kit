@@ -869,7 +869,10 @@ fn transaction(
     // `after` runs on the host under `timeout`, or with no bound where the host lacks it.
     let ready_by = later(timeout + AFTER_GRACE + CALL);
     let ready = |run: &Run| run.ended() || run.value("ready").is_some();
-    let verdict = match remote.poll(id, &mut run, ready_by, 1, &ready, &show) {
+    let polled = remote.poll(id, &mut run, ready_by, 1, &ready, &show);
+    // The host waits for the verdict from `ready`, which came no later than kit saw it.
+    let ready_seen = Instant::now();
+    let verdict = match polled {
         Polled::Reached if run.ended() => None,
         Polled::Reached => Some(match &target.health {
             None => "ok",
@@ -912,7 +915,7 @@ fn transaction(
             outcome.fail(format!("kit wrote no {word} after a second signal"));
         } else {
             // The write is a rename, so kit tries again while the host waits for it.
-            let until = later(timeout + remote.margin);
+            let until = ready_seen + timeout + remote.margin;
             loop {
                 match remote.verdict(id, word) {
                     Ok(()) => written = Some(word),
@@ -920,10 +923,7 @@ fn transaction(
                         unwritten = Some((word, format!("writing {word} failed: {error:#}")));
                     }
                     Err(_) => {
-                        let pause = Instant::now() + Duration::from_secs(1);
-                        while Instant::now() < pause && !remote.hurried() {
-                            thread::sleep(POLL);
-                        }
+                        remote.pause(2);
                         continue;
                     }
                 }
@@ -1065,6 +1065,15 @@ impl Remote<'_> {
     /// Whether a second signal came: kit then stops waiting on the host.
     fn hurried(&self) -> bool {
         self.stop_at(2).is_some()
+    }
+
+    /// Waits a second before kit tries a call again, or less once kit has caught `kill_at`
+    /// signals.
+    fn pause(&self, kill_at: u32) {
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until && self.stop_at(kill_at).is_none() {
+            thread::sleep(POLL);
+        }
     }
 
     /// Waits for `child`, which runs in a process group of its own, until it exits, `deadline`
@@ -1295,10 +1304,7 @@ impl Remote<'_> {
                 Ok(None) => continue,
                 Err(error) => {
                     failed = Some(format!("{error:#}"));
-                    let pause = Instant::now() + Duration::from_secs(1);
-                    while Instant::now() < pause && self.stop_at(kill_at).is_none() {
-                        thread::sleep(POLL);
-                    }
+                    self.pause(kill_at);
                     continue;
                 }
             };
