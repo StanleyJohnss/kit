@@ -1063,7 +1063,8 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
 
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
-  with their production host replaced by TARGET's;
+  with their production host replaced by TARGET's; a listed sitemap that is missing or is not
+  a sitemap stops the check with exit 1;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, cookie consent from `[page]`,
@@ -1090,26 +1091,34 @@ kit: problems on 4 of 22 pages
 - overflow at any of the three widths, the line of `kit probe` after the width;
 - `dash`: an em or en dash in visible text;
 - `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
-  case, such as `forbidden = ["бета", "демо", "макет"]`;
+  case, such as `forbidden = ["бета", "демо", "макет"]`; an empty word exits 2;
 - `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
   page shows more than once;
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
-  has, by `id` or `name` (`#top` is fine), as on a one-page site whose section was renamed;
+  has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
+  renamed;
 - `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at 1440, one line per rule:
   the first element, how many more there are, and what is wrong with the first. axe-core 4.13.0
   is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
-  sandboxed frames, where axe cannot run and would hold the audit up;
+  sandboxed frames, where axe cannot run and would hold the audit up. A page that is not HTML,
+  such as a feed, is not audited;
 - `axe failed`: the audit itself failed, such as when the page's own axe-core is running; the
   width's other checks stand;
-- `did not load`: the page did not open within `--timeout`; its other widths are skipped.
+- `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
+  error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
+  `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
+  `script failed: ...` when a check's script threw.
 
-The text checks read visible text, as `kit probe` does: text inside `[role=img]` mockups,
-`[inert]` and `aria-hidden` boxes and hidden text are left out. Each problem prints once per
+The text checks read the visible text of the document: text inside `[role=img]` mockups,
+`[inert]` and `aria-hidden` boxes and hidden text are left out. Unlike `kit probe`, they do not
+enter shadow roots. A user name and password in TARGET reach the browser and stay out of the
+output. Each problem prints once per
 page, 20 at most, and a page without problems prints `no problems`. Warnings (a busy network,
 fonts still loading) print as `warning:` lines and leave the exit code alone. Problems on any
 page exit 1. `--json` prints an array with one object per page: `url`, `status`, `problems`
-and `warnings`. `--timeout` bounds the browser slot, each sitemap and each page load.
+and `warnings`; `status` is left out when the page did not load at its first width or the
+browser does not know it, as for `file://`. `--timeout` bounds the browser slot, each sitemap and each page load.
 
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
@@ -1129,13 +1138,15 @@ kit: problems on 3 of 5 pages
 - `http://HOST/` and the www twin (`www.HOST`, or HOST without `www.`, when its name resolves;
   `www.HOST` only when a made-up name under HOST does not, as under the wildcards of github.io
   and netlify.app) must reach URL's origin over https with 200, in at most 2 redirects, each
-  permanent; a 302, 303 or 307 is reported as `temporary redirect`;
+  permanent; a 302, 303 or 307 is reported as `temporary redirect`. Each name gets
+  `--timeout` to resolve, and a www twin left out under a wildcard gets a note on stderr;
 - `/robots.txt` must answer 200, name the sitemap in a `Sitemap:` line and not
   `Disallow: /` for `User-agent: *`. When the site is not indexable, a missing robots.txt and
   sitemap are fine;
 - the sitemaps robots.txt names, else the first of `/sitemap.xml` and `/sitemap-index.xml`
   that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
-  sitemaps are checked in its report;
+  sitemaps are checked in its report. Without a `Sitemap:` line, a usual path that does not
+  load at all is reported with its error;
 - every page, from `[page] pages`, else the sitemap, else URL alone, must answer 200 without a
   redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
   may say `noindex` or `none`; with `indexable = false` one of them must. Its
