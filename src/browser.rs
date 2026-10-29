@@ -151,12 +151,14 @@ pub struct Browser {
     using: File,
 }
 
-/// Connects to the shared Chromium, starting it if none runs, runs `work` with it and
-/// disposes the browser contexts `work` opened. Ctrl-C, SIGTERM and SIGHUP dispose them too,
-/// and kit then exits with 128 + the signal; Chromium stays for the next call.
+/// Connects to the shared Chromium with `switches` on top of Playwright's, starting it if none
+/// runs, runs `work` with it and disposes the browser contexts `work` opened. Ctrl-C, SIGTERM
+/// and SIGHUP dispose them too, and kit then exits with 128 + the signal; Chromium stays for
+/// the next call.
 pub fn run<T>(
     executable: &Path,
     timeout: Duration,
+    switches: &[&str],
     work: impl AsyncFnOnce(&Browser) -> T,
 ) -> Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -164,7 +166,7 @@ pub fn run<T>(
         let mut signals = Signals::catch();
         // An interrupted connection is dropped with this statement. A Chromium it started runs
         // on under its keeper.
-        let connect = Browser::connect(executable, timeout);
+        let connect = Browser::connect(executable, timeout, switches);
         let browser = match select(pin!(connect), pin!(signals.next())).await {
             Either::Left((browser, _)) => browser?,
             Either::Right((code, _)) => interrupted(code),
@@ -189,11 +191,11 @@ fn interrupted(code: i32) -> ! {
 }
 
 impl Browser {
-    /// Connects to the Chromium for `executable` and the proxy from the environment, starting
-    /// it when none runs or the recorded one does not answer.
-    async fn connect(executable: &Path, timeout: Duration) -> Result<Browser> {
+    /// Connects to the Chromium for `executable`, `switches` and the proxy from the
+    /// environment, starting it when none runs or the recorded one does not answer.
+    async fn connect(executable: &Path, timeout: Duration, switches: &[&str]) -> Result<Browser> {
         let idle = idle_limit()?;
-        let mut command = command(executable)?;
+        let mut command = command(executable, switches)?;
         let shared = Shared::new(&command)?;
         command.push(format!("--user-data-dir={}", shared.profile().display()));
         fs::create_dir_all(&shared.dir)
@@ -274,9 +276,10 @@ impl Browser {
     }
 }
 
-/// Chromium's command line without its profile: Playwright's switches, the proxy from the
-/// environment, and the switches chromiumoxide adds when it launches Chromium itself.
-fn command(executable: &Path) -> Result<Vec<String>> {
+/// Chromium's command line without its profile: Playwright's switches, the extra `switches`,
+/// the proxy from the environment, and the switches chromiumoxide adds when it launches
+/// Chromium itself.
+fn command(executable: &Path, switches: &[&str]) -> Result<Vec<String>> {
     let mut values: Vec<(&str, String)> =
         VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
     // Chromium ignores the proxy variables; it bypasses loopback by itself.
@@ -296,7 +299,7 @@ fn command(executable: &Path) -> Result<Vec<String>> {
         "mute-audio",
     ];
     let mut command = vec![executable.to_string_lossy().into_owned()];
-    command.extend(FLAGS.iter().map(|flag| format!("--{flag}")));
+    command.extend(FLAGS.iter().chain(switches).map(|flag| format!("--{flag}")));
     command.extend(values.iter().map(|(key, value)| format!("--{key}={value}")));
     command.extend(launch.iter().map(|flag| format!("--{flag}")));
     Ok(command)
@@ -430,7 +433,7 @@ impl Shared {
             "--".to_owned(),
         ];
         keeper.extend_from_slice(command);
-        let record = process::spawn(&self.name, &keeper, &self.dir, &log)?;
+        let record = process::spawn(&self.name, &keeper, &self.dir, &log, None, None)?;
         let deadline = Instant::now() + LAUNCH;
         loop {
             if let Some(url) = endpoint(&self.profile()) {

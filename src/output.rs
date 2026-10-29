@@ -70,17 +70,21 @@ pub fn print_files(json: bool, files: &[FileResult]) -> anyhow::Result<()> {
         return print_json(&files);
     }
     for file in files {
-        let mut line =
-            format!("{} {}x{} {}", file.path.display(), file.width, file.height, size(file.bytes));
-        if !file.warnings.is_empty() {
-            let warnings: Vec<String> =
-                file.warnings.iter().map(|warning| short(warning)).collect();
-            line.push_str("  ");
-            line.push_str(&warnings.join("; "));
-        }
-        println!("{line}");
+        println!("{}", file_line(file));
     }
     Ok(())
+}
+
+/// A file's line: path, width×height, size and warnings.
+pub fn file_line(file: &FileResult) -> String {
+    let mut line =
+        format!("{} {}x{} {}", file.path.display(), file.width, file.height, size(file.bytes));
+    if !file.warnings.is_empty() {
+        let warnings: Vec<String> = file.warnings.iter().map(|warning| short(warning)).collect();
+        line.push_str("  ");
+        line.push_str(&warnings.join("; "));
+    }
+    line
 }
 
 pub fn size(bytes: u64) -> String {

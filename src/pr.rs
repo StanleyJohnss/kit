@@ -89,6 +89,10 @@ struct Pull {
 struct Branch {
     #[serde(rename = "ref")]
     name: String,
+    /// The branch name, which stays when Gitea moves `ref` to `refs/pull/N/head` after the
+    /// branch is deleted.
+    #[serde(default, skip_serializing)]
+    label: Option<String>,
     sha: String,
     #[serde(skip_serializing)]
     repo: Option<RepoName>,
@@ -193,25 +197,52 @@ fn open(ctx: &Ctx, repo: &Repo, body_file: &Path, base: &str, title: Option<Stri
     Ok(())
 }
 
-/// The open PR from `branch` of this repository into `base`, looked for on every page.
+/// The open PR from `branch` of this repository into `base`.
 fn find_open(repo: &Repo, branch: &str, base: &str) -> Result<Option<Pull>> {
+    find(repo, "open", |pr| pr.head.name == branch && pr.base.name == base)
+}
+
+/// What `kit task land` needs of a PR.
+pub struct Landing {
+    pub number: u64,
+    pub merged: bool,
+    pub state: String,
+    pub base: String,
+    pub head_sha: String,
+}
+
+/// The open PR from `branch` of this repository, or else the most recently updated one in any
+/// state: an open PR means the branch's latest work has not merged, however old the merged one.
+pub fn latest(repo: &Repo, branch: &str) -> Result<Option<Landing>> {
+    let from = |pr: &Pull| pr.head.name == branch || pr.head.label.as_deref() == Some(branch);
+    let pr = match find(repo, "open", from)? {
+        Some(pr) => Some(pr),
+        None => find(repo, "all", from)?,
+    };
+    Ok(pr.map(|pr| Landing {
+        number: pr.number,
+        merged: pr.merged,
+        state: pr.state,
+        base: pr.base.name,
+        head_sha: pr.head.sha,
+    }))
+}
+
+/// The first PR in `state` from this repository that `matches`, the most recently updated
+/// first, looked for on every page.
+fn find(repo: &Repo, state: &str, matches: impl Fn(&Pull) -> bool) -> Result<Option<Pull>> {
     for page in 1.. {
-        let list =
-            repo.get(&format!("repos/{{owner}}/{{repo}}/pulls?state=open&limit=50&page={page}"))?;
+        let list = repo.get(&format!(
+            "repos/{{owner}}/{{repo}}/pulls?state={state}&sort=recentupdate&limit=50&page={page}"
+        ))?;
         let pulls: Vec<Pull> = serde_json::from_value(list).context("reading the pull requests")?;
         if pulls.is_empty() {
             break;
         }
-        let same = |pr: &Pull| {
-            pr.head.name == branch
-                && pr.base.name == base
-                && pr
-                    .head
-                    .repo
-                    .as_ref()
-                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
+        let here = |pr: &Pull| {
+            pr.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
         };
-        if let Some(pr) = pulls.into_iter().find(same) {
+        if let Some(pr) = pulls.into_iter().find(|pr| here(pr) && matches(pr)) {
             return Ok(Some(pr));
         }
     }
