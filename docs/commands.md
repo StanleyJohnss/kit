@@ -953,7 +953,8 @@ deleted runtime/kit-pr/
 
 General cleanup stays with `box-hygiene`.
 
-**`kit issue`** shows, edits, opens and files issues; agents wrote `issue_edit.py` 53 times. Each
+**`kit issue`** lists, shows, edits, opens and files issues; agents wrote `issue_edit.py` 53
+times. Each
 write prints one line: the number, what it did, the URL and, for `edit`, what changed or, for
 `close --comment`, the comment's URL. With `--json` it prints the same as an object whose
 `detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
@@ -961,6 +962,19 @@ the issue endpoints too, and kit would otherwise close or rewrite the PR.
 
 ```
 #14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
+```
+
+- `ls [--state open|closed|all] [--label L]` lists the issues on every page, newest first, one
+  line each: the number, the title, the labels in brackets, the last update in the server's
+  time zone and, when it is not open, the state. Pull requests are left out. Open is the
+  default. Gitea ignores a label it does not have and lists every issue, so kit looks the
+  label up first (ignoring case) and exits 2 without it. `--json` prints the list with
+  Gitea's field names. Agents ran `tea issues list` and `api issues?state` ~100 times.
+
+```
+$ kit issue ls --state all
+#40 Follow-ups from kit steps 2-8 and items 10-14: unbuilt Next items and review findings (#11-#39)  2026-10-29 20:19
+#30 kit issue file test, safe to ignore  2026-10-29 15:54 closed
 ```
 
 - `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
