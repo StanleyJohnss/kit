@@ -160,9 +160,18 @@ compares the two folders as `kit img diff DIR_A DIR_B` does, with the pictures a
 of the pages that differ in `OUT/diff/`. It prints that comparison's lines instead of the
 captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
 output directory. kit then stops the servers it started and removes the worktree (`git worktree
-remove --force`, then `git worktree prune`), also after an error, Ctrl-C, SIGTERM or SIGHUP; this
-worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in
-`worktrees/` of kit's state directory. `--compare` without `--pages` and `--serve`, outside git
+remove --force --force`, which also takes the lock an interrupted add leaves; when git cannot
+remove the folder, kit removes it and has git drop the entry; it also drops the entries of its
+earlier temporary worktrees whose folders are gone and whose kit no longer runs, and other
+worktrees' entries stay), also after an error, Ctrl-C, SIGTERM or SIGHUP. The bootstrap
+commands run in one process group of their own, so what they leave running in the background
+lives as long as the run: before it removes the worktree, and at once on a signal during the
+bootstrap, kit sends that group SIGTERM and what is left of it SIGKILL 5 s later. A signal
+between two commands starts no further one. The server's log and start lock in kit's state
+directory go with the worktree. When the server fails to start there, kit stops what it left
+running first; when that stop fails, they stay with it and kit says so. This worktree's files and checkout stay
+as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
+directory. `--compare` without `--pages` and `--serve`, outside git
 or with a REF that is not a commit exits with 2.
 
 ```
@@ -1144,8 +1153,11 @@ is no CI, so the evidence of checks goes into the PR body: `--checks` builds it 
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
-newest result, with the seconds, the UTC time and the machine. Runs on the SHA with a dirty
-tree are counted in one line and nothing more; without any run the section says so. A
+newest result, with the seconds, the UTC time and the machine, and each stage that
+`kit test --all` runs, by the kit.toml of those runs, without such a result, with the status
+it last had there (`skipped`, `interrupted`, or `not run`, also when no run lists it). Runs on the
+SHA with a dirty tree are counted in one line and nothing more; without any run the section
+says so. A
 `## Checks` heading already in the body, outside a code fence, is replaced up to the next
 heading of level 1 or 2; the rest of the body stays byte for byte. Without one the section goes
 at the end, after a blank line.
@@ -1213,9 +1225,12 @@ number exits 2.
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   A head that moves while kit waits stops it;
-- prints `kit: warning: no kit test run on FULLSHA with a clean tree passed every stage it
-  ran` on stderr when no run `kit test` recorded on FULLSHA with a clean tree passed at least
-  one stage and failed none, before the head check, and merges anyway;
+- prints `kit: warning: kit test on FULLSHA with a clean tree has not passed every stage of
+  --all` on stderr, before the head check, and merges anyway, unless the runs `kit test`
+  recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
+  `--all` runs is `ok`, and no stage's newest result is a failure. A subset run
+  (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
+  section of the SHA shows the same newest results and the required stages without one;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
@@ -1271,7 +1286,9 @@ recently updated one in any state, and
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
 - removes the task's worktree `.claude/worktrees/NAME` (a detached HEAD too), and no other,
-  only when its HEAD is in the PR's head, so the worktree of a later task with the same name
+  only when its HEAD, as git records it, is in the PR's head; one whose folder was deleted by
+  hand, which `git worktree list` shows as prunable, is the task's too and loses only git's
+  entry, so the worktree of a later task with the same name
   stays once it has commits of its own (one started from a base that fast-forwarded to the
   PR's head, with no commits yet, is removed); a PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
@@ -1672,7 +1689,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   slots the stage takes.
 - `timeout = S` replaces `--timeout` for the stage. `env` adds variables to its environment.
   `home = "temp"` gives it a new HOME under the system temporary directory, as box's `suite.sh`
-  does, removed after the stage; a kit killed with SIGKILL leaves it there. `{port}` in
+  does, removed after the stage, after kit gives back write permission to directories the
+  stage made read-only, as Go's module cache is; a kit killed with SIGKILL leaves it there. `{port}` in
   `command` or an `env` value takes a free loopback port under kit's port lock, as `kit dev`
   does, so stages in two worktrees get different ports; the stage gets it as `{port}` and as
   `KIT_TEST_PORT`, and holds it until its group has ended. The log's first lines name the
@@ -1701,12 +1719,16 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 - A failure starts no new stage: the running ones finish, and the stages not started print
   `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
-  kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time. When that
+  directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
+  projects and worktrees share, the runs go in `test/<project>-<worktree hash>/` instead; run
+  folders an older kit left directly in `test/` there are not pruned, so remove them by hand.
+  The log ends
   with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
   counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
   with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
   left running in its group.
-- Each run removes the oldest run directories of `test/`, or of `--out DIR`, beyond the newest
+- Each run removes the oldest run directories of its folder, or of `--out DIR`, beyond the newest
   `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
   directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, that
   hold nothing but `.log` files; other files and directories there stay. The current run's directory stays, and so does one
@@ -1734,9 +1756,14 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
   `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
-  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`) and per stage
-  `name`, `status` and `seconds`. A run cut short records the stages it ran. A failure to write
-  it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
+  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
+  stages `--all` runs by the kit.toml of the run, or when every stage is manual those of the
+  run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
+  them: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
+  The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
+  is `interrupted` (one another error cut short stays `failed`), and one whose slots stayed busy or that did not start
+  before the run ended is `not run`; neither counts as a result of the code. Past 1 MiB the next run drops the file's older half. A failure
+  to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
 

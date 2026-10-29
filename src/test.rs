@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::output::{print_json, usage};
-use crate::project::{default_out, root_hash, stamp, state_dir};
+use crate::project::{OutBase, default_out, out_base, root_hash, stamp, state_dir, words};
 use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
@@ -236,6 +236,11 @@ struct StageResult {
     seconds: f64,
     log: Option<PathBuf>,
     note: Option<String>,
+    /// The status the record of runs gets instead, for a result that says nothing about the
+    /// code: `interrupted` for a stage a signal cut short, `not run` for one whose
+    /// slots stayed busy.
+    #[serde(skip)]
+    recorded: Option<&'static str>,
 }
 
 /// What `--rerun-failed` reads: a worktree's last run and the stages that failed or were
@@ -356,22 +361,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             return nothing(format!("nothing to rerun after {}", last.run.display()));
         }
     }
-    // A picked stage brings the stages it needs. `all` is in run order, so backwards a stage
-    // comes before what it needs.
-    let mut picked: Vec<&str> = stages.iter().map(|stage| stage.name.as_str()).collect();
-    for stage in all.iter().rev() {
-        if picked.contains(&stage.name.as_str()) {
-            picked.extend(stage.needs.iter().map(String::as_str));
-        }
-    }
-    let stages: Vec<&Stage> =
-        all.iter().filter(|stage| picked.contains(&stage.name.as_str())).collect();
+    let stages = with_needs(all, &stages);
     // The commit and tree the stages start on, for the repository's record of runs.
     let before = if project.git { checks::state(root).ok() } else { None };
 
     let base = match &args.out {
         Some(dir) => dir.clone(),
-        None => default_out(Some(project), "test")?,
+        None => {
+            let shared = out_base(Some(project)).1 != OutBase::Runtime;
+            own_dir(default_out(Some(project), "test")?, shared, root, &project.name)
+        }
     };
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
@@ -447,12 +446,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             let result = match outcome {
                 Ok(result) => result,
                 Err(stage_error) => {
-                    // A stage cut short has not passed, so --rerun-failed runs it again.
+                    // A stage cut short has not passed, so --rerun-failed runs it again. Only a
+                    // signal makes it no result of the code; any other error is a failure.
                     let note = Some(format!("{stage_error:#}"));
                     error.get_or_insert(stage_error);
                     let name = stages[index].name.clone();
                     let log = Some(log);
-                    let failed = StageResult { name, status: "failed", seconds: 0.0, log, note };
+                    let recorded = (process::interrupted() != 0).then_some("interrupted");
+                    let (status, seconds) = ("failed", 0.0);
+                    let failed = StageResult { name, status, seconds, log, note, recorded };
                     done[index] = Some(failed);
                     continue;
                 }
@@ -482,7 +484,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // The stages that ran before an error or a signal still count for --rerun-failed.
     let recorded = record(&state, root, &dir, all, &results);
     if let Some(before) = before {
-        remember(root, before, &args, &results);
+        remember(root, before, &args, all, &stages, &results);
     }
     if let Some(error) = error {
         return Err(error);
@@ -507,9 +509,38 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
+/// `chosen` and the stages they need, in run order. `all` is in run order, so backwards a
+/// stage comes before what it needs.
+fn with_needs<'a>(all: &'a [Stage], chosen: &[&'a Stage]) -> Vec<&'a Stage> {
+    let mut picked: Vec<&str> = chosen.iter().map(|stage| stage.name.as_str()).collect();
+    for stage in all.iter().rev() {
+        if picked.contains(&stage.name.as_str()) {
+            picked.extend(stage.needs.iter().map(String::as_str));
+        }
+    }
+    all.iter().filter(|stage| picked.contains(&stage.name.as_str())).collect()
+}
+
+/// `base` itself, or with `shared`, when other worktrees put their runs there too, a folder of
+/// the worktree's own in it, since `prune` keeps the newest runs of a folder.
+fn own_dir(base: PathBuf, shared: bool, root: &Path, name: &str) -> PathBuf {
+    if !shared {
+        return base;
+    }
+    base.join(format!("{}-{}", words(name), &root_hash(root)[..8]))
+}
+
 /// Adds the run to the repository's record that `kit pr` reads; a failure is a warning. A tree
-/// that changed while the stages ran is not the one they saw, so it counts as dirty.
-fn remember(root: &Path, (head, tree): (String, String), args: &Args, results: &[StageResult]) {
+/// that changed while the stages ran is not the one they saw, so it counts as dirty. The
+/// picked stages that did not start are `not run`, and `required` names what `--all` runs.
+fn remember(
+    root: &Path,
+    (head, tree): (String, String),
+    args: &Args,
+    all: &[Stage],
+    picked: &[&Stage],
+    results: &[StageResult],
+) {
     if results.is_empty() {
         return;
     }
@@ -527,19 +558,36 @@ fn remember(root: &Path, (head, tree): (String, String), args: &Args, results: &
         profile: args.profile.clone(),
         base: args.base.clone(),
     };
-    let stages = results
-        .iter()
-        .map(|result| checks::StageRun {
-            name: result.name.clone(),
-            status: result.status.to_owned(),
-            seconds: result.seconds,
-        })
-        .collect();
+    let (stages, required) = (stage_runs(picked, results), required(all, args.profile.as_deref()));
     let (time, machine) = (stamp(true), checks::machine());
-    let run = checks::Run { time, machine, head, tree, selection, stages };
+    let run = checks::Run { time, machine, head, tree, selection, required, stages };
     if let Err(error) = checks::append(root, &run) {
         let _ = writeln!(io::stderr(), "kit: {error:#}");
     }
+}
+
+/// The record of the picked stages: how each ended, or `not run` when it did not start.
+fn stage_runs(picked: &[&Stage], results: &[StageResult]) -> Vec<checks::StageRun> {
+    let run = |stage: &&Stage| {
+        let result = results.iter().find(|result| result.name == stage.name);
+        let status = result.map_or("not run", |result| result.recorded.unwrap_or(result.status));
+        let seconds = result.map_or(0.0, |result| result.seconds);
+        checks::StageRun { name: stage.name.clone(), status: status.to_owned(), seconds }
+    };
+    picked.iter().map(run).collect()
+}
+
+/// The stages a merge needs passed, with the stages they need: those `--all` runs, or when
+/// every stage is manual, those of `profile`. `--changed` and `--rerun-failed` narrow what a run
+/// runs, never this.
+fn required(all: &[Stage], profile: Option<&str>) -> Vec<String> {
+    let mut every: Vec<&Stage> = all.iter().filter(|stage| !stage.manual).collect();
+    if every.is_empty() {
+        let listed =
+            |stage: &&Stage| profile.is_some_and(|name| stage.profiles.iter().any(|p| p == name));
+        every = all.iter().filter(listed).collect();
+    }
+    with_needs(all, &every).iter().map(|stage| stage.name.clone()).collect()
 }
 
 fn print_stage(result: &StageResult) {
@@ -559,7 +607,8 @@ fn print_stage(result: &StageResult) {
 }
 
 fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
-    StageResult { name: stage.name.clone(), status: "skipped", seconds: 0.0, log: None, note }
+    let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
+    StageResult { name, status: "skipped", seconds, log: None, note, recorded }
 }
 
 /// How many run directories `prune` keeps: `KIT_TEST_KEEP`, by default 20.
@@ -755,6 +804,7 @@ fn run_stage(
         seconds,
         log: Some(log.to_owned()),
         note,
+        recorded: None,
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
@@ -766,7 +816,8 @@ fn run_stage(
                 return Err(error);
             }
             let seconds = waited.elapsed().as_secs_f64();
-            return Ok(result("failed", seconds, Some(format!("{error:#}"))));
+            let busy = result("failed", seconds, Some(format!("{error:#}")));
+            return Ok(StageResult { recorded: Some("not run"), ..busy });
         }
     };
     if process::interrupted() != 0 {
@@ -855,8 +906,27 @@ impl TempHome {
 
 impl Drop for TempHome {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
+        // A tree a stage made read-only, as Go's module cache is, takes write permission first.
+        let removed = fs::remove_dir_all(&self.0).or_else(|_| {
+            writable(&self.0);
+            fs::remove_dir_all(&self.0)
+        });
+        if let Err(error) = removed {
             let _ = writeln!(io::stderr(), "kit: removing {}: {error}", self.0.display());
+        }
+    }
+}
+
+/// Gives the owner write and search permission on `dir` and the directories under it, without
+/// following symbolic links.
+fn writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(dir) else { return };
+    if meta.is_dir() {
+        let _ =
+            fs::set_permissions(dir, fs::Permissions::from_mode(meta.permissions().mode() | 0o700));
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            writable(&entry.path());
         }
     }
 }
@@ -877,42 +947,54 @@ fn finish(
     let pid = child.id() as libc::pid_t;
     let end = wait(pid, deadline);
     let seconds = started.elapsed().as_secs_f64();
-    let mut status = None;
-    if !matches!(end, Ok(End::Exited)) {
-        // The whole group gets SIGTERM and 5 s for its cleanup, not just the shell.
-        // SAFETY: kill takes plain integers and touches no memory of ours.
-        unsafe { libc::kill(-pid, libc::SIGTERM) };
-        let grace = Instant::now() + GRACE;
-        while Instant::now() < grace {
-            // An error leaves the loop with the shell unreaped, so the group gets SIGKILL below.
-            if status.is_none() {
-                match exited(pid) {
-                    // Reaped, the shell leaves its group, and no new process takes the group's
-                    // id while the group has members, so -pid still names only the stage's.
-                    Ok(true) => match child.wait() {
-                        Ok(exit) => status = Some(exit),
-                        Err(_) => break,
-                    },
-                    Ok(false) => {}
-                    Err(_) => break,
-                }
-            }
-            if status.is_some() && !group_alive(pid) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
+    let status = match end {
+        Ok(End::Exited) => {
+            // Not reaped yet, the shell still names its group: end what it left behind.
+            // SAFETY: kill takes plain integers and touches no memory of ours.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            child.wait().context("waiting for the stage")?
         }
+        _ => stop_group(child)?,
+    };
+    Ok((end?, status, seconds))
+}
+
+/// Ends the process group `child` leads: SIGTERM and 5 s for its cleanup, then SIGKILL to what
+/// is left. Returns the leader's status.
+pub(crate) fn stop_group(child: &mut Child) -> Result<ExitStatus> {
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: kill takes plain integers and touches no memory of ours.
+    unsafe { libc::kill(-pid, libc::SIGTERM) };
+    let grace = Instant::now() + GRACE;
+    let mut status = None;
+    while Instant::now() < grace {
+        // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
+        if status.is_none() {
+            match exited(pid) {
+                // Reaped, the leader leaves its group, and no new process takes the group's id
+                // while the group has members, so -pid still names only this group.
+                Ok(true) => match child.wait() {
+                    Ok(exit) => status = Some(exit),
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+        if status.is_some() && !group_alive(pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
-    // Unless it is reaped above, the shell still names its group: end what it left behind.
+    // Unless it is reaped above, the leader still names its group.
     if status.is_none() || group_alive(pid) {
         // SAFETY: as above.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
-    let status = match status {
-        Some(status) => status,
-        None => child.wait().context("waiting for the stage")?,
-    };
-    Ok((end?, status, seconds))
+    match status {
+        Some(status) => Ok(status),
+        None => child.wait().context("waiting for a process group's leader"),
+    }
 }
 
 /// Waits until the stage's shell exits, `deadline` passes or kit gets a signal.
@@ -1004,5 +1086,51 @@ mod tests {
         left.sort();
         fs::remove_dir_all(&base).unwrap();
         assert_eq!(left, ["20261029-090000", "20261029-110000", "20261029-120000", "notes"]);
+    }
+
+    fn stages(toml: &str) -> TestConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn a_stage_cut_short_or_kept_from_its_slots_is_recorded_as_such() {
+        let config = stages("[unit]\ncommand = \"true\"\n[e2e]\ncommand = \"true\"\n");
+        let picked: Vec<&Stage> = config.stages.iter().collect();
+        let cut = StageResult {
+            name: "unit".into(),
+            status: "failed",
+            seconds: 0.0,
+            log: None,
+            note: None,
+            recorded: Some("interrupted"),
+        };
+        let runs = stage_runs(&picked, &[cut]);
+        let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
+        assert_eq!(statuses, ["interrupted", "not run"]);
+    }
+
+    #[test]
+    fn with_every_stage_manual_a_run_requires_its_whole_profile() {
+        let stage = |name, profile| {
+            format!("[{name}]\ncommand = \"true\"\nmanual = true\nprofiles = [\"{profile}\"]\n")
+        };
+        let config = stages(&(stage("unit", "ci") + &stage("e2e", "ci") + &stage("load", "full")));
+        assert_eq!(required(&config.stages, Some("ci")), ["unit", "e2e"]);
+    }
+
+    #[test]
+    fn prune_in_a_shared_folder_leaves_other_worktrees_runs() {
+        let shared = std::env::temp_dir().join(format!("kit-test-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&shared);
+        let dir = |root: &str| own_dir(shared.clone(), true, Path::new(root), "app");
+        let (mine, other) = (dir("/dev/app"), dir("/dev/app/.claude/worktrees/t1"));
+        for run in ["20261029-090000", "20261029-100000"] {
+            fs::create_dir_all(other.join(run)).unwrap();
+        }
+        fs::create_dir_all(mine.join("20261029-110000")).unwrap();
+        prune(&mine, &mine.join("20261029-110000"), 1);
+        let left = other.join("20261029-090000").exists() && other.join("20261029-100000").exists();
+        fs::remove_dir_all(&shared).unwrap();
+        assert!(left);
     }
 }

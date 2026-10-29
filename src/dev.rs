@@ -234,7 +234,25 @@ pub fn serve_in(
 ) -> Result<Served> {
     // A signal then ends the waits early, and kit stops a server it started before it exits.
     process::catch_signals();
-    let up = up(project, root, name, START_TIMEOUT)?;
+    let up = match up(project, root, name, START_TIMEOUT) {
+        Ok(up) => up,
+        Err(error) => {
+            // The temporary worktree's key is new each run, so nothing else would stop a server
+            // left running there or remove its files; they stay only with a server kit could
+            // not stop.
+            if at.is_some()
+                && let Ok(key) = key(root, name)
+            {
+                match process::stop(&key, GRACE) {
+                    Ok(_) => remove_files(&key),
+                    Err(stop) => note(&format!(
+                        "kit: warning: stopping {name}: {stop:#}; its log and lock stay"
+                    )),
+                }
+            }
+            return Err(error);
+        }
+    };
     let (seen, base) = (up.seen(), up.record.url.clone().unwrap_or_default());
     // Built before anything else can fail, so a server kit started is stopped on any error.
     let mut served = Served { url: String::new(), key: None, lock: None };
@@ -275,11 +293,16 @@ fn stop_started(started: Started) {
     if let Err(error) = process::stop(&started.key, GRACE) {
         note(&format!("kit: warning: stopping {}: {error:#}", started.name));
     }
-    if started.temporary
-        && let Ok(state) = state_dir()
-    {
-        let _ = fs::remove_file(state.join("logs").join(format!("{}.log", started.key)));
-        let _ = fs::remove_file(state.join("pids").join(format!("{}.lock", started.key)));
+    if started.temporary {
+        remove_files(&started.key);
+    }
+}
+
+/// Removes the log and the start lock of the server `key` names.
+fn remove_files(key: &str) {
+    if let Ok(state) = state_dir() {
+        let _ = fs::remove_file(state.join("logs").join(format!("{key}.log")));
+        let _ = fs::remove_file(state.join("pids").join(format!("{key}.lock")));
     }
 }
 
@@ -485,9 +508,12 @@ fn key(root: &Path, name: &str) -> Result<String> {
 
 /// FNV-1a of `bytes`, stable across Rust releases, unlike DefaultHasher.
 pub fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    })
+    fnv1a_from(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+/// FNV-1a continued from `hash` over `bytes`.
+pub fn fnv1a_from(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// The lock on the starts of server `name`, `key` on disk. kit waits for it until `deadline`, and

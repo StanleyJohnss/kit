@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
+use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -16,8 +16,8 @@ use crate::Ctx;
 use crate::gitea::{Repo, fetch, git};
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
-use crate::process;
 use crate::project::{self, root_hash, state_dir};
+use crate::{process, test};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -103,7 +103,7 @@ impl Task {
     fn checked_out(self, has_config: bool) -> Result<Task> {
         let home = self.home();
         let mut linked = worktrees(&self.root)?.into_iter().skip(1);
-        if let Some(worktree) = linked.find(|worktree| same(&worktree.path, &home)) {
+        if let Some(worktree) = linked.find(|worktree| worktree.at(&home)) {
             if let Some(branch) = worktree.branch {
                 return Ok(Task { branch, ..self });
             }
@@ -190,7 +190,7 @@ fn start(ctx: &Ctx, name: &str) -> Result<()> {
             Err(_) => format!("{error}; removed the new worktree, the branch {branch} stays"),
         });
     }
-    if let Err(error) = bootstrap(&path, &config.bootstrap, false) {
+    if let Err(error) = bootstrap(&path, &config.bootstrap, None) {
         bail!("{error:#}; the worktree stays at {path_text}");
     }
     let head = git(&path, &["rev-parse", "HEAD"])?;
@@ -215,35 +215,78 @@ fn sparse_checkout(path: &Path, target: &str, config: &TaskConfig) -> Result<()>
 }
 
 /// Runs the `[task] bootstrap` commands in the worktree at `path`, their output on stderr so
-/// stdout keeps kit's lines. With `own_group` each runs in a process group of its own, which kit
-/// stops when it catches a signal, as a Ctrl-C reaches only kit then.
-fn bootstrap(path: &Path, commands: &[String], own_group: bool) -> Result<()> {
+/// stdout keeps kit's lines. With `group`, the process group of a temporary worktree, each runs
+/// in it, where what it leaves running stays until kit ends the group with the worktree, also
+/// on a signal, as a Ctrl-C reaches only kit then.
+fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()> {
+    let interrupted = || group.is_some() && process::interrupted() != 0;
     for command in commands {
+        if interrupted() {
+            bail!("bootstrap: interrupted");
+        }
         eprintln!("kit: {command}");
         let mut shell = Process::new("sh");
         shell.args(["-c", command]).current_dir(path).stdin(Stdio::null());
         shell.stdout(std::io::stderr());
-        if own_group {
-            shell.process_group(0);
+        if let Some(pgid) = group {
+            shell.process_group(pgid);
         }
         let mut child = shell.spawn().with_context(|| format!("starting {command}"))?;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if own_group && process::interrupted() != 0 {
-                let pgid = i32::try_from(child.id())?;
-                process::signal_group(pgid, libc::SIGTERM);
-                let _ = child.wait();
-                bail!("bootstrap `{command}`: interrupted");
-            }
-            thread::sleep(Duration::from_millis(100));
+        let waiting = || format!("waiting for bootstrap `{command}`");
+        let status = match group {
+            None => child.wait().with_context(waiting)?,
+            Some(_) => loop {
+                if let Some(status) = child.try_wait().with_context(waiting)? {
+                    break status;
+                }
+                if interrupted() {
+                    end_group();
+                    let _ = child.wait();
+                    bail!("bootstrap `{command}`: interrupted");
+                }
+                thread::sleep(Duration::from_millis(50));
+            },
         };
+        if interrupted() {
+            bail!("bootstrap `{command}`: interrupted");
+        }
         if !status.success() {
             bail!("bootstrap `{command}` failed ({status})");
         }
     }
     Ok(())
+}
+
+/// The leader of the process group the temporary worktree's bootstrap commands run in: a `cat`
+/// on a pipe kit holds, so it ends with kit. Unreaped until kit ends the group, it keeps the
+/// group's id from passing to another process.
+static GROUP: Mutex<Option<Child>> = Mutex::new(None);
+
+/// Starts the bootstrap's process group and returns its id.
+fn start_group() -> Result<i32> {
+    let leader = Process::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .context("starting the bootstrap's process group")?;
+    let pgid = i32::try_from(leader.id())?;
+    *GROUP.lock().unwrap_or_else(PoisonError::into_inner) = Some(leader);
+    Ok(pgid)
+}
+
+/// Ends the bootstrap's process group, every command's leftovers with it: SIGTERM, then SIGKILL
+/// to what is left 5 s later.
+fn end_group() {
+    let leader = GROUP.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(mut leader) = leader
+        && let Err(error) = test::stop_group(&mut leader)
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "kit: warning: ending the bootstrap's processes: {error:#}"
+        );
+    }
 }
 
 /// The path of the temporary worktree kit has not removed yet, and the worktree it was added
@@ -293,7 +336,9 @@ fn add_temporary(
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
-    bootstrap(&worktree.path, &config.bootstrap, true)?;
+    if !config.bootstrap.is_empty() {
+        bootstrap(&worktree.path, &config.bootstrap, Some(start_group()?))?;
+    }
     Ok(worktree)
 }
 
@@ -302,21 +347,54 @@ fn temporary_lock() -> MutexGuard<'static, Option<(PathBuf, PathBuf)>> {
 }
 
 /// Removes the temporary worktree if kit has not yet: when it is dropped, and when a signal
-/// interrupts the browser, which exits without dropping it. Then prunes what git lists of it.
+/// interrupts the browser, which exits without dropping it, after the bootstrap's process
+/// group. Twice `--force` also removes the
+/// lock an interrupted add leaves; when git cannot remove the folder, kit does, and then git
+/// drops its entry for the missing folder. Other worktrees' entries stay.
 pub fn remove_temporary() {
+    // What the bootstrap left running goes first, so nothing writes into the folder.
+    end_group();
     let Some((path, root)) = temporary_lock().take() else { return };
     let path_text = path.to_string_lossy();
-    let removed = git(&root, &["worktree", "remove", "--force", &path_text]);
-    if path.exists()
-        && let Err(error) = fs::remove_dir_all(&path)
-    {
-        let error = removed.err().map_or(error.to_string(), |removed| format!("{removed:#}"));
-        let _ = writeln!(std::io::stderr(), "kit: warning: removing {path_text}: {error}");
+    let remove = ["worktree", "remove", "--force", "--force", &path_text];
+    let removed = git(&root, &remove);
+    if path.exists() {
+        match fs::remove_dir_all(&path) {
+            Ok(()) => drop(git(&root, &remove)),
+            Err(error) => {
+                let error = removed.err().map_or(error.to_string(), |error| format!("{error:#}"));
+                let _ = writeln!(std::io::stderr(), "kit: warning: removing {path_text}: {error}");
+            }
+        }
     }
-    let _ = git(&root, &["worktree", "prune"]);
     // The folder of temporary worktrees goes once it is empty.
     if let Some(dir) = path.parent() {
+        forget_stale(&root, dir);
         let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Drops git's entries of kit's temporary worktrees in `dir`, named `HASH-PID`, whose folders
+/// are gone and whose kit no longer runs, as an interrupted add or a killed run leaves them.
+/// Other worktrees' entries stay.
+fn forget_stale(root: &Path, dir: &Path) {
+    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+    let Ok(list) = worktrees(root) else { return };
+    for worktree in list.into_iter().skip(1) {
+        let path = &worktree.path;
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let pid = name.split_once('-').and_then(|(hash, pid)| {
+            let hash = hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            pid.parse::<i32>().ok().filter(|&pid| hash && pid > 0)
+        });
+        let in_dir = path.parent().is_some_and(|parent| parent == dir || parent == real);
+        if in_dir
+            && pid.is_some_and(|pid| !process::alive(pid))
+            && fs::symlink_metadata(path).is_err()
+        {
+            let _ =
+                git(root, &["worktree", "remove", "--force", "--force", &path.to_string_lossy()]);
+        }
     }
 }
 
@@ -336,7 +414,16 @@ fn default_branch(root: &Path) -> Result<String> {
 
 struct Worktree {
     path: PathBuf,
+    head: Option<String>,
     branch: Option<String>,
+}
+
+impl Worktree {
+    /// Whether this is the worktree at `home`; git keeps listing one whose folder was deleted,
+    /// at the path it had.
+    fn at(&self, home: &Path) -> bool {
+        same(&self.path, home) || (self.path == home && fs::symlink_metadata(home).is_err())
+    }
 }
 
 /// The repository's worktrees, the main one first.
@@ -346,7 +433,9 @@ fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     let mut found: Vec<Worktree> = Vec::new();
     for line in list.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
-            found.push(Worktree { path: PathBuf::from(path), branch: None });
+            found.push(Worktree { path: PathBuf::from(path), head: None, branch: None });
+        } else if let (Some(head), Some(last)) = (line.strip_prefix("HEAD "), found.last_mut()) {
+            last.head = Some(head.to_owned());
         } else if let (Some(branch), Some(last)) =
             (line.strip_prefix("branch refs/heads/"), found.last_mut())
         {
@@ -380,8 +469,9 @@ fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -
 }
 
 /// Removes the task's worktree only when its HEAD is in the merged PR, so the worktree of a
-/// later task with the same name stays; otherwise the reason it stays.
-fn remove_worktree(root: &Path, path: &Path, pr: &Landing) -> Result<(), String> {
+/// later task with the same name stays; otherwise the reason it stays. A worktree whose folder
+/// was deleted loses only git's entry.
+fn remove_worktree(root: &Path, worktree: &Worktree, pr: &Landing) -> Result<(), String> {
     // Gitea's merge commit from `kit pr merge --update` can be the PR's head and exist only on
     // origin; Gitea keeps it at refs/pull/N/head after deleting the branch.
     let commit = format!("{}^{{commit}}", pr.head_sha);
@@ -391,11 +481,11 @@ fn remove_worktree(root: &Path, path: &Path, pr: &Landing) -> Result<(), String>
             format!("the PR's head {} is not in this repository: {error}", pr.head_sha)
         })?;
     }
-    let head = git(path, &["rev-parse", "HEAD"]).map_err(|error| error.to_string())?;
-    if git(root, &["merge-base", "--is-ancestor", &head, &pr.head_sha]).is_err() {
+    let head = worktree.head.as_deref().ok_or("git lists no HEAD for it")?;
+    if git(root, &["merge-base", "--is-ancestor", head, &pr.head_sha]).is_err() {
         return Err(format!("HEAD {head} is not in #{}", pr.number));
     }
-    let path = path.to_string_lossy();
+    let path = worktree.path.to_string_lossy();
     git(root, &["worktree", "remove", &path]).map(drop).map_err(|error| error.to_string())
 }
 
@@ -412,14 +502,14 @@ fn land(
     // Only the linked worktree at the task's path is removed, even on a detached HEAD; another
     // one with the task's branch checked out stays, and keeps the branch.
     let (own, others): (Vec<Worktree>, Vec<Worktree>) =
-        worktrees(root)?.into_iter().skip(1).partition(|worktree| same(&worktree.path, &home));
-    let own = own.into_iter().next().map(|worktree| worktree.path);
+        worktrees(root)?.into_iter().skip(1).partition(|worktree| worktree.at(&home));
+    let own = own.into_iter().next();
     let others: Vec<PathBuf> = others
         .into_iter()
         .filter(|worktree| worktree.branch.as_deref() == Some(branch))
         .map(|worktree| worktree.path)
         .collect();
-    if let Some(path) = &own
+    if let Some(Worktree { path, .. }) = &own
         && real(cwd).starts_with(real(path))
     {
         return Err(usage(format!(
@@ -471,9 +561,9 @@ fn land(
             steps.push(step("skipped", home.display().to_string(), Some("none".into())));
             false
         }
-        Some(path) => {
-            let what = path.display().to_string();
-            let (removed, stays) = match remove_worktree(root, &path, &pr) {
+        Some(worktree) => {
+            let what = worktree.path.display().to_string();
+            let (removed, stays) = match remove_worktree(root, &worktree, &pr) {
                 Ok(()) => (step("deleted", what, None), false),
                 Err(reason) => (step("kept", what, Some(reason)), true),
             };
@@ -760,10 +850,31 @@ mod tests {
         let root = &fixture.task.root;
         let worktree = add_temporary(root, path.clone(), &fixture.head, &config).unwrap();
         assert!(path.join("work").exists() && path.join("made").exists());
+        // Another worktree whose folder is gone, as on an unmounted volume, stays registered;
+        // a lock, as an interrupted add leaves, does not keep kit's own.
+        // kit's own entry of a run that is gone, its folder removed, goes.
+        let (gone, stale) = (fixture.dir.join("gone"), fixture.dir.join("0badf00d-2147483646"));
+        for path in [&gone, &stale] {
+            run(root, &["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
+            fs::remove_dir_all(path).unwrap();
+        }
+        run(root, &["worktree", "lock", path.to_str().unwrap()]);
         drop(worktree);
         assert!(!path.exists());
-        assert!(!run(root, &["worktree", "list"]).contains("detached-run"));
+        let list = run(root, &["worktree", "list"]);
+        assert!(!list.contains("detached-run") && list.contains("gone"));
+        assert!(!list.contains("0badf00d"));
         assert!(fixture.worktree.exists());
+    }
+
+    #[test]
+    fn worktree_deleted_by_hand_is_the_tasks() {
+        let fixture = fixture("deleted", true);
+        fs::remove_dir_all(&fixture.worktree).unwrap();
+        let steps = fixture.land(true).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["deleted"; 4]);
+        assert!(fixture.branches().0.is_empty());
+        assert!(!run(&fixture.task.root, &["worktree", "list"]).contains("t1"));
     }
 
     #[test]
