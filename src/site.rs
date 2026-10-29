@@ -1,5 +1,5 @@
 //! `kit site check`: every page of a site, from `[page] pages` in kit.toml or the sitemap, at
-//! three widths and checked the way the projects' smoke tests check them: the response, page
+//! several widths and checked the way the projects' smoke tests check them: the response, page
 //! and console errors, sideways overflow, the text (dashes, forbidden words, identical blocks,
 //! header links to missing anchors) and accessibility by axe-core. `--live` checks a
 //! production site over HTTP, in `live.rs`.
@@ -18,7 +18,7 @@ use crate::output::{missing, print_json, short, usage};
 use crate::page::{self, Load, Stop, evaluate};
 use crate::{probe, slot, tools};
 
-/// The checks of one width: a function of `{forbidden}` that returns `Checked`.
+/// The checks of one width: a function of `{forbidden, dashes}` that returns `Checked`.
 const CHECKS: &str = include_str!("site.js");
 
 /// axe-core, run as an init script so it reaches the page's same-origin frames as well.
@@ -44,10 +44,8 @@ const AUDIT: &str = r#"(async () => {
   });
 })()"#;
 
-/// The width axe audits; the others would repeat most of its findings.
-const AUDITED: u32 = 1440;
-
-/// Desktop and the two phone widths the projects' tests use.
+/// Desktop and the two phone widths the projects' tests use. axe audits the first width only:
+/// the others would repeat most of its findings.
 const WIDTHS: [u32; 3] = [1440, 390, 360];
 
 /// The problems a page prints; `--json` has all of them.
@@ -72,6 +70,15 @@ pub struct Args {
     /// robots.txt, the sitemap, noindex and Open Graph images.
     #[arg(long, value_name = "URL")]
     live: Option<String>,
+    /// Emulate prefers-reduced-motion: reduce in the browser. --reduced-motion=false turns off
+    /// kit.toml's [page] reduced_motion.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = "true")]
+    reduced_motion: Option<bool>,
+    /// Viewport widths, comma-separated, axe at the first [default: [site] widths, else
+    /// 1440,390,360].
+    #[arg(long, value_delimiter = ',')]
+    width: Vec<u32>,
     /// Seconds to wait for a browser slot, a sitemap, and each page and its network idle.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -87,6 +94,12 @@ pub struct SiteConfig {
     /// Whether search engines may index the live site; `false` until launch, when every page
     /// must say noindex.
     indexable: Option<bool>,
+    /// Whether em and en dashes in the visible text are problems; `false` for sites that use
+    /// them on purpose, in ranges and Russian punctuation.
+    dashes: Option<bool>,
+    /// The widths to check, axe at the first.
+    #[serde(default, deserialize_with = "crate::shot::non_empty")]
+    widths: Option<Vec<u32>>,
 }
 
 /// What the script finds at one width.
@@ -127,7 +140,11 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let timeout = Duration::from_secs(args.timeout);
     let mut groups = Vec::new();
     if let Some(base) = base {
-        let reports = browse(ctx, &base, listed, timeout)?;
+        let widths = Some(args.width).filter(|widths| !widths.is_empty());
+        let widths = widths.or_else(|| config.and_then(|config| config.site.widths.clone()));
+        let widths = widths.unwrap_or_else(|| WIDTHS.to_vec());
+        browser::check_sizes(&widths, 900)?;
+        let reports = browse(ctx, &base, listed, &widths, timeout, args.reduced_motion)?;
         groups.push((base, reports));
     }
     if let Some(live) = live {
@@ -152,7 +169,14 @@ fn site_url(target: &str) -> Result<Url> {
 }
 
 /// Every page of the site at `base` in the browser, at each width.
-fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Report>> {
+fn browse(
+    ctx: &Ctx,
+    base: &Url,
+    listed: &[String],
+    widths: &[u32],
+    timeout: Duration,
+    reduced_motion: Option<bool>,
+) -> Result<Vec<Report>> {
     let config = ctx.project.as_ref().map(|project| &project.config);
     let forbidden = config.map_or(&[][..], |config| &config.site.forbidden);
     // An empty word would match beside every punctuation mark.
@@ -160,8 +184,10 @@ fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result
         return Err(usage("[site] forbidden: an empty word"));
     }
     let urls = pages(base, listed, timeout)?;
-    let script = format!("({CHECKS})({})", serde_json::json!({ "forbidden": forbidden }));
-    let init_scripts = page::init_scripts(ctx.project.as_ref());
+    let dashes = config.and_then(|config| config.site.dashes).unwrap_or(true);
+    let options = serde_json::json!({ "forbidden": forbidden, "dashes": dashes });
+    let script = format!("({CHECKS})({options})");
+    let setup = page::setup(ctx.project.as_ref(), reduced_motion);
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
     let reports = browser::run(&chromium.path, timeout, &[], async |browser| {
@@ -172,25 +198,27 @@ fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result
                 wait_for: None,
                 settle: page::SETTLE,
                 timeout,
-                init_scripts: init_scripts.clone(),
+                setup: setup.clone(),
             };
             let mut audited = load.clone();
-            audited.init_scripts.push(AXE.to_owned());
+            audited.setup.scripts.push(AXE.to_owned());
             let mut report = Report::new(bare(url).as_str());
-            for width in WIDTHS {
+            for (index, &width) in widths.iter().enumerate() {
                 let view = View::new(width, 900, None, false, false);
-                let load = if width == AUDITED { &audited } else { &load };
+                let audit = index == 0;
+                let load = if audit { &audited } else { &load };
                 let visit = page::visit(browser, load, view, async |page| {
                     let checked: Checked = evaluate(page, script.clone()).await?;
                     let overflow = probe::overflow(page).await?;
                     // A failed audit, such as the page's own axe-core already running, is one
                     // problem and keeps what the width found.
-                    let axe: Vec<String> = match width {
-                        AUDITED => match evaluate(page, AUDIT.to_owned()).await {
+                    let axe: Vec<String> = if audit {
+                        match evaluate(page, AUDIT.to_owned()).await {
                             Err(Stop::Failed(error)) => vec![format!("axe failed: {error:#}")],
                             axe => axe?,
-                        },
-                        _ => vec![],
+                        }
+                    } else {
+                        vec![]
                     };
                     Ok((checked, overflow, axe))
                 });

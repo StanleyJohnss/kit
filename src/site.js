@@ -1,9 +1,9 @@
-// kit site check's checks of the page as it is now, a function of the forbidden words. It
-// returns the response status (0 when the browser does not know it, as for file://), the URL
-// the page ended at after redirects, without its fragment, and one line per problem. The text
-// checks read visible text only: hidden and screen-reader text, [role=img] mockups, [inert] and
-// aria-hidden boxes are left out.
-(({ forbidden }) => {
+// kit site check's checks of the page as it is now, a function of the forbidden words and
+// whether dashes are problems. It returns the response status (0 when the browser does not know
+// it, as for file://), the URL the page ended at after redirects, without its fragment, and one
+// line per problem. The text checks read visible text only: hidden and screen-reader text,
+// [role=img] mockups, [inert] and aria-hidden boxes are left out.
+(({ forbidden, dashes }) => {
   const status = performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0;
   const problems = [];
 
@@ -49,7 +49,7 @@
     const text = line(node.data);
     if (!text || !element || !visible(element)) continue;
     const dash = text.search(/[–—]/);
-    if (dash >= 0) add(`dash: ${name(element)} ${quoted(around(text, dash))}`);
+    if (dashes && dash >= 0) add(`dash: ${name(element)} ${quoted(around(text, dash))}`);
     for (const [word, pattern] of words) {
       const match = pattern.exec(text);
       if (match) add(`forbidden ${quoted(word)}: ${name(element)} ${quoted(around(text, match.index))}`);

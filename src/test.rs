@@ -1,9 +1,12 @@
 //! `kit test`: runs the test stages from `kit.toml`, picked by the files a change touches, each
 //! in its own process group under the machine's test slots, with a log per stage.
 
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsString};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -71,6 +74,75 @@ struct Stage {
     /// How many of the machine's test slots the stage takes.
     #[serde(default = "one")]
     weight: usize,
+    /// Seconds the stage may wait for its slots and then run, instead of `--timeout`.
+    timeout: Option<u64>,
+    /// Added to the stage's environment; `{port}` in a value is the stage's port.
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    home: Option<Home>,
+    /// Stages that run first in the same run and must pass.
+    #[serde(default)]
+    needs: Vec<String>,
+    /// Left out unless a `--profile` lists it or a picked stage needs it.
+    #[serde(default)]
+    manual: bool,
+}
+
+/// `home = "temp"`: HOME is a new directory, removed after the stage.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Home {
+    Temp,
+}
+
+impl Stage {
+    /// Whether the stage takes a port: `{port}` in its command or an env value.
+    fn uses_port(&self) -> bool {
+        self.command.contains(PORT) || self.env.values().any(|value| value.contains(PORT))
+    }
+
+    /// A reason the stage's own settings are wrong.
+    fn check(&self) -> Option<String> {
+        if self.weight == 0 {
+            return Some("weight is 0".to_owned());
+        }
+        if self.timeout == Some(0) {
+            return Some("timeout is 0".to_owned());
+        }
+        if let Some((key, _)) = self.env.iter().find(|(key, value)| {
+            key.is_empty() || key.contains(['=', '\0']) || value.contains('\0')
+        }) {
+            return Some(format!("env {key:?}: a name without = or NUL, a value without NUL"));
+        }
+        if self.home.is_some() && self.env.contains_key("HOME") {
+            return Some("home = \"temp\" and env HOME both set HOME".to_owned());
+        }
+        None
+    }
+}
+
+const PORT: &str = "{port}";
+
+/// The stages in the order they run: the order of the file, with a stage moved after the
+/// stages it needs. An unknown need or a cycle is an error.
+fn order(mut left: Vec<Stage>) -> Result<Vec<Stage>, String> {
+    for stage in &left {
+        if let Some(need) = stage.needs.iter().find(|&need| !left.iter().any(|s| s.name == *need)) {
+            return Err(format!("stage {}: needs {need}, which is not a stage", stage.name));
+        }
+    }
+    let mut ordered: Vec<Stage> = Vec::new();
+    while !left.is_empty() {
+        let ready = left.iter().position(|stage| {
+            stage.needs.iter().all(|need| ordered.iter().any(|done| done.name == *need))
+        });
+        let Some(index) = ready else {
+            let names: Vec<&str> = left.iter().map(|stage| stage.name.as_str()).collect();
+            return Err(format!("stages {}: their needs form a cycle", names.join(", ")));
+        };
+        ordered.push(left.remove(index));
+    }
+    Ok(ordered)
 }
 
 fn one() -> usize {
@@ -106,11 +178,12 @@ impl<'de> Deserialize<'de> for TestConfig {
                             "stages {other} and {name}: {reason}"
                         )));
                     }
-                    if stage.weight == 0 {
-                        return Err(de::Error::custom(format!("stage {name}: weight is 0")));
+                    if let Some(reason) = stage.check() {
+                        return Err(de::Error::custom(format!("stage {name}: {reason}")));
                     }
                     stages.push(Stage { name, ..stage });
                 }
+                let stages = order(stages).map_err(de::Error::custom)?;
                 Ok(TestConfig { stages })
             }
         }
@@ -217,18 +290,25 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if all.is_empty() {
         return Err(usage(format!("{}: no [test.NAME] stages", root.join("kit.toml").display())));
     }
+    // A manual stage runs only through a profile that lists it.
     let mut stages: Vec<&Stage> = match &args.profile {
         Some(profile) => all.iter().filter(|stage| stage.profiles.contains(profile)).collect(),
-        None => all.iter().collect(),
+        None => all.iter().filter(|stage| !stage.manual).collect(),
     };
     if let Some(profile) = &args.profile
         && stages.is_empty()
     {
         return Err(usage(format!("no stage has the profile {profile}")));
     }
-    let timeout = Duration::from_secs(args.timeout);
-    if Instant::now().checked_add(timeout).is_none() {
+    if Instant::now().checked_add(Duration::from_secs(args.timeout)).is_none() {
         return Err(usage(format!("--timeout {}: too long", args.timeout)));
+    }
+    if let Some(stage) = all.iter().find(|stage| {
+        stage
+            .timeout
+            .is_some_and(|secs| Instant::now().checked_add(Duration::from_secs(secs)).is_none())
+    }) {
+        return Err(usage(format!("stage {}: timeout too long", stage.name)));
     }
     let hash = root_hash(root);
     let state = state_dir()?.join("test").join(format!("{hash}.json"));
@@ -243,6 +323,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             Ok(())
         }
     };
+    // Only manual stages and no profile: a summary of 0 ok would read as a pass.
+    if stages.is_empty() {
+        return nothing("every stage is manual: pick them with --profile".to_owned());
+    }
     if args.changed {
         let (base, files) = changed(root, args.base.as_deref())?;
         if files.is_empty() {
@@ -266,6 +350,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             return nothing(format!("nothing to rerun after {}", last.run.display()));
         }
     }
+    // A picked stage brings the stages it needs. `all` is in run order, so backwards a stage
+    // comes before what it needs.
+    let mut picked: Vec<&str> = stages.iter().map(|stage| stage.name.as_str()).collect();
+    for stage in all.iter().rev() {
+        if picked.contains(&stage.name.as_str()) {
+            picked.extend(stage.needs.iter().map(String::as_str));
+        }
+    }
+    let stages: Vec<&Stage> =
+        all.iter().filter(|stage| picked.contains(&stage.name.as_str())).collect();
 
     let base = match &args.out {
         Some(dir) => dir.clone(),
@@ -278,22 +372,26 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut results = Vec::new();
     let mut error = None;
     let mut stop = false;
+    let mut passed: Vec<&str> = Vec::new();
     for stage in stages {
         if process::interrupted() != 0 {
             error = Some(anyhow!("interrupted"));
             break;
         }
-        let result = if stop {
+        // Every stage it needs ran before it in this run.
+        let failed_need = stage.needs.iter().find(|need| !passed.contains(&need.as_str()));
+        let result = if stop || failed_need.is_some() {
             StageResult {
                 name: stage.name.clone(),
                 status: "skipped",
                 seconds: 0.0,
                 log: None,
-                note: None,
+                note: failed_need.filter(|_| !stop).map(|need| format!("needs {need}")),
             }
         } else {
             let log = dir.join(format!("{}.log", stage.name));
             let key = format!("{pids}{}-{}", std::process::id(), stage.name);
+            let timeout = Duration::from_secs(stage.timeout.unwrap_or(args.timeout));
             match run_stage(stage, root, &log, &key, timeout) {
                 Ok(result) => result,
                 Err(stage_error) => {
@@ -311,6 +409,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
         };
         stop |= result.status == "failed" && !args.keep_going;
+        if result.status == "ok" {
+            passed.push(&stage.name);
+        }
         // After SIGHUP the terminal may be gone, and println! would panic.
         if !ctx.json && process::interrupted() == 0 {
             print_stage(&result);
@@ -476,10 +577,34 @@ fn run_stage(
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
+    // Held until the stage's group has ended, as the slots are.
+    let (port, _port_slot) = match stage.uses_port() {
+        true => slot::port().map(|(port, slot)| (Some(port.to_string()), Some(slot)))?,
+        false => (None, None),
+    };
+    let fill = |text: &str| match &port {
+        Some(port) => text.replace(PORT, port),
+        None => text.to_owned(),
+    };
+    let home = match stage.home {
+        Some(Home::Temp) => Some(TempHome::new(&stage.name)?),
+        None => None,
+    };
+    let mut env: Vec<(String, OsString)> =
+        stage.env.iter().map(|(key, value)| (key.clone(), fill(value).into())).collect();
+    if let Some(port) = &port {
+        let _ = writeln!(&file, "kit: KIT_TEST_PORT={port}");
+        env.push(("KIT_TEST_PORT".to_owned(), port.into()));
+    }
+    if let Some(home) = &home {
+        let _ = writeln!(&file, "kit: HOME={}", home.0.display());
+        env.push(("HOME".to_owned(), home.0.clone().into()));
+    }
     let started = Instant::now();
-    let command = ["sh".to_owned(), "-c".to_owned(), stage.command.clone()];
+    let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command)];
     let mut child = Command::new(&command[0])
         .args(&command[1..])
+        .envs(env)
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(file.try_clone()?)
@@ -512,6 +637,33 @@ fn run_stage(
         End::Exited if what == "exit 0" => result("ok", seconds, None),
         End::Exited => result("failed", seconds, Some(what)),
     })
+}
+
+/// A stage's temporary HOME, removed when dropped.
+struct TempHome(PathBuf);
+
+impl TempHome {
+    fn new(stage: &str) -> Result<TempHome> {
+        let template = std::env::temp_dir().join(format!("kit-test-home-{stage}-XXXXXX"));
+        let mut path = CString::new(template.as_os_str().as_bytes())
+            .context("a NUL in the temporary directory")?
+            .into_bytes_with_nul();
+        // SAFETY: mkdtemp replaces the X's in the NUL-terminated buffer, which it does not keep.
+        if unsafe { libc::mkdtemp(path.as_mut_ptr().cast()) }.is_null() {
+            let error = io::Error::last_os_error();
+            return Err(error).with_context(|| format!("creating {}", template.display()));
+        }
+        path.pop();
+        Ok(TempHome(OsString::from_vec(path).into()))
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            let _ = writeln!(io::stderr(), "kit: removing {}: {error}", self.0.display());
+        }
+    }
 }
 
 enum End {

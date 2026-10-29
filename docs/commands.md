@@ -15,18 +15,40 @@ come from the transcript study described there.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
   exit 2, except `kit doctor`, which reports it, and `kit sessions`, which does not read it. Keys:
   - `name`: the project name, for the consent key among others;
-  - `[page]`: how the browser commands open the project's pages. `consent` is the cookie
-    consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
-    stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
-    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `hide`
-    is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
+  - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
+    included), `kit probe`, `kit site check` and `kit render` put in place before the page's
+    scripts run:
+    - `consent`, the cookie consent item in `localStorage`, so the cookie banner stays hidden:
+      by default `<project>:consent` = `essential`, `false` turns it off, and a table such as
+      `{ key = "cookie-consent", value = "accepted" }` sets another item;
+    - `storage`, more `localStorage` items, set after consent at the start of every document,
+      so a page that changes them gets kit's values back on its next load;
+    - `cookies`, session cookies with the path `/` for the origin of each http or https page
+      kit opens, set before it loads, and Secure on https and loopback origins, so
+      `__Secure-` and `__Host-` names work there;
+    - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
+      `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
+
+    A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
+    a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
+    name or value, or `=` in its name:
+
+    ```toml
+    [page]
+    storage = { "acme.locale" = "en", "verifio:lang" = "en" }
+    cookies = { site_consent = "all" }
+    reduced_motion = true
+    ```
+
+    `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
     lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check` and
     `kit shot --pages`;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
-  - `[site]`: `forbidden`, the words `kit site check` reports in visible text, and
-    `indexable`, whether search engines may index the live site (by default `true`);
+  - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
+    text, `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
+    whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
@@ -149,6 +171,8 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--dpr N`: by default 2 for widths under 600, else 1.
 - `--mobile`: isMobile and touch (47 scripts).
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
+- `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
+  times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
@@ -190,9 +214,34 @@ Flags, with what agents used in ~480 scratch scripts:
   keep its format. A JPEG capture to slice comes from Chromium as a PNG, and kit compresses the
   capture and each strip once. kit's JPEG keeps colour at full resolution and is about 1.4 times
   larger than Chromium's at the same quality.
+- `--sheet` and `--look` make images an agent reads whole. Claude Code's Read keeps an image
+  as it is up to 2000 px a side and 4784 patches of 28 px, Codex's image view up to 2048 px and
+  2500 patches of 32 px, and Claude Code recompresses a PNG over about 3 MB (read from Claude
+  Code 2.1.312 and Codex 0.159.2 on 2026-10-29). kit keeps within 1568 px a side and 2400
+  patches of 32 px: a 1440 wide image may be 1568 tall (2205 patches). Agents looked at 4 to 8
+  separate images per check, and at full pages shrunk until the text was unreadable.
+- `--sheet` adds one PNG after a target's captures, `<name>-sheet.png` next to them, with every
+  capture under its label: widths across, schemes down, each scaled by one factor of its CSS
+  pixels so the widths compare, the sheet within the budget. A capture taller than its cell
+  shows its top, and a second line of its label says how much in CSS pixels:
+  `top 878 of 17192 px`.
+  With `--pages` each page gets its sheet. `--sheet` does not go with `--all` or `--steps`.
+- `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
+  instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
+  then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
+  disk under the name its strips start with; one within the budget is listed itself.
+  `--look` with `--dpr` or `--slice` exits with 2.
+
+  ```
+  $ kit shot localhost:4329/pricing --width 1440,390 --scheme light,dark --full --look --sheet
+  .../pricing-1440-light-part1.png 1440x1568 133 KB
+  ...
+  .../pricing-390-dark-part6.png 390x931 43 KB
+  .../pricing-sheet.png 1567x1536 536 KB
+  ```
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
-- `--steps FILE` runs a scenario of opens, clicks and typing and saves the captures it names;
-  see "Steps" below.
+- `--steps FILE` runs a scenario of opens, clicks, typing and checks, prints the checks and
+  saves the captures it names; see "Steps" below.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` gets at least 5 seconds more.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
@@ -211,8 +260,8 @@ Flags, with what agents used in ~480 scratch scripts:
 
 Each capture:
 
-1. opens the target in a fresh browser context; cookie consent is in `localStorage` before the
-   page's scripts run, so the cookie banner stays hidden;
+1. opens the target in a fresh browser context with the `[page]` setup in place before the
+   page's scripts run: consent and `storage` in `localStorage`, `cookies`, reduced motion;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and the
    `--hide` elements, unsticks with `--unstick`, then for each screenshot scrolls to the match
@@ -247,9 +296,9 @@ preset too; `width` and `scheme` need at least one value.
 
 ### Steps
 
-`kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme and saves the
-captures the file names. The file is TOML: an optional `on-open` script and a list of
-`[[steps]]`, one action each. The example is the Mini App screens of a box review session (the
+`kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
+checks and saves the captures the file names. The file is TOML: an optional `on-open` script
+and a list of `[[steps]]`, one action or check each. The example is the Mini App screens of a box review session (the
 scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
 
 ```toml
@@ -311,7 +360,9 @@ The actions:
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
-  function, and its exception fails the step.
+  function, and its exception fails the step. A value other than `undefined` prints on a line
+  as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
+  step can act and then print what the page shows.
 - `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view.
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
   ignoring case and runs of spaces.
@@ -329,11 +380,14 @@ The actions:
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
 
-A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist. A
+A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
+`timeout = MS` in a step that waits for an element, or in a check, sets its own limit. A
 mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
 step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
-do a key name `press` does not know, a blank `click-text`, a file with no `shot` step, two
-captures that write one file, an `--out` file name and a target that is not a URL. Names that
+do a key name `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
+`open`, `wait = MS`, `js`, `shot` or `scroll = "top"`/`"bottom"`, two captures that write one
+file, an `--out` file name and a target that is not a URL. A file with no `shot` step writes
+no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
 next `open`; the other stages and views go on, and kit lists the captures and exits with 1, one
@@ -345,13 +399,69 @@ captures of the attempt it cut short; when the last attempt reloads too, the lin
 follows the stages that failed before it. So a click that navigates fails the view, naming the
 stage it was in and leaving none of that stage's captures: open the URL instead.
 
+#### Checks
+
+A check waits up to 5 seconds (or its `timeout = MS`) until it holds, then prints one line,
+`OK` or `FAIL`, with the view, the step and what kit saw. A failing check does not stop its
+stage. Selectors of checks reach into open shadow roots, as Playwright's do, and visible means
+what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibility: hidden`.
+
+- `expect-visible = "CSS"`: a match is visible. FAIL says `no match` or `2 matches, all
+  hidden`.
+- `expect-hidden = "CSS"`: no match is visible, or there is none. FAIL names the visible one,
+  `button.inner "Save" in the shadow root of x-form`.
+- `expect-text = "..."`, with `in = "CSS"` for the first match instead of the page: the visible
+  text contains the string, ignoring case and runs of spaces as `click-text` does. The text of
+  open shadow roots follows the element's own, and a hidden `in` element has none. FAIL prints
+  the first 120 characters of the text searched.
+- `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
+  `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
+  a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the
+  whole URL as it is (`**/checkout?step=*`). FAIL prints the URL.
+- `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included, as in
+  Playwright's `toHaveCount`. FAIL prints the count.
+- `expect-focus = "CSS"`: the focused element matches, looking through open shadow roots and
+  same-origin frames; a shadow host or frame that holds the focus matches too. FAIL describes
+  the focused element, or says nothing is focused.
+- `expect-attr = "CSS"` with `attr = "NAME"` and `value = "..."`: the first match's attribute
+  equals the value; without `value` the attribute exists. `expect-value = "CSS"` with
+  `value = "..."`: the current value of the first match, a form control.
+
+The example checks vaultly's header menu, which appdock's scratch `interact.mjs` checked by
+printing `isVisible()`, `aria-expanded` and `document.activeElement`:
+
+```toml
+# kit shot http://127.0.0.1:4329/ --steps menu.toml --width 1440
+[[steps]]
+click = "[aria-controls=menu-product]"
+[[steps]]
+expect-attr = "[aria-controls=menu-product]"
+attr = "aria-expanded"
+value = "true"
+[[steps]]
+expect-visible = "#menu-product"
+[[steps]]
+press = "Escape"
+[[steps]]
+expect-hidden = "#menu-product"
+[[steps]]
+expect-focus = "[aria-controls=menu-product]"
+# OK 1440px step 6 (expect-focus "[aria-controls=menu-product]"): button.nav-trigger "Product"
+```
+
+The lines come in the order of the run, captures among them; page errors and console errors
+of a view follow its lines once each as `warning 1440px: page error: ...`. The last line counts
+the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1 after every view ran. `--json`
+prints the captures and a `{result, view, step, action, text}` object per line, with `result`
+`ok`, `fail`, `value` or `warning`.
+
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
 
 ## kit probe — layout measurements
 
 `kit probe TARGET [flags]` opens the page at each width the way `kit shot` does (a fresh
-browser context, cookie consent from `[page]`, network idle, `--wait-for`, fonts, `--settle`,
+browser context, the `[page]` setup, network idle, `--wait-for`, fonts, `--settle`,
 a fresh start when the dev server reloads the page) and measures its layout with one script in
 the page. It replaces 73 scratch copies of such measurements: `measure.mjs`, `overflow.mjs`,
 `probe.mjs`, `px.mjs`.
@@ -360,7 +470,7 @@ Flags:
 
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
   and 1440 with 390 26 times). `--height` is 900, `--mobile` emulates a phone, and the device
-  pixel ratio is 2 under 600 px, as in `kit shot`.
+  pixel ratio is 2 under 600 px, as in `kit shot`. `--reduced-motion` works as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
@@ -659,8 +769,9 @@ The scene contract of the four project renderers stays:
   video, is an error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop
   the downloads and the mix too;
 - film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
-  `trackDrop`, the second of the drop in the audio file, and `drop`, the film's second it lands
-  on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit` (0.84) and `leadLowpass` (Hz).
+  `trackDrop`, the second of the drop in the audio file, which `kit film music` measures, and
+  `drop`, the film's second it lands on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit`
+  (0.84) and `leadLowpass` (Hz).
 
 `FILM` is film.json with the flags applied: `--no-captions` sets `FILM.captions = false`,
 `--param KEY=VALUE` sets a dotted path such as `music.bpm=148` (the value is JSON when it parses,
@@ -859,7 +970,50 @@ $ kit film sound ~/dev/polyshop/design/video/films/results --no-music --measure
 -15.4 LUFS, true peak -1.4 dBTP, range 10.7 LU
 ```
 
-Next, in a separate PR: music analysis (BPM, drops).
+**`kit film music AUDIO… [--near T]`** measures what film.json's `music` needs from an audio
+file: the tempo (`bpm`), the second of the drop in the file (`trackDrop`) and `offset`, the
+seconds from the drop to the drums' next beat when the slam is off their grid. It is the method
+of polyshop's `runtime/music/analysis/pool_measure.py`, which started from a scout's guess of
+the drop and the tempo; kit finds both itself. One line per file, then three more drop
+candidates after `also`:
+
+```
+$ kit film music runtime/music/drake-21-savage-rich-flex.m4a runtime/music/travis-scott-dumbo.m4a
+runtime/music/drake-21-savage-rich-flex.m4a bpm 153.2, drop 32.02 s (low +35.1 dB, mix +18.2 dB), offset 0.00 s; also 85.28 s (low +28.9 dB, mix +13.3 dB), 60.21 s (low +25.5 dB, mix +12.0 dB), 132.28 s (low +20.6 dB, mix +13.2 dB)
+runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +15.3 dB), offset 0.22 s; also 176.00 s (low +16.6 dB, mix +6.7 dB), 225.05 s (low +12.3 dB, mix +6.1 dB), 77.68 s (low +11.1 dB, mix +2.7 dB)
+```
+
+- ffmpeg decodes the file to mono at 22,050 Hz. kit takes the power of the mix and of the band
+  under 150 Hz (a 4th-order Butterworth run forwards and backwards) in 20 ms windows, and an
+  onset curve: the rise of a log spectrum in 24 bands, a 23 ms window every 2.9 ms, whose
+  peaks are the hits;
+- the candidates: every 0.1 s from 1 s in, the 3 s after against the 3 s before, scored by the
+  low band's jump (at most 40 dB) plus twice the mix's. The 3 s after must be within 9 dB of
+  the track's loud level, and a mix 50 dB under it before is the file starting. The strongest
+  is the drop; the others score 12 or more and lie 4 s apart;
+- the slam: within 1 s of the candidate, the rise of the low band to within 6 dB of its level
+  in the 2 s after, nearest the candidate, moved onto the strongest onset within 80 ms;
+- the tempo: the grid from 88 to 176 BPM, at its best phase, that collects the most onset
+  strength over up to 40 s after the slam, then a least-squares line through the onset peaks
+  on its beats over up to 120 s; a whole number when within 0.03 of one. The octave is fixed,
+  so a track felt at 75 reads 150. Trap's kicks on dotted beats make the grid at 2/3 of the
+  tempo nearly as strong as the real one, so of two tempos 3:2 apart the faster wins when it
+  scores 75 % of the slower;
+- the drop is the grid's beat when the slam is within 45 ms of one, and `offset` is 0.
+  Otherwise the drop stays on the slam, lined up on the hits a whole number of beats after it,
+  and `offset` is the time to the drums' next beat;
+- `low` and `mix` are the power of the 2 s after the drop over the 2 s before;
+- `--near T` measures the candidate nearest T instead of the strongest one, or, with none
+  within 1 s of T, the low band's rise nearest T. A T past the end exits with 2. A file under
+  8 s or a silent one is an error, and with under 5 s after the drop, or no hits in them, the
+  line says `no tempo`;
+- `--json` prints an array: `path`, `duration`, `bpm` (null for `no tempo`), `drop`, `offset`,
+  `low_db`, `mix_db` (both null for a drop in the first 0.25 s, `at the start` in the line) and
+  `others`, each `{ drop, low_db, mix_db }`;
+- on the 31 tracks of polyshop's `pool.json` and `round2.json` (October 2026) every tempo
+  came within 0.5 BPM of the record, and `--near` put 30 drops within 50 ms of it. The
+  strongest candidate was the recorded drop in 22 tracks, and 7 more list it after `also`. A
+  4-minute track takes about 1 s.
 
 The film commands share a Chromium started with the switches of `kit shot` plus
 `--allow-file-access-from-files`, which the Sundial, polyshop and ratecard renderers pass so
@@ -869,7 +1023,7 @@ glyph edges may differ by a hair from their renders.
 Sources:
 
 - `~/dev/Sundial/design/video/{render,soundtrack}.mjs` and `site-files.sh`;
-- `~/dev/polyshop/design/video/*`;
+- `~/dev/polyshop/design/video/*` and `runtime/music/analysis/pool_measure.py`;
 - `~/dev/ratecard/design/video/render.mjs`;
 - `~/dev/folio/scripts/render-scenes.mjs`.
 
@@ -1172,7 +1326,10 @@ signals a process. `--json` prints the results of all three commands as structur
 seconds it took to answer, null when it was already running).
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
-and 296 times with an `until grep` loop over a log.
+and 296 times with an `until grep` loop over a log. In two weeks of October 2026 they wrote 947
+poll loops (`until` or `while` with `sleep`) in 33 sessions on box (acme-dashboard 543, vaultly
+203) and 106 on the Mac, most of them waiting for a log to show one of several markers, such as
+a ready line or an error.
 
 **`kit wait`** waits for one thing, checking again every 200 ms, and gives up after `--timeout S`
 seconds (30 by default):
@@ -1181,8 +1338,14 @@ seconds (30 by default):
   3xx status is checked on the first answer, without following the redirect. The request goes
   through the proxy variables like curl, and `NO_PROXY` keeps localhost direct;
 - `--port P`: 127.0.0.1 or ::1 accepts a TCP connection on P;
-- `--file F [--contains TEXT]`: the file or directory exists; with `--contains` it is a file
-  that holds the text, read whole at each check;
+- `--file F [--contains TEXT]... [--match REGEX]...`: the file or directory exists; with
+  markers, a line of the file holds one of the texts or matches one of the regular expressions
+  (Rust `regex` syntax). Both flags repeat, and the wait ends at the first marker found, the
+  earliest line first, then the order `--contains` before `--match`. A line ends at `\n`,
+  `\r\n` or `\r`, and the unfinished last line counts once it holds a character, so an empty
+  file has no lines. The first check reads the whole file, a later
+  one only what it gained, and the whole file again when it shrank or another file took its
+  name. A marker that was already there before the wait ends it at once;
 - `--pid N`: the process has exited; a zombie counts as exited.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
@@ -1191,20 +1354,35 @@ one line with what it saw and how long it took:
 ```
 $ kit wait --url http://localhost:4321/
 http://localhost:4321/ answered 200 OK after 2.2s
-$ kit wait --file runtime/dev.log --contains "ready in" --timeout 5
-kit: runtime/dev.log: gave up after 5s: no "ready in" in 2 KB
+$ kit wait --file runtime/dev.log --contains "ready in" --match '(?i)\berror\b' --timeout 10
+runtime/dev.log matches /(?i)\berror\b/ on line 7: Error: listen EADDRINUSE :::4321 after 1.8s
 ```
 
-On timeout it exits with 1 and names the last thing it saw: the status that came back, the
-connection error, a missing file or a process still running. When the deadline cuts the last
-request short and it times out, kit names what the attempt before it saw. `--json` prints
+The line names the marker found, with its line number and text; kit exits with 0 for any
+marker, so the agent reads which one it was. On timeout it exits with 1 and names the last thing
+it saw: the status that came back, the connection error, a missing file, a process still
+running, or for markers all of them with the bytes read and the last line that was not blank
+(`no "ready in" or /(?i)\berror\b/ in 114 B, last line: compiling module 6`). When the
+deadline cuts the last request short and it times out, kit names what the attempt before it
+saw. `--json` prints
 `target`, `ready`, `seconds` and `last` in both cases. `--status` without `--url` and
-`--contains` without `--file` exit with 2, and so does a `--timeout` too large for the clock.
+`--contains` or `--match` without `--file`, a `--match` that does not parse and a `--contains`
+with a line break exit with 2, and so does a `--timeout` too large for the clock.
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--timeout 30]` opens every page of a site at 1440, 390
-and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do.
+`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--timeout 30]` opens
+every page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
+`tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
+1440, 390 and 360; a width outside 1 to 10000 and an empty `widths` exit 2. A phone-only site,
+such as box's Mini App, takes its own width:
+
+```toml
+[site]
+widths = [393]
+dashes = false
+```
+
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
 site over HTTP as well, or alone without TARGET. The pages are, in order:
 
@@ -1214,9 +1392,9 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
   listed sitemap that is missing or is not a sitemap stops the check with exit 1;
 - TARGET alone, with a note on stderr.
 
-Each page opens as in `kit probe` (a fresh browser context, cookie consent from `[page]`,
-network idle, fonts, a fresh start when the dev server reloads the page). The problems, one
-line each, after the page's path:
+Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
+`--reduced-motion`, network idle, fonts, a fresh start when the dev server reloads the page). The
+problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"
@@ -1235,8 +1413,9 @@ kit: problems on 4 of 22 pages
 - `status N`: a response other than 200;
 - `page error` and `console error`: what Playwright's `pageerror` and `console` events give,
   except the failed load of a page whose status is already reported;
-- overflow at any of the three widths, the line of `kit probe` after the width;
-- `dash`: an em or en dash in visible text;
+- overflow at any width, the line of `kit probe` after the width;
+- `dash`: an em or en dash in visible text, unless `dashes = false` in `[site]`, for sites that
+  use them on purpose, in ranges such as 50–199 and in Russian punctuation;
 - `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
   case, such as `forbidden = ["бета", "демо", "макет"]`; an empty word exits 2;
 - `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
@@ -1244,9 +1423,9 @@ kit: problems on 4 of 22 pages
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
   renamed;
-- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at 1440, one line per rule:
-  the first element, how many more there are, and what is wrong with the first. axe-core 4.13.0
-  is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
+- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at the first width, one line
+  per rule: the first element, how many more there are, and what is wrong with the first.
+  axe-core 4.13.0 is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
   sandboxed frames, where axe cannot run and would hold the audit up. A page that is not HTML,
   such as a feed, is not audited;
@@ -1328,13 +1507,27 @@ command = "cargo test"
 paths = ["src/**", "Cargo.*"]
 profiles = ["quick"]
 
+[test.build]
+command = "pnpm build"
+paths = ["site/**"]
+
 [test.e2e]
-command = "pnpm exec playwright test"
+command = "PORT={port} pnpm exec playwright test"
 paths = ["site/**", "tests/**"]
+needs = ["build"]
 weight = 2
+timeout = 1200
+env = { CI = "1" }
+home = "temp"
+
+[test.containers]
+command = "tests/containers.sh"
+manual = true
+profiles = ["full"]
 ```
 
-- A stage is `[test.NAME]`, run in the order of the file. The name takes ASCII letters,
+- A stage is `[test.NAME]`, run in the order of the file, except that a stage moves after the
+  stages it needs. The name takes ASCII letters,
   digits, `-` and `_`, and two names that differ only in case exit 2, since their logs would
   be one file on the Mac. `command` is a shell line, run with `sh -c` at the project root, so
   `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
@@ -1344,6 +1537,20 @@ weight = 2
   Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
   `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
   slots the stage takes.
+- `timeout = S` replaces `--timeout` for the stage. `env` adds variables to its environment.
+  `home = "temp"` gives it a new HOME under the system temporary directory, as box's `suite.sh`
+  does, removed after the stage; a kit killed with SIGKILL leaves it there. `{port}` in
+  `command` or an `env` value takes a free loopback port under kit's port lock, as `kit dev`
+  does, so stages in two worktrees get different ports; the stage gets it as `{port}` and as
+  `KIT_TEST_PORT`, and holds it until its group has ended. The log's first lines name the
+  port and the HOME.
+- `needs = ["build"]` names stages that must pass earlier in the same run: picking a stage, by
+  `--changed`, `--rerun-failed` or `--profile`, picks what it needs, and a stage whose need
+  failed prints `skipped  needs build`. An unknown name or a cycle exits 2.
+- `manual = true` keeps a stage, such as a container suite of 30 minutes, out of `--all`,
+  `--changed` and `--rerun-failed`: it runs only through a `--profile` that lists it, or as
+  the need of a picked stage. When every stage is manual, a run without `--profile` says so
+  and runs nothing.
 - `--changed` takes the files changed since the merge base with origin's default branch
   (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
   unstaged changes, both names of a rename, and untracked files that git does not ignore. It
@@ -1371,7 +1578,7 @@ weight = 2
   is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
   the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
   positive number exits 2.
-- `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
+- `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
   SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
   exits with 128 + the signal; a signal during that grace, between stages or while a stage
@@ -1380,8 +1587,7 @@ weight = 2
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
 
-Next: a stage's own timeout and environment (a temporary HOME as in `suite.sh`), stages in
-parallel, removal of old runs.
+Next: stages in parallel, removal of old runs.
 
 ## kit sessions — transcripts
 
@@ -1630,7 +1836,7 @@ run, kit writes nothing and exits 1. Right before each rename kit checks the siz
 more; a change found then stops the run, and kit lists the files it wrote before it. A write
 that lands between that last check and the rename is lost.
 
-## kit ssh run, kit deploy
+## kit ssh run, kit ssh read, kit deploy
 
 **`ssh run ALIAS SCRIPT [--write] [--out F] [--timeout 60] [--lines 80]`** runs a local script
 on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
@@ -1697,6 +1903,41 @@ passes no `--write` for a script that writes misleads them. Read-Only Inspection
 `kit ssh run`: on the owner's servers only Acme Server Operations does, once the owner has
 allowed server work in the session, and it excludes a script that prints database rows, logs,
 mail or other user data, which kit would keep in its log on box.
+
+**`ssh read ALIAS (--unit U [--user] | --container C | --file PATH) [--since T] [--until T]
+[--grep REGEX] [-i] [--lines 50] [--out F] [--timeout 60]`** prints the last lines of a
+systemd unit's journal, a docker container's log or a file on a host. kit builds the remote
+command and quotes every value itself, so a pattern or path with spaces and quotes needs no
+quoting of its own:
+
+- `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
+  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep` the
+  journal is filtered by `--grep=REGEX` (PCRE) and cut with `tail -n N`, since journalctl 255
+  prints `-n` with `-g` newest first. No entries, also for a unit that does not exist, print
+  `-- No entries --` and exit 0; a bad pattern exits 1.
+- `--container` runs `docker logs --timestamps --tail N [--since] [--until] -- C 2>&1`, stdout
+  and stderr together. With `--grep` kit checks the container exists, then keeps the last N
+  lines of `docker logs` through `grep -E`.
+- `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
+  path, or one starting with `~/`, is in the ssh user's home directory.
+- `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
+  (also with `T`) on the host's clock; any other form, and either with `--file`, exits 2.
+  `-i` matches `--grep` regardless of case. A filter that matches nothing exits 0; a missing
+  container or file exits 1 with the host's message.
+
+The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
+`--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
+before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
+`bash -s` reading kit's own command, which only reads, so auto mode can take `ssh read` for a
+read; what it reads stays in kit's log on box, so logs that hold user data on the owner's
+servers still need the owner's go-ahead.
+
+```
+$ kit ssh read web --unit nginx --since 2h --grep "upstream timed out" -i --lines 2
+2026-10-29T13:02:11+02:00 web nginx[811]: upstream timed out (110) while reading response
+2026-10-29T14:15:40+02:00 web nginx[811]: upstream timed out (110) while reading response
+web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log
+```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
