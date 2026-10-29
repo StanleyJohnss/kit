@@ -206,13 +206,16 @@ impl Scene {
         }
         let url = url::Url::from_file_path(dir.join(html.file_name().unwrap_or_default()))
             .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", html.display()))?;
-        // A film's directory names it, and so does a scene file of another name, so that the
-        // scenes in one directory get files of their own.
+        // A film's directory names it. A scene file of another name adds its stem, so that the
+        // scenes in one directory get files of their own and `a/index.html` and `b/index.html`
+        // do not share one.
+        let dir_name = dir.file_name().unwrap_or("film".as_ref()).to_string_lossy();
         let name = match (html.file_name(), html.file_stem()) {
-            (Some(file), Some(stem)) if file != "scene.html" => stem,
-            _ => dir.file_name().unwrap_or("film".as_ref()),
+            (Some(file), Some(stem)) if file != "scene.html" => {
+                format!("{dir_name}-{}", stem.to_string_lossy())
+            }
+            _ => dir_name.into_owned(),
         };
-        let name = name.to_string_lossy().into();
         let timeout = Duration::from_secs(args.timeout);
         let url = url.into();
         Ok(Scene { name, dir, url, film, width, height, duration, scale, timeout })

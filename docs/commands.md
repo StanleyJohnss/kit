@@ -667,9 +667,9 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   effects only; a missing `--music` file, bad `music` values, a cue sfx.json does not name and
   cues without sfx.json exit with 2;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
-  directory, or the scene file's name without `.html` when FILM is an HTML file other than
-  `scene.html`, so the scenes of one directory get files of their own; `--out` must end in
-  `.mp4`, and the path is printed absolute. Every 300 frames kit prints the progress to stderr;
+  directory, or `DIR-STEM` when FILM is an HTML file other than `scene.html`, STEM being its
+  name without `.html`, so the scenes of one directory get files of their own; `--out` must end
+  in `.mp4`, and the path is printed absolute. Every 300 frames kit prints the progress to stderr;
 - missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
   whose box is not the film's width and height, exit with 2. The page's errors are printed as
   warnings after the file.
@@ -758,7 +758,8 @@ $ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
 - the video goes through `scale=W:H:flags=lanczos` with `render`'s conversion to
   limited-range BT.709 and its color flags, libx264 `-preset slow -pix_fmt yuv420p -movflags
   +faststart` and AAC 128k, so a full-range or BT.601 source comes out as limited-range
-  BT.709;
+  BT.709. An untagged source is taken as BT.709 and only gets the tags. A BT.2020 or HDR (PQ,
+  HLG) source is scaled with its own matrix and tags and a warning, as kit does not tone-map;
 - `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
   through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
 - a video whose aspect ratio is not the profile's, a poster time at or past the end and an
