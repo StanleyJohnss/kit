@@ -9,6 +9,7 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,7 +30,7 @@ use crate::page::{self, Load, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
-use crate::{doctor, slot, soundtrack, tools};
+use crate::{doctor, process, slot, soundtrack, tools};
 
 mod video;
 
@@ -350,6 +351,9 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     let scene = Scene::load(&args.scene, args.fps)?;
     let fps = scene.fps()?;
     let mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
+    // The browser's handlers stay installed after its run and chain to these, so a signal
+    // while the encoder finishes and the soundtrack goes in still stops kit.
+    let _signals = process::Signals::catch();
     // yuv420p keeps colour for 2×2 pixel blocks, so x264 refuses odd sides.
     if scene.width % 2 == 1 || scene.height % 2 == 1 {
         return Err(usage(format!(
@@ -407,6 +411,9 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             let (video, film) = (Temp::new(dir)?, Temp::new(dir)?);
             encoder.finish(&video.0)?;
             soundtrack::mux(&ffmpeg, &video.0, &audio.0, &film.0)?;
+            if process::interrupted() != 0 {
+                bail!("interrupted");
+            }
             film.keep(&out)?
         }
     };
@@ -463,7 +470,7 @@ impl Encoder {
         command.args(["-vf", &scale]).args(BT709);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string()]);
         command.args(["-pix_fmt", "yuv420p", "-profile:v", "high", "-fps_mode", "cfr"]);
-        command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(temp);
+        command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(tools::ffmpeg_url(temp));
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -487,11 +494,18 @@ impl Encoder {
     }
 
     /// Waits for ffmpeg, whose input `end_input` closed, and moves the video to `out`. Returns
-    /// its size.
+    /// its size. A signal kit caught meanwhile stops ffmpeg, as dropping the encoder does.
     fn finish(mut self, out: &Path) -> Result<u64> {
-        let status = self.child.wait();
-        self.reaped = status.is_ok();
-        let status = status?;
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            if process::interrupted() != 0 {
+                bail!("interrupted");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        self.reaped = true;
         if !status.success() {
             bail!("ffmpeg failed ({status})");
         }
@@ -634,7 +648,11 @@ fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
         let mut mix = mix.clone();
         mix.add_cues(&ffmpeg, cues).await?;
         if mix.is_empty() {
-            let message = format!("{}: no music and no window.CUES, nothing to mix", scene.name);
+            // The one warning of the mix is that film.json's music file was not found.
+            let music =
+                mix.warnings.first().map(|warning| warning.trim_end_matches(": effects only"));
+            let music = music.unwrap_or("no music");
+            let message = format!("{}: {music} and no window.CUES, nothing to mix", scene.name);
             return Err(Stop::Failed(usage(message)));
         }
         let temp = Temp::new(dir)?;

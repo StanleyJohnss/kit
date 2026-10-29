@@ -6,7 +6,6 @@
 
 use std::cell::RefCell;
 use std::fs::{self, File, TryLockError};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{ErrorKind, Write};
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
@@ -46,6 +45,8 @@ use crate::tools;
 const IDLE: u64 = 120;
 /// How long Chromium may take to start and write its DevTools endpoint.
 const LAUNCH: Duration = Duration::from_secs(30);
+/// The size at which the keeper empties Chromium's log.
+const LOG_LIMIT: u64 = 16 << 20;
 
 /// Playwright's `chromiumSwitches` and headless switches, without the leading dashes.
 const FLAGS: &[&str] = &[
@@ -383,8 +384,9 @@ async fn take(lock: &File, shared: bool, limit: Duration) -> Result<()> {
 }
 
 /// A shared Chromium's files: the keeper's pidfile `browser-<hash>`, and `<state>/browser/<hash>/`
-/// with the profile, Chromium's log, `launch.lock`, `use.lock` and `exited`. The hash covers the
-/// executable, the switches and the rendering environment.
+/// with the profile, Chromium's log, `launch.lock`, `use.lock` and `exited`. The hash, FNV-1a so
+/// that every kit build gives the same, covers the executable, the switches and the rendering
+/// environment.
 struct Shared {
     name: String,
     dir: PathBuf,
@@ -392,10 +394,15 @@ struct Shared {
 
 impl Shared {
     fn new(command: &[String]) -> Result<Shared> {
-        let mut hasher = DefaultHasher::new();
-        command.hash(&mut hasher);
-        rendering_env().hash(&mut hasher);
-        Shared::named(&format!("browser-{:016x}", hasher.finish()))
+        let env = rendering_env();
+        let parts = command
+            .iter()
+            .map(String::as_str)
+            .chain(env.iter().flat_map(|(key, value)| [key.as_str(), value.as_str()]));
+        // Each part ends with a 0 byte, which no argument or variable holds.
+        let bytes: Vec<u8> = parts.flat_map(|part| part.bytes().chain([0])).collect();
+        let hash = dev::fnv1a(&bytes);
+        Shared::named(&format!("browser-{hash:016x}"))
     }
 
     fn named(name: &str) -> Result<Shared> {
@@ -413,6 +420,11 @@ impl Shared {
         self.dir.join("exited")
     }
 
+    /// Chromium's and the keeper's output.
+    fn log(&self) -> PathBuf {
+        self.dir.join("chromium.log")
+    }
+
     fn lock(&self, name: &str) -> Result<File> {
         let path = self.dir.join(format!("{name}.lock"));
         File::options()
@@ -426,10 +438,9 @@ impl Shared {
     /// DevTools endpoint. The group of a keeper that was killed, Chromium with it, is stopped
     /// first, and its profile removed.
     async fn start(&self, command: &[String], idle: u64) -> Result<String> {
-        process::stop(&self.name, Duration::from_secs(2))?;
-        remove_profile(&self.profile());
+        self.stop().await?;
         let _ = fs::remove_file(self.exited());
-        let log = self.dir.join("chromium.log");
+        let log = self.log();
         let _ = fs::remove_file(&log);
         let kit = std::env::current_exe().context("finding kit's own path")?;
         let mut keeper = vec![
@@ -453,11 +464,23 @@ impl Shared {
                 bail!("Chromium exited at start; its output is in {}", log.display());
             }
             if Instant::now() >= deadline {
-                process::stop(&self.name, Duration::from_secs(2))?;
+                self.stop().await?;
                 bail!("Chromium did not start in 30s; its output is in {}", log.display());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Stops the keeper's process group, Chromium with it, and removes the profile. Both wait
+    /// for seconds, so they run on a blocking thread and a signal still stops kit meanwhile.
+    async fn stop(&self) -> Result<()> {
+        let (name, profile) = (self.name.clone(), self.profile());
+        tokio::task::spawn_blocking(move || {
+            process::stop(&name, Duration::from_secs(2))?;
+            remove_profile(&profile);
+            Ok(())
+        })
+        .await?
     }
 
     /// The launch lock, held, when no call uses Chromium or is connecting to it and the last
@@ -500,6 +523,8 @@ pub struct KeeperArgs {
 }
 
 pub fn keep(args: KeeperArgs) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    watch_keeper();
     let shared = Shared::named(&args.name)?;
     let (program, rest) = args.command.split_first().context("no Chromium command")?;
     let mut command = std::process::Command::new(program);
@@ -522,19 +547,60 @@ pub fn keep(args: KeeperArgs) -> Result<()> {
     let _launch = loop {
         thread::sleep(Duration::from_secs(1));
         if let Some(status) = chromium.try_wait()? {
-            let _ = fs::write(shared.exited(), status.to_string());
+            // Through a temporary file, so a starter never reads it empty.
+            let temp = shared.dir.join("exited.tmp");
+            if fs::write(&temp, status.to_string()).is_ok() {
+                let _ = fs::rename(&temp, shared.exited());
+            }
             let launch = shared.lock("launch")?;
             launch.lock()?;
             break launch;
         }
         if let Some(launch) = shared.idle(idle) {
             terminate(&mut chromium);
+            // Nothing went wrong, so the log goes too. No call opens use.lock without the
+            // launch lock, which the keeper holds; launch.lock itself stays, since a call may
+            // hold it open already.
+            let _ = fs::remove_file(shared.log());
+            let _ = fs::remove_file(shared.dir.join("use.lock"));
             break launch;
+        }
+        // Chromium appends to its log, so emptying it keeps the log bounded on a machine that
+        // never idles.
+        if fs::metadata(shared.log()).is_ok_and(|log| log.len() > LOG_LIMIT) {
+            let _ = File::options().write(true).open(shared.log()).and_then(|log| log.set_len(0));
         }
     };
     process::forget(&shared.name, i32::try_from(std::process::id())?)?;
     remove_profile(&shared.profile());
     Ok(())
+}
+
+/// On macOS nothing ends Chromium with a keeper that was killed outright, so the keeper first
+/// forks a watchdog into its process group: once the keeper is gone, the watchdog kills the
+/// group, Chromium and itself with it.
+#[cfg(target_os = "macos")]
+fn watch_keeper() {
+    // SAFETY: getpid and getpgrp have no preconditions.
+    let keeper = unsafe { libc::getpid() };
+    // A keeper that does not lead its group would take other processes down with it.
+    if unsafe { libc::getpgrp() } != keeper {
+        return;
+    }
+    // SAFETY: the keeper has only its main thread yet, and the child calls only
+    // async-signal-safe functions.
+    if unsafe { libc::fork() } == 0 {
+        loop {
+            // SAFETY: as above.
+            unsafe {
+                libc::sleep(1);
+                if libc::getppid() != keeper {
+                    libc::kill(-keeper, libc::SIGKILL);
+                    libc::_exit(0);
+                }
+            }
+        }
+    }
 }
 
 /// Sends Chromium SIGTERM and kills it when it has not exited in 5 seconds.

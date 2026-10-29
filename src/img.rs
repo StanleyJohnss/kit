@@ -755,6 +755,9 @@ fn name_results(
         (Some(dir), None) => dir.to_path_buf(),
         (None, _) => default_out(ctx.project.as_ref(), "img")?,
     };
+    if out.is_some() {
+        check_dir(&dir)?;
+    }
     let mut jobs = Vec::new();
     for file in files {
         let input = Input::open(file)?;
@@ -766,6 +769,17 @@ fn name_results(
         jobs.push(Job { input, path, format, rows: None, warnings: Vec::new() });
     }
     Ok((jobs, named.is_some()))
+}
+
+/// Refuses an `--out` directory that is a file or lies under one, before anything is written.
+fn check_dir(dir: &Path) -> Result<()> {
+    let found = dir.ancestors().find_map(|path| fs::metadata(path).ok().map(|meta| (path, meta)));
+    match found {
+        Some((path, meta)) if !meta.is_dir() => {
+            Err(usage(format!("--out: {} is not a directory", path.display())))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuses results that would replace an input, of a job or among `others`, or one another, by
@@ -938,6 +952,15 @@ pub struct Staged {
 /// The first half of `write_file`: writes the temporary file and gives it the permissions of
 /// the existing file, without renaming it.
 pub fn stage_file(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<Staged> {
+    let staged = stage(path, write)?;
+    staged.keep_mode()?;
+    Ok(staged)
+}
+
+/// Writes the temporary file through `write` with its own permissions, for a writer such as
+/// ffmpeg that opens it again by name and could not open a read-only copy of the old mode;
+/// `Staged::keep_mode` copies that mode once the file is written.
+pub fn stage(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<Staged> {
     let staged = (|| -> Result<Staged> {
         let target = link_target(path)?;
         let dir = parent(&target);
@@ -945,7 +968,6 @@ pub fn stage_file(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result
         let (temp, file) = temp_file(&dir)?;
         let staged = Staged { path: path.to_path_buf(), target, temp: Some(temp) };
         write(file)?;
-        keep_mode(staged.temp.as_ref().expect("set above"), &staged.target)?;
         Ok(staged)
     })();
     staged.with_context(|| format!("writing {}", path.display()))
@@ -974,6 +996,17 @@ pub fn rename_over(temp: &Path, path: &Path) -> Result<u64> {
 }
 
 impl Staged {
+    /// The temporary file.
+    pub fn temp(&self) -> &Path {
+        self.temp.as_deref().expect("set until commit")
+    }
+
+    /// Gives the temporary file the permissions of the existing file, without set-id bits.
+    pub fn keep_mode(&self) -> Result<()> {
+        keep_mode(self.temp(), &self.target)
+            .with_context(|| format!("writing {}", self.path.display()))
+    }
+
     /// Renames the temporary file over the path and returns the size written.
     pub fn commit(mut self) -> Result<u64> {
         let temp = self.temp.take().expect("taken only here");
