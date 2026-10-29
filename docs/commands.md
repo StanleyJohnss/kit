@@ -158,15 +158,28 @@ inline Pillow snippets.
   outside the image exits with 2.
 - `zoom FILE... --scale N` or `--width W`: nearest-neighbour when it enlarges an image of up to
   64 px, such as an icon of 16–48 px, and Lanczos otherwise; `--filter nearest|smooth` picks
-  one.
+  one. Lanczos works on colours premultiplied by alpha, so transparent edges get no dark
+  fringe.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
 
 Results go to `img/` in the output directory, named after the input with a suffix: `-crop`,
 `-x8` or `-w720`, and none for `convert`. A `--out` with an image extension is the file for a
-single input, and its extension sets the format; any other `--out` is a directory. Without such an `--out` a
-result keeps the input's format, and a JPEG input is written at quality 90. JPEG has no
-transparency, so transparent pixels go on white. An input that is missing or is not an image
-exits with 2. `--json` prints the files.
+single input, and its extension sets the format; any other `--out` is a directory. Without such
+an `--out` a result keeps the input's format, and a JPEG input is written at quality 90. JPEG
+has no transparency, so transparent pixels go on white.
+
+kit checks every input and result before it writes anything, and exits with 2 for:
+
+- an input that is missing or is not an image;
+- a result that would replace an input, also through a symlink or, on the Mac, another case of
+  the name, unless `--out` names the single input itself;
+- two results with one name;
+- a result with more than 100 million pixels, which kit could not read back, or more than
+  WebP's 16384 or JPEG's 65535 px on a side.
+
+Each result goes to a temporary file that is then renamed, so a failed write leaves the old file
+as it was. The files written before a failure are listed before the error. `--json` prints the
+files.
 
 Next, in separate PRs:
 

@@ -105,12 +105,7 @@ where
 
 /// `--format` of kit shot: PNG or JPEG, the formats Chromium captures.
 fn capture_format(text: &str) -> Result<Format, String> {
-    match text.parse()? {
-        Format::Webp => {
-            Err(format!("{text}: kit shot writes png or jpeg; kit img convert writes webp"))
-        }
-        format => Ok(format),
-    }
+    Format::parse(text, false)
 }
 
 /// `format` in `[shot]` and its presets.
@@ -251,17 +246,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let schemes = schemes.unwrap_or_else(|| vec![Scheme::Light]);
     // A file name in --out picks the format unless --format says otherwise.
     let named = args.out.as_deref().map(named_format).transpose()?.flatten();
-    let configured = pick!(format);
-    let format = match (args.format, named) {
-        (Some(format), Some(named)) if format.extension() != named.extension() => {
-            return Err(usage("--format does not match the extension of --out"));
-        }
-        (Some(format), _) => format,
-        (None, Some(named)) => {
-            configured.filter(|format| format.extension() == named.extension()).unwrap_or(named)
-        }
-        (None, None) => configured.unwrap_or(Format::Png),
-    };
+    let format = Format::choose(args.format, named, pick!(format).unwrap_or(Format::Png))?;
     let mut views = Vec::new();
     for &width in &widths {
         for &scheme in &schemes {

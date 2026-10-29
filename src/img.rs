@@ -1,9 +1,10 @@
 //! `kit img`: image operations inside the binary, so agents need no Pillow, ImageMagick, sharp
 //! or sips.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -11,7 +12,7 @@ use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
-use image::imageops::FilterType;
+use image::imageops::{self, FilterType};
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Rgb, RgbImage};
 
 use crate::Ctx;
@@ -96,26 +97,49 @@ impl FromStr for Format {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Format, String> {
+        Format::parse(text, true)
+    }
+}
+
+impl Format {
+    /// Parses `png`, `jpeg`, `jpeg:QUALITY` and, when `webp` allows it, `webp`.
+    pub fn parse(text: &str, webp: bool) -> Result<Format, String> {
         let (name, quality) = text.split_once(':').map_or((text, None), |(n, q)| (n, Some(q)));
         match (name.to_ascii_lowercase().as_str(), quality) {
             ("png", None) => Ok(Format::Png),
-            ("webp", None) => Ok(Format::Webp),
+            ("webp", None) if webp => Ok(Format::Webp),
             ("jpeg" | "jpg", None) => Ok(Format::Jpeg(80)),
             ("jpeg" | "jpg", Some(quality)) => match quality.parse() {
                 Ok(quality @ 1..=100) => Ok(Format::Jpeg(quality)),
                 _ => Err(format!("JPEG quality must be 1 to 100, not {quality}")),
             },
-            _ => Err(format!("{text}: use png, jpeg, jpeg:QUALITY or webp")),
+            _ if webp => Err(format!("{text}: use png, jpeg, jpeg:QUALITY or webp")),
+            _ => Err(format!("{text}: use png, jpeg or jpeg:QUALITY; kit img convert writes webp")),
         }
     }
-}
 
-impl Format {
     pub fn extension(self) -> &'static str {
         match self {
             Format::Png => "png",
             Format::Jpeg(_) => "jpg",
             Format::Webp => "webp",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Format::Png => "PNG",
+            Format::Jpeg(_) => "JPEG",
+            Format::Webp => "WebP",
+        }
+    }
+
+    /// The most pixels the format holds on a side.
+    fn max_side(self) -> u32 {
+        match self {
+            Format::Png => u32::MAX,
+            Format::Jpeg(_) => 65_535,
+            Format::Webp => 16_384,
         }
     }
 
@@ -131,6 +155,24 @@ impl Format {
                 Err(usage(format!("{}: kit writes .png, .jpg or .webp", path.display())))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// The format of a result: the one a flag asks for, which must match the extension of
+    /// `--out`; else the one that extension names; else `fallback`. A fallback of the
+    /// extension's format wins over it, so a JPEG keeps its quality.
+    pub fn choose(
+        asked: Option<Format>,
+        named: Option<Format>,
+        fallback: Format,
+    ) -> Result<Format> {
+        match (asked, named) {
+            (Some(asked), Some(named)) if asked.extension() != named.extension() => {
+                Err(usage("--format does not match the extension of --out"))
+            }
+            (Some(asked), _) => Ok(asked),
+            (None, Some(named)) if named.extension() != fallback.extension() => Ok(named),
+            (None, _) => Ok(fallback),
         }
     }
 }
@@ -157,20 +199,16 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 fn info(ctx: &Ctx, files: &[PathBuf]) -> Result<()> {
     let mut results = Vec::new();
     for file in files {
-        let unreadable =
-            |error: &dyn std::fmt::Display| usage(format!("{}: {error}", file.display()));
-        let reader = ImageReader::open(file).map_err(|error| unreadable(&error))?;
-        let reader = reader.with_guessed_format().map_err(|error| unreadable(&error))?;
-        let (width, height) = reader.into_dimensions().map_err(|error| unreadable(&error))?;
-        let bytes = fs::metadata(file)?.len();
-        results.push(FileResult { path: shown(file)?, width, height, bytes, warnings: Vec::new() });
+        let Input { path, width, height, .. } = Input::open(file)?;
+        let bytes = fs::metadata(&path)?.len();
+        results.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
     }
     print_files(ctx.json, &results)
 }
 
 fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
-    let (image, format) = load(&args.file)?;
-    let (width, height) = image.dimensions();
+    let jobs = plan(ctx, std::slice::from_ref(&args.file), args.out.as_deref(), "-crop", None)?;
+    let (width, height, format) = (jobs[0].input.width, jobs[0].input.height, jobs[0].format);
     let [x, y, w, h] = match (args.area, args.frac) {
         (Some(area), _) => area,
         (None, Some(frac)) => {
@@ -193,177 +231,275 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
             "the box {x},{y} {w}x{h} is not inside the {width}x{height} image"
         )));
     }
-    let (path, format) =
-        destination(ctx, args.out.as_deref(), true, &args.file, "-crop", None, format)?;
-    let saved = save(&image.crop_imm(x, y, w, h), &path, format)?;
-    print_files(ctx.json, &[saved])
+    check_size(w, h, format)?;
+    write_all(ctx, &jobs, |_, image| image.crop_imm(x, y, w, h))
 }
 
 fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
-    let single = distinct_names(&args.files)?;
-    let mut results = Vec::new();
-    for file in &args.files {
-        let (image, format) = load(file)?;
-        let (width, height) = image.dimensions();
-        let (to_width, to_height, suffix) = match (args.scale, args.width) {
-            (Some(scale), _) if scale > 0.0 => {
-                let side = |side: u32| (f64::from(side) * scale).round() as u32;
-                (side(width), side(height), format!("-x{scale}"))
-            }
-            (Some(_), _) => return Err(usage("--scale must be above 0")),
-            (None, Some(to_width)) => {
-                let to_height = f64::from(height) * f64::from(to_width) / f64::from(width);
-                (to_width, to_height.round() as u32, format!("-w{to_width}"))
-            }
-            (None, None) => unreachable!("clap requires --scale or --width"),
-        };
-        check_size(to_width, to_height)?;
+    let suffix = match (args.scale, args.width) {
+        (Some(scale), _) if scale > 0.0 => format!("-x{scale}"),
+        (Some(_), _) => return Err(usage("--scale must be above 0")),
+        (None, Some(width)) => format!("-w{width}"),
+        (None, None) => unreachable!("clap requires --scale or --width"),
+    };
+    let scaled = |side: u32, scale: f64| (f64::from(side) * scale).round() as u32;
+    let size = |input: &Input| match (args.scale, args.width) {
+        (Some(scale), _) => (scaled(input.width, scale), scaled(input.height, scale)),
+        (None, to_width) => {
+            let to_width = to_width.unwrap_or(input.width);
+            (to_width, scaled(input.height, f64::from(to_width) / f64::from(input.width)))
+        }
+    };
+    let jobs = plan(ctx, &args.files, args.out.as_deref(), &suffix, None)?;
+    for job in &jobs {
+        let (to_width, to_height) = size(&job.input);
+        check_size(to_width, to_height, job.format)?;
+    }
+    write_all(ctx, &jobs, |job, image| {
+        let ((width, height), (to_width, to_height)) = (image.dimensions(), size(&job.input));
         let filter = match args.filter {
             Some(Filter::Nearest) => FilterType::Nearest,
             Some(Filter::Smooth) => FilterType::Lanczos3,
             None if width.max(height) <= 64 && to_width > width => FilterType::Nearest,
             None => FilterType::Lanczos3,
         };
-        let (path, format) =
-            destination(ctx, args.out.as_deref(), single, file, &suffix, None, format)?;
-        results.push(save(&image.resize_exact(to_width, to_height, filter), &path, format)?);
-    }
-    print_files(ctx.json, &results)
-}
-
-/// Results above this many pixels on a side are refused rather than allocated.
-const MAX_SIDE: u32 = 30_000;
-
-fn check_size(width: u32, height: u32) -> Result<()> {
-    if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
-        return Err(usage(format!(
-            "the result would be {width}x{height} pixels; each side must be 1 to {MAX_SIDE}"
-        )));
-    }
-    Ok(())
+        resize(&image, to_width, to_height, filter)
+    })
 }
 
 fn convert(ctx: &Ctx, args: ConvertArgs) -> Result<()> {
-    let single = distinct_names(&args.files)?;
-    let mut results = Vec::new();
-    for file in &args.files {
-        let (image, _) = load(file)?;
-        let out = args.out.as_deref();
-        let (path, format) =
-            destination(ctx, out, single, file, "", Some(args.format), args.format)?;
-        results.push(save(&image, &path, format)?);
+    let jobs = plan(ctx, &args.files, args.out.as_deref(), "", Some(args.format))?;
+    for job in &jobs {
+        check_size(job.input.width, job.input.height, job.format)?;
     }
-    print_files(ctx.json, &results)
+    write_all(ctx, &jobs, |_, image| image)
 }
 
-/// Reads an image, with the format its results keep: PNG, JPEG at quality 90, or WebP. A file
-/// that is missing or is not an image is a usage error.
-fn load(path: &Path) -> Result<(DynamicImage, Format)> {
-    let unreadable = |error: &dyn std::fmt::Display| usage(format!("{}: {error}", path.display()));
-    let reader = ImageReader::open(path).map_err(|error| unreadable(&error))?;
-    let reader = reader.with_guessed_format().map_err(|error| unreadable(&error))?;
-    let format = match reader.format() {
-        Some(ImageFormat::Jpeg) => Format::Jpeg(90),
-        Some(ImageFormat::WebP) => Format::Webp,
-        _ => Format::Png,
-    };
-    let image = reader.decode().map_err(|error| unreadable(&error))?;
-    Ok((image, format))
+/// An image to read: its absolute path, the format its results keep (a JPEG at quality 90) and
+/// its size from the header.
+struct Input {
+    path: PathBuf,
+    format: Format,
+    width: u32,
+    height: u32,
 }
 
-/// The file for `input`'s result and its format. A `--out` with an image extension is the file
-/// when there is one input; any other `--out` is a directory, and without `--out` it is `img/` in
-/// kit's output directory, with the name `<input stem><suffix>.<extension>`. `asked` is a
-/// format from the flags, which must match the extension of `--out`; `kept` is the input's.
-/// Only a `--out` that names the input itself may write over it.
-fn destination(
+impl Input {
+    /// Reads the header. A file that is missing or is not an image is a usage error.
+    fn open(path: &Path) -> Result<Input> {
+        let reader = reader(path)?;
+        let format = match reader.format() {
+            Some(ImageFormat::Jpeg) => Format::Jpeg(90),
+            Some(ImageFormat::WebP) => Format::Webp,
+            _ => Format::Png,
+        };
+        let (width, height) = reader.into_dimensions().map_err(|error| unreadable(path, &error))?;
+        Ok(Input { path: shown(path)?, format, width, height })
+    }
+
+    fn load(&self) -> Result<DynamicImage> {
+        reader(&self.path)?.decode().map_err(|error| unreadable(&self.path, &error))
+    }
+}
+
+fn reader(path: &Path) -> Result<ImageReader<BufReader<File>>> {
+    let reader = ImageReader::open(path).map_err(|error| unreadable(path, &error))?;
+    reader.with_guessed_format().map_err(|error| unreadable(path, &error))
+}
+
+fn unreadable(path: &Path, error: &dyn std::fmt::Display) -> anyhow::Error {
+    usage(format!("{}: {error}", path.display()))
+}
+
+/// An input and the file its result goes to.
+struct Job {
+    input: Input,
+    path: PathBuf,
+    format: Format,
+}
+
+/// Names every result before anything is written. A `--out` with an image extension is the file
+/// for a single input and sets the format; any other `--out` is a directory, and without `--out`
+/// it is `img/` in kit's output directory. There a result is `<input name><suffix>` with the
+/// extension of its format: `asked` by a flag, or else the input's.
+fn plan(
     ctx: &Ctx,
+    files: &[PathBuf],
     out: Option<&Path>,
-    single: bool,
-    input: &Path,
     suffix: &str,
     asked: Option<Format>,
-    kept: Format,
-) -> Result<(PathBuf, Format)> {
+) -> Result<Vec<Job>> {
     let named = match out {
         Some(out) => Format::of_path(out)?,
         None => None,
     };
-    let exact = out.is_some() && named.is_some() && single;
-    let (path, format) = match (out, named) {
-        (Some(out), Some(named)) if single => match asked {
-            Some(asked) if asked.extension() != named.extension() => {
-                return Err(usage("--format does not match the extension of --out"));
-            }
-            Some(asked) => (out.to_path_buf(), asked),
-            None if named.extension() == kept.extension() => (out.to_path_buf(), kept),
-            None => (out.to_path_buf(), named),
-        },
-        (Some(_), Some(_)) => return Err(usage("with several images, --out must be a directory")),
-        (Some(dir), None) => {
-            let format = asked.unwrap_or(kept);
-            (dir.join(format!("{}{suffix}.{}", stem(input), format.extension())), format)
+    let dir = match (out, named) {
+        (Some(_), Some(_)) if files.len() > 1 => {
+            return Err(usage("with several images, --out must be a directory"));
         }
-        (None, _) => {
-            let format = asked.unwrap_or(kept);
-            let dir = default_out(ctx.project.as_ref(), "img")?;
-            (dir.join(format!("{}{suffix}.{}", stem(input), format.extension())), format)
-        }
+        (Some(file), Some(_)) => parent(file),
+        (Some(dir), None) => dir.to_path_buf(),
+        (None, _) => default_out(ctx.project.as_ref(), "img")?,
     };
-    let path = absolute(&std::env::current_dir()?.join(path));
-    if !exact && path == shown(input)? {
-        let input = input.display();
-        return Err(usage(format!("{input}: the result would replace it; name a file with --out")));
+    let mut jobs = Vec::new();
+    for file in files {
+        let input = Input::open(file)?;
+        let format = Format::choose(asked, named, input.format)?;
+        let path = match (out, named) {
+            (Some(file), Some(_)) => shown(file)?,
+            _ => shown(&dir.join(format!("{}{suffix}.{}", stem(file), format.extension())))?,
+        };
+        jobs.push(Job { input, path, format });
     }
-    let dir = parent(&path);
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok((path, format))
+    check_paths(&jobs, named.is_some())?;
+    Ok(jobs)
 }
 
-/// Writes `image` as `format`. JPEG has no transparency, so transparent pixels go on white.
+/// Refuses results that would replace an input or one another, through any symlink, hard link
+/// or, on the Mac, case. Only a `--out` that names the single input itself may replace it.
+fn check_paths(jobs: &[Job], exact: bool) -> Result<()> {
+    let identity = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+    let inputs: Vec<_> = jobs.iter().map(|job| identity(&job.input.path)).collect();
+    let mut results = HashMap::new();
+    for job in jobs {
+        let name = job.path.to_string_lossy();
+        let name = if cfg!(target_os = "macos") { name.to_lowercase() } else { name.into_owned() };
+        if let Some(other) = results.insert(name, &job.input.path) {
+            let (other, input, path) =
+                (other.display(), job.input.path.display(), job.path.display());
+            return Err(usage(format!("{other} and {input} would both write {path}")));
+        }
+        let Some(target) = identity(&job.path) else { continue };
+        for (other, input) in jobs.iter().zip(&inputs) {
+            let own = std::ptr::eq(other, job);
+            if *input != Some(target) || own && exact {
+                continue;
+            }
+            let replaced = other.input.path.display();
+            return Err(usage(if own {
+                format!("{replaced}: the result would replace it; pass another --out")
+            } else {
+                let input = job.input.path.display();
+                format!("{replaced}: the result of {input} would replace it; pass another --out")
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// The most pixels kit writes in one image: in RGBA that is 400 MB, under the 512 MiB the image
+/// crate reads by default, so kit can open its own results again.
+const MAX_PIXELS: u64 = 100_000_000;
+
+/// Refuses a result that kit could not read back or its format cannot hold.
+fn check_size(width: u32, height: u32, format: Format) -> Result<()> {
+    let pixels = u64::from(width) * u64::from(height);
+    let problem = if pixels == 0 {
+        "has no pixels".to_owned()
+    } else if pixels > MAX_PIXELS {
+        format!("has more than {MAX_PIXELS} pixels")
+    } else if width.max(height) > format.max_side() {
+        format!("does not fit {}, which holds {} px on a side", format.name(), format.max_side())
+    } else {
+        return Ok(());
+    };
+    Err(usage(format!("the result, {width}x{height}, {problem}")))
+}
+
+/// Makes and writes the image of each job. The files written before a failure are listed too.
+fn write_all(
+    ctx: &Ctx,
+    jobs: &[Job],
+    mut make: impl FnMut(&Job, DynamicImage) -> DynamicImage,
+) -> Result<()> {
+    let mut results = Vec::new();
+    let mut failure = None;
+    for job in jobs {
+        let image = job.input.load().map(|image| make(job, image));
+        match image.and_then(|image| save(&image, &job.path, job.format)) {
+            Ok(result) => results.push(result),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    print_files(ctx.json, &results)?;
+    failure.map_or(Ok(()), Err)
+}
+
+/// Resizes `image`. A smooth filter mixes neighbouring pixels, so with transparency it works on
+/// colours premultiplied by alpha: otherwise the hidden colour of transparent pixels, often
+/// black, fringes the edges.
+fn resize(image: &DynamicImage, width: u32, height: u32, filter: FilterType) -> DynamicImage {
+    let see_through = match image.as_rgba8() {
+        Some(rgba) => rgba.pixels().any(|pixel| pixel[3] < u8::MAX),
+        None => image.color().has_alpha(),
+    };
+    if filter == FilterType::Nearest || !see_through {
+        return image.resize_exact(width, height, filter);
+    }
+    let mut rgba = image.to_rgba32f();
+    for pixel in rgba.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        pixel.0 = [r * a, g * a, b * a, a];
+    }
+    let mut resized = imageops::resize(&rgba, width, height, filter);
+    for pixel in resized.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        if a > 0.0 {
+            pixel.0 = [(r / a).min(1.0), (g / a).min(1.0), (b / a).min(1.0), a];
+        }
+    }
+    DynamicImage::ImageRgba8(DynamicImage::ImageRgba32F(resized).into_rgba8())
+}
+
+/// Writes `image` as `format` to a temporary file next to `path` and renames it over `path`, so
+/// a failed write leaves the file there, which may be the input, as it was.
 fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileResult> {
-    let file = File::create(path).with_context(|| format!("writing {}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    let written = match format {
-        Format::Png => image.write_with_encoder(PngEncoder::new(&mut writer)),
-        Format::Webp => image.to_rgba8().write_with_encoder(WebPEncoder::new_lossless(&mut writer)),
-        Format::Jpeg(quality) => {
-            let mut rgb = RgbImage::new(image.width(), image.height());
-            for (x, y, pixel) in image.to_rgba8().enumerate_pixels() {
-                let [r, g, b, alpha] = pixel.0.map(u32::from);
-                let over_white =
-                    |channel: u32| ((channel * alpha + 255 * (255 - alpha)) / 255) as u8;
-                rgb.put_pixel(x, y, Rgb([over_white(r), over_white(g), over_white(b)]));
-            }
-            rgb.write_with_encoder(JpegEncoder::new_with_quality(&mut writer, quality))
-        }
-    };
-    written.with_context(|| format!("writing {}", path.display()))?;
-    writer.flush().with_context(|| format!("writing {}", path.display()))?;
-    let bytes = fs::metadata(path)?.len();
-    Ok(FileResult {
-        path: path.to_path_buf(),
-        width: image.width(),
-        height: image.height(),
-        bytes,
-        warnings: Vec::new(),
-    })
-}
-
-/// Whether there is a single input. Several inputs write `<name><suffix>` into one directory, so
-/// their names must differ.
-fn distinct_names(files: &[PathBuf]) -> Result<bool> {
-    let mut names = HashSet::new();
-    if let Some(file) = files.iter().find(|file| !names.insert(stem(file))) {
-        return Err(usage(format!(
-            "two inputs are named {}: their results would collide",
-            stem(file)
-        )));
+    let dir = parent(path);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = dir.join(format!(".{name}.kit-{}", std::process::id()));
+    let written = encode(image, &temp, format).and_then(|()| Ok(fs::rename(&temp, path)?));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    Ok(files.len() == 1)
+    written.with_context(|| format!("writing {}", path.display()))?;
+    let bytes = fs::metadata(path)?.len();
+    let (width, height) = image.dimensions();
+    Ok(FileResult { path: path.to_path_buf(), width, height, bytes, warnings: Vec::new() })
 }
 
-/// The absolute path to print for a file the user named.
+/// Encodes `image` into a new file. JPEG has no transparency, so transparent pixels go on white.
+fn encode(image: &DynamicImage, path: &Path, format: Format) -> Result<()> {
+    let mut writer = BufWriter::new(File::create(path)?);
+    match format {
+        Format::Png => image.write_with_encoder(PngEncoder::new(&mut writer))?,
+        Format::Webp => {
+            image.to_rgba8().write_with_encoder(WebPEncoder::new_lossless(&mut writer))?;
+        }
+        Format::Jpeg(quality) => {
+            let rgb = if image.color().has_alpha() { on_white(image) } else { image.to_rgb8() };
+            rgb.write_with_encoder(JpegEncoder::new_with_quality(&mut writer, quality))?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn on_white(image: &DynamicImage) -> RgbImage {
+    let rgba = image.to_rgba8();
+    let mut rgb = RgbImage::new(rgba.width(), rgba.height());
+    for (out, pixel) in rgb.pixels_mut().zip(rgba.pixels()) {
+        let [r, g, b, alpha] = pixel.0.map(u32::from);
+        let over = |channel: u32| ((channel * alpha + 255 * (255 - alpha)) / 255) as u8;
+        *out = Rgb([over(r), over(g), over(b)]);
+    }
+    rgb
+}
+
+/// The absolute path of a file the user named, folded by name.
 fn shown(path: &Path) -> Result<PathBuf> {
     Ok(absolute(&std::env::current_dir()?.join(path)))
 }
