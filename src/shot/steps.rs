@@ -392,7 +392,8 @@ impl Run<'_> {
     /// Takes a capture the way kit shot does and lists it, followed by its strips.
     async fn shot(&self, page: &Page, name: &str) -> Result<(), Stop> {
         let _: bool = evaluate(page, HIDE_CARET.into()).await?;
-        let bytes = screenshot(page, self.plan, self.view).await?;
+        // --steps excludes --all, so there is one capture.
+        let shots = screenshot(page, self.plan, self.view).await?;
         let overflow: i64 = evaluate(
             page,
             "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
@@ -405,7 +406,7 @@ impl Run<'_> {
         let extension = self.plan.format.extension();
         let path = self.dir.join(format!("{name}{}.{extension}", self.suffix));
         let mut written = Vec::new();
-        let result = write_capture(&bytes, warnings, self.plan, &path, &mut written);
+        let result = write_capture(&shots[0], warnings, self.plan, &path, &mut written);
         self.files.borrow_mut().extend(written);
         result.map_err(Stop::Failed)
     }

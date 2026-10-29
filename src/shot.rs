@@ -88,7 +88,7 @@ pub struct Args {
     preset: Option<String>,
     /// Run the steps of a TOML file (opens, waits, scripts, clicks, typing) in one tab per
     /// width and scheme, and save the captures it names.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at"])]
     steps: Option<PathBuf>,
     /// Seconds to wait for a browser slot, the page and network idle; --wait-for gets at least
     /// 5 more.

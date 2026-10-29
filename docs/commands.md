@@ -232,8 +232,9 @@ The actions:
 - `scroll = "bottom"` or `"top"` scrolls the page and every element that scrolls vertically;
   `scroll = "CSS"` brings a visible element to the middle of the viewport. Scrolls and the
   scroll of a click happen at once, also on pages with `scroll-behavior: smooth`.
-- `shot = "NAME"` takes a capture the way `kit shot` does (`--full`, `--selector`, `--format`
-  and `--slice` apply) and saves `NAME.png` in the `--out` directory. Several widths add
+- `shot = "NAME"` takes a capture the way `kit shot` does (`--full`, `--selector`, `--clip`,
+  `--format` and `--slice` apply; `--all`, `--hide`, `--unstick`, `--freeze` and `--at` do not
+  go with `--steps`) and saves `NAME.png` in the `--out` directory. Several widths add
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
 
