@@ -216,13 +216,6 @@ fn temp_base() -> PathBuf {
     env::temp_dir().join(format!("kit-{}", uid()))
 }
 
-/// kit's directory in the system temporary directory, created for this user alone.
-pub fn private_temp() -> Result<PathBuf> {
-    let dir = temp_base();
-    private_dir(&dir)?;
-    Ok(dir)
-}
-
 /// The directory for `command`'s results without `--out`, created if missing.
 pub fn default_out(project: Option<&Project>, command: &str) -> Result<PathBuf> {
     let (base, kind) = out_base(project);

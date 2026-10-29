@@ -87,6 +87,9 @@ enum Command {
     Issue(issue::Command),
     /// Run the test stages from kit.toml that a change touches, or all of them.
     Test(test::Args),
+    /// Run the shared Chromium until it stands idle; the browser commands start it.
+    #[command(name = "browser-keeper", hide = true)]
+    BrowserKeeper(browser::KeeperArgs),
     /// Replace text, a regular expression or a Markdown section in files, all or nothing.
     Replace(replace::Args),
     /// Search the transcripts of Claude Code and Codex.
@@ -118,6 +121,7 @@ fn main() -> ExitCode {
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
+        Command::BrowserKeeper(args) => browser::keep(args),
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
     });
