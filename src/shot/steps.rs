@@ -697,14 +697,24 @@ impl Run<'_> {
             let start = Instant::now();
             let mut result = self.act(page, watch, step).await;
             if let Err(Stop::Reloaded(None)) = result {
-                // The step's document went away: a navigation of this step or of the last one
-                // that acted. A step that did not act yet runs again on the new page.
+                // The step's document went away: a navigation of this step, when it started
+                // while the step acted, or of the last one that acted. A step that the last
+                // one's navigation cut short runs again on the new page; a script or a history
+                // move that navigated itself does not.
                 let now = Acted { start, end: Instant::now(), step };
-                let owner = if step.action.acts() { Some(&now) } else { acted.as_ref() };
+                // The new document's events may come after the error.
+                let until = Instant::now() + Duration::from_secs(1);
+                while watch.pending().is_none() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let own = step.action.acts() && watch.pending().is_some_and(|at| at >= start);
+                let owner = if own { Some(&now) } else { acted.as_ref() };
                 result = match self.follow(page, watch, owner).await? {
                     Err(error) => return Ok(Err(error)),
                     Ok(false) => Err(Stop::Reloaded(None)),
-                    Ok(true) if matches!(step.action, Action::Js(_) | Action::Navigate(_)) => {
+                    Ok(true)
+                        if own && matches!(step.action, Action::Js(_) | Action::Navigate(_)) =>
+                    {
                         Ok(())
                     }
                     Ok(true) => self.act(page, watch, step).await,
@@ -1253,9 +1263,14 @@ const POINT: &str = "  const point = () => {
   };";
 
 /// Picks the option whose value or label is `option` in a visible select, as Playwright's
-/// selectOption does: the select gets input and change events. The value is an error or empty.
+/// selectOption does: it waits while the select is disabled or the option is missing or
+/// disabled, and the select gets input and change events. The value is an error or empty.
 const SELECT_OPTION: &str = "if (!shown(element)) return null;
   if (!(element instanceof HTMLSelectElement)) return `${element.tagName.toLowerCase()} is not a select`;
+  if (element.matches(':disabled')) {
+    why = 'stayed disabled';
+    return null;
+  }
   const flat = (text) => text.replace(/\\s+/g, ' ').trim();
   const options = [...element.options];
   const chosen =
@@ -1263,27 +1278,37 @@ const SELECT_OPTION: &str = "if (!shown(element)) return null;
     options.find((item) => flat(item.label) === flat(option));
   if (!chosen) {
     const labels = options.slice(0, 10).map((item) => JSON.stringify(flat(item.label)));
-    return `no option ${JSON.stringify(option)}: the options are ${labels.join(', ')}`;
+    why = `has no option ${JSON.stringify(option)}: the options are ${labels.join(', ')}`;
+    return null;
   }
-  if (chosen.disabled) return `the option ${JSON.stringify(option)} is disabled`;
+  if (chosen.matches(':disabled')) {
+    why = `has the option ${JSON.stringify(option)} disabled`;
+    return null;
+  }
   for (const item of options) item.selected = item === chosen;
   element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
   element.dispatchEvent(new Event('change', { bubbles: true }));
   return '';";
 
-/// A checkbox or radio, an input or an element with its role: its state and, when WANT differs
-/// from it, the middle of the element, scrolled into view, to click. WANT null only reads.
+/// A checkbox or radio, an input or an element with its role, or a label of such an input: its
+/// state and, when WANT differs from it, the middle of the element, scrolled into view, to
+/// click once the control is enabled. WANT null only reads.
 const CHECKABLE: &str = "const want = WANT;
   if (want !== null && !shown(element)) return null;
-  const input = element instanceof HTMLInputElement && ['checkbox', 'radio'].includes(element.type);
-  const role = element.getAttribute('role');
+  const control = element instanceof HTMLLabelElement && element.control ? element.control : element;
+  const input = control instanceof HTMLInputElement && ['checkbox', 'radio'].includes(control.type);
+  const role = control.getAttribute('role');
   if (!input && !['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio'].includes(role)) {
-    return { error: `${element.tagName.toLowerCase()} is not a checkbox or radio` };
+    return { error: `${control.tagName.toLowerCase()} is not a checkbox or radio` };
   }
-  const checked = input ? element.checked : element.getAttribute('aria-checked') === 'true';
+  const checked = input ? control.checked : control.getAttribute('aria-checked') === 'true';
   if (want === null || checked === want) return { checked };
-  if (!want && (element.type === 'radio' || role === 'radio' || role === 'menuitemradio')) {
+  if (!want && (control.type === 'radio' || role === 'radio' || role === 'menuitemradio')) {
     return { error: 'a radio unchecks only when another one of its group is checked' };
+  }
+  if (control.matches(':disabled, [aria-disabled=\\'true\\']')) {
+    why = 'stayed disabled';
+    return null;
   }
   const at = point();
   return at && { checked, point: at };";

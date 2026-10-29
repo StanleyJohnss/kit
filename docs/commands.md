@@ -347,9 +347,10 @@ The actions:
   Control, Shift, Alt and Meta with one, joined with `+` (`Control+A`, `Shift+Tab`, `Meta+K`),
   in the focused element, or in the element of `on = "CSS"` after focusing it.
 - `select = "CSS"` with `option = "..."` picks the option of a select whose value or label is
-  the text, with input and change events. `check = "CSS"` and `uncheck = "CSS"` click a
-  checkbox or radio (an input, or an element with its role and `aria-checked`) only when its
-  state differs, and fail when the click did not change it.
+  the text, with input and change events, once the select is enabled and holds the option
+  enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an
+  element with its role and `aria-checked`, or the label of such an input) only when its state
+  differs and once it is enabled, and fail when the click did not change it.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such

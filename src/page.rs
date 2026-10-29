@@ -243,7 +243,13 @@ pub enum Stop {
 impl From<anyhow::Error> for Stop {
     fn from(error: anyhow::Error) -> Stop {
         let text = format!("{error:#}");
-        let reloaded = ["context was destroyed", "Cannot find context", "frame was detached"];
+        // A script that awaits while the page navigates ends with "Inspected target navigated".
+        let reloaded = [
+            "context was destroyed",
+            "Cannot find context",
+            "frame was detached",
+            "Inspected target navigated",
+        ];
         if reloaded.iter().any(|sign| text.contains(sign)) {
             Stop::Reloaded(None)
         } else {
