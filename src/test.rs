@@ -773,7 +773,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// How long a stage's group gets between SIGTERM and SIGKILL.
-pub(crate) const GRACE: Duration = Duration::from_secs(5);
+const GRACE: Duration = Duration::from_secs(5);
 
 /// Stops the stage groups that a run in this worktree left behind when it was killed without
 /// a chance to end them: their pidfiles, `<prefix><kit pid>-<stage>`, name a kit that is gone.
@@ -947,42 +947,54 @@ fn finish(
     let pid = child.id() as libc::pid_t;
     let end = wait(pid, deadline);
     let seconds = started.elapsed().as_secs_f64();
-    let mut status = None;
-    if !matches!(end, Ok(End::Exited)) {
-        // The whole group gets SIGTERM and 5 s for its cleanup, not just the shell.
-        // SAFETY: kill takes plain integers and touches no memory of ours.
-        unsafe { libc::kill(-pid, libc::SIGTERM) };
-        let grace = Instant::now() + GRACE;
-        while Instant::now() < grace {
-            // An error leaves the loop with the shell unreaped, so the group gets SIGKILL below.
-            if status.is_none() {
-                match exited(pid) {
-                    // Reaped, the shell leaves its group, and no new process takes the group's
-                    // id while the group has members, so -pid still names only the stage's.
-                    Ok(true) => match child.wait() {
-                        Ok(exit) => status = Some(exit),
-                        Err(_) => break,
-                    },
-                    Ok(false) => {}
-                    Err(_) => break,
-                }
-            }
-            if status.is_some() && !group_alive(pid) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
+    let status = match end {
+        Ok(End::Exited) => {
+            // Not reaped yet, the shell still names its group: end what it left behind.
+            // SAFETY: kill takes plain integers and touches no memory of ours.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            child.wait().context("waiting for the stage")?
         }
+        _ => stop_group(child)?,
+    };
+    Ok((end?, status, seconds))
+}
+
+/// Ends the process group `child` leads: SIGTERM and 5 s for its cleanup, then SIGKILL to what
+/// is left. Returns the leader's status.
+pub(crate) fn stop_group(child: &mut Child) -> Result<ExitStatus> {
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: kill takes plain integers and touches no memory of ours.
+    unsafe { libc::kill(-pid, libc::SIGTERM) };
+    let grace = Instant::now() + GRACE;
+    let mut status = None;
+    while Instant::now() < grace {
+        // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
+        if status.is_none() {
+            match exited(pid) {
+                // Reaped, the leader leaves its group, and no new process takes the group's id
+                // while the group has members, so -pid still names only this group.
+                Ok(true) => match child.wait() {
+                    Ok(exit) => status = Some(exit),
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+        if status.is_some() && !group_alive(pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
-    // Unless it is reaped above, the shell still names its group: end what it left behind.
+    // Unless it is reaped above, the leader still names its group.
     if status.is_none() || group_alive(pid) {
         // SAFETY: as above.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
-    let status = match status {
-        Some(status) => status,
-        None => child.wait().context("waiting for the stage")?,
-    };
-    Ok((end?, status, seconds))
+    match status {
+        Some(status) => Ok(status),
+        None => child.wait().context("waiting for a process group's leader"),
+    }
 }
 
 /// Waits until the stage's shell exits, `deadline` passes or kit gets a signal.
@@ -1019,7 +1031,7 @@ fn exited(pid: libc::pid_t) -> Result<bool> {
 }
 
 /// Whether a process is left in the group `pgid`.
-pub(crate) fn group_alive(pgid: libc::pid_t) -> bool {
+fn group_alive(pgid: libc::pid_t) -> bool {
     // SAFETY: kill with signal 0 only checks that the group exists.
     unsafe { libc::kill(-pgid, 0) == 0 }
 }

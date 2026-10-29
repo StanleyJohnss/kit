@@ -237,13 +237,18 @@ pub fn serve_in(
     let up = match up(project, root, name, START_TIMEOUT) {
         Ok(up) => up,
         Err(error) => {
-            // The temporary worktree's key is new each run, so nothing else would remove them;
-            // a pidfile left means the server may still run, and they stay with it.
+            // The temporary worktree's key is new each run, so nothing else would stop a server
+            // left running there or remove its files; they stay only with a server kit could
+            // not stop.
             if at.is_some()
                 && let Ok(key) = key(root, name)
-                && matches!(process::read(&key), Ok(None))
             {
-                remove_files(&key);
+                match process::stop(&key, GRACE) {
+                    Ok(_) => remove_files(&key),
+                    Err(stop) => note(&format!(
+                        "kit: warning: stopping {name}: {stop:#}; its log and lock stay"
+                    )),
+                }
             }
             return Err(error);
         }

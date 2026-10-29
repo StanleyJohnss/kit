@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -190,7 +190,7 @@ fn start(ctx: &Ctx, name: &str) -> Result<()> {
             Err(_) => format!("{error}; removed the new worktree, the branch {branch} stays"),
         });
     }
-    if let Err(error) = bootstrap(&path, &config.bootstrap, false) {
+    if let Err(error) = bootstrap(&path, &config.bootstrap, None) {
         bail!("{error:#}; the worktree stays at {path_text}");
     }
     let head = git(&path, &["rev-parse", "HEAD"])?;
@@ -215,31 +215,41 @@ fn sparse_checkout(path: &Path, target: &str, config: &TaskConfig) -> Result<()>
 }
 
 /// Runs the `[task] bootstrap` commands in the worktree at `path`, their output on stderr so
-/// stdout keeps kit's lines. With `own_group` each runs in a process group of its own, which kit
-/// stops when it catches a signal, as a Ctrl-C reaches only kit then: SIGTERM, and SIGKILL to
-/// what is left 5 s later.
-fn bootstrap(path: &Path, commands: &[String], own_group: bool) -> Result<()> {
+/// stdout keeps kit's lines. With `group`, the process group of a temporary worktree, each runs
+/// in it, where what it leaves running stays until kit ends the group with the worktree, also
+/// on a signal, as a Ctrl-C reaches only kit then.
+fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()> {
+    let interrupted = || group.is_some() && process::interrupted() != 0;
     for command in commands {
+        if interrupted() {
+            bail!("bootstrap: interrupted");
+        }
         eprintln!("kit: {command}");
         let mut shell = Process::new("sh");
         shell.args(["-c", command]).current_dir(path).stdin(Stdio::null());
         shell.stdout(std::io::stderr());
-        if own_group {
-            shell.process_group(0);
+        if let Some(pgid) = group {
+            shell.process_group(pgid);
         }
         let mut child = shell.spawn().with_context(|| format!("starting {command}"))?;
         let waiting = || format!("waiting for bootstrap `{command}`");
-        // What the command leaves running in the background stays, unless kit gets a signal.
-        let status = loop {
-            if let Some(status) = child.try_wait().with_context(waiting)? {
-                break status;
-            }
-            if own_group && process::interrupted() != 0 {
-                stop_group(&mut child);
-                bail!("bootstrap `{command}`: interrupted");
-            }
-            thread::sleep(Duration::from_millis(50));
+        let status = match group {
+            None => child.wait().with_context(waiting)?,
+            Some(_) => loop {
+                if let Some(status) = child.try_wait().with_context(waiting)? {
+                    break status;
+                }
+                if interrupted() {
+                    end_group();
+                    let _ = child.wait();
+                    bail!("bootstrap `{command}`: interrupted");
+                }
+                thread::sleep(Duration::from_millis(50));
+            },
         };
+        if interrupted() {
+            bail!("bootstrap `{command}`: interrupted");
+        }
         if !status.success() {
             bail!("bootstrap `{command}` failed ({status})");
         }
@@ -247,29 +257,36 @@ fn bootstrap(path: &Path, commands: &[String], own_group: bool) -> Result<()> {
     Ok(())
 }
 
-/// Ends the process group `child` leads: SIGTERM, then SIGKILL to what is left after kit test's
-/// grace, and reaps `child`.
-fn stop_group(child: &mut Child) {
-    let Ok(pgid) = i32::try_from(child.id()) else { return };
-    process::signal_group(pgid, libc::SIGTERM);
-    let deadline = Instant::now() + test::GRACE;
-    let mut reaped = false;
-    while Instant::now() < deadline {
-        // Until the shell is reaped its pid names the group, so -pgid reaches only its own.
-        match child.try_wait() {
-            Ok(Some(_)) => reaped = true,
-            Ok(None) => {}
-            Err(_) => break,
-        }
-        if reaped && !test::group_alive(pgid) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
+/// The leader of the process group the temporary worktree's bootstrap commands run in: a `cat`
+/// on a pipe kit holds, so it ends with kit. Unreaped until kit ends the group, it keeps the
+/// group's id from passing to another process.
+static GROUP: Mutex<Option<Child>> = Mutex::new(None);
+
+/// Starts the bootstrap's process group and returns its id.
+fn start_group() -> Result<i32> {
+    let leader = Process::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .context("starting the bootstrap's process group")?;
+    let pgid = i32::try_from(leader.id())?;
+    *GROUP.lock().unwrap_or_else(PoisonError::into_inner) = Some(leader);
+    Ok(pgid)
+}
+
+/// Ends the bootstrap's process group, every command's leftovers with it: SIGTERM, then SIGKILL
+/// to what is left 5 s later.
+fn end_group() {
+    let leader = GROUP.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(mut leader) = leader
+        && let Err(error) = test::stop_group(&mut leader)
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "kit: warning: ending the bootstrap's processes: {error:#}"
+        );
     }
-    if !reaped || test::group_alive(pgid) {
-        process::signal_group(pgid, libc::SIGKILL);
-    }
-    let _ = child.wait();
 }
 
 /// The path of the temporary worktree kit has not removed yet, and the worktree it was added
@@ -319,7 +336,9 @@ fn add_temporary(
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
-    bootstrap(&worktree.path, &config.bootstrap, true)?;
+    if !config.bootstrap.is_empty() {
+        bootstrap(&worktree.path, &config.bootstrap, Some(start_group()?))?;
+    }
     Ok(worktree)
 }
 
@@ -328,10 +347,13 @@ fn temporary_lock() -> MutexGuard<'static, Option<(PathBuf, PathBuf)>> {
 }
 
 /// Removes the temporary worktree if kit has not yet: when it is dropped, and when a signal
-/// interrupts the browser, which exits without dropping it. Twice `--force` also removes the
+/// interrupts the browser, which exits without dropping it, after the bootstrap's process
+/// group. Twice `--force` also removes the
 /// lock an interrupted add leaves; when git cannot remove the folder, kit does, and then git
 /// drops its entry for the missing folder. Other worktrees' entries stay.
 pub fn remove_temporary() {
+    // What the bootstrap left running goes first, so nothing writes into the folder.
+    end_group();
     let Some((path, root)) = temporary_lock().take() else { return };
     let path_text = path.to_string_lossy();
     let remove = ["worktree", "remove", "--force", "--force", &path_text];
