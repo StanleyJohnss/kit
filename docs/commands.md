@@ -537,10 +537,17 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
 
 - The script goes through stdin to `ssh -o BatchMode=yes -T -- ALIAS bash -s`, or `python3 -`
   for a `.py` file or a python shebang (`#!/usr/bin/env python3`). A `bash` or `sh` shebang and
-  none run with bash; any other shebang, and a script that cannot be read, exit 2. The script's
-  own stdin is therefore not free. BatchMode makes ssh fail at once where it would ask for a
-  password or to accept a new host key.
-- stdout and stderr go to one file: `--out F` (replaced if it exists), else
+  none run with bash; any other shebang, and a script that cannot be read, exit 2. The
+  shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs `bash -e -s`,
+  `#!/usr/bin/env -S bash -euo pipefail` runs `bash -euo pipefail -s`, `#!/usr/bin/python3 -u`
+  runs `python3 -u -`; an option with characters other than letters, digits and `-_.,=+/:`
+  exits 2. kit sends a bash script wrapped in `{` and `}`, so bash reads it whole before it
+  runs any of it: a command in it that reads stdin (`cat`, `ffmpeg`, `docker exec -i`) gets
+  an empty stdin, and a script cut short in transfer fails as a syntax error instead of
+  running in part. `python3 -` reads the whole script before it runs it too. BatchMode makes
+  ssh fail at once where it would ask for a password or to accept a new host key.
+- stdout and stderr go to one file: `--out F` (replaced if it exists; the script itself exits
+  2), else
   `ssh/ALIAS-YYYYMMDD-HHMMSS[-write].log` in kit's output directory. kit prints all the lines
   when there are at most `--lines`, else the first half and the last half around a line naming
   the file, each line cut to 200 characters, then a summary line:
@@ -556,10 +563,11 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
 ```
 
 - ssh runs in a process group of its own. After `--timeout` seconds, or on Ctrl-C, SIGTERM or
-  SIGHUP, kit kills the group with SIGKILL, ssh and a `ProxyCommand` it started together. A
-  command already running on the host gets no signal (sshd sends SIGHUP only with a
-  terminal): it runs until it ends or writes to the closed connection. A timeout exits 1 with
-  `stopped after Ns`; a signal exits 128 + the signal.
+  SIGHUP, kit kills the group with SIGKILL, ssh and a `ProxyCommand` it started together. The
+  script on the host gets no signal (sshd sends SIGHUP only with a terminal): it goes on to its
+  remaining lines and runs until it ends or writes to the closed connection, so check the host
+  before running a `--write` script again. A timeout exits 1 with `ssh stopped after Ns`; a
+  signal exits 128 + the signal.
 - The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
   255 means no connection or login, or a script that exited 255. `--json` prints `host`,
   `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`

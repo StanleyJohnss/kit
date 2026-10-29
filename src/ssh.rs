@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::Ctx;
 use crate::output::{missing, print_json, short, size, usage};
 use crate::project::{default_out, words};
-use crate::{process, tools};
+use crate::{img, process, tools};
 
 const POLL: Duration = Duration::from_millis(50);
 
@@ -52,7 +52,7 @@ pub struct RunArgs {
 struct Outcome {
     host: String,
     script: PathBuf,
-    interpreter: &'static str,
+    interpreter: String,
     write: bool,
     /// The exit code of ssh: the script's, or 255 when ssh could not connect or log in.
     exit: Option<i32>,
@@ -81,6 +81,14 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     let script = fs::read(&args.script)
         .map_err(|error| usage(format!("{}: {error}", args.script.display())))?;
     let interpreter = interpreter(&args.script, &script)?;
+    let script = if interpreter.starts_with("bash") {
+        // bash parses a group whole before it runs any of it, so a command in the script that
+        // reads stdin cannot eat the lines after it, and a script cut short in transfer is a
+        // syntax error rather than run in part.
+        [b"{\n", &script[..], b"\n}\n"].concat()
+    } else {
+        script
+    };
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
     let (path, file) = open_out(ctx, &args)?;
     let errors = file.try_clone()?;
@@ -89,7 +97,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     // BatchMode fails at once where ssh would ask for a password or a new host key. The
     // process group lets kit stop ssh together with a ProxyCommand it started.
     let mut child = Process::new(ssh)
-        .args(["-o", "BatchMode=yes", "-T", "--", &args.alias, interpreter])
+        .args(["-o", "BatchMode=yes", "-T", "--", &args.alias, &interpreter])
         .stdin(Stdio::piped())
         .stdout(file)
         .stderr(errors)
@@ -145,7 +153,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         }
         let mode = if outcome.write { "write" } else { "read" };
         let ended = match (status, outcome.exit) {
-            (None, _) => format!("stopped after {}s", args.timeout),
+            (None, _) => format!("ssh stopped after {}s", args.timeout),
             (_, Some(code)) => format!("exit {code} after {seconds:.1}s"),
             (Some(status), None) => format!("{} after {seconds:.1}s", signalled(status)),
         };
@@ -159,7 +167,11 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     }
     match (status, outcome.exit) {
         (_, Some(0)) => Ok(()),
-        (None, _) => bail!("{}: stopped after {}s", outcome.host, args.timeout),
+        (None, _) => bail!(
+            "{}: ssh stopped after {}s; the script may still be running on the host",
+            outcome.host,
+            args.timeout
+        ),
         (_, Some(255)) => {
             bail!(
                 "{}: ssh exited with 255: no connection or login, or the script's 255",
@@ -172,24 +184,42 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
 }
 
 /// The remote command that reads the script from stdin: `python3 -` for a `.py` file or a
-/// python shebang, `bash -s` for a bash or sh shebang or none.
-fn interpreter(path: &Path, script: &[u8]) -> Result<&'static str> {
+/// python shebang, `bash -s` for a bash or sh shebang or none, with the shebang's options
+/// before the `-` or `-s` (`#!/bin/bash -e` runs `bash -e -s`).
+fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
     let first = script.split(|&byte| byte == b'\n').next().unwrap_or_default();
     let first = String::from_utf8_lossy(first);
     let Some(shebang) = first.strip_prefix("#!") else {
         let python = path.extension().is_some_and(|extension| extension == "py");
-        return Ok(if python { "python3 -" } else { "bash -s" });
+        return Ok(if python { "python3 -" } else { "bash -s" }.to_string());
     };
     let mut words = shebang.split_whitespace();
     let mut program = words.next().unwrap_or_default().rsplit('/').next().unwrap_or_default();
     if program == "env" {
         program = words.find(|word| !word.starts_with('-')).unwrap_or_default();
     }
-    match program {
-        _ if program.starts_with("python") => Ok("python3 -"),
-        "bash" | "sh" => Ok("bash -s"),
-        _ => Err(usage(format!("{}: runs {shebang:?}; kit runs bash and Python", path.display()))),
+    let (program, last) = match program {
+        _ if program.starts_with("python") => ("python3", "-"),
+        "bash" | "sh" => ("bash", "-s"),
+        _ => {
+            return Err(usage(format!(
+                "{}: runs {shebang:?}; kit runs bash and Python",
+                path.display()
+            )));
+        }
+    };
+    // The remote shell parses the command, so an option must be a plain word. `-` and `--`
+    // end the options, which the `-` or `-s` after them does.
+    let plain =
+        |word: &str| word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.,=+/:".contains(c));
+    let options: Vec<&str> = words.filter(|word| !matches!(*word, "-" | "--")).collect();
+    if let Some(word) = options.iter().find(|word| !plain(word)) {
+        return Err(usage(format!(
+            "{}: shebang option {word:?} is not a plain word",
+            path.display()
+        )));
     }
+    Ok([program].into_iter().chain(options).chain([last]).collect::<Vec<_>>().join(" "))
 }
 
 /// The output file: `--out`, replaced if it exists, or a new file named by the host and the
@@ -198,6 +228,12 @@ fn open_out(ctx: &Ctx, args: &RunArgs) -> Result<(PathBuf, File)> {
     if let Some(path) = &args.out {
         if path.is_dir() {
             return Err(usage(format!("--out {}: a directory, not a file", path.display())));
+        }
+        if img::same_file(path, &args.script) {
+            return Err(usage(format!(
+                "--out {}: the output would replace the script",
+                path.display()
+            )));
         }
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
