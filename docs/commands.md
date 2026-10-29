@@ -560,10 +560,10 @@ $ kit render lockup.html --preset email --param name=AppDock
   transparency, so transparent pixels go on white; PNG and kit's WebP, which is lossless, keep
   them.
 - Files go to `render/` in the output directory, named after the template (`render` when its
-  name has no letters or digits). A `--out` with an image extension is the file of a single
-  image, and several images put their suffix (`-dark`) before its extension; any other `--out`
-  is a directory. An image too large for its format exits with 2 before any file is written. A
-  save that fails stops the command after the files already written are listed.
+  name has no letters, digits or underscores). A `--out` with an image extension is the file of
+  a single image, and several images put their suffix (`-dark`) before its extension; any other
+  `--out` is a directory. An image too large for its format exits with 2 before any file is
+  written. A save that fails stops the command after the files already written are listed.
 
 Presets set defaults that the flags override:
 

@@ -475,9 +475,10 @@ async fn capture(
             return Err(Stop::Failed(anyhow!("window.ready did not settle in {seconds:.0}s")));
         }
     };
-    // As in page::visit, a font request that never ends is a warning.
+    // As in page::visit, a font request that never ends is a warning, given once: page::visit
+    // has warned about the fonts that were loading before window.ready.
     let mut warnings = Vec::new();
-    let fonts = evaluate::<bool>(page, "document.fonts.ready.then(() => true)".into());
+    let fonts = evaluate::<bool>(page, FONTS.into());
     match tokio::time::timeout(left(), fonts).await {
         Ok(loaded) => _ = loaded?,
         Err(_) => warnings.push("fonts were still loading".into()),
@@ -506,10 +507,20 @@ async fn capture(
 }
 
 const READY: &str = "(async () => {
+  window.KIT_LOADING = new Set([...document.fonts].filter(font => font.status === 'loading'));
   const ready = window.ready;
   if (typeof ready === 'function') await ready(window.KIT_PARAMS);
   else await ready;
   return true;
+})()";
+
+/// The fonts window.ready adds: all of document.fonts.ready when no font was loading before it,
+/// otherwise only the fonts that started loading since.
+const FONTS: &str = "(() => {
+  const before = window.KIT_LOADING;
+  if (!before || before.size === 0) return document.fonts.ready.then(() => true);
+  const added = [...document.fonts].filter(font => font.status === 'loading' && !before.has(font));
+  return Promise.all(added.map(font => font.loaded.catch(() => null))).then(() => true);
 })()";
 
 /// One path per image. `--out` with an image extension (`named`) is the file of a single image;
