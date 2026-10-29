@@ -454,7 +454,9 @@ inline Pillow snippets.
   limit. Red pixels in any pair or a file without a pair exit with 1; an `--out` inside either
   folder, a file and a folder, or two folders without images exit with 2. `--json` prints the
   folders, every pair as above, `only_in_a`, `only_in_b`, the sheet and `earlier_pictures`.
-- `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
+- `convert FILE... --format png|png8|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP
+  lossless, `png8` a PNG of 256 colours with Floyd-Steinberg dithering, as `kit render --preset
+  og` writes.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
   labels are the file names unless `--labels` gives one per image. `--cols` is one per image up
@@ -533,8 +535,8 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
 
 ## kit render — assets from templates
 
-`kit render TEMPLATE [--preset og|email|card|icons] [--param K=V]...` makes an image from an
-HTML or SVG template and prints one line per file: path, width×height, size, warnings and, at a
+`kit render TEMPLATE [--preset og|email|card|icons] [--param K=V]... [--batch JSON]` makes
+images from an HTML or SVG template and prints one line per file: path, width×height, size, warnings and, at a
 pixel ratio other than 1, the `<img width height>` to show it at.
 
 ```
@@ -543,6 +545,9 @@ $ kit render design/og/og.html --preset og --param 'headline=Pricing for teams a
 $ kit render lockup.html --preset email --param name=AppDock
 …/kit/render/lockup.png 276x100 5 KB  <img width="138" height="50">
 …/kit/render/lockup-dark.png 276x100 4 KB  <img width="138" height="50">
+$ kit render design/og/og.html --preset og --batch cards.json --out public/og
+public/og/pricing.png 1200x630 182 KB
+public/og/blog/first-post.png 1200x630 179 KB
 ```
 
 - **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
@@ -556,13 +561,27 @@ $ kit render lockup.html --preset email --param name=AppDock
   `NAME-dark`.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
-  XML; a `{{K}}` left without a value exits with 2. An `.svgz` template is read gunzipped. `--param dark:K=V` adds a dark version with that value.
-- `--param dark:K=V` also sets a value for the dark version of an HTML template only.
+  XML; a `{{K}}` left without a value exits with 2. An `.svgz` template is read gunzipped.
+  resvg skips `@media`, so kit applies the `@media (prefers-color-scheme: …)` rules of the
+  source itself: the light version takes the light ones, and a source with such a rule also
+  gets a dark version, `NAME-dark`, with the dark ones. `--param dark:K=V` adds a dark version
+  too, with that value.
+- `--param dark:K=V` also sets a value for the dark version of an HTML template only, over the
+  shared `--param K=V`.
+- `--batch FILE` makes several images in one run, and an HTML template's in one browser, such
+  as folio's cards for every page and post. FILE is a JSON array of objects: `out` is the
+  file's name under `--out`, a directory, without an extension (`blog/first-post`), and the
+  other keys are parameters, text or numbers, over the `--param` ones; `dark:K` keys work as
+  in `--param`. A name with `..`, an extension or a second time exits with 2, and so does
+  `--batch` with an image file as `--out` or with `--preset icons`. An image that fails stops
+  the run before any file is written, with its `out` in the message.
 - The size limit: `--max-kb N` warns on every file larger than N KB and exits with 1 after
   printing them; `--max-kb 0` turns a preset's limit off.
-- `--format png|jpeg[:Q]|webp`, or the extension of `--out`, picks the format. JPEG has no
-  transparency, so transparent pixels go on white; PNG and kit's WebP, which is lossless, keep
-  them.
+- `--format png|png8|jpeg[:Q]|webp[:Q]`, or the extension of `--out`, picks the format.
+  `png8` is a PNG of 256 colours that NeuQuant picks, with Floyd-Steinberg dithering. `webp`
+  is lossless, and `webp:Q` lossy at quality Q, which Chromium encodes, so an SVG template
+  exits with 2 on it. JPEG has no transparency, so transparent pixels go on white; PNG and
+  WebP keep them.
 - Files go to `render/` in the output directory, named after the template. A `--out` with an
   image extension is the file of a single image, and several images put their suffix (`-dark`)
   before its extension; any other `--out` is a directory. An image too large for its format
@@ -570,31 +589,22 @@ $ kit render lockup.html --preset email --param name=AppDock
 
 Presets set defaults that the flags override:
 
-| Preset  | Viewport  | Ratio | Schemes     | Captures                 | Format | Limit  |
-|---------|-----------|-------|-------------|--------------------------|--------|--------|
-| none    | 1200×630  | 1     | light       | the viewport             | PNG    | none   |
-| `og`    | 1200×630  | 1     | light       | the viewport             | PNG    | 250 KB |
-| `email` | 600×600   | 2     | light, dark | the body's first element | PNG    | none   |
-| `card`  | 1080×1920 | 1     | light       | the body's first element | WebP   | none   |
+| Preset  | Viewport  | Ratio | Schemes     | Captures                 | Format    | Limit  |
+|---------|-----------|-------|-------------|--------------------------|-----------|--------|
+| none    | 1200×630  | 1     | light       | the viewport             | PNG       | none   |
+| `og`    | 1200×630  | 1     | light       | the viewport             | `png8`    | 250 KB |
+| `email` | 600×600   | 2     | light, dark | the body's first element | PNG       | none   |
+| `card`  | 1080×1920 | 1     | light       | the body's first element | `webp:86` | none   |
 
-- `og` warns about a file that is not 1200×630. folio quantizes its cards to a 256-colour
-  palette and Sundial writes JPEG q90; kit writes full-colour PNG, and `--format jpeg:90`
-  gives Sundial's.
-- `card` writes lossless WebP where the projects' cards were WebP q86, so its files are
-  larger; `--format jpeg:86` gives a lossy file.
+- `og` warns about a file that is not 1200×630. It writes a palette PNG as folio does with
+  sharp, so art cards keep under 250 KB (a 1200×630 gradient: 180 KB, 320 KB in full colour);
+  `--format png` gives full colour and `--format jpeg:90` Sundial's JPEG.
+- `card` writes lossy WebP at quality 86, as the projects' cards were.
 - `icons` draws a square SVG, such as `favicon.svg`, to `favicon-16.png`, `favicon-32.png`,
-  `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. It warns
-  about an SVG that is not square and about transparent pixels in the 180 px icon, which iOS
-  shows black.
-
-Next, in separate PRs:
-
-- a palette PNG for `og`, so folio's art cards keep under 250 KB with room to spare;
-- lossy WebP at a quality, for `card`;
-- the dark icon set: the icons of an SVG's `prefers-color-scheme: dark` style, which resvg
-  does not apply;
-- several outputs from one template in one browser, such as folio's cards for every page and
-  post.
+  `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. An SVG
+  with a `prefers-color-scheme` rule, or a `dark:` parameter, also gets the dark set,
+  `favicon-16-dark.png` and so on. It warns about an SVG that is not square and about
+  transparent pixels in the 180 px icon, which iOS shows black.
 
 Sources:
 

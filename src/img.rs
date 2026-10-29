@@ -136,8 +136,11 @@ pub struct ConvertArgs {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Format {
     Png,
+    /// PNG with a palette of 256 colours, dithered.
+    Png8,
     Jpeg(u8),
-    Webp,
+    /// WebP, lossless without a quality. Only Chromium encodes the lossy one, for `kit render`.
+    Webp(Option<u8>),
 }
 
 impl FromStr for Format {
@@ -147,14 +150,18 @@ impl FromStr for Format {
         let (name, quality) = text.split_once(':').map_or((text, None), |(n, q)| (n, Some(q)));
         match (name.to_ascii_lowercase().as_str(), quality) {
             ("png", None) => Ok(Format::Png),
-            ("webp", None) => Ok(Format::Webp),
+            ("png8", None) => Ok(Format::Png8),
+            ("webp", None) => Ok(Format::Webp(None)),
             ("jpeg" | "jpg", None) => Ok(Format::Jpeg(80)),
-            ("jpeg" | "jpg", Some(quality)) => match quality.parse() {
+            ("jpeg" | "jpg" | "webp", Some(quality)) => match quality.parse() {
+                Ok(quality @ 1..=100) if name.eq_ignore_ascii_case("webp") => {
+                    Ok(Format::Webp(Some(quality)))
+                }
                 Ok(quality @ 1..=100) => Ok(Format::Jpeg(quality)),
-                _ => Err(format!("JPEG quality must be 1 to 100, not {quality}")),
+                _ => Err(format!("the quality must be 1 to 100, not {quality}")),
             },
-            ("png" | "webp", Some(_)) => Err(format!("{text}: only JPEG takes a quality")),
-            _ => Err(format!("{text}: use png, jpeg, jpeg:QUALITY or webp")),
+            ("png" | "png8", Some(_)) => Err(format!("{text}: PNG takes no quality")),
+            _ => Err(format!("{text}: use png, png8, jpeg, jpeg:QUALITY or webp")),
         }
     }
 }
@@ -162,26 +169,26 @@ impl FromStr for Format {
 impl Format {
     pub fn extension(self) -> &'static str {
         match self {
-            Format::Png => "png",
+            Format::Png | Format::Png8 => "png",
             Format::Jpeg(_) => "jpg",
-            Format::Webp => "webp",
+            Format::Webp(_) => "webp",
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Format::Png => "PNG",
+            Format::Png | Format::Png8 => "PNG",
             Format::Jpeg(_) => "JPEG",
-            Format::Webp => "WebP",
+            Format::Webp(_) => "WebP",
         }
     }
 
     /// The most pixels the format holds on a side.
     fn max_side(self) -> u32 {
         match self {
-            Format::Png => u32::MAX,
+            Format::Png | Format::Png8 => u32::MAX,
             Format::Jpeg(_) => 65_535,
-            Format::Webp => 16_384,
+            Format::Webp(_) => 16_384,
         }
     }
 
@@ -192,7 +199,7 @@ impl Format {
         match extension.map(str::to_ascii_lowercase).as_deref() {
             Some("png") => Ok(Some(Format::Png)),
             Some("jpg" | "jpeg") => Ok(Some(Format::Jpeg(80))),
-            Some("webp") => Ok(Some(Format::Webp)),
+            Some("webp") => Ok(Some(Format::Webp(None))),
             Some("gif" | "avif" | "bmp" | "tif" | "tiff" | "svg" | "svgz") => {
                 Err(usage(format!("{}: kit writes .png, .jpg or .webp", path.display())))
             }
@@ -322,6 +329,9 @@ pub fn filter_for((width, height): (u32, u32), to_width: u32, asked: Option<Filt
 }
 
 fn convert(ctx: &Ctx, args: ConvertArgs) -> Result<()> {
+    if let Format::Webp(Some(_)) = args.format {
+        return Err(usage("kit writes lossy WebP only from an HTML template: use kit render"));
+    }
     let jobs = plan(ctx, &args.files, args.out.as_deref(), "", Some(args.format))?;
     for job in &jobs {
         check_size(job.input.width, job.input.height, job.format)?;
@@ -642,7 +652,7 @@ impl Input {
         let reader = reader(path)?;
         let format = match reader.format() {
             Some(ImageFormat::Jpeg) => Format::Jpeg(90),
-            Some(ImageFormat::WebP) => Format::Webp,
+            Some(ImageFormat::WebP) => Format::Webp(None),
             _ => Format::Png,
         };
         let (width, height) = reader.into_dimensions().map_err(|error| unreadable(path, &error))?;
@@ -1035,15 +1045,65 @@ fn encode(image: &DynamicImage, file: File, format: Format) -> Result<()> {
                 image.to_rgb8().write_with_encoder(png)?;
             }
         }
-        Format::Webp => {
+        Format::Png8 => palette_png(image, &mut writer)?,
+        Format::Webp(None) => {
             image.to_rgba8().write_with_encoder(WebPEncoder::new_lossless(&mut writer))?;
         }
+        Format::Webp(Some(_)) => bail!("kit encodes lossy WebP only through Chromium"),
         Format::Jpeg(quality) => {
             let rgb = if see_through(image) { on_white(image) } else { image.to_rgb8() };
             rgb.write_with_encoder(JpegEncoder::new_with_quality(&mut writer, quality))?;
         }
     }
     writer.flush()?;
+    Ok(())
+}
+
+/// A PNG of 256 colours, which NeuQuant picks, with Floyd-Steinberg dithering: what sharp's
+/// `png({ palette: true, dither: 1 })` writes for folio's link previews.
+fn palette_png(image: &DynamicImage, writer: &mut impl Write) -> Result<()> {
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let quant = color_quant::NeuQuant::new(10, 256, rgba.as_raw());
+    let row = width as usize;
+    // The error each channel carries to this row and the next one.
+    let (mut here, mut next) = (vec![[0f32; 4]; row + 2], vec![[0f32; 4]; row + 2]);
+    let mut indices = Vec::with_capacity(row * height as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = rgba.get_pixel(x, y).0;
+            let i = x as usize + 1;
+            let wanted = std::array::from_fn::<f32, 4, _>(|c| {
+                (f32::from(pixel[c]) + here[i][c]).clamp(0.0, 255.0)
+            });
+            let index = quant.index_of(&wanted.map(|channel| channel.round() as u8));
+            let got = quant.lookup(index).unwrap_or(pixel);
+            for c in 0..4 {
+                let error = wanted[c] - f32::from(got[c]);
+                here[i + 1][c] += error * 7.0 / 16.0;
+                next[i - 1][c] += error * 3.0 / 16.0;
+                next[i][c] += error * 5.0 / 16.0;
+                next[i + 1][c] += error / 16.0;
+            }
+            indices.push(index as u8);
+        }
+        std::mem::swap(&mut here, &mut next);
+        next.fill([0.0; 4]);
+    }
+    let mut png = png::Encoder::new(writer, width, height);
+    png.set_color(png::ColorType::Indexed);
+    png.set_depth(png::BitDepth::Eight);
+    png.set_palette(quant.color_map_rgb());
+    let alpha: Vec<u8> = quant.color_map_rgba().chunks(4).map(|color| color[3]).collect();
+    if alpha.iter().any(|&alpha| alpha < u8::MAX) {
+        png.set_trns(alpha);
+    }
+    png.set_compression(png::Compression::High);
+    // Filters predict neighbouring values, which palette indices are not.
+    png.set_filter(png::Filter::NoFilter);
+    let mut png = png.write_header()?;
+    png.write_image_data(&indices)?;
+    png.finish()?;
     Ok(())
 }
 
