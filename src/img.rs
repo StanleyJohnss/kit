@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, ErrorKind, Write};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
@@ -350,20 +350,25 @@ fn plan(
     Ok(jobs)
 }
 
-/// Refuses results that would replace an input or one another, through any symlink, hard link
-/// or, on the Mac, case. Only a `--out` that names the single input itself may replace it.
+/// Refuses results that would replace an input or one another, by name (on the Mac in any case)
+/// or as one file through a symlink or hard link. Only a `--out` that names the single input
+/// itself may replace it. Names that do not exist yet can still be one file, and `write_all`
+/// catches those.
 fn check_paths(jobs: &[Job], exact: bool) -> Result<()> {
     let inputs: Vec<_> = jobs.iter().map(|job| identity(&job.input.path)).collect();
-    let mut results = HashMap::new();
+    let (mut names, mut files) = (HashMap::new(), HashMap::new());
     for job in jobs {
         let name = job.path.to_string_lossy();
         let name = if cfg!(target_os = "macos") { name.to_lowercase() } else { name.into_owned() };
-        if let Some(other) = results.insert(name, &job.input.path) {
+        let target = identity(&job.path);
+        let same_name = names.insert(name, &job.input.path);
+        let same_file = target.and_then(|file| files.insert(file, &job.input.path));
+        if let Some(other) = same_name.or(same_file) {
             let (other, input, path) =
                 (other.display(), job.input.path.display(), job.path.display());
             return Err(usage(format!("{other} and {input} would both write {path}")));
         }
-        let Some(target) = identity(&job.path) else { continue };
+        let Some(target) = target else { continue };
         for (other, input) in jobs.iter().zip(&inputs) {
             let own = std::ptr::eq(other, job);
             if *input != Some(target) || own && exact {
@@ -410,8 +415,8 @@ fn write_all(
     let mut written = HashSet::new();
     let mut failure = None;
     for job in jobs {
-        // Two names can be one file, as APFS ignores Unicode normalization: no result replaces
-        // another one of this run.
+        // Names that did not exist can turn out to be one file, as APFS ignores Unicode
+        // normalization: no result replaces another one of this run.
         let saved = if identity(&job.path).is_some_and(|file| written.contains(&file)) {
             Err(usage(format!(
                 "{}: another result has just been written there",
@@ -438,54 +443,50 @@ fn write_all(
 
 /// Resizes `image`. A smooth filter mixes neighbouring pixels, so with transparency it works on
 /// colours premultiplied by alpha: otherwise the hidden colour of transparent pixels, often
-/// black, fringes the edges.
+/// black, fringes the edges. 16 bits keep the colour of faint pixels, which 8 bits would round
+/// away.
 fn resize(image: &DynamicImage, width: u32, height: u32, filter: FilterType) -> DynamicImage {
     if filter == FilterType::Nearest || !see_through(image) {
         return image.resize_exact(width, height, filter);
     }
-    let mut rgba = image.to_rgba8();
+    let mut rgba = image.to_rgba16();
     for pixel in rgba.pixels_mut() {
-        let alpha = u16::from(pixel[3]);
+        let alpha = u64::from(pixel[3]);
         for channel in &mut pixel.0[..3] {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            *channel = ((u64::from(*channel) * alpha + 32_767) / 65_535) as u16;
         }
     }
     let mut resized = imageops::resize(&rgba, width, height, filter);
     for pixel in resized.pixels_mut().filter(|pixel| pixel[3] > 0) {
-        let alpha = u16::from(pixel[3]);
+        let alpha = u64::from(pixel[3]);
         for channel in &mut pixel.0[..3] {
-            *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            *channel = ((u64::from(*channel) * 65_535 + alpha / 2) / alpha).min(65_535) as u16;
         }
     }
-    DynamicImage::ImageRgba8(resized)
+    DynamicImage::ImageRgba16(resized)
 }
 
 /// Whether some pixel is not fully opaque.
 fn see_through(image: &DynamicImage) -> bool {
-    let opaque = |rgba: &image::RgbaImage| rgba.pixels().all(|pixel| pixel[3] == u8::MAX);
     match image.as_rgba8() {
-        Some(rgba) => !opaque(rgba),
-        None => image.color().has_alpha() && !opaque(&image.to_rgba8()),
+        Some(rgba) => rgba.pixels().any(|pixel| pixel[3] < u8::MAX),
+        None => image.color().has_alpha() && image.pixels().any(|(_, _, pixel)| pixel[3] < u8::MAX),
     }
 }
 
 /// Writes `image` as `format` to a new temporary file next to the result and renames it over the
-/// result, so a failed write leaves the old file, which may be the input, as it was. A result
-/// that is a symlink of this user is written where it points, as other image tools do, and an
-/// existing file keeps its permissions.
+/// result, so a failed write leaves the old file, which may be the input, as it was. An existing
+/// file keeps its permissions, without set-id bits.
 fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileResult> {
-    let target = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() && meta.uid() == uid() => {
-            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
-        _ => path.to_path_buf(),
-    };
+    let target = link_target(path)?;
     let dir = parent(&target);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let (temp, file) = temp_file(&dir, &target)?;
+    let (temp, file) = temp_file(&dir)?;
     let written = encode(image, file, format).and_then(|()| {
-        if let Ok(meta) = fs::metadata(&target) {
-            fs::set_permissions(&temp, meta.permissions())?;
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.is_file()
+        {
+            fs::set_permissions(&temp, fs::Permissions::from_mode(meta.mode() & 0o777))?;
         }
         Ok(fs::rename(&temp, &target)?)
     });
@@ -498,12 +499,29 @@ fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileResult>
     Ok(FileResult { path: path.to_path_buf(), width, height, bytes, warnings: Vec::new() })
 }
 
+/// Where a write to `path` goes: through the symlinks of this user, as other image tools write,
+/// also when the last one points at nothing yet. Somebody else's symlink is replaced rather than
+/// followed, so a link planted in a shared directory cannot aim the image at another file.
+fn link_target(path: &Path) -> Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() && meta.uid() == uid() => {
+                let link = fs::read_link(&target)
+                    .with_context(|| format!("reading {}", target.display()))?;
+                target = parent(&target).join(link);
+            }
+            _ => return Ok(target),
+        }
+    }
+    Err(usage(format!("{}: too many levels of symlinks", path.display())))
+}
+
 /// Creates a file in `dir` that did not exist before, so that no file or symlink someone else put
 /// there in advance receives the image.
-fn temp_file(dir: &Path, target: &Path) -> Result<(PathBuf, File)> {
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
+fn temp_file(dir: &Path) -> Result<(PathBuf, File)> {
     for attempt in 0..100 {
-        let temp = dir.join(format!(".{name}.kit-{}-{attempt}", std::process::id()));
+        let temp = dir.join(format!(".kit-{}-{attempt}.tmp", std::process::id()));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -553,10 +571,26 @@ fn on_white(image: &DynamicImage) -> RgbImage {
     rgb
 }
 
-/// The absolute form of a path the user named. Only `.` parts go: `..` stays for the kernel to
-/// resolve, because after a symlinked directory it leads somewhere else than its name says.
+/// The absolute form of a path the user named. `..` after a real directory folds away. After a
+/// symlinked one it stays, because the kernel follows the link first and lands somewhere else
+/// than the name says; after a name that does not exist it is refused, so that creating the
+/// result's directory creates no other.
 fn shown(path: &Path) -> Result<PathBuf> {
-    Ok(std::env::current_dir()?.join(path).components().collect())
+    let mut shown = PathBuf::new();
+    for part in std::env::current_dir()?.join(path).components() {
+        if part == Component::ParentDir {
+            match fs::symlink_metadata(&shown) {
+                Ok(meta) if meta.is_dir() => {
+                    shown.pop();
+                    continue;
+                }
+                Ok(_) => {}
+                Err(_) => return Err(usage(format!("{}: no such directory", shown.display()))),
+            }
+        }
+        shown.push(part);
+    }
+    Ok(shown)
 }
 
 /// The device and inode of the file a path leads to, if it exists.

@@ -170,7 +170,8 @@ has no transparency, so transparent pixels go on white.
 
 kit checks every input and result before it writes a result, and exits with 2 for:
 
-- an input that is missing or is not an image;
+- an input that is missing or is not an image, or a path with `..` after a directory that does
+  not exist;
 - a result that would replace an input, also through a symlink, a hard link or, on the Mac,
   another case of the name, unless `--out` names the single input itself;
 - two results with one name, or two names that turn out to be one file;
@@ -178,8 +179,9 @@ kit checks every input and result before it writes a result, and exits with 2 fo
   WebP's 16384 or JPEG's 65535 px on a side.
 
 Results have 8 bits per channel. Each goes to a new temporary file that is then renamed, so a
-failed write leaves the old file as it was; an existing file keeps its permissions, and a symlink
-of yours at the result is written where it points. The files written before a failure are
+failed write leaves the old file as it was. An existing file keeps its permissions without
+set-id bits. A symlink of yours at the result is written where it points, also when that file
+does not exist yet; somebody else's symlink is replaced. The files written before a failure are
 listed before the error. `--json` prints the files.
 
 Next, in separate PRs:
