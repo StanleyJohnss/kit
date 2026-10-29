@@ -2174,10 +2174,10 @@ removed old release 20261027T110312Z-0c9a7e1
    host, or one below a link in the release, stops the deploy, so create `shared/.env` and the
    like on the host first. A name that exists, or an archive that fails, stops the deploy with
    the live release untouched, and the error quotes the host's side first; a release the host
-   unpacked from an archive that failed partway, or while ssh dropped, is removed. A path in `paths` that HEAD lacks
-   exits 2 before kit reaches the host; kit leaves globs and pathspec magic (`:!docs`) to git.
-   `paths` and `publish` together exit 2, and so does a `publish` or `shared` path that is
-   absolute or holds `.` or `..`.
+   unpacked from an archive that failed partway, or while ssh dropped, is removed. A path in
+   `paths` that HEAD lacks exits 2 before kit reaches the host; kit leaves globs and pathspec
+   magic (`:!docs`) to git. `paths` and `publish` together exit 2, and so does a `publish` or
+   `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores
    SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
@@ -2225,10 +2225,10 @@ removed old release 20261027T110312Z-0c9a7e1
    until `--timeout`, as `kit wait` does; kit then writes `ok`, or `abort` when the check
    failed, and `ok` without a `health` URL; a write that fails is tried again every second
    while the host waits for it, and one whose connection dropped after the host took it
-   counts as written. Then kit waits for the final line and prints what the host did: the host's final state is what kit reports, also in
-   `--json`. kit waits `--timeout` + 65 seconds for `ready`; past that it writes `abort`,
-   which the host follows once `after` ends. A good deploy exits 0, a release that did not
-   stay live exits 1.
+   counts as written. Then kit waits for the final line and prints what the host did: the
+   host's final state is what kit reports, also in `--json`. kit waits `--timeout` + 65
+   seconds for `ready`; past that it writes `abort`, which the host follows once `after`
+   ends. A good deploy exits 0, a release that did not stay live exits 1.
 6. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
    run in a process group of their own, so a signal reaches kit alone. A signal kit catches
    stops the whole group; on Linux the build's `sh -c` and each ssh also die with a kit killed
@@ -2250,8 +2250,8 @@ removed old release 20261027T110312Z-0c9a7e1
    and then its group, a closing terminal sends two hangups, systemd SIGTERM and then SIGHUP).
    A wrapper that forwards Ctrl-C, such as `npm run`, delivers two SIGINTs, so run kit deploy
    directly. kit then prints the outcome, with `--json` too, writes its last line to the log
-   as well, and exits with 128 + the signal (130, 143, 129). A signal kit ignored at start, such as SIGINT in a
-   script's background job, stays ignored.
+   as well, and exits with 128 + the signal (130, 143, 129). A signal kit ignored at start,
+   such as SIGINT in a script's background job, stays ignored.
 
 ```
 $ kit deploy        # SIGTERM during the health check; exit 143
@@ -2295,8 +2295,8 @@ limit besides ssh's keepalives, a poll of the state ends after 70 seconds, and e
 call after 60. The build's output, the host's stderr, the transaction's output with `after`'s
 among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
-second run in the same second, and an error quotes its last line. `--json` prints `release`, `bytes`,
-`uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
+second run in the same second, and an error quotes its last line. `--json` prints `release`,
+`bytes`, `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
 `rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`,
 `interrupted` (the signal's name, or null), `settled` (false when kit left the transaction to
 the host) and `log`; for `rollback`, `release`, `previous`, `health`, `failure`, `live`,
