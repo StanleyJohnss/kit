@@ -160,8 +160,9 @@ captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare
 output directory. kit then stops the servers it started and removes the worktree (`git worktree
 remove --force`, then `git worktree prune`), also after an error, Ctrl-C, SIGTERM or SIGHUP; this
 worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in
-`worktrees/` of kit's state directory. `--compare` without `--pages` and `--serve`, outside git
-or with a REF that is not a commit exits with 2.
+`worktrees/` of kit's state directory. `--compare` without `--pages` and `--serve`, with
+`--sheet`, `--look` or `--slice`, whose images would be compared as pages, outside git or with a
+REF that is not a commit exits with 2.
 
 ```
 $ kit shot --pages --serve --compare main~4

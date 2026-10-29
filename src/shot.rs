@@ -376,6 +376,12 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     if args.compare.is_some() && !(args.pages && args.serve.is_some()) {
         return Err(usage("--compare goes with --pages and --serve"));
     }
+    // Sheets and strips in the two folders would be compared as pages.
+    if args.compare.is_some() && (args.sheet || args.look || args.slice.is_some()) {
+        return Err(usage(
+            "--compare compares page captures and goes without --sheet, --look and --slice",
+        ));
+    }
     let compare = args.compare.as_deref();
     let compare = compare.map(|at| compare::prepare(ctx, at, args.out.as_deref())).transpose()?;
     let path = if args.pages { "/" } else { args.target.as_deref().unwrap_or("/") };
