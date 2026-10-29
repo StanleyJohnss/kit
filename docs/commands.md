@@ -1000,10 +1000,12 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   gets `--port {port} --strictPort`. It runs through pnpm, yarn or bun when their lock file is
   there, else `npm run dev --`. A folder with `index.html` gets
   `python3 -m http.server {port} --bind 127.0.0.1`. A missing package manager or python3 exits
-  with 3.
+  with 3. kit guesses only when it has to start the server, so a running one is found even
+  when the guess would fail now.
 - The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` that the
   server inherits and holds as long as it runs, so two worktrees starting at once never pick
-  the same one, even when the start that picked it is cut off.
+  the same one, even when the start that picked it is cut off. Each start removes the port
+  lock files nobody holds any more.
 - The server runs through `sh -c` in its own process group, with the project root as its
   directory. Its pidfile is `<state>/pids/dev-<worktree hash>-NAME.json` and its log
   `<state>/logs/dev-<worktree hash>-NAME.log`, emptied at each start.
@@ -1029,8 +1031,11 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
 and removes its pidfile. It never matches processes by name.
 
 **`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
-worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended.
-`--json` prints the results of all three commands as structured data.
+worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended, under
+the flock that starts take, and leaves the pidfile of a server a start is busy with; it never
+signals a process. `--json` prints the results of all three commands as structured data; for
+`start` it adds `started` (whether this call started the server) and `ready_after` (the
+seconds it took to answer, null when it was already running).
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
 and 296 times with an `until grep` loop over a log.
@@ -1038,10 +1043,12 @@ and 296 times with an `until grep` loop over a log.
 **`kit wait`** waits for one thing, checking again every 200 ms, and gives up after `--timeout S`
 seconds (30 by default):
 
-- `--url U [--status N]`: the URL answers with status N (200 by default), after redirects. The
-  request goes through the proxy variables like curl, and `NO_PROXY` keeps localhost direct;
+- `--url U [--status N]`: the URL answers with status N (200 by default), after redirects; a
+  3xx status is checked on the first answer, without following the redirect. The request goes
+  through the proxy variables like curl, and `NO_PROXY` keeps localhost direct;
 - `--port P`: 127.0.0.1 or ::1 accepts a TCP connection on P;
-- `--file F [--contains TEXT]`: the file exists, and holds the text;
+- `--file F [--contains TEXT]`: the file or directory exists; with `--contains` it is a file
+  that holds the text, read whole at each check;
 - `--pid N`: the process has exited; a zombie counts as exited.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
@@ -1058,7 +1065,7 @@ On timeout it exits with 1 and names the last thing it saw: the status that came
 connection error, a missing file or a process still running. When the deadline cuts the last
 request short and it times out, kit names what the attempt before it saw. `--json` prints
 `target`, `ready`, `seconds` and `last` in both cases. `--status` without `--url` and
-`--contains` without `--file` exit with 2.
+`--contains` without `--file` exit with 2, and so does a `--timeout` too large for the clock.
 
 ## kit site check — site checks
 
