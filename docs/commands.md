@@ -1239,7 +1239,10 @@ signals a process. `--json` prints the results of all three commands as structur
 seconds it took to answer, null when it was already running).
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
-and 296 times with an `until grep` loop over a log.
+and 296 times with an `until grep` loop over a log. In two weeks of October 2026 they wrote 947
+poll loops (`until` or `while` with `sleep`) in 33 sessions on box (acme-dashboard 543, vaultly
+203) and 106 on the Mac, most of them waiting for a log to show one of several markers, such as
+a ready line or an error.
 
 **`kit wait`** waits for one thing, checking again every 200 ms, and gives up after `--timeout S`
 seconds (30 by default):
@@ -1248,8 +1251,13 @@ seconds (30 by default):
   3xx status is checked on the first answer, without following the redirect. The request goes
   through the proxy variables like curl, and `NO_PROXY` keeps localhost direct;
 - `--port P`: 127.0.0.1 or ::1 accepts a TCP connection on P;
-- `--file F [--contains TEXT]`: the file or directory exists; with `--contains` it is a file
-  that holds the text, read whole at each check;
+- `--file F [--contains TEXT]... [--match REGEX]...`: the file or directory exists; with
+  markers, a line of the file holds one of the texts or matches one of the regular expressions
+  (Rust `regex` syntax). Both flags repeat, and the wait ends at the first marker found, the
+  earliest line first, then the order `--contains` before `--match`. A line ends at `\n` or
+  `\r`, and the unfinished last line counts too. The first check reads the whole file, a later
+  one only what it gained, and the whole file again when it shrank or another file took its
+  name. A marker that was already there before the wait ends it at once;
 - `--pid N`: the process has exited; a zombie counts as exited.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
@@ -1258,15 +1266,20 @@ one line with what it saw and how long it took:
 ```
 $ kit wait --url http://localhost:4321/
 http://localhost:4321/ answered 200 OK after 2.2s
-$ kit wait --file runtime/dev.log --contains "ready in" --timeout 5
-kit: runtime/dev.log: gave up after 5s: no "ready in" in 2 KB
+$ kit wait --file runtime/dev.log --contains "ready in" --match '(?i)\berror\b' --timeout 10
+runtime/dev.log matches /(?i)\berror\b/ on line 7: Error: listen EADDRINUSE :::4321 after 1.8s
 ```
 
-On timeout it exits with 1 and names the last thing it saw: the status that came back, the
-connection error, a missing file or a process still running. When the deadline cuts the last
-request short and it times out, kit names what the attempt before it saw. `--json` prints
+The line names the marker found, with its line number and text; kit exits with 0 for any
+marker, so the agent reads which one it was. On timeout it exits with 1 and names the last thing
+it saw: the status that came back, the connection error, a missing file, a process still
+running, or for markers all of them with the bytes read and the last line that was not blank
+(`no "ready in" or /(?i)\berror\b/ in 114 B, last line: compiling module 6`). When the
+deadline cuts the last request short and it times out, kit names what the attempt before it
+saw. `--json` prints
 `target`, `ready`, `seconds` and `last` in both cases. `--status` without `--url` and
-`--contains` without `--file` exit with 2, and so does a `--timeout` too large for the clock.
+`--contains` or `--match` without `--file`, a `--match` that does not parse and a `--contains`
+with a line break exit with 2, and so does a `--timeout` too large for the clock.
 
 ## kit site check — site checks
 
