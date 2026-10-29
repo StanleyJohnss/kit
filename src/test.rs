@@ -232,6 +232,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     let hash = root_hash(root);
     let state = state_dir()?.join("test").join(format!("{hash}.json"));
+    // Before the stage selection, so a run that has nothing to do also cleans up.
+    let pids = format!("test-{hash}-");
+    stop_orphans(&pids)?;
     let nothing = |message: String| {
         if ctx.json {
             print_json(&Report { run: None, stages: Vec::new() })
@@ -270,8 +273,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
-    let pids = format!("test-{hash}-");
-    stop_orphans(&pids)?;
     let dir = run_dir(&base)?;
     let started = Instant::now();
     let mut results = Vec::new();
@@ -296,6 +297,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             match run_stage(stage, root, &log, &key, timeout) {
                 Ok(result) => result,
                 Err(stage_error) => {
+                    // A stage cut short has not passed, so --rerun-failed runs it again.
+                    results.push(StageResult {
+                        name: stage.name.clone(),
+                        status: "failed",
+                        seconds: 0.0,
+                        log: Some(log),
+                        note: Some(format!("{stage_error:#}")),
+                    });
                     error = Some(stage_error);
                     break;
                 }

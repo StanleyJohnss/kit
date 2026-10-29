@@ -1188,9 +1188,9 @@ weight = 2
   exits 0.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
   worktree's runs and have not passed since, kept in `<state>/test/<worktree hash>.json`: each
-  run records the stages it ran, also when an error or a signal cuts it short, and keeps the
-  earlier record of the others. `--profile P` keeps the stages of
-  profile P; a profile no stage has exits 2.
+  run records the stages it ran, also when an error or a signal cuts it short, with the stage
+  it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
+  stages of profile P; a profile no stage has exits 2.
 - A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
   kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
@@ -1200,8 +1200,9 @@ weight = 2
   left running in its group.
 - While a stage runs, its group has the pidfile
   `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
-  signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree stops the groups
-  whose kit is gone, as `kit dev stop` does, and prints a line for each.
+  signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree, also one that
+  finds nothing to run, stops the groups whose kit is gone, as `kit dev stop` does, and prints
+  a line for each.
 - A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
   all at once. Waiters poll, so they get no fixed order, but one that waits for several slots
   is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
