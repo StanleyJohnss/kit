@@ -286,8 +286,9 @@ impl Marker {
 
 impl Scan {
     /// Reads what `path` gained since the last call, or all of it when it shrank or another
-    /// file took its name, and looks for the markers line by line, a line ending at \n or \r, the unfinished last line
-    /// included. Ok holds the first marker found or what kit saw instead; Err is an I/O error.
+    /// file took its name, and looks for the markers line by line, a line ending at \n, \r\n or
+    /// \r, the unfinished last line included. Ok holds the first marker found or what kit saw
+    /// instead; Err is an I/O error.
     fn read_on(&mut self, path: &Path, markers: &[Marker]) -> io::Result<Result<String, String>> {
         let mut file = File::open(path)?;
         let meta = file.metadata()?;
@@ -322,6 +323,11 @@ impl Scan {
         loop {
             let end = rest.iter().position(|&byte| byte == b'\n' || byte == b'\r');
             let line = &rest[..end.unwrap_or(rest.len())];
+            // The unfinished last line counts once it holds a byte, so nothing matches the
+            // empty space after the final line break.
+            if end.is_none() && line.is_empty() {
+                break;
+            }
             if let Some(marker) = markers.iter().find(|marker| marker.hits(line)) {
                 let how = if matches!(marker, Marker::Text(_)) { "contains" } else { "matches" };
                 let line_number = self.lines + 1;
@@ -335,8 +341,17 @@ impl Scan {
                 last = Some(line);
             }
             let Some(end) = end else { break };
-            self.lines += usize::from(rest[end] == b'\n');
-            rest = &rest[end + 1..];
+            // \r\n ends one line, so a \r at the end keeps its line until the next byte shows.
+            let mut next = end + 1;
+            if rest[end] == b'\r' {
+                match rest.get(next) {
+                    Some(b'\n') => next += 1,
+                    None => break,
+                    Some(_) => {}
+                }
+            }
+            self.lines += usize::from(rest[next - 1] == b'\n');
+            rest = &rest[next..];
         }
         if let Some(line) = last {
             self.last = text(line);
