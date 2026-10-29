@@ -1,7 +1,10 @@
 //! `kit site check`: every page of a site, from `[page] pages` in kit.toml or the sitemap, at
 //! three widths and checked the way the projects' smoke tests check them: the response, page
-//! and console errors, sideways overflow, and the text (dashes, forbidden words, identical
-//! blocks, header links to missing anchors).
+//! and console errors, sideways overflow, the text (dashes, forbidden words, identical blocks,
+//! header links to missing anchors) and accessibility by axe-core. `--live` checks a
+//! production site over HTTP, in `live.rs`.
+
+mod live;
 
 use std::time::Duration;
 
@@ -12,11 +15,35 @@ use url::Url;
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{missing, print_json, short, usage};
-use crate::page::{self, Load, evaluate};
+use crate::page::{self, Load, Stop, evaluate};
 use crate::{probe, slot, tools};
 
 /// The checks of one width: a function of `{forbidden}` that returns `Checked`.
 const CHECKS: &str = include_str!("site.js");
+
+/// axe-core, run as an init script so it reaches the page's same-origin frames as well.
+const AXE: &str = include_str!("../vendor/axe-core/axe.min.js");
+
+/// axe's WCAG 2.2 A and AA rules outside `[role=img]` mockups and sandboxed frames, where axe
+/// cannot run and its frame would hold the audit up, as appdock's `scripts/axe.mjs`. One line
+/// per rule: the first element, how many more, and what is wrong with the first.
+const AUDIT: &str = r#"(async () => {
+  const { violations } = await axe.run(
+    { exclude: ['[role="img"]', 'iframe[sandbox]'] },
+    {
+      runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] },
+      resultTypes: ['violations'],
+    },
+  );
+  return violations.map(({ id, help, nodes: [node, ...rest] }) => {
+    const more = rest.length ? ` and ${rest.length} more` : '';
+    const detail = (node.failureSummary ?? '').split('\n')[1]?.trim() || help;
+    return `axe ${id}: ${node.target.flat().join(' ')}${more}: ${detail}`;
+  });
+})()"#;
+
+/// The width axe audits; the others would repeat most of its findings.
+const AUDITED: u32 = 1440;
 
 /// Desktop and the two phone widths the projects' tests use.
 const WIDTHS: [u32; 3] = [1440, 390, 360];
@@ -36,7 +63,12 @@ pub enum Command {
 #[derive(clap::Args)]
 pub struct Args {
     /// The site, such as localhost:4321 or https://example.com.
-    target: String,
+    #[arg(required_unless_present = "live")]
+    target: Option<String>,
+    /// A production site, such as https://example.com, to check over HTTP: redirects, TLS,
+    /// robots.txt, the sitemap, noindex and Open Graph images.
+    #[arg(long, value_name = "URL")]
+    live: Option<String>,
     /// Seconds to wait for a browser slot, a sitemap, and each page and its network idle.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -49,6 +81,9 @@ pub struct SiteConfig {
     /// Words the visible text must not hold, matched whole and in any case.
     #[serde(default)]
     forbidden: Vec<String>,
+    /// Whether search engines may index the live site; `false` until launch, when every page
+    /// must say noindex.
+    indexable: Option<bool>,
 }
 
 /// What the script finds at one width.
@@ -71,16 +106,53 @@ struct Report {
     warnings: Vec<String>,
 }
 
+impl Report {
+    fn new(url: &str) -> Report {
+        Report { url: url.to_owned(), status: None, problems: vec![], warnings: vec![] }
+    }
+}
+
 pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
-    let target = page::target_url(&args.target)?;
-    let base = Url::parse(&target).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
-    let base =
-        base.ok_or_else(|| usage(format!("{}: not an http:// or https:// URL", args.target)))?;
+    let base = args.target.as_deref().map(site_url).transpose()?;
+    let live = args.live.as_deref().map(|live| {
+        let url = Url::parse(live).ok().filter(|url| url.scheme() == "https");
+        url.ok_or_else(|| usage(format!("--live {live}: not an https:// URL")))
+    });
+    let live = live.transpose()?;
     let config = ctx.project.as_ref().map(|project| &project.config);
     let listed = config.map_or(&[][..], |config| &config.page.pages);
-    let forbidden = config.map_or(&[][..], |config| &config.site.forbidden);
     let timeout = Duration::from_secs(args.timeout);
-    let urls = pages(&base, listed, timeout)?;
+    let mut groups = Vec::new();
+    if let Some(base) = base {
+        let reports = browse(ctx, &base, listed, timeout)?;
+        groups.push((base, reports));
+    }
+    if let Some(live) = live {
+        let indexable = config.and_then(|config| config.site.indexable).unwrap_or(true);
+        let reports = live::check(&live, listed, indexable, timeout)?;
+        groups.push((live, reports));
+    }
+    print(ctx.json, &groups)?;
+    let reports = groups.iter().flat_map(|(_, reports)| reports);
+    let failing = reports.clone().filter(|report| !report.problems.is_empty()).count();
+    if failing > 0 {
+        bail!("problems on {failing} of {} pages", reports.count());
+    }
+    Ok(())
+}
+
+/// TARGET as a URL: localhost:4321 gets http://.
+fn site_url(target: &str) -> Result<Url> {
+    let url = Url::parse(&page::target_url(target)?).ok();
+    let url = url.filter(|url| matches!(url.scheme(), "http" | "https"));
+    url.ok_or_else(|| usage(format!("{target}: not an http:// or https:// URL")))
+}
+
+/// Every page of the site at `base` in the browser, at each width.
+fn browse(ctx: &Ctx, base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Report>> {
+    let config = ctx.project.as_ref().map(|project| &project.config);
+    let forbidden = config.map_or(&[][..], |config| &config.site.forbidden);
+    let urls = pages(base, listed, timeout)?;
     let script = format!("({CHECKS})({})", serde_json::json!({ "forbidden": forbidden }));
     let init_scripts = page::init_scripts(ctx.project.as_ref());
     let chromium = tools::chromium().map_err(missing)?;
@@ -95,13 +167,25 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
                 timeout,
                 init_scripts: init_scripts.clone(),
             };
-            let mut report =
-                Report { url: url.to_string(), status: None, problems: vec![], warnings: vec![] };
+            let mut audited = load.clone();
+            audited.init_scripts.push(AXE.to_owned());
+            let mut report = Report::new(url.as_str());
             for width in WIDTHS {
                 let view = View::new(width, 900, None, false, false);
-                let visit = page::visit(browser, &load, view, async |page| {
+                let load = if width == AUDITED { &audited } else { &load };
+                let visit = page::visit(browser, load, view, async |page| {
                     let checked: Checked = evaluate(page, script.clone()).await?;
-                    Ok((checked, probe::overflow(page).await?))
+                    let overflow = probe::overflow(page).await?;
+                    // A failed audit, such as the page's own axe-core already running, is one
+                    // problem and keeps what the width found.
+                    let axe: Vec<String> = match width {
+                        AUDITED => match evaluate(page, AUDIT.to_owned()).await {
+                            Err(Stop::Failed(error)) => vec![format!("axe failed: {error:#}")],
+                            axe => axe?,
+                        },
+                        _ => vec![],
+                    };
+                    Ok((checked, overflow, axe))
                 });
                 let visit = match visit.await {
                     Ok(visit) => visit,
@@ -110,7 +194,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
                         break;
                     }
                 };
-                let (checked, overflow) = visit.value;
+                let (checked, overflow, axe) = visit.value;
                 if report.status.is_none() && checked.status != 0 {
                     report.status = Some(checked.status);
                     if checked.status != 200 {
@@ -125,7 +209,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
                     !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
                 });
                 let found = overflow.map(|line| format!("{width} {line}"));
-                for problem in errors.chain(checked.problems).chain(found) {
+                for problem in errors.chain(checked.problems).chain(found).chain(axe) {
                     once(&mut report.problems, problem);
                 }
                 for warning in visit.warnings {
@@ -137,12 +221,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         reports
     })?;
     drop(slot);
-    print(ctx.json, &base, &reports)?;
-    let failing = reports.iter().filter(|report| !report.problems.is_empty()).count();
-    if failing > 0 {
-        bail!("problems on {failing} of {} pages", reports.len());
-    }
-    Ok(())
+    Ok(reports)
 }
 
 fn once(list: &mut Vec<String>, item: String) {
@@ -155,15 +234,9 @@ fn once(list: &mut Vec<String>, item: String) {
 /// alone.
 fn pages(base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Url>> {
     if !listed.is_empty() {
-        let join = |path: &String| {
-            base.join(path).map_err(|_| usage(format!("[page] pages: {path} is not a path")))
-        };
-        return listed.iter().map(join).collect();
+        return joined(base, listed);
     }
-    // ring, a smaller build than reqwest's default provider, aws-lc. reqwest takes the proxy
-    // from the proxy variables and leaves out the hosts in NO_PROXY.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::blocking::Client::builder().timeout(timeout).build()?;
+    let client = http(timeout).build()?;
     let fetch = |url: &Url| -> Result<Option<String>> {
         let response = client.get(url.clone()).send().with_context(|| format!("fetching {url}"))?;
         if !response.status().is_success() {
@@ -205,6 +278,24 @@ fn pages(base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Url>> {
     Ok(vec![base.clone()])
 }
 
+/// `[page] pages` on `base`.
+fn joined(base: &Url, listed: &[String]) -> Result<Vec<Url>> {
+    let join = |path: &String| {
+        base.join(path).map_err(|_| usage(format!("[page] pages: {path} is not a path")))
+    };
+    listed.iter().map(join).collect()
+}
+
+/// An HTTP client with ring, a smaller build than reqwest's default provider, aws-lc. reqwest
+/// takes the proxy from the proxy variables and leaves out the hosts in NO_PROXY. It names
+/// itself as crawlers do: sites such as wikipedia.org answer 403 to a request without a
+/// User-Agent.
+fn http(timeout: Duration) -> reqwest::blocking::ClientBuilder {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let agent = concat!("Mozilla/5.0 (compatible; kit/", env!("CARGO_PKG_VERSION"), ")");
+    reqwest::blocking::Client::builder().timeout(timeout).user_agent(agent)
+}
+
 /// The `<loc>` values of a sitemap.
 fn locs(xml: &str) -> Vec<String> {
     let values = xml.split("<loc>").skip(1).filter_map(|part| part.split_once("</loc>"));
@@ -225,12 +316,15 @@ fn moved(base: &Url, loc: &str) -> Result<Url> {
     Ok(url)
 }
 
-/// Each page's problems, the first SHOWN of them, and its warnings; or JSON.
-fn print(json: bool, base: &Url, reports: &[Report]) -> Result<()> {
+/// Each page's problems, the first SHOWN of them, and its warnings, with paths on the site the
+/// page belongs to; or JSON, one array of all pages.
+fn print(json: bool, groups: &[(Url, Vec<Report>)]) -> Result<()> {
     if json {
-        return print_json(&reports);
+        return print_json(&groups.iter().flat_map(|(_, reports)| reports).collect::<Vec<_>>());
     }
-    for report in reports {
+    for (base, report) in
+        groups.iter().flat_map(|(base, reports)| reports.iter().map(move |report| (base, report)))
+    {
         // Paths are shorter than URLs; a page on another host keeps its URL.
         let page = report.url.strip_prefix(base.origin().ascii_serialization().as_str());
         let page = page.filter(|path| path.starts_with('/')).unwrap_or(&report.url);

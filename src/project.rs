@@ -11,6 +11,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::deploy::DeployConfig;
 use crate::dev::DevConfig;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
@@ -24,6 +25,8 @@ use crate::test::TestConfig;
 pub struct Config {
     /// The project name; by default the directory of the main worktree.
     pub name: Option<String>,
+    #[serde(default)]
+    pub deploy: DeployConfig,
     #[serde(default)]
     pub page: PageConfig,
     #[serde(default)]
@@ -179,6 +182,14 @@ pub fn state_dir() -> Result<PathBuf> {
     match env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute()) {
         Some(dir) => Ok(dir.join("kit")),
         None => Ok(home()?.join(".local/state/kit")),
+    }
+}
+
+/// Where kit keeps the downloads it reuses: `$XDG_CACHE_HOME/kit` or `~/.cache/kit`.
+pub fn cache_dir() -> Result<PathBuf> {
+    match env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute()) {
+        Some(dir) => Ok(dir.join("kit")),
+        None => Ok(home()?.join(".cache/kit")),
     }
 }
 
