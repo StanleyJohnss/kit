@@ -20,6 +20,7 @@ come from the transcript study described there.
     stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
     table such as `{ key = "cookie-consent", value = "accepted" }` sets another item;
   - `[shot]`: defaults and presets of `kit shot`.
+  - `[dev]`: the dev server of `kit dev`.
 - Commands that start a browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
   slots, by default half the cores and at least 2. A command that waits for a slot says so on
@@ -485,16 +486,53 @@ rules of its own, in a separate box PR.
 
 ## kit dev, kit wait — local runs
 
-**`dev start [NAME]`**
+**`kit dev start [NAME]`** starts the project's dev server on a free port, waits until it
+answers and prints its URL:
 
-- takes the command from `kit.toml`: astro dev, next dev, vite `--strictPort`,
-  `python -m http.server`;
-- picks a free port under a lock and writes the log into the state directory;
-- waits until the server answers over HTTP and prints the URL. `--open` opens it through
-  `show --port`;
-- a second `start` returns the server this worktree already runs.
+```
+$ kit dev start
+web http://localhost:38367/ ready after 0.2s, pid 274530, log /Users/me/.local/state/kit/logs/dev-fa7cc30fec1ddc98-web.log
+$ kit dev start
+web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/state/kit/logs/dev-fa7cc30fec1ddc98-web.log
+```
 
-**`dev stop [NAME]`** and **`dev ls`** stop and list the servers.
+- The command comes from `[dev]` in `kit.toml`: `command` is a shell command with `{port}`
+  where the port goes, `ready` the path that answers 200 once the server is ready (`/` by
+  default). `[dev.servers.NAME]` adds servers of the same shape, started as `kit dev start
+  NAME`; `[dev]` itself is `web`. A command without `{port}` or an unknown key exits with 2.
+  ```toml
+  [dev]
+  command = "pnpm astro dev --port {port} --ignore-lock"
+  ready = "/"
+  [dev.servers.api]
+  command = "uv run uvicorn app:app --port {port}"
+  ready = "/health"
+  ```
+- Without `[dev] command` kit guesses from the project: a package.json `dev` script that runs
+  `astro` gets `--port {port} --ignore-lock` (Astro 7 moves itself to the background when it
+  detects an agent, and `--ignore-lock` keeps it in the foreground), `next` gets
+  `--port {port}`, `vite` gets `--port {port} --strictPort`. It runs through pnpm, yarn or bun
+  when their lock file is there, else `npm run dev --`. A folder with `index.html` gets
+  `python3 -m http.server {port} --bind 127.0.0.1`. A missing package manager or python3 exits
+  with 3.
+- The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` until the
+  server answers, so two worktrees starting at once never pick the same one.
+- The server runs through `sh -c` in its own process group, with the project root as its
+  directory. Its pidfile is `<state>/pids/dev-<worktree hash>-NAME.json` and its log
+  `<state>/logs/dev-<worktree hash>-NAME.log`, emptied at each start.
+- kit waits until `http://localhost:PORT<ready>` answers 200, checking every 200 ms, for
+  `--timeout S` seconds (120 by default). When the server exits first or the time runs out,
+  kit prints the last 20 lines of the log, stops the group and exits with 1.
+- A second `start` of the same server in the same worktree prints the running server's URL.
+- `--open` puts the server in front of the owner through box's `show --port PORT`; where `show`
+  is missing or fails, kit prints a warning and still exits with 0.
+
+**`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
+and removes its pidfile. It never matches processes by name.
+
+**`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
+worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended.
+`--json` prints the results of all three commands as structured data.
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
 and 296 times with an `until grep` loop over a log.

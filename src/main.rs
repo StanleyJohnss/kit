@@ -1,4 +1,5 @@
 mod browser;
+mod dev;
 mod doctor;
 mod gallery;
 mod gitea;
@@ -49,6 +50,9 @@ enum Command {
     Img(img::Command),
     /// Put images, SVG or HTML fragments on one page as options to pick from.
     Gallery(gallery::Args),
+    /// Start, stop and list the project's dev servers, one free port per worktree.
+    #[command(subcommand)]
+    Dev(dev::Command),
     /// Wait until a URL answers, a port accepts connections, a file appears or a process exits.
     Wait(wait::Args),
     /// Gitea pull requests: open, update, show and merge.
@@ -70,6 +74,7 @@ fn main() -> ExitCode {
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
         Command::Gallery(args) => gallery::run(&ctx, args),
+        Command::Dev(command) => dev::run(&ctx, command),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
     });

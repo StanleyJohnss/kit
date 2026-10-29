@@ -1,0 +1,373 @@
+//! `kit dev`: starts the project's dev server on a free port and waits until it answers, and
+//! stops and lists the servers of every worktree. Each server runs in its own process group,
+//! with a pidfile and a log in kit's state directory.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::Ctx;
+use crate::output::{missing, print_json, usage};
+use crate::process::{self, Record};
+use crate::project::{Project, state_dir};
+use crate::{slot, tools, wait};
+
+/// The name of the server `[dev]` describes, or kit guesses.
+const DEFAULT: &str = "web";
+
+/// Pidfiles of dev servers are `dev-<worktree hash>-<name>`.
+const PREFIX: &str = "dev-";
+
+/// How long a server may take to end after SIGTERM before it gets SIGKILL.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// `[dev]` in kit.toml: the command, with `{port}` where the port goes, and the path that
+/// answers 200 once the server is ready; `[dev.servers.NAME]` adds servers of the same shape.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevConfig {
+    command: Option<String>,
+    ready: Option<String>,
+    #[serde(default)]
+    servers: BTreeMap<String, ServerConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerConfig {
+    command: String,
+    ready: Option<String>,
+}
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// Start a dev server on a free port and wait until it answers; print its URL.
+    Start(StartArgs),
+    /// Stop a dev server of this worktree.
+    Stop {
+        /// A server from [dev.servers] [default: web, the [dev] command]
+        name: Option<String>,
+    },
+    /// List the dev servers of every worktree.
+    Ls,
+}
+
+#[derive(clap::Args)]
+pub struct StartArgs {
+    /// A server from [dev.servers] [default: web, the [dev] command]
+    name: Option<String>,
+    /// Seconds to wait for the server to answer.
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+    /// Open the server for the owner through box's `show --port`.
+    #[arg(long)]
+    open: bool,
+}
+
+#[derive(Serialize)]
+struct Server {
+    name: String,
+    worktree: PathBuf,
+    url: Option<String>,
+    pid: i32,
+    /// Seconds since the server started.
+    uptime: Option<u64>,
+    log: PathBuf,
+}
+
+pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    match command {
+        Command::Start(args) => start(ctx, args),
+        Command::Stop { name } => stop(ctx, name.as_deref()),
+        Command::Ls => ls(ctx),
+    }
+}
+
+fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
+    let project = project(ctx)?;
+    let name = args.name.as_deref().unwrap_or(DEFAULT);
+    let key = key(&project.root, name)?;
+    let (command, ready) = spec(project, name)?;
+    // One start at a time per server, so two calls never start it twice.
+    let _guard = lock(&key)?;
+    if let Some(record) = process::read(&key)? {
+        if record.running() {
+            return report(ctx, name, &record, "already running", args.open);
+        }
+        process::stop(&key, GRACE)?;
+    }
+    let (port, _port) = slot::port()?;
+    let url = format!("http://localhost:{port}/");
+    let log = state_dir()?.join("logs").join(format!("{key}.log"));
+    let dir = log.parent().context("a log without a directory")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    File::create(&log).with_context(|| format!("creating {}", log.display()))?;
+    let command = command.replace("{port}", &port.to_string());
+    let shell = ["sh".to_owned(), "-c".to_owned(), command];
+    let record = process::spawn(&key, &shell, &project.root, &log, Some(&url))?;
+    let begun = Instant::now();
+    let ready = format!("http://localhost:{port}{ready}");
+    if let Err(error) = until_ready(&record, &ready, Duration::from_secs(args.timeout)) {
+        eprintln!("{}", tail(&log));
+        process::stop(&key, GRACE)?;
+        return Err(error);
+    }
+    let seen = format!("ready after {:.1}s", begun.elapsed().as_secs_f64());
+    report(ctx, name, &record, &seen, args.open)
+}
+
+/// Waits until `url` answers 200, while the server runs.
+fn until_ready(record: &Record, url: &str, timeout: Duration) -> Result<()> {
+    let target = wait::Target::url(url.to_owned(), 200)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let seen = match target.check(left) {
+            Ok(_) => return Ok(()),
+            Err(seen) => seen,
+        };
+        // The shell, the group's leader, runs as long as the command it started.
+        if !process::alive(record.pid) {
+            bail!("{url}: the server exited before it answered");
+        }
+        if Instant::now() >= deadline {
+            bail!("{url}: gave up after {}s: {seen}", timeout.as_secs());
+        }
+        thread::sleep(wait::POLL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+fn report(ctx: &Ctx, name: &str, record: &Record, seen: &str, open: bool) -> Result<()> {
+    let server = server(name, record);
+    if ctx.json {
+        print_json(&server)?;
+    } else {
+        let url = server.url.as_deref().unwrap_or("-");
+        println!("{name} {url} {seen}, pid {}, log {}", server.pid, server.log.display());
+    }
+    if open {
+        show(server.url.as_deref());
+    }
+    Ok(())
+}
+
+/// Puts the server in front of the owner through box's `show`, whose notice stays off kit's
+/// output; a warning where it fails.
+fn show(url: Option<&str>) {
+    let port = url.and_then(|url| url::Url::parse(url).ok()?.port());
+    let (Some(show), Some(port)) = (tools::on_path("show"), port) else {
+        eprintln!("kit: warning: no `show` on PATH to open the server with");
+        return;
+    };
+    let shown =
+        Process::new(show).arg("--port").arg(port.to_string()).stdout(Stdio::null()).status();
+    match shown {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("kit: warning: show --port {port} exited with {status}"),
+        Err(error) => eprintln!("kit: warning: show --port {port}: {error}"),
+    }
+}
+
+fn stop(ctx: &Ctx, name: Option<&str>) -> Result<()> {
+    let project = project(ctx)?;
+    let name = name.unwrap_or(DEFAULT);
+    let key = key(&project.root, name)?;
+    let running = process::read(&key)?.is_some_and(|record| record.running());
+    let record = process::stop(&key, GRACE)?.filter(|_| running);
+    if ctx.json {
+        let pid = record.as_ref().map(|record| record.pid);
+        return print_json(&serde_json::json!({ "name": name, "stopped": running, "pid": pid }));
+    }
+    match record {
+        Some(record) => println!("{name} stopped, pid {}", record.pid),
+        None => println!("{name} is not running in {}", project.root.display()),
+    }
+    Ok(())
+}
+
+/// Lists the servers of every worktree and removes the pidfiles of those that ended.
+fn ls(ctx: &Ctx) -> Result<()> {
+    let mut servers = Vec::new();
+    for key in process::list(PREFIX)? {
+        let Some(record) = process::read(&key)? else { continue };
+        if !record.running() {
+            process::stop(&key, GRACE)?;
+            continue;
+        }
+        // The worktree hash is 16 hex digits and a dash.
+        let name = key.get(PREFIX.len() + 17..).unwrap_or(&key);
+        servers.push(server(name, &record));
+    }
+    if ctx.json {
+        return print_json(&servers);
+    }
+    if servers.is_empty() {
+        println!("no dev servers");
+    }
+    for server in servers {
+        let url = server.url.as_deref().unwrap_or("-");
+        let uptime = server.uptime.map_or("-".into(), age);
+        println!(
+            "{} {} {url} pid {} up {uptime} log {}",
+            server.name,
+            server.worktree.display(),
+            server.pid,
+            server.log.display()
+        );
+    }
+    Ok(())
+}
+
+fn server(name: &str, record: &Record) -> Server {
+    Server {
+        name: name.to_owned(),
+        worktree: record.cwd.clone(),
+        url: record.url.clone(),
+        pid: record.pid,
+        uptime: record.uptime().map(|uptime| uptime.as_secs()),
+        log: record.log.clone(),
+    }
+}
+
+fn project(ctx: &Ctx) -> Result<&Project> {
+    let project = ctx.project.as_ref();
+    project.ok_or_else(|| usage("kit dev runs in a git worktree or a directory with kit.toml"))
+}
+
+/// The pidfile name of server `name` in the worktree at `root`.
+fn key(root: &Path, name: &str) -> Result<String> {
+    let valid = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if name.is_empty() || !name.chars().all(valid) {
+        return Err(usage(format!("{name:?}: a server name takes letters, digits, - and _")));
+    }
+    // FNV-1a, stable across Rust releases, unlike DefaultHasher.
+    let hash = root.as_os_str().as_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    Ok(format!("{PREFIX}{hash:016x}-{name}"))
+}
+
+/// Holds a flock on the server's lock file until dropped.
+fn lock(key: &str) -> Result<File> {
+    let path = state_dir()?.join("pids").join(format!("{key}.lock"));
+    let dir = path.parent().context("a lock without a directory")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock().with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
+}
+
+/// The command template and ready path of server `name`.
+fn spec(project: &Project, name: &str) -> Result<(String, String)> {
+    let dev = &project.config.dev;
+    if dev.servers.contains_key(DEFAULT) {
+        return Err(usage(format!("[dev.servers.{DEFAULT}]: {DEFAULT} is the [dev] command")));
+    }
+    let (command, ready) = if name == DEFAULT {
+        let command = match &dev.command {
+            Some(command) => command.clone(),
+            None => guess(&project.root)?,
+        };
+        (command, dev.ready.clone())
+    } else {
+        let server = dev.servers.get(name);
+        let server = server.ok_or_else(|| usage(format!("no [dev.servers.{name}] in kit.toml")))?;
+        (server.command.clone(), server.ready.clone())
+    };
+    if !command.contains("{port}") {
+        return Err(usage(format!("dev command {command:?} has no {{port}} for the port")));
+    }
+    let ready = ready.unwrap_or_else(|| "/".into());
+    if !ready.starts_with('/') {
+        return Err(usage(format!("dev ready path {ready:?} does not start with /")));
+    }
+    Ok((command, ready))
+}
+
+/// The dev command of a project without `[dev] command`: its package.json `dev` script when
+/// that runs astro, next or vite, else a static server for a folder with index.html.
+fn guess(root: &Path) -> Result<String> {
+    let package = root.join("package.json");
+    if let Ok(text) = fs::read_to_string(&package) {
+        let json: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| usage(format!("{}: {error}", package.display())))?;
+        if let Some(script) = json["scripts"]["dev"].as_str() {
+            let words: Vec<&str> = script.split_whitespace().collect();
+            let flags = if words.contains(&"vite") {
+                "--port {port} --strictPort"
+            } else if words.contains(&"astro") {
+                // Astro 7 moves itself to the background when it detects an agent, unless
+                // --ignore-lock keeps it in kit's process group.
+                "--port {port} --ignore-lock"
+            } else if words.contains(&"next") {
+                "--port {port}"
+            } else {
+                return Err(usage(format!(
+                    "the dev script {script:?} runs none of astro, next or vite: set [dev] command \
+                     in kit.toml"
+                )));
+            };
+            let locks = [
+                ("pnpm-lock.yaml", "pnpm"),
+                ("yarn.lock", "yarn"),
+                ("bun.lock", "bun"),
+                ("bun.lockb", "bun"),
+            ];
+            let manager = locks
+                .iter()
+                .find(|(lock, _)| root.join(lock).is_file())
+                .map_or("npm", |(_, manager)| manager);
+            need(manager)?;
+            // npm alone passes flags to the script only after `--`.
+            let pass = if manager == "npm" { "-- " } else { "" };
+            return Ok(format!("{manager} run dev {pass}{flags}"));
+        }
+    }
+    if root.join("index.html").is_file() {
+        need("python3")?;
+        return Ok("python3 -m http.server {port} --bind 127.0.0.1".into());
+    }
+    Err(usage(
+        "no [dev] command in kit.toml, no package.json dev script and no index.html to guess from",
+    ))
+}
+
+fn need(program: &str) -> Result<()> {
+    match tools::on_path(program) {
+        Some(_) => Ok(()),
+        None => Err(missing(format!("{program} is not on PATH"))),
+    }
+}
+
+/// The last 20 lines of the log, to show why a server did not come up.
+fn tail(log: &Path) -> String {
+    let text = fs::read(log).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let text = text.unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return format!("kit: {} is empty", log.display());
+    }
+    let shown = lines[lines.len().saturating_sub(20)..].join("\n");
+    format!("kit: the last lines of {}:\n{shown}", log.display())
+}
+
+/// A duration in its largest whole unit: 45s, 12m, 3h, 2d.
+fn age(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}

@@ -11,6 +11,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::dev::DevConfig;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
 
@@ -24,6 +25,8 @@ pub struct Config {
     pub page: PageConfig,
     #[serde(default)]
     pub shot: ShotConfig,
+    #[serde(default)]
+    pub dev: DevConfig,
 }
 
 pub struct Project {

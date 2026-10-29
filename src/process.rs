@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -17,7 +19,6 @@ use crate::project::state_dir;
 
 /// What a pidfile records about a process kit started.
 #[derive(Serialize, Deserialize)]
-#[expect(dead_code, reason = "kit dev and the shared browser read the fields")]
 pub struct Record {
     pub pid: i32,
     /// The process group: the same number as `pid`, since the process leads its group.
@@ -27,13 +28,21 @@ pub struct Record {
     pub command: Vec<String>,
     pub cwd: PathBuf,
     pub log: PathBuf,
+    /// Where the process answers, for a server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// Starts `command` in `cwd` as the leader of a new process group, with stdin from /dev/null
-/// and stdout and stderr appended to `log`, and writes its pidfile under `name`. The process
-/// outlives kit.
-#[expect(dead_code, reason = "kit dev and the shared browser start processes")]
-pub fn spawn(name: &str, command: &[String], cwd: &Path, log: &Path) -> Result<Record> {
+/// and stdout and stderr appended to `log`, and writes its pidfile under `name` with the `url`
+/// it will answer at. The process outlives kit.
+pub fn spawn(
+    name: &str,
+    command: &[String],
+    cwd: &Path,
+    log: &Path,
+    url: Option<&str>,
+) -> Result<Record> {
     let (program, args) = command.split_first().context("an empty command")?;
     let out = File::options()
         .create(true)
@@ -58,6 +67,7 @@ pub fn spawn(name: &str, command: &[String], cwd: &Path, log: &Path) -> Result<R
         command: command.to_vec(),
         cwd: cwd.to_owned(),
         log: log.to_owned(),
+        url: url.map(str::to_owned),
     };
     if let Err(error) = save(name, &record) {
         // A process without a pidfile could not be stopped by name later.
@@ -68,7 +78,6 @@ pub fn spawn(name: &str, command: &[String], cwd: &Path, log: &Path) -> Result<R
 }
 
 /// The pidfile written under `name`, whether or not its process still runs.
-#[expect(dead_code, reason = "kit dev and the shared browser look up their processes")]
 pub fn read(name: &str) -> Result<Option<Record>> {
     let path = pidfile(name)?;
     let text = match fs::read_to_string(&path) {
@@ -83,7 +92,6 @@ pub fn read(name: &str) -> Result<Option<Record>> {
 
 /// Stops the process group of the pidfile under `name`: SIGTERM, then SIGKILL after `grace`.
 /// Removes the pidfile and returns what it recorded, or None when there was none.
-#[expect(dead_code, reason = "kit dev and the shared browser stop processes")]
 pub fn stop(name: &str, grace: Duration) -> Result<Option<Record>> {
     let Some(record) = read(name)? else { return Ok(None) };
     if record.running() {
@@ -104,10 +112,33 @@ pub fn stop(name: &str, grace: Duration) -> Result<Option<Record>> {
     }
 }
 
+/// The names of the pidfiles that start with `prefix`, by name.
+pub fn list(prefix: &str) -> Result<Vec<String>> {
+    let dir = state_dir()?.join("pids");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
+            Some(file.strip_suffix(".json")?.to_owned()).filter(|name| name.starts_with(prefix))
+        })
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 impl Record {
+    /// How long ago the process started, when kit could read its start time.
+    pub fn uptime(&self) -> Option<Duration> {
+        (self.started > 0).then(|| since_start(self.started)).flatten()
+    }
+
     /// Whether the process, or what it started in its group, still runs. A pid that now
     /// belongs to a process started at another time is not ours.
-    #[expect(dead_code, reason = "kit dev and the shared browser check their processes")]
     pub fn running(&self) -> bool {
         match info(self.pid) {
             Some(info) if info.started != self.started => false,
@@ -170,6 +201,23 @@ fn save(name: &str, record: &Record) -> Result<()> {
     fs::write(&temp, serde_json::to_string_pretty(record)?)
         .with_context(|| format!("writing {}", temp.display()))?;
     fs::rename(&temp, &path).with_context(|| format!("writing {}", path.display()))
+}
+
+/// The time since a start recorded in clock ticks since boot.
+#[cfg(target_os = "linux")]
+fn since_start(started: u64) -> Option<Duration> {
+    let text = fs::read_to_string("/proc/uptime").ok()?;
+    let booted: f64 = text.split_whitespace().next()?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (ticks > 0).then(|| Duration::from_secs_f64((booted - started as f64 / ticks as f64).max(0.0)))
+}
+
+/// The time since a start recorded in microseconds since the epoch.
+#[cfg(target_os = "macos")]
+fn since_start(started: u64) -> Option<Duration> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(now.saturating_sub(Duration::from_micros(started)))
 }
 
 struct Info {
