@@ -442,7 +442,14 @@ The scene contract of the four project renderers stays:
   `#stage`, which for `render` must sit on whole pixels and have the film's size;
 - `film.json` next to the scene sets `width`, `height`, `duration`, `fps` (30 by default) and
   `scale` (1), and reaches the scene as `window.FILM` before its own scripts run;
-- `window.CUES` and `sfx.json` set the sounds (not used yet).
+- `window.CUES`, read once the assets are ready, lists the sound effects as
+  `{ sfx, t, gain = 0.5 }`: the effect `sfx.json` names `sfx` peaks at film time `t`. kit takes
+  the first `sfx.json` in the film's directory or above it, up to its repository. An entry
+  `{ url | file, peak }` is a URL fetched once into `$XDG_CACHE_HOME/kit/sfx/` (`~/.cache/kit`)
+  or a file next to sfx.json, and `peak` is the second of its peak;
+- film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
+  `trackDrop`, the second of the drop in the audio file, and `drop`, the film's second it lands
+  on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit` (0.84) and `leadLowpass` (Hz).
 
 `FILM` is film.json with the flags applied: `--no-captions` sets `FILM.captions = false`,
 `--param KEY=VALUE` sets a dotted path such as `music.bpm=148` (the value is JSON when it parses,
@@ -452,8 +459,8 @@ pixel ratio. A missing scene, a film.json that is not an object and a film witho
 height or duration exit with 2.
 
 **`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--scale S] [--param K=V]
-[--no-captions]`**, where FILM is the film's directory (with `scene.html`) or a scene's HTML
-file, renders the film without sound:
+[--no-captions] [--music F | --no-music]`**, where FILM is the film's directory (with
+`scene.html`) or a scene's HTML file, renders the film with its soundtrack:
 
 ```
 $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
@@ -469,6 +476,20 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
 - the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
   succeeds, so a failed or interrupted render leaves the old MP4; ffmpeg runs in its own
   process group and is killed with it;
+- the soundtrack, when the film has music or cues, is mixed by one more ffmpeg run that copies
+  the video stream:
+  - the music starts at `trackDrop − drop` in the file, so its drop lands on the film's, with
+    silence before it when the film's drop comes first; it fades in over 0.04 s and out over
+    `fadeOut`, and with `leadLowpass` it is low-passed until the drop;
+  - each cue's effect starts at `t − peak` through `adelay`, at its `gain`;
+  - `amix normalize=0` over silence of the film's length, then `loudnorm I=-14 TP=-1.5 LRA=11`,
+    or with `"loudness": "linear"` one gain measured first that brings the mix to -14 LUFS, so
+    a quiet build stays quiet; then `alimiter` at `limit`, cut to the film's length;
+  - AAC 192k at 48 kHz;
+- `--music F` takes another audio file for the same cut, `--no-music` leaves the effects alone.
+  A music file film.json names and nobody has fetched is a warning, and the film gets its
+  effects only; a missing `--music` file, bad `music` values, a cue sfx.json does not name and
+  cues without sfx.json exit with 2;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
   directory; `--out` must end in `.mp4`. Every 300 frames kit prints the progress to stderr;
 - missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
@@ -491,14 +512,24 @@ $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --she
 /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
 ```
 
+**`kit film sound FILM [--out F.m4a | --measure]`** takes the scene flags and `--music F |
+--no-music`, opens the scene for its cues and mixes the soundtrack alone into `film/NAME.m4a` of
+kit's output directory. `--measure` mixes it to a temporary file and prints the loudness of what
+the film would get, AAC encode included, which can push the true peak over the limiter's
+ceiling. A film with no music and no cues exits with 2.
+
+```
+$ kit film sound ~/dev/polyshop/design/video/films/results
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.m4a 12s 100 KB  music runtime/music/drake-idgaf.m4a not found: effects only
+$ kit film sound ~/dev/polyshop/design/video/films/results --no-music --measure
+-15.4 LUFS, true peak -1.4 dBTP, range 10.7 LU
+```
+
 Next, in separate PRs:
 
 - **`--jobs N`**: several tabs drawing frames side by side with a reordering window, as
   polyshop does. polyshop starts a browser per job, because screenshots of pages in one
   browser queue behind one another; this waits for the shared browser.
-- **Sound**: `--music F|--no-music` and `sound [--measure]`. AAC 192k, 48 kHz; the music is cut
-  so that `trackDrop` falls on the film's drop; the cues are laid on with `adelay` and
-  `amix normalize=0`, then `loudnorm I=-14 TP=-1.5` and `alimiter 0.84`.
 - `check --pure t,…`: the frame at time t does not change when rendered again.
 - `look MP4 --at|--every [--crop --zoom --sheet]`.
 - `probe MP4`: ffprobe, R128 loudness, black and frozen frames, freshness against the sources.

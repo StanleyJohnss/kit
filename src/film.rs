@@ -22,18 +22,21 @@ use serde_json::{Map, Value};
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, SheetArgs};
-use crate::output::{FileResult, missing, print_files, usage};
+use crate::output::{FileResult, missing, print_files, print_json, short, size, usage};
 use crate::page::{self, Load, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::enclosing;
-use crate::{doctor, slot, tools};
+use crate::soundtrack::{Mix, MusicArgs, Temp};
+use crate::{doctor, slot, soundtrack, tools};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Render the scene to an H.264 MP4 without sound.
+    /// Render the scene to an H.264 MP4 with its soundtrack.
     Render(RenderArgs),
     /// Save frames at chosen times as PNG, optionally on one labelled sheet.
     Stills(StillsArgs),
+    /// Mix the soundtrack alone to an M4A, or measure its loudness.
+    Sound(SoundArgs),
 }
 
 #[derive(clap::Args)]
@@ -68,6 +71,22 @@ pub struct RenderArgs {
     /// x264 quality from 0 to 51, lower is better.
     #[arg(long, default_value_t = 18, value_parser = clap::value_parser!(u8).range(0..=51))]
     crf: u8,
+    #[command(flatten)]
+    music: MusicArgs,
+}
+
+#[derive(clap::Args)]
+pub struct SoundArgs {
+    #[command(flatten)]
+    scene: SceneArgs,
+    #[command(flatten)]
+    music: MusicArgs,
+    /// The M4A file [default: kit's output directory, film/NAME.m4a].
+    #[arg(long, conflicts_with = "measure")]
+    out: Option<PathBuf>,
+    /// Print the finished soundtrack's loudness, true peak and range instead of saving it.
+    #[arg(long)]
+    measure: bool,
 }
 
 #[derive(clap::Args)]
@@ -103,12 +122,14 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Render(args) => render(ctx, args),
         Command::Stills(args) => stills(ctx, args),
+        Command::Sound(args) => sound(ctx, args),
     }
 }
 
 /// A scene and its `window.FILM`, with the flags applied.
 struct Scene {
     name: String,
+    dir: PathBuf,
     url: String,
     film: Map<String, Value>,
     width: u32,
@@ -182,7 +203,8 @@ impl Scene {
             .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", html.display()))?;
         let name = dir.file_name().map_or("film".into(), |name| name.to_string_lossy().into());
         let timeout = Duration::from_secs(args.timeout);
-        Ok(Scene { name, url: url.into(), film, width, height, fps, duration, scale, timeout })
+        let url = url.into();
+        Ok(Scene { name, dir, url, film, width, height, fps, duration, scale, timeout })
     }
 
     /// Opens the scene, waits for its assets and runs `work` with the page and the box of
@@ -228,6 +250,9 @@ const READY: &str = "Promise.resolve(window.assetsReady).then(() => {
   if (!box.width || !box.height) throw new Error('#stage has no size');
   return [box.x + scrollX, box.y + scrollY, box.width, box.height];
 })";
+
+/// The scene's sound effects.
+const CUES: &str = "window.CUES ?? null";
 
 /// `KEY=VALUE` with the value read as JSON when it parses, else as text.
 fn param(text: &str) -> Result<(String, Value), String> {
@@ -286,10 +311,15 @@ async fn frame(
         .map_err(|error| Stop::Failed(anyhow!("decoding the frame: {error}")))
 }
 
+fn ffmpeg() -> Result<PathBuf> {
+    tools::on_path("ffmpeg")
+        .ok_or_else(|| missing(format!("no ffmpeg: {}", doctor::install_hint("ffmpeg"))))
+}
+
 fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
-    let ffmpeg = tools::on_path("ffmpeg")
-        .ok_or_else(|| missing(format!("no ffmpeg: {}", doctor::install_hint("ffmpeg"))))?;
+    let ffmpeg = ffmpeg()?;
     let scene = Scene::load(&args.scene, args.fps)?;
+    let mut mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
     // yuv420p keeps colour for 2×2 pixel blocks, so x264 refuses odd sides.
     if scene.width % 2 == 1 || scene.height % 2 == 1 {
         return Err(usage(format!(
@@ -315,6 +345,7 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
                 stage.width, stage.height, scene.width, scene.height
             ))));
         }
+        let cues: Value = evaluate(page, CUES.into()).await?;
         let mut encoder = Encoder::start(&ffmpeg, &scene, args.crf, &out)?;
         for index in 0..total {
             let t = index as f64 / f64::from(scene.fps);
@@ -324,11 +355,24 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
                 eprintln!("kit: frame {}/{total}, {seconds}s", index + 1);
             }
         }
-        Ok(encoder)
+        Ok((encoder, cues))
     })?;
-    let bytes = visit.value.finish(&out)?;
+    let (encoder, cues) = visit.value;
+    mix.add_cues(cues)?;
+    let bytes = if mix.is_empty() {
+        encoder.finish(&out)?
+    } else {
+        // The video goes to one temporary file, the video with the soundtrack to another.
+        let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let (video, film) = (Temp::new(dir)?, Temp::new(dir)?);
+        encoder.finish(&video.0)?;
+        mix.write(&ffmpeg, Some(&video.0), &film.0)?;
+        film.keep(&out)?
+    };
     let (width, height) = (scene.width, scene.height);
-    let file = FileResult { path: out, width, height, bytes, warnings: visit.warnings };
+    let mut warnings = mix.warnings;
+    warnings.extend(visit.warnings);
+    let file = FileResult { path: out, width, height, bytes, warnings };
     print_files(ctx.json, &[file])
 }
 
@@ -484,4 +528,58 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
         files.push(img::draw_sheet(ctx, sheet)?);
     }
     print_files(ctx.json, &files)
+}
+
+fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
+    let ffmpeg = ffmpeg()?;
+    let scene = Scene::load(&args.scene, None)?;
+    let mut mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
+    let out = match args.out {
+        Some(out) if out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) => out,
+        Some(out) => {
+            return Err(usage(format!("--out {}: kit film sound writes .m4a", out.display())));
+        }
+        None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.m4a", scene.name)),
+    };
+    let visit = scene.open(async |page, _| evaluate::<Value>(page, CUES.into()).await)?;
+    mix.add_cues(visit.value)?;
+    if mix.is_empty() {
+        return Err(usage(format!("{}: no music and no window.CUES, nothing to mix", scene.name)));
+    }
+    let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let temp = Temp::new(dir)?;
+    mix.write(&ffmpeg, None, &temp.0)?;
+    let mut warnings = mix.warnings;
+    warnings.extend(visit.warnings);
+    if args.measure {
+        // The file as it is delivered: the AAC encode can push the true peak over the limit.
+        let measured = soundtrack::measure(&ffmpeg, &temp.0)?;
+        if ctx.json {
+            return print_json(&serde_json::json!({ "measured": measured, "warnings": warnings }));
+        }
+        let line = format!(
+            "{:.1} LUFS, true peak {:.1} dBTP, range {:.1} LU",
+            measured.lufs, measured.true_peak, measured.range
+        );
+        return print_line(line, &warnings);
+    }
+    let bytes = temp.keep(&out)?;
+    if ctx.json {
+        let seconds = scene.duration;
+        return print_json(
+            &serde_json::json!([{ "path": out, "seconds": seconds, "bytes": bytes, "warnings": warnings }]),
+        );
+    }
+    print_line(format!("{} {}s {}", out.display(), scene.duration, size(bytes)), &warnings)
+}
+
+/// A line of output with the warnings after it, as `print_files` prints them.
+fn print_line(mut line: String, warnings: &[String]) -> Result<()> {
+    if !warnings.is_empty() {
+        let warnings: Vec<String> = warnings.iter().map(|warning| short(warning)).collect();
+        line.push_str("  ");
+        line.push_str(&warnings.join("; "));
+    }
+    println!("{line}");
+    Ok(())
 }
