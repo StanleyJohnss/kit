@@ -1,4 +1,5 @@
 mod browser;
+mod deploy;
 mod dev;
 mod doctor;
 mod film;
@@ -87,6 +88,8 @@ enum Command {
     Issue(issue::Command),
     /// Run the test stages from kit.toml that a change touches, or all of them.
     Test(test::Args),
+    /// Publish HEAD to the host in kit.toml as a new release, or roll back or list releases.
+    Deploy(deploy::Args),
     /// Run the shared Chromium until it stands idle; the browser commands start it.
     #[command(name = "browser-keeper", hide = true)]
     BrowserKeeper(browser::KeeperArgs),
@@ -121,6 +124,7 @@ fn main() -> ExitCode {
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
+        Command::Deploy(args) => deploy::run(&ctx, args),
         Command::BrowserKeeper(args) => browser::keep(args),
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
