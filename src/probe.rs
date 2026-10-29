@@ -1,26 +1,38 @@
 //! `kit probe`: layout measurements of a page at several widths. Problems are horizontal
 //! overflow with the elements that cause it, clipped text and buttons whose label wraps; notes
 //! are text cut with an ellipsis and headings that end with one word. `--select` adds the boxes
-//! and computed styles of the elements it names.
+//! and computed styles of the elements it names. `--crops` saves a picture of each finding.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
 use chromiumoxide::Page;
+use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotParams, Viewport};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{missing, print_json, short, usage};
 use crate::page::{self, Load, Stop, evaluate};
-use crate::{dev, slot, tools};
+use crate::project::default_out;
+use crate::shot::url_stem;
+use crate::{dev, img, slot, tools};
 
 /// The measurements: a function of `{selects, styles}` that returns a `Report`.
 const PROBE: &str = include_str!("probe.js");
 
 /// The findings of one kind a width prints; `--json` has all of them.
 const SHOWN: usize = 10;
+
+/// CSS pixels a crop shows around its box.
+const MARGIN: f64 = 24.0;
+
+/// The largest crop in CSS pixels, width and height.
+const MOST: [f64; 2] = [800.0, 600.0];
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -61,6 +73,13 @@ pub struct Args {
     /// Seconds to wait for a browser slot, and for the page and network idle at each width.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
+    /// Save a PNG of each finding shown, its box and 24 px around it, and add its path to the
+    /// line.
+    #[arg(long)]
+    crops: bool,
+    /// The directory for --crops [default: probe/ in kit's output directory].
+    #[arg(long, value_name = "DIR", requires = "crops")]
+    out: Option<PathBuf>,
 }
 
 /// What the script finds at one width.
@@ -76,6 +95,21 @@ struct Report {
     wraps: Vec<Wrap>,
     orphans: Vec<Orphan>,
     selected: Vec<Selected>,
+    /// The page's width and height and its scroll, x and y.
+    #[serde(skip_serializing)]
+    frame: [f64; 4],
+}
+
+/// A finding's box in page pixels, and the x that a crop narrower than the box keeps in view:
+/// the edge of the viewport or of a clipping container.
+#[derive(Clone, Copy, Deserialize)]
+struct Area {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    #[serde(default)]
+    focus: Option<f64>,
 }
 
 /// A box, or a run of its text, past the end edge of the viewport by `out` pixels.
@@ -87,6 +121,11 @@ struct Culprit {
     x: f64,
     width: f64,
     out: f64,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
+    /// The `--crops` picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<String>,
 }
 
 /// Text that its container cuts `cut` pixels short.
@@ -95,6 +134,11 @@ struct Cut {
     element: String,
     text: String,
     cut: f64,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
+    /// The `--crops` picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,6 +146,11 @@ struct Wrap {
     element: String,
     text: String,
     lines: u32,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
+    /// The `--crops` picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<String>,
 }
 
 /// A heading whose last line is `word`.
@@ -110,6 +159,11 @@ struct Orphan {
     element: String,
     text: String,
     word: String,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
+    /// The `--crops` picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -127,6 +181,10 @@ struct Measured {
     width: f64,
     height: f64,
     styles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<String>,
 }
 
 /// The script's answer: a report, or the flag it could not use.
@@ -157,6 +215,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if !styles.is_empty() && args.select.is_empty() {
         return Err(usage("--style needs --select"));
     }
+    let crops = match (&args.out, args.crops) {
+        (Some(out), _) => {
+            let out = img::shown(out)?;
+            if out.exists() && !out.is_dir() {
+                return Err(usage(format!("--out {}: not a directory", out.display())));
+            }
+            fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
+            Some(out)
+        }
+        (None, true) => Some(default_out(ctx.project.as_ref(), "probe")?),
+        (None, false) => None,
+    };
     let chromium = tools::chromium().map_err(missing)?;
     // Kept to the end of the run, when a server kit started stops.
     let path = args.target.as_deref().unwrap_or("/");
@@ -173,6 +243,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let options = serde_json::json!({ "selects": args.select, "styles": styles });
     let script = format!("({PROBE})({options})");
+    let stem = url_stem(&load.url);
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
     let (probes, failure) = browser::run(&chromium.path, load.timeout, &[], async |browser| {
@@ -180,10 +251,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);
             let visit = page::visit(browser, &load, view, async |page| {
-                match evaluate(page, script.clone()).await? {
-                    Answer::Report(report) => Ok(report),
-                    Answer::Invalid { invalid } => Err(Stop::Failed(usage(invalid))),
+                let mut report = match evaluate(page, script.clone()).await? {
+                    Answer::Report(report) => report,
+                    Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
+                };
+                if let Some(dir) = &crops {
+                    let stem = dir.join(format!("{stem}-{width}"));
+                    take_crops(page, &mut report, view, &stem).await?;
                 }
+                Ok(report)
             });
             match visit.await {
                 Ok(visit) => {
@@ -206,6 +282,79 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         bail!("layout problems at {failing} of {} widths", probes.len());
     }
     Ok(())
+}
+
+/// Saves a crop of each finding the text output shows, in the order of its lines, as
+/// `STEM-N.png`, and keeps its path in the finding.
+async fn take_crops(page: &Page, report: &mut Report, view: View, stem: &Path) -> Result<(), Stop> {
+    let [page_width, page_height, left, top] = report.frame;
+    let mut spots: Vec<(Option<Area>, &mut Option<String>)> = Vec::new();
+    // What overflow-x on html and body cuts off may lie wholly past the edge.
+    let shown = |area: &Area| area.x < page_width && area.x + area.width > 0.0;
+    let first = report.culprits.iter_mut().find(|found| found.area.as_ref().is_some_and(shown));
+    if let Some(first) = first {
+        spots.push((first.area, &mut first.crop));
+    }
+    let cuts = report.clipped.iter_mut().take(SHOWN).map(|cut| (cut.area, &mut cut.crop));
+    spots.extend(cuts);
+    spots.extend(report.wraps.iter_mut().take(SHOWN).map(|wrap| (wrap.area, &mut wrap.crop)));
+    let cuts = report.ellipsis.iter_mut().take(SHOWN).map(|cut| (cut.area, &mut cut.crop));
+    spots.extend(cuts);
+    let orphans = report.orphans.iter_mut().take(SHOWN);
+    spots.extend(orphans.map(|orphan| (orphan.area, &mut orphan.crop)));
+    for selected in &mut report.selected {
+        let found = selected.elements.iter_mut().take(SHOWN);
+        spots.extend(found.map(|found| (found.area, &mut found.crop)));
+    }
+    let mut count = 0;
+    // A box that its containers hide wholly gets none, as one wholly outside the page.
+    for (area, crop) in spots.into_iter().filter_map(|(area, crop)| Some((area?, crop))) {
+        let x = span(area.x, area.width, area.focus, page_width, MOST[0]);
+        let y = span(area.y, area.height, None, page_height, MOST[1]);
+        let (Some((x, right)), Some((y, bottom))) = (x, y) else { continue };
+        let clip = Viewport { x, y, width: right - x, height: bottom - y, scale: 1.0 };
+        let fits = x >= left
+            && y >= top
+            && right <= left + f64::from(view.width)
+            && bottom <= top + f64::from(view.height);
+        count += 1;
+        let path = PathBuf::from(format!("{}-{count}.png", stem.display()));
+        let png = capture(page, clip, fits).await?;
+        fs::write(&path, png)
+            .with_context(|| format!("writing {}", path.display()))
+            .map_err(Stop::Failed)?;
+        *crop = Some(path.display().to_string());
+    }
+    Ok(())
+}
+
+/// One side of a crop in whole pixels, from `start` over `size` with the margin around it,
+/// inside the page of `page` pixels; None for a box that is wholly outside it. A crop over
+/// `most` keeps the start of the box, or the middle at `focus`.
+fn span(start: f64, size: f64, focus: Option<f64>, page: f64, most: f64) -> Option<(f64, f64)> {
+    if start >= page || start + size <= 0.0 {
+        return None;
+    }
+    let low = (start - MARGIN).max(0.0).floor();
+    let high = (start + size + MARGIN).min(page).ceil();
+    if high - low <= most {
+        return Some((low, high));
+    }
+    let low = focus.map_or(low, |focus| (focus - most / 2.0).floor().clamp(low, high - most));
+    Some((low, low + most))
+}
+
+/// A PNG of `clip` at the page's device pixel ratio, beyond the viewport unless it `fits`.
+async fn capture(page: &Page, clip: Viewport, fits: bool) -> Result<Vec<u8>, Stop> {
+    let params = CaptureScreenshotParams {
+        clip: Some(clip),
+        capture_beyond_viewport: Some(!fits),
+        ..Default::default()
+    };
+    let data = page.execute(params).await?.result.data;
+    base64::engine::general_purpose::STANDARD
+        .decode(AsRef::<str>::as_ref(&data))
+        .map_err(|error| Stop::Failed(anyhow!("decoding the crop: {error}")))
 }
 
 /// The overflow line `kit probe` prints for the page as it is now; None without overflow.
@@ -249,18 +398,21 @@ impl Report {
         if self.culprits.len() > SHOWN {
             line = format!("{line} and {} more", self.culprits.len() - SHOWN);
         }
-        Some(line)
+        let crop = self.culprits.iter().find_map(|culprit| culprit.crop.as_ref());
+        Some(with_crop(line, crop))
     }
 
     /// The lines of one width, without the width.
     fn lines(&self, styles: &[String]) -> Vec<String> {
         let mut lines: Vec<String> = self.overflow().into_iter().collect();
         let cut = |kind: &str, found: &Cut| {
-            format!("{kind}: {} {:?} by {}px", found.element, found.text, found.cut)
+            let line = format!("{kind}: {} {:?} by {}px", found.element, found.text, found.cut);
+            with_crop(line, found.crop.as_ref())
         };
         capped(&mut lines, "clipped", self.clipped.iter().map(|found| cut("clipped", found)));
         let wrap = |wrap: &Wrap| {
-            format!("wraps: {} {:?} on {} lines", wrap.element, wrap.text, wrap.lines)
+            let line = format!("wraps: {} {:?} on {} lines", wrap.element, wrap.text, wrap.lines);
+            with_crop(line, wrap.crop.as_ref())
         };
         capped(&mut lines, "wraps", self.wraps.iter().map(wrap));
         for selected in self.selected.iter().filter(|selected| selected.elements.is_empty()) {
@@ -271,7 +423,11 @@ impl Report {
         }
         capped(&mut lines, "ellipsis", self.ellipsis.iter().map(|found| cut("ellipsis", found)));
         let orphan = |orphan: &Orphan| {
-            format!("orphan: {} {:?} ends with {:?}", orphan.element, orphan.text, orphan.word)
+            let Orphan { element, text, word, .. } = orphan;
+            with_crop(
+                format!("orphan: {element} {text:?} ends with {word:?}"),
+                orphan.crop.as_ref(),
+            )
         };
         capped(&mut lines, "orphan", self.orphans.iter().map(orphan));
         for selected in &self.selected {
@@ -294,11 +450,19 @@ impl Report {
                 if !values.is_empty() {
                     line = format!("{line}  {}", values.join("; "));
                 }
-                line
+                with_crop(line, element.crop.as_ref())
             });
             capped(&mut lines, &selected.selector, measured);
         }
         lines
+    }
+}
+
+/// A finding's line with the path of its crop at the end.
+fn with_crop(line: String, crop: Option<&String>) -> String {
+    match crop {
+        Some(crop) => format!("{line} {crop}"),
+        None => line,
     }
 }
 
