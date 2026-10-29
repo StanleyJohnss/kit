@@ -60,7 +60,7 @@ come from the transcript study described there.
   starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
 - Commands that use the browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
-  Chromium at once. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
+  Chromium at once; `kit film render --jobs N` takes one per tab. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
   least 2. A command that waits for a slot says so on stderr and gives up after its
   `--timeout`.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
@@ -427,10 +427,10 @@ once, at the first width that has it. The text output shows 10 findings of a kin
 
 ## kit img — image operations
 
-`kit img` reads PNG, JPEG, WebP and SVG and writes PNG, JPEG or lossless WebP without Pillow,
-ImageMagick or `sips`. Box has ~140 scratch copies of these operations (vaultly alone has 53
-different `split.py`), the Mac has ~98 more grid scripts, and box transcripts hold 957 more
-inline Pillow snippets.
+`kit img` reads PNG, JPEG, WebP and SVG and writes PNG, palette PNG (`png8`), JPEG or lossless
+WebP without Pillow, ImageMagick or `sips`. Box has ~140 scratch copies of these operations
+(vaultly alone has 53 different `split.py`), the Mac has ~98 more grid scripts, and box
+transcripts hold 957 more inline Pillow snippets.
 
 - `info FILE...`: width×height and size of each file.
 - `crop FILE --box X,Y,W,H` in pixels, or `--frac X,Y,W,H` in fractions of the image. A box
@@ -473,7 +473,9 @@ inline Pillow snippets.
   folder, or two folders without images exit with 2. `--json` prints the folders, every pair
   as above, `only_in_a`, `only_in_b`, the sheet (`null` when none is written) and
   `earlier_pictures`: the pictures of those "from an earlier run" lines.
-- `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
+- `convert FILE... --format png|png8|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP
+  lossless, `png8` a PNG of 256 colours with Floyd-Steinberg dithering, as `kit render --preset
+  og` writes.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
   labels are the file names unless `--labels` gives one per image. `--cols` is one per image up
@@ -553,8 +555,8 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
 
 ## kit render — assets from templates
 
-`kit render TEMPLATE [--preset og|email|card|icons] [--param K=V]...` makes an image from an
-HTML or SVG template and prints one line per file: path, width×height, size, warnings and, at a
+`kit render TEMPLATE [--preset og|email|card|icons] [--param K=V]... [--batch JSON]` makes
+images from an HTML or SVG template and prints one line per file: path, width×height, size, warnings and, at a
 pixel ratio other than 1, the `<img width height>` to show it at.
 
 ```
@@ -563,6 +565,9 @@ $ kit render design/og/og.html --preset og --param 'headline=Pricing for teams a
 $ kit render lockup.html --preset email --param name=AppDock
 …/kit/render/lockup.png 276x100 5 KB  <img width="138" height="50">
 …/kit/render/lockup-dark.png 276x100 4 KB  <img width="138" height="50">
+$ kit render design/og/og.html --preset og --batch cards.json --out public/og
+public/og/pricing.png 1200x630 182 KB
+public/og/blog/first-post.png 1200x630 179 KB
 ```
 
 - **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
@@ -577,14 +582,29 @@ $ kit render lockup.html --preset email --param name=AppDock
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
   XML; values are not searched for placeholders again, and a `{{K}}` left without a value
-  exits with 2. An `.svgz` template is read gunzipped.
-- `--param dark:K=V` sets a value for the dark version only and adds that version to an SVG,
-  and to an HTML template without `--scheme`. A `--scheme` without `dark` exits with 2.
+  exits with 2. An `.svgz` template is read gunzipped. resvg skips `@media`, so kit applies the
+  `@media (prefers-color-scheme: …)` rules of the source itself: the light version takes the
+  light ones, and a source with such a rule also gets a dark version, `NAME-dark`, with the
+  dark ones.
+- `--param dark:K=V` sets a value for the dark version only, over the shared `--param K=V`,
+  and adds that version to an SVG, and to an HTML template without `--scheme`. A `--scheme`
+  without `dark` exits with 2.
+- `--batch FILE` makes several images in one run, and an HTML template's in one browser, such
+  as folio's cards for every page and post. FILE is a JSON array of objects: `out` is the
+  file's name under `--out`, a directory, without an extension (`blog/first-post`), and the
+  other keys are parameters, text or numbers, over the `--param` ones; `dark:K` keys work as
+  in `--param`. A name with `..`, an extension or a second time exits with 2, and so does
+  `--batch` with an image file as `--out` or with `--preset icons`. Two images that would land
+  in one file, such as item `p`'s dark version and an item `p-dark`, or `Post` and `post` on
+  the Mac's disk, exit with 2 before any file is written. An image that fails stops the run
+  before any file is written, with its `out` in the message.
 - The size limit: `--max-kb N` warns on every file larger than N KB and exits with 1 after
   printing them; `--max-kb 0` turns a preset's limit off.
-- `--format png|jpeg[:Q]|webp`, or the extension of `--out`, picks the format. JPEG has no
-  transparency, so transparent pixels go on white; PNG and kit's WebP, which is lossless, keep
-  them.
+- `--format png|png8|jpeg[:Q]|webp[:Q]`, or the extension of `--out`, picks the format.
+  `png8` is a PNG of 256 colours that NeuQuant picks, with Floyd-Steinberg dithering. `webp`
+  is lossless, and `webp:Q` lossy at quality Q, which Chromium encodes, so an SVG template
+  exits with 2 on it. JPEG has no transparency, so transparent pixels go on white; PNG and
+  WebP keep them.
 - Files go to `render/` in the output directory, named after the template (`render` when its
   name has no letters, digits or underscores). A `--out` with an image extension is the file of
   a single image, and several images put their suffix (`-dark`) before its extension; any other
@@ -593,32 +613,24 @@ $ kit render lockup.html --preset email --param name=AppDock
 
 Presets set defaults that the flags override:
 
-| Preset  | Viewport  | Ratio | Schemes     | Captures                 | Format | Limit  |
-|---------|-----------|-------|-------------|--------------------------|--------|--------|
-| none    | 1200×630  | 1     | light       | the viewport             | PNG    | none   |
-| `og`    | 1200×630  | 1     | light       | the viewport             | PNG    | 250 KB |
-| `email` | 600×600   | 2     | light, dark | the body's first element | PNG    | none   |
-| `card`  | 1080×1920 | 1     | light       | the body's first element | WebP   | none   |
+| Preset  | Viewport  | Ratio | Schemes     | Captures                 | Format    | Limit  |
+|---------|-----------|-------|-------------|--------------------------|-----------|--------|
+| none    | 1200×630  | 1     | light       | the viewport             | PNG       | none   |
+| `og`    | 1200×630  | 1     | light       | the viewport             | `png8`    | 250 KB |
+| `email` | 600×600   | 2     | light, dark | the body's first element | PNG       | none   |
+| `card`  | 1080×1920 | 1     | light       | the body's first element | `webp:86` | none   |
 
-- `og` warns about a file that is not 1200×630. folio quantizes its cards to a 256-colour
-  palette and Sundial writes JPEG q90; kit writes full-colour PNG, and `--format jpeg:90`
-  gives Sundial's.
-- `card` writes lossless WebP where the projects' cards were WebP q86, so its files are
-  larger; `--format jpeg:86` gives a lossy file.
+- `og` warns about a file that is not 1200×630. It writes a palette PNG as folio does with
+  sharp, so art cards keep under 250 KB (a 1200×630 gradient: 180 KB, 320 KB in full colour);
+  `--format png` gives full colour and `--format jpeg:90` Sundial's JPEG.
+- `card` writes lossy WebP at quality 86, as the projects' cards were, and lossless WebP from
+  an SVG template, which Chromium does not draw.
 - `icons` draws a square SVG, such as `favicon.svg`, to `favicon-16.png`, `favicon-32.png`,
-  `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. It warns
-  once about an SVG that is not square and, unless JPEG puts them on white, about transparent
-  pixels in the 180 px icon, which iOS shows black. `--width`, `--height`, `--dpr`,
-  `--scheme`, `--selector` and `dark:` parameters exit with 2.
-
-Next, in separate PRs:
-
-- a palette PNG for `og`, so folio's art cards keep under 250 KB with room to spare;
-- lossy WebP at a quality, for `card`;
-- the dark icon set: the icons of an SVG's `prefers-color-scheme: dark` style, which resvg
-  does not apply;
-- several outputs from one template in one browser, such as folio's cards for every page and
-  post.
+  `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. An SVG
+  with a `prefers-color-scheme` rule, or a `dark:` parameter, also gets the dark set,
+  `favicon-16-dark.png` and so on. It warns once about an SVG that is not square and, unless
+  JPEG puts them on white, about transparent pixels in the 180 px icon, which iOS shows black.
+  `--width`, `--height`, `--dpr`, `--scheme` and `--selector` exit with 2.
 
 Sources:
 
@@ -658,7 +670,7 @@ else text), `--fps` sets `FILM.fps`. A scene without film.json gets its size and
 pixel ratio. A missing scene, a film.json that is not an object and a film without width,
 height or duration exit with 2.
 
-**`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--scale S] [--param K=V]
+**`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--jobs N] [--scale S] [--param K=V]
 [--no-captions] [--music F | --no-music]`**, where FILM is the film's directory (with
 `scene.html`) or a scene's HTML file, renders the film with its soundtrack:
 
@@ -702,6 +714,14 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   effects only; a missing `--music` file, bad `music` values, a cue sfx.json does not name and
   cues without sfx.json exit with 2. Of the `music` values only `limit` is checked when no
   music plays, since the limiter finishes the effects too;
+- `--jobs N` (1 to 32) draws the frames in N tabs of the shared browser side by side, each a
+  scene loaded on its own and taking a browser slot; N is at most the machine's slots and the
+  film's frames. Each tab takes the next frame nobody has drawn and waits while it is 48
+  frames past the one the encoder takes next, so finished frames do not pile up in memory, and
+  the frames reach ffmpeg in order. A tab draws a frame after a different run of frames than
+  one tab would, so the video matches the one-tab render only for a scene `film check --pure`
+  passes. Four tabs took mac-demo's first 4 s from 7.1 s to 4.2 s on the Mac; a scene that
+  keeps no state rendered byte-identical. The page errors of all tabs are printed once each;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
   directory, or `DIR-STEM` when FILM is an HTML file other than `scene.html`, STEM being its
   name without `.html`, so the scenes of one directory get files of their own; `--out` must end
@@ -728,6 +748,23 @@ $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --she
 /tmp/kit/film/mac-demo/still-4.50.png 1920x1080 476 KB
 /tmp/kit/film/mac-demo/still-10.00.png 1920x1080 663 KB
 /tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
+```
+
+**`kit film check FILM --pure T1,T2… [--out DIR]`** takes the same scene flags and checks that
+the scene draws the frame at each T the same whatever it drew before, which `render --jobs`
+relies on. In one tab it draws the times in order, then ten frames spread over the film, then
+the times again backwards, and compares each pair of PNG drawings pixel by pixel. A pure frame
+prints `T: pure`; one that changed prints the count of changed pixels, their box and both
+drawings, saved as `pure-T-first.png` and `pure-T-again.png` in `film/NAME/` of kit's output
+directory or in `--out DIR`, for `kit img diff`, and kit exits with 1. Times follow the rules
+of `stills`; `--json` prints `frames` (`t`, `pure`, `differing`, `box`, `drawings`) and
+`warnings`.
+
+```
+$ kit film check ~/dev/polyshop/design/video/films/mac-demo --pure 2,3.5
+2.00s: 8520 pixels changed, box 778,19 1090x912: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-again.png
+3.50s: 256050 pixels changed, box 57,172 1797x891: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-again.png
+kit: 2 of 2 frames changed when drawn again
 ```
 
 The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
@@ -868,14 +905,6 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   strongest candidate was the recorded drop in 22 tracks, and 7 more list it after `also`. A
   4-minute track takes about 1 s.
 
-Next, in separate PRs:
-
-- **`--jobs N`**: several tabs drawing frames side by side with a reordering window, as
-  polyshop does. polyshop starts a browser per job, because screenshots of pages in one
-  browser queue behind one another; this waits for the shared browser.
-- `check --pure t,…`: the frame at time t does not change when drawn again after other
-  frames, which `--jobs` relies on.
-
 The film commands share a Chromium started with the switches of `kit shot` plus
 `--allow-file-access-from-files`, which the Sundial, polyshop and ratecard renderers pass so
 that a scene can read its sibling files. polyshop and Sundial also pass `--font-render-hinting=none`, which kit does not, so
@@ -917,17 +946,41 @@ is no CI, so the evidence of checks goes into the PR body.
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --body-file F | --replace OLD NEW | --base B`** reads the PR first and
-sends its `content_version`, so a concurrent edit fails instead of being overwritten (only 65
-of 157 edits by hand passed it). `--replace` refuses with exit 2 an `OLD` that is empty, not
-in the body, or in it more than once, and a second `--replace`. `OLD` and `NEW` may start with
-`-`, as a checklist item does (`--replace '- [ ] tests' '- [x] tests'`), so an `OLD` or `NEW`
-that is one of the command's options (`--base`, `--body-file`, `--replace`, `--json`, also as
-`--base=B`) exits 2: it means NEW was left out. `--base` combines with either of the other two.
+**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B`** reads the PR
+first and sends its `content_version`, so a concurrent edit fails instead of being overwritten
+(only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
+exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
+`--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
+tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's options (`--title`,
+`--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
+left out. `--title` and `--base` combine with each other and with either of the other two.
 
-**`kit pr show N`** prints one line: the state (`open mergeable`, `open not mergeable`,
-`merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the head branch and SHA, the base branch and SHA, the URL. With
-`--json` it prints those fields with Gitea's names.
+**`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
+each: the number, head `->` base, the title, the author, the last update in the server's time
+zone and, when it is not open, `merged` or `closed`. Open is the default. With `--json` each PR
+is an object with `number`, `title`, `state` (`open`, `closed` or `merged`), `head`, `base`,
+`user`, `updated_at` and `html_url`. Agents ran `tea pulls list` ~476 times and `api
+pulls?state` ~117 times, mostly to find their branch's PR number or see the open PRs.
+
+```
+$ kit pr ls --state all
+#64 adoption-baseline -> main Record the adoption baseline and the commands that repeat it  unknown 2026-10-29 20:13 merged
+#62 kit40-deploy-features -> main kit deploy: lock the host, build before the upload, share files between releases, stop after on the host  unknown 2026-10-29 19:52
+```
+
+**`kit pr show [N] [--comments]`** prints one line: the state (`open mergeable`, `open not
+mergeable`, `merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the head branch
+and SHA, the base branch and SHA, the URL. With `--json` it prints those fields with Gitea's
+names. Without N it shows the PR of the current branch, found as `kit task land` finds it: the
+open PR from the branch in this repository, or else the most recently updated one in any
+state. A detached HEAD and a branch with no PR exit 2. `--comments` prints each comment under a
+line with its author, time and URL, as `kit issue show --comments` does; `--json` adds them as
+`comments`.
+
+**`kit pr comment N --file F`** adds a comment with the file's text and prints `#N commented
+URL`. Agents read and posted PR comments through `issues/N/comments` ~100 times on the Mac and
+~480 on box; `kit issue comment` refuses a PR number. Every `kit pr` command given an issue
+number exits 2.
 
 **`kit pr merge N --head FULLSHA [--update] [--wait] [--timeout 120]`**
 
@@ -1014,14 +1067,27 @@ deleted runtime/kit-pr/
 
 General cleanup stays with `box-hygiene`.
 
-**`kit issue`** shows, edits, opens and files issues; agents wrote `issue_edit.py` 53 times. Each
-write prints one line: the number, what it did, the URL and, for `edit`, what changed or, for
-`close --comment`, the comment's URL. With `--json` it prints the same as an object whose
-`detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
-the issue endpoints too, and kit would otherwise close or rewrite the PR.
+**`kit issue`** lists, shows, edits, opens and files issues; agents wrote `issue_edit.py` 53
+times. Each write prints one line: the number, what it did, the URL and, for `edit`, what
+changed or, for `close --comment`, the comment's URL. With `--json` it prints the same as an
+object whose `detail` holds that last field. A pull request number exits 2: Gitea serves pull
+requests on the issue endpoints too, and kit would otherwise close or rewrite the PR.
 
 ```
 #14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
+```
+
+- `ls [--state open|closed|all] [--label L]` lists the issues on every page, newest first, one
+  line each: the number, the title, the labels in brackets, the last update in the server's
+  time zone and, when it is not open, the state. Pull requests are left out. Open is the
+  default. Gitea ignores a label it does not have and lists every issue, so kit looks the
+  label up first (ignoring case) and exits 2 without it. `--json` prints the list with
+  Gitea's field names. Agents ran `tea issues list` and `api issues?state` ~100 times.
+
+```
+$ kit issue ls --state all
+#40 Follow-ups from kit steps 2-8 and items 10-14: unbuilt Next items and review findings (#11-#39)  2026-10-29 20:19
+#30 kit issue file test, safe to ignore  2026-10-29 15:54 closed
 ```
 
 - `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
@@ -1278,14 +1344,19 @@ kit: problems on 3 of 5 pages
   `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
   once.
 
-When `/robots.txt` does not load at all, the live check stops there. Pages are fetched one at a
-time: the 344 pages of astro.build take about two minutes.
+A certificate that expires within 14 days is a warning, which leaves the exit code alone, on the
+first report of an `https://` URL on its host: the www twin's on its own line, URL's host's on
+`/robots.txt`. Automatic renewal starts with 30 days left, so by then it has been failing.
+kit's TLS verifier is the platform's, as reqwest's is, and records each host's certificate as
+it checks it, through the proxy tunnel too. Hosts without a report of their own, such as an
+image CDN or a redirect's target off the site, get no warning:
 
-Next:
+```
+/robots.txt warning: certificate for verifio.example expires on 2026-11-08, in 10 days
+```
 
-- `--live`: a certificate that expires within 14 days. reqwest gives no certificate through the
-  proxy tunnel, so it needs a TLS verifier of kit's own that records it;
-- `--live`: fetch pages in parallel.
+When `/robots.txt` does not load at all, the live check stops there. Pages are fetched 8 at a
+time and print in sitemap order: the 344 pages of astro.build take about 15 seconds.
 
 ## kit test — test selection
 
@@ -1308,9 +1379,12 @@ weight = 2
 ```
 
 - A stage is `[test.NAME]`, run in the order of the file. The name takes ASCII letters,
-  digits, `-` and `_`. `command` is a shell line, run with `sh -c` at the project root, so
+  digits, `-` and `_`, and two names that differ only in case exit 2, since their logs would
+  be one file on the Mac. `command` is a shell line, run with `sh -c` at the project root, so
   `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
   relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one.
+  Unlike in .gitignore, a pattern without a slash matches from the root: `*.md` takes only
+  top-level files, `**/*.md` takes them all.
   Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
   `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
   slots the stage takes.
@@ -1320,14 +1394,22 @@ weight = 2
   runs the stages whose paths match one of them; without changes or matches it says so and
   exits 0.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
-  worktree's runs and have not passed since, kept in `<state>/test/`: each run records the
-  stages it ran and keeps the earlier record of the others. `--profile P` keeps the stages of
-  profile P; a profile no stage has exits 2.
+  worktree's runs and have not passed since, kept in `<state>/test/<worktree hash>.json`: each
+  run records the stages it ran, also when an error or a signal cuts it short, with the stage
+  it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
+  stages of profile P; a profile no stage has exits 2.
 - A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
   kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
-  with `kit: exit N after S s`. When the stage's shell exits, kit kills what it left running
-  in its group.
+  with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
+  counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
+  with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
+  left running in its group.
+- While a stage runs, its group has the pidfile
+  `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
+  signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree, also one that
+  finds nothing to run, stops the groups whose kit is gone, as `kit dev stop` does, and prints
+  a line for each.
 - A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
   all at once. Waiters poll, so they get no fixed order, but one that waits for several slots
   is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
@@ -1336,7 +1418,9 @@ weight = 2
 - `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
   SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
-  exits with 128 + the signal.
+  exits with 128 + the signal; a signal during that grace, between stages or while a stage
+  waits for its slots ends the run too, and no further stage starts. A timeout too large for
+  the clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
 
@@ -1660,13 +1744,17 @@ mail or other user data, which kit would keep in its log on box.
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
-and **`deploy list`** prints the releases, oldest first, with ` live` after the live one.
+**`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
+**`deploy unlock`** removes the lock an interrupted deploy or rollback left on the host.
 
 ```toml
 [deploy]
 host = "web"                    # an alias from ~/.ssh/config, or USER@HOST
-path = "/srv/app"               # holds releases/ and current
-paths = ["dist", "server"]      # the paths of the commit to publish; all of it by default
+path = "/srv/app"               # holds releases/, shared/, current and deploy.lock
+paths = ["server", "package.json"]  # the paths of the commit to publish; all of it by default
+build = "pnpm build"            # run locally in the project root before the upload
+# publish = "dist"              # instead of paths: this directory's files make the release
+shared = [".env", "data"]       # links in each release to the same paths in shared/
 keep = 5                        # releases kept, the default
 after = "systemctl reload app"  # run on the host in current after a switch
 health = "https://app.example/health"
@@ -1674,32 +1762,60 @@ health = "https://app.example/health"
 
 ```
 $ kit deploy
+built in 6.2s
 web:/srv/app/releases/20261029T141616Z-442bf4d: 358 B in 0.4s
 web:/srv/app/current -> 20261029T141616Z-442bf4d, was 20261028T090102Z-b484e48
 https://app.example/health: answered 200 OK
 removed 1 old releases, kept 5
 ```
 
-1. `git archive --format=tar.gz HEAD -- PATHS` goes to the host over ssh; uncommitted changes
+1. kit takes the host's lock: it makes the directory `deploy.lock` and writes into it which
+   machine, pid and time hold it. A lock that exists stops the deploy, or a rollback, with that
+   line, and only `deploy list` runs past it. Under the lock kit removes the
+   `releases/*.partial` directories that an interrupted upload or a failed removal left; one
+   it cannot remove stays, with a warning in the log, and the deploy goes on. kit lets the lock
+   go when the deploy ends, also after a failure, and when taking it fails partway, ssh
+   dropping among the causes; an interrupted kit leaves it, and `deploy unlock` removes it once
+   nothing deploys any more. With `build` set, changes that are not committed, untracked files
+   among them, stop the deploy before the lock.
+2. `build`, when set, runs under the lock, so a second deploy cannot rewrite the files this one
+   packs, with `sh -c` in the project root, its output in the log. A build that fails stops the
+   deploy with the build's last line. kit runs it to the end: `--timeout` does not bound it.
+3. `git archive --format=tar.gz HEAD -- PATHS` goes to the host over ssh; uncommitted changes
    and untracked files under PATHS that git does not ignore stay out, and kit says so
-   (`uncommitted` in `--json`). On the host it unpacks into `releases/NAME.partial` and renames
-   that to `releases/NAME`, where NAME is the UTC time and the short SHA, so names sort by the
-   time of the deploy, and records the live release in `releases/NAME.previous`. A name that
-   exists, or an archive that fails, stops the deploy with the live release untouched, and the
-   error quotes the host's side first. A path in `paths` that HEAD lacks exits 2 before kit
-   reaches the host; kit leaves globs and pathspec magic (`:!docs`) to git.
-2. The switch makes `current.next`, a relative link to the release, and renames it over
+   (`uncommitted` in `--json`). With `publish`, the files of that directory of the working tree
+   go instead, under their paths in it, through `git archive --add-file`: a link goes as the
+   file it points to, a link to a directory stops the deploy, and a `publish` that is not a
+   directory after the build exits 2. Each file is an argument of git, so a `publish` of more
+   than about 10,000 files can exceed the system's limit on arguments. On the host the archive
+   unpacks into `releases/NAME.partial`, which is renamed to `releases/NAME`, where NAME is the
+   UTC time and the short SHA, so names sort by the time of the deploy, and the live release is
+   recorded in `releases/NAME.previous`. Before the rename each path in `shared` becomes a link
+   to `BASE/shared/PATH`, replacing what the archive has there; a shared path missing on the
+   host, or one below a link in the release, stops the deploy, so create `shared/.env` and the
+   like on the host first. A name that exists, or an archive that fails, stops the deploy with
+   the live release untouched, and the error quotes the host's side first; a release the host
+   unpacked from an archive that failed partway is removed. A path in `paths` that HEAD lacks
+   exits 2 before kit reaches the host; kit leaves globs and pathspec magic (`:!docs`) to git.
+   `paths` and `publish` together exit 2, and so does a `publish` or `shared` path that is
+   absolute or holds `.` or `..`.
+4. The switch makes `current.next`, a relative link to the release, and renames it over
    `current` (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A
    `current` that is a directory rather than a link stops it. A failed switch removes the
    release it was given, so a rollback cannot pick a release that was never live.
-3. kit prints the switch, then runs `after`, when set, with `sh -c` in `current` as a call of
-   its own. It waits for it up to `--timeout`; past that it stops waiting, though the command
-   may still run on the host, and counts it as a failure. Then the health URL must answer with
-   a 2xx status, asked every 200 ms through the proxy until `--timeout`, as `kit wait` does.
-4. A failed `after` or health check switches `current` back to the release that was live,
+5. kit prints the switch, then runs `after`, when set, with `sh -c` in `current` as a call of
+   its own. On a host with `timeout`, it gets SIGTERM after `--timeout` seconds, which kit
+   reports as `after did not finish in Ns and was stopped`. GNU coreutils' `timeout` signals
+   the whole command, its children among them, and sends SIGKILL 3 seconds later; BusyBox's
+   signals only `sh -c`, so the children of a compound `after` (`a && b`), or a command that
+   ignores SIGTERM, can keep running. kit waits 5 seconds longer for the call; past that it
+   stops waiting and counts it as a failure, though the command may still run on the host, as
+   on a host without `timeout`. Then the health URL must answer with a 2xx status, asked every
+   200 ms through the proxy until `--timeout`, as `kit wait` does.
+6. A failed `after` or health check switches `current` back to the release that was live,
    runs `after` again for it, removes the failed release and exits 1. On a first deploy there
    is nothing to go back to: the failed release stays live, and kit exits 1.
-5. After a good deploy kit removes the releases older than the newest `keep`, never the live
+7. After a good deploy kit removes the releases older than the newest `keep`, never the live
    one or the one live before it, which a rollback goes back to. A removal renames the release
    to `NAME.partial` first, so a delete that fails partway leaves no half release in the list.
 
@@ -1720,21 +1836,19 @@ nothing of kit, but it needs:
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
   uses `mv -h`.
 
-`--timeout` bounds `after` and the health check; the upload, the switch, the list and the
-removals have no limit besides ssh's keepalives, and `list` ignores it. The host's stderr,
-`after`'s output among it, goes to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
-(`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
-second run in the same second, and an error quotes its last line. `--json` prints `release`,
-`bytes`, `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
-`rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`
-and `log`; for `rollback`,
-`release`, `previous`, `health` and `log`; for `list`, `live` and `releases`. Settings
+`--timeout` bounds `after` and the health check; the build runs to the end, the upload, the
+switch, the list and the removals have no limit besides ssh's keepalives, and `list` ignores
+it. The build's output and the host's stderr, `after`'s output among it, go to
+`deploy/HOST-YYYYMMDD-HHMMSS-deploy.log` (`-rollback.log`) in kit's output directory, named in
+local time with `-2`, `-3` added for a second run in the same second, and an error quotes its
+last line. `--json` prints `release`, `bytes`, `uncommitted`, `previous`, `health`, `failure`,
+`live` (null when kit cannot tell), `rolled_back`, `removed` (the old releases, or the failed
+one after a switch back), `error` and `log`; for `rollback`, `release`, `previous`, `health`
+and `log`; for `list`, `live` and `releases`; for `unlock`, `unlocked`. A lock that kit cannot
+let go makes a good deploy exit 1 with the reason in `error`, and a good rollback exit 1 after
+its output. Settings
 missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
 
-Next: a lock against two deploys of one host at once, a local build step before the archive
-(verifio publishes `dist/`), files shared between releases (`.env`, data), removing
-`.partial` directories an interrupted upload or a failed removal leaves, stopping `after` on
-the host when it runs past `--timeout`, and switching back when kit is interrupted after the
-switch.
+Next: switching back when kit is interrupted after the switch.
