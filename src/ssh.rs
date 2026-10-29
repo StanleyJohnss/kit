@@ -110,14 +110,21 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         .stderr(errors)
         .process_group(0);
     // Out of kit's group, ssh would outlive a kit killed with SIGKILL, which kit cannot catch.
-    // On Linux ssh dies with kit, and its ProxyCommand loses its connection.
+    // On Linux ssh dies with kit, and its ProxyCommand loses its connection. A kit killed
+    // before prctl runs leaves the child reparented, so the child checks its parent and exits.
     #[cfg(target_os = "linux")]
-    // SAFETY: prctl is async-signal-safe and touches no memory.
-    unsafe {
-        command.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
+    {
+        let parent = std::process::id();
+        // SAFETY: prctl, getppid and _exit are async-signal-safe and touch no memory.
+        unsafe {
+            command.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if u32::try_from(libc::getppid()).ok() != Some(parent) {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = command.spawn().context("starting ssh")?;
     let mut stdin = child.stdin.take().context("ssh without stdin")?;
