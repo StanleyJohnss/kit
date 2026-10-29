@@ -95,15 +95,23 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     let name = args.name.as_deref().unwrap_or(DEFAULT);
     let key = key(&project.root, name)?;
     let (command, ready) = spec(project, name)?;
+    let deadline = Instant::now().checked_add(Duration::from_secs(args.timeout));
+    let deadline =
+        deadline.ok_or_else(|| usage(format!("--timeout {}: too long", args.timeout)))?;
     // One start at a time per server, so two calls never start it twice.
     let _guard = lock(&key)?;
     if let Some(record) = process::read(&key)? {
         if record.running() {
+            // A start cut off before the server answered leaves it running unchecked.
+            if let Some(url) = &record.url {
+                let url = format!("{}{ready}", url.trim_end_matches('/'));
+                ready_or_stop(&key, &record, &url, deadline, args.timeout)?;
+            }
             return report(ctx, name, &record, "already running", args.open);
         }
         process::stop(&key, GRACE)?;
     }
-    let (port, _port) = slot::port()?;
+    let (port, port_slot) = slot::port()?;
     let url = format!("http://localhost:{port}/");
     let log = state_dir()?.join("logs").join(format!("{key}.log"));
     let dir = log.parent().context("a log without a directory")?;
@@ -111,22 +119,39 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     File::create(&log).with_context(|| format!("creating {}", log.display()))?;
     let command = command.replace("{port}", &port.to_string());
     let shell = ["sh".to_owned(), "-c".to_owned(), command];
-    let record = process::spawn(&key, &shell, &project.root, &log, Some(&url))?;
+    // The server holds the port's lock as long as it runs, so a start that is cut off before
+    // the server binds its port does not free the port for another worktree.
+    let spawned =
+        process::spawn(&key, &shell, &project.root, &log, Some(&url), Some(port_slot.file()));
+    let record = spawned?;
     let begun = Instant::now();
     let ready = format!("http://localhost:{port}{ready}");
-    if let Err(error) = until_ready(&record, &ready, Duration::from_secs(args.timeout)) {
-        eprintln!("{}", tail(&log));
-        process::stop(&key, GRACE)?;
-        return Err(error);
-    }
+    ready_or_stop(&key, &record, &ready, deadline, args.timeout)?;
     let seen = format!("ready after {:.1}s", begun.elapsed().as_secs_f64());
     report(ctx, name, &record, &seen, args.open)
 }
 
-/// Waits until `url` answers 200, while the server runs.
-fn until_ready(record: &Record, url: &str, timeout: Duration) -> Result<()> {
+/// Waits until `url` answers 200; prints the end of the log and stops the server when it exits
+/// first or `deadline` passes.
+fn ready_or_stop(
+    key: &str,
+    record: &Record,
+    url: &str,
+    deadline: Instant,
+    timeout: u64,
+) -> Result<()> {
+    if let Err(error) = until_ready(record, url, deadline, timeout) {
+        eprintln!("{}", tail(&record.log));
+        process::stop(key, GRACE)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Waits until `url` answers 200, while the server runs. A request may take all the time left,
+/// since a page compiled on its first request can take longer than kit wait's 5 seconds.
+fn until_ready(record: &Record, url: &str, deadline: Instant, timeout: u64) -> Result<()> {
     let target = wait::Target::url(url.to_owned(), 200)?;
-    let deadline = Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let seen = match target.check(left) {
@@ -138,7 +163,7 @@ fn until_ready(record: &Record, url: &str, timeout: Duration) -> Result<()> {
             bail!("{url}: the server exited before it answered");
         }
         if Instant::now() >= deadline {
-            bail!("{url}: gave up after {}s: {seen}", timeout.as_secs());
+            bail!("{url}: gave up after {timeout}s: {seen}");
         }
         thread::sleep(wait::POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
@@ -311,7 +336,8 @@ fn guess(root: &Path) -> Result<String> {
                 // --ignore-lock keeps it in kit's process group.
                 "--port {port} --ignore-lock"
             } else if words.contains(&"next") {
-                "--port {port}"
+                // next dev listens on every interface unless told otherwise.
+                "--port {port} --hostname 127.0.0.1"
             } else {
                 return Err(usage(format!(
                     "the dev script {script:?} runs none of astro, next or vite: set [dev] command \

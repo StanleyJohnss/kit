@@ -75,7 +75,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut before = None;
     let (ready, last) = loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match target.check(left) {
+        match target.check(left.min(ATTEMPT)) {
             Ok(ready) => break (true, ready),
             Err(seen) if Instant::now() >= deadline => {
                 // The deadline cuts the last request short, so its timeout hides what the
@@ -149,9 +149,9 @@ impl Target {
         }
     }
 
-    /// What became ready, or what kit saw instead; `left` bounds a request.
-    pub fn check(&self, left: Duration) -> Result<String, String> {
-        let attempt = left.clamp(Duration::from_millis(100), ATTEMPT);
+    /// What became ready, or what kit saw instead; `limit` bounds a request.
+    pub fn check(&self, limit: Duration) -> Result<String, String> {
+        let attempt = limit.max(Duration::from_millis(100));
         match self {
             Target::Url { url, status, client } => {
                 let response = client.get(url).timeout(attempt).send().map_err(|error| {

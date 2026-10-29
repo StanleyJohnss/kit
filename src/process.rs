@@ -4,6 +4,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -35,13 +36,15 @@ pub struct Record {
 
 /// Starts `command` in `cwd` as the leader of a new process group, with stdin from /dev/null
 /// and stdout and stderr appended to `log`, and writes its pidfile under `name` with the `url`
-/// it will answer at. The process outlives kit.
+/// it will answer at. The process outlives kit, and inherits `keep`, so a flock on it lasts as
+/// long as the process or what it starts.
 pub fn spawn(
     name: &str,
     command: &[String],
     cwd: &Path,
     log: &Path,
     url: Option<&str>,
+    keep: Option<&File>,
 ) -> Result<Record> {
     let (program, args) = command.split_first().context("an empty command")?;
     let out = File::options()
@@ -50,6 +53,15 @@ pub fn spawn(
         .open(log)
         .with_context(|| format!("opening {}", log.display()))?;
     let err = out.try_clone()?;
+    // A duplicate of `keep` has no close-on-exec flag, so the child inherits it.
+    let kept = match keep {
+        // SAFETY: dup only creates a new descriptor for an open file.
+        Some(file) => match unsafe { libc::dup(file.as_raw_fd()) } {
+            -1 => return Err(io::Error::last_os_error()).context("duplicating a lock"),
+            fd => Some(fd),
+        },
+        None => None,
+    };
     let child = Command::new(program)
         .args(args)
         .current_dir(cwd)
@@ -57,8 +69,12 @@ pub fn spawn(
         .stdout(out)
         .stderr(err)
         .process_group(0)
-        .spawn()
-        .with_context(|| format!("starting {program}"))?;
+        .spawn();
+    if let Some(fd) = kept {
+        // SAFETY: kit owns the duplicate and uses it nowhere else.
+        unsafe { libc::close(fd) };
+    }
+    let child = child.with_context(|| format!("starting {program}"))?;
     let pid = i32::try_from(child.id())?;
     let record = Record {
         pid,

@@ -17,6 +17,13 @@ pub struct Slot {
     _lock: File,
 }
 
+impl Slot {
+    /// The locked file, for a process that should hold the slot after kit ends.
+    pub fn file(&self) -> &File {
+        &self._lock
+    }
+}
+
 /// One of the machine's browser slots: `KIT_BROWSER_SLOTS`, by default half the cores.
 pub fn browser(timeout: Duration) -> Result<Slot> {
     let cores = thread::available_parallelism().map_or(2, |cores| cores.get());

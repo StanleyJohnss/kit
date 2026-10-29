@@ -511,19 +511,25 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
 - Without `[dev] command` kit guesses from the project: a package.json `dev` script that runs
   `astro` gets `--port {port} --ignore-lock` (Astro 7 moves itself to the background when it
   detects an agent, and `--ignore-lock` keeps it in the foreground), `next` gets
-  `--port {port}`, `vite` gets `--port {port} --strictPort`. It runs through pnpm, yarn or bun
-  when their lock file is there, else `npm run dev --`. A folder with `index.html` gets
+  `--port {port} --hostname 127.0.0.1` (Next listens on every interface by default), `vite`
+  gets `--port {port} --strictPort`. It runs through pnpm, yarn or bun when their lock file is
+  there, else `npm run dev --`. A folder with `index.html` gets
   `python3 -m http.server {port} --bind 127.0.0.1`. A missing package manager or python3 exits
   with 3.
-- The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` until the
-  server answers, so two worktrees starting at once never pick the same one.
+- The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` that the
+  server inherits and holds as long as it runs, so two worktrees starting at once never pick
+  the same one, even when the start that picked it is cut off.
 - The server runs through `sh -c` in its own process group, with the project root as its
   directory. Its pidfile is `<state>/pids/dev-<worktree hash>-NAME.json` and its log
   `<state>/logs/dev-<worktree hash>-NAME.log`, emptied at each start.
 - kit waits until `http://localhost:PORT<ready>` answers 200, checking every 200 ms, for
-  `--timeout S` seconds (120 by default). When the server exits first or the time runs out,
-  kit prints the last 20 lines of the log, stops the group and exits with 1.
-- A second `start` of the same server in the same worktree prints the running server's URL.
+  `--timeout S` seconds (120 by default). A request may take all the time left, since a page
+  compiled on its first request can take longer than `kit wait`'s 5 seconds. When the server
+  exits first or the time runs out, kit prints the last 20 lines of the log, stops the group and
+  exits with 1. A timeout too large for the clock exits with 2 before anything starts.
+- A second `start` of the same server in the same worktree waits the same way until the running
+  server answers, so a start that was cut off before it answered is never reported as ready, and
+  prints its URL.
 - `--open` puts the server in front of the owner through box's `show --port PORT`; where `show`
   is missing or fails, kit prints a warning and still exits with 0.
 
