@@ -8,6 +8,7 @@ mod probe;
 mod project;
 mod shot;
 mod slot;
+mod test;
 mod tools;
 
 use std::path::PathBuf;
@@ -45,6 +46,8 @@ enum Command {
     Img(img::Command),
     /// Put images, SVG or HTML fragments on one page as options to pick from.
     Gallery(gallery::Args),
+    /// Run the test stages from kit.toml that a change touches, or all of them.
+    Test(test::Args),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -61,6 +64,7 @@ fn main() -> ExitCode {
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
         Command::Gallery(args) => gallery::run(&ctx, args),
+        Command::Test(args) => test::run(&ctx, args),
     });
     output::exit(result)
 }
