@@ -303,12 +303,12 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
 - An image up to 128 px is an icon: large, and at 16, 24, 32 and 48 px, on light and on dark.
   An SVG draws `currentColor`, and the fill of a mark that sets none, in each background's ink.
   A larger SVG shows on light and on dark, a larger raster image as it is, and an HTML fragment
-  in a frame as tall as its content, which follows the content and the page's width. A fragment
-  whose boxes grow or move with the frame's height, as a `100vh` hero or a bar fixed to the
-  bottom does, gets a frame 720 px tall to scroll in, as does one with a visible fixed layer
-  that reaches below its content, or one that changes size each time its frame fits. A frame
-  fits again when the page's width changes, and when its content changes size and keeps still
-  for 200 ms. A fragment carries its styles and images in itself.
+  in a frame as tall as its content. A fragment whose boxes grow or move with the frame's
+  height, as a `100vh` hero or a bar fixed to the bottom does, or that has a fixed box that is
+  not hidden, as a header, gets a frame 720 px tall to scroll in. A frame fits when it loads,
+  once its fonts load and when the page's width changes; in between it grows with its content,
+  and content that outgrows its fit by more than 720 px keeps the 720 px frame. A fragment
+  carries its styles and images in itself.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
   choice when it reloads, for the same set of options, and follows the system's light or dark

@@ -46,94 +46,77 @@
   }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at
   // that height. Content that grows or moves with the frame's height, as a 100vh hero or a bar
-  // fixed to the bottom does, gets a screen of 720 px to scroll in, and so does a visible fixed
-  // layer that reaches below the content. A frame fits again when its width changes, and when
-  // its content changes size and then keeps still for 200 ms.
+  // fixed to the bottom does, and content with a fixed box that is not hidden, as a header, get
+  // a screen of 720 px to scroll in. A frame fits when it loads, once its fonts have loaded and
+  // when the page's width changes.
   const SCREEN = 720;
   const PROBE = 100;
+  // How each frame was fitted: whether it shows a screen, and how tall its content may grow it.
+  const fitted = new WeakMap();
   const screens = new WeakSet();
-  // How each frame was last fitted: when, at which width, its page's sizes then, and in how
-  // many fits in a row the content answered by changing size.
-  const fits = new WeakMap();
-  const sizes = (doc) => [doc.documentElement, doc.body]
-    .map((element) => element.getBoundingClientRect())
-    .map((box) => `${box.width}x${box.height}`).join(' ');
-  // Whether a box shows: not hidden or transparent, and not off the page sideways.
-  const seen = (element, width) => {
-    const box = element.getBoundingClientRect();
-    const shown = element.checkVisibility?.({
-      opacityProperty: true, visibilityProperty: true, checkOpacity: true, checkVisibilityCSS: true,
-    }) ?? true;
-    return shown && box.height > 0 && box.right > 0 && box.left < width;
+  // A horizontal scrollbar takes room from the page, so the frame grows by its height.
+  const show = (frame, height) => {
+    const [doc, border] = [frame.contentDocument, frame.offsetHeight - frame.clientHeight];
+    const page = doc.documentElement;
+    frame.style.height = `${height + border}px`;
+    const bar = doc.compatMode === 'CSS1Compat' ? frame.clientHeight - page.clientHeight : 0;
+    if (bar > 0) frame.style.height = `${height + border + bar}px`;
+  };
+  // Whether a box shows: not hidden, and not off the page sideways. A transparent box counts,
+  // since it may be fading in.
+  const seen = (box, width) => {
+    const rect = box.getBoundingClientRect();
+    const shown = box.checkVisibility?.({ visibilityProperty: true, checkVisibilityCSS: true });
+    return shown !== false && rect.height > 0 && rect.right > 0 && rect.left < width;
   };
   const fit = (frame) => {
     const doc = frame.contentDocument;
     if (doc?.URL !== 'about:srcdoc' || !doc.body) return;
+    if (screens.has(frame)) {
+      show(frame, SCREEN);
+      return;
+    }
     const page = doc.documentElement;
     const view = frame.contentWindow;
     const [x, y] = [view.scrollX, view.scrollY];
-    const border = frame.offsetHeight - frame.clientHeight;
-    // A horizontal scrollbar takes room from the page, so the frame grows by its height.
-    const show = (height) => {
-      frame.style.height = `${height + border}px`;
-      const bar = doc.compatMode === 'CSS1Compat' ? frame.clientHeight - page.clientHeight : 0;
-      if (bar > 0) frame.style.height = `${height + border + bar}px`;
-    };
-    if (screens.has(frame)) {
-      show(SCREEN);
-    } else {
-      // The lower edges of the content's boxes, fixed ones too.
-      const boxes = [...doc.body.querySelectorAll('*')];
-      const bottoms = () => boxes.map((element) => element.getBoundingClientRect().bottom);
-      // In a frame of no height the page would get a vertical scrollbar and wrap narrower than
-      // it shows, so it is measured without one, unless it always shows one or keeps room for
-      // it.
-      const style = getComputedStyle(page);
-      const own = style.overflowY === 'visible' ? getComputedStyle(doc.body) : style;
-      const scrollbar = page.style.scrollbarWidth;
-      if (own.overflowY !== 'scroll' && !style.scrollbarGutter?.startsWith('stable')) {
-        page.style.scrollbarWidth = 'none';
-      }
-      view.scrollTo({ left: 0, top: 0, behavior: 'instant' });
-      show(0);
-      const natural = page.scrollHeight;
-      page.style.scrollbarWidth = scrollbar;
-      // Taller than the content, a page that does not depend on its frame stays as it is.
-      show(natural + PROBE);
-      const [grown, low] = [page.scrollHeight > natural + PROBE + 1, bottoms()];
-      show(natural);
-      const moved = bottoms().some((bottom, index) => Math.abs(bottom - low[index]) > 1);
-      // A fixed layer has no offset parent; one that shows, as a header with an open menu,
-      // needs room for all it holds.
-      const width = page.clientWidth;
-      const layers = boxes.filter((box) => box.offsetParent === null && seen(box, width));
-      const fixed = layers.some((layer) => [layer, ...layer.querySelectorAll('*')].some(
-        (box) => seen(box, width) && box.getBoundingClientRect().bottom > natural + 1));
-      if (grown || moved || fixed) show(SCREEN);
-      view.scrollTo({ left: x, top: y, behavior: 'instant' });
+    // The lower edges of the content's boxes, fixed ones too.
+    const boxes = [...doc.body.querySelectorAll('*')];
+    const bottoms = () => boxes.map((box) => box.getBoundingClientRect().bottom);
+    // In a frame of no height the page would get a vertical scrollbar and wrap narrower than it
+    // shows, so it is measured without one, unless it always shows one or keeps room for it.
+    const style = getComputedStyle(page);
+    const own = style.overflowY === 'visible' ? getComputedStyle(doc.body) : style;
+    const scrollbar = page.style.scrollbarWidth;
+    if (own.overflowY !== 'scroll' && !style.scrollbarGutter?.startsWith('stable')) {
+      page.style.scrollbarWidth = 'none';
     }
-    const last = fits.get(frame);
-    fits.set(frame, {
-      time: performance.now(), width: frame.clientWidth, sizes: sizes(doc),
-      strikes: last?.answered ? last.strikes : 0, answered: false,
-    });
+    view.scrollTo({ left: 0, top: 0, behavior: 'instant' });
+    show(frame, 0);
+    const natural = page.scrollHeight;
+    page.style.scrollbarWidth = scrollbar;
+    // Taller than the content, a page that does not depend on its frame stays as it is.
+    show(frame, natural + PROBE);
+    const [grown, low] = [page.scrollHeight > natural + PROBE + 1, bottoms()];
+    show(frame, natural);
+    const moved = bottoms().some((bottom, index) => Math.abs(bottom - low[index]) > 1);
+    // A fixed box has no offset parent.
+    const fixed = boxes.some((box) => box.offsetParent === null && seen(box, page.clientWidth));
+    const screen = grown || moved || fixed;
+    if (screen) show(frame, SCREEN);
+    fitted.set(frame, { screen, most: natural + SCREEN });
+    view.scrollTo({ left: x, top: y, behavior: 'instant' });
   };
-  // Content that changed is fitted again once it keeps still for 200 ms. Content that changes
-  // within 300 ms of three fits in a row at one width follows its frame, as a transition or a
-  // script that reads the window's height does, and would chase it without end: it keeps the
-  // screen. A change that only shows the fit itself counts for nothing.
-  const timers = new WeakMap();
-  const changed = (frame, doc) => {
-    const last = fits.get(frame);
-    if (last?.sizes === sizes(doc)) return;
-    const answer = last && frame.clientWidth === last.width && performance.now() - last.time < 300;
-    if (answer && !last.answered) {
-      last.answered = true;
-      last.strikes += 1;
-      if (last.strikes >= 3) screens.add(frame);
-    }
-    clearTimeout(timers.get(frame));
-    timers.set(frame, setTimeout(() => refit([frame]), 200));
+  // Content that grows after its fit, as an answer that opens or a message that comes, grows
+  // its frame with it; the frame shrinks at its next fit. Content that outgrows its fit by
+  // more than a screen, as content that follows its frame through a transition or a script
+  // that reads the window's height does, would chase it without end: it keeps a screen.
+  const grow = (frame) => {
+    const [doc, state] = [frame.contentDocument, fitted.get(frame)];
+    if (doc?.URL !== 'about:srcdoc' || !state || state.screen || screens.has(frame)) return;
+    const page = doc.documentElement;
+    if (page.scrollHeight <= page.clientHeight + 1) return;
+    if (page.scrollHeight > state.most) screens.add(frame);
+    show(frame, screens.has(frame) ? SCREEN : page.scrollHeight);
   };
   // While frames fit, a spacer holds the page's height, so the scroll does not move. A change
   // on the body itself would stop the browser from keeping the content in view.
@@ -158,7 +141,8 @@
     if (doc?.URL !== 'about:srcdoc' || watched.has(doc)) return;
     watched.add(doc);
     refit([frame]);
-    const content = new frame.contentWindow.ResizeObserver(() => changed(frame, doc));
+    doc.fonts?.ready.then(() => refit([frame]));
+    const content = new frame.contentWindow.ResizeObserver(() => grow(frame));
     for (const element of [doc.documentElement, doc.body]) if (element) content.observe(element);
   };
   for (const frame of document.querySelectorAll('iframe')) {
