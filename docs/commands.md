@@ -400,7 +400,7 @@ is no CI, so the evidence of checks goes into the PR body.
 - prints the number, what it did, the URL and the local head SHA:
 
 ```
-#11 opened http://gitea.example.com:3030/owner/toolkit/pulls/11 4c1f…(40 characters)
+#12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
 ```
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
