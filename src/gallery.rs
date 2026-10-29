@@ -286,8 +286,8 @@ fn body(path: &Path, bytes: &[u8]) -> Result<Body> {
             let (width, height, format) = img::describe(path)?;
             let mime = match format {
                 Format::Jpeg(_) => "image/jpeg",
-                Format::Webp => "image/webp",
-                Format::Png => "image/png",
+                Format::Webp(_) => "image/webp",
+                Format::Png | Format::Png8 => "image/png",
             };
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
             let uri = format!("data:{mime};base64,{data}");
