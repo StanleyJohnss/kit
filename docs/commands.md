@@ -214,9 +214,34 @@ Flags, with what agents used in ~480 scratch scripts:
   keep its format. A JPEG capture to slice comes from Chromium as a PNG, and kit compresses the
   capture and each strip once. kit's JPEG keeps colour at full resolution and is about 1.4 times
   larger than Chromium's at the same quality.
+- `--sheet` and `--look` make images an agent reads whole. Claude Code's Read keeps an image
+  as it is up to 2000 px a side and 4784 patches of 28 px, Codex's image view up to 2048 px and
+  2500 patches of 32 px, and Claude Code recompresses a PNG over about 3 MB (read from Claude
+  Code 2.1.312 and Codex 0.159.2 on 2026-10-29). kit keeps within 1568 px a side and 2400
+  patches of 32 px: a 1440 wide image may be 1568 tall (2205 patches). Agents looked at 4 to 8
+  separate images per check, and at full pages shrunk until the text was unreadable.
+- `--sheet` adds one PNG after a target's captures, `<name>-sheet.png` next to them, with every
+  capture under its label: widths across, schemes down, each scaled by one factor of its CSS
+  pixels so the widths compare, the sheet within the budget. A capture taller than its cell
+  shows its top, and a second line of its label says how much in CSS pixels:
+  `top 878 of 17192 px`.
+  With `--pages` each page gets its sheet. `--sheet` does not go with `--all` or `--steps`.
+- `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
+  instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
+  then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
+  disk under the name its strips start with; one within the budget is listed itself.
+  `--look` with `--dpr` or `--slice` exits with 2.
+
+  ```
+  $ kit shot localhost:4329/pricing --width 1440,390 --scheme light,dark --full --look --sheet
+  .../pricing-1440-light-part1.png 1440x1568 133 KB
+  ...
+  .../pricing-390-dark-part6.png 390x931 43 KB
+  .../pricing-sheet.png 1567x1536 536 KB
+  ```
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
-- `--steps FILE` runs a scenario of opens, clicks and typing and saves the captures it names;
-  see "Steps" below.
+- `--steps FILE` runs a scenario of opens, clicks, typing and checks, prints the checks and
+  saves the captures it names; see "Steps" below.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` gets at least 5 seconds more.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
@@ -271,9 +296,9 @@ preset too; `width` and `scheme` need at least one value.
 
 ### Steps
 
-`kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme and saves the
-captures the file names. The file is TOML: an optional `on-open` script and a list of
-`[[steps]]`, one action each. The example is the Mini App screens of a box review session (the
+`kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
+checks and saves the captures the file names. The file is TOML: an optional `on-open` script
+and a list of `[[steps]]`, one action or check each. The example is the Mini App screens of a box review session (the
 scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
 
 ```toml
@@ -335,7 +360,9 @@ The actions:
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
-  function, and its exception fails the step.
+  function, and its exception fails the step. A value other than `undefined` prints on a line
+  as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
+  step can act and then print what the page shows.
 - `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view.
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
   ignoring case and runs of spaces.
@@ -353,11 +380,14 @@ The actions:
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
 
-A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist. A
+A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
+`timeout = MS` in a step that waits for an element, or in a check, sets its own limit. A
 mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
 step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
-do a key name `press` does not know, a blank `click-text`, a file with no `shot` step, two
-captures that write one file, an `--out` file name and a target that is not a URL. Names that
+do a key name `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
+`open`, `wait = MS`, `js`, `shot` or `scroll = "top"`/`"bottom"`, two captures that write one
+file, an `--out` file name and a target that is not a URL. A file with no `shot` step writes
+no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
 next `open`; the other stages and views go on, and kit lists the captures and exits with 1, one
@@ -368,6 +398,62 @@ exists; a failed `on-open` names the open it followed, `393px, on-open after ste
 captures of the attempt it cut short; when the last attempt reloads too, the line of the reload
 follows the stages that failed before it. So a click that navigates fails the view, naming the
 stage it was in and leaving none of that stage's captures: open the URL instead.
+
+#### Checks
+
+A check waits up to 5 seconds (or its `timeout = MS`) until it holds, then prints one line,
+`OK` or `FAIL`, with the view, the step and what kit saw. A failing check does not stop its
+stage. Selectors of checks reach into open shadow roots, as Playwright's do, and visible means
+what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibility: hidden`.
+
+- `expect-visible = "CSS"`: a match is visible. FAIL says `no match` or `2 matches, all
+  hidden`.
+- `expect-hidden = "CSS"`: no match is visible, or there is none. FAIL names the visible one,
+  `button.inner "Save" in the shadow root of x-form`.
+- `expect-text = "..."`, with `in = "CSS"` for the first match instead of the page: the visible
+  text contains the string, ignoring case and runs of spaces as `click-text` does. The text of
+  open shadow roots follows the element's own, and a hidden `in` element has none. FAIL prints
+  the first 120 characters of the text searched.
+- `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
+  `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
+  a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the
+  whole URL as it is (`**/checkout?step=*`). FAIL prints the URL.
+- `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included, as in
+  Playwright's `toHaveCount`. FAIL prints the count.
+- `expect-focus = "CSS"`: the focused element matches, looking through open shadow roots and
+  same-origin frames; a shadow host or frame that holds the focus matches too. FAIL describes
+  the focused element, or says nothing is focused.
+- `expect-attr = "CSS"` with `attr = "NAME"` and `value = "..."`: the first match's attribute
+  equals the value; without `value` the attribute exists. `expect-value = "CSS"` with
+  `value = "..."`: the current value of the first match, a form control.
+
+The example checks vaultly's header menu, which appdock's scratch `interact.mjs` checked by
+printing `isVisible()`, `aria-expanded` and `document.activeElement`:
+
+```toml
+# kit shot http://127.0.0.1:4329/ --steps menu.toml --width 1440
+[[steps]]
+click = "[aria-controls=menu-product]"
+[[steps]]
+expect-attr = "[aria-controls=menu-product]"
+attr = "aria-expanded"
+value = "true"
+[[steps]]
+expect-visible = "#menu-product"
+[[steps]]
+press = "Escape"
+[[steps]]
+expect-hidden = "#menu-product"
+[[steps]]
+expect-focus = "[aria-controls=menu-product]"
+# OK 1440px step 6 (expect-focus "[aria-controls=menu-product]"): button.nav-trigger "Product"
+```
+
+The lines come in the order of the run, captures among them; page errors and console errors
+of a view follow its lines once each as `warning 1440px: page error: ...`. The last line counts
+the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1 after every view ran. `--json`
+prints the captures and a `{result, view, step, action, text}` object per line, with `result`
+`ok`, `fail`, `value` or `warning`.
 
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
@@ -1407,13 +1493,27 @@ command = "cargo test"
 paths = ["src/**", "Cargo.*"]
 profiles = ["quick"]
 
+[test.build]
+command = "pnpm build"
+paths = ["site/**"]
+
 [test.e2e]
-command = "pnpm exec playwright test"
+command = "PORT={port} pnpm exec playwright test"
 paths = ["site/**", "tests/**"]
+needs = ["build"]
 weight = 2
+timeout = 1200
+env = { CI = "1" }
+home = "temp"
+
+[test.containers]
+command = "tests/containers.sh"
+manual = true
+profiles = ["full"]
 ```
 
-- A stage is `[test.NAME]`, run in the order of the file. The name takes ASCII letters,
+- A stage is `[test.NAME]`, run in the order of the file, except that a stage moves after the
+  stages it needs. The name takes ASCII letters,
   digits, `-` and `_`, and two names that differ only in case exit 2, since their logs would
   be one file on the Mac. `command` is a shell line, run with `sh -c` at the project root, so
   `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
@@ -1423,6 +1523,20 @@ weight = 2
   Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
   `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
   slots the stage takes.
+- `timeout = S` replaces `--timeout` for the stage. `env` adds variables to its environment.
+  `home = "temp"` gives it a new HOME under the system temporary directory, as box's `suite.sh`
+  does, removed after the stage; a kit killed with SIGKILL leaves it there. `{port}` in
+  `command` or an `env` value takes a free loopback port under kit's port lock, as `kit dev`
+  does, so stages in two worktrees get different ports; the stage gets it as `{port}` and as
+  `KIT_TEST_PORT`, and holds it until its group has ended. The log's first lines name the
+  port and the HOME.
+- `needs = ["build"]` names stages that must pass earlier in the same run: picking a stage, by
+  `--changed`, `--rerun-failed` or `--profile`, picks what it needs, and a stage whose need
+  failed prints `skipped  needs build`. An unknown name or a cycle exits 2.
+- `manual = true` keeps a stage, such as a container suite of 30 minutes, out of `--all`,
+  `--changed` and `--rerun-failed`: it runs only through a `--profile` that lists it, or as
+  the need of a picked stage. When every stage is manual, a run without `--profile` says so
+  and runs nothing.
 - `--changed` takes the files changed since the merge base with origin's default branch
   (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
   unstaged changes, both names of a rename, and untracked files that git does not ignore. It
@@ -1450,7 +1564,7 @@ weight = 2
   is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
   the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
   positive number exits 2.
-- `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
+- `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
   SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
   exits with 128 + the signal; a signal during that grace, between stages or while a stage
@@ -1459,8 +1573,7 @@ weight = 2
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
 
-Next: a stage's own timeout and environment (a temporary HOME as in `suite.sh`), stages in
-parallel, removal of old runs.
+Next: stages in parallel, removal of old runs.
 
 ## kit sessions — transcripts
 
@@ -1709,7 +1822,7 @@ run, kit writes nothing and exits 1. Right before each rename kit checks the siz
 more; a change found then stops the run, and kit lists the files it wrote before it. A write
 that lands between that last check and the rename is lost.
 
-## kit ssh run, kit deploy
+## kit ssh run, kit ssh read, kit deploy
 
 **`ssh run ALIAS SCRIPT [--write] [--out F] [--timeout 60] [--lines 80]`** runs a local script
 on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
@@ -1776,6 +1889,41 @@ passes no `--write` for a script that writes misleads them. Read-Only Inspection
 `kit ssh run`: on the owner's servers only Acme Server Operations does, once the owner has
 allowed server work in the session, and it excludes a script that prints database rows, logs,
 mail or other user data, which kit would keep in its log on box.
+
+**`ssh read ALIAS (--unit U [--user] | --container C | --file PATH) [--since T] [--until T]
+[--grep REGEX] [-i] [--lines 50] [--out F] [--timeout 60]`** prints the last lines of a
+systemd unit's journal, a docker container's log or a file on a host. kit builds the remote
+command and quotes every value itself, so a pattern or path with spaces and quotes needs no
+quoting of its own:
+
+- `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
+  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep` the
+  journal is filtered by `--grep=REGEX` (PCRE) and cut with `tail -n N`, since journalctl 255
+  prints `-n` with `-g` newest first. No entries, also for a unit that does not exist, print
+  `-- No entries --` and exit 0; a bad pattern exits 1.
+- `--container` runs `docker logs --timestamps --tail N [--since] [--until] -- C 2>&1`, stdout
+  and stderr together. With `--grep` kit checks the container exists, then keeps the last N
+  lines of `docker logs` through `grep -E`.
+- `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
+  path, or one starting with `~/`, is in the ssh user's home directory.
+- `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
+  (also with `T`) on the host's clock; any other form, and either with `--file`, exits 2.
+  `-i` matches `--grep` regardless of case. A filter that matches nothing exits 0; a missing
+  container or file exits 1 with the host's message.
+
+The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
+`--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
+before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
+`bash -s` reading kit's own command, which only reads, so auto mode can take `ssh read` for a
+read; what it reads stays in kit's log on box, so logs that hold user data on the owner's
+servers still need the owner's go-ahead.
+
+```
+$ kit ssh read web --unit nginx --since 2h --grep "upstream timed out" -i --lines 2
+2026-10-29T13:02:11+02:00 web nginx[811]: upstream timed out (110) while reading response
+2026-10-29T14:15:40+02:00 web nginx[811]: upstream timed out (110) while reading response
+web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log
+```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
