@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -101,6 +102,13 @@ fn playwright_chromium() -> Option<Found> {
         }
     }
     None
+}
+
+/// `path` as an ffmpeg URL, so that a name starting with `-` or holding a colon stays a file.
+pub fn ffmpeg_url(path: &Path) -> OsString {
+    let mut url = OsString::from("file:");
+    url.push(path);
+    url
 }
 
 pub fn on_path(name: &str) -> Option<PathBuf> {

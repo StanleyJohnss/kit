@@ -957,6 +957,11 @@ pub fn stage_file(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result
 }
 
 impl Staged {
+    /// The temporary file.
+    pub fn temp(&self) -> &Path {
+        self.temp.as_deref().expect("set until commit")
+    }
+
     /// Renames the temporary file over the path and returns the size written.
     pub fn commit(mut self) -> Result<u64> {
         let temp = self.temp.take().expect("taken only here");

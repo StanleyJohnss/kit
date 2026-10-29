@@ -607,13 +607,15 @@ The scene contract of the four project renderers stays:
 - `film.json` next to the scene sets `width`, `height`, `duration`, `fps` (30 by default) and
   `scale` (1), and reaches the scene as `window.FILM` before its own scripts run;
 - `window.CUES`, read once the assets are ready, lists the sound effects as
-  `{ sfx, t, gain = 0.5 }`: the effect `sfx.json` names `sfx` peaks at film time `t`. kit takes
-  the first `sfx.json` in the film's directory or above it, up to its repository. An entry
+  `{ sfx, t, gain = 0.5 }`: the effect `sfx.json` names `sfx` peaks at film time `t`; a cue
+  earlier than the effect's `peak` starts it at 0, so it peaks at `peak`. A negative `t` or
+  `gain` exits with 2. kit takes the first `sfx.json` in the film's directory or above it, up
+  to its repository, or outside a repository up to the film's parent directory. An entry
   `{ url | file, peak }` is a URL fetched once into `$XDG_CACHE_HOME/kit/sfx/` (`~/.cache/kit`)
-  or a file next to sfx.json, and `peak` is the second of its peak. A download with no audio
-  ffmpeg can decode, such as an HTML page served with 200, an image or a silent video, is an
-  error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop the downloads
-  and the mix too;
+  or a file next to sfx.json, and `peak` is the second of its peak. A download over 20 MB, or
+  with no audio ffmpeg can decode, such as an HTML page served with 200, an image or a silent
+  video, is an error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop
+  the downloads and the mix too;
 - film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
   `trackDrop`, the second of the drop in the audio file, and `drop`, the film's second it lands
   on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit` (0.84) and `leadLowpass` (Hz).
@@ -644,7 +646,8 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   back to the film's size. There is no glob in `-i`, no `-vsync` and no `drawtext`;
 - the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
   succeeds, so a failed or interrupted render leaves the old MP4; ffmpeg runs in its own
-  process group and is killed with it;
+  process group and is killed with it, also when Ctrl-C, SIGTERM or SIGHUP comes after the
+  last frame, while ffmpeg finishes or the soundtrack goes in;
 - the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
   so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
   more ffmpeg run copies the video and the soundtrack into the MP4:
@@ -659,7 +662,8 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
 - `--music F` takes another audio file for the same cut, `--no-music` leaves the effects alone.
   A music file film.json names and nobody has fetched is a warning, and the film gets its
   effects only; a missing `--music` file, bad `music` values, a cue sfx.json does not name and
-  cues without sfx.json exit with 2;
+  cues without sfx.json exit with 2. Of the `music` values only `limit` is checked when no
+  music plays, since the limiter finishes the effects too;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
   directory; `--out` must end in `.mp4`. Every 300 frames kit prints the progress to stderr;
 - missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
@@ -684,23 +688,22 @@ $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --she
 
 The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
 ffprobe (exit 3 without them). A missing file and one ffprobe cannot read as a video exit
-with 2. They pass the file to ffmpeg as `file:PATH`, so a name that starts with `-` or holds a
-colon stays a file name. The video's size is the picture's after the stream's rotation, as
-ffmpeg decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's,
-up to the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C,
-SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its temporary file and exits with
-128 plus the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays
+with 2. Like `render` and `sound`, they pass every file to ffmpeg as `file:PATH`, so a name
+that starts with `-` or holds a colon stays a file name. The video's size is the picture's
+after the stream's rotation, as ffmpeg decodes it, so a phone's portrait video is 1080x1920.
+Its length is the video stream's, up to the end of its last frame, even when the sound runs
+longer. Interrupted by Ctrl-C, SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its
+temporary file and exits with 128 plus the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays
 ignored, and the encode goes on.
 
 **`kit film look MP4 --at T1,T2… | --every S [--crop X,Y,W,H] [--zoom F] [--sheet] [--out DIR]`**
 saves the frames at those times as `look-T.png` in `film/NAME/` of kit's output directory, NAME
 being the file name without `.mp4`, or in `--out DIR`. Each frame comes from its own
 `ffmpeg -ss T -i MP4 -frames:v 1` through a pipe, without a glob or `-vsync`; a time inside
-the last frame's span gives that frame. `--crop` cuts a
-box in the video's pixels, `--zoom` then scales by the factor with `kit img zoom`'s filters,
-and `--sheet` lays the frames out on `look-sheet.png` like `stills --sheet`. Times follow the
-rules of `stills`; a time at or past the end, a box outside the video and a frame over 16,384
-pixels a side exit with 2.
+the last frame's span gives that frame. `--crop` cuts a box in the video's pixels, `--zoom`
+then scales by the factor with `kit img zoom`'s filters, and `--sheet` lays the frames out on
+`look-sheet.png` like `stills --sheet`. Times follow the rules of `stills`; a time at or past
+the end, a box outside the video and a frame over 16,384 pixels a side exit with 2.
 
 ```
 $ kit film look /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
@@ -723,14 +726,20 @@ frozen: none
 - one decoding pass of ffmpeg: `ebur128=peak=true` gives the integrated loudness, the
   loudness range and the true peak of the audio; `blackdetect=d=0.1:pix_th=0.1` the spans of
   black frames; `freezedetect=d=1` the spans where the picture stands still for a second or
-  more, a span still open at the end lasting to the end;
-- `--sources` names the files and directories the video is made from. kit walks them, skipping
-  hidden names, symlinked directories, dangling symlinks and the video itself, and prints `fresh` when every file
-  is older than the video, or `stale` with the count and the newest file, and then exits
-  with 1. A source that does not exist exits with 2.
+  more. `tpad=stop=1:color=white` before them adds a white frame after the last, so a black or
+  frozen span that runs to the end ends at the end of the last frame;
+- a warning line when the video is full range (`yuvj420p` or `color_range=pc`), as
+  `kit film render` wrote with ffmpeg 7 and later before #41: players that ignore the flag show
+  crushed blacks and clipped whites, and `kit film web` re-encodes it in the limited range;
+- `--sources` names the files and directories the video is made from. kit walks them,
+  skipping hidden names, symlinked directories, dangling symlinks and the video itself, and
+  prints `fresh` when every file is older than the video, or `stale` with the count and the
+  newest file, and then exits with 1. A source that does not exist, and sources that hold no
+  file, exit with 2.
 
-Black and frozen spans and the loudness are facts for the agent to judge, since a fade from
-black or a held title card is often intended, so they do not change the exit code.
+Black and frozen spans, the loudness and the range warning are facts for the agent to judge,
+since a fade from black or a held title card is often intended, so they do not change the exit
+code.
 
 **`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]`** encodes
 the video for a site, the step `site-files.sh` repeats in Sundial and polyshop:
@@ -751,14 +760,15 @@ $ kit film web /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --pro
 - a video whose aspect ratio is not the profile's, a poster time at or past the end and an
   `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
 - the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
-  written to a new hidden file next to it and renamed over it when ffmpeg succeeds and wrote
-  something.
+  written to a new hidden file and renamed over it when ffmpeg succeeds and wrote something,
+  as `kit img` writes: through the user's own symlink, keeping an existing file's permissions.
 
 **`kit film sound FILM [--out F.m4a | --measure]`** takes the scene flags and `--music F |
 --no-music`, opens the scene for its cues and mixes the soundtrack alone into `film/NAME.m4a` of
 kit's output directory. `--measure` mixes it to a temporary file and prints the loudness of what
 the film would get, AAC encode included, which can push the true peak over the limiter's
-ceiling. A film with no music and no cues exits with 2.
+ceiling. A film with no music and no cues exits with 2, and the message names film.json's music
+file when it was not found.
 
 ```
 $ kit film sound ~/dev/polyshop/design/video/films/results

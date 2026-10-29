@@ -1,13 +1,11 @@
 //! `kit film look`, `probe` and `web`: a finished MP4 through ffmpeg and ffprobe. More than half
 //! of the agents' ~1,800 ffmpeg calls extracted frames to look at.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -21,6 +19,7 @@ use crate::Ctx;
 use crate::img::{self, Format, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, size, usage};
 use crate::project::default_out;
+use crate::tools::ffmpeg_url as url;
 use crate::{doctor, process, tools};
 
 #[derive(clap::Args)]
@@ -113,6 +112,8 @@ struct Media {
     last: f64,
     codec: String,
     pix_fmt: String,
+    /// "tv" for the limited range players expect, "pc" for the full range.
+    color_range: Option<String>,
     bytes: u64,
     audio: Option<String>,
 }
@@ -135,6 +136,7 @@ struct Report {
     black: Vec<(f64, f64)>,
     frozen: Vec<(f64, f64)>,
     sources: Option<Sources>,
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -215,7 +217,9 @@ pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
     command.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-i"]);
     command.arg(url(&args.video));
     // A black frame is one with 98% of its pixels under 10% brightness; a freeze lasts a second.
-    command.args(["-vf", "blackdetect=d=0.1:pix_th=0.1,freezedetect=d=1"]);
+    // One white frame after the last ends a black or frozen span that runs to the end, at the
+    // end of the last frame: at the end of the stream blackdetect ends a span at its start.
+    command.args(["-vf", "tpad=stop=1:color=white,blackdetect=d=0.1:pix_th=0.1,freezedetect=d=1"]);
     if media.audio.is_some() {
         command.args(["-af", "ebur128=peak=true:framelog=quiet"]);
     }
@@ -223,7 +227,16 @@ pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
     let log = String::from_utf8_lossy(&log);
     let black = spans(&log, "black_start:", "black_end:", media.duration);
     let frozen = spans(&log, "freeze_start:", "freeze_end:", media.duration);
-    let report = Report { loudness: loudness(&log), black, frozen, sources, media };
+    let mut warnings = Vec::new();
+    // ffmpeg 7 and later keep the full range of JPEG frames, as kit film render did before #41.
+    if media.pix_fmt.starts_with("yuvj") || media.color_range.as_deref() == Some("pc") {
+        warnings.push(
+            "full range (yuvj or color_range=pc): players that ignore the flag show crushed \
+             blacks and clipped whites; re-encode it with kit film web"
+                .to_owned(),
+        );
+    }
+    let report = Report { loudness: loudness(&log), black, frozen, sources, media, warnings };
     if ctx.json {
         print_json(&report)?;
     } else {
@@ -256,6 +269,9 @@ fn print_report(report: &Report) {
     };
     println!("black: {}", spans(&report.black));
     println!("frozen: {}", spans(&report.frozen));
+    for warning in &report.warnings {
+        println!("warning: {warning}");
+    }
     match &report.sources {
         Some(Sources { files, newer: 0, .. }) => {
             println!("fresh: newer than its {files} source files")
@@ -320,60 +336,11 @@ fn program(name: &str) -> Result<PathBuf> {
         .ok_or_else(|| missing(format!("no {name}: {}", doctor::install_hint(name))))
 }
 
-/// `path` as an ffmpeg URL, so that a name starting with `-` or holding a colon stays a file.
-fn url(path: &Path) -> OsString {
-    let mut url = OsString::from("file:");
-    url.push(path);
-    url
-}
-
-/// The first of SIGINT, SIGTERM and SIGHUP kit received, or 0.
-static CAUGHT: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn caught(signal: libc::c_int) {
-    CAUGHT.store(signal, Ordering::SeqCst);
-}
-
-/// SIGINT, SIGTERM and SIGHUP caught while ffmpeg or ffprobe runs. A signal kit ignored at
-/// start (under nohup or `trap '' HUP`, in a background job) stays ignored. Dropping it restores
-/// the previous actions, so a signal outside a run acts as it did before.
-struct Signals(Vec<(libc::c_int, libc::sigaction)>);
-
-impl Signals {
-    fn catch() -> Signals {
-        let mut saved = Vec::new();
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
-            unsafe {
-                let mut old: libc::sigaction = std::mem::zeroed();
-                libc::sigaction(signal, std::ptr::null(), &mut old);
-                if old.sa_sigaction == libc::SIG_IGN {
-                    continue;
-                }
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = caught as extern "C" fn(libc::c_int) as usize;
-                libc::sigaction(signal, &action, &mut old);
-                saved.push((signal, old));
-            }
-        }
-        Signals(saved)
-    }
-}
-
-impl Drop for Signals {
-    fn drop(&mut self) {
-        for (signal, old) in &self.0 {
-            // SAFETY: restores the action sigaction gave back.
-            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
-        }
-    }
-}
-
 /// Runs ffmpeg or ffprobe in its own process group. A Ctrl-C or a kill of kit's group does not
 /// reach that group, so kit catches those signals, kills the group, removes `temp` and exits.
 /// A failure gives the last line the program logged.
 fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
-    let signals = Signals::catch();
+    let signals = process::Signals::catch();
     let name = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .stdin(Stdio::null())
@@ -387,7 +354,7 @@ fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        let signal = CAUGHT.load(Ordering::SeqCst);
+        let signal = process::interrupted();
         if signal != 0 {
             // The group dies before its leader is reaped: until then the leader's pid, which is
             // the group id, cannot pass to an unrelated process.
@@ -399,7 +366,7 @@ fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
     };
     drop(signals);
     // A signal caught after the program's last check would be lost once the actions are back.
-    let signal = CAUGHT.load(Ordering::SeqCst);
+    let signal = process::interrupted();
     if signal != 0 {
         interrupted(temp, signal);
     }
@@ -437,28 +404,20 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
     })
 }
 
-/// Runs ffmpeg with its output in a new temporary file next to `out`, then renames that over
-/// `out`, so a failed encode, or one that wrote nothing, leaves the old file. Returns the size
-/// written.
+/// Runs ffmpeg with its output in a new temporary file, staged as `img::write_file` stages
+/// one, then renames that over `out`, so a failed encode, or one that wrote nothing, leaves the
+/// old file, and the new one keeps its symlink and permissions. Returns the size written.
 fn write_with(ffmpeg: &Path, out: &Path, args: impl FnOnce(&mut Process)) -> Result<u64> {
-    let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
-    let (temp, _) = img::temp_file(dir)?;
+    let staged = img::stage_file(out, |_| Ok(()))?;
     let mut command = Process::new(ffmpeg);
     command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
     args(&mut command);
-    let written = run(command.arg(url(&temp)), Some(&temp)).and_then(|_| {
-        if fs::metadata(&temp)?.len() == 0 {
-            bail!("ffmpeg wrote nothing for {}", out.display());
-        }
-        fs::rename(&temp, out).with_context(|| format!("writing {}", out.display()))
-    });
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
+    run(command.arg(url(staged.temp())), Some(staged.temp()))?;
+    if fs::metadata(staged.temp())?.len() == 0 {
+        bail!("ffmpeg wrote nothing for {}", out.display());
     }
-    written?;
-    Ok(fs::metadata(out)?.len())
+    staged.commit()
 }
 
 /// The first video stream, the length and the first audio stream, from ffprobe. A file that is
@@ -478,7 +437,8 @@ fn media(path: &Path) -> Result<Media> {
         "json",
         "-show_entries",
         "format=duration,start_time:stream=codec_type,codec_name,width,height,pix_fmt,\
-         avg_frame_rate,sample_rate,channels:stream_side_data=rotation:stream_tags=rotate",
+         color_range,avg_frame_rate,sample_rate,channels:stream_side_data=rotation:\
+         stream_tags=rotate",
     ])?;
     let json: Value = serde_json::from_slice(&output.stdout).context("reading ffprobe's report")?;
     let streams = json["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -551,6 +511,7 @@ fn media(path: &Path) -> Result<Media> {
         last,
         codec: text(&video["codec_name"]),
         pix_fmt: text(&video["pix_fmt"]),
+        color_range: video["color_range"].as_str().map(str::to_owned),
         bytes: fs::metadata(path)?.len(),
         audio,
     })
@@ -624,6 +585,9 @@ fn sources(video: &Path, sources: &[PathBuf]) -> Result<Sources> {
             newest = Some(changed);
             found.newest = Some(path);
         }
+    }
+    if found.files == 0 {
+        return Err(usage("--sources names no files, so nothing shows the video is fresh"));
     }
     Ok(found)
 }
