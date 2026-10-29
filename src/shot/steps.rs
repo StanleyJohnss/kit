@@ -1,14 +1,20 @@
 //! `kit shot --steps FILE`: a scenario of opens, waits, scripts, clicks and typing with named
 //! captures, run in one tab per width and color scheme.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use chromiumoxide::Page;
-use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
+use chromiumoxide::cdp::browser_protocol::input::{
+    DispatchKeyEventParams, DispatchKeyEventType, InsertTextParams,
+};
+use chromiumoxide::cdp::browser_protocol::page::{
+    GetNavigationHistoryParams, NavigateToHistoryEntryParams, ReloadParams,
+};
+use chromiumoxide::keys::{KeyDefinition, get_key_definition};
 use chromiumoxide::layout::Point;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -16,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::{HIDE_CARET, Plan, screenshot, write_capture};
 use crate::browser::{Browser, View};
 use crate::output::{FileResult, file_line, print_json, short, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::page::{self, Load, Stop, Watch, evaluate};
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -27,7 +33,8 @@ struct File {
     steps: Vec<Fields>,
 }
 
-/// One step as written: one action, with `text` for `fill` and `on` for `press` and `dispatch`.
+/// One step as written: one action, with `text` for `fill`, `option` for `select` and `on` for
+/// `press` and `dispatch`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Fields {
@@ -36,11 +43,20 @@ struct Fields {
     js: Option<String>,
     click: Option<String>,
     click_text: Option<String>,
+    hover: Option<String>,
     fill: Option<String>,
     text: Option<String>,
     press: Option<String>,
     dispatch: Option<String>,
     on: Option<String>,
+    select: Option<String>,
+    option: Option<String>,
+    check: Option<String>,
+    uncheck: Option<String>,
+    reload: Option<bool>,
+    back: Option<bool>,
+    forward: Option<bool>,
+    viewport: Option<String>,
     scroll: Option<String>,
     shot: Option<String>,
     expect_visible: Option<String>,
@@ -79,14 +95,40 @@ enum Action {
     Visible(String),
     Js(String),
     Click(Target),
+    Hover(Target),
     Fill(Target, String),
     Press(String, Option<Target>),
     Dispatch(String, Target),
+    /// The option whose value or label is the text.
+    Select(Target, String),
+    /// Checks the checkbox or radio with `true`, unchecks it with `false`.
+    Tick(Target, bool),
+    /// Moves by the offset in the history; 0 reloads.
+    Navigate(i64),
+    Viewport(u32, u32),
     /// To the bottom with `true`, to the top with `false`.
     ScrollEnd(bool),
     ScrollTo(Target),
     Shot(String),
     Check(Check),
+}
+
+impl Action {
+    /// Whether the step acts on the page, so that a navigation it starts is its own.
+    fn acts(&self) -> bool {
+        matches!(
+            self,
+            Action::Js(_)
+                | Action::Click(_)
+                | Action::Hover(_)
+                | Action::Fill(..)
+                | Action::Press(..)
+                | Action::Dispatch(..)
+                | Action::Select(..)
+                | Action::Tick(..)
+                | Action::Navigate(_)
+        )
+    }
 }
 
 /// A check: it waits until its condition holds, then prints OK or FAIL with what kit saw.
@@ -150,7 +192,12 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
         let step =
             |action| Step { label: label.clone(), number, shown: shown.clone(), action, timeout };
         match action {
-            Action::Open(_) | Action::Pause(_) | Action::Js(_) | Action::Shot(_)
+            Action::Open(_)
+            | Action::Pause(_)
+            | Action::Js(_)
+            | Action::Shot(_)
+            | Action::Navigate(_)
+            | Action::Viewport(..)
                 if timeout.is_some() =>
             {
                 return Err(fail(format!(
@@ -242,11 +289,20 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         js,
         click,
         click_text,
+        hover,
         fill,
         text,
         press,
         dispatch,
         on,
+        select,
+        option,
+        check,
+        uncheck,
+        reload,
+        back,
+        forward,
+        viewport,
         scroll,
         shot,
         expect_visible,
@@ -270,6 +326,8 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         (expect_count.is_some(), count.is_some(), "expect-count needs count = N"),
         (expect_attr.is_some(), attr.is_some(), "expect-attr needs attr = NAME"),
         (expect_value.is_some(), value.is_some(), "expect-value needs value = TEXT"),
+        (select.is_some(), option.is_some(), "select needs option = TEXT"),
+        (option.is_some(), select.is_some(), "option goes with select"),
         (
             value.is_some(),
             expect_attr.is_some() || expect_value.is_some(),
@@ -310,13 +368,19 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         }
         actions.push(("click-text", quoted(&text), Action::Click(Target::Text(text))));
     }
+    if let Some(css) = hover {
+        actions.push(("hover", quoted(&css), Action::Hover(Target::Css(css))));
+    }
     if let Some(css) = fill {
         let text = text.unwrap_or_default();
         actions.push(("fill", quoted(&css), Action::Fill(Target::Css(css), text)));
     }
     if let Some(key) = press {
-        if chromiumoxide::keys::get_key_definition(&key).is_none() {
-            return Err(format!("press {key:?}: not a key name such as Enter, Tab or ArrowDown"));
+        if combo(&key).is_none() {
+            return Err(format!(
+                "press {key:?}: not a key name such as Enter, Tab or ArrowDown, or a combo such \
+                 as Control+A or Shift+Tab"
+            ));
         }
         let on = on.clone().map(Target::Css);
         actions.push(("press", quoted(&key), Action::Press(key, on)));
@@ -324,6 +388,33 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
     if let Some(event) = dispatch {
         let css = on.ok_or("dispatch needs on, the selector of the element")?;
         actions.push(("dispatch", quoted(&event), Action::Dispatch(event, Target::Css(css))));
+    }
+    if let (Some(css), Some(text)) = (select, option) {
+        let shown = format!("{} option {text:?}", quoted(&css));
+        actions.push(("select", shown, Action::Select(Target::Css(css), text)));
+    }
+    for (key, css, state) in [("check", check, true), ("uncheck", uncheck, false)] {
+        if let Some(css) = css {
+            actions.push((key, quoted(&css), Action::Tick(Target::Css(css), state)));
+        }
+    }
+    for (key, given, offset) in [("reload", reload, 0), ("back", back, -1), ("forward", forward, 1)]
+    {
+        match given {
+            Some(true) => actions.push((key, String::new(), Action::Navigate(offset))),
+            Some(false) => return Err(format!("{key} takes true")),
+            None => {}
+        }
+    }
+    if let Some(size) = viewport {
+        let parsed = size.split_once('x').and_then(|(width, height)| {
+            let (width, height) = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+            crate::browser::check_sizes(&[width], height).is_ok().then_some((width, height))
+        });
+        let Some((width, height)) = parsed else {
+            return Err(format!("viewport {size:?}: not WIDTHxHEIGHT in pixels from 1 to 10000"));
+        };
+        actions.push(("viewport", quoted(&size), Action::Viewport(width, height)));
     }
     if let Some(place) = scroll {
         let action = match place.as_str() {
@@ -376,8 +467,9 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
     }
     match actions.len() {
         1 => Ok(actions.pop().unwrap()),
-        0 => Err("no action: use open, wait, js, click, click-text, fill, press, dispatch, \
-                  scroll, shot or an expect- check"
+        0 => Err("no action: use open, wait, js, click, click-text, hover, fill, press, \
+                  dispatch, select, check, uncheck, reload, back, forward, viewport, scroll, \
+                  shot or an expect- check"
             .into()),
         _ => {
             let keys: Vec<&str> = actions.iter().map(|(key, ..)| *key).collect();
@@ -460,7 +552,8 @@ pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> R
 struct Run<'a> {
     plan: &'a Plan,
     steps: &'a Steps,
-    view: View,
+    /// The view as a `viewport` step last set it.
+    view: Cell<View>,
     /// The view in messages: `390px` or `390px dark`.
     name: String,
     dir: &'a Path,
@@ -492,6 +585,7 @@ pub async fn run(
             suffix.push_str(if view.dark { "-dark" } else { "-light" });
         }
         let name = format!("{}px{}", view.width, if view.dark { " dark" } else { "" });
+        let view = Cell::new(view);
         let run = Run { plan, steps, view, name: name.clone(), dir, suffix, out: &out };
         let errors = run_view(browser, &run).await;
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
@@ -515,7 +609,9 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
     let failures = RefCell::new(Vec::new());
     let notes = RefCell::new(Vec::new());
     let setup = &run.plan.load.setup;
-    let result = page::retry(browser, run.view, setup, deadline, async |tab| {
+    let view = run.view.get();
+    let result = page::retry(browser, view, setup, deadline, async |tab| {
+        run.view.set(view);
         forget(run.out, start);
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
@@ -528,7 +624,7 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
                 setup: setup.clone(),
             };
             let first = run.out.borrow().len();
-            let work = async |page: &Page| run.stage(page, stage).await;
+            let work = async |page: &Page, watch: &Watch| run.stage(page, watch, stage).await;
             match page::open(tab, &load, Instant::now() + timeout, &work).await {
                 Ok(visit) => {
                     notes.borrow_mut().extend(visit.warnings.into_iter().chain(visit.errors));
@@ -541,7 +637,9 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
                 Err(Stop::Reloaded(cause)) => {
                     forget(run.out, first);
                     let cause = cause.unwrap_or_else(|| {
-                        anyhow!("a step left the page, or the dev server reloaded it")
+                        anyhow!(
+                            "the page navigated with no step acting, as a dev server reload does"
+                        )
                     });
                     return Err(Stop::Reloaded(Some(cause.context(stage.label.clone()))));
                 }
@@ -585,27 +683,105 @@ impl Run<'_> {
         self.out.borrow_mut().push(Entry::Line(line));
     }
 
-    /// Runs `on-open` and the stage's steps. A failed step is the value, so that the page's
-    /// warnings still reach the output.
-    async fn stage(&self, page: &Page, stage: &Stage) -> Result<Result<()>, Stop> {
-        if let Some(script) = &self.steps.on_open {
-            match self.js(page, script).await {
-                Err(Stop::Failed(error)) => {
-                    return Ok(Err(error.context(format!("on-open after {}", stage.label))));
-                }
-                result => drop(result?),
-            }
+    /// Runs `on-open` and the stage's steps, following the navigations the steps start. A
+    /// failed step is the value, so that the page's warnings still reach the output.
+    async fn stage(&self, page: &Page, watch: &Watch, stage: &Stage) -> Result<Result<()>, Stop> {
+        if let Err(error) = self.on_open(page, &stage.label).await? {
+            return Ok(Err(error));
         }
+        let mut acted: Option<Acted> = None;
         for step in &stage.steps {
-            match self.act(page, step).await {
+            if let Err(error) = self.follow(page, watch, acted.as_ref()).await? {
+                return Ok(Err(error));
+            }
+            let start = Instant::now();
+            let mut result = self.act(page, watch, step).await;
+            if let Err(Stop::Reloaded(None)) = result {
+                // The step's document went away: a navigation of this step, when it started
+                // while the step acted, or of the last one that acted. A step that the last
+                // one's navigation cut short runs again on the new page; a script or a history
+                // move that navigated itself does not.
+                let now = Acted { start, end: Instant::now(), step };
+                // The new document's events may come after the error.
+                let until = Instant::now() + Duration::from_secs(1);
+                while watch.pending().is_none() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let own = step.action.acts() && watch.pending().is_some_and(|at| at >= start);
+                let owner = if own { Some(&now) } else { acted.as_ref() };
+                result = match self.follow(page, watch, owner).await? {
+                    Err(error) => return Ok(Err(error)),
+                    Ok(false) => Err(Stop::Reloaded(None)),
+                    Ok(true)
+                        if own && matches!(step.action, Action::Js(_) | Action::Navigate(_)) =>
+                    {
+                        Ok(())
+                    }
+                    Ok(true) => self.act(page, watch, step).await,
+                };
+            }
+            match result {
                 Err(Stop::Failed(error)) => return Ok(Err(error.context(step.label.clone()))),
                 result => result?,
             }
+            if !step.action.acts() {
+                continue;
+            }
+            acted = Some(Acted { start, end: Instant::now(), step });
+            // A link or a form starts its navigation at once, so the next step waits for its page.
+            let until = Instant::now() + Duration::from_millis(50);
+            while watch.pending().is_none() && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // A move within the document brings no page to wait for, and on-open runs now.
+            if matches!(step.action, Action::Navigate(_)) {
+                let result = match self.follow(page, watch, acted.as_ref()).await? {
+                    Ok(false) => self.on_open(page, &step.label).await?,
+                    result => result.map(drop),
+                };
+                if let Err(error) = result {
+                    return Ok(Err(error));
+                }
+            }
+        }
+        if let Err(error) = self.follow(page, watch, acted.as_ref()).await? {
+            return Ok(Err(error));
         }
         Ok(Ok(()))
     }
 
-    async fn act(&self, page: &Page, step: &Step) -> Result<(), Stop> {
+    /// Runs `on-open` after the open or the step `after`; its failure is the value.
+    async fn on_open(&self, page: &Page, after: &str) -> Result<Result<()>, Stop> {
+        let Some(script) = &self.steps.on_open else { return Ok(Ok(())) };
+        match self.js(page, script).await {
+            Err(Stop::Failed(error)) => Ok(Err(error.context(format!("on-open after {after}")))),
+            result => result.map(|_| Ok(())),
+        }
+    }
+
+    /// Follows a navigation that started since the last step. One that started while a step
+    /// acted, or in the 5 seconds after, is the step's: kit waits until its page is ready as
+    /// after an open and runs `on-open`. Any other is a reload. Returns whether a page came.
+    async fn follow(
+        &self,
+        page: &Page,
+        watch: &Watch,
+        acted: Option<&Acted<'_>>,
+    ) -> Result<Result<bool>, Stop> {
+        let Some(started) = watch.pending() else { return Ok(Ok(false)) };
+        let owner = acted
+            .filter(|acted| started >= acted.start && started <= acted.end + NAVIGATION_WINDOW);
+        let Some(acted) = owner else { return Err(Stop::Reloaded(None)) };
+        match watch.follow(page, Instant::now() + self.plan.load.timeout).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(Ok(false)),
+            Err(Stop::Failed(error)) => return Ok(Err(error.context(acted.step.label.clone()))),
+            Err(stop) => return Err(stop),
+        }
+        Ok(self.on_open(page, &acted.step.label).await?.map(|()| true))
+    }
+
+    async fn act(&self, page: &Page, watch: &Watch, step: &Step) -> Result<(), Stop> {
         let default = if matches!(step.action, Action::Check(_)) {
             CHECK_TIMEOUT
         } else {
@@ -625,6 +801,10 @@ impl Run<'_> {
                 let [x, y]: [f64; 2] = find(page, target, CLICK, deadline).await?;
                 page.click(Point::new(x, y)).await?;
             }
+            Action::Hover(target) => {
+                let [x, y]: [f64; 2] = find(page, target, CLICK, deadline).await?;
+                page.move_mouse(Point::new(x, y)).await?;
+            }
             Action::Fill(target, text) => {
                 let empty = if text.is_empty() { "document.execCommand('delete');" } else { "" };
                 let _: bool =
@@ -638,7 +818,7 @@ impl Run<'_> {
                     let script = "if (!shown(element)) return null; element.focus(); return true;";
                     let _: bool = find(page, target, script, deadline).await?;
                 }
-                page.find_element(":root").await?.press_key(key).await?;
+                press(page, key).await?;
             }
             Action::Dispatch(event, target) => {
                 let event = serde_json::to_string(event).unwrap_or_default();
@@ -646,6 +826,21 @@ impl Run<'_> {
                     "element.dispatchEvent(new Event({event}, {{ bubbles: true, cancelable: true }})); return true;"
                 );
                 let _: bool = find(page, target, &script, deadline).await?;
+            }
+            Action::Select(target, option) => {
+                let option = serde_json::to_string(option).unwrap_or_default();
+                let script = format!("const option = {option};\n{SELECT_OPTION}");
+                let error: String = find(page, target, &script, deadline).await?;
+                if !error.is_empty() {
+                    return Err(Stop::Failed(anyhow!(error)));
+                }
+            }
+            Action::Tick(target, checked) => tick(page, target, *checked, deadline).await?,
+            Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
+            Action::Viewport(width, height) => {
+                let view = View { width: *width, height: *height, ..self.view.get() };
+                crate::browser::resize(page, view).await?;
+                self.view.set(view);
             }
             Action::ScrollEnd(bottom) => {
                 let _: bool = evaluate(page, SCROLL.replace("BOTTOM", &bottom.to_string())).await?;
@@ -671,10 +866,10 @@ impl Run<'_> {
     /// Runs a script as the body of an async function of `kit`: the scheme, width and height.
     /// Returns what the function returned as JSON, unless it returned undefined.
     async fn js(&self, page: &Page, body: &str) -> Result<Option<String>, Stop> {
-        let scheme = if self.view.dark { "dark" } else { "light" };
-        let kit = serde_json::json!({
-            "scheme": scheme, "width": self.view.width, "height": self.view.height,
-        });
+        let view = self.view.get();
+        let scheme = if view.dark { "dark" } else { "light" };
+        let kit =
+            serde_json::json!({ "scheme": scheme, "width": view.width, "height": view.height });
         let script = format!(
             "(async (kit) => {{\n{body}\n}})({kit}).then((value) => {{
   if (value === undefined) return null;
@@ -688,7 +883,7 @@ impl Run<'_> {
     async fn shot(&self, page: &Page, name: &str) -> Result<(), Stop> {
         let _: bool = evaluate(page, HIDE_CARET.into()).await?;
         // --steps excludes --all, so there is one capture.
-        let shots = screenshot(page, self.plan, self.view).await?;
+        let shots = screenshot(page, self.plan, self.view.get()).await?;
         let overflow: i64 = evaluate(
             page,
             "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
@@ -707,6 +902,145 @@ impl Run<'_> {
     }
 }
 
+/// The step that last acted on the page, and when it began and ended.
+struct Acted<'a> {
+    start: Instant,
+    end: Instant,
+    step: &'a Step,
+}
+
+/// How long after a step acted a navigation that starts is still the step's: a form that
+/// waits for its API before it moves on navigates later than the click.
+const NAVIGATION_WINDOW: Duration = Duration::from_secs(5);
+
+/// A key such as `Enter`, or a combo such as `Control+A` or `Shift+Tab`: the modifiers'
+/// names with their bits, and the key.
+fn combo(text: &str) -> Option<(Vec<(&'static str, i64)>, &'static KeyDefinition)> {
+    let (modifiers, key) = match text.strip_suffix("++") {
+        Some(modifiers) => (modifiers, "+"),
+        None => match text.rsplit_once('+') {
+            Some((modifiers, key)) if !key.is_empty() => (modifiers, key),
+            _ => ("", text),
+        },
+    };
+    let modifiers = (!modifiers.is_empty()).then(|| modifiers.split('+')).into_iter().flatten();
+    let modifiers = modifiers
+        .map(|name| {
+            let bit = match name {
+                "Alt" => 1,
+                "Control" => 2,
+                "Meta" => 4,
+                "Shift" => 8,
+                _ => return None,
+            };
+            Some((get_key_definition(name)?.key, bit))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((modifiers, get_key_definition(key)?))
+}
+
+/// Presses a key or a combo in the focused element: the modifiers go down in order, the key
+/// goes down and up, and the modifiers come up in reverse. A key held with Control, Alt or Meta
+/// types no text.
+async fn press(page: &Page, text: &str) -> Result<(), Stop> {
+    let (modifiers, key) = combo(text).ok_or_else(|| anyhow!("{text}: not a key"))?;
+    let event = |kind, key: &KeyDefinition, bits: i64, text: Option<&str>| {
+        let mut event = DispatchKeyEventParams::builder()
+            .r#type(kind)
+            .key(key.key)
+            .code(key.code)
+            .windows_virtual_key_code(key.key_code)
+            .native_virtual_key_code(key.key_code)
+            .modifiers(bits);
+        if let Some(text) = text {
+            event = event.text(text);
+        }
+        event.build().map_err(|error| Stop::Failed(anyhow!(error)))
+    };
+    let mut bits = 0;
+    for (name, bit) in &modifiers {
+        bits |= bit;
+        let key = get_key_definition(name).expect("combo checked the name");
+        page.execute(event(DispatchKeyEventType::RawKeyDown, key, bits, None)?).await?;
+    }
+    let typed = key.text.or((key.key.chars().count() == 1).then_some(key.key));
+    let typed = typed.filter(|_| bits & !8 == 0);
+    let down = if typed.is_some() {
+        DispatchKeyEventType::KeyDown
+    } else {
+        DispatchKeyEventType::RawKeyDown
+    };
+    page.execute(event(down, key, bits, typed)?).await?;
+    page.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
+    for (name, bit) in modifiers.iter().rev() {
+        bits &= !bit;
+        let key = get_key_definition(name).expect("combo checked the name");
+        page.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
+    }
+    Ok(())
+}
+
+/// What `check` and `uncheck` see of a checkbox or radio: its state, where to click to change
+/// it, or why it is not one.
+#[derive(Deserialize)]
+struct Checkable {
+    #[serde(default)]
+    checked: bool,
+    point: Option<[f64; 2]>,
+    error: Option<String>,
+}
+
+/// Checks or unchecks a checkbox or radio, with a click only when its state differs, and fails
+/// when the click did not change it.
+async fn tick(page: &Page, target: &Target, checked: bool, deadline: Instant) -> Result<(), Stop> {
+    let script = CHECKABLE.replace("WANT", &checked.to_string());
+    let seen: Checkable = find(page, target, &script, deadline).await?;
+    if let Some(error) = seen.error {
+        return Err(Stop::Failed(anyhow!(error)));
+    }
+    let Some([x, y]) = seen.point else { return Ok(()) };
+    page.click(Point::new(x, y)).await?;
+    let after: Checkable = find(page, target, &CHECKABLE.replace("WANT", "null"), deadline).await?;
+    if after.checked != checked {
+        let state = if after.checked { "checked" } else { "unchecked" };
+        return Err(Stop::Failed(anyhow!("the click left it {state}")));
+    }
+    Ok(())
+}
+
+/// Reloads the page or moves in its history, and waits until the navigation starts, or for a
+/// move within the document, until the page shows the entry's URL.
+async fn navigate(page: &Page, watch: &Watch, offset: i64, deadline: Instant) -> Result<(), Stop> {
+    let target = if offset == 0 {
+        page.execute(ReloadParams::default()).await?;
+        None
+    } else {
+        let history = page.execute(GetNavigationHistoryParams::default()).await?.result;
+        let index = usize::try_from(history.current_index + offset).ok();
+        let Some(entry) = index.and_then(|index| history.entries.get(index)) else {
+            let way = if offset < 0 { "back" } else { "forward" };
+            return Err(Stop::Failed(anyhow!("there is no page to go {way} to")));
+        };
+        page.execute(NavigateToHistoryEntryParams::new(entry.id)).await?;
+        Some(entry.url.clone())
+    };
+    loop {
+        if watch.pending().is_some() {
+            return Ok(());
+        }
+        if let Some(url) = &target {
+            let shown: String = evaluate(page, "location.href".into()).await?;
+            if shown == *url {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(Stop::Failed(anyhow!("the page did not navigate")));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Runs `action` on the target's element, retrying every 100 ms until it returns a value or
 /// the deadline passes.
 async fn find<T: DeserializeOwned>(
@@ -719,19 +1053,24 @@ async fn find<T: DeserializeOwned>(
         Target::Css(css) => (serde_json::json!({ "css": css }), css.clone()),
         Target::Text(text) => (serde_json::json!({ "text": text }), format!("the text {text:?}")),
     };
-    // Whether the element exists, and the action's value: null while the element is hidden.
+    // Whether the element exists, and the action's value: null while the element is hidden, or
+    // while `why` says what else it waits for.
     let script = format!(
-        "(() => {{\n  const target = {json};\n{FIND}\n  if (!element) return [false, null];\n  \
-         return [true, (() => {{\n  {action}\n}})()];\n}})()"
+        "(() => {{\n  const target = {json};\n{FIND}\n  if (!element) return [false, null, null];\n  \
+         let why = null;\n{POINT}\n  const value = (() => {{\n  {action}\n}})();\n  return [true, value, why];\n}})()"
     );
+    let mut waits = None;
     loop {
-        let (exists, value) = evaluate::<(bool, Option<T>)>(page, script.clone()).await?;
+        let (exists, value, why) =
+            evaluate::<(bool, Option<T>, Option<String>)>(page, script.clone()).await?;
+        waits = why.or(waits);
         if let Some(value) = value {
             return Ok(value);
         }
         if Instant::now() >= deadline {
             let error = if exists {
-                anyhow!("{shown} is there but stayed hidden")
+                let why = waits.unwrap_or_else(|| "stayed hidden".into());
+                anyhow!("{shown} is there but {why}")
             } else {
                 anyhow!("no element with {shown} showed up")
             };
@@ -895,10 +1234,84 @@ const FIND: &str = "  const shown = (node) => {
   }";
 
 /// The middle of a visible element, scrolled to the middle of the viewport, for a mouse click.
+/// Waits, as Playwright does, while another element covers that point or it is off the screen.
 const CLICK: &str = "if (!shown(element)) return null;
-  element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-  const box = element.getBoundingClientRect();
-  return [box.x + box.width / 2, box.y + box.height / 2];";
+  return point();";
+
+/// `point()`: where a click on `element` lands in the pixels of the visual viewport, which
+/// input events take and a zoomed-out mobile page moves, or null with `why`.
+const POINT: &str = "  const point = () => {
+    element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const box = element.getBoundingClientRect();
+    const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+    const view = visualViewport;
+    const [left, top] = [x - view.offsetLeft, y - view.offsetTop];
+    const root = element.getRootNode();
+    const inside = left >= 0 && top >= 0 && left < view.width && top < view.height;
+    const hit = inside && (root.elementFromPoint ? root : document).elementFromPoint(x, y);
+    if (!hit) {
+      why = 'stayed outside the viewport';
+      return null;
+    }
+    if (!element.contains(hit)) {
+      const classes = [...hit.classList].slice(0, 2).map((name) => '.' + name).join('');
+      const text = (hit.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+      why = `stayed covered by ${hit.tagName.toLowerCase()}${classes}${text ? ` \"${text}\"` : ''}`;
+      return null;
+    }
+    return [left * view.scale, top * view.scale];
+  };";
+
+/// Picks the option whose value or label is `option` in a visible select, as Playwright's
+/// selectOption does: it waits while the select is disabled or the option is missing or
+/// disabled, and the select gets input and change events. The value is an error or empty.
+const SELECT_OPTION: &str = "if (!shown(element)) return null;
+  if (!(element instanceof HTMLSelectElement)) return `${element.tagName.toLowerCase()} is not a select`;
+  if (element.matches(':disabled')) {
+    why = 'stayed disabled';
+    return null;
+  }
+  const flat = (text) => text.replace(/\\s+/g, ' ').trim();
+  const options = [...element.options];
+  const chosen =
+    options.find((item) => item.value === option) ??
+    options.find((item) => flat(item.label) === flat(option));
+  if (!chosen) {
+    const labels = options.slice(0, 10).map((item) => JSON.stringify(flat(item.label)));
+    why = `has no option ${JSON.stringify(option)}: the options are ${labels.join(', ')}`;
+    return null;
+  }
+  if (chosen.matches(':disabled')) {
+    why = `has the option ${JSON.stringify(option)} disabled`;
+    return null;
+  }
+  for (const item of options) item.selected = item === chosen;
+  element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  element.dispatchEvent(new Event('change', { bubbles: true }));
+  return '';";
+
+/// A checkbox or radio, an input or an element with its role, or a label of such an input: its
+/// state and, when WANT differs from it, the middle of the element, scrolled into view, to
+/// click once the control is enabled. WANT null only reads.
+const CHECKABLE: &str = "const want = WANT;
+  if (want !== null && !shown(element)) return null;
+  const control = element instanceof HTMLLabelElement && element.control ? element.control : element;
+  const input = control instanceof HTMLInputElement && ['checkbox', 'radio'].includes(control.type);
+  const role = control.getAttribute('role');
+  if (!input && !['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio'].includes(role)) {
+    return { error: `${control.tagName.toLowerCase()} is not a checkbox or radio` };
+  }
+  const checked = input ? control.checked : control.getAttribute('aria-checked') === 'true';
+  if (want === null || checked === want) return { checked };
+  if (!want && (control.type === 'radio' || role === 'radio' || role === 'menuitemradio')) {
+    return { error: 'a radio unchecks only when another one of its group is checked' };
+  }
+  if (control.matches(':disabled, [aria-disabled=\\'true\\']')) {
+    why = 'stayed disabled';
+    return null;
+  }
+  const at = point();
+  return at && { checked, point: at };";
 
 /// Focuses a visible field and selects its text, which the typed text then replaces.
 const SELECT: &str = "if (!shown(element)) return null;

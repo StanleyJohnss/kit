@@ -243,7 +243,13 @@ pub enum Stop {
 impl From<anyhow::Error> for Stop {
     fn from(error: anyhow::Error) -> Stop {
         let text = format!("{error:#}");
-        let reloaded = ["context was destroyed", "Cannot find context", "frame was detached"];
+        // A script that awaits while the page navigates ends with "Inspected target navigated".
+        let reloaded = [
+            "context was destroyed",
+            "Cannot find context",
+            "frame was detached",
+            "Inspected target navigated",
+        ];
         if reloaded.iter().any(|sign| text.contains(sign)) {
             Stop::Reloaded(None)
         } else {
@@ -268,6 +274,7 @@ pub async fn visit<T>(
     work: impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<Visit<T>> {
     let deadline = Instant::now() + load.timeout;
+    let work = async |page: &Page, _: &Watch| work(page).await;
     retry(browser, view, &load.setup, deadline, async |tab| open(tab, load, deadline, &work).await)
         .await
 }
@@ -324,11 +331,11 @@ impl Drop for Listeners {
     }
 }
 
-/// The main frame's document requests and the network errors of requests that failed, kept
-/// apart because the two events reach their listeners in any order.
+/// The main frame's document requests, in the order they started, and the network errors of
+/// requests that failed, kept apart because the two events reach their listeners in any order.
 #[derive(Default)]
 struct Navigations {
-    requests: HashSet<String>,
+    requests: Vec<(String, Instant)>,
     failed: Vec<(String, String)>,
 }
 
@@ -336,8 +343,12 @@ impl Navigations {
     /// The error of the main frame's last document request that failed, such as
     /// `net::ERR_EMPTY_RESPONSE`.
     fn error(&self) -> Option<String> {
-        let failed = self.failed.iter().rev().find(|(id, _)| self.requests.contains(id));
+        let failed = self.failed.iter().rev().find(|(id, _)| self.requested(id));
         failed.map(|(_, error)| error.clone())
+    }
+
+    fn requested(&self, id: &str) -> bool {
+        self.requests.iter().any(|(request, _)| request == id)
     }
 }
 
@@ -355,7 +366,11 @@ async fn navigation_failures(
             if event.r#type == Some(ResourceType::Document)
                 && event.frame_id.as_ref() == Some(&frame)
             {
-                sink.lock().unwrap().requests.insert(event.request_id.inner().clone());
+                // A redirect keeps the request's id.
+                let mut sink = sink.lock().unwrap();
+                if !sink.requested(event.request_id.inner()) {
+                    sink.requests.push((event.request_id.inner().clone(), Instant::now()));
+                }
             }
         }
     }));
@@ -373,18 +388,18 @@ async fn navigation_failures(
 }
 
 /// Opens `load.url` in `tab`, waits until it is ready and runs `work` on it. A document other
-/// than the one that went idle at the end is a reload.
+/// than the one that went idle at the end, or the one `work` followed to, is a reload.
 pub async fn open<T>(
     tab: &Tab,
     load: &Load,
     deadline: Instant,
-    work: &impl AsyncFn(&Page) -> Result<T, Stop>,
+    work: &impl AsyncFn(&Page, &Watch) -> Result<T, Stop>,
 ) -> Result<Visit<T>, Stop> {
     let page = &tab.page;
     let frame = page.mainframe().await?.context("the page has no main frame")?;
     let loads = Arc::new(Mutex::new(Loads::default()));
     let mut listeners = Listeners::default();
-    let failures = navigation_failures(page, frame.clone(), &mut listeners).await?;
+    let navigations = navigation_failures(page, frame.clone(), &mut listeners).await?;
     let mut lifecycle = page.event_listener::<EventLifecycleEvent>().await?;
     let sink = loads.clone();
     listeners.0.push(tokio::spawn(async move {
@@ -408,8 +423,6 @@ pub async fn open<T>(
     let shown = page.execute(GetFrameTreeParams::default()).await?.result.frame_tree.frame;
     let shown_url = format!("{}{}", shown.url, shown.url_fragment.as_deref().unwrap_or_default());
     let same_document = same_document(&shown_url, &load.url);
-    let not_loaded =
-        || Stop::Failed(anyhow!("{} did not load in {}s", load.bare_url(), load.timeout.as_secs()));
     if same_document {
         // chromiumoxide's goto, and any Page.navigate sent through it, waits for a load that a
         // fragment never brings, so the page moves itself, and the hashchange handlers run.
@@ -433,31 +446,23 @@ pub async fn open<T>(
             Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.bare_url()))?,
         };
     }
-    let mut warnings = Vec::new();
-    // Like Playwright's networkidle: no requests for 500 ms in the document now shown.
-    let document = loop {
-        if same_document {
-            break Some(shown.loader_id.inner().clone());
-        }
-        let state = {
-            let loads = loads.lock().unwrap();
-            (
-                loads.current.clone(),
-                loads.current.as_ref().is_some_and(|current| loads.idle.contains(current)),
-            )
-        };
-        match state {
-            (current, true) => break current,
-            (None, false) if Instant::now() >= deadline => return Err(not_loaded()),
-            (current, false) if Instant::now() >= deadline => {
-                warnings
-                    .push(format!("the network was still busy after {}s", load.timeout.as_secs()));
-                break current;
-            }
-            _ => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
+    let watch = Watch {
+        load: load.clone(),
+        loads,
+        navigations,
+        document: Mutex::new((None, 0)),
+        warnings: Mutex::new(Vec::new()),
     };
-    let value = ready(page, load, deadline, &failures, &mut warnings, work).await;
+    let document = if same_document {
+        Some(shown.loader_id.inner().clone())
+    } else {
+        watch.idle(None, deadline, &load.bare_url()).await?
+    };
+    *watch.document.lock().unwrap() = (document, watch.navigations.lock().unwrap().requests.len());
+    let value = match watch.ready(page, deadline, &load.bare_url()).await {
+        Ok(()) => work(page, &watch).await,
+        Err(stop) => Err(stop),
+    };
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
     let tree = match page.execute(GetFrameTreeParams::default()).await {
@@ -465,6 +470,7 @@ pub async fn open<T>(
         // A step that failed says more than this.
         Err(error) => return Err(value.err().unwrap_or_else(|| error.into())),
     };
+    let document = watch.document.lock().unwrap().0.clone();
     if document.as_ref() != Some(tree.frame.loader_id.inner()) {
         return Err(Stop::Reloaded(match value {
             Err(Stop::Failed(error)) => Some(error),
@@ -475,7 +481,106 @@ pub async fn open<T>(
     // The listeners take the errors already sent before the list is read.
     tokio::task::yield_now().await;
     let errors = errors.lock().unwrap().clone();
-    Ok(Visit { value, warnings, errors })
+    Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
+}
+
+/// The main frame's documents while a visit's work runs, so that a step that navigates can wait
+/// for the next document as `open` waits for the first.
+pub struct Watch {
+    load: Load,
+    loads: Arc<Mutex<Loads>>,
+    navigations: Arc<Mutex<Navigations>>,
+    /// The document the work runs on, and how many document requests had started by then.
+    document: Mutex<(Option<String>, usize)>,
+    warnings: Mutex<Vec<String>>,
+}
+
+impl Watch {
+    /// When the first navigation the work has not followed yet started: a document request of
+    /// the main frame, or now for a new document that came without one.
+    pub fn pending(&self) -> Option<Instant> {
+        let (document, seen) = self.document.lock().unwrap().clone();
+        let requested = self.navigations.lock().unwrap().requests.get(seen).map(|(_, at)| *at);
+        let current = self.loads.lock().unwrap().current.clone();
+        let replaced = current.is_some() && current != document;
+        requested.or(replaced.then(Instant::now))
+    }
+
+    /// Waits until the document of the pending navigation is ready as after `open`: network
+    /// idle, the element to wait for, fonts and the pause. Returns false when no navigation is
+    /// pending, or when its requests all ended without a document, as a `mailto:` link, a
+    /// download or an answer with no content do.
+    pub async fn follow(&self, page: &Page, deadline: Instant) -> Result<bool, Stop> {
+        if self.pending().is_none() {
+            return Ok(false);
+        }
+        let (document, seen) = self.document.lock().unwrap().clone();
+        let Some(document) = self.idle(Some((document, seen)), deadline, "the new page").await?
+        else {
+            return Ok(false);
+        };
+        let requests = self.navigations.lock().unwrap().requests.len();
+        *self.document.lock().unwrap() = (Some(document), requests);
+        self.ready(page, deadline, "the new page").await?;
+        Ok(true)
+    }
+
+    async fn ready(&self, page: &Page, deadline: Instant, name: &str) -> Result<(), Stop> {
+        let (load, navigations) = (&self.load, &*self.navigations);
+        ready(page, load, deadline, navigations, &self.warnings, name).await
+    }
+
+    /// Waits for network idle in the document now shown: like Playwright's networkidle, no
+    /// requests for 500 ms. After `from`, the document and the count of requests the work runs
+    /// on, the document must be another one, and none comes when all the requests since failed.
+    async fn idle(
+        &self,
+        from: Option<(Option<String>, usize)>,
+        deadline: Instant,
+        name: &str,
+    ) -> Result<Option<String>, Stop> {
+        loop {
+            let (current, idle) = {
+                let loads = self.loads.lock().unwrap();
+                let current = loads.current.clone();
+                let idle = current.as_ref().is_some_and(|current| loads.idle.contains(current));
+                (current, idle)
+            };
+            let new = match &from {
+                Some((document, _)) if current != *document => true,
+                Some((_, seen)) => {
+                    let (count, ended) = {
+                        let navigations = self.navigations.lock().unwrap();
+                        let requests = navigations.requests.get(*seen..).unwrap_or_default();
+                        let failed =
+                            |id: &String| navigations.failed.iter().any(|(it, _)| it == id);
+                        (requests.len(), requests.iter().all(|(id, _)| failed(id)))
+                    };
+                    if count > 0 && ended {
+                        self.document.lock().unwrap().1 = seen + count;
+                        return Ok(None);
+                    }
+                    false
+                }
+                None => true,
+            };
+            let late = Instant::now() >= deadline;
+            match (current, new, idle, late) {
+                (current, true, true, _) => return Ok(current),
+                (Some(current), true, false, true) => {
+                    let seconds = self.load.timeout.as_secs();
+                    let warning = format!("the network was still busy after {seconds}s");
+                    self.warnings.lock().unwrap().push(warning);
+                    return Ok(Some(current));
+                }
+                (.., true) => {
+                    let seconds = self.load.timeout.as_secs();
+                    return Err(Stop::Failed(anyhow!("{name} did not load in {seconds}s")));
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
 }
 
 /// Sets the cookies of the setup for the origin of an http or https `load.url`, for the whole
@@ -520,23 +625,23 @@ fn same_document(shown: &str, url: &str) -> bool {
     shown == url
 }
 
-/// The steps once the network is idle: Chromium's error page, the element to wait for, fonts,
-/// the pause and the work.
-async fn ready<T>(
+/// The steps once the network is idle: Chromium's error page, the element to wait for, fonts
+/// and the pause. `name` is the page in messages.
+async fn ready(
     page: &Page,
     load: &Load,
     deadline: Instant,
     failures: &Mutex<Navigations>,
-    warnings: &mut Vec<String>,
-    work: &impl AsyncFn(&Page) -> Result<T, Stop>,
-) -> Result<T, Stop> {
+    warnings: &Mutex<Vec<String>>,
+    name: &str,
+) -> Result<(), Stop> {
     // A navigation that fails after chromiumoxide stopped waiting shows Chromium's error page,
     // which is empty in the headless shell, so the error comes from the Network events.
     let location: String = evaluate(page, "location.href".into()).await?;
     if location.starts_with("chrome-error:") {
         let error = failures.lock().unwrap().error();
         let error = error.map(|error| format!(": {error}")).unwrap_or_default();
-        return Err(Stop::Failed(anyhow!("{} did not load{error}", load.bare_url())));
+        return Err(Stop::Failed(anyhow!("{name} did not load{error}")));
     }
     if let Some(selector) = &load.wait_for {
         // A page that never goes idle has used the timeout up; the element still gets 5 s.
@@ -550,10 +655,10 @@ async fn ready<T>(
         Ok(loaded) => {
             let _: bool = loaded?;
         }
-        Err(_) => warnings.push("fonts were still loading".into()),
+        Err(_) => warnings.lock().unwrap().push("fonts were still loading".into()),
     }
     tokio::time::sleep(load.settle).await;
-    work(page).await
+    Ok(())
 }
 
 /// Waits until an element that matches `selector` is visible, as Playwright's `visible` state:
