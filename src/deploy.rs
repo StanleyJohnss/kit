@@ -1088,15 +1088,17 @@ impl Remote<'_> {
             .append(true)
             .open(log)
             .with_context(|| format!("writing {}", log.display()))?;
+        let text = std::fs::read_to_string(log).unwrap_or_default();
         if action == "status" {
             let polled = format!("{HEADER}status {} ", args.first().unwrap_or(&""));
-            let text = std::fs::read_to_string(log).unwrap_or_default();
             if text.lines().last().is_some_and(|line| line.starts_with(&polled)) {
                 return Ok(Some(file));
             }
         }
+        // The host's output may stop within a line; the header starts a line of its own.
+        let start = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
         let args = args.join(" ").replace(['\n', '\r'], " ");
-        writeln!(file, "{HEADER}{action} {args}")?;
+        writeln!(file, "{start}{HEADER}{action} {args}")?;
         Ok(Some(file))
     }
 
@@ -1315,16 +1317,21 @@ impl Remote<'_> {
     }
 
     /// `: LINE`, the last line of the latest step whose header is `header`, or of the latest
-    /// step. The host's output of a transaction marks each `after` with a header of its own.
+    /// step. The host's output of a transaction marks each `after` with a header of its own,
+    /// and reaches the log in pieces between the headers of kit's calls, which it reads past.
     fn last_line_in(&self, header: Option<&str>) -> String {
         let Some(file) = self.log.and_then(|log| File::open(log).ok()) else {
             return String::new();
         };
+        let after = format!("{HEADER}after ");
         let mut last = None;
         let mut inside = header.is_none();
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             if line.starts_with(HEADER) {
-                inside = header.is_none_or(|header| line == header);
+                match header {
+                    Some(header) if line != header && !line.starts_with(&after) => continue,
+                    _ => inside = header.is_none_or(|header| line == header),
+                }
                 if inside {
                     last = None;
                 }
