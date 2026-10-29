@@ -645,9 +645,10 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   other than 1, the filter is `scale=W:H:flags=lanczos:out_range=tv` and also brings the video
   back to the film's size. There is no glob in `-i`, no `-vsync` and no `drawtext`;
 - the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
-  succeeds, so a failed or interrupted render leaves the old MP4; ffmpeg runs in its own
-  process group and is killed with it, also when Ctrl-C, SIGTERM or SIGHUP comes after the
-  last frame, while ffmpeg finishes or the soundtrack goes in;
+  succeeds, so a failed or interrupted render leaves the old MP4; the encoding ffmpeg runs in
+  its own process group and is killed with it, also when Ctrl-C, SIGTERM or SIGHUP comes after
+  the last frame, while ffmpeg finishes; a signal while the soundtrack goes in stops the render
+  when that stream copy ends;
 - the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
   so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
   more ffmpeg run copies the video and the soundtrack into the MP4:

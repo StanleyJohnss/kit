@@ -405,11 +405,12 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
 }
 
 /// Runs ffmpeg with its output in a new temporary file, staged as `img::write_file` stages
-/// one, then renames that over `out`, so a failed encode, or one that wrote nothing, leaves the
-/// old file, and the new one keeps its symlink and permissions. Returns the size written.
+/// one but given the old file's permissions only after ffmpeg wrote it, then renames that over
+/// `out`, so a failed encode, or one that wrote nothing, leaves the old file, and the new one
+/// keeps its symlink and permissions. Returns the size written.
 fn write_with(ffmpeg: &Path, out: &Path, args: impl FnOnce(&mut Process)) -> Result<u64> {
     // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
-    let staged = img::stage_file(out, |_| Ok(()))?;
+    let staged = img::stage(out, |_| Ok(()))?;
     let mut command = Process::new(ffmpeg);
     command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
     args(&mut command);
@@ -417,6 +418,7 @@ fn write_with(ffmpeg: &Path, out: &Path, args: impl FnOnce(&mut Process)) -> Res
     if fs::metadata(staged.temp())?.len() == 0 {
         bail!("ffmpeg wrote nothing for {}", out.display());
     }
+    staged.keep_mode()?;
     staged.commit()
 }
 
