@@ -864,17 +864,40 @@ is no CI, so the evidence of checks goes into the PR body.
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --body-file F | --replace OLD NEW | --base B`** reads the PR first and
-sends its `content_version`, so a concurrent edit fails instead of being overwritten (only 65
-of 157 edits by hand passed it). `--replace` refuses with exit 2 an `OLD` that is empty, not
-in the body, or in it more than once, and a second `--replace`. `OLD` and `NEW` may start with
-`-`, as a checklist item does (`--replace '- [ ] tests' '- [x] tests'`), so an `OLD` or `NEW`
-that is one of the command's options (`--base`, `--body-file`, `--replace`, `--json`, also as
-`--base=B`) exits 2: it means NEW was left out. `--base` combines with either of the other two.
+**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B`** reads the PR
+first and sends its `content_version`, so a concurrent edit fails instead of being overwritten
+(only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
+exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
+`--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
+tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's options (`--title`,
+`--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
+left out. `--title` and `--base` combine with each other and with either of the other two.
 
-**`kit pr show N`** prints one line: the state (`open mergeable`, `open not mergeable`,
-`merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the head branch and SHA, the base branch and SHA, the URL. With
-`--json` it prints those fields with Gitea's names.
+**`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
+each: the number, head `->` base, the title, the author, the last update in the server's time
+zone and, when it is not open, `merged` or `closed`. Open is the default. With `--json` each PR
+is an object with `number`, `title`, `state` (`open`, `closed` or `merged`), `head`, `base`,
+`user`, `updated_at` and `html_url`. Agents ran `tea pulls list` ~476 times and `api
+pulls?state` ~117 times, mostly to find their branch's PR number or see the open PRs.
+
+```
+$ kit pr ls --state all
+#64 adoption-baseline -> main Record the adoption baseline and the commands that repeat it  unknown 2026-10-29 20:13 merged
+#62 kit40-deploy-features -> main kit deploy: lock the host, build before the upload, share files between releases, stop after on the host  unknown 2026-10-29 19:52
+```
+
+**`kit pr show [N] [--comments]`** prints one line: the state (`open mergeable`, `open not
+mergeable`, `merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the head branch
+and SHA, the base branch and SHA, the URL. With `--json` it prints those fields with Gitea's
+names. Without N it shows the PR of the current branch, found as `kit task land` finds it: the
+open PR from the branch in this repository, or else the most recently updated one in any
+state. A detached HEAD and a branch with no PR exit 2. `--comments` prints each comment under a
+line with its author, time and URL, as `kit issue show --comments` does; `--json` adds them as
+`comments`.
+
+**`kit pr comment N --file F`** adds a comment with the file's text and prints `#N commented
+URL`. Agents read and posted PR comments through `issues/N/comments` ~100 times on the Mac and
+~480 on box; `kit issue comment` refuses a PR number.
 
 **`kit pr merge N --head FULLSHA [--update] [--wait] [--timeout 120]`**
 
