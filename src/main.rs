@@ -10,10 +10,12 @@ mod pr;
 mod probe;
 mod process;
 mod project;
+mod sessions;
 mod shot;
 mod slot;
 mod test;
 mod tools;
+mod transcripts;
 mod wait;
 
 use std::path::PathBuf;
@@ -61,6 +63,9 @@ enum Command {
     Issue(issue::Command),
     /// Run the test stages from kit.toml that a change touches, or all of them.
     Test(test::Args),
+    /// Search the transcripts of Claude Code and Codex.
+    #[command(subcommand)]
+    Sessions(sessions::Command),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -81,6 +86,7 @@ fn main() -> ExitCode {
         Command::Pr(command) => pr::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
+        Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
     });
     output::exit(result)
 }
@@ -89,6 +95,8 @@ impl Ctx {
     fn new(cli: &Cli) -> anyhow::Result<Ctx> {
         let cwd = std::env::current_dir().context("reading the current directory")?;
         let start = match &cli.project {
+            // kit sessions also takes a project's name.
+            Some(dir) if !dir.is_dir() && matches!(cli.command, Command::Sessions(_)) => cwd,
             Some(dir) if !dir.is_dir() => {
                 return Err(output::usage(format!("--project {}: not a directory", dir.display())));
             }
