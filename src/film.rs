@@ -319,7 +319,7 @@ fn ffmpeg() -> Result<PathBuf> {
 fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     let ffmpeg = ffmpeg()?;
     let scene = Scene::load(&args.scene, args.fps)?;
-    let mut mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
+    let mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
     // yuv420p keeps colour for 2×2 pixel blocks, so x264 refuses odd sides.
     if scene.width % 2 == 1 || scene.height % 2 == 1 {
         return Err(usage(format!(
@@ -334,6 +334,7 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
         }
         None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.mp4", scene.name)),
     };
+    let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let total = (scene.duration * f64::from(scene.fps)).round().max(1.0) as usize;
     let started = Instant::now();
     let visit = scene.open(async |page, stage| {
@@ -345,7 +346,17 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
                 stage.width, stage.height, scene.width, scene.height
             ))));
         }
+        // The soundtrack first, so a bad cue, effect or music file fails before the frames.
         let cues: Value = evaluate(page, CUES.into()).await?;
+        let mut mix = mix.clone();
+        mix.add_cues(&ffmpeg, cues).await?;
+        let audio = if mix.is_empty() {
+            None
+        } else {
+            let audio = Temp::new(dir)?;
+            mix.write(&ffmpeg, &audio.0).await?;
+            Some(audio)
+        };
         let mut encoder = Encoder::start(&ffmpeg, &scene, args.crf, &out)?;
         for index in 0..total {
             let t = index as f64 / f64::from(scene.fps);
@@ -355,19 +366,17 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
                 eprintln!("kit: frame {}/{total}, {seconds}s", index + 1);
             }
         }
-        Ok((encoder, cues))
+        Ok((encoder, audio))
     })?;
-    let (encoder, cues) = visit.value;
-    mix.add_cues(cues)?;
-    let bytes = if mix.is_empty() {
-        encoder.finish(&out)?
-    } else {
-        // The video goes to one temporary file, the video with the soundtrack to another.
-        let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let (video, film) = (Temp::new(dir)?, Temp::new(dir)?);
-        encoder.finish(&video.0)?;
-        mix.write(&ffmpeg, Some(&video.0), &film.0)?;
-        film.keep(&out)?
+    let bytes = match visit.value {
+        (encoder, None) => encoder.finish(&out)?,
+        (encoder, Some(audio)) => {
+            // The video goes to one temporary file, the video with the soundtrack to another.
+            let (video, film) = (Temp::new(dir)?, Temp::new(dir)?);
+            encoder.finish(&video.0)?;
+            soundtrack::mux(&ffmpeg, &video.0, &audio.0, &film.0)?;
+            film.keep(&out)?
+        }
     };
     let (width, height) = (scene.width, scene.height);
     let mut warnings = mix.warnings;
@@ -533,7 +542,7 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
 fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
     let ffmpeg = ffmpeg()?;
     let scene = Scene::load(&args.scene, None)?;
-    let mut mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
+    let mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
     let out = match args.out {
         Some(out) if out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) => out,
         Some(out) => {
@@ -541,19 +550,29 @@ fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
         }
         None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.m4a", scene.name)),
     };
-    let visit = scene.open(async |page, _| evaluate::<Value>(page, CUES.into()).await)?;
-    mix.add_cues(visit.value)?;
-    if mix.is_empty() {
-        return Err(usage(format!("{}: no music and no window.CUES, nothing to mix", scene.name)));
-    }
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let temp = Temp::new(dir)?;
-    mix.write(&ffmpeg, None, &temp.0)?;
+    // The fetches and the mix run in the browser's run, where a signal stops them.
+    let visit = scene.open(async |page, _| {
+        let cues = evaluate::<Value>(page, CUES.into()).await?;
+        let mut mix = mix.clone();
+        mix.add_cues(&ffmpeg, cues).await?;
+        if mix.is_empty() {
+            let message = format!("{}: no music and no window.CUES, nothing to mix", scene.name);
+            return Err(Stop::Failed(usage(message)));
+        }
+        let temp = Temp::new(dir)?;
+        mix.write(&ffmpeg, &temp.0).await?;
+        // The file as it is delivered: the AAC encode can push the true peak over the limit.
+        let measured = match args.measure {
+            true => Some(soundtrack::measure(&ffmpeg, &temp.0).await?),
+            false => None,
+        };
+        Ok((temp, measured))
+    })?;
+    let (temp, measured) = visit.value;
     let mut warnings = mix.warnings;
     warnings.extend(visit.warnings);
-    if args.measure {
-        // The file as it is delivered: the AAC encode can push the true peak over the limit.
-        let measured = soundtrack::measure(&ffmpeg, &temp.0)?;
+    if let Some(measured) = measured {
         if ctx.json {
             return print_json(&serde_json::json!({ "measured": measured, "warnings": warnings }));
         }

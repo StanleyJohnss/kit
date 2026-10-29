@@ -1,14 +1,14 @@
 //! The soundtrack of `kit film`, as Sundial's and polyshop's soundtrack.mjs build it: the music
 //! cut so that its drop lands on the film's drop, the scene's sound effects (`window.CUES`, named
-//! in `sfx.json`), mixed, brought to -14 LUFS and limited for the social platforms.
+//! in `sfx.json`), mixed, brought to -14 LUFS and limited for the social platforms. The fetches
+//! and the mix run inside the browser's run, so Ctrl-C, SIGTERM and SIGHUP stop them.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
+use std::process::{Command as Process, Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -31,7 +31,7 @@ pub struct MusicArgs {
 
 /// film.json's `music`: where the drop is in the audio file (`trackDrop`) and in the film
 /// (`drop`), and how the mix is finished.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Cut {
     file: Option<PathBuf>,
@@ -50,7 +50,7 @@ struct Cut {
     lead_lowpass: Option<f64>,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Loudness {
     Linear,
@@ -76,6 +76,7 @@ struct Sfx {
 }
 
 /// What goes into the mix.
+#[derive(Clone)]
 pub struct Mix {
     duration: f64,
     cut: Cut,
@@ -144,7 +145,7 @@ impl Mix {
     }
 
     /// Adds the scene's `window.CUES`, fetching the effects sfx.json names into kit's cache.
-    pub fn add_cues(&mut self, cues: Value) -> Result<()> {
+    pub async fn add_cues(&mut self, ffmpeg: &Path, cues: Value) -> Result<()> {
         let cues: Vec<Cue> = match cues {
             Value::Null => Vec::new(),
             cues => serde_json::from_value(cues)
@@ -180,7 +181,7 @@ impl Mix {
             };
             let file = match files.get(cue.sfx.as_str()) {
                 Some(file) => file.clone(),
-                None => fetch(&cue.sfx, sfx, base, &mut client)?,
+                None => fetch(ffmpeg, &cue.sfx, sfx, base, &mut client).await?,
             };
             files.insert(&cue.sfx, file.clone());
             self.effects.push((file, (cue.t - sfx.peak).max(0.0), cue.gain.unwrap_or(0.5)));
@@ -192,9 +193,9 @@ impl Mix {
         self.music.is_none() && self.effects.is_empty()
     }
 
-    /// Mixes the soundtrack into `out` as AAC 192k at 48 kHz, an M4A, or with `video` the MP4
-    /// with that video stream copied.
-    pub fn write(&self, ffmpeg: &Path, video: Option<&Path>, out: &Path) -> Result<()> {
+    /// Mixes the soundtrack into `out` as an M4A, AAC 192k at 48 kHz.
+    pub async fn write(&self, ffmpeg: &Path, out: &Path) -> Result<()> {
+        const MIX: &str = "to mix the soundtrack";
         let limit = self.cut.limit.unwrap_or(0.84);
         let finish = if self.cut.loudness == Some(Loudness::Linear) {
             // One gain moves the whole mix to -14 LUFS.
@@ -202,7 +203,7 @@ impl Mix {
             let graph = self.graph("loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json");
             args.extend(["-filter_complex".into(), graph.into(), "-map".into(), "[a]".into()]);
             args.extend(["-f", "null", "-"].map(OsString::from));
-            let gain = -14.0 - loudnorm(&run(ffmpeg, "info", args)?)?.lufs;
+            let gain = -14.0 - loudnorm(&run(ffmpeg, "info", args, MIX).await?)?.lufs;
             if !gain.is_finite() {
                 bail!("the mix is silent: nothing to bring to -14 LUFS");
             }
@@ -212,23 +213,13 @@ impl Mix {
         };
         let tail = format!("{finish},alimiter=limit={limit}:level=false,atrim=0:{}", self.duration);
         let mut args = self.inputs();
-        let video_input = (self.effects.len() + 1 + usize::from(self.music.is_some())).to_string();
-        if let Some(video) = video {
-            args.extend(["-i".into(), video.into()]);
-        }
         args.extend(["-filter_complex".into(), self.graph(&tail).into()]);
-        if video.is_some() {
-            let map = format!("{video_input}:v");
-            args.extend(
-                ["-map", &map, "-c:v", "copy", "-movflags", "+faststart"].map(OsString::from),
-            );
-        }
         args.extend(["-map", "[a]"].map(OsString::from));
         args.extend(
             ["-ar", "48000", "-c:a", "aac", "-b:a", "192k", "-f", "mp4"].map(OsString::from),
         );
         args.push(out.into());
-        run(ffmpeg, "error", args)?;
+        run(ffmpeg, "error", args, MIX).await?;
         Ok(())
     }
 
@@ -297,10 +288,23 @@ impl Mix {
 }
 
 /// Measures a sound file the way the platforms do: integrated loudness, true peak and range.
-pub fn measure(ffmpeg: &Path, file: &Path) -> Result<Measured> {
+pub async fn measure(ffmpeg: &Path, file: &Path) -> Result<Measured> {
     let mut args: Vec<OsString> = vec!["-i".into(), file.into()];
     args.extend(["-af", "loudnorm=print_format=json", "-f", "null", "-"].map(OsString::from));
-    loudnorm(&run(ffmpeg, "info", args)?)
+    loudnorm(&run(ffmpeg, "info", args, "to measure the soundtrack").await?)
+}
+
+/// Writes `video` with the soundtrack `audio` to `out`, both streams copied.
+pub fn mux(ffmpeg: &Path, video: &Path, audio: &Path, out: &Path) -> Result<()> {
+    let mut args: Vec<OsString> = vec!["-i".into(), video.into(), "-i".into(), audio.into()];
+    args.extend(
+        ["-map", "0:v", "-map", "1:a", "-c", "copy", "-movflags", "+faststart", "-f", "mp4"]
+            .map(OsString::from),
+    );
+    args.push(out.into());
+    let output = ffmpeg_command(ffmpeg, "error", args).output();
+    checked(output, ffmpeg, "to add the soundtrack to the video")?;
+    Ok(())
 }
 
 /// The numbers of loudnorm's report, the last JSON object in ffmpeg's log.
@@ -319,19 +323,28 @@ fn loudnorm(log: &str) -> Result<Measured> {
     })
 }
 
-/// Runs ffmpeg to the end and gives its log.
-fn run(ffmpeg: &Path, level: &str, args: Vec<OsString>) -> Result<String> {
-    let output = Process::new(ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-nostats", "-y", "-loglevel", level])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .output()
-        .with_context(|| format!("starting {}", ffmpeg.display()))?;
+/// Runs ffmpeg to the end and gives its log; `what` ends "ffmpeg failed" in the error. A run
+/// that is dropped, as on a signal, kills ffmpeg.
+async fn run(ffmpeg: &Path, level: &str, args: Vec<OsString>, what: &str) -> Result<String> {
+    let mut command = tokio::process::Command::from(ffmpeg_command(ffmpeg, level, args));
+    let output = command.kill_on_drop(true).output().await;
+    checked(output, ffmpeg, what)
+}
+
+fn ffmpeg_command(ffmpeg: &Path, level: &str, args: Vec<OsString>) -> Process {
+    let mut command = Process::new(ffmpeg);
+    command.args(["-hide_banner", "-nostdin", "-nostats", "-y", "-loglevel", level]);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null());
+    command
+}
+
+/// ffmpeg's log, or an error with its last line.
+fn checked(output: std::io::Result<Output>, ffmpeg: &Path, what: &str) -> Result<String> {
+    let output = output.with_context(|| format!("starting {}", ffmpeg.display()))?;
     let log = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         let last = log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
-        bail!("ffmpeg failed to mix the soundtrack ({}): {last}", output.status);
+        bail!("ffmpeg failed {what} ({}): {last}", output.status);
     }
     Ok(log)
 }
@@ -341,12 +354,14 @@ fn root(dir: &Path) -> Option<&Path> {
     dir.ancestors().find(|dir| dir.join(".git").exists())
 }
 
-/// The effect's file: next to sfx.json, or fetched from its URL once into kit's cache.
-fn fetch(
+/// The effect's file: next to sfx.json, or fetched from its URL once into kit's cache. A
+/// download ffmpeg cannot decode, such as a challenge page served with 200, is not cached.
+async fn fetch(
+    ffmpeg: &Path,
     name: &str,
     sfx: &Sfx,
     base: &Path,
-    client: &mut Option<reqwest::blocking::Client>,
+    client: &mut Option<reqwest::Client>,
 ) -> Result<PathBuf> {
     match (&sfx.file, &sfx.url) {
         (Some(file), _) if base.join(file).is_file() => return Ok(base.join(file)),
@@ -374,19 +389,22 @@ fn fetch(
             // ring, a smaller build than reqwest's default provider, aws-lc. reqwest takes the
             // proxy from the proxy variables.
             let _ = rustls::crypto::ring::default_provider().install_default();
-            let built =
-                reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).build()?;
+            let built = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
             client.insert(built)
         }
     };
     // Mixkit, where the projects' effects come from, refuses clients without a browser's name.
-    let response = client.get(parsed).header("User-Agent", "Mozilla/5.0").send();
+    let response = client.get(parsed).header("User-Agent", "Mozilla/5.0").send().await;
     let response = response.with_context(|| format!("fetching {name} from {url}"))?;
     if !response.status().is_success() {
         bail!("fetching {name} from {url}: HTTP {}", response.status());
     }
-    let bytes = response.bytes().with_context(|| format!("fetching {name} from {url}"))?;
-    img::write_file(&path, |mut file| Ok(file.write_all(&bytes)?))?;
+    let bytes = response.bytes().await.with_context(|| format!("fetching {name} from {url}"))?;
+    let temp = Temp::new(path.parent().unwrap_or(Path::new(".")))?;
+    fs::write(&temp.0, &bytes).with_context(|| format!("writing {}", temp.0.display()))?;
+    let args = ["-i".into(), temp.0.clone().into(), "-f".into(), "null".into(), "-".into()];
+    run(ffmpeg, "error", args.into(), &format!("to read {name} from {url}")).await?;
+    temp.keep(&path)?;
     Ok(path)
 }
 

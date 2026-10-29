@@ -446,7 +446,9 @@ The scene contract of the four project renderers stays:
   `{ sfx, t, gain = 0.5 }`: the effect `sfx.json` names `sfx` peaks at film time `t`. kit takes
   the first `sfx.json` in the film's directory or above it, up to its repository. An entry
   `{ url | file, peak }` is a URL fetched once into `$XDG_CACHE_HOME/kit/sfx/` (`~/.cache/kit`)
-  or a file next to sfx.json, and `peak` is the second of its peak;
+  or a file next to sfx.json, and `peak` is the second of its peak. A download ffmpeg cannot
+  decode, such as an HTML page served with 200, is an error that names the effect and is not
+  cached. Ctrl-C, SIGTERM and SIGHUP stop the downloads and the mix too;
 - film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
   `trackDrop`, the second of the drop in the audio file, and `drop`, the film's second it lands
   on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit` (0.84) and `leadLowpass` (Hz).
@@ -476,10 +478,11 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
 - the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
   succeeds, so a failed or interrupted render leaves the old MP4; ffmpeg runs in its own
   process group and is killed with it;
-- the soundtrack, when the film has music or cues, is mixed by one more ffmpeg run that copies
-  the video stream:
+- the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
+  so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
+  more ffmpeg run copies the video and the soundtrack into the MP4:
   - the music starts at `trackDrop − drop` in the file, so its drop lands on the film's, with
-    silence before it when the film's drop comes first; it fades in over 0.04 s and out over
+    silence before it when `trackDrop` is less than `drop`; it fades in over 0.04 s and out over
     `fadeOut`, and with `leadLowpass` it is low-passed until the drop;
   - each cue's effect starts at `t − peak` through `adelay`, at its `gain`;
   - `amix normalize=0` over silence of the film's length, then `loudnorm I=-14 TP=-1.5 LRA=11`,
