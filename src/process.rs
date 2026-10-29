@@ -1,0 +1,206 @@
+//! Processes kit starts and stops later: each runs detached in its own process group, with a
+//! pidfile in kit's state directory. kit stops a process by signalling its group, never by
+//! matching names, which killed the agent's own shell.
+
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::project::state_dir;
+
+/// What a pidfile records about a process kit started.
+#[derive(Serialize, Deserialize)]
+#[expect(dead_code, reason = "kit dev and the shared browser read the fields")]
+pub struct Record {
+    pub pid: i32,
+    /// The process group: the same number as `pid`, since the process leads its group.
+    pub pgid: i32,
+    /// When the process started, in the system's units, to tell a reused pid apart.
+    pub started: u64,
+    pub command: Vec<String>,
+    pub cwd: PathBuf,
+    pub log: PathBuf,
+}
+
+/// Starts `command` in `cwd` as the leader of a new process group, with stdin from /dev/null
+/// and stdout and stderr appended to `log`, and writes its pidfile under `name`. The process
+/// outlives kit.
+#[expect(dead_code, reason = "kit dev and the shared browser start processes")]
+pub fn spawn(name: &str, command: &[String], cwd: &Path, log: &Path) -> Result<Record> {
+    let (program, args) = command.split_first().context("an empty command")?;
+    let out = File::options()
+        .create(true)
+        .append(true)
+        .open(log)
+        .with_context(|| format!("opening {}", log.display()))?;
+    let err = out.try_clone()?;
+    let child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("starting {program}"))?;
+    let pid = i32::try_from(child.id())?;
+    let record = Record {
+        pid,
+        pgid: pid,
+        started: info(pid).map_or(0, |info| info.started),
+        command: command.to_vec(),
+        cwd: cwd.to_owned(),
+        log: log.to_owned(),
+    };
+    if let Err(error) = save(name, &record) {
+        // A process without a pidfile could not be stopped by name later.
+        signal_group(pid, libc::SIGKILL);
+        return Err(error);
+    }
+    Ok(record)
+}
+
+/// The pidfile written under `name`, whether or not its process still runs.
+#[expect(dead_code, reason = "kit dev and the shared browser look up their processes")]
+pub fn read(name: &str) -> Result<Option<Record>> {
+    let path = pidfile(name)?;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let record =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(record))
+}
+
+/// Stops the process group of the pidfile under `name`: SIGTERM, then SIGKILL after `grace`.
+/// Removes the pidfile and returns what it recorded, or None when there was none.
+#[expect(dead_code, reason = "kit dev and the shared browser stop processes")]
+pub fn stop(name: &str, grace: Duration) -> Result<Option<Record>> {
+    let Some(record) = read(name)? else { return Ok(None) };
+    if record.running() {
+        signal_group(record.pgid, libc::SIGTERM);
+        if !record.gone_within(grace) {
+            signal_group(record.pgid, libc::SIGKILL);
+            if !record.gone_within(Duration::from_secs(2)) {
+                bail!("process group {} survived SIGKILL", record.pgid);
+            }
+        }
+    }
+    let path = pidfile(name)?;
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(Some(record)),
+    }
+}
+
+impl Record {
+    /// Whether the process, or what it started in its group, still runs. A pid that now
+    /// belongs to a process started at another time is not ours.
+    #[expect(dead_code, reason = "kit dev and the shared browser check their processes")]
+    pub fn running(&self) -> bool {
+        match info(self.pid) {
+            Some(info) if info.started != self.started => false,
+            _ => group_exists(self.pgid),
+        }
+    }
+
+    /// Waits up to `limit` for the group to end, reaping the leader if kit is its parent.
+    fn gone_within(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            // SAFETY: WNOHANG returns at once, with ECHILD when the process is not kit's child.
+            unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), libc::WNOHANG) };
+            if !group_exists(self.pgid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Whether process `pid` runs: it exists and is not a zombie.
+pub fn alive(pid: i32) -> bool {
+    pid > 0 && exists(pid) && !info(pid).is_some_and(|info| info.zombie)
+}
+
+/// Whether some process has the group `pgid`. Groups 0 and 1 are never ours: a signal to them
+/// reaches kit's own group or every process.
+fn group_exists(pgid: i32) -> bool {
+    pgid > 1 && exists(-pgid)
+}
+
+/// Signal 0 to a pid, or to a group as a negative number: whether it exists.
+fn exists(target: i32) -> bool {
+    // SAFETY: signal 0 only checks that the target exists and may be signalled.
+    let sent = unsafe { libc::kill(target, 0) } == 0;
+    sent || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn signal_group(pgid: i32, signal: i32) {
+    if pgid > 1 {
+        // SAFETY: kill has no memory effects; a group that is gone gives ESRCH.
+        unsafe { libc::kill(-pgid, signal) };
+    }
+}
+
+fn pidfile(name: &str) -> Result<PathBuf> {
+    Ok(state_dir()?.join("pids").join(format!("{name}.json")))
+}
+
+/// Writes the pidfile through a temporary file, so a reader never sees half of it.
+fn save(name: &str, record: &Record) -> Result<()> {
+    let path = pidfile(name)?;
+    let dir = path.parent().context("a pidfile without a directory")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, serde_json::to_string_pretty(record)?)
+        .with_context(|| format!("writing {}", temp.display()))?;
+    fs::rename(&temp, &path).with_context(|| format!("writing {}", path.display()))
+}
+
+struct Info {
+    zombie: bool,
+    started: u64,
+}
+
+/// The state and start time of process `pid`: the start in clock ticks since boot from
+/// `/proc/PID/stat`.
+#[cfg(target_os = "linux")]
+fn info(pid: i32) -> Option<Info> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name in parentheses may hold spaces; the fields after it start at the state.
+    let mut fields = text.rsplit_once(')')?.1.split_whitespace();
+    let zombie = fields.next()? == "Z";
+    let started = fields.nth(18)?.parse().ok()?;
+    Some(Info { zombie, started })
+}
+
+/// The state and start time of process `pid`: the start in microseconds since the epoch from
+/// `proc_pidinfo`, which also answers for zombies.
+#[cfg(target_os = "macos")]
+fn info(pid: i32) -> Option<Info> {
+    // SAFETY: proc_bsdinfo is plain data, so all zeros is a valid value.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer is a proc_bsdinfo of the size passed.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (read == size).then(|| Info {
+        zombie: info.pbi_status == libc::SZOMB,
+        started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+    })
+}
