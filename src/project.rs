@@ -14,6 +14,7 @@ use serde::Deserialize;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
 use crate::site::SiteConfig;
+use crate::task::TaskConfig;
 use crate::test::TestConfig;
 
 /// Settings from `kit.toml`; every key is optional, and a misspelled one is an error.
@@ -27,6 +28,7 @@ pub struct Config {
     #[serde(default)]
     pub shot: ShotConfig,
     #[serde(default)]
+    pub task: TaskConfig,
     pub site: SiteConfig,
     #[serde(default)]
     pub test: TestConfig,

@@ -22,6 +22,7 @@ come from the transcript study described there.
     lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
+  - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
 - Commands that start a browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
@@ -450,19 +451,59 @@ either of the other two.
 
 28 PRs needed several attempts.
 
-**`task start NAME`** creates a worktree (sparse checkout by the patterns in `kit.toml`; for
-acme `--no-checkout` and the patterns from its AGENTS.md), sets the branch prefix and runs the
-project's bootstrap (`uv sync`, `pnpm install`).
+A task is NAME (letters, digits, `.`, `_`, `-`) on the branch PREFIX+NAME in the worktree
+`.claude/worktrees/NAME` of the main checkout. `[task]` in `kit.toml` sets it up:
 
-**`task land`**
+```toml
+[task]
+branch_prefix = "agent/"        # default: none
+sparse = ["/src/", "/*.toml"]   # git sparse-checkout set --no-cone; default: everything
+bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
+```
 
-- checks that the PR is merged, runs `fetch --prune`;
-- deletes the remote branch only if it still exists: 13 times the deletion failed because the
-  server had already deleted it;
-- removes a clean worktree without `--force`, and not from inside it: 6 times that broke the
-  cwd;
-- deletes the local branch after checking that it is in the base, and the `runtime/<task>`
-  folder.
+**`kit task start NAME`**
+
+- refuses with exit 2 when git does not ignore `.claude/` (with the hint to add it to
+  `.gitignore`), when the worktree directory or the branch exists;
+- reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
+  creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
+  sets it when it pushes);
+- with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
+  with the patterns and then checks the branch out, as acme needs;
+- runs the `bootstrap` commands with their output on stderr; a failing one exits 1 and leaves
+  the worktree in place;
+- prints the path and the branch (`--json` adds the base and the head SHA):
+
+```
+/home/me/dev/app/.claude/worktrees/demo ag/demo
+```
+
+**`kit task land NAME`** cleans up after the task's PR merged. It finds the open PR from the
+branch in this repository, or else the most recently updated one in any state, and
+
+- refuses with exit 2 when the current directory is inside the task's worktree (6 times
+  removing it broke the cwd), and with exit 1, deleting nothing, when the PR is not merged;
+- runs `git fetch --prune origin`;
+- deletes the remote branch only when `git ls-remote --heads` still shows it (13 times the
+  deletion failed because the server had already deleted it), and only at the PR's merged head
+  or a commit in the base;
+- removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
+  too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
+  task with the same name stays; a PR head missing locally (Gitea's merge commit from
+  `kit pr merge --update`) is fetched from `refs/pull/N/head`; `git worktree remove` runs
+  without `--force`, so changes and untracked files keep it;
+- deletes the local branch only after `git merge-base --is-ancestor` finds it in
+  `origin/BASE`, so the branch of a squash merge stays;
+- removes `runtime/NAME/` when it exists and git ignores it;
+- prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
+  and exits 1 when something was kept:
+
+```
+skipped origin/kit-pr: not on origin
+deleted /home/me/dev/toolkit/.claude/worktrees/kit-pr
+deleted branch kit-pr
+deleted runtime/kit-pr/
+```
 
 General cleanup stays with `box-hygiene`.
 
