@@ -17,7 +17,7 @@ use crate::Ctx;
 use crate::output::{print_json, size, usage};
 use crate::process;
 
-const POLL: Duration = Duration::from_millis(200);
+pub const POLL: Duration = Duration::from_millis(200);
 
 /// The longest a single HTTP request or connection attempt may take.
 const ATTEMPT: Duration = Duration::from_secs(5);
@@ -51,7 +51,7 @@ pub struct Args {
     timeout: u64,
 }
 
-enum Target {
+pub enum Target {
     Url { url: String, status: u16, client: reqwest::blocking::Client },
     Port(u16),
     File { path: PathBuf, contains: Option<String> },
@@ -75,7 +75,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut before = None;
     let (ready, last) = loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match target.check(left) {
+        match target.check(left.min(ATTEMPT)) {
             Ok(ready) => break (true, ready),
             Err(seen) if Instant::now() >= deadline => {
                 // The deadline cuts the last request short, so its timeout hides what the
@@ -114,16 +114,7 @@ impl Target {
             return Err(usage("--contains goes with --file"));
         }
         if let Some(url) = args.url {
-            let scheme = url::Url::parse(&url).map(|parsed| parsed.scheme().to_owned());
-            if !matches!(scheme.as_deref(), Ok("http" | "https")) {
-                return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
-            }
-            // ring, a smaller build than reqwest's default provider, aws-lc.
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            // reqwest takes the proxy from HTTPS_PROXY, HTTP_PROXY and ALL_PROXY, and leaves
-            // out the hosts in NO_PROXY.
-            let client = reqwest::blocking::Client::builder().connect_timeout(ATTEMPT).build()?;
-            return Ok(Target::Url { url, status: args.status.unwrap_or(200), client });
+            return Target::url(url, args.status.unwrap_or(200));
         }
         if let Some(port) = args.port {
             return Ok(Target::Port(port));
@@ -135,6 +126,20 @@ impl Target {
         Ok(Target::Pid(args.pid.unwrap_or_default()))
     }
 
+    /// A check that `url` answers with `status`.
+    pub fn url(url: String, status: u16) -> Result<Target> {
+        let scheme = url::Url::parse(&url).map(|parsed| parsed.scheme().to_owned());
+        if !matches!(scheme.as_deref(), Ok("http" | "https")) {
+            return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
+        }
+        // ring, a smaller build than reqwest's default provider, aws-lc.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // reqwest takes the proxy from HTTPS_PROXY, HTTP_PROXY and ALL_PROXY, and leaves out
+        // the hosts in NO_PROXY.
+        let client = reqwest::blocking::Client::builder().connect_timeout(ATTEMPT).build()?;
+        Ok(Target::Url { url, status, client })
+    }
+
     fn label(&self) -> String {
         match self {
             Target::Url { url, .. } => url.clone(),
@@ -144,9 +149,9 @@ impl Target {
         }
     }
 
-    /// What became ready, or what kit saw instead; `left` bounds a request.
-    fn check(&self, left: Duration) -> Result<String, String> {
-        let attempt = left.clamp(Duration::from_millis(100), ATTEMPT);
+    /// What became ready, or what kit saw instead; `limit` bounds a request.
+    pub fn check(&self, limit: Duration) -> Result<String, String> {
+        let attempt = limit.max(Duration::from_millis(100));
         match self {
             Target::Url { url, status, client } => {
                 let response = client.get(url).timeout(attempt).send().map_err(|error| {
