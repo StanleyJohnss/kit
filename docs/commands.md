@@ -303,15 +303,17 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
 - An image up to 128 px is an icon: large, and at 16, 24, 32 and 48 px, on light and on dark.
   An SVG draws `currentColor`, and the fill of a mark that sets none, in each background's ink.
   A larger SVG shows on light and on dark, a larger raster image as it is, and an HTML fragment
-  in a frame as tall as its content; a fragment carries its styles and images in itself.
+  in a frame as tall as its content, which follows the content and the page's width. A fragment
+  that grows with its frame, as a `100vh` screen does, gets a frame 720 px tall to scroll in. A
+  fragment carries its styles and images in itself.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
   choice when it reloads, for the same set of options, and follows the system's light or dark
   theme, with a button to switch.
 - `--title` names the page, the folder of the first option by default. The page goes to
-  `gallery/TITLE.html` in kit's output directory, or to `--out`: an `.html` file, or any other
-  name as a directory for `TITLE.html`. A page that would replace an option, also through a
-  link, exits 2.
+  `gallery/TITLE.html` in kit's output directory, or to `--out`: an `.html` file, or a
+  directory for `TITLE.html` (any other name, or one that ends in `/`). A page that would
+  replace an option, also through a link, exits 2.
 
 ## kit render — assets from templates
 

@@ -3,8 +3,7 @@
 //! choice to copy into the chat. The page carries everything in itself.
 
 use std::cmp::Ordering;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -64,11 +63,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let title = args.title.clone().unwrap_or_else(|| default_title(&args.files));
     let stem = Some(words(&title)).filter(|stem| !stem.is_empty());
     let name = format!("{}.html", stem.as_deref().unwrap_or("gallery"));
-    // An .html name is the page; any other names a directory for it, as in `kit img`.
+    // An .html name is the page; any other, or one that ends in a slash, names a directory for
+    // it, as in `kit img`.
     let path = match &args.out {
         Some(out) => {
+            let directory = out.as_os_str().as_encoded_bytes().ends_with(b"/");
             let out = absolute(&std::env::current_dir()?.join(out));
-            if matches!(kind(&out), Some(Kind::Html)) && !out.is_dir() {
+            if !directory && matches!(kind(&out), Some(Kind::Html)) && !out.is_dir() {
                 out
             } else if out.exists() && !out.is_dir() {
                 let out = out.display();
@@ -79,7 +80,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
         None => default_out(ctx.project.as_ref(), "gallery")?.join(name),
     };
-    if files.iter().any(|file| *file == path || img::same_file(file, &path)) {
+    if files.iter().any(|file| img::same_file(file, &path)) {
         return Err(usage(format!("{}: the page would replace an option", path.display())));
     }
     let mut cards = String::new();
@@ -87,9 +88,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         cards.push_str(&card(&label(index), &name, &body(file)?));
     }
     // The page keeps its choice under a key of its options, so a page of other options with
-    // the same title starts afresh.
-    let mut hasher = DefaultHasher::new();
-    cards.hash(&mut hasher);
+    // the same title starts afresh. FNV-1a stays the same across Rust releases.
+    let key = cards.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
     let page = format!(
         "<!doctype html>\n<html lang=\"ru\" data-key=\"{key:016x}\">\n<meta charset=\"utf-8\">\n\
          {GENERATOR}\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -103,7 +105,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
          data-done=\"Скопировано\">Скопировать</button></div>\n</div>\n<script>\n{SCRIPT}</script>\n",
         title = escape(&title),
         count = files.len(),
-        key = hasher.finish(),
     );
     let bytes = img::write_file(&path, |mut file| Ok(file.write_all(page.as_bytes())?))?;
     let written = Page { path, options: files.len(), bytes };
@@ -168,9 +169,14 @@ fn default_title(inputs: &[PathBuf]) -> String {
     name.unwrap_or_else(|| "gallery".into())
 }
 
+/// Whether an HTML file is a page of kit's: its head, where kit puts the mark, carries it.
 fn own_page(path: &Path) -> bool {
-    matches!(kind(path), Some(Kind::Html))
-        && std::fs::read_to_string(path).is_ok_and(|text| text.contains(GENERATOR))
+    if !matches!(kind(path), Some(Kind::Html)) {
+        return false;
+    }
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| file.take(512).read_to_end(&mut head));
+    read.is_ok() && String::from_utf8_lossy(&head).contains(GENERATOR)
 }
 
 /// Orders names as people count: runs of digits by their number, so `v2` comes before `v10`.
@@ -331,37 +337,26 @@ fn card(label: &str, name: &str, body: &Body) -> String {
     let name = escape(name);
     let view = match body {
         Body::Icon { light, dark } => {
-            // The image goes into the page once per pane, or once for both when it is the same
-            // on each, and the boxes draw it. A raster icon grows with its pixels showing; the
-            // sizes show it as a page would.
-            let source = |uri: &str| format!(" style=\"--icon: url({uri})\"");
+            // Each pane holds its image once, in the large view, and the page's script shows it
+            // at the sizes. A raster icon grows with its pixels showing; the sizes show it as a
+            // page would.
             let pixel = if dark.is_none() { " pixel" } else { "" };
             let sizes: String = [16, 24, 32, 48]
                 .map(|px| {
                     format!(
-                        "<figure><span class=\"icon\" style=\"width: {px}px; height: {px}px\">\
-                         </span><figcaption>{px}</figcaption></figure>"
+                        "<figure><img width=\"{px}\" height=\"{px}\" alt=\"\">\
+                         <figcaption>{px}</figcaption></figure>"
                     )
                 })
                 .concat();
-            let pane = |theme: &str, uri: Option<&String>| {
-                let source = uri.map(|uri| source(uri)).unwrap_or_default();
+            let pane = |theme: &str, uri: &str| {
                 format!(
-                    "<div class=\"pane {theme}\"{source}><span class=\"icon hero{pixel}\"></span>\
-                     <div class=\"sizes\">{sizes}</div></div>"
+                    "<div class=\"pane {theme}\"><img class=\"hero{pixel}\" src=\"{uri}\" \
+                     alt=\"\"><div class=\"sizes\">{sizes}</div></div>"
                 )
             };
-            match dark {
-                Some(dark) => {
-                    let (light, dark) = (pane("light", Some(light)), pane("dark", Some(dark)));
-                    format!("<div class=\"panes\">{light}{dark}</div>")
-                }
-                None => {
-                    let shared = source(light);
-                    let (light, dark) = (pane("light", None), pane("dark", None));
-                    format!("<div class=\"panes\"{shared}>{light}{dark}</div>")
-                }
-            }
+            let dark = dark.as_ref().unwrap_or(light);
+            format!("<div class=\"panes\">{}{}</div>", pane("light", light), pane("dark", dark))
         }
         Body::Art { light, dark } => {
             let pane = |theme: &str, uri: &str| {

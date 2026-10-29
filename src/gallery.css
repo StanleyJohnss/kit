@@ -42,10 +42,10 @@ h1 { font-size: clamp(26px, 4vw, 38px); font-weight: 600; line-height: 1.1; marg
 .pane { display: grid; gap: 18px; justify-items: center; padding: 24px 16px; border-radius: 10px; }
 .light { background: #ffffff; border: 1px solid var(--line); color: #14161a; }
 .dark { background: #0f1216; color: #f3f4f6; }
-.icon { display: block; background: var(--icon) center / contain no-repeat; }
-.hero { width: 168px; height: 168px; }
+.hero { width: 168px; height: 168px; object-fit: contain; }
 .sizes { display: flex; align-items: flex-end; gap: 22px; }
 .sizes figure { margin: 0; display: grid; justify-items: center; gap: 8px; }
+.sizes img { object-fit: contain; }
 .art { max-width: 100%; height: auto; }
 .sizes figcaption { font: 11px ui-monospace, Menlo, monospace; opacity: .55; }
 .shot { overflow: auto; max-height: 80vh; border-radius: 10px; border: 1px solid var(--line); }
