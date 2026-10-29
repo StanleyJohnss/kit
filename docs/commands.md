@@ -20,19 +20,46 @@ come from the transcript study described there.
     stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
     table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `hide`
     is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
-    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
+    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check` and
+    `kit shot --pages`;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
   - `[site]`: `forbidden`, the words `kit site check` reports in visible text, and
     `indexable`, whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
-- Commands that start a browser take one of the machine's browser slots, a flock on
-  `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
-  slots, by default half the cores and at least 2. A command that waits for a slot says so on
-  stderr and gives up after its `--timeout`.
+- The browser commands share one Chromium per machine, one per executable, switches (the proxy
+  among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
+  which Chromium takes from the command that starts it, so a command with other values gets a
+  Chromium of its own. Chromium gets no `TMPDIR`, which may lie in a job's directory that goes
+  away while Chromium runs on. The first command starts it through the hidden
+  `kit browser-keeper`, which leads a process group of its own with Chromium in it and has the pidfile
+  `<state>/pids/browser-<hash>.json`. Chromium writes its DevTools endpoint into its profile,
+  `<state>/browser/<hash>/profile/DevToolsActivePort`, and later commands connect there. They
+  connect one at a time under the flock `<state>/browser/<hash>/launch.lock`, so two never
+  start two browsers. A keeper that is gone, or a Chromium that does not answer, is replaced:
+  kit stops its process group, Chromium with it, removes the profile and starts anew. On Linux
+  Chromium also dies with a keeper that was killed outright, and a keeper whose Chromium exits
+  removes the profile and its pidfile and exits too. It first writes Chromium's exit status
+  into `<state>/browser/<hash>/exited`, so a command waiting for a Chromium that exits at
+  start fails within a second with that status. Chromium's output is in
+  `<state>/browser/<hash>/chromium.log`.
+- Each command works in browser contexts of its own, a fresh one per page, and disposes them
+  when it ends; it never closes the shared Chromium. A command that is killed outright loses
+  its connection, and Chromium disposes its contexts by itself.
+- Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
+  is connected and sets the file's time when it lets go. The keeper checks every second; when
+  nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds
+  old (default 120, read by the command that starts the keeper), it ends Chromium (SIGTERM,
+  then SIGKILL after 5 s), removes the profile and its pidfile, and exits. The next command
+  starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
+- Commands that use the browser take one of the machine's browser slots, a flock on
+  `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
+  Chromium at once. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
+  least 2. A command that waits for a slot says so on stderr and gives up after its
+  `--timeout`.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
-  cannot use. On Ctrl-C, SIGTERM or SIGHUP kit closes Chromium, removes its profile and exits
+  cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
 
 ## kit doctor
@@ -54,6 +81,28 @@ script's.
 The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file, opened as
 `file://` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
 proxy).
+
+`kit shot --pages --base URL` takes no target: it shoots every page of `pages` in `[page]` of
+`kit.toml`, the list `kit site check` reads, on the site at URL, page after page in one
+browser, with the same flags and settings for each. The pages are paths joined to URL as in
+`kit site check`, and their files are named as a target with the page's URL would name them,
+all in one directory:
+
+```
+$ kit shot --pages --base localhost:4321 --out /tmp/main
+/tmp/main/index-1440.png 1440x900 11 KB
+/tmp/main/index-390.png 780x1800 19 KB
+/tmp/main/pricing-1440.png 1440x900 11 KB
+/tmp/main/pricing-390.png 780x1800 20 KB
+```
+
+The scenario: shoot main into one directory, change the code, shoot the branch into another
+and compare the two directories with `kit img diff DIR_A DIR_B`. It replaces acme-dashboard's
+`capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
+`https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `kit.toml` without `pages`, a path
+that does not join to the base and two pages that would write the same file, such as `/a/` and
+`/a.html`, exit with 2. A page that fails stops the run as a failing capture does, with the
+page's URL in the error.
 
 Flags, with what agents used in ~480 scratch scripts:
 
@@ -102,6 +151,8 @@ Flags, with what agents used in ~480 scratch scripts:
   capture and each strip once. kit's JPEG keeps colour at full resolution and is about 1.4 times
   larger than Chromium's at the same quality.
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
+- `--steps FILE` runs a scenario of opens, clicks and typing and saves the captures it names;
+  see "Steps" below.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` gets at least 5 seconds more.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
@@ -153,32 +204,111 @@ full = true
 The keys are `width`, `height`, `dpr`, `mobile`, `scheme`, `full`, `settle` and `format`, in a
 preset too; `width` and `scheme` need at least one value.
 
+### Steps
+
+`kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme and saves the
+captures the file names. The file is TOML: an optional `on-open` script and a list of
+`[[steps]]`, one action each. The example is the Mini App screens of a box review session (the
+scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
+
+```toml
+# kit shot http://localhost:5173/ --steps miniapp.toml --width 393 --height 852 --dpr 3
+#   --mobile --scheme light,dark
+on-open = """
+document.documentElement.dataset.theme = kit.scheme;
+Telegram.WebView.receiveEvent("safe_area_changed", { top: 59, bottom: 34, left: 0, right: 0 });
+Telegram.WebView.receiveEvent("content_safe_area_changed", { top: 46, bottom: 0, left: 0, right: 0 });
+"""
+
+[[steps]]
+open = "?scenario=main"
+
+[[steps]]
+open = "?s=chat"
+[[steps]]
+wait = 500
+[[steps]]
+shot = "chat"
+[[steps]]
+scroll = "bottom"
+[[steps]]
+shot = "chat-end"
+
+[[steps]]
+open = "?s=running"
+[[steps]]
+click-text = "Остановить шаг"
+[[steps]]
+wait = 300
+[[steps]]
+shot = "stopped"
+
+[[steps]]
+open = "?s=compose"
+[[steps]]
+fill = "textarea"
+text = "Привет"
+[[steps]]
+dispatch = "input"
+on = "textarea"
+[[steps]]
+click = ".send"
+[[steps]]
+wait = ".message.sent"
+[[steps]]
+shot = "sent"
+```
+
+The actions:
+
+- `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
+  idle, `--wait-for`, fonts and `--settle`. A URL that differs from the page's only by its
+  `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same document: the
+  page's `hashchange` handlers run, and there is no load or network wait. Then `on-open` runs.
+  The steps before the first `open` run on the target, opened the same way; a file that starts
+  with `open` does not load the target.
+- `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
+- `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
+  `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
+  function, and its exception fails the step.
+- `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view.
+  `click-text = "..."` clicks the innermost visible element whose text contains the string,
+  ignoring case and runs of spaces.
+- `fill = "CSS"` with `text = "..."` focuses the field, selects what it holds and types the
+  text over it, so the page gets its input events; an empty text clears the field.
+- `press = "Enter"` presses a key (Enter, Tab, Escape, ArrowDown…) in the focused element, or
+  in the element of `on = "CSS"` after focusing it.
+- `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
+- `scroll = "bottom"` or `"top"` scrolls the page and every element that scrolls vertically;
+  `scroll = "CSS"` brings a visible element to the middle of the viewport. Scrolls and the
+  scroll of a click happen at once, also on pages with `scroll-behavior: smooth`.
+- `shot = "NAME"` takes a capture the way `kit shot` does (`--full`, `--selector`, `--clip`,
+  `--format` and `--slice` apply; `--all`, `--hide`, `--unstick`, `--freeze` and `--at` do not
+  go with `--steps`) and saves `NAME.png` in the `--out` directory. Several widths add
+  `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
+  `chat-dark.png`, `chat-end-light.png` and so on.
+
+A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist. A
+mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
+step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
+do a key name `press` does not know, two captures that write one file and an `--out` file name.
+Names that differ only in case write one file on the Mac, and with `--slice` the capture
+`a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
+next `open`; the other stages and views go on, and kit lists the captures and exits with 1, one
+line per failed stage: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
+text "Остановить шаг" showed up`. A reload starts the view over in a fresh tab, up to three
+times, and deletes the captures of the attempt it cut short. So a click that navigates fails the
+view, naming the stage it was in and leaving none of that stage's captures: open the URL instead.
+
 Next, in separate PRs:
 
-- `--steps FILE` for clicks and typing step by step. The example is the Mini App scenario below.
 - `--serve`, which starts the project through `kit dev`.
-
-The Mini App scenario (box review session, the scratch `shoot.mjs` of job `6e09b2d3`): a
-393×852 viewport at DPR 3 with isMobile and touch, both themes, eleven named screens. For each
-screen and theme it opens `BASE/?scenario=main`, then `BASE/?s=<id>` until `networkidle`, and
-runs a function in the page that sets `document.documentElement.dataset.theme`, sends
-Telegram's insets (`Telegram.WebView.receiveEvent("safe_area_changed", {top: 59, bottom: 34,
-left: 0, right: 0})` and `"content_safe_area_changed"` with `top: 46`) and draws a fixed layer
-with the 9:41 clock and the «‹ Назад» and «⌄ ⋯» pills. Then it waits for fonts and 500 ms and
-may act: click a text («Остановить шаг», «Сообщение Claude»), fill the `textarea` and click
-`.send`, dispatch `input`, then wait 300–600 ms. After 200 ms more it saves `<name>-<theme>.png`;
-a screen without an action is also scrolled to the bottom and saved as `<name>-<theme>-end.png`.
-Errors are printed per screen.
 
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
 
-Next, with `kit img diff` of two folders: `--pages` shoots the page list of `kit.toml` (`pages`
-in the `[page]` table, shared with `kit site check`) against the base URL from `--base` (later
-from `kit dev`), at the widths and schemes of the settings, with today's file names, into one
-folder. The scenario: shoot on main, change, shoot on the branch, diff the two folders; with
-`--serve` kit starts and stops the server. It replaces acme-dashboard's `capture-app.sh` (98
-runs), which stopped Studio with `pkill -f`, and `compare.mjs` (~230 runs).
+Next for `--pages`: with `--serve`, the base URL comes from the server `kit dev` starts, and kit
+stops it after the run; `capture-app.sh` stopped Studio with `pkill -f`.
 
 ## kit probe — layout measurements
 
@@ -282,9 +412,20 @@ inline Pillow snippets.
   corner, and the pixels only one of them has are red. The line gives the sizes when they
   differ, the counts, their share of the pixels and the box around the red pixels. Red pixels
   exit with 1.
-- Next, `diff DIR_A DIR_B` pairs the files of two folders by relative path, prints a line per
-  pair as above, lists the files without a pair, and builds a sheet of the changed pairs: A, B
-  and the difference under labels. Differences or unpaired files exit with 1.
+- `diff DIR_A DIR_B` pairs the PNG, JPEG, WebP and SVG files of two folders and their
+  subfolders by relative path, without following linked folders or walking into one folder
+  when it sits inside the other, and prints a line per pair as above, then a line per file
+  without a pair and a line per `-diff.png` picture or `sheet.png` in `--out` that this run did
+  not write. That last check reads only the folders of `--out` that mirror a folder holding
+  compared images, never the compared folders, and passes over a folder it cannot read. The
+  pictures go to `--out`, a directory (by default `img/DIR_A-diff/` in the output
+  directory), under the pair's relative path; when `home.png` and `home.svg` share a folder (on
+  the Mac also `Home.svg`), their pictures keep the extension: `home.png-diff.png`. The pairs
+  with red pixels go on `sheet.png` there, a row each: A, B and the difference under labels,
+  with images at most 720 px wide, and narrower until the sheet fits the 100 million pixel
+  limit. Red pixels in any pair or a file without a pair exit with 1; an `--out` inside either
+  folder, a file and a folder, or two folders without images exit with 2. `--json` prints the
+  folders, every pair as above, `only_in_a`, `only_in_b`, the sheet and `earlier_pictures`.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
@@ -364,16 +505,68 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
 
 ## kit render — assets from templates
 
-The scheme: an HTML or SVG template, a screenshot of an element after `fonts.ready` (or
-`window.ready`) or a rasterized SVG, then PNG, JPEG or WebP and a check of the size limit.
+`kit render TEMPLATE [--preset og|email|card|icons] [--param K=V]...` makes an image from an
+HTML or SVG template and prints one line per file: path, width×height, size, warnings and, at a
+pixel ratio other than 1, the `<img width height>` to show it at.
 
-Presets:
+```
+$ kit render design/og/og.html --preset og --param 'headline=Pricing for teams and enterprises' --param image=../../public/images/art/feathers-1600.webp
+…/kit/render/og.png 1200x630 231 KB
+$ kit render lockup.html --preset email --param name=AppDock
+…/kit/render/lockup.png 276x100 5 KB  <img width="138" height="50">
+…/kit/render/lockup-dark.png 276x100 4 KB  <img width="138" height="50">
+```
 
-- **OG 1200×630.** In folio it is a palette PNG up to 250 KB and an error when the title is
-  longer than four lines; in Sundial it is JPEG q90.
-- **Email images:** 2x PNG with light and dark versions, the dimensions for `<img>` printed.
-- **Cards:** WebP q86.
-- **Icons:** favicon.svg with a dark scheme, 16 and 32 px, apple-touch 180, 1024.
+- **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
+  string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for
+  `window.ready` (a promise, or a function kit calls with the parameters) and
+  `document.fonts.ready`, all within `--timeout`; a network still busy at the end leaves them
+  5 s each. A `window.ready` that rejects, for a headline longer than the card holds, fails
+  the command. kit captures the viewport
+  (`--width`, `--height`, `--dpr`) or the element `--selector` names, transparent where the
+  template paints no background. `--scheme light,dark` renders each scheme, the dark one as
+  `NAME-dark`.
+- **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
+  `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
+  XML; a `{{K}}` left without a value exits with 2. An `.svgz` template is read gunzipped. `--param dark:K=V` adds a dark version with that value.
+- `--param dark:K=V` also sets a value for the dark version of an HTML template only.
+- The size limit: `--max-kb N` warns on every file larger than N KB and exits with 1 after
+  printing them; `--max-kb 0` turns a preset's limit off.
+- `--format png|jpeg[:Q]|webp`, or the extension of `--out`, picks the format. JPEG has no
+  transparency, so transparent pixels go on white; PNG and kit's WebP, which is lossless, keep
+  them.
+- Files go to `render/` in the output directory, named after the template. A `--out` with an
+  image extension is the file of a single image, and several images put their suffix (`-dark`)
+  before its extension; any other `--out` is a directory. An image too large for its format
+  exits with 2 before any file is written.
+
+Presets set defaults that the flags override:
+
+| Preset  | Viewport  | Ratio | Schemes     | Captures                 | Format | Limit  |
+|---------|-----------|-------|-------------|--------------------------|--------|--------|
+| none    | 1200×630  | 1     | light       | the viewport             | PNG    | none   |
+| `og`    | 1200×630  | 1     | light       | the viewport             | PNG    | 250 KB |
+| `email` | 600×600   | 2     | light, dark | the body's first element | PNG    | none   |
+| `card`  | 1080×1920 | 1     | light       | the body's first element | WebP   | none   |
+
+- `og` warns about a file that is not 1200×630. folio quantizes its cards to a 256-colour
+  palette and Sundial writes JPEG q90; kit writes full-colour PNG, and `--format jpeg:90`
+  gives Sundial's.
+- `card` writes lossless WebP where the projects' cards were WebP q86, so its files are
+  larger; `--format jpeg:86` gives a lossy file.
+- `icons` draws a square SVG, such as `favicon.svg`, to `favicon-16.png`, `favicon-32.png`,
+  `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. It warns
+  about an SVG that is not square and about transparent pixels in the 180 px icon, which iOS
+  shows black.
+
+Next, in separate PRs:
+
+- a palette PNG for `og`, so folio's art cards keep under 250 KB with room to spare;
+- lossy WebP at a quality, for `card`;
+- the dark icon set: the icons of an SVG's `prefers-color-scheme: dark` style, which resvg
+  does not apply;
+- several outputs from one template in one browser, such as folio's cards for every page and
+  post.
 
 Sources:
 
@@ -384,37 +577,81 @@ Sources:
 
 ## kit film — video from an HTML scene
 
-The scene contract stays as it is:
+The scene contract of the four project renderers stays:
 
-- `window.renderFrame(t)` draws a frame as a pure function of time, next to `assetsReady` and
-  `#stage`;
-- `film.json` sets the size, the length, the music segment and the tempo;
-- `window.CUES` and `sfx.json` set the sounds.
+- `window.renderFrame(t)` draws the frame at `t` seconds as a pure function of time, and may
+  return a promise; `window.assetsReady` is a promise kit awaits once; the frame is the box of
+  `#stage`, which for `render` must sit on whole pixels and have the film's size;
+- `film.json` next to the scene sets `width`, `height`, `duration`, `fps` (30 by default) and
+  `scale` (1), and reaches the scene as `window.FILM` before its own scripts run;
+- `window.CUES` and `sfx.json` set the sounds (not used yet).
 
-The pipeline shared by the four copies:
+`FILM` is film.json with the flags applied: `--no-captions` sets `FILM.captions = false`,
+`--param KEY=VALUE` sets a dotted path such as `music.bpm=148` (the value is JSON when it parses,
+else text), `--fps` sets `FILM.fps`. A scene without film.json gets its size and length from
+`--param width=1920 --param height=1080 --param duration=30`. `--scale` draws at that device
+pixel ratio. A missing scene, a film.json that is not an object and a film without width,
+height or duration exit with 2.
 
-- **Frames.** An element screenshot in JPEG q95 at 30 fps goes through image2pipe to libx264
-  with `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -movflags +faststart`.
-- **Sound.** AAC 192k, 48 kHz. The music is cut so that `trackDrop` falls on the film's drop.
-  Sounds are laid on with `adelay` and `amix normalize=0`, then `loudnorm I=-14 TP=-1.5` and
-  `alimiter 0.84`.
-- **Captions** are the scene's DOM; `--no-captions` sets `FILM.captions=false`.
+**`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--scale S] [--param K=V]
+[--no-captions]`**, where FILM is the film's directory (with `scene.html`) or a scene's HTML
+file, renders the film without sound:
 
-Subcommands:
+```
+$ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 1920x1080 1.2 MB
+```
 
-- `render --out --fps --crf --scale --jobs N --music F|--no-music --no-captions --param k=v`.
-  `--jobs N` renders in several tabs with a frame reordering window, as polyshop does.
-- `stills t1,t2|--every s [--sheet]`, the most common case: 283 of 551 render runs in
-  polyshop.
-- `sound [--measure]`.
+- for each frame `i` of `round(duration × fps)` it calls `renderFrame(i / fps)`, waits for the
+  images still loading and takes a JPEG q95 screenshot of `#stage`;
+- the frames go through a pipe to `ffmpeg -f image2pipe -c:v mjpeg -i -` and libx264 with
+  `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -fps_mode cfr -movflags +faststart`;
+  with `--scale` other than 1, `scale=W:H:flags=lanczos` brings the video back to the film's
+  size. There is no glob in `-i`, no `-vsync` and no `drawtext`;
+- the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
+  succeeds, so a failed or interrupted render leaves the old MP4; ffmpeg runs in its own
+  process group and is killed with it;
+- the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
+  directory; `--out` must end in `.mp4`. Every 300 frames kit prints the progress to stderr;
+- missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
+  whose box is not the film's width and height, exit with 2. The page's errors are printed as
+  warnings after the file.
+
+**`kit film stills FILM --at T1,T2… | --every S [--sheet] [--out DIR]`** takes the same scene
+flags and saves PNG frames, `still-T.png` with T to two decimals, in `film/NAME/` of kit's
+output directory or in `--out DIR`. `--every S` takes a frame every S seconds from 0 to the end.
+`--sheet` also lays them out on `sheet.png`, each under its time, through `kit img sheet`'s
+code, scaled to at most 480 pixels wide. A call takes 200 stills at most, and two times that
+give the same file name, such as 0.501 and 0.504, exit with 2. This was the most
+common run: 283 of 551 render runs in polyshop.
+
+```
+$ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --sheet
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-1.00.png 1920x1080 728 KB
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-4.50.png 1920x1080 476 KB
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-10.00.png 1920x1080 663 KB
+/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
+```
+
+Next, in separate PRs:
+
+- **`--jobs N`**: several tabs drawing frames side by side with a reordering window, as
+  polyshop does. polyshop starts a browser per job, because screenshots of pages in one
+  browser queue behind one another; this waits for the shared browser.
+- **Sound**: `--music F|--no-music` and `sound [--measure]`. AAC 192k, 48 kHz; the music is cut
+  so that `trackDrop` falls on the film's drop; the cues are laid on with `adelay` and
+  `amix normalize=0`, then `loudnorm I=-14 TP=-1.5` and `alimiter 0.84`.
 - `check --pure t,…`: the frame at time t does not change when rendered again.
 - `look MP4 --at|--every [--crop --zoom --sheet]`.
 - `probe MP4`: ffprobe, R128 loudness, black and frozen frames, freshness against the sources.
 - `web MP4 --profile 16x9|9x16|clip --poster t`: sizes 1920:1080, 1080:1920 and 720:1280, crf
   24–28, AAC 128k, the poster through `-ss t -frames:v 1 -q:v 3`.
+- Music analysis (BPM, drops).
 
-`kit` builds the ffmpeg flags itself: `-fps_mode` instead of `-vsync`, captions without
-`drawtext`, no glob in `-i`. Music analysis (BPM, drops) is not in the first version.
+The film commands share a Chromium started with the switches of `kit shot` plus
+`--allow-file-access-from-files`, which the Sundial, polyshop and ratecard renderers pass so
+that a scene can read its sibling files. polyshop and Sundial also pass `--font-render-hinting=none`, which kit does not, so
+glyph edges may differ by a hair from their renders.
 
 Sources:
 
@@ -536,7 +773,7 @@ deleted runtime/kit-pr/
 
 General cleanup stays with `box-hygiene`.
 
-**`kit issue`** shows, edits and opens issues; agents wrote `issue_edit.py` 53 times. Each
+**`kit issue`** shows, edits, opens and files issues; agents wrote `issue_edit.py` 53 times. Each
 write prints one line: the number, what it did, the URL and, for `edit`, what changed or, for
 `close --comment`, the comment's URL. With `--json` it prints the same as an object whose
 `detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
@@ -560,17 +797,39 @@ the issue endpoints too, and kit would otherwise close or rewrite the PR.
   409 after an edit made since the read, with the comment already posted.
 - `new --title T --body-file F` opens an issue.
 
-**`issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label bug] [--to N | --new]`**
+**`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
 issue in 26.
 
-- `--repo toolkit` means `owner/toolkit`; without `--repo` the repository comes from origin.
-- kit first searches the open issues by the title's words. With none similar it creates the
-  issue and prints `#N created URL`. With similar ones it writes nothing, prints the candidates
-  (number, title, date) and exits 1; the agent repeats with `--to N`, a comment on N, or
-  `--new`.
-- It sets the label when the repository has it, else warns, and appends to the body where the
-  bug was found: the slug and SHA of the current project.
+```
+$ kit issue file --title "kit issue file test, safe to ignore" --body-file body.md --repo toolkit --label bug
+#30 created http://gitea.example.com:3030/owner/toolkit/issues/30 warning: owner/toolkit has no label "bug"
+$ kit issue file --title "Safe to ignore: kit issue file test" --body-file body2.md
+#30 2026-10-29 kit issue file test, safe to ignore
+kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or file anyway with --new
+```
+
+- `--repo toolkit` takes the owner of origin's slug, so it means `owner/toolkit`, and needs
+  an origin; `--repo OWNER/REPO` works outside a project too. Without `--repo` the repository
+  is origin's.
+- Without `--to` or `--new` kit first looks for similar open issues. Gitea matches a query of
+  several words only as a phrase, so kit searches the open issues once for each of the
+  title's six longest words (lowercase, three letters or more, common words such as "the" and
+  "with" left out) and scores each issue found by its title: the shared words over the words
+  of the shorter title. An issue is similar when it shares at least half of them, and at least
+  two unless the shorter title has one word. With similar issues kit writes nothing, prints
+  them (number, creation date, title; with `--json` an array with the URL and the score), most
+  similar first, and exits 1; the agent repeats with `--to N` or `--new`. A title with no such
+  words finds nothing.
+- With none similar, or with `--new`, it opens the issue and prints `#N created URL`.
+  `--label L` puts the repository's label of that name (any case) on it by id; when the
+  repository has no such label the issue goes in without one and the line ends with a
+  warning, which `--json` gives as `detail`.
+- `--to N` adds the text as a comment on N instead and prints `#N commented URL`; it does not
+  take `--label`.
+- The issue or comment ends with a footer that says where the bug was found: `Filed with kit
+  issue file from OWNER/REPO at SHA.`, with the current project's slug (its name without an
+  origin) and the full SHA of its HEAD, or `outside any project`.
 
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
@@ -822,9 +1081,42 @@ parallel, removal of old runs.
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
-- **`sessions grep PATTERN [--since 14d] [--project NAME] [--in prompts|replies|commands|output]`**
-  prints the matches newest first, one line each: time, project, short session id, role and a
-  fragment of ~160 characters. It prints 50 lines by default, then the count of the rest.
+```
+$ kit sessions grep 'kit shot' --since 3d --project acme-dashboard --in commands --limit 2
+2026-10-29 11:37 acme-dashboard 26326807 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot http://127.0.0.1:5291/history?studio=ready --width 390 --out runtime/fu-select/probe-member…
+2026-10-29 11:34 acme-dashboard 26326807 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot --help 2>&1 | head -50; grep -n -i 'studio' docs/development/setup.md | head -30; grep -n '…
+2 more: narrow with --since, --project or --in, or raise --limit
+```
+
+**`sessions grep PATTERN [--since 14d] [--project NAME] [--in PART,...] [--limit 50]`** prints
+the transcript entries that hold PATTERN, newest first:
+
+- PATTERN is literal and case-sensitive.
+- One line per match: the UTC time to the minute, the project, the first 8 characters of the
+  session id, the role (`prompt`, `reply`, `command/TOOL`, `output`) and ~160 characters around
+  the match with whitespace folded. After `--limit` lines it prints the count of the rest;
+  `--json` prints `matches` (with the full session id and the file) and `rest`.
+- `--since` takes `14d`, `12h` or a UTC date (`2026-10-20`). Files modified earlier are not
+  opened, and entries older than that are left out.
+- `--project` takes a project's name, or a folder. A transcript's project is the folder under
+  `~/dev` of its working directory, else the last folder; a worktree under `.claude/worktrees/`
+  belongs to its repository. A folder is named by the same rule, from the root of the project
+  kit finds there, else from the folder itself.
+- `--in` limits the search to `prompts` (what the user or the launching agent typed),
+  `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
+  another tool, such as Write's path and content) and `output` (what a call returned). A Codex
+  `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
+  one per line, when each `cmd` is a lone string literal. A `cmd` built another way
+  (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search.
+- An entry repeated in several files (a resumed or forked session) prints once: a call and its
+  output by the call id, text by the line's id.
+
+On box, `kit sessions grep 'kit shot' --since 14d` reads 2,150 files and 7.3 GB, nearly all of
+it, in ~1.5 s from the page cache on 16 cores (release build, 56 MB of memory), and in ~10 s
+when a build has pushed the files out of the cache.
+
+Next, in separate PRs:
+
 - **`sessions cmds [--since] [--project] [--match REGEX]`** groups shell commands by program and
   subcommand (`git diff`, `tea api`, `kit shot`) with their count, share of errors and output
   size. With `--match` it prints the matching commands per day and project, and three examples.
@@ -834,22 +1126,36 @@ a parser again.
   the adoption check.
 
 The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
-`~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders included and a file reached through
-symlinks counted once, and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`. The Mac holds
-9.6 GB of Claude transcripts and 1 GB of Codex, box 7.5 GB and 153 MB. Token usage is left out:
-box has it (`claude-usage`, usage in `box-info`), design rule 14.
+`~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders (`subagents/`) included and a file or
+folder reached through symlinks read once (box's `~/.claude-2/projects` is a symlink to
+`~/.claude/projects`), and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`, decoded in Rust
+(box has no `.zst` files, the Mac has). The files are read on every core, largest first, and a
+line is parsed only when it holds the longest piece of the pattern without `"`, `\` and control
+characters, which JSON escapes. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
+box 7.5 GB and 153 MB. Token usage is left out: box has it (`claude-usage`, usage in
+`box-info`), design rule 14.
 
-The formats:
+The formats, as of October 2026:
 
-- Claude puts `tool_use` (`id`, `name`, `input`) in assistant lines and `tool_result`
-  (`tool_use_id`, `content`, `is_error`) in user lines, and a `timestamp` on every line. After
-  a resume the same line can appear in several files, so a call counts once by its id.
-- Codex lines are `{"type":"response_item","payload":...}`. Shell is a `function_call` named
-  `exec_command` (JSON arguments `cmd` and `workdir`), with its output in
-  `function_call_output` ("Process exited with code N", "Wall time"). Newer sessions wrap calls
-  in a `custom_tool_call` named `exec` whose input is JS with one or more
-  `tools.exec_command({"cmd": ...})`, and `custom_tool_call_output` has no exit code. Files
-  created by `apply_patch` show as `*** Add File: PATH`.
+- Claude's conversation lines start with `{"parentUuid":` and have `type` `user` or
+  `assistant`, `uuid`, `sessionId`, `cwd` and `timestamp`. Lines that start with
+  `{"type":"...` (`api-request-blob`, which repeats the whole request, `queue-operation`,
+  `last-prompt` and others) hold no conversation and are skipped unparsed, and so are user lines
+  with `isMeta` or `isCompactSummary`. A prompt is `message.content` as a string or `text`
+  blocks. Assistant lines hold `text` and `tool_use` (`id`, `name`, `input`), user lines
+  `tool_result` (`tool_use_id`, `content` as a string or blocks, `is_error`). After a resume the
+  same line can appear in several files.
+- Codex lines are `{"timestamp":...,"ordinal":N,"type":...,"payload":...}`. The first
+  `session_meta` gives the session `id` and `cwd`; a forked session repeats its parent's after
+  its own. Conversation is in `response_item`: a `message` with `role` `user`, `assistant` or
+  `developer` and `input_text` or `output_text` blocks. Developer messages, and user messages
+  that start with `# AGENTS.md instructions`, `<environment_context>` or `<user_instructions>`,
+  are injected instructions and skipped. Shell is a `function_call` named `exec_command` (`arguments` is a JSON string with
+  `cmd` and `workdir`), with its output in `function_call_output` ("Process exited with code
+  N", "Wall time"). Newer sessions wrap calls in a `custom_tool_call` named `exec` whose
+  `input` is JS with one or more `tools.exec_command({cmd:"..."})`, unquoted keys, and
+  `custom_tool_call_output` has `input_text` blocks and no exit code. Files created by
+  `apply_patch` show as `*** Add File: PATH`.
 
 ## kit replace — text in files
 
@@ -858,19 +1164,48 @@ The formats:
 name, and box's worktree isolation refused `sed` with a computed value 76 times.
 
 - **`kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--count N]
-  [--regex]`** replaces the old text with the new; `--regex` reads the old text as a regular
-  expression.
-- **`kit replace DOC.md --section '## Heading' --new-file F`** replaces the section from the
-  heading to the next heading of the same or a higher level.
+  [--regex]`** replaces every match of the old text with the new, byte for byte, so files
+  that are not UTF-8 work too. `--regex` reads the old text as a regular expression (Rust
+  `regex` syntax; `(?m)` makes `^` and `$` match at lines), and the new text may then use
+  `$1` and `${name}`. An empty old text exits 2.
+- **`kit replace DOC.md --section '## Heading' (--new TEXT | --new-file F)`** replaces the
+  section from the heading line to the last line that is not blank before the next heading of
+  the same or a higher level, or the end of the file. The new text replaces the heading too,
+  so it starts with the heading, kept or renamed; its trailing blank lines are dropped and the
+  file keeps the blank lines it had before the next heading. Lines in fenced code blocks are
+  not headings; a fence closes only with a bare line of its own character, at least as long,
+  so a three-backtick example inside a four-backtick block stays inside it. `--section` takes
+  neither `--regex` nor `--count`.
 
-A PATH is a file, a folder (only its files under git) or a quoted glob that kit expands itself,
-since zsh fails on a glob without matches.
+A PATH is a file, a folder or a quoted glob that kit expands itself, since zsh fails on a glob
+without matches. A folder and a glob cover only regular files under git (`git ls-files`, so no
+build output, symlinks or submodules); a glob follows git's glob pathspec, where `*` stays
+within a folder and `**/` crosses folders. A folder name is taken literally, so `app/[id]`
+is that folder only. git runs in the folder, or for a glob in the folder before its first part
+with a wildcard, so a path into another repository or worktree uses that repository. Paths are
+relative to the current directory. A folder or glob without files under git, a missing file
+and a folder outside git exit 2. A file named twice is edited once.
 
-All or nothing: kit checks every file first. When the matches are not as many as expected
-(`--count N` for all files together; without it, at least one in each named file), it writes
-nothing, prints the count per file and exits 1. Otherwise it prints `path: N` per changed file
-and a total, and writes each file through a temporary file that keeps its permissions, like
-`kit img`.
+All or nothing: kit reads every file and applies the change in memory first. The matches must
+be as many as expected: `--count N` for all files together; without it, at least one in each
+named file and in all files together; with `--section`, one heading per file and at least one
+in each named file. Otherwise kit writes nothing, prints the count of each named file and each
+file with matches, and exits 1:
+
+```
+$ kit replace a.txt b.txt --old alpha --new ALPHA
+a.txt: 2
+b.txt: 0
+total: 2 in 1 file
+kit: nothing written: b.txt: no match
+```
+
+On success it prints `path: N` per changed file and a total. kit writes every changed file to a
+temporary file next to it that keeps its permissions, as `kit img` does, and renames them over
+the files only when all are written; a write that fails, such as a read-only folder or a full
+disk, removes the temporary files, writes nothing and exits 1, and so does a failure of the
+first rename. If a rename fails after others, kit lists the files it wrote before the error. `--json` prints the files with their counts, the
+total and whether kit wrote them.
 
 ## kit ssh run, kit deploy
 

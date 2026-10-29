@@ -21,10 +21,19 @@ use crate::page::{self, Load, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
 use crate::{slot, tools};
 
+mod steps;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// A URL or a local HTML file.
-    target: String,
+    #[arg(required_unless_present = "pages")]
+    target: Option<String>,
+    /// Shoot every page of `[page] pages` in kit.toml on the --base site into one directory.
+    #[arg(long, conflicts_with = "target", requires = "base")]
+    pages: bool,
+    /// The site --pages shoots, such as localhost:4321.
+    #[arg(long, value_name = "URL")]
+    base: Option<String>,
     /// The output file, or a directory for several [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -84,6 +93,10 @@ pub struct Args {
     /// Take defaults from `[shot.preset.NAME]` in kit.toml.
     #[arg(long)]
     preset: Option<String>,
+    /// Run the steps of a TOML file (opens, waits, scripts, clicks, typing) in one tab per
+    /// width and scheme, and save the captures it names.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at", "pages"])]
+    steps: Option<PathBuf>,
     /// Seconds to wait for a browser slot, the page and network idle; --wait-for gets at least
     /// 5 more.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
@@ -197,7 +210,11 @@ struct Plan {
     prepare: Prepare,
     format: Format,
     slice: Option<u32>,
+    /// The target's files, one per view; empty with `--pages`.
     paths: Vec<PathBuf>,
+    /// With `--pages`, each page's URL and files.
+    pages: Vec<(String, Vec<PathBuf>)>,
+    steps: Option<steps::Steps>,
 }
 
 /// What kit changes on the page before it captures it.
@@ -215,12 +232,23 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let slot = slot::browser(plan.load.timeout)?;
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
-    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, async |browser| {
+    let target = [(plan.load.url.clone(), plan.paths.clone())];
+    let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
+    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, &[], async |browser| {
+        if let Some(steps) = &plan.steps {
+            return steps::run(browser, &plan, steps).await;
+        }
         let mut files = Vec::new();
-        for (&view, path) in plan.views.iter().zip(&plan.paths) {
-            if let Err(error) = capture(browser, &plan, view, path, &mut files).await {
-                let scheme = if view.dark { " dark" } else { "" };
-                return (files, Some(error.context(format!("{}px{scheme}", view.width))));
+        for (url, paths) in targets {
+            let load = Load { url: url.clone(), ..plan.load.clone() };
+            for (&view, path) in plan.views.iter().zip(paths) {
+                if let Err(error) = capture(browser, &plan, &load, view, path, &mut files).await {
+                    let page =
+                        if plan.pages.is_empty() { String::new() } else { format!("{url} ") };
+                    let scheme = if view.dark { " dark" } else { "" };
+                    let context = format!("{page}{}px{scheme}", view.width);
+                    return (files, Some(error.context(context)));
+                }
             }
         }
         (files, None)
@@ -276,9 +304,30 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             views.push(View::new(width, height, dpr, mobile, scheme == Scheme::Dark));
         }
     }
-    let url = page::target_url(&args.target)?;
+    // clap counts the --pages flag as given when it is off, so --base cannot require it.
+    if args.base.is_some() && !args.pages {
+        return Err(usage("--base goes with --pages"));
+    }
+    let target = if args.pages { args.base.as_deref() } else { args.target.as_deref() };
+    let url = page::target_url(target.unwrap_or_default())?;
+    if args.steps.is_some() && named.is_some() {
+        return Err(usage("--out with --steps is a directory: the steps name the files"));
+    }
+    let steps = args
+        .steps
+        .as_deref()
+        .map(|path| steps::read(path, &url, args.slice.is_some()))
+        .transpose()?;
     let out = args.out.as_deref().map(|out| (out, named.is_some()));
-    let paths = output_paths(ctx, out, &url, &views, schemes.len() > 1, format)?;
+    let several_schemes = schemes.len() > 1;
+    let (paths, pages) = if args.pages {
+        if named.is_some() {
+            return Err(usage("--out with --pages is a directory: each page gets its files"));
+        }
+        (Vec::new(), page_files(ctx, &url, out, &views, several_schemes, format)?)
+    } else {
+        (output_paths(ctx, out, &url, &views, several_schemes, format)?, Vec::new())
+    };
     let load = Load {
         url,
         wait_for: args.wait_for,
@@ -302,7 +351,42 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         format,
         slice: args.slice,
         paths,
+        pages,
+        steps,
     })
+}
+
+/// `--pages`: the URL and files of each page of `[page] pages` on `base`, named as the files of
+/// a target with that URL, in one directory.
+fn page_files(
+    ctx: &Ctx,
+    base: &str,
+    out: Option<(&Path, bool)>,
+    views: &[View],
+    several_schemes: bool,
+    format: Format,
+) -> Result<Vec<(String, Vec<PathBuf>)>> {
+    let base = url::Url::parse(base).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
+    let base = base.ok_or_else(|| usage("--base: not an http:// or https:// URL"))?;
+    let listed = ctx.project.as_ref().map_or(&[][..], |project| &project.config.page.pages);
+    if listed.is_empty() {
+        return Err(usage("--pages: no [page] pages in kit.toml"));
+    }
+    let mut pages = Vec::new();
+    let mut owners: HashMap<PathBuf, &str> = HashMap::new();
+    for path in listed {
+        let url = base.join(path).map_err(|_| usage(format!("[page] pages: {path} is not a path")));
+        let url = url?.to_string();
+        let files = output_paths(ctx, out, &url, views, several_schemes, format)?;
+        for file in &files {
+            if let Some(other) = owners.insert(file.clone(), path) {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                return Err(usage(format!("[page] pages: {other} and {path} both make {name}")));
+            }
+        }
+        pages.push((url, files));
+    }
+    Ok(pages)
 }
 
 /// The format a file name in `--out` asks for; `None` when `--out` names a directory.
@@ -385,11 +469,12 @@ fn url_stem(url: &str) -> String {
 async fn capture(
     browser: &Browser,
     plan: &Plan,
+    load: &Load,
     view: View,
     path: &Path,
     files: &mut Vec<FileResult>,
 ) -> Result<()> {
-    let visit = page::visit(browser, &plan.load, view, async |page| {
+    let visit = page::visit(browser, load, view, async |page| {
         let _: bool = evaluate(page, HIDE_CARET.into()).await?;
         let options = serde_json::to_string(&plan.prepare).unwrap_or_default();
         let _: bool = evaluate(page, format!("({PREPARE})({options}, {FULL_PAGE_SIZE})")).await?;
@@ -611,6 +696,33 @@ async fn grab(
     Ok(bytes)
 }
 
+/// The whole-pixel box of the first element that matches `selector`, scrolled into view, and
+/// whether it fits the viewport.
+pub async fn element_clip(
+    page: &chromiumoxide::Page,
+    selector: &str,
+    view: View,
+) -> Result<(Viewport, bool), Stop> {
+    let script = format!(
+        "(() => {{
+  const element = document.querySelector({selector});
+  if (!element) return null;
+  element.scrollIntoViewIfNeeded(true);
+  const box = element.getBoundingClientRect();
+  return [box.x + scrollX, box.y + scrollY, box.width, box.height];
+}})()",
+        selector = serde_json::to_string(selector).unwrap_or_default()
+    );
+    let found: Option<[f64; 4]> = evaluate(page, script).await?;
+    let [x, y, width, height] =
+        found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {selector}")))?;
+    if width == 0.0 || height == 0.0 {
+        return Err(Stop::Failed(anyhow!("{selector} has no size")));
+    }
+    let fits = width <= f64::from(view.width) && height <= f64::from(view.height);
+    Ok((enclosing(x, y, width, height), fits))
+}
+
 /// `--hide`, the `[page]` hide list and `--unstick`, given the page's size. A hidden element
 /// keeps its space (`visibility: hidden`). Sticky elements become static. Fixed ones in the
 /// viewport become absolute with their size, without transitions, as far from the left of the
@@ -692,7 +804,7 @@ const FULL_PAGE_SIZE: &str = "(() => {
 })()";
 
 /// The smallest whole-pixel rectangle around a box, as Playwright's `enclosingIntRect`.
-fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
+pub fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
     let (left, top) = ((x + 1e-3).floor(), (y + 1e-3).floor());
     let (right, bottom) = ((x + width - 1e-3).ceil(), (y + height - 1e-3).ceil());
     Viewport { x: left, y: top, width: right - left, height: bottom - top, scale: 1.0 }

@@ -132,6 +132,16 @@ pub fn stop(name: &str, grace: Duration) -> Result<Option<Record>> {
     }
 }
 
+/// Removes the pidfile under `name` if it still records process `pid`: a process cleaning up
+/// after itself leaves the pidfile of a successor alone.
+pub fn forget(name: &str, pid: i32) -> Result<()> {
+    if read(name)?.is_some_and(|record| record.pid == pid) {
+        let path = pidfile(name)?;
+        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// The names of the pidfiles that start with `prefix`, by name.
 pub fn list(prefix: &str) -> Result<Vec<String>> {
     let dir = state_dir()?.join("pids");
@@ -164,6 +174,11 @@ impl Record {
             Some(info) if info.started != self.started => false,
             _ => group_exists(self.pgid),
         }
+    }
+
+    /// Whether the process itself still runs, rather than only what it started.
+    pub fn leader_running(&self) -> bool {
+        info(self.pid).is_some_and(|info| !info.zombie && info.started == self.started)
     }
 
     /// Waits up to `limit` for the group to end, reaping the leader if kit is its parent.

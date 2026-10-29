@@ -1,0 +1,487 @@
+//! `kit film`: video from an HTML scene that draws every frame as a pure function of time, the
+//! pipeline the Sundial, polyshop, ratecard and folio renderers each wrote for themselves.
+//! The scene sets `window.renderFrame(t)` and `window.assetsReady` and draws into `#stage`;
+//! `film.json` next to it sets the size, the length and the frame rate and reaches the scene
+//! as `window.FILM`.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Process, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use chromiumoxide::Page;
+use chromiumoxide::cdp::browser_protocol::page::{
+    CaptureScreenshotFormat, CaptureScreenshotParams, Viewport,
+};
+use serde_json::{Map, Value};
+
+use crate::Ctx;
+use crate::browser::{self, View};
+use crate::img::{self, SheetArgs};
+use crate::output::{FileResult, missing, print_files, usage};
+use crate::page::{self, Load, Stop, evaluate};
+use crate::project::default_out;
+use crate::shot::enclosing;
+use crate::{doctor, slot, tools};
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// Render the scene to an H.264 MP4 without sound.
+    Render(RenderArgs),
+    /// Save frames at chosen times as PNG, optionally on one labelled sheet.
+    Stills(StillsArgs),
+}
+
+#[derive(clap::Args)]
+pub struct SceneArgs {
+    /// The film's directory with scene.html and film.json, or a scene's HTML file.
+    film: PathBuf,
+    /// The device pixel ratio frames are drawn at [default: film.json's scale, else 1]. render
+    /// scales the video back to the film's size.
+    #[arg(long)]
+    scale: Option<f64>,
+    /// Set FILM.KEY, a dotted path, to VALUE: JSON when it parses as JSON, else text.
+    #[arg(long = "param", value_name = "KEY=VALUE", value_parser = param)]
+    params: Vec<(String, Value)>,
+    /// Set FILM.captions to false.
+    #[arg(long)]
+    no_captions: bool,
+    /// Seconds to wait for a browser slot and for the scene to load.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+}
+
+#[derive(clap::Args)]
+pub struct RenderArgs {
+    #[command(flatten)]
+    scene: SceneArgs,
+    /// The MP4 file [default: kit's output directory, film/NAME.mp4].
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Frames per second, also set as FILM.fps [default: film.json's fps, else 30].
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=240))]
+    fps: Option<u32>,
+    /// x264 quality from 0 to 51, lower is better.
+    #[arg(long, default_value_t = 18, value_parser = clap::value_parser!(u8).range(0..=51))]
+    crf: u8,
+}
+
+#[derive(clap::Args)]
+pub struct StillsArgs {
+    #[command(flatten)]
+    scene: SceneArgs,
+    /// Times in seconds, comma-separated.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        required_unless_present = "every",
+        conflicts_with = "every"
+    )]
+    at: Vec<f64>,
+    /// A still every this many seconds, from 0 to the end of the film.
+    #[arg(long, value_name = "SECONDS")]
+    every: Option<f64>,
+    /// Also lay the stills out on one sheet, each under its time.
+    #[arg(long)]
+    sheet: bool,
+    /// The directory for the stills [default: kit's output directory, film/NAME].
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+/// The most stills one call takes.
+const MAX_STILLS: usize = 200;
+
+/// Shows the frames rendered so far after every this many.
+const PROGRESS: usize = 300;
+
+pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    match command {
+        Command::Render(args) => render(ctx, args),
+        Command::Stills(args) => stills(ctx, args),
+    }
+}
+
+/// A scene and its `window.FILM`, with the flags applied.
+struct Scene {
+    name: String,
+    url: String,
+    film: Map<String, Value>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration: f64,
+    scale: f64,
+    timeout: Duration,
+}
+
+impl Scene {
+    fn load(args: &SceneArgs, fps: Option<u32>) -> Result<Scene> {
+        let (html, dir) = if args.film.is_dir() {
+            (args.film.join("scene.html"), args.film.clone())
+        } else {
+            let dir = args.film.parent().filter(|dir| !dir.as_os_str().is_empty());
+            let dir = dir.unwrap_or(Path::new(".")).to_path_buf();
+            (args.film.clone(), dir)
+        };
+        if !html.is_file() {
+            return Err(usage(format!("{}: no such scene", html.display())));
+        }
+        let dir = dir.canonicalize().with_context(|| format!("reading {}", dir.display()))?;
+        let json = dir.join("film.json");
+        let mut film = match fs::read_to_string(&json) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(Value::Object(film)) => film,
+                Ok(_) => return Err(usage(format!("{}: not a JSON object", json.display()))),
+                Err(error) => return Err(usage(format!("{}: {error}", json.display()))),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", json.display())),
+        };
+        if args.no_captions {
+            film.insert("captions".into(), Value::Bool(false));
+        }
+        for (key, value) in &args.params {
+            set(&mut film, key, value.clone())?;
+        }
+        if let Some(fps) = fps {
+            film.insert("fps".into(), fps.into());
+        }
+        let number = |key: &str| film.get(key).and_then(Value::as_f64);
+        let (Some(width), Some(height), Some(duration)) =
+            (number("width"), number("height"), number("duration"))
+        else {
+            return Err(usage(format!(
+                "{}: film.json or --param must set width, height and duration",
+                html.display()
+            )));
+        };
+        let whole = |value: f64| (value.fract() == 0.0 && value >= 1.0).then_some(value as u32);
+        let (Some(width), Some(height)) = (whole(width), whole(height)) else {
+            return Err(usage("the film's width and height must be whole numbers of pixels"));
+        };
+        browser::check_sizes(&[width], height)?;
+        if !(duration > 0.0 && duration <= 3600.0) {
+            return Err(usage("the film's duration must be over 0 and up to 3600 seconds"));
+        }
+        let fps = match number("fps") {
+            None => 30,
+            Some(fps) => whole(fps).filter(|&fps| fps <= 240).ok_or_else(|| {
+                usage("the film's fps must be a whole number from 1 to 240".to_owned())
+            })?,
+        };
+        let scale = args.scale.or(number("scale")).unwrap_or(1.0);
+        if !(0.25..=8.0).contains(&scale) {
+            return Err(usage("the scale must be 0.25 to 8"));
+        }
+        let url = url::Url::from_file_path(dir.join(html.file_name().unwrap_or_default()))
+            .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", html.display()))?;
+        let name = dir.file_name().map_or("film".into(), |name| name.to_string_lossy().into());
+        let timeout = Duration::from_secs(args.timeout);
+        Ok(Scene { name, url: url.into(), film, width, height, fps, duration, scale, timeout })
+    }
+
+    /// Opens the scene, waits for its assets and runs `work` with the page and the box of
+    /// `#stage`. The browser and its slot are kit's for the whole run.
+    fn open<T>(&self, work: impl AsyncFn(&Page, Viewport) -> Result<T, Stop>) -> Result<Visit<T>> {
+        let chromium = tools::chromium().map_err(missing)?;
+        let film = serde_json::to_string(&self.film)?;
+        let load = Load {
+            url: self.url.clone(),
+            wait_for: None,
+            settle: Duration::ZERO,
+            timeout: self.timeout,
+            init_scripts: vec![format!("window.FILM = {film};")],
+        };
+        let view = View::new(self.width, self.height, Some(self.scale), false, false);
+        let _slot = slot::browser(self.timeout)?;
+        // The project renderers pass it too: scenes read their sibling files with XHR and fetch.
+        let switches = ["allow-file-access-from-files"];
+        browser::run(&chromium.path, self.timeout, &switches, async |browser| {
+            let visit = page::visit(browser, &load, view, async |page| {
+                let [x, y, width, height]: [f64; 4] = evaluate(page, READY.into()).await?;
+                work(page, enclosing(x, y, width, height)).await
+            })
+            .await?;
+            let mut warnings = visit.warnings;
+            warnings.extend(visit.errors);
+            Ok(Visit { value: visit.value, warnings })
+        })?
+    }
+}
+
+struct Visit<T> {
+    value: T,
+    warnings: Vec<String>,
+}
+
+/// Waits for the scene's assets and gives the box of `#stage`.
+const READY: &str = "Promise.resolve(window.assetsReady).then(() => {
+  const stage = document.querySelector('#stage');
+  if (!stage) throw new Error('the scene has no #stage');
+  if (typeof window.renderFrame !== 'function') throw new Error('the scene has no window.renderFrame');
+  const box = stage.getBoundingClientRect();
+  if (!box.width || !box.height) throw new Error('#stage has no size');
+  return [box.x + scrollX, box.y + scrollY, box.width, box.height];
+})";
+
+/// `KEY=VALUE` with the value read as JSON when it parses, else as text.
+fn param(text: &str) -> Result<(String, Value), String> {
+    let (key, value) = text.split_once('=').ok_or("expected KEY=VALUE")?;
+    if key.split('.').any(str::is_empty) {
+        return Err(format!("{key}: not a dotted path of names"));
+    }
+    let value = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()));
+    Ok((key.to_owned(), value))
+}
+
+/// Sets the dotted path `key` in `film`, making the objects on the way.
+fn set(film: &mut Map<String, Value>, key: &str, value: Value) -> Result<()> {
+    let (parents, last) =
+        key.rsplit_once('.').map_or((None, key), |(head, last)| (Some(head), last));
+    let mut object = film;
+    for name in parents.into_iter().flat_map(|head| head.split('.')) {
+        let entry = object.entry(name).or_insert_with(|| Value::Object(Map::new()));
+        object = entry
+            .as_object_mut()
+            .ok_or_else(|| usage(format!("--param {key}: FILM.{name} is not an object")))?;
+    }
+    object.insert(last.to_owned(), value);
+    Ok(())
+}
+
+/// Draws the frame at `t` seconds and captures `#stage` once its images have loaded.
+async fn frame(
+    page: &Page,
+    stage: &Viewport,
+    t: f64,
+    format: CaptureScreenshotFormat,
+) -> Result<Vec<u8>, Stop> {
+    let draw = format!(
+        "(async () => {{
+  await window.renderFrame({t});
+  await Promise.all([...document.images].filter((image) => !image.complete).map((image) =>
+    new Promise((done) => {{
+      image.addEventListener('load', done, {{ once: true }});
+      image.addEventListener('error', done, {{ once: true }});
+    }})));
+  return true;
+}})()"
+    );
+    let _: bool = evaluate(page, draw).await?;
+    let quality = (format == CaptureScreenshotFormat::Jpeg).then_some(95);
+    let params = CaptureScreenshotParams {
+        format: Some(format),
+        quality,
+        clip: Some(stage.clone()),
+        ..Default::default()
+    };
+    let data = page.execute(params).await?.result.data;
+    base64::engine::general_purpose::STANDARD
+        .decode(AsRef::<str>::as_ref(&data))
+        .map_err(|error| Stop::Failed(anyhow!("decoding the frame: {error}")))
+}
+
+fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
+    let ffmpeg = tools::on_path("ffmpeg")
+        .ok_or_else(|| missing(format!("no ffmpeg: {}", doctor::install_hint("ffmpeg"))))?;
+    let scene = Scene::load(&args.scene, args.fps)?;
+    // yuv420p keeps colour for 2×2 pixel blocks, so x264 refuses odd sides.
+    if scene.width % 2 == 1 || scene.height % 2 == 1 {
+        return Err(usage(format!(
+            "a {}x{} film: an H.264 video needs an even width and height",
+            scene.width, scene.height
+        )));
+    }
+    let out = match args.out {
+        Some(out) if out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) => out,
+        Some(out) => {
+            return Err(usage(format!("--out {}: kit film render writes .mp4", out.display())));
+        }
+        None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.mp4", scene.name)),
+    };
+    let total = (scene.duration * f64::from(scene.fps)).round().max(1.0) as usize;
+    let started = Instant::now();
+    let visit = scene.open(async |page, stage| {
+        // The video and the size kit reports are the film's, so the frames must be its size.
+        if (stage.width, stage.height) != (f64::from(scene.width), f64::from(scene.height)) {
+            return Err(Stop::Failed(usage(format!(
+                "#stage covers {}x{} pixels, the film is {}x{}: it must sit on whole pixels \
+                 and have the film's size",
+                stage.width, stage.height, scene.width, scene.height
+            ))));
+        }
+        let mut encoder = Encoder::start(&ffmpeg, &scene, args.crf, &out)?;
+        for index in 0..total {
+            let t = index as f64 / f64::from(scene.fps);
+            encoder.write(&frame(page, &stage, t, CaptureScreenshotFormat::Jpeg).await?)?;
+            if (index + 1) % PROGRESS == 0 {
+                let seconds = started.elapsed().as_secs();
+                eprintln!("kit: frame {}/{total}, {seconds}s", index + 1);
+            }
+        }
+        Ok(encoder)
+    })?;
+    let bytes = visit.value.finish(&out)?;
+    let (width, height) = (scene.width, scene.height);
+    let file = FileResult { path: out, width, height, bytes, warnings: visit.warnings };
+    print_files(ctx.json, &[file])
+}
+
+/// ffmpeg encoding the JPEG frames piped to it into a temporary file next to the MP4. Dropped
+/// before `finish`, it kills ffmpeg and removes the file, so a failed render leaves the old MP4.
+struct Encoder {
+    child: Child,
+    temp: PathBuf,
+    /// ffmpeg has been waited for, so its pid and group id may already be another process's.
+    reaped: bool,
+    done: bool,
+}
+
+impl Encoder {
+    fn start(ffmpeg: &Path, scene: &Scene, crf: u8, out: &Path) -> Result<Encoder> {
+        let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
+        let (temp, _) = img::temp_file(dir)?;
+        let child = Self::spawn(ffmpeg, scene, crf, &temp);
+        if child.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        Ok(Encoder { child: child?, temp, reaped: false, done: false })
+    }
+
+    fn spawn(ffmpeg: &Path, scene: &Scene, crf: u8, temp: &Path) -> Result<Child> {
+        let fps = scene.fps.to_string();
+        let mut command = Process::new(ffmpeg);
+        command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+        command.args(["-f", "image2pipe", "-framerate", &fps, "-c:v", "mjpeg", "-i", "-"]);
+        // Frames drawn at a higher pixel ratio are scaled down to the film's size.
+        if scene.scale != 1.0 {
+            command.arg("-vf").arg(format!("scale={}:{}:flags=lanczos", scene.width, scene.height));
+        }
+        command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string()]);
+        command.args(["-pix_fmt", "yuv420p", "-profile:v", "high", "-fps_mode", "cfr"]);
+        command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(temp);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .with_context(|| format!("starting {}", ffmpeg.display()))
+    }
+
+    fn write(&mut self, frame: &[u8]) -> Result<()> {
+        let stdin = self.child.stdin.as_mut().context("ffmpeg's input is closed")?;
+        if stdin.write_all(frame).is_err() {
+            let status = self.kill()?;
+            bail!("ffmpeg stopped taking frames ({status})");
+        }
+        Ok(())
+    }
+
+    /// Ends the input, waits for ffmpeg and moves the video to `out`. Returns its size.
+    fn finish(mut self, out: &Path) -> Result<u64> {
+        drop(self.child.stdin.take());
+        let status = self.child.wait();
+        self.reaped = status.is_ok();
+        let status = status?;
+        if !status.success() {
+            bail!("ffmpeg failed ({status})");
+        }
+        fs::rename(&self.temp, out).with_context(|| format!("writing {}", out.display()))?;
+        self.done = true;
+        Ok(fs::metadata(out)?.len())
+    }
+
+    /// Kills ffmpeg's group and reaps ffmpeg, in this order: until it is reaped, its pid, which
+    /// is the group id, cannot be reused by an unrelated process.
+    fn kill(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        // SAFETY: kill takes plain integers and touches no memory of ours.
+        unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+        let status = self.child.wait();
+        self.reaped = status.is_ok();
+        status
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.kill();
+        }
+        if !self.done {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
+}
+
+fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
+    let scene = Scene::load(&args.scene, None)?;
+    let times = match args.every {
+        Some(every) if !(every.is_finite() && every > 0.0) => {
+            return Err(usage("--every must be over 0 seconds"));
+        }
+        Some(every) => {
+            let count = (scene.duration / every).ceil() as usize;
+            if count > MAX_STILLS {
+                let message = format!("--every {every} gives {count} stills, at most {MAX_STILLS}");
+                return Err(usage(message));
+            }
+            (0..count).map(|index| index as f64 * every).collect()
+        }
+        None if args.at.iter().any(|t| !(t.is_finite() && *t >= 0.0)) => {
+            return Err(usage("--at takes times of 0 seconds or more"));
+        }
+        None if args.at.len() > MAX_STILLS => {
+            return Err(usage(format!("--at gives over {MAX_STILLS} stills")));
+        }
+        None => args.at,
+    };
+    // A still is named by its time to two decimals, so two times that round alike would write
+    // one file.
+    let mut stamps: Vec<String> = Vec::new();
+    for t in &times {
+        let stamp = format!("{t:.2}");
+        if stamps.contains(&stamp) {
+            return Err(usage(format!("two of the times give still-{stamp}.png")));
+        }
+        stamps.push(stamp);
+    }
+    let dir = match args.out {
+        Some(dir) => dir,
+        None => default_out(ctx.project.as_ref(), "film")?.join(&scene.name),
+    };
+    let visit = scene.open(async |page, stage| {
+        let mut frames = Vec::new();
+        for &t in &times {
+            frames.push(frame(page, &stage, t, CaptureScreenshotFormat::Png).await?);
+        }
+        Ok(frames)
+    })?;
+    let mut files = Vec::new();
+    let mut labels = Vec::new();
+    for (stamp, png) in stamps.iter().zip(&visit.value) {
+        let path = dir.join(format!("still-{stamp}.png"));
+        let bytes = img::write_file(&path, |mut file| Ok(file.write_all(png)?))?;
+        let reader =
+            image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+        let (width, height) = reader.into_dimensions().context("reading a frame")?;
+        files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
+        labels.push(format!("{stamp}s"));
+    }
+    if let Some(first) = files.first_mut() {
+        first.warnings = visit.warnings;
+    }
+    if args.sheet {
+        let paths = files.iter().map(|file| file.path.clone()).collect();
+        let width = files[0].width.min(480);
+        let sheet = SheetArgs::new(paths, labels, width, dir.join("sheet.png"));
+        files.push(img::draw_sheet(ctx, sheet)?);
+    }
+    print_files(ctx.json, &files)
+}
