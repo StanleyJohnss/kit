@@ -289,15 +289,25 @@ box and the picture.
 
 ## kit gallery — options to choose from
 
-Turns a folder of images or HTML fragments into one HTML page:
+`kit gallery FILE|DIR... [--title TEXT] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
+HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
+prints `PATH N options SIZE`. Show it to the owner with `show PATH`. ~40 times in nine projects
+the owner asked for "10 variations… make a site with these variations, I'll look and pick". The
+models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly and folio.
 
-- labels A, B, C;
-- light and dark backgrounds;
-- icons at 16/24/32/48 px.
-
-The page opens for the owner through `show`. ~40 times in nine projects the owner asked for "10
-variations… make a site with these variations, I'll look and pick". The models are
-`design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly and folio.
+- Options are labelled A, B, C … in order: files as given, and a folder's images and HTML files
+  by name. An option is named by its file stem, or by its folder and stem where stems repeat
+  (`kit gallery logos/*/mark.svg` gives `L01-thrown-bolt/mark`).
+- An image up to 128 px is an icon: large, and at 16, 24, 32 and 48 px, on light and on dark.
+  An SVG draws `currentColor`, and the fill of a mark that sets none, in each background's ink.
+  A larger SVG shows on light and on dark, a larger raster image as it is, and an HTML fragment
+  in a frame as tall as its content; a fragment carries its styles and images in itself.
+- A card's button picks the option, and the bar at the bottom shows the choice as
+  `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
+  choice when it reloads and follows the system's light or dark theme, with a button to switch.
+- `--title` names the page, the folder of the first option by default. The page goes to
+  `gallery/TITLE.html` in kit's output directory, or to `--out`: a file, or a directory for
+  `TITLE.html`. A page that would replace an option exits 2.
 
 ## kit render — assets from templates
 

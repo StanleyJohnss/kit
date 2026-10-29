@@ -114,6 +114,12 @@ pub fn absolute(path: &Path) -> PathBuf {
     folded
 }
 
+/// The letters, digits and underscores of `text`, with a dash between the runs: a file name.
+pub fn words(text: &str) -> String {
+    let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+    words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join("-")
+}
+
 /// The trimmed output of a git command run in `dir`; None when git fails or prints nothing.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;

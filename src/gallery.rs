@@ -1,0 +1,307 @@
+//! `kit gallery`: options to choose from on one HTML page. Each image, SVG or HTML fragment is
+//! a card with a letter, its name and a button to pick it, and the bar at the bottom holds the
+//! choice to copy into the chat. The page carries everything in itself.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use base64::Engine;
+use serde::Serialize;
+
+use crate::Ctx;
+use crate::img::{self, Format};
+use crate::output::{print_json, size, usage};
+use crate::project::{absolute, default_out, words};
+
+const CSS: &str = include_str!("gallery.css");
+const SCRIPT: &str = include_str!("gallery.js");
+
+/// Images up to this size are icons, shown at 16 to 48 px on light and dark.
+const ICON: u32 = 128;
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Images (PNG, JPEG, WebP, SVG), HTML fragments, or folders of them, in order.
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// The page title [default: the folder of the first option].
+    #[arg(long)]
+    title: Option<String>,
+    /// The output file, or a directory for it [default: kit's output directory].
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+/// How an option shows on its card.
+enum Body {
+    /// An icon-sized image, large and at 16 to 48 px on light and dark: an SVG in each one's ink.
+    Icon { light: String, dark: String, raster: bool },
+    /// A larger SVG on light and dark.
+    Art { light: String, dark: String },
+    /// A larger raster image, as it is.
+    Image { uri: String, width: u32, height: u32 },
+    /// An HTML fragment in a frame of its own.
+    Html(String),
+}
+
+/// What `kit gallery` wrote.
+#[derive(Serialize)]
+struct Page {
+    path: PathBuf,
+    options: usize,
+    bytes: u64,
+}
+
+pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
+    let files = options(&args.files)?;
+    let title = args.title.clone().unwrap_or_else(|| default_title(&args.files));
+    let stem = Some(words(&title)).filter(|stem| !stem.is_empty());
+    let name = format!("{}.html", stem.as_deref().unwrap_or("gallery"));
+    let path = match &args.out {
+        Some(out) => {
+            let out = absolute(&std::env::current_dir()?.join(out));
+            if out.is_dir() { out.join(name) } else { out }
+        }
+        None => default_out(ctx.project.as_ref(), "gallery")?.join(name),
+    };
+    if files.contains(&path) {
+        return Err(usage(format!("{}: the page would replace an option", path.display())));
+    }
+    let mut cards = String::new();
+    for (index, (file, name)) in files.iter().zip(names(&files)).enumerate() {
+        cards.push_str(&card(&label(index), &name, &body(file)?));
+    }
+    let page = format!(
+        "<!doctype html>\n<html lang=\"ru\">\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>{title}</title>\n<style>\n{CSS}</style>\n<div class=\"wrap\">\n\
+         <header class=\"top\"><h1>{title}</h1><p>Вариантов: {count}</p>\
+         <button type=\"button\" class=\"btn\" id=\"theme\">Переключить тему</button></header>\n\
+         <div class=\"list\">{cards}</div>\n\
+         <div class=\"bar\" role=\"status\"><p><span id=\"choice\" data-prefix=\"Вариант\" \
+         data-empty=\"Выберите вариант\"></span><small>Скопируйте строку и отправьте её в чат\
+         </small></p><button type=\"button\" class=\"btn\" id=\"copy\" data-idle=\"Скопировать\" \
+         data-done=\"Скопировано\">Скопировать</button></div>\n</div>\n<script>\n{SCRIPT}</script>\n",
+        title = escape(&title),
+        count = files.len(),
+    );
+    let bytes = img::write_file(&path, |mut file| Ok(file.write_all(page.as_bytes())?))?;
+    let written = Page { path, options: files.len(), bytes };
+    if ctx.json {
+        return print_json(&written);
+    }
+    let noun = if written.options == 1 { "option" } else { "options" };
+    println!("{} {} {noun} {}", written.path.display(), written.options, size(written.bytes));
+    Ok(())
+}
+
+/// The files to show, in order: a folder gives its images and HTML files by name.
+fn options(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let cwd = std::env::current_dir()?;
+    let mut files = Vec::new();
+    for input in inputs {
+        let input = absolute(&cwd.join(input));
+        if input.is_dir() {
+            let entries = std::fs::read_dir(&input)
+                .map_err(|error| usage(format!("{}: {error}", input.display())))?;
+            let mut found: Vec<PathBuf> = entries
+                .filter_map(|entry| Some(entry.ok()?.path()))
+                .filter(|path| path.is_file() && kind(path).is_some())
+                .collect();
+            if found.is_empty() {
+                return Err(usage(format!("{}: no images or HTML files", input.display())));
+            }
+            found.sort();
+            files.extend(found);
+        } else if kind(&input).is_some() {
+            files.push(input);
+        } else {
+            let shown = input.display();
+            return Err(usage(format!("{shown}: kit gallery shows images, SVG and HTML files")));
+        }
+    }
+    Ok(files)
+}
+
+enum Kind {
+    Svg,
+    Raster,
+    Html,
+}
+
+fn kind(path: &Path) -> Option<Kind> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "svg" => Some(Kind::Svg),
+        "png" | "jpg" | "jpeg" | "webp" => Some(Kind::Raster),
+        "html" | "htm" => Some(Kind::Html),
+        _ => None,
+    }
+}
+
+/// The first option's folder, or the folder given first.
+fn default_title(inputs: &[PathBuf]) -> String {
+    let first = absolute(&std::env::current_dir().unwrap_or_default().join(&inputs[0]));
+    let folder = if first.is_dir() { Some(first.as_path()) } else { first.parent() };
+    let name = folder.and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned());
+    name.unwrap_or_else(|| "gallery".into())
+}
+
+/// Each option's name: its file stem, or its folder and stem where stems repeat.
+fn names(files: &[PathBuf]) -> Vec<String> {
+    let stems: Vec<String> = files
+        .iter()
+        .map(|file| file.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+        .collect();
+    let repeated = |stem: &String| stems.iter().filter(|other| *other == stem).count() > 1;
+    files
+        .iter()
+        .zip(&stems)
+        .map(|(file, stem)| match file.parent().and_then(Path::file_name) {
+            Some(folder) if repeated(stem) => format!("{}/{stem}", folder.to_string_lossy()),
+            _ => stem.clone(),
+        })
+        .collect()
+}
+
+fn body(path: &Path) -> Result<Body> {
+    let read =
+        || std::fs::read(path).map_err(|error| usage(format!("{}: {error}", path.display())));
+    match kind(path) {
+        Some(Kind::Html) => {
+            // A fragment without a doctype renders in quirks mode, where the page fills its
+            // frame and the frame cannot shrink to it.
+            let html = String::from_utf8_lossy(&read()?).into_owned();
+            let doctype = html
+                .trim_start()
+                .get(..9)
+                .is_some_and(|start| start.eq_ignore_ascii_case("<!doctype"));
+            Ok(Body::Html(if doctype { html } else { format!("<!doctype html>\n{html}") }))
+        }
+        Some(Kind::Svg) => {
+            let (width, height, _) = img::describe(path)?;
+            let text = String::from_utf8_lossy(&read()?).into_owned();
+            let size = img::svg_size(path)?;
+            let [light, dark] = ["#14161a", "#f3f4f6"].map(|ink| svg_uri(&inked(&text, ink, size)));
+            if width.max(height) <= ICON {
+                Ok(Body::Icon { light, dark, raster: false })
+            } else {
+                Ok(Body::Art { light, dark })
+            }
+        }
+        _ => {
+            let (width, height, format) = img::describe(path)?;
+            let mime = match format {
+                Format::Jpeg(_) => "image/jpeg",
+                Format::Webp => "image/webp",
+                Format::Png => "image/png",
+            };
+            let data = base64::engine::general_purpose::STANDARD.encode(read()?);
+            let uri = format!("data:{mime};base64,{data}");
+            if width.max(height) <= ICON {
+                Ok(Body::Icon { light: uri.clone(), dark: uri, raster: true })
+            } else {
+                Ok(Body::Image { uri, width, height })
+            }
+        }
+    }
+}
+
+fn svg_uri(svg: &str) -> String {
+    let data = base64::engine::general_purpose::STANDARD.encode(svg);
+    format!("data:image/svg+xml;base64,{data}")
+}
+
+/// The SVG with an ink for `currentColor`, which is also the fill of a mark that sets none, and
+/// a viewBox, so that an <img> of it takes the colour of its background's text and scales;
+/// attributes the root has stay as they are.
+fn inked(svg: &str, ink: &str, (width, height): (f64, f64)) -> String {
+    let Some(start) = svg
+        .match_indices("<svg")
+        .map(|(at, _)| at)
+        .find(|&at| svg[at + 4..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/'))
+    else {
+        return svg.to_owned();
+    };
+    let tag = &svg[start..start + svg[start..].find('>').unwrap_or(svg.len() - start)];
+    let mut added = String::new();
+    if !has_attribute(tag, "color") {
+        added.push_str(&format!(" color=\"{ink}\""));
+    }
+    if !has_attribute(tag, "fill") {
+        added.push_str(" fill=\"currentColor\"");
+    }
+    if !has_attribute(tag, "viewBox") {
+        added.push_str(&format!(" viewBox=\"0 0 {width} {height}\""));
+    }
+    let at = start + 4;
+    format!("{}{added}{}", &svg[..at], &svg[at..])
+}
+
+fn has_attribute(tag: &str, name: &str) -> bool {
+    tag.match_indices(name).any(|(at, _)| {
+        let before = tag[..at].chars().next_back().is_some_and(char::is_whitespace);
+        before && tag[at + name.len()..].trim_start().starts_with('=')
+    })
+}
+
+/// A, B … Z, then AA, AB …
+fn label(index: usize) -> String {
+    let letter = |n: usize| char::from(b'A' + (n % 26) as u8);
+    match index / 26 {
+        0 => letter(index).to_string(),
+        tens => format!("{}{}", letter(tens - 1), letter(index)),
+    }
+}
+
+fn card(label: &str, name: &str, body: &Body) -> String {
+    let name = escape(name);
+    let view = match body {
+        Body::Icon { light, dark, raster } => {
+            // A raster icon grows with its pixels showing; the sizes show it as a page would.
+            let pixel = if *raster { " pixel" } else { "" };
+            let pane = |theme: &str, uri: &str| {
+                let sizes: String = [16, 24, 32, 48]
+                    .map(|px| {
+                        format!(
+                            "<figure><img src=\"{uri}\" width=\"{px}\" height=\"{px}\" alt=\"\">\
+                             <figcaption>{px}</figcaption></figure>"
+                        )
+                    })
+                    .concat();
+                format!(
+                    "<div class=\"pane {theme}\"><img class=\"hero{pixel}\" src=\"{uri}\" \
+                     alt=\"\"><div class=\"sizes\">{sizes}</div></div>"
+                )
+            };
+            format!("<div class=\"panes\">{}{}</div>", pane("light", light), pane("dark", dark))
+        }
+        Body::Art { light, dark } => {
+            let pane = |theme: &str, uri: &str| {
+                format!(
+                    "<div class=\"pane {theme}\"><img class=\"art\" src=\"{uri}\" alt=\"\"></div>"
+                )
+            };
+            format!("<div class=\"panes\">{}{}</div>", pane("light", light), pane("dark", dark))
+        }
+        Body::Image { uri, width, height } => format!(
+            "<div class=\"shot\"><img src=\"{uri}\" width=\"{width}\" height=\"{height}\" \
+             alt=\"\"></div>"
+        ),
+        Body::Html(html) => {
+            format!("<iframe srcdoc=\"{}\" title=\"{label}\"></iframe>", escape(html))
+        }
+    };
+    format!(
+        "\n<article class=\"card\" data-label=\"{label}\" data-name=\"{name}\"><header>\
+         <span class=\"label\">{label}</span><h2>{name}</h2><button type=\"button\" \
+         class=\"btn pick\" data-off=\"Выбрать\" data-on=\"Выбрано\" aria-pressed=\"false\">\
+         Выбрать</button></header>{view}</article>"
+    )
+}
+
+/// Text for HTML, in content or in a quoted attribute.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}

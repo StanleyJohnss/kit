@@ -24,6 +24,7 @@ mod sheet;
 mod svg;
 
 pub use sheet::SheetArgs;
+pub use svg::size as svg_size;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -667,6 +668,13 @@ impl Input {
         }
         reader(&self.path)?.decode().map_err(|error| unreadable(&self.path, &error))
     }
+}
+
+/// An image's size from its header, or the size an SVG declares in whole pixels, and the format
+/// of its results: a missing file or one that is not an image is a usage error.
+pub fn describe(path: &Path) -> Result<(u32, u32, Format)> {
+    let Input { width, height, format, .. } = Input::open(path)?;
+    Ok((width, height, format))
 }
 
 fn reader(path: &Path) -> Result<ImageReader<BufReader<File>>> {
