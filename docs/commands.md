@@ -30,17 +30,19 @@ come from the transcript study described there.
   `<state>/browser/<hash>/profile/DevToolsActivePort`, and later commands connect there. They
   connect one at a time under the flock `<state>/browser/<hash>/launch.lock`, so two never
   start two browsers. A keeper that is gone, or a Chromium that does not answer, is replaced:
-  kit stops its process group, Chromium with it, removes the profile and starts anew.
-  Chromium's output is in `<state>/browser/<hash>/chromium.log`.
+  kit stops its process group, Chromium with it, removes the profile and starts anew. On Linux
+  Chromium also dies with a keeper that was killed outright, and a keeper whose Chromium exits
+  removes the profile and its pidfile and exits too. Chromium's output is in
+  `<state>/browser/<hash>/chromium.log`.
 - Each command works in browser contexts of its own, a fresh one per page, and disposes them
   when it ends; it never closes the shared Chromium. A command that is killed outright loses
   its connection, and Chromium disposes its contexts by itself.
 - Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds
-  old (default 120), it ends Chromium (SIGTERM, then SIGKILL after 5 s), removes the profile
-  and its pidfile, and exits. The next command starts a new Chromium, which takes about a
-  second.
+  old (default 120, read by the command that starts the keeper), it ends Chromium (SIGTERM,
+  then SIGKILL after 5 s), removes the profile and its pidfile, and exits. The next command
+  starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
 - Commands that use the browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
   Chromium at once. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
