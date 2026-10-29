@@ -51,8 +51,9 @@ pub struct Args {
     timeout: u64,
 }
 
+/// What kit waits for; a `Url` whose `status` is None takes any 2xx status.
 pub enum Target {
-    Url { url: String, status: u16, client: reqwest::blocking::Client },
+    Url { url: String, status: Option<u16>, client: reqwest::blocking::Client },
     Port(u16),
     File { path: PathBuf, contains: Option<String> },
     Pid(i32),
@@ -71,26 +72,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let timeout = Duration::from_secs(args.timeout);
     let target = Target::new(args)?;
     let start = Instant::now();
-    let deadline = start + timeout;
-    let mut before = None;
-    let (ready, last) = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match target.check(left.min(ATTEMPT)) {
-            Ok(ready) => break (true, ready),
-            Err(seen) if Instant::now() >= deadline => {
-                // The deadline cuts the last request short, so its timeout hides what the
-                // attempt before it saw.
-                let last = match before {
-                    Some(before) if seen == NO_ANSWER => before,
-                    _ => seen,
-                };
-                break (false, last);
-            }
-            Err(seen) => {
-                before = Some(seen);
-                thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
-            }
-        }
+    let (ready, last) = match target.until(start + timeout) {
+        Ok(ready) => (true, ready),
+        Err(last) => (false, last),
     };
     let outcome =
         Outcome { target: target.label(), ready, seconds: start.elapsed().as_secs_f64(), last };
@@ -114,7 +98,7 @@ impl Target {
             return Err(usage("--contains goes with --file"));
         }
         if let Some(url) = args.url {
-            return Target::url(url, args.status.unwrap_or(200));
+            return Target::url(url, Some(args.status.unwrap_or(200)));
         }
         if let Some(port) = args.port {
             return Ok(Target::Port(port));
@@ -126,10 +110,9 @@ impl Target {
         Ok(Target::Pid(args.pid.unwrap_or_default()))
     }
 
-    /// A check that `url` answers with `status`.
-    pub fn url(url: String, status: u16) -> Result<Target> {
-        let scheme = url::Url::parse(&url).map(|parsed| parsed.scheme().to_owned());
-        if !matches!(scheme.as_deref(), Ok("http" | "https")) {
+    /// A check that `url` answers with `status`, or with any 2xx status for None.
+    pub fn url(url: String, status: Option<u16>) -> Result<Target> {
+        if !http_url(&url) {
             return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
         }
         // ring, a smaller build than reqwest's default provider, aws-lc.
@@ -149,6 +132,30 @@ impl Target {
         }
     }
 
+    /// Checks every `POLL` until the target is ready or `deadline` passes. Returns what made it
+    /// ready, or the last thing kit saw.
+    pub fn until(&self, deadline: Instant) -> Result<String, String> {
+        let mut before = None;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.check(left.min(ATTEMPT)) {
+                Ok(ready) => return Ok(ready),
+                Err(seen) if Instant::now() >= deadline => {
+                    // The deadline cuts the last request short, so its timeout hides what the
+                    // attempt before it saw.
+                    return Err(match before {
+                        Some(before) if seen == NO_ANSWER => before,
+                        _ => seen,
+                    });
+                }
+                Err(seen) => {
+                    before = Some(seen);
+                    thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+                }
+            }
+        }
+    }
+
     /// What became ready, or what kit saw instead; `limit` bounds a request.
     pub fn check(&self, limit: Duration) -> Result<String, String> {
         let attempt = limit.max(Duration::from_millis(100));
@@ -158,7 +165,11 @@ impl Target {
                     if error.is_timeout() { NO_ANSWER.into() } else { root(&error) }
                 })?;
                 let answered = format!("answered {}", response.status());
-                if response.status() == *status { Ok(answered) } else { Err(answered) }
+                let ready = match status {
+                    Some(status) => response.status() == *status,
+                    None => response.status().is_success(),
+                };
+                if ready { Ok(answered) } else { Err(answered) }
             }
             Target::Port(port) => {
                 let mut refused = Vec::new();
@@ -192,8 +203,14 @@ impl Target {
     }
 }
 
+/// An http:// or https:// URL.
+pub fn http_url(url: &str) -> bool {
+    let scheme = url::Url::parse(url).map(|parsed| parsed.scheme().to_owned());
+    matches!(scheme.as_deref(), Ok("http" | "https"))
+}
+
 /// The innermost cause of a request error, such as "Connection refused (os error 111)".
-pub fn root(error: &reqwest::Error) -> String {
+fn root(error: &reqwest::Error) -> String {
     let mut cause: &dyn std::error::Error = error;
     while let Some(source) = cause.source() {
         cause = source;

@@ -7,15 +7,17 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command as Process, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
+use crate::gitea::git;
 use crate::output::{missing, print_json, short, size, usage};
-use crate::project::{default_out, words};
-use crate::tools;
+use crate::project::{default_out, new_log, stamp, words};
+use crate::ssh::host_name;
+use crate::{tools, wait};
 
 const SCRIPT: &str = include_str!("deploy.sh");
 const KEEP: usize = 5;
@@ -65,7 +67,8 @@ struct Target {
     paths: Vec<String>,
     keep: usize,
     after: String,
-    health: Option<String>,
+    /// The health URL and its check.
+    health: Option<(String, wait::Target)>,
 }
 
 /// deploy.sh on the host over ssh; its stderr goes to the log, or to kit's without one.
@@ -79,6 +82,8 @@ struct Remote<'a> {
 struct Outcome {
     release: String,
     bytes: u64,
+    /// The working tree had changes or untracked files, which the deploy leaves out.
+    uncommitted: bool,
     /// The release that was live before, if any.
     previous: Option<String>,
     /// What the health check saw, or None without a `health` URL.
@@ -101,9 +106,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let target = Target::new(&project.config.deploy)?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
     let timeout = Duration::from_secs(args.timeout);
+    // A log of its own for each run; each call to the host appends to it.
     let log_path = |action: &str| -> Result<PathBuf> {
         let dir = default_out(Some(project), "deploy")?;
-        Ok(dir.join(format!("{}-{}-{action}.log", words(&target.host), utc_stamp())))
+        Ok(new_log(&dir, &format!("{}-{}-{action}", words(&target.host), stamp(false)))?.0)
     };
     let say = |line: String| {
         if !ctx.json {
@@ -182,21 +188,16 @@ fn deploy(
     let plain = |path: &&String| !path.starts_with(':') && !path.contains(['*', '?', '[']);
     for path in target.paths.iter().filter(plain) {
         let object = format!("HEAD:./{}", path.trim_end_matches('/'));
-        let found = Process::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["cat-file", "-e", &object])
-            .stderr(Stdio::null())
-            .status()
-            .context("running git")?;
-        if !found.success() {
+        if git(root, &["cat-file", "-e", &object]).is_err() {
             return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
         }
     }
-    if !git(root, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
-        say("uncommitted changes stay out: kit deploys HEAD".into());
+    // Untracked files count too: a build directory git does not ignore stays out as well.
+    let uncommitted = !git(root, &["status", "--porcelain"])?.is_empty();
+    if uncommitted {
+        say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
     }
-    let release = format!("{}-{}", utc_stamp(), git(root, &["rev-parse", "--short", "HEAD"])?);
+    let release = format!("{}-{}", stamp(true), git(root, &["rev-parse", "--short", "HEAD"])?);
     let start = Instant::now();
     let mut archive = Process::new("git")
         .arg("-C")
@@ -224,6 +225,7 @@ fn deploy(
     let mut outcome = Outcome {
         release: release.clone(),
         bytes,
+        uncommitted,
         log: remote.log.map(Path::to_path_buf).unwrap_or_default(),
         ..Outcome::default()
     };
@@ -244,9 +246,9 @@ fn deploy(
     ));
     outcome.failure = remote.after(timeout).unwrap_or_else(|error| Some(format!("{error:#}")));
     if outcome.failure.is_none()
-        && let Some(url) = &target.health
+        && let Some((url, check)) = &target.health
     {
-        match health(url, timeout) {
+        match check.until(Instant::now() + timeout) {
             Ok(seen) => {
                 say(format!("{url}: {seen}"));
                 outcome.health = Some(seen);
@@ -287,7 +289,10 @@ fn deploy(
         }
         // A failed release leaves the list, so a later rollback cannot pick it.
         match remote.remove(&[&release]) {
-            Ok(()) => say(format!("removed {release}")),
+            Ok(()) => {
+                say(format!("removed {release}"));
+                outcome.removed.push(release);
+            }
             Err(error) => errors.push(format!("removing {release} failed: {error:#}")),
         }
         outcome.error = (!errors.is_empty()).then(|| errors.join("; "));
@@ -345,8 +350,8 @@ fn rollback(
         bail!(failure);
     }
     let seen = match &target.health {
-        Some(url) => {
-            let seen = health(url, timeout).map_err(|seen| {
+        Some((url, check)) => {
+            let seen = check.until(Instant::now() + timeout).map_err(|seen| {
                 anyhow::anyhow!("{url}: no 2xx answer in {}s: {seen}", timeout.as_secs())
             })?;
             say(format!("{url}: {seen}"));
@@ -360,14 +365,11 @@ fn rollback(
 /// The releases past the newest `keep`, oldest first, never one of `spared`: the live one and
 /// the one a rollback goes back to.
 fn stale(releases: &[String], spared: &[Option<String>], keep: usize) -> Vec<String> {
-    let mut kept = 0;
     let mut old: Vec<String> = releases
         .iter()
         .rev()
-        .filter(|release| {
-            kept += 1;
-            kept > keep && !spared.iter().flatten().any(|name| name == *release)
-        })
+        .skip(keep)
+        .filter(|release| !spared.iter().flatten().any(|name| name == *release))
         .cloned()
         .collect();
     old.reverse();
@@ -409,8 +411,10 @@ impl Remote<'_> {
                     .append(true)
                     .open(log)
                     .with_context(|| format!("writing {}", log.display()))?;
-                // The header separates the calls, so an error quotes its own call's lines.
-                writeln!(file, "{HEADER}{action} {}", args.join(" "))?;
+                // The header separates the calls, so an error quotes its own call's lines; it
+                // stays one line when an argument, such as `after`, has several.
+                let args = args.join(" ").replace(['\n', '\r'], " ");
+                writeln!(file, "{HEADER}{action} {args}")?;
                 Stdio::from(file)
             }
             None => Stdio::inherit(),
@@ -524,7 +528,7 @@ impl Remote<'_> {
 impl Target {
     fn new(config: &DeployConfig) -> Result<Target> {
         let host = config.host.clone().ok_or_else(|| usage("kit.toml: [deploy] needs host"))?;
-        if host.is_empty() || host.starts_with('-') || host.contains(char::is_whitespace) {
+        if !host_name(&host) {
             return Err(usage(format!("kit.toml: [deploy] host {host:?} is not a host")));
         }
         let base = config.path.clone().ok_or_else(|| usage("kit.toml: [deploy] needs path"))?;
@@ -539,53 +543,21 @@ impl Target {
         if keep == 0 {
             return Err(usage("kit.toml: [deploy] keep must be at least 1"));
         }
-        if let Some(url) = &config.health {
-            let scheme = url::Url::parse(url).map(|parsed| parsed.scheme().to_owned());
-            if !matches!(scheme.as_deref(), Ok("http" | "https")) {
+        let health = match &config.health {
+            Some(url) if !wait::http_url(url) => {
                 return Err(usage(format!("kit.toml: [deploy] health {url}: not an http(s) URL")));
             }
-        }
+            Some(url) => Some((url.clone(), wait::Target::url(url.clone(), None)?)),
+            None => None,
+        };
         Ok(Target {
             host,
             base,
             paths: config.paths.clone(),
             keep,
             after: config.after.clone().unwrap_or_default(),
-            health: config.health.clone(),
+            health,
         })
-    }
-}
-
-/// Asks `url` every half second until it answers with a 2xx status or `timeout` passes.
-/// Returns what the last answer was, such as "answered 200 OK".
-fn health(url: &str, timeout: Duration) -> Result<String, String> {
-    // ring, a smaller build than reqwest's default provider, aws-lc.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    // reqwest takes the proxy from the proxy variables and leaves out the hosts in NO_PROXY.
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let seen = match client
-            .get(url)
-            .timeout(left.clamp(Duration::from_millis(100), Duration::from_secs(5)))
-            .send()
-        {
-            Ok(response) if response.status().is_success() => {
-                return Ok(format!("answered {}", response.status()));
-            }
-            Ok(response) => format!("answered {}", response.status()),
-            Err(error) => crate::wait::root(&error),
-        };
-        if Instant::now() >= deadline {
-            return Err(seen);
-        }
-        thread::sleep(
-            Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())),
-        );
     }
 }
 
@@ -596,41 +568,9 @@ fn release_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
-/// The trimmed stdout of a git command in `root`.
-fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let output =
-        Process::new("git").arg("-C").arg(root).args(args).output().context("running git")?;
-    if !output.status.success() {
-        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
 /// A word the host's shell reads back as `text`.
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
-}
-
-/// YYYYMMDDTHHMMSSZ in UTC: release names sort by the time of the deploy.
-fn utc_stamp() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let now = now as libc::time_t;
-    // SAFETY: tm is plain data, so all zeros is a valid value, and gmtime_r writes only into
-    // the tm it is given.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::gmtime_r(&now, &mut tm);
-        tm
-    };
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    )
 }
 
 #[cfg(test)]
@@ -688,6 +628,7 @@ mod tests {
         fn target(&self, health: Option<String>) -> Target {
             let base = self.dir.join("host").display().to_string();
             let after = "cat version > ../../after".into();
+            let health = health.map(|url| (url.clone(), wait::Target::url(url, None).unwrap()));
             Target { host: "stub".into(), base, paths: vec![], keep: 2, after, health }
         }
 
@@ -753,6 +694,7 @@ mod tests {
         let failing = bench.target(Some(format!("http://127.0.0.1:{port}/")));
         let failed = bench.deploy(&failing, "2");
         assert!(failed.failure.is_some() && failed.rolled_back);
+        assert_eq!(failed.removed, vec![failed.release.clone()]);
         assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
         assert_eq!(fs::read_to_string(bench.dir.join("host/after")).unwrap(), "1");
         assert_eq!(bench.releases(), vec![first.release.clone()]);

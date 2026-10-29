@@ -1487,7 +1487,8 @@ removed 1 old releases, kept 5
 ```
 
 1. `git archive --format=tar.gz HEAD -- PATHS` goes to the host over ssh; uncommitted changes
-   stay out, and kit says so. On the host it unpacks into `releases/NAME.partial` and renames
+   and untracked files that git does not ignore stay out, and kit says so (`uncommitted` in
+   `--json`). On the host it unpacks into `releases/NAME.partial` and renames
    that to `releases/NAME`, where NAME is the UTC time and the short SHA, so names sort by the
    time of the deploy, and records the live release in `releases/NAME.previous`. A name that
    exists, or an archive that fails, stops the deploy with the live release untouched, and the
@@ -1500,7 +1501,7 @@ removed 1 old releases, kept 5
 3. kit prints the switch, then runs `after`, when set, with `sh -c` in `current` as a call of
    its own. It waits for it up to `--timeout`; past that it stops waiting, though the command
    may still run on the host, and counts it as a failure. Then the health URL must answer with
-   a 2xx status, asked every half second through the proxy until `--timeout`.
+   a 2xx status, asked every 200 ms through the proxy until `--timeout`, as `kit wait` does.
 4. A failed `after` or health check switches `current` back to the release that was live,
    runs `after` again for it, removes the failed release and exits 1. On a first deploy there
    is nothing to go back to: the failed release stays live, and kit exits 1.
@@ -1515,12 +1516,24 @@ cannot tell. `rollback` without RELEASE picks the release that was live before t
 was deployed, or, when that one is gone, the newest release older than the live one; it
 switches to it, runs `after` and the health check, and a failure there exits 1 and stays on
 that release. Every call is
-`ssh -o BatchMode=yes -o ConnectTimeout=15 -T -- HOST sh -c SCRIPT kit ACTION ...` with kit's
-script and its arguments quoted for the host's shell, so the host needs a POSIX `sh`, `tar`
-and `gzip`, and nothing of kit. The host's stderr, `after`'s output among it, goes to
-`deploy/HOST-TIME-deploy.log` (`-rollback.log`) in kit's output directory, and an error quotes
-its last line. `--json` prints `release`, `bytes`, `previous`, `health`, `failure`, `live`
-(null when kit cannot tell), `rolled_back`, `removed`, `error` and `log`; for `rollback`,
+`ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT
+kit ACTION ...` with kit's script and its arguments quoted for the host's shell. The host needs
+nothing of kit, but it needs:
+
+- a Bourne-style login shell (`sh`, `bash`, `dash`, `zsh`): the quoted script spans several
+  lines, which csh and tcsh refuse, and fish reads backslashes inside single quotes;
+- a POSIX `sh`, `tar`, `gzip` and `readlink`;
+- `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
+  uses `mv -h`.
+
+`--timeout` bounds `after` and the health check; the upload, the switch, the list and the
+removals have no limit besides ssh's keepalives, and `list` ignores it. The host's stderr,
+`after`'s output among it, goes to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
+(`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
+second run in the same second, and an error quotes its last line. `--json` prints `release`,
+`bytes`, `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
+`rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`
+and `log`; for `rollback`,
 `release`, `previous`, `health` and `log`; for `list`, `live` and `releases`. Settings
 missing or wrong exit 2.
 
