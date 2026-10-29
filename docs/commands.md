@@ -2234,8 +2234,9 @@ removed old release 20261027T110312Z-0c9a7e1
      does an `abort` kit could not write: the host switches back when its wait for the verdict
      runs out. kit says so, names `deploy list` and prints `"settled": false` in `--json`.
 
-   A SIGHUP right after a SIGHUP is no second signal: a closing terminal sends two. kit then
-   prints the outcome, with `--json` too, writes its last line to the log as well, and exits
+   A SIGTERM or SIGHUP right after the same signal is no second signal, since one stop often
+   sends it twice: GNU `timeout` signals kit and then its group, and a closing terminal sends
+   two hangups. A second Ctrl-C (SIGINT) is one. kit then prints the outcome, with `--json` too, writes its last line to the log as well, and exits
    with 128 + the signal (130, 143, 129). A signal kit ignored at start, such as SIGINT in a
    script's background job, stays ignored.
 
