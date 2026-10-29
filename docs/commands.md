@@ -60,7 +60,7 @@ come from the transcript study described there.
   starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
 - Commands that use the browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
-  Chromium at once. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
+  Chromium at once; `kit film render --jobs N` takes one per tab. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
   least 2. A command that waits for a slot says so on stderr and gives up after its
   `--timeout`.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
@@ -657,7 +657,7 @@ else text), `--fps` sets `FILM.fps`. A scene without film.json gets its size and
 pixel ratio. A missing scene, a film.json that is not an object and a film without width,
 height or duration exit with 2.
 
-**`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--scale S] [--param K=V]
+**`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--jobs N] [--scale S] [--param K=V]
 [--no-captions] [--music F | --no-music]`**, where FILM is the film's directory (with
 `scene.html`) or a scene's HTML file, renders the film with its soundtrack:
 
@@ -701,6 +701,14 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   effects only; a missing `--music` file, bad `music` values, a cue sfx.json does not name and
   cues without sfx.json exit with 2. Of the `music` values only `limit` is checked when no
   music plays, since the limiter finishes the effects too;
+- `--jobs N` (1 to 32) draws the frames in N tabs of the shared browser side by side, each a
+  scene loaded on its own and taking a browser slot; N is at most the machine's slots and the
+  film's frames. Each tab takes the next frame nobody has drawn and waits while it is 48
+  frames past the one the encoder takes next, so finished frames do not pile up in memory, and
+  the frames reach ffmpeg in order. A tab draws a frame after a different run of frames than
+  one tab would, so the video matches the one-tab render only for a scene `film check --pure`
+  passes. Four tabs took mac-demo's first 4 s from 7.1 s to 4.2 s on the Mac; a scene that
+  keeps no state rendered byte-identical. The page errors of all tabs are printed once each;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
   directory, or `DIR-STEM` when FILM is an HTML file other than `scene.html`, STEM being its
   name without `.html`, so the scenes of one directory get files of their own; `--out` must end
@@ -727,6 +735,23 @@ $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --she
 /tmp/kit/film/mac-demo/still-4.50.png 1920x1080 476 KB
 /tmp/kit/film/mac-demo/still-10.00.png 1920x1080 663 KB
 /tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
+```
+
+**`kit film check FILM --pure T1,T2… [--out DIR]`** takes the same scene flags and checks that
+the scene draws the frame at each T the same whatever it drew before, which `render --jobs`
+relies on. In one tab it draws the times in order, then ten frames spread over the film, then
+the times again backwards, and compares each pair of PNG drawings pixel by pixel. A pure frame
+prints `T: pure`; one that changed prints the count of changed pixels, their box and both
+drawings, saved as `pure-T-first.png` and `pure-T-again.png` in `film/NAME/` of kit's output
+directory or in `--out DIR`, for `kit img diff`, and kit exits with 1. Times follow the rules
+of `stills`; `--json` prints `frames` (`t`, `pure`, `differing`, `box`, `drawings`) and
+`warnings`.
+
+```
+$ kit film check ~/dev/polyshop/design/video/films/mac-demo --pure 2,3.5
+2.00s: 8520 pixels changed, box 778,19 1090x912: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-again.png
+3.50s: 256050 pixels changed, box 57,172 1797x891: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-again.png
+kit: 2 of 2 frames changed when drawn again
 ```
 
 The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
@@ -822,14 +847,7 @@ $ kit film sound ~/dev/polyshop/design/video/films/results --no-music --measure
 -15.4 LUFS, true peak -1.4 dBTP, range 10.7 LU
 ```
 
-Next, in separate PRs:
-
-- **`--jobs N`**: several tabs drawing frames side by side with a reordering window, as
-  polyshop does. polyshop starts a browser per job, because screenshots of pages in one
-  browser queue behind one another; this waits for the shared browser.
-- `check --pure t,…`: the frame at time t does not change when drawn again after other
-  frames, which `--jobs` relies on.
-- Music analysis (BPM, drops).
+Next, in a separate PR: music analysis (BPM, drops).
 
 The film commands share a Chromium started with the switches of `kit shot` plus
 `--allow-file-access-from-files`, which the Sundial, polyshop and ratecard renderers pass so
