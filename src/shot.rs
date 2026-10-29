@@ -19,21 +19,25 @@ use crate::img::{self, Format};
 use crate::output::{FileResult, missing, print_files, usage};
 use crate::page::{self, Load, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
-use crate::{slot, tools};
+use crate::{dev, slot, tools};
 
 mod steps;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// A URL or a local HTML file.
-    #[arg(required_unless_present = "pages")]
+    /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
+    #[arg(required_unless_present_any = ["pages", "serve"])]
     target: Option<String>,
     /// Shoot every page of `[page] pages` in kit.toml on the --base site into one directory.
-    #[arg(long, conflicts_with = "target", requires = "base")]
+    #[arg(long, conflicts_with = "target")]
     pages: bool,
     /// The site --pages shoots, such as localhost:4321.
     #[arg(long, value_name = "URL")]
     base: Option<String>,
+    /// Shoot the project's dev server: the one this worktree runs, or one kit dev starts and
+    /// kit stops after the run.
+    #[arg(long, conflicts_with = "base")]
+    serve: bool,
     /// The output file, or a directory for several [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -215,6 +219,8 @@ struct Plan {
     /// With `--pages`, each page's URL and files.
     pages: Vec<(String, Vec<PathBuf>)>,
     steps: Option<steps::Steps>,
+    /// The server of `--serve`, stopped when the plan is dropped if kit started it.
+    _server: Option<dev::Served>,
 }
 
 /// What kit changes on the page before it captures it.
@@ -308,11 +314,22 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     if args.base.is_some() && !args.pages {
         return Err(usage("--base goes with --pages"));
     }
-    let target = if args.pages { args.base.as_deref() } else { args.target.as_deref() };
-    let url = page::target_url(target.unwrap_or_default())?;
+    if args.pages && args.base.is_none() && !args.serve {
+        return Err(usage("--pages needs --base or --serve"));
+    }
     if args.steps.is_some() && named.is_some() {
         return Err(usage("--out with --steps is a directory: the steps name the files"));
     }
+    if args.pages && named.is_some() {
+        return Err(usage("--out with --pages is a directory: each page gets its files"));
+    }
+    let path = if args.pages { "/" } else { args.target.as_deref().unwrap_or("/") };
+    let server = args.serve.then(|| dev::serve(ctx, path)).transpose()?;
+    let target = if args.pages { args.base.as_deref() } else { args.target.as_deref() };
+    let url = match &server {
+        Some(server) => server.url.clone(),
+        None => page::target_url(target.unwrap_or_default())?,
+    };
     let steps = args
         .steps
         .as_deref()
@@ -321,9 +338,6 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let out = args.out.as_deref().map(|out| (out, named.is_some()));
     let several_schemes = schemes.len() > 1;
     let (paths, pages) = if args.pages {
-        if named.is_some() {
-            return Err(usage("--out with --pages is a directory: each page gets its files"));
-        }
         (Vec::new(), page_files(ctx, &url, out, &views, several_schemes, format)?)
     } else {
         (output_paths(ctx, out, &url, &views, several_schemes, format)?, Vec::new())
@@ -353,6 +367,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         paths,
         pages,
         steps,
+        _server: server,
     })
 }
 

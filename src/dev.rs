@@ -10,7 +10,7 @@ use std::process::{Command as Process, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
@@ -24,6 +24,9 @@ const DEFAULT: &str = "web";
 
 /// Pidfiles of dev servers are `dev-<worktree hash>-<name>`.
 const PREFIX: &str = "dev-";
+
+/// Seconds `kit dev start` and `--serve` wait for a server to answer.
+const START_TIMEOUT: u64 = 120;
 
 /// How long a server may take to end after SIGTERM before it gets SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
@@ -64,7 +67,7 @@ pub struct StartArgs {
     /// A server from [dev.servers] [default: web, the [dev] command]
     name: Option<String>,
     /// Seconds to wait for the server to answer.
-    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = START_TIMEOUT, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
     /// Open the server for the owner through box's `show --port`.
     #[arg(long)]
@@ -93,13 +96,38 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     let project = project(ctx)?;
     let name = args.name.as_deref().unwrap_or(DEFAULT);
+    let up = up(project, name, args.timeout)?;
+    report(ctx, name, &up.record, &up.seen(), args.open)
+}
+
+/// A server `up` found running or started, with the lock on its starts.
+struct Up {
+    key: String,
+    record: Record,
+    /// How long the server took to answer, when kit started it.
+    started: Option<Duration>,
+    lock: File,
+}
+
+impl Up {
+    fn seen(&self) -> String {
+        match self.started {
+            Some(took) => format!("ready after {:.1}s", took.as_secs_f64()),
+            None => "already running".into(),
+        }
+    }
+}
+
+/// Starts server `name` of the project and waits until it answers, or waits for the one this
+/// worktree already runs.
+fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
     let key = key(&project.root, name)?;
     let (command, ready) = spec(project, name)?;
-    deadline(args.timeout)?;
+    deadline(timeout)?;
     // One start at a time per server, so two calls never start it twice. The time spent waiting
     // for another start does not count against --timeout.
-    let _guard = lock(&key)?;
-    let deadline = deadline(args.timeout)?;
+    let lock = lock(&key)?;
+    let deadline = deadline(timeout)?;
     if let Some(mut record) = process::read(&key)? {
         if record.running() {
             if let Some(url) = &record.url {
@@ -107,17 +135,17 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
                 if record.ready {
                     // A server that answered once stays up when it fails now: an agent may be
                     // using it, and a compile error can fail its page for a while.
-                    if let Err(error) = until_ready(&record, &url, deadline, args.timeout) {
+                    if let Err(error) = until_ready(&record, &url, deadline, timeout) {
                         eprintln!("{}", tail(&record.log));
                         return Err(error);
                     }
                 } else {
                     // A start cut off before the server answered leaves it running unchecked.
-                    ready_or_stop(&key, &record, &url, deadline, args.timeout)?;
+                    ready_or_stop(&key, &record, &url, deadline, timeout)?;
                     mark_ready(&key, &mut record)?;
                 }
             }
-            return report(ctx, name, &record, "already running", args.open);
+            return Ok(Up { key, record, started: None, lock });
         }
         process::stop(&key, GRACE)?;
     }
@@ -136,10 +164,47 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     let mut record = spawned?;
     let begun = Instant::now();
     let ready = format!("http://localhost:{port}{ready}");
-    ready_or_stop(&key, &record, &ready, deadline, args.timeout)?;
+    ready_or_stop(&key, &record, &ready, deadline, timeout)?;
     mark_ready(&key, &mut record)?;
-    let seen = format!("ready after {:.1}s", begun.elapsed().as_secs_f64());
-    report(ctx, name, &record, &seen, args.open)
+    Ok(Up { key, record, started: Some(begun.elapsed()), lock })
+}
+
+/// The dev server of `--serve` and the URL of a path on it. Dropping it stops the server when
+/// kit started it.
+pub struct Served {
+    pub url: String,
+    /// The server's key and the lock that keeps other starts waiting while kit uses it.
+    started: Option<(String, File)>,
+}
+
+/// Starts the project's `web` server, or takes the one the worktree runs, for a command that
+/// opens `path` on it.
+pub fn serve(ctx: &Ctx, path: &str) -> Result<Served> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err(usage(format!("{path}: with --serve the target is a path such as /pricing")));
+    }
+    let project = ctx.project.as_ref();
+    let project = project
+        .ok_or_else(|| usage("--serve runs in a git worktree or a directory with kit.toml"))?;
+    let up = up(project, DEFAULT, START_TIMEOUT)?;
+    let (seen, base) = (up.seen(), up.record.url.clone().unwrap_or_default());
+    // Built before anything else can fail, so a server kit started is stopped on any error.
+    let mut served = Served { url: String::new(), started: up.started.map(|_| (up.key, up.lock)) };
+    let after = if served.started.is_some() { "kit stops it after the run" } else { "it stays" };
+    eprintln!("kit: {DEFAULT} {base} {seen}, {after}");
+    let url = url::Url::parse(&base).and_then(|base| base.join(path));
+    served.url = url.map_err(|_| anyhow!("{DEFAULT} {base:?}: cannot open {path} on it"))?.into();
+    Ok(served)
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        if let Some((key, _)) = &self.started
+            && let Err(error) = process::stop(key, GRACE)
+        {
+            eprintln!("kit: warning: stopping {DEFAULT}: {error:#}");
+        }
+    }
 }
 
 /// The moment `timeout` seconds from now; exits with 2 when the clock cannot hold it.
