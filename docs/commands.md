@@ -24,7 +24,8 @@ come from the transcript study described there.
     `kit shot --pages`;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
-  - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
+  - `[site]`: `forbidden`, the words `kit site check` reports in visible text, and
+    `indexable`, whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
@@ -923,9 +924,10 @@ request short and it times out, kit names what the attempt before it saw. `--jso
 
 ## kit site check — site checks
 
-`kit site check TARGET [--timeout 30]` opens every page of a site at 1440, 390 and 360 and
-checks it the way `~/dev/appdock/tests/smoke.spec.ts` does. TARGET is a site such as
-`localhost:4321` or `https://example.com`. The pages are, in order:
+`kit site check [TARGET] [--live URL] [--timeout 30]` opens every page of a site at 1440, 390
+and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do.
+TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
+site over HTTP as well, or alone without TARGET. The pages are, in order:
 
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
@@ -944,6 +946,7 @@ line each, after the page's path:
 / anchor: a "Pricing" -> #pricing: no such element
 / 360 overflow 28px: div +28
 / console error: analytics failed to load
+/ axe color-contrast: main > p and 2 more: Element has insufficient color contrast of 1.91 (…
 /gone.html status 404
 /about.html no problems
 kit: problems on 4 of 22 pages
@@ -960,6 +963,13 @@ kit: problems on 4 of 22 pages
   page shows more than once;
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or `name` (`#top` is fine), as on a one-page site whose section was renamed;
+- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at 1440, one line per rule:
+  the first element, how many more there are, and what is wrong with the first. axe-core 4.13.0
+  is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
+  frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
+  sandboxed frames, where axe cannot run and would hold the audit up;
+- `axe failed`: the audit itself failed, such as when the page's own axe-core is running; the
+  width's other checks stand;
 - `did not load`: the page did not open within `--timeout`; its other widths are skipped.
 
 The text checks read visible text, as `kit probe` does: text inside `[role=img]` mockups,
@@ -969,12 +979,45 @@ fonts still loading) print as `warning:` lines and leave the exit code alone. Pr
 page exit 1. `--json` prints an array with one object per page: `url`, `status`, `problems`
 and `warnings`. `--timeout` bounds the browser slot, each sitemap and each page load.
 
+`--live URL` takes an `https://` URL and checks the site as search engines and link previews
+meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
+The certificate is checked on every request: an expired one, or one for another host, shows as
+`did not load`. The results come after TARGET's, one per URL, with paths on URL:
+
+```
+$ kit site check --live https://verifio.example
+http://verifio.example/ no problems
+https://www.verifio.example/ no problems
+/robots.txt no Sitemap line
+/sitemap.xml no sitemap, here or at /sitemap-index.xml
+/ noindex: X-Robots-Tag "noindex, nofollow, noarchive, nosnippet, noimageindex"
+kit: problems on 3 of 5 pages
+```
+
+- `http://HOST/` and the www twin (`www.HOST`, or HOST without `www.`, when its name resolves;
+  `www.HOST` only when a made-up name under HOST does not, as under the wildcards of github.io
+  and netlify.app) must reach URL's origin over https with 200, in at most 2 redirects, each
+  permanent; a 302, 303 or 307 is reported as `temporary redirect`;
+- `/robots.txt` must answer 200, name the sitemap in a `Sitemap:` line and not
+  `Disallow: /` for `User-agent: *`. When the site is not indexable, a missing robots.txt and
+  sitemap are fine;
+- the sitemaps robots.txt names, else the first of `/sitemap.xml` and `/sitemap-index.xml`
+  that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
+  sitemaps are checked in its report;
+- every page, from `[page] pages`, else the sitemap, else URL alone, must answer 200 without a
+  redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
+  may say `noindex` or `none`; with `indexable = false` one of them must. Its
+  `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
+  once.
+
+When `/robots.txt` does not load at all, the live check stops there. Pages are fetched one at a
+time: the 344 pages of astro.build take about two minutes.
+
 Next:
 
-- accessibility by axe WCAG 2.2 AA, without the `[role=img]` mockups and sandboxed frames, as
-  in `~/dev/appdock/scripts/axe.mjs` and `tests/a11y.spec.ts`; axe-core embedded in the binary
-  and run in the page;
-- `--live URL`: noindex and robots, the sitemap, OG images, TLS and redirects.
+- `--live`: a certificate that expires within 14 days. reqwest gives no certificate through the
+  proxy tunnel, so it needs a TLS verifier of kit's own that records it;
+- `--live`: fetch pages in parallel.
 
 ## kit test — test selection
 
