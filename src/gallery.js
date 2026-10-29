@@ -46,10 +46,22 @@
   }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at
   // that height. Content that grows or moves with the frame's height, as a 100vh hero or a bar
-  // fixed to the bottom does, gets a screen of 720 px to scroll in. A frame fits again when its
-  // width or its content's size changes.
+  // fixed to the bottom does, gets a screen of 720 px to scroll in, and so does a fixed box
+  // that reaches below the content. A frame fits again when its width or its content's size
+  // changes.
   const SCREEN = 720;
   const PROBE = 100;
+  // Content that follows its frame later, through a transition or a script that reads the
+  // window's height, would refit it without end: a frame fitted more than 30 times at one
+  // width within a second keeps the screen from then on.
+  const screens = new WeakSet();
+  const fits = new WeakMap();
+  const restless = (frame) => {
+    const [now, width, last] = [performance.now(), frame.clientWidth, fits.get(frame)];
+    const times = last?.width === width ? last.times.filter((time) => now - time < 1000) : [];
+    fits.set(frame, { width, times: [...times, now] });
+    return times.length >= 30;
+  };
   const fit = (frame) => {
     const doc = frame.contentDocument;
     if (doc?.URL !== 'about:srcdoc' || !doc.body) return;
@@ -63,15 +75,22 @@
       const bar = doc.compatMode === 'CSS1Compat' ? frame.clientHeight - page.clientHeight : 0;
       if (bar > 0) frame.style.height = `${height + border + bar}px`;
     };
+    if (screens.has(frame) || restless(frame)) {
+      screens.add(frame);
+      show(SCREEN);
+      return;
+    }
     // The lower edges of the content's boxes, fixed ones too.
-    const bottoms = () => [...doc.body.querySelectorAll('*')]
-      .map((element) => element.getBoundingClientRect().bottom);
+    const boxes = [...doc.body.querySelectorAll('*')];
+    const bottoms = () => boxes.map((element) => element.getBoundingClientRect().bottom);
     // In a frame of no height the page would get a vertical scrollbar and wrap narrower than it
-    // shows, so it is measured without one, unless it always shows one.
-    const root = getComputedStyle(page).overflowY;
-    const viewport = root === 'visible' ? getComputedStyle(doc.body).overflowY : root;
+    // shows, so it is measured without one, unless it always shows one or keeps room for it.
+    const style = getComputedStyle(page);
+    const own = style.overflowY === 'visible' ? getComputedStyle(doc.body) : style;
     const scrollbar = page.style.scrollbarWidth;
-    if (viewport !== 'scroll') page.style.scrollbarWidth = 'none';
+    if (own.overflowY !== 'scroll' && !style.scrollbarGutter?.startsWith('stable')) {
+      page.style.scrollbarWidth = 'none';
+    }
     view.scrollTo({ left: 0, top: 0, behavior: 'instant' });
     show(0);
     const natural = page.scrollHeight;
@@ -80,8 +99,12 @@
     show(natural + PROBE);
     const [grown, low] = [page.scrollHeight > natural + PROBE + 1, bottoms()];
     show(natural);
-    const moved = bottoms().some((bottom, index) => Math.abs(bottom - low[index]) > 1);
-    if (grown || moved) show(SCREEN);
+    const edges = bottoms();
+    const moved = edges.some((bottom, index) => Math.abs(bottom - low[index]) > 1);
+    // A fixed box has no offset parent.
+    const fixed = boxes.some((element, index) => element.offsetParent === null
+      && element.getBoundingClientRect().height > 0 && edges[index] > natural + 1);
+    if (grown || moved || fixed) show(SCREEN);
     view.scrollTo({ left: x, top: y, behavior: 'instant' });
   };
   // While frames fit, a spacer holds the page's height, so the scroll does not move. A change
