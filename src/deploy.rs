@@ -82,7 +82,8 @@ enum Command {
     Rollback { release: Option<String> },
     /// List the releases on the host, oldest first, and mark the live one.
     List,
-    /// Remove the lock a deploy or rollback killed with SIGKILL left on the host.
+    /// Remove the lock a stopped deploy or rollback, or a switch that ended without a result,
+    /// left on the host.
     Unlock,
 }
 

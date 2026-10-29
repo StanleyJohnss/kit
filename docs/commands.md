@@ -2122,7 +2122,7 @@ web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
 **`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
 **`deploy unlock`** removes the lock that a deploy or rollback left on the host when it was
-stopped before its switch started.
+stopped before its switch started, or that a switch which ended without a result left.
 
 ```toml
 [deploy]
@@ -2190,8 +2190,9 @@ removed old release 20261027T110312Z-0c9a7e1
      one more, as the host counts whole seconds) the whole group, the children of `after`
      among them, gets SIGTERM, and SIGKILL 3 seconds later, and `after` counts as failed
      (`after did not finish in Ns and was stopped`). What `after` leaves running when it ends
-     in time, such as a server it starts, stays. On a host without `setsid`, such as macOS,
-     `after` runs until it ends;
+     in time, such as a server it starts, stays; give it a log of its own, since what it
+     prints goes to `runs/ID.out`, which the next deploy removes. On a host without `setsid`,
+     such as macOS, `after` runs until it ends;
    - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
      verdict, the file `runs/ID.verdict`;
    - on `ok`, keeps the release and removes the releases older than the newest `keep`, never
@@ -2266,11 +2267,12 @@ host's shell. The host needs nothing of kit, but it needs:
   ended without a result.
 
 `--timeout`, up to 86400 seconds (a day), bounds `after`, the health check and, with 60
-seconds more, the host's wait for the verdict; the build runs to the end, the upload has no limit besides ssh's keepalives, and every
-other call ends after 60 seconds. The build's output and the host's stderr, the transaction's
-output with `after`'s among it, go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log` (`-rollback.log`)
-in kit's output directory, named in local time with `-2`, `-3` added for a second run in the
-same second, and an error quotes its last line. `--json` prints `release`, `bytes`,
+seconds more, the host's wait for the verdict; the build runs to the end, the upload has no
+limit besides ssh's keepalives, a poll of the state ends after 70 seconds, and every other
+call after 60. The build's output and the host's stderr, the transaction's output with
+`after`'s among it, go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log` (`-rollback.log`) in kit's
+output directory, named in local time with `-2`, `-3` added for a second run in the same
+second, and an error quotes its last line. `--json` prints `release`, `bytes`,
 `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
 `rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`,
 `interrupted` (the signal's name, or null), `settled` (false when kit left the transaction to
