@@ -1,14 +1,175 @@
 # kit deploy's side on the host, run as `sh -c SCRIPT kit ACTION BASE [ARG...]`. A release is
-# a directory BASE/releases/NAME; BASE/current is a link to the live one.
+# a directory BASE/releases/NAME; BASE/current is a link to the live one. A switch is a
+# transaction that runs on the host on its own, so nothing depends on the connection once it
+# started: BASE/runs/ID.state records its steps, and kit writes its verdict to ID.verdict.
 set -eu
 action=$1
 base=$2
 shift 2
+runs=$base/runs
 
 # The release `current` links to, or nothing.
 live() {
     target=$(readlink "$base/current" 2>/dev/null) || target=
     printf '%s\n' "${target##*/}"
+}
+
+# Points current at release $1 in one rename.
+switch() {
+    if [ ! -d "$base/releases/$1" ]; then
+        echo "kit: no release $1 in $base/releases" >&2
+        return 1
+    fi
+    if [ -e "$base/current" ] && [ ! -L "$base/current" ]; then
+        echo "kit: $base/current is not a link; move it away first" >&2
+        return 1
+    fi
+    rm -f "$base/current.next" || return 1
+    ln -s "releases/$1" "$base/current.next" || return 1
+    if [ "$(uname)" = Darwin ]; then
+        mv -hf "$base/current.next" "$base/current"
+    else
+        mv -Tf "$base/current.next" "$base/current"
+    fi
+}
+
+# Runs `after` ($2) in the live release, in a subshell of its own; `timeout`, where the host
+# has it, stops it after $1 seconds, and it then exits 124.
+after() (
+    if [ -z "$2" ]; then exit 0; fi
+    echo "== kit deploy after $(live)"
+    cd "$base/current" || exit 1
+    start=$(date +%s)
+    code=0
+    limit=$1
+    if timeout --version >/dev/null 2>&1; then
+        # GNU's: SIGTERM to the command's process group, SIGKILL 3 seconds later.
+        timeout -k 3 "$1" sh -c "$2" || code=$?
+    elif command -v timeout >/dev/null 2>&1; then
+        # BusyBox's: SIGTERM to `sh -c` alone, which leaves its 143 rather than 124.
+        timeout "$1" sh -c "$2" || code=$?
+    else
+        limit=
+        sh -c "$2" || code=$?
+    fi
+    case $code in 124 | 137 | 143)
+        if [ -n "$limit" ] && [ $(($(date +%s) - start)) -ge "$limit" ]; then exit 124; fi
+        ;;
+    esac
+    exit "$code"
+)
+
+# Removes release $1, out of the list first, so a delete that fails partway leaves no half
+# release. A NAME.partial alone is an upload a signal stopped.
+remove() {
+    dir=$base/releases/$1
+    rm -rf -- "$dir.partial" || return 1
+    if [ -e "$dir" ]; then
+        mv -- "$dir" "$dir.partial" || return 1
+        rm -rf -- "$dir.partial" || return 1
+    fi
+    rm -f -- "$dir.previous"
+}
+
+# Removes the lock when $1 holds it, or whoever holds it without $1.
+unlock() {
+    if [ $# -gt 0 ] && [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$1" ]; then
+        echo "kit: $base/deploy.lock is no longer this deploy's; left as it is" >&2
+        return 1
+    fi
+    rm -rf -- "$base/deploy.lock"
+}
+
+# The number of lines in file $1.
+lines() {
+    count=0
+    while IFS= read -r _; do count=$((count + 1)); done <"$1"
+    echo "$count"
+}
+
+# Waits up to $1 seconds or until the file $2 exists; fractions of a second where `sleep`
+# takes them.
+await() {
+    end=$(($(date +%s) + $1))
+    while [ ! -e "$2" ] && [ "$(date +%s)" -lt "$end" ]; do
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+}
+
+# The switch as a transaction: ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER. Switches to
+# RELEASE and runs AFTER; once AFTER passed it records `ready` and waits up to WAIT seconds for
+# kit's verdict. `ok` keeps RELEASE; `abort`, a failed AFTER or no verdict switches back to the
+# release that was live and runs AFTER for it. MODE `deploy` then removes RELEASE, which was
+# never good, and after an `ok` removes the releases past the newest KEEP. In every case the
+# lock goes and the last line of the state is `done OUTCOME LIVE`.
+transact() {
+    set +e
+    id=$1 mode=$2 release=$3 owner=$4 seconds=$5 wait=$6 keep=$7 command=$8
+    note() { printf '%s\n' "$*" >>"$runs/$id.state"; }
+    verdict() { cat "$runs/$id.verdict" 2>/dev/null; }
+    discard() {
+        if [ "$mode" = deploy ]; then
+            if remove "$release"; then note "removed $release"; else note "remove-failed $release"; fi
+        fi
+    }
+    previous=$(live)
+    word=
+    if [ "$(verdict)" = abort ]; then
+        note "verdict abort"
+        discard
+        outcome=unchanged
+    elif ! switch "$release"; then
+        note "switch-failed"
+        discard
+        outcome=unchanged
+    else
+        note "switched $previous"
+        after "$seconds" "$command"
+        code=$?
+        note "after $code"
+        if [ "$code" = 0 ]; then
+            note ready
+            await "$wait" "$runs/$id.verdict"
+            word=$(verdict)
+            note "verdict ${word:-none}"
+        fi
+        if [ "$word" = ok ]; then
+            outcome=kept
+            if [ "$mode" = deploy ]; then prune; fi
+        elif [ -z "$previous" ] || [ "$previous" = "$release" ]; then
+            outcome=stays
+        elif switch "$previous"; then
+            note "back $previous"
+            after "$seconds" "$command"
+            note "back-after $?"
+            discard
+            outcome=rolled-back
+        else
+            note "back-failed $previous"
+            outcome=failed
+        fi
+    fi
+    unlock "$owner" || note "unlock-failed"
+    note "done $outcome $(live)"
+}
+
+# Removes the releases past the newest $keep, oldest first, never $release or $previous, the one
+# a rollback goes back to. Release names sort by the time of the deploy.
+prune() {
+    count=0
+    for dir in "$base"/releases/*; do
+        case $dir in *.partial) continue ;; esac
+        if [ -d "$dir" ]; then count=$((count + 1)); fi
+    done
+    for dir in "$base"/releases/*; do
+        case $dir in *.partial) continue ;; esac
+        if [ ! -d "$dir" ]; then continue; fi
+        if [ "$count" -le "$keep" ]; then break; fi
+        count=$((count - 1))
+        name=${dir##*/}
+        if [ "$name" = "$release" ] || [ "$name" = "$previous" ]; then continue; fi
+        if remove "$name"; then note "pruned $name"; else note "prune-failed $name"; fi
+    done
 }
 
 case $action in
@@ -51,43 +212,53 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
     # The release live before this one, which a rollback goes back to.
     live >"$name.previous"
     ;;
-switch) # NAME: points current at the release in one rename.
-    cd "$base"
-    if [ ! -d "releases/$1" ]; then
-        echo "kit: no release $1 in $base/releases" >&2
+start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detached from the
+    # connection: HUP ignored, as nohup does, stdin from /dev/null and output to ID.out.
+    if [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$4" ]; then
+        echo "kit: $base/deploy.lock is not this deploy's" >&2
         exit 1
     fi
-    if [ -e current ] && [ ! -L current ]; then
-        echo "kit: $base/current is not a link; move it away first" >&2
-        exit 1
-    fi
-    previous=$(live)
-    rm -f current.next
-    ln -s "releases/$1" current.next
-    if [ "$(uname)" = Darwin ]; then mv -hf current.next current; else mv -Tf current.next current; fi
-    # kit reads this line to know the switch happened.
-    echo "switched $previous"
+    mkdir -p "$runs"
+    # The lock is ours, so every other run has ended.
+    rm -f -- "$runs"/*
+    (
+        trap '' HUP
+        transact "$@"
+    ) </dev/null >"$runs/$1.out" 2>&1 &
+    echo "$!" >"$runs/$1.pid"
+    : >>"$runs/$1.state"
+    echo started
     ;;
-after) # SECONDS COMMAND: runs COMMAND in the live release; `timeout`, where the host has it,
-    # stops it after SECONDS, and the call then exits 124.
-    cd "$base/current"
-    if ! command -v timeout >/dev/null 2>&1; then
-        exec sh -c "$2" >&2
+status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after SECONDS; then
+    # `gone` when the transaction ended without its last line. With that line, or gone, its
+    # output goes to stderr.
+    state=$runs/$1.state
+    if [ ! -f "$state" ]; then
+        echo none
+        exit 0
     fi
-    start=$(date +%s)
-    code=0
-    if timeout --version >/dev/null 2>&1; then
-        # GNU's: SIGTERM to the command's process group, SIGKILL 3 seconds later.
-        timeout -k 3 "$1" sh -c "$2" >&2 || code=$?
-    else
-        # BusyBox's: SIGTERM to `sh -c` alone, which leaves its 143 rather than 124.
-        timeout "$1" sh -c "$2" >&2 || code=$?
-    fi
-    case $code in 124 | 137 | 143)
-        if [ $(($(date +%s) - start)) -ge "$1" ]; then exit 124; fi
-        ;;
-    esac
-    exit "$code"
+    alive() {
+        pid=$(cat "$runs/$1.pid" 2>/dev/null) || pid=
+        [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null
+    }
+    end=$(($(date +%s) + $2))
+    while [ "$(lines "$state")" -le "$3" ] && [ "$(date +%s)" -lt "$end" ] && alive "$1"; do
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    # Asked before the state is read, so a transaction that ended has written all of it.
+    running=1
+    alive "$1" || running=
+    finished=
+    while IFS= read -r line; do
+        echo "state $line"
+        case $line in done\ *) finished=1 ;; esac
+    done <"$state"
+    if [ -z "$finished" ] && [ -z "$running" ]; then echo gone; fi
+    if [ -n "$finished" ] || [ -z "$running" ]; then cat "$runs/$1.out" >&2 2>/dev/null || :; fi
+    ;;
+verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
+    printf '%s\n' "$2" >"$runs/$1.verdict.next"
+    mv -f -- "$runs/$1.verdict.next" "$runs/$1.verdict"
     ;;
 lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time changes the host,
     # and removes the .partial directories that an interrupted upload or removal left.
@@ -109,12 +280,8 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
     # every deploy and rollback: `list` skips it.
     rm -rf -- "$base"/releases/*.partial || echo "kit: a releases/*.partial stays; remove it on the host" >&2
     ;;
-unlock) # [OWNER]: removes the lock when OWNER holds it, or whoever holds it without OWNER.
-    if [ $# -gt 0 ] && [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$1" ]; then
-        echo "kit: $base/deploy.lock is no longer this deploy's; left as it is" >&2
-        exit 1
-    fi
-    rm -rf -- "$base/deploy.lock"
+unlock) # [OWNER]
+    unlock "$@"
     ;;
 list) # The live release and every release, one per line with a prefix, since a login
     # script on the host may print lines of its own.
@@ -140,15 +307,7 @@ remove) # NAME...: never the live one.
             echo "kit: $name is live; not removed" >&2
             exit 1
         fi
-        # Out of the list first, so a delete that fails partway leaves no half release. A
-        # NAME.partial alone is an upload a signal stopped.
-        dir=$base/releases/$name
-        rm -rf -- "$dir.partial"
-        if [ -e "$dir" ]; then
-            mv -- "$dir" "$dir.partial"
-            rm -rf -- "$dir.partial"
-        fi
-        rm -f -- "$dir.previous"
+        remove "$name"
     done
     ;;
 *)

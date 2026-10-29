@@ -1,13 +1,13 @@
 //! `kit deploy`: publishes the committed tree to a host over ssh. Each deploy unpacks into a
-//! release directory of its own and points the `current` link at it with one rename; a failed
-//! `after` command or health check points it back, and so does a signal that comes before
-//! they passed. The host's side is `deploy.sh`.
+//! release directory of its own; the switch to it is a transaction that runs on the host
+//! detached from the connection: it points the `current` link at the release with one rename,
+//! runs `after`, and keeps the release only when kit confirms it healthy, else it switches back
+//! on its own. The host's side is `deploy.sh`.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command as Process, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
@@ -27,8 +27,14 @@ use crate::{process, tools, wait};
 
 const SCRIPT: &str = include_str!("deploy.sh");
 const KEEP: usize = 5;
-/// How long kit waits for ssh past `--timeout`, when `timeout` on the host stops `after`.
+/// How long kit waits for the host past `--timeout`, when `timeout` on the host stops `after`.
 const AFTER_GRACE: Duration = Duration::from_secs(5);
+/// The bound of a call to the host other than the upload and the state's polls.
+const CALL: Duration = Duration::from_secs(60);
+/// How long a poll of the transaction's state waits on the host for news.
+const POLL_WAIT: u64 = 10;
+/// How long the host waits for kit's verdict past `--timeout`, which bounds the health check.
+const MARGIN: Duration = Duration::from_secs(60);
 /// The line kit writes to the log before the build and each call to the host.
 const HEADER: &str = "== kit deploy ";
 /// How often kit checks on a call to the host, and for a signal.
@@ -98,8 +104,11 @@ struct Remote<'a> {
     ssh: &'a Path,
     target: &'a Target,
     log: Option<&'a Path>,
-    /// The signal kit caught, or 0: `process::interrupted`, or a stand-in in the tests.
-    signal: &'a dyn Fn() -> i32,
+    /// The last signal kit caught, or 0, and how many it caught: `process::interrupted` and
+    /// `process::caught_count`, or a stand-in in the tests.
+    signal: &'a dyn Fn() -> (i32, u32),
+    /// How long the host waits for kit's verdict past `--timeout`.
+    margin: Duration,
 }
 
 /// The signal that interrupted a deploy or rollback; JSON and messages show its name.
@@ -132,6 +141,50 @@ enum Waited {
     TimedOut,
 }
 
+/// How a wait for the transaction's state ended.
+enum Polled {
+    /// The state kit waited for, its last line, or the transaction ended without it.
+    Reached,
+    Interrupted(Interrupt),
+    /// The deadline passed; the last failed call's error, if one failed.
+    TimedOut(Option<String>),
+}
+
+/// The state lines of a transaction on the host, as far as kit read them.
+#[derive(Default)]
+struct Run {
+    lines: Vec<String>,
+    /// The transaction ended without its last line.
+    gone: bool,
+}
+
+impl Run {
+    /// The rest of the first line that is `word` or starts with `word `.
+    fn value(&self, word: &str) -> Option<&str> {
+        self.lines.iter().find_map(|line| match line.strip_prefix(word) {
+            Some("") => Some(""),
+            Some(rest) => rest.strip_prefix(' '),
+            None => None,
+        })
+    }
+
+    /// The rests of every line that starts with `word `.
+    fn values<'a>(&'a self, word: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.lines.iter().filter_map(move |line| line.strip_prefix(word)?.strip_prefix(' '))
+    }
+
+    /// The last line, `done OUTCOME LIVE`: the outcome and the release live at the end.
+    fn done(&self) -> Option<(&str, Option<&str>)> {
+        let rest = self.value("done")?;
+        let (outcome, live) = rest.split_once(' ').unwrap_or((rest, ""));
+        Some((outcome, Some(live.trim()).filter(|live| release_name(live))))
+    }
+
+    fn ended(&self) -> bool {
+        self.gone || self.done().is_some()
+    }
+}
+
 #[derive(Default, Serialize)]
 struct Outcome {
     release: String,
@@ -142,33 +195,31 @@ struct Outcome {
     previous: Option<String>,
     /// What the health check saw, or None without a `health` URL.
     health: Option<String>,
-    /// Why the release failed after the switch; kit then points `current` back.
+    /// Why the release did not stay live.
     failure: Option<String>,
     /// The release live at the end, or None when kit cannot tell.
     live: Option<String>,
     rolled_back: bool,
     removed: Vec<String>,
-    /// What went wrong after the switch besides `failure`: switching back, `after` for the
-    /// release switched back to, removing releases.
+    /// What went wrong besides `failure`: switching back, `after` for the release switched
+    /// back to, removing releases, letting the lock go.
     error: Option<String>,
     /// The signal that interrupted the deploy, or None.
     interrupted: Option<Interrupt>,
+    /// Whether the outcome is final; false when kit left the transaction to the host.
+    settled: bool,
     /// Whether `current` was pointed at the release.
     #[serde(skip)]
     switched: bool,
     log: PathBuf,
 }
 
-/// What a rollback did.
-struct Rolled {
-    /// The release it switched to, or would have.
-    release: String,
-    /// The release that was live before the switch.
-    previous: Option<String>,
-    health: Option<String>,
-    /// The release live at the end.
-    live: Option<String>,
-    interrupted: Option<Interrupt>,
+impl Outcome {
+    /// Adds `error` to the errors.
+    fn fail(&mut self, error: String) {
+        let errors = self.error.take().into_iter().chain([error]);
+        self.error = Some(errors.collect::<Vec<_>>().join("; "));
+    }
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -188,16 +239,22 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             let _ = writeln!(io::stdout(), "{line}");
         }
     };
+    let caught = || (process::interrupted(), process::caught_count());
     match args.command {
         None => {
-            // A signal stops the step under way, and kit cleans up as `ship` says before it
+            // A signal stops the step under way, and kit cleans up as `deploy` says before it
             // exits. The calls run in groups of their own, so a Ctrl-C reaches kit alone.
             let _signals = process::Signals::catch();
             // Checked before the log exists, so a stop on a bad path leaves no empty log.
             let uncommitted = check_head(&project.root, &target, &say)?;
             let log = log_path("deploy")?;
-            let signal = &process::interrupted;
-            let remote = Remote { ssh: &ssh, target: &target, log: Some(&log), signal };
+            let remote = Remote {
+                ssh: &ssh,
+                target: &target,
+                log: Some(&log),
+                signal: &caught,
+                margin: MARGIN,
+            };
             let outcome = deploy(&remote, &project.root, uncommitted, timeout, &say)?;
             if ctx.json {
                 print(&outcome)?;
@@ -213,33 +270,44 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Some(Command::Rollback { release }) => {
             let _signals = process::Signals::catch();
             let log = log_path("rollback")?;
-            let signal = &process::interrupted;
-            let remote = Remote { ssh: &ssh, target: &target, log: Some(&log), signal };
-            let (rolled, unlocking) =
-                remote.locked(|| rollback(&remote, release.as_deref(), timeout, &say))?;
-            let signal = rolled.interrupted.or_else(|| remote.interrupt());
+            let remote = Remote {
+                ssh: &ssh,
+                target: &target,
+                log: Some(&log),
+                signal: &caught,
+                margin: MARGIN,
+            };
+            let outcome = rollback(&remote, release.as_deref(), timeout, &say)?;
             if ctx.json {
                 print(&serde_json::json!({
-                    "release": rolled.release, "previous": rolled.previous,
-                    "health": rolled.health, "live": rolled.live, "interrupted": signal,
-                    "log": log,
+                    "release": outcome.release, "previous": outcome.previous,
+                    "health": outcome.health, "failure": outcome.failure, "live": outcome.live,
+                    "rolled_back": outcome.rolled_back, "error": outcome.error,
+                    "interrupted": outcome.interrupted, "settled": outcome.settled, "log": log,
                 }))?;
             }
-            let live = rolled
-                .live
-                .map_or("no release is live".to_owned(), |live| format!("{live} is live"));
-            match (signal, unlocking) {
-                (Some(signal), unlocking) => {
+            let live = match (&outcome.live, outcome.settled) {
+                (_, false) => format!("the host settles the rollback to {}", outcome.release),
+                (Some(live), true) => format!("{live} is live"),
+                (None, true) => "kit cannot tell what is live".to_owned(),
+            };
+            match (outcome.interrupted, &outcome.failure, &outcome.error) {
+                (Some(signal), _, error) => {
                     let line = format!("interrupted by {signal}; {live}");
-                    interrupted(signal, &line, unlocking.as_deref(), &log)
+                    interrupted(signal, &line, error.as_deref(), &log)
                 }
-                (None, Some(error)) => bail!("{live}, but {error}"),
-                (None, None) => Ok(()),
+                (None, None, None) => Ok(()),
+                (None, Some(failure), error) => {
+                    let but =
+                        error.as_ref().map_or(String::new(), |error| format!(", but {error}"));
+                    bail!("rollback to {} failed: {failure}; {live}{but}", outcome.release)
+                }
+                (None, None, Some(error)) => bail!("{live}, but {error}"),
             }
         }
         Some(Command::Unlock) => {
             let remote =
-                Remote { ssh: &ssh, target: &target, log: None, signal: &process::interrupted };
+                Remote { ssh: &ssh, target: &target, log: None, signal: &caught, margin: MARGIN };
             remote.unlock(None)?;
             if ctx.json {
                 return print_json(&serde_json::json!({ "unlocked": true }));
@@ -249,7 +317,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
         Some(Command::List) => {
             let remote =
-                Remote { ssh: &ssh, target: &target, log: None, signal: &process::interrupted };
+                Remote { ssh: &ssh, target: &target, log: None, signal: &caught, margin: MARGIN };
             let (live, _, releases) = remote.list()?;
             if ctx.json {
                 return print_json(&serde_json::json!({ "live": live, "releases": releases }));
@@ -279,6 +347,9 @@ fn summary(outcome: &Outcome) -> String {
         Some(signal) => format!("interrupted by {signal}"),
         None => "the release failed".to_owned(),
     };
+    if !outcome.settled {
+        return format!("{failed}; kit left the switch to {release} to the host");
+    }
     if !outcome.switched {
         return format!("{failed} before the switch; current is unchanged");
     }
@@ -286,16 +357,14 @@ fn summary(outcome: &Outcome) -> String {
         (None, ..) if outcome.interrupted.is_some() => {
             format!("{release} is live and passed its checks; {failed}")
         }
-        (None, ..) => format!("{release} is live"),
-        (Some(_), None, _) => format!("{failed}, and kit cannot tell what is live"),
-        (Some(_), Some(live), None) if live == release => {
+        (None, Some(live), _) if live == release => format!("{release} is live"),
+        (_, None, _) => format!("{failed}, and kit cannot tell what is live"),
+        (_, Some(live), None) if live == release => {
             format!("{failed}; {release} stays live: there is none to roll back to")
         }
-        (Some(_), Some(live), _) if live == release => format!("{failed}; {release} stays live"),
-        (Some(_), Some(live), _) if outcome.rolled_back => {
-            format!("{failed}; {live} is live again")
-        }
-        (Some(_), Some(live), _) => format!("{failed}; {live} is live"),
+        (_, Some(live), _) if live == release => format!("{failed}; {release} stays live"),
+        (_, Some(live), _) if outcome.rolled_back => format!("{failed}; {live} is live again"),
+        (_, Some(live), _) => format!("{failed}; {live} is live"),
     }
 }
 
@@ -341,9 +410,9 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
     Ok(uncommitted)
 }
 
-/// Uploads HEAD as a new release, switches to it, runs `after` and the health check, and on a
-/// failure or a signal switches back to the release that was live. Returns the failure and the
-/// signal in the outcome rather than as an error, so the caller can print the outcome first.
+/// Uploads HEAD as a new release and switches to it in a transaction on the host. Returns the
+/// failure and the signal in the outcome rather than as an error, so the caller can print the
+/// outcome first.
 fn deploy(
     remote: &Remote,
     root: &Path,
@@ -352,30 +421,45 @@ fn deploy(
     say: &dyn Fn(String),
 ) -> Result<Outcome> {
     // The lock comes before the build, so a second deploy cannot rewrite what this one packs.
-    let (mut outcome, unlocking) =
-        remote.locked(|| build_and_ship(remote, root, uncommitted, timeout, say))?;
-    if let Some(error) = unlocking {
-        let errors = outcome.error.take().into_iter().chain([error]);
-        outcome.error = Some(errors.collect::<Vec<_>>().join("; "));
+    let owner = owner();
+    remote.lock(&owner)?;
+    let mut outcome = Outcome {
+        uncommitted,
+        log: remote.log.map(Path::to_path_buf).unwrap_or_default(),
+        ..Outcome::default()
+    };
+    match build_and_ship(remote, root, &owner, timeout, &mut outcome, say) {
+        // The transaction lets the lock go.
+        Ok(true) => {}
+        Ok(false) => remote.let_go(&owner, &mut outcome),
+        Err(error) => {
+            remote.let_go(&owner, &mut outcome);
+            if let Some(unlocking) = outcome.error {
+                let _ = writeln!(io::stderr(), "kit: {unlocking}");
+            }
+            return Err(error);
+        }
     }
-    // A signal during the switch back, the removals or the unlock stopped nothing, but kit
-    // exits with it.
+    // A signal after the transaction started stopped nothing on the host, but kit exits with it.
     outcome.interrupted = outcome.interrupted.or_else(|| remote.interrupt());
     Ok(outcome)
 }
 
-/// Runs the build, packs the release and ships it; the caller holds the host's lock.
+/// Runs the build, packs the release, ships it and starts the transaction; the caller holds the
+/// host's lock. Returns whether the transaction started, which then lets the lock go.
 fn build_and_ship(
     remote: &Remote,
     root: &Path,
-    uncommitted: bool,
+    owner: &str,
     timeout: Duration,
+    outcome: &mut Outcome,
     say: &dyn Fn(String),
-) -> Result<Outcome> {
+) -> Result<bool> {
     let target = remote.target;
     // A signal before or while kit took the lock.
     if let Some(signal) = remote.interrupt() {
-        return stopped(remote, None, signal);
+        stopped(remote, None, signal, outcome);
+        return Ok(false);
     }
     if !target.build.is_empty() {
         let start = Instant::now();
@@ -383,19 +467,16 @@ fn build_and_ship(
             Some(file) => (Stdio::from(file.try_clone()?), Stdio::from(file)),
             None => (Stdio::inherit(), Stdio::inherit()),
         };
-        let mut build = Process::new("sh")
-            .arg("-c")
-            .arg(&target.build)
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .process_group(0)
-            .spawn()
-            .context("starting sh")?;
-        let status = match remote.finish(&mut build, true, None)? {
+        let mut build = Process::new("sh");
+        build.arg("-c").arg(&target.build).current_dir(root);
+        build.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+        let mut build = process::own_group(&mut build).spawn().context("starting sh")?;
+        let status = match remote.finish(&mut build, 1, None)? {
             Waited::Exited(status) => status,
-            Waited::Interrupted(signal) => return stopped(remote, None, signal),
+            Waited::Interrupted(signal) => {
+                stopped(remote, None, signal, outcome);
+                return Ok(false);
+            }
             Waited::TimedOut => unreachable!("the build has no deadline"),
         };
         if !status.success() {
@@ -440,8 +521,8 @@ fn build_and_ship(
             archive.arg(git(root, &["hash-object", "-t", "tree", "/dev/null"])?);
         }
     }
-    let release = format!("{}-{}", stamp(true), git(root, &["rev-parse", "--short", "HEAD"])?);
-    ship(remote, &mut archive, &release, uncommitted, timeout, say)
+    outcome.release = format!("{}-{}", stamp(true), git(root, &["rev-parse", "--short", "HEAD"])?);
+    ship(remote, &mut archive, owner, timeout, outcome, say)
 }
 
 /// The files below `dir` with their parents relative to it. A link is a file to it: git
@@ -461,51 +542,47 @@ fn walk(dir: &Path, parent: &Path, files: &mut Vec<(PathBuf, PathBuf)>) -> Resul
     Ok(())
 }
 
-/// The outcome of a deploy a signal stopped before the switch: `release`, when kit got as far
-/// as uploading it, is removed, so a rollback cannot pick a release that was never live.
-fn stopped(remote: &Remote, release: Option<&str>, signal: Interrupt) -> Result<Outcome> {
-    let mut outcome = Outcome {
-        release: release.unwrap_or_default().to_owned(),
-        failure: Some(format!("interrupted by {signal} before the switch")),
-        interrupted: Some(signal),
-        log: remote.log.map(Path::to_path_buf).unwrap_or_default(),
-        ..Outcome::default()
-    };
-    if let Some(release) = release
-        && let Err(error) = remote.remove(&[release])
-    {
-        outcome.error = Some(format!("{release} stays in releases/: {error:#}"));
+/// A deploy a signal stopped before the transaction: `release`, when kit got as far as
+/// uploading it, is removed, so a rollback cannot pick a release that was never live. A second
+/// signal leaves it.
+fn stopped(remote: &Remote, release: Option<&str>, signal: Interrupt, outcome: &mut Outcome) {
+    outcome.failure = Some(format!("interrupted by {signal} before the switch"));
+    outcome.interrupted = Some(signal);
+    outcome.settled = true;
+    let Some(release) = release else { return };
+    if remote.hurried() {
+        outcome.fail(format!("{release} stays in releases/ after a second signal"));
+    } else if let Err(error) = remote.remove(&[release]) {
+        outcome.fail(format!("{release} stays in releases/: {error:#}"));
     }
-    Ok(outcome)
 }
 
-/// Uploads the archive as `release` and goes on as `deploy` says, under the host's lock. A
-/// signal before the switch stops the upload and removes the release. One after it and before
-/// the health check passed stops `after` or the check and switches back as a failure does; the
-/// calls that switch back stop for no signal. One after the health check passed skips the
-/// removal of old releases.
+/// Uploads the archive as the outcome's release and starts the transaction that switches to
+/// it. A signal before the start stops the upload and removes the release. Returns whether
+/// the transaction started.
 fn ship(
     remote: &Remote,
     archive: &mut Process,
-    release: &str,
-    uncommitted: bool,
+    owner: &str,
     timeout: Duration,
+    outcome: &mut Outcome,
     say: &dyn Fn(String),
-) -> Result<Outcome> {
+) -> Result<bool> {
     let target = remote.target;
-    let release = release.to_owned();
+    let release = outcome.release.clone();
     let start = Instant::now();
     let mut archive = archive.stdout(Stdio::piped()).spawn().context("starting git archive")?;
     let input = archive.stdout.take().context("git archive without stdout")?;
     let mut args = vec![release.as_str()];
     args.extend(target.shared.iter().map(String::as_str));
-    let (code, bytes, _) = remote.call("unpack", &args, Some(input), true)?;
+    let (code, bytes, _) = remote.call("unpack", &args, Some(input), 1, None)?;
     if remote.interrupt().is_some() {
         let _ = archive.kill();
     }
     let archived = archive.wait()?;
     if let Some(signal) = remote.interrupt() {
-        return stopped(remote, Some(&release), signal);
+        stopped(remote, Some(&release), signal, outcome);
+        return Ok(false);
     }
     // The host's error first: when the host stops reading, git archive dies of SIGPIPE.
     remote.check("unpack", code)?;
@@ -518,6 +595,7 @@ fn ship(
             }
         }
     }
+    outcome.bytes = bytes;
     say(format!(
         "{}:{}/releases/{release}: {} in {:.1}s",
         target.host,
@@ -525,197 +603,316 @@ fn ship(
         size(bytes),
         start.elapsed().as_secs_f64()
     ));
-    let mut outcome = Outcome {
-        release: release.clone(),
-        bytes,
-        uncommitted,
-        log: remote.log.map(Path::to_path_buf).unwrap_or_default(),
-        ..Outcome::default()
-    };
-    outcome.previous = match remote.switch(&release) {
-        Ok(previous) => previous,
+    if let Some(signal) = remote.interrupt() {
+        stopped(remote, Some(&release), signal, outcome);
+        return Ok(false);
+    }
+    let id = run_id();
+    match remote.start(&id, "deploy", &release, owner, timeout) {
+        Started::Yes => {}
         // A release that never went live leaves the list, so a later rollback cannot pick it.
-        Err(error) => match remote.remove(&[&release]) {
+        Started::No(error) => match remote.remove(&[&release]) {
             Ok(()) => return Err(error),
             Err(removing) => bail!("{error:#}; {release} stays in releases/: {removing:#}"),
         },
-    };
-    outcome.live = Some(release.clone());
-    outcome.switched = true;
-    say(format!(
-        "{}:{}/current -> {release}, was {}",
-        target.host,
-        target.base,
-        outcome.previous.as_deref().unwrap_or("none")
-    ));
-    outcome.failure = match remote.interrupt() {
-        Some(signal) => Some(format!("interrupted by {signal}")),
-        None => remote.after(timeout, true).unwrap_or_else(|error| Some(format!("{error:#}"))),
-    };
-    if outcome.failure.is_none()
-        && let Some((url, check)) = &target.health
-    {
-        match remote.health(check, timeout) {
-            Ok(Ok(seen)) => {
-                say(format!("{url}: {seen}"));
-                outcome.health = Some(seen);
-            }
-            Ok(Err(seen)) => {
-                outcome.failure =
-                    Some(format!("{url}: no 2xx answer in {}s: {seen}", timeout.as_secs()));
-                outcome.health = Some(seen);
-            }
-            Err(signal) => outcome.failure = Some(format!("interrupted by {signal}")),
+        Started::Unknown(error) => {
+            outcome.fail(error);
+            return Ok(true);
         }
     }
-    // The signal that came before the checks passed, or after, which skips the removals.
-    outcome.interrupted = remote.interrupt();
-    if let Some(failure) = &outcome.failure {
-        say(short(failure));
-        let Some(previous) = outcome.previous.clone() else { return Ok(outcome) };
-        let mut errors = Vec::new();
-        if let Err(error) = remote.switch(&previous) {
-            errors.push(format!("switching back to {previous} failed: {error:#}"));
-            // ssh can fail after the host's rename, so the host's list says what is live.
-            outcome.live = match remote.list() {
-                Ok((live, ..)) => live,
-                Err(error) => {
-                    errors.push(format!("listing the releases failed: {error:#}"));
-                    None
-                }
-            };
-            if outcome.live.as_ref() != Some(&previous) {
-                outcome.error = Some(errors.join("; "));
-                return Ok(outcome);
-            }
-        }
-        outcome.live = Some(previous.clone());
-        outcome.rolled_back = true;
-        say(format!("{}:{}/current -> {previous}, was {release}", target.host, target.base));
-        match remote.after(timeout, false) {
-            Ok(None) => {}
-            Ok(Some(failure)) => errors.push(failure),
-            Err(error) => errors.push(format!("{error:#}")),
-        }
-        // A failed release leaves the list, so a later rollback cannot pick it.
-        match remote.remove(&[&release]) {
-            Ok(()) => {
-                say(format!("removed {release}"));
-                outcome.removed.push(release);
-            }
-            Err(error) => errors.push(format!("removing {release} failed: {error:#}")),
-        }
-        outcome.error = (!errors.is_empty()).then(|| errors.join("; "));
-        return Ok(outcome);
-    }
-    let prune = || -> Result<Vec<String>> {
-        let (live, before, releases) = remote.list()?;
-        let old = stale(&releases, &[live, before], target.keep);
-        if !old.is_empty() {
-            remote.remove(&old.iter().map(String::as_str).collect::<Vec<_>>())?;
-            say(format!("removed {} old releases, kept {}", old.len(), releases.len() - old.len()));
-        }
-        Ok(old)
-    };
-    if outcome.interrupted.is_some() {
-        return Ok(outcome);
-    }
-    match prune() {
-        Ok(old) => outcome.removed = old,
-        Err(error) => outcome.error = Some(format!("removing old releases failed: {error:#}")),
-    }
-    Ok(outcome)
+    transaction(remote, &id, timeout, outcome, say);
+    Ok(true)
 }
 
 /// Points `current` at `wanted`, or at the release that was live before the live one was
-/// deployed, or else at the newest release older than it; runs `after` and the health check.
-/// A failure is an error: kit does not switch forward again. A signal stops `after` or the
-/// health check and ends the rollback where it stands.
+/// deployed, or else at the newest release older than it, in the same transaction as a deploy:
+/// a failed `after` or health check switches back to the release that was live.
 fn rollback(
     remote: &Remote,
     wanted: Option<&str>,
     timeout: Duration,
     say: &dyn Fn(String),
-) -> Result<Rolled> {
+) -> Result<Outcome> {
     let target = remote.target;
-    let (live, before, releases) = remote.list()?;
-    let release = match wanted {
-        Some(name) if releases.iter().any(|release| release == name) => name.to_owned(),
-        Some(name) => {
-            return Err(usage(format!("{name}: no such release on {}", target.host)));
-        }
-        None => before
-            .filter(|before| releases.contains(before) && live.as_ref() != Some(before))
-            .or_else(|| {
-                let older = |release: &&String| live.as_ref().is_some_and(|live| *release < live);
-                releases.iter().rev().find(older).cloned()
-            })
-            .with_context(|| format!("{}: no release older than the live one", target.host))?,
+    let owner = owner();
+    remote.lock(&owner)?;
+    let mut outcome = Outcome {
+        log: remote.log.map(Path::to_path_buf).unwrap_or_default(),
+        ..Outcome::default()
     };
-    let mut rolled = Rolled { release, previous: None, health: None, live, interrupted: None };
-    if let Some(signal) = remote.interrupt() {
-        rolled.interrupted = Some(signal);
-        return Ok(rolled);
-    }
-    let release = rolled.release.clone();
-    rolled.previous = remote.switch(&release)?;
-    rolled.live = Some(release.clone());
-    say(format!(
-        "{}:{}/current -> {release}, was {}",
-        target.host,
-        target.base,
-        rolled.previous.as_deref().unwrap_or("none")
-    ));
-    let failure = remote.after(timeout, true)?;
-    rolled.interrupted = remote.interrupt();
-    if rolled.interrupted.is_some() {
-        return Ok(rolled);
-    }
-    if let Some(failure) = failure {
-        bail!(failure);
-    }
-    if let Some((url, check)) = &target.health {
-        match remote.health(check, timeout) {
-            Ok(Ok(seen)) => {
-                say(format!("{url}: {seen}"));
-                rolled.health = Some(seen);
+    let picked = remote.list().and_then(|(live, before, releases)| {
+        let release = match wanted {
+            Some(name) if releases.iter().any(|release| release == name) => name.to_owned(),
+            Some(name) => {
+                return Err(usage(format!("{name}: no such release on {}", target.host)));
             }
-            Ok(Err(seen)) => bail!("{url}: no 2xx answer in {}s: {seen}", timeout.as_secs()),
-            Err(signal) => rolled.interrupted = Some(signal),
+            None => before
+                .filter(|before| releases.contains(before) && live.as_ref() != Some(before))
+                .or_else(|| {
+                    let older =
+                        |release: &&String| live.as_ref().is_some_and(|live| *release < live);
+                    releases.iter().rev().find(older).cloned()
+                })
+                .with_context(|| format!("{}: no release older than the live one", target.host))?,
+        };
+        Ok((release, live))
+    });
+    let (release, live) = match picked {
+        Ok(picked) => picked,
+        Err(error) => {
+            remote.let_go(&owner, &mut outcome);
+            if let Some(unlocking) = outcome.error {
+                let _ = writeln!(io::stderr(), "kit: {unlocking}");
+            }
+            return Err(error);
+        }
+    };
+    outcome.release = release.clone();
+    outcome.previous = live.clone();
+    outcome.live = live;
+    outcome.settled = true;
+    if let Some(signal) = remote.interrupt() {
+        outcome.interrupted = Some(signal);
+        remote.let_go(&owner, &mut outcome);
+        return Ok(outcome);
+    }
+    let id = run_id();
+    match remote.start(&id, "rollback", &release, &owner, timeout) {
+        Started::Yes => transaction(remote, &id, timeout, &mut outcome, say),
+        Started::No(error) => {
+            remote.let_go(&owner, &mut outcome);
+            if let Some(unlocking) = outcome.error {
+                let _ = writeln!(io::stderr(), "kit: {unlocking}");
+            }
+            return Err(error);
+        }
+        Started::Unknown(error) => {
+            outcome.settled = false;
+            outcome.live = None;
+            outcome.fail(error);
         }
     }
-    Ok(rolled)
+    outcome.interrupted = outcome.interrupted.or_else(|| remote.interrupt());
+    Ok(outcome)
 }
 
-/// The releases past the newest `keep`, oldest first, never one of `spared`: the live one and
-/// the one a rollback goes back to.
-fn stale(releases: &[String], spared: &[Option<String>], keep: usize) -> Vec<String> {
-    let mut old: Vec<String> = releases
-        .iter()
-        .rev()
-        .skip(keep)
-        .filter(|release| !spared.iter().flatten().any(|name| name == *release))
-        .cloned()
-        .collect();
-    old.reverse();
-    old
+/// Follows the transaction `id` on the host: once the host is ready, runs the health check and
+/// writes kit's verdict, then waits for the final state, which fills in `outcome`. A signal
+/// writes `abort`; a second one, or a wait that runs out, leaves the rest to the host.
+fn transaction(
+    remote: &Remote,
+    id: &str,
+    timeout: Duration,
+    outcome: &mut Outcome,
+    say: &dyn Fn(String),
+) {
+    let target = remote.target;
+    let release = outcome.release.clone();
+    let place = format!("{}:{}", target.host, target.base);
+    let show = |line: &str| {
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match word {
+            "switched" => {
+                let was = Some(rest).filter(|rest| !rest.is_empty()).unwrap_or("none");
+                say(format!("{place}/current -> {release}, was {was}"));
+            }
+            "after" if rest != "0" => say(short(&remote.after_failed(rest, timeout, &release))),
+            "back" => say(format!("{place}/current -> {rest}, was {release}")),
+            "removed" => say(format!("removed {rest}")),
+            "pruned" => say(format!("removed old release {rest}")),
+            _ => {}
+        }
+    };
+    let mut run = Run::default();
+    // Why kit aborts, if it does, and the verdict the host got.
+    let mut reason = None;
+    let mut written = None;
+    // `after` runs on the host under `timeout`, or with no bound where the host lacks it.
+    let ready_by = later(timeout + AFTER_GRACE + CALL);
+    let ready = |run: &Run| run.ended() || run.value("ready").is_some();
+    let verdict = match remote.poll(id, &mut run, ready_by, 1, &ready, &show) {
+        Polled::Reached if run.ended() => None,
+        Polled::Reached => Some(match &target.health {
+            None => "ok",
+            Some((url, check)) => match remote.health(check, timeout) {
+                Ok(Ok(seen)) => {
+                    say(format!("{url}: {seen}"));
+                    outcome.health = Some(seen);
+                    "ok"
+                }
+                Ok(Err(seen)) => {
+                    reason =
+                        Some(format!("{url}: no 2xx answer in {}s: {seen}", timeout.as_secs()));
+                    outcome.health = Some(seen);
+                    "abort"
+                }
+                Err(signal) => {
+                    reason = Some(format!("interrupted by {signal}"));
+                    outcome.interrupted = Some(signal);
+                    "abort"
+                }
+            },
+        }),
+        Polled::Interrupted(signal) => {
+            reason = Some(format!("interrupted by {signal}"));
+            outcome.interrupted = Some(signal);
+            Some("abort")
+        }
+        Polled::TimedOut(error) => {
+            let why = error.map_or(String::new(), |error| format!(": {error}"));
+            let waited = (timeout + AFTER_GRACE + CALL).as_secs();
+            reason = Some(format!("{}: the switch was not ready in {waited}s{why}", target.host));
+            Some("abort")
+        }
+    };
+    if let Some(word) = verdict {
+        if let Some(reason) = &reason {
+            say(short(reason));
+        }
+        if remote.hurried() {
+            outcome.fail(format!("kit wrote no {word} after a second signal"));
+        } else if let Err(error) = remote.verdict(id, word) {
+            outcome.fail(format!("writing {word} failed: {error:#}"));
+        } else {
+            written = Some(word);
+        }
+    }
+    if !run.ended() && !remote.hurried() {
+        // The host may wait for a verdict that never came, then run `after` again.
+        let wait = timeout + remote.margin;
+        let done_by = later(wait + timeout + AFTER_GRACE + CALL);
+        let done = |run: &Run| run.ended();
+        if let Polled::TimedOut(Some(error)) = remote.poll(id, &mut run, done_by, 2, &done, &show) {
+            outcome.fail(format!("asking the host failed: {error}"));
+        }
+    }
+    settle(remote, &run, reason, written, timeout, outcome);
+}
+
+/// Fills in `outcome` from the transaction's state: its last line is the truth kit reports.
+fn settle(
+    remote: &Remote,
+    run: &Run,
+    reason: Option<String>,
+    written: Option<&str>,
+    timeout: Duration,
+    outcome: &mut Outcome,
+) {
+    let release = outcome.release.clone();
+    let host = &remote.target.host;
+    if let Some(previous) = run.value("switched") {
+        outcome.switched = true;
+        outcome.previous = Some(previous).filter(|name| !name.is_empty()).map(str::to_owned);
+    }
+    let Some((word, live)) = run.done() else {
+        outcome.settled = false;
+        outcome.live = None;
+        outcome.failure = reason;
+        let wait = (timeout + remote.margin).as_secs();
+        let previous = outcome.previous.as_deref().unwrap_or("the release that was live");
+        let left = match written {
+            Some("ok") => format!("the host keeps {release}, as kit wrote ok"),
+            Some(_) => format!("the host switches back to {previous}, as kit wrote abort"),
+            None => format!(
+                "kit wrote no verdict, so the host switches back to {previous} {wait}s after \
+                 `after` passed"
+            ),
+        };
+        outcome.fail(if run.gone {
+            format!(
+                "the host's switch to {release} ended without a result; see kit deploy list, \
+                 then kit deploy unlock"
+            )
+        } else {
+            format!("{left}; kit stopped waiting: see kit deploy list")
+        });
+        return;
+    };
+    outcome.settled = true;
+    outcome.live = live.map(str::to_owned);
+    outcome.rolled_back = word == "rolled-back";
+    let after = run.value("after").filter(|code| *code != "0");
+    outcome.failure = match (word, after, run.value("verdict")) {
+        ("kept", ..) => None,
+        _ if run.value("switch-failed").is_some() => {
+            Some(format!("{host}: switch failed{}", remote.last_line()))
+        }
+        (_, Some(code), _) => Some(remote.after_failed(code, timeout, &release)),
+        (_, None, Some("none")) => {
+            Some(format!("{host}: no verdict from kit in {}s", (timeout + remote.margin).as_secs()))
+        }
+        _ if !outcome.switched => {
+            Some(format!("{} before the switch", reason.as_deref().unwrap_or("aborted")))
+        }
+        _ => Some(reason.unwrap_or_else(|| "aborted".to_owned())),
+    };
+    outcome.removed =
+        run.values("pruned").chain(run.values("removed")).map(str::to_owned).collect();
+    if let Some(code) = run.value("back-after").filter(|code| *code != "0") {
+        let previous = outcome.previous.as_deref().unwrap_or_default();
+        let failed = remote.after_failed(code, timeout, previous);
+        outcome.fail(format!("after for {previous}: {failed}"));
+    }
+    if let Some(previous) = run.value("back-failed") {
+        outcome.fail(format!("switching back to {previous} failed{}", remote.last_line()));
+    }
+    for name in run.values("remove-failed") {
+        outcome.fail(format!("removing {name} failed"));
+    }
+    let stuck: Vec<&str> = run.values("prune-failed").collect();
+    if !stuck.is_empty() {
+        outcome.fail(format!("removing old releases failed: {}", stuck.join(", ")));
+    }
+    if run.value("unlock-failed").is_some() {
+        outcome.fail("the host could not let the lock go: run kit deploy unlock".to_owned());
+    }
+}
+
+/// The instant `wait` from now, or a year from now when that is later.
+fn later(wait: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(wait.min(Duration::from_secs(365 * 86400))).unwrap_or(now)
+}
+
+/// A name for a transaction's files on the host: the time and kit's pid.
+fn run_id() -> String {
+    format!("{}-{}", stamp(true), std::process::id())
+}
+
+/// Whether the transaction started on the host.
+enum Started {
+    Yes,
+    /// The host refused it.
+    No(anyhow::Error),
+    /// ssh failed, and so did asking the host: kit cannot tell.
+    Unknown(String),
 }
 
 impl Remote<'_> {
     /// The signal kit caught, or None.
     fn interrupt(&self) -> Option<Interrupt> {
-        let signal = (self.signal)();
-        (signal != 0).then_some(Interrupt(signal))
+        self.stop_at(1)
+    }
+
+    /// The last signal, once kit caught `count` or more.
+    fn stop_at(&self, count: u32) -> Option<Interrupt> {
+        let (signal, caught) = (self.signal)();
+        (signal != 0 && caught >= count).then_some(Interrupt(signal))
+    }
+
+    /// Whether a second signal came: kit then stops waiting on the host.
+    fn hurried(&self) -> bool {
+        self.stop_at(2).is_some()
     }
 
     /// Waits for `child`, which runs in a process group of its own, until it exits, `deadline`
-    /// passes or, with `stop`, a signal comes; kit then kills the group.
-    fn finish(&self, child: &mut Child, stop: bool, deadline: Option<Instant>) -> Result<Waited> {
+    /// passes or kit has caught `kill_at` signals; kit then kills the group.
+    fn finish(&self, child: &mut Child, kill_at: u32, deadline: Option<Instant>) -> Result<Waited> {
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(Waited::Exited(status));
             }
-            let signal = self.interrupt().filter(|_| stop);
+            let signal = self.stop_at(kill_at);
             if signal.is_some() || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 // The whole group before reaping its leader, whose pid is the group's id.
                 process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
@@ -726,14 +923,16 @@ impl Remote<'_> {
         }
     }
 
-    /// Runs ACTION of deploy.sh with `args`, `input` on its stdin; with `stop`, a signal kills
-    /// it. Returns the exit code, None after a signal, the bytes of input sent and the stdout.
+    /// Runs ACTION of deploy.sh with `args`, `input` on its stdin, until it ends, `bound`
+    /// passes or kit has caught `kill_at` signals. Returns the exit code, None when kit killed
+    /// it, the bytes of input sent and the stdout.
     fn call(
         &self,
         action: &str,
         args: &[&str],
         input: Option<ChildStdout>,
-        stop: bool,
+        kill_at: u32,
+        bound: Option<Duration>,
     ) -> Result<(Option<i32>, u64, String)> {
         let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
         let mut child = self.spawn(action, args, stdin, Stdio::piped())?;
@@ -746,7 +945,7 @@ impl Remote<'_> {
             let _ = stdout.read_to_end(&mut bytes);
             bytes
         });
-        let code = match self.finish(&mut child, stop, None)? {
+        let code = match self.finish(&mut child, kill_at, bound.map(later))? {
             Waited::Exited(status) => status.code(),
             // The threads end with the pipes; a process left on the host may hold them open.
             Waited::Interrupted(_) | Waited::TimedOut => return Ok((None, 0, String::new())),
@@ -768,18 +967,12 @@ impl Remote<'_> {
         let stderr = self.log_file(action, args)?.map_or(Stdio::inherit(), Stdio::from);
         // BatchMode fails at once where ssh would ask; ConnectTimeout bounds an unreachable
         // host, and the keepalives end a dead connection.
-        let options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"];
-        Process::new(self.ssh)
-            .args(options)
-            .args(["-o", "ServerAliveInterval=15", "-T", "--"])
-            .args([&self.target.host, &command])
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(stderr)
-            // Out of kit's group, so a Ctrl-C reaches kit alone, and kit decides what stops.
-            .process_group(0)
-            .spawn()
-            .context("starting ssh")
+        let mut ssh = Process::new(self.ssh);
+        ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]);
+        ssh.args(["-o", "ServerAliveInterval=15", "-T", "--", &self.target.host, &command]);
+        ssh.stdin(stdin).stdout(stdout).stderr(stderr);
+        // Out of kit's group, so a Ctrl-C reaches kit alone, and kit decides what stops.
+        process::own_group(&mut ssh).spawn().context("starting ssh")
     }
 
     /// The log opened for appending, with a header for `action` written: the header separates
@@ -797,69 +990,154 @@ impl Remote<'_> {
         Ok(Some(file))
     }
 
-    /// Runs `work` holding the host's lock, so no other deploy or rollback changes the host
-    /// meanwhile. Returns its result and why unlocking failed, if it did; after a failed
-    /// `work` that reason goes to stderr.
-    fn locked<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<(T, Option<String>)> {
-        let owner = owner();
-        let (code, _, _) = self.call("lock", &[&owner], None, false)?;
-        if let Err(error) = self.check("lock", code) {
-            // ssh can fail after the host made the lock, so kit lets go of what may be its
-            // own; the host's side cleans up after its own failures.
-            if matches!(code, None | Some(255)) {
-                let _ = self.unlock(Some(&owner));
-            }
-            return Err(error);
+    /// Takes the host's lock for `owner`, so no other deploy or rollback changes the host
+    /// meanwhile.
+    fn lock(&self, owner: &str) -> Result<()> {
+        let (code, _, _) = self.call("lock", &[owner], None, 2, Some(CALL))?;
+        let checked = self.check("lock", code);
+        // ssh can fail after the host made the lock, so kit lets go of what may be its own; the
+        // host's side cleans up after its own failures.
+        if checked.is_err() && matches!(code, None | Some(255)) && !self.hurried() {
+            let _ = self.unlock(Some(owner));
         }
-        let result = work();
-        let unlocking = self.unlock(Some(&owner)).err().map(|error| format!("{error:#}"));
-        match (result, unlocking) {
-            (Ok(value), unlocking) => Ok((value, unlocking)),
-            (Err(error), Some(unlocking)) => {
-                let _ = writeln!(io::stderr(), "kit: {unlocking}");
-                Err(error)
-            }
-            (Err(error), None) => Err(error),
+        checked
+    }
+
+    /// Lets the lock go before a transaction started, unless a second signal came; a failure
+    /// goes into the outcome's errors.
+    fn let_go(&self, owner: &str, outcome: &mut Outcome) {
+        if self.hurried() {
+            outcome.fail("the lock stays after a second signal: run kit deploy unlock".to_owned());
+        } else if let Err(error) = self.unlock(Some(owner)) {
+            outcome.fail(format!("{error:#}"));
         }
     }
 
     /// Removes the lock when `owner` holds it, or whoever holds it without `owner`.
     fn unlock(&self, owner: Option<&str>) -> Result<()> {
-        let (code, _, _) = self.call("unlock", &Vec::from_iter(owner), None, false)?;
+        let (code, _, _) = self.call("unlock", &Vec::from_iter(owner), None, 2, Some(CALL))?;
         self.check("unlock", code)
     }
 
-    /// Runs `after` in `current`; `timeout` on the host stops it after `timeout`, and kit
-    /// stops waiting a little later, or at a signal with `stop`. Returns why it failed, or None.
-    fn after(&self, timeout: Duration, stop: bool) -> Result<Option<String>> {
-        if self.target.after.is_empty() {
-            return Ok(None);
-        }
+    /// Starts the transaction `id` that switches to `release`, MODE `deploy` or `rollback`.
+    fn start(
+        &self,
+        id: &str,
+        mode: &str,
+        release: &str,
+        owner: &str,
+        timeout: Duration,
+    ) -> Started {
         let seconds = timeout.as_secs().to_string();
-        let args = [seconds.as_str(), &self.target.after];
-        let mut child = self.spawn("after", &args, Stdio::null(), Stdio::null())?;
-        let deadline = crate::output::deadline(timeout.saturating_add(AFTER_GRACE))?;
-        let host = &self.target.host;
-        Ok(match self.finish(&mut child, stop, Some(deadline))? {
-            Waited::Exited(status) if status.success() => None,
-            // `timeout`'s code, unless `after` exits with 124 itself.
-            Waited::Exited(status) if status.code() == Some(124) => Some(format!(
-                "{host}: after did not finish in {}s and was stopped{}",
-                timeout.as_secs(),
-                self.last_line()
-            )),
-            Waited::Exited(status) => {
-                let code = status.code().map_or("a signal".to_owned(), |code| code.to_string());
-                Some(format!("{host}: after exited with {code}{}", self.last_line()))
+        let wait = (timeout + self.margin).as_secs().to_string();
+        let keep = self.target.keep.to_string();
+        let args = [id, mode, release, owner, &seconds, &wait, &keep, &self.target.after];
+        let error = match self.call("start", &args, None, 2, Some(CALL)) {
+            Ok((Some(0), _, stdout)) if stdout.lines().any(|line| line == "started") => {
+                return Started::Yes;
             }
-            // kit stops waiting in both; the command may still run on the host.
-            Waited::Interrupted(signal) => Some(format!("interrupted by {signal}")),
-            Waited::TimedOut => Some(format!(
-                "{host}: after did not finish in {}s{}",
-                timeout.as_secs(),
-                self.last_line()
+            Ok((Some(code), ..)) if code != 255 && code != 0 => {
+                return Started::No(self.check("start", Some(code)).unwrap_err());
+            }
+            Ok((code, ..)) => self.check("start", code.filter(|code| *code != 0)).unwrap_err(),
+            Err(error) => return Started::No(error),
+        };
+        // ssh can fail after the host started it, so the host's state says.
+        let asked = if self.hurried() {
+            Err(anyhow!("not asked after a second signal"))
+        } else {
+            self.call("status", &[id, "0", "0"], None, 2, Some(CALL))
+                .and_then(|(code, _, stdout)| self.check("status", code).map(|()| stdout))
+        };
+        match asked {
+            Ok(stdout) if stdout.lines().any(|line| line == "none") => Started::No(error),
+            Ok(_) => Started::Yes,
+            Err(asking) => Started::Unknown(format!(
+                "{error:#}; kit cannot tell whether the switch to {release} started ({asking:#}): \
+                 see kit deploy list"
             )),
-        })
+        }
+    }
+
+    /// Reads the transaction's state until `reached` holds, `until` passes or kit has caught
+    /// `kill_at` signals. Each call waits on the host up to `POLL_WAIT` seconds for news; `show`
+    /// sees each new line. A failed call is tried again a second later.
+    fn poll(
+        &self,
+        id: &str,
+        run: &mut Run,
+        until: Instant,
+        kill_at: u32,
+        reached: &dyn Fn(&Run) -> bool,
+        show: &dyn Fn(&str),
+    ) -> Polled {
+        let mut failed = None;
+        loop {
+            if reached(run) {
+                return Polled::Reached;
+            }
+            if let Some(signal) = self.stop_at(kill_at) {
+                return Polled::Interrupted(signal);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Polled::TimedOut(failed);
+            }
+            let wait = left.as_secs().clamp(1, POLL_WAIT);
+            let (wait, seen) = (wait.to_string(), run.lines.len().to_string());
+            let bound = Duration::from_secs(POLL_WAIT) + CALL;
+            let called = self.call("status", &[id, &wait, &seen], None, kill_at, Some(bound));
+            let stdout = match called.and_then(|(code, _, stdout)| match code {
+                // kit killed it: the loop says why.
+                None => Ok(None),
+                code => self.check("status", code).map(|()| Some(stdout)),
+            }) {
+                Ok(Some(stdout)) => stdout,
+                Ok(None) => continue,
+                Err(error) => {
+                    failed = Some(format!("{error:#}"));
+                    let pause = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < pause && self.stop_at(kill_at).is_none() {
+                        thread::sleep(POLL);
+                    }
+                    continue;
+                }
+            };
+            let lines: Vec<String> = stdout
+                .lines()
+                .filter_map(|line| line.strip_prefix("state "))
+                .map(str::to_owned)
+                .collect();
+            for line in lines.iter().skip(run.lines.len()) {
+                show(line);
+            }
+            if lines.len() > run.lines.len() {
+                run.lines = lines;
+            }
+            // `none`: the state is gone, which only another run removes.
+            run.gone |= stdout.lines().any(|line| line == "gone" || line == "none");
+        }
+    }
+
+    /// Writes kit's verdict on the transaction `id`: `ok` or `abort`.
+    fn verdict(&self, id: &str, word: &str) -> Result<()> {
+        let (code, _, _) = self.call("verdict", &[id, word], None, 2, Some(CALL))?;
+        self.check("verdict", code)
+    }
+
+    /// Why `after` for `release` failed with `code` on the host, with the last line of its
+    /// output.
+    fn after_failed(&self, code: &str, timeout: Duration, release: &str) -> String {
+        let host = &self.target.host;
+        let last = self.last_line_in(Some(&format!("{HEADER}after {release}")));
+        match code {
+            // `timeout`'s code, unless `after` exits with 124 itself.
+            "124" => format!(
+                "{host}: after did not finish in {}s and was stopped{last}",
+                timeout.as_secs(),
+            ),
+            code => format!("{host}: after exited with {code}{last}"),
+        }
     }
 
     /// Asks the health URL until it answers with a 2xx status or `timeout` passes, on a thread
@@ -889,7 +1167,7 @@ impl Remote<'_> {
     }
 
     fn remove(&self, names: &[&str]) -> Result<()> {
-        let (code, _, _) = self.call("remove", names, None, false)?;
+        let (code, _, _) = self.call("remove", names, None, 2, Some(CALL))?;
         self.check("remove", code)
     }
 
@@ -898,39 +1176,39 @@ impl Remote<'_> {
         if code == Some(0) {
             return Ok(());
         }
-        let code = code.map_or("a signal".to_owned(), |code| code.to_string());
+        let code = code.map_or("no answer".to_owned(), |code| code.to_string());
         bail!("{}: {action} exited with {code}{}", self.target.host, self.last_line())
     }
 
     /// `: LINE`, the last line the latest call wrote to the log, or nothing.
     fn last_line(&self) -> String {
+        self.last_line_in(None)
+    }
+
+    /// `: LINE`, the last line of the latest step whose header is `header`, or of the latest
+    /// step. The host's output of a transaction marks each `after` with a header of its own.
+    fn last_line_in(&self, header: Option<&str>) -> String {
         let Some(file) = self.log.and_then(|log| File::open(log).ok()) else {
             return String::new();
         };
         let mut last = None;
+        let mut inside = header.is_none();
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             if line.starts_with(HEADER) {
-                last = None;
-            } else if !line.trim().is_empty() {
+                inside = header.is_none_or(|header| line == header);
+                if inside {
+                    last = None;
+                }
+            } else if inside && !line.trim().is_empty() {
                 last = Some(line);
             }
         }
         last.map_or(String::new(), |line| format!(": {}", short(&line)))
     }
 
-    /// Points `current` at `release`; returns the release that was live.
-    fn switch(&self, release: &str) -> Result<Option<String>> {
-        let (code, _, stdout) = self.call("switch", &[release], None, false)?;
-        self.check("switch", code)?;
-        let Some(previous) = stdout.lines().find_map(|line| line.strip_prefix("switched ")) else {
-            bail!("{}: switch printed no result", self.target.host);
-        };
-        Ok(Some(previous.trim()).filter(|name| !name.is_empty()).map(str::to_owned))
-    }
-
     /// The live release, the one live before it was deployed, and every release, oldest first.
     fn list(&self) -> Result<(Option<String>, Option<String>, Vec<String>)> {
-        let (code, _, stdout) = self.call("list", &[], None, false)?;
+        let (code, _, stdout) = self.call("list", &[], None, 1, Some(CALL))?;
         self.check("list", code)?;
         let named = |prefix: &str| {
             let name = stdout.lines().find_map(|line| line.strip_prefix(prefix));
@@ -1035,6 +1313,26 @@ mod tests {
     struct Bench {
         dir: PathBuf,
         ssh: PathBuf,
+        log: PathBuf,
+    }
+
+    /// Drops the options and the host and runs the command as the login shell would. Like
+    /// sshd, it starts the command in a process group of its own, which outlives a kill of
+    /// ssh's group. With the file `drop-start`, a start drops the connection after the host
+    /// ran it.
+    const SSH: &str = r#"#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+perl -e 'setpgrp(0, 0); exec @ARGV' sh -c "$3"
+code=$?
+case $3 in *"' kit start '"*)
+    if [ -e "$dir/drop-start" ]; then rm "$dir/drop-start"; exit 255; fi ;;
+esac
+exit "$code"
+"#;
+
+    /// No signal.
+    fn calm() -> (i32, u32) {
+        (0, 0)
     }
 
     impl Bench {
@@ -1044,16 +1342,23 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("repo")).unwrap();
             let ssh = dir.join("ssh");
-            // Drops the options and the host, and runs the command as the login shell would.
-            fs::write(
-                &ssh,
-                "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nexec sh -c \"$3\"\n",
-            )
-            .unwrap();
+            let script = SSH.replacen('\n', &format!("\ndir='{}'\n", dir.display()), 1);
+            fs::write(&ssh, script).unwrap();
             fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
-            let bench = Bench { dir, ssh };
+            let log = dir.join("log");
+            let bench = Bench { dir, ssh, log };
             bench.git(&["init", "-q"]);
             bench
+        }
+
+        /// The host waits a second for kit's verdict past `--timeout`.
+        fn remote<'a>(
+            &'a self,
+            target: &'a Target,
+            signal: &'a dyn Fn() -> (i32, u32),
+        ) -> Remote<'a> {
+            let margin = Duration::from_secs(1);
+            Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin }
         }
 
         fn git(&self, args: &[&str]) {
@@ -1073,7 +1378,7 @@ mod tests {
         }
 
         fn try_deploy(&self, target: &Target, version: &str) -> Result<Outcome> {
-            self.deploy_until(target, version, &|| 0, &|_| {})
+            self.deploy_until(target, version, &calm, &|_| {})
         }
 
         /// Deploys `version` with `signal` standing in for the signals kit caught; `say` sees
@@ -1082,17 +1387,21 @@ mod tests {
             &self,
             target: &Target,
             version: &str,
-            signal: &dyn Fn() -> i32,
+            signal: &dyn Fn() -> (i32, u32),
             say: &dyn Fn(String),
         ) -> Result<Outcome> {
             thread::sleep(Duration::from_millis(1100));
             fs::write(self.dir.join("repo/version"), version).unwrap();
             self.git(&["add", "version"]);
             self.git(&["commit", "-q", "-m", version]);
-            let remote = Remote { ssh: &self.ssh, target, log: None, signal };
+            let remote = self.remote(target, signal);
             let repo = self.dir.join("repo");
             let uncommitted = check_head(&repo, target, &|_| {})?;
             deploy(&remote, &repo, uncommitted, Duration::from_secs(1), say)
+        }
+
+        fn rollback(&self, target: &Target) -> Result<Outcome> {
+            rollback(&self.remote(target, &calm), None, Duration::from_secs(1), &|_| {})
         }
 
         fn target(&self, health: Option<String>) -> Target {
@@ -1119,6 +1428,10 @@ mod tests {
             (link.display().to_string(), version)
         }
 
+        fn after(&self) -> String {
+            fs::read_to_string(self.dir.join("host/after")).unwrap_or_default()
+        }
+
         fn releases(&self) -> Vec<String> {
             let names = fs::read_dir(self.dir.join("host/releases")).unwrap();
             // Directories only: each release has a `.previous` file beside it.
@@ -1130,104 +1443,23 @@ mod tests {
             names.sort();
             names
         }
+
+        /// The state of the latest transaction on the host, which removes the earlier ones.
+        fn state(&self) -> String {
+            let Ok(runs) = fs::read_dir(self.dir.join("host/runs")) else { return String::new() };
+            let state = runs
+                .map(Result::unwrap)
+                .find(|entry| entry.file_name().to_string_lossy().ends_with(".state"));
+            state.map(|entry| fs::read_to_string(entry.path()).unwrap()).unwrap_or_default()
+        }
+
+        fn locked(&self) -> bool {
+            self.dir.join("host/deploy.lock").exists()
+        }
     }
 
-    #[test]
-    fn switch_keeps_the_newest() {
-        let bench = Bench::new("switch");
-        let target = bench.target(None);
-        let first = bench.deploy(&target, "1");
-        assert_eq!(first.previous, None);
-        let second = bench.deploy(&target, "2");
-        assert_eq!(second.previous.as_deref(), Some(first.release.as_str()));
-        assert_eq!(bench.live(), (format!("releases/{}", second.release), "2".into()));
-        assert_eq!(fs::read_to_string(bench.dir.join("host/after")).unwrap(), "2");
-        let third = bench.deploy(&target, "3");
-        assert_eq!(third.removed, vec![first.release]);
-        assert_eq!(bench.releases(), vec![second.release, third.release]);
-        assert!(!bench.dir.join("host/current.next").exists());
-        fs::remove_dir_all(&bench.dir).unwrap();
-    }
-
-    #[test]
-    fn prune_keeps_the_release_before() {
-        let bench = Bench::new("prune");
-        let target = bench.target(None);
-        let remote = Remote { ssh: &bench.ssh, target: &target, log: None, signal: &|| 0 };
-        let first = bench.deploy(&target, "1");
-        bench.deploy(&target, "2");
-        rollback(&remote, None, Duration::from_secs(1), &|_| {}).unwrap();
-        // Three releases with keep = 2, but the first is the one a rollback goes back to.
-        let third = bench.deploy(&target, "3");
-        assert_eq!(third.previous.as_deref(), Some(first.release.as_str()));
-        assert!(third.removed.is_empty());
-        let release = rollback(&remote, None, Duration::from_secs(1), &|_| {}).unwrap().release;
-        assert_eq!(release, first.release);
-        fs::remove_dir_all(&bench.dir).unwrap();
-    }
-
-    #[test]
-    fn rollback_on_failure_and_on_request() {
-        let bench = Bench::new("rollback");
-        let first = bench.deploy(&bench.target(None), "1");
-        // A port nobody listens on: the health check fails and kit switches back.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let failing = bench.target(Some(format!("http://127.0.0.1:{port}/")));
-        let failed = bench.deploy(&failing, "2");
-        assert!(failed.failure.is_some() && failed.rolled_back);
-        assert_eq!(failed.removed, vec![failed.release.clone()]);
-        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
-        assert_eq!(fs::read_to_string(bench.dir.join("host/after")).unwrap(), "1");
-        assert_eq!(bench.releases(), vec![first.release.clone()]);
-        // Keeps the first release through the fourth deploy below.
-        let target = Target { keep: 3, ..bench.target(None) };
-        let second = bench.deploy(&target, "3");
-        let remote = Remote { ssh: &bench.ssh, target: &target, log: None, signal: &|| 0 };
-        let rolled = rollback(&remote, None, Duration::from_secs(1), &|_| {}).unwrap();
-        assert_eq!(
-            (rolled.previous, rolled.release),
-            (Some(second.release), first.release.clone())
-        );
-        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
-        assert!(rollback(&remote, None, Duration::from_secs(1), &|_| {}).is_err());
-        // The release rolled back from is newer, but the one live before the deploy wins.
-        bench.deploy(&target, "4");
-        let release = rollback(&remote, None, Duration::from_secs(1), &|_| {}).unwrap().release;
-        assert_eq!(release, first.release);
-        fs::remove_dir_all(&bench.dir).unwrap();
-    }
-
-    #[test]
-    fn interrupt_in_each_phase() {
-        let bench = Bench::new("interrupt");
-        let host = bench.dir.join("host");
-        let first = bench.deploy(&bench.target(None), "1");
-        let term = |when: bool| if when { libc::SIGTERM } else { 0 };
-        let entries = || fs::read_dir(host.join("releases")).unwrap().count();
-        // Before the switch, while or after the release unpacks: it goes, current stays.
-        let signal = || term(entries() > 2);
-        let before = bench.deploy_until(&bench.target(None), "2", &signal, &|_| {}).unwrap();
-        assert_eq!(before.interrupted, Some(Interrupt(libc::SIGTERM)));
-        assert!(!before.switched && before.error.is_none());
-        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
-        // The first release and its .previous file.
-        assert_eq!(entries(), 2);
-        assert!(!host.join("deploy.lock").exists());
-        // While `after` runs for the new release: kit stops it and switches back.
-        let after = "cat version > ../../after; [ \"$(cat version)\" = 1 ] || sleep 5";
-        let target = Target { after: after.into(), ..bench.target(None) };
-        let signal = || term(fs::read_to_string(host.join("after")).unwrap() == "3");
-        let failed = bench.deploy_until(&target, "3", &signal, &|_| {}).unwrap();
-        assert_eq!(failed.failure.as_deref(), Some("interrupted by SIGTERM"));
-        assert!(failed.rolled_back && failed.error.is_none());
-        assert_eq!(failed.removed, vec![failed.release.clone()]);
-        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
-        assert_eq!(fs::read_to_string(host.join("after")).unwrap(), "1");
-        assert_eq!(bench.releases(), vec![first.release.clone()]);
-        assert!(!host.join("deploy.lock").exists());
-        // After the health check passed: the release stays live, and so do the old ones,
-        // which keep = 1 would remove.
-        let second = bench.deploy(&bench.target(None), "4");
+    /// A health URL that answers 200 to every request.
+    fn healthy() -> String {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", server.local_addr().unwrap());
         thread::spawn(move || {
@@ -1236,16 +1468,181 @@ mod tests {
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
             }
         });
-        let target = Target { keep: 1, ..bench.target(Some(url.clone())) };
-        // kit prints the answer as soon as the check passed.
-        let passed = std::cell::Cell::new(false);
-        let say = |line: String| passed.set(passed.get() || line.starts_with(&url));
-        let good = bench.deploy_until(&target, "5", &|| term(passed.get()), &say).unwrap();
-        assert_eq!((good.failure, good.interrupted), (None, Some(Interrupt(libc::SIGTERM))));
-        assert!(good.removed.is_empty());
-        assert_eq!(bench.live(), (format!("releases/{}", good.release), "5".into()));
-        assert_eq!(bench.releases(), vec![first.release, second.release, good.release]);
-        assert!(!host.join("deploy.lock").exists());
+        url
+    }
+
+    /// A health URL nobody listens on.
+    fn unhealthy() -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[test]
+    fn switch_keeps_the_newest() {
+        let bench = Bench::new("switch");
+        let target = bench.target(Some(healthy()));
+        let first = bench.deploy(&target, "1");
+        assert_eq!(first.previous, None);
+        let second = bench.deploy(&target, "2");
+        assert_eq!(second.previous.as_deref(), Some(first.release.as_str()));
+        assert_eq!(bench.live(), (format!("releases/{}", second.release), "2".into()));
+        assert_eq!(bench.after(), "2");
+        assert!(bench.state().ends_with(&format!("verdict ok\ndone kept {}\n", second.release)));
+        // ssh drops after the host started the transaction: kit asks the host's state.
+        fs::write(bench.dir.join("drop-start"), "").unwrap();
+        let third = bench.deploy(&target, "3");
+        assert!(!bench.dir.join("drop-start").exists());
+        assert!(third.settled && third.failure.is_none() && third.error.is_none());
+        assert_eq!(third.live.as_deref(), Some(third.release.as_str()));
+        assert_eq!(third.removed, vec![first.release]);
+        assert_eq!(bench.releases(), vec![second.release, third.release]);
+        assert!(!bench.dir.join("host/current.next").exists() && !bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_the_release_before() {
+        let bench = Bench::new("prune");
+        let target = bench.target(None);
+        let first = bench.deploy(&target, "1");
+        bench.deploy(&target, "2");
+        bench.rollback(&target).unwrap();
+        // Three releases with keep = 2, but the first is the one a rollback goes back to.
+        let third = bench.deploy(&target, "3");
+        assert_eq!(third.previous.as_deref(), Some(first.release.as_str()));
+        assert!(third.removed.is_empty());
+        assert_eq!(bench.rollback(&target).unwrap().release, first.release);
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn after_failure_switches_back() {
+        let bench = Bench::new("after");
+        let first = bench.deploy(&bench.target(None), "1");
+        let after = "cat version > ../../after; echo broken; [ \"$(cat version)\" = 1 ]";
+        let target = Target { after: after.into(), ..bench.target(None) };
+        let failed = bench.deploy(&target, "2");
+        assert_eq!(failed.failure.as_deref(), Some("stub: after exited with 1: broken"));
+        assert!(failed.settled && failed.rolled_back && failed.error.is_none());
+        assert_eq!(failed.live.as_deref(), Some(first.release.as_str()));
+        assert_eq!(failed.removed, vec![failed.release.clone()]);
+        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
+        assert_eq!(bench.after(), "1");
+        assert_eq!(bench.releases(), vec![first.release.clone()]);
+        let done = format!("done rolled-back {}\n", first.release);
+        assert!(bench.state().starts_with("switched ") && bench.state().ends_with(&done));
+        assert!(!bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn health_failure_switches_back() {
+        let bench = Bench::new("health");
+        let first = bench.deploy(&bench.target(None), "1");
+        let failed = bench.deploy(&bench.target(Some(unhealthy())), "2");
+        assert!(failed.failure.as_deref().unwrap().contains("no 2xx answer in 1s"));
+        assert!(failed.settled && failed.rolled_back && failed.error.is_none());
+        assert_eq!(failed.removed, vec![failed.release.clone()]);
+        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
+        assert_eq!(bench.after(), "1");
+        assert_eq!(bench.releases(), vec![first.release.clone()]);
+        assert!(bench.state().contains("ready\nverdict abort\nback "));
+        assert!(!bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn interrupt_before_and_after_the_start() {
+        let bench = Bench::new("interrupt");
+        let host = bench.dir.join("host");
+        let first = bench.deploy(&bench.target(None), "1");
+        let term = |when: bool| if when { (libc::SIGTERM, 1) } else { (0, 0) };
+        let entries = || fs::read_dir(host.join("releases")).unwrap().count();
+        // Before the start, while or after the release unpacks: it goes, current stays.
+        let signal = || term(entries() > 2);
+        let before = bench.deploy_until(&bench.target(None), "2", &signal, &|_| {}).unwrap();
+        assert_eq!(before.interrupted, Some(Interrupt(libc::SIGTERM)));
+        assert!(!before.switched && before.settled && before.error.is_none());
+        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
+        // The first release and its .previous file.
+        assert_eq!(entries(), 2);
+        assert!(!bench.locked());
+        // While the health check runs: kit writes abort, and the host switches back.
+        let target = bench.target(Some(unhealthy()));
+        // `after` for this release ran, so the state is this transaction's.
+        let signal = || term(bench.after() == "3" && bench.state().contains("ready"));
+        let aborted = bench.deploy_until(&target, "3", &signal, &|_| {}).unwrap();
+        assert_eq!(aborted.interrupted, Some(Interrupt(libc::SIGTERM)));
+        assert_eq!(aborted.failure.as_deref(), Some("interrupted by SIGTERM"));
+        assert!(aborted.settled && aborted.rolled_back && aborted.error.is_none());
+        assert_eq!(aborted.removed, vec![aborted.release.clone()]);
+        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
+        assert_eq!(bench.after(), "1");
+        assert!(bench.state().contains("verdict abort\nback "));
+        assert_eq!(bench.releases(), vec![first.release]);
+        assert!(!bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn kit_gone_leaves_the_rollback_to_the_host() {
+        let bench = Bench::new("gone");
+        let first = bench.deploy(&bench.target(None), "1");
+        // A second signal once the host is ready: kit writes no verdict and stops waiting.
+        let ready = || bench.after() == "2" && bench.state().contains("ready");
+        let signal = || if ready() { (libc::SIGTERM, 2) } else { (0, 0) };
+        let left = bench.deploy_until(&bench.target(None), "2", &signal, &|_| {}).unwrap();
+        assert!(!left.settled && left.live.is_none());
+        assert!(left.error.as_deref().unwrap().contains("see kit deploy list"));
+        assert_eq!(bench.live(), (format!("releases/{}", left.release), "2".into()));
+        // The host waits a second past --timeout for the verdict, then switches back.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !bench.state().contains("done ") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let done = format!(
+            "verdict none\nback {0}\nback-after 0\nremoved {1}\ndone rolled-back {0}\n",
+            first.release, left.release
+        );
+        assert!(bench.state().ends_with(&done), "{}", bench.state());
+        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
+        assert_eq!(bench.releases(), vec![first.release]);
+        assert!(!bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn rollback_on_request_and_its_failure() {
+        let bench = Bench::new("rollback");
+        // Keeps the first release through the third deploy below.
+        let target = Target { keep: 3, ..bench.target(None) };
+        let first = bench.deploy(&target, "1");
+        let second = bench.deploy(&target, "2");
+        let rolled = bench.rollback(&target).unwrap();
+        assert_eq!(
+            (rolled.previous, rolled.release),
+            (Some(second.release.clone()), first.release.clone())
+        );
+        assert!(rolled.settled && rolled.failure.is_none());
+        assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
+        assert!(bench.state().ends_with(&format!("verdict ok\ndone kept {}\n", first.release)));
+        assert!(bench.rollback(&target).is_err());
+        // The release rolled back from is newer, but the one live before the deploy wins.
+        let third = bench.deploy(&target, "3");
+        assert_eq!(bench.rollback(&target).unwrap().release, first.release);
+        // A rollback whose health check fails goes back to the release that was live, and
+        // keeps the one it tried.
+        bench.deploy(&target, "4");
+        let failing =
+            Target { health: bench.target(Some(unhealthy())).health, ..bench.target(None) };
+        let remote = bench.remote(&failing, &calm);
+        let wanted = Some(third.release.as_str());
+        let failed = rollback(&remote, wanted, Duration::from_secs(1), &|_| {}).unwrap();
+        assert!(failed.failure.as_deref().unwrap().contains("no 2xx answer"));
+        assert!(failed.rolled_back && failed.settled);
+        assert_eq!(bench.live().1, "4");
+        assert!(bench.releases().contains(&third.release));
+        assert!(!bench.locked());
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
@@ -1270,7 +1667,7 @@ mod tests {
         assert!(bench.try_deploy(&target, "1").is_err());
         assert!(host.join("releases/old.partial").exists());
         assert!(!bench.dir.join("repo/dist").exists());
-        Remote { ssh: &bench.ssh, target: &target, log: None, signal: &|| 0 }.unlock(None).unwrap();
+        bench.remote(&target, &calm).unlock(None).unwrap();
         // A leftover kit cannot remove stays and stops nothing.
         let stuck = host.join("releases/stuck.partial/ro");
         fs::create_dir_all(&stuck).unwrap();
@@ -1282,7 +1679,7 @@ mod tests {
         assert_eq!(fs::read_to_string(release.join("sub/version")).unwrap(), "2");
         assert_eq!(fs::read_to_string(release.join("data/kept")).unwrap(), "kept");
         assert!(!host.join("releases/old.partial").exists());
-        assert!(!host.join("deploy.lock").exists());
+        assert!(!bench.locked());
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 }
