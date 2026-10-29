@@ -66,6 +66,9 @@ struct Issue {
     body: String,
     #[serde(skip_serializing)]
     content_version: Option<u64>,
+    /// Set when the number is a pull request, which Gitea also serves as an issue.
+    #[serde(default, skip_serializing)]
+    pull_request: Option<Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -111,6 +114,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Show { number, comments } => show(ctx, &repo, number, comments),
         Command::Comment { number, file } => {
             let text = read_text(&file)?;
+            read(&repo, number)?;
             comment(&repo, number, &text)?.print(ctx.json)
         }
         Command::Edit(args) => edit(ctx, &repo, args),
@@ -121,16 +125,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 bail!("#{number} is already {}", issue.state);
             }
             let commented = text.map(|text| comment(&repo, number, &text)).transpose()?;
-            let issue = patch(&repo, &issue, json!({ "state": "closed" }))?;
-            if ctx.json {
-                return print_json(
-                    &json!({ "closed": done(&issue, "closed", None), "comment": commented }),
-                );
-            }
-            if let Some(commented) = commented {
-                commented.print(false)?;
-            }
-            done(&issue, "closed", None).print(false)
+            // A state-only change needs no content_version, which would fail it after an edit
+            // of the body made since the read.
+            let issue = patch(&repo, number, json!({ "state": "closed" }))?;
+            done(&issue, "closed", commented.map(|commented| commented.url)).print(ctx.json)
         }
         Command::New { title, body_file } => {
             let body = read_text(&body_file)?;
@@ -146,18 +144,18 @@ fn path(number: u64) -> String {
     format!("repos/{{owner}}/{{repo}}/issues/{number}")
 }
 
+/// Reads an issue, refusing a pull request: Gitea serves both on the same endpoint.
 fn read(repo: &Repo, number: u64) -> Result<Issue> {
-    serde_json::from_value(repo.get(&path(number))?).context("reading the issue")
+    let issue: Issue =
+        serde_json::from_value(repo.get(&path(number))?).context("reading the issue")?;
+    if issue.pull_request.is_some() {
+        return Err(usage(format!("#{number} is a pull request; use kit pr")));
+    }
+    Ok(issue)
 }
 
-/// Sends a change with the content_version the issue was read at, so a concurrent edit fails
-/// instead of being overwritten.
-fn patch(repo: &Repo, issue: &Issue, mut change: Value) -> Result<Issue> {
-    if let Some(version) = issue.content_version {
-        change["content_version"] = version.into();
-    }
-    serde_json::from_value(repo.send("PATCH", &path(issue.number), &change)?)
-        .context("reading the issue")
+fn patch(repo: &Repo, number: u64, change: Value) -> Result<Issue> {
+    serde_json::from_value(repo.send("PATCH", &path(number), &change)?).context("reading the issue")
 }
 
 fn done(issue: &Issue, action: &'static str, detail: Option<String>) -> Done {
@@ -208,7 +206,13 @@ fn edit(ctx: &Ctx, repo: &Repo, args: EditArgs) -> Result<()> {
     } else {
         unreachable!("clap requires --replace or --tick")
     };
-    let issue = patch(repo, &issue, json!({ "body": body }))?;
+    // The content_version the issue was read at makes a concurrent edit fail instead of being
+    // overwritten.
+    let mut change = json!({ "body": body });
+    if let Some(version) = issue.content_version {
+        change["content_version"] = version.into();
+    }
+    let issue = patch(repo, issue.number, change)?;
     done(&issue, action, Some(detail)).print(ctx.json)
 }
 

@@ -454,8 +454,10 @@ project's bootstrap (`uv sync`, `pnpm install`).
 General cleanup stays with `box-hygiene`.
 
 **`kit issue`** shows, edits and opens issues; agents wrote `issue_edit.py` 53 times. Each
-write prints one line: the number, what it did, the URL and, for `edit`, what changed. With
-`--json` it prints the same as an object.
+write prints one line: the number, what it did, the URL and, for `edit`, what changed or, for
+`close --comment`, the comment's URL. With `--json` it prints the same as an object whose
+`detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
+the issue endpoints too, and kit would otherwise close or rewrite the PR.
 
 ```
 #14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
@@ -470,7 +472,9 @@ write prints one line: the number, what it did, the URL and, for `edit`, what ch
   update` does. `--tick` checks the one `- [ ]` line (at any indent) that contains `TEXT`; it
   exits 2 when no unticked line or several contain it, and says so when the matching item is
   already ticked.
-- `close N [--comment F]` comments first, then closes; an issue that is not open exits 1.
+- `close N [--comment F]` comments first, then closes; an issue that is not open exits 1. The
+  close sends no `content_version`: it changes only the state, and Gitea would refuse it with
+  409 after an edit made since the read, with the comment already posted.
 - `new --title T --body-file F` opens an issue.
 
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
