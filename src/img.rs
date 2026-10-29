@@ -312,7 +312,7 @@ fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
 
 /// Nearest-neighbour to enlarge an image of up to 64 px, such as an icon, and Lanczos otherwise,
 /// unless `asked` picks one.
-fn filter_for((width, height): (u32, u32), to_width: u32, asked: Option<Filter>) -> FilterType {
+pub fn filter_for((width, height): (u32, u32), to_width: u32, asked: Option<Filter>) -> FilterType {
     match asked {
         Some(Filter::Nearest) => FilterType::Nearest,
         Some(Filter::Smooth) => FilterType::Lanczos3,
@@ -884,7 +884,7 @@ fn finish(ctx: &Ctx, (results, failure): (Vec<FileResult>, Option<anyhow::Error>
 /// colours premultiplied by alpha: otherwise the hidden colour of transparent pixels, often
 /// black, fringes the edges. 16 bits keep the colour of faint pixels, which 8 bits would round
 /// away.
-fn resize(image: &DynamicImage, width: u32, height: u32, filter: FilterType) -> DynamicImage {
+pub fn resize(image: &DynamicImage, width: u32, height: u32, filter: FilterType) -> DynamicImage {
     if filter == FilterType::Nearest || !see_through(image) {
         return image.resize_exact(width, height, filter);
     }

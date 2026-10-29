@@ -68,7 +68,7 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
-    /// Video from an HTML scene: render it to MP4 or take stills.
+    /// Video from an HTML scene: render it or take stills; look at, probe and encode an MP4.
     #[command(subcommand)]
     Film(film::Command),
     /// Tasks in worktrees of their own: start one, land it after its PR merged.

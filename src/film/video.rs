@@ -1,0 +1,454 @@
+//! `kit film look`, `probe` and `web`: a finished MP4 through ffmpeg and ffprobe. More than half
+//! of the agents' ~1,800 ffmpeg calls extracted frames to look at.
+
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Output, Stdio};
+
+use anyhow::{Context, Result, bail};
+use image::GenericImageView;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::moments;
+use crate::Ctx;
+use crate::img::{self, Format, SheetArgs};
+use crate::output::{FileResult, missing, print_files, print_json, size, usage};
+use crate::project::default_out;
+use crate::{doctor, tools};
+
+#[derive(clap::Args)]
+pub struct LookArgs {
+    video: PathBuf,
+    /// Times in seconds, comma-separated.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        required_unless_present = "every",
+        conflicts_with = "every"
+    )]
+    at: Vec<f64>,
+    /// A frame every this many seconds, from 0 to the end of the video.
+    #[arg(long, value_name = "SECONDS")]
+    every: Option<f64>,
+    /// Cut this box, in the video's pixels, out of every frame.
+    #[arg(long, value_name = "X,Y,W,H", value_parser = img::four::<u32>)]
+    crop: Option<[u32; 4]>,
+    /// Scale the frames, after the crop, by this factor, such as 4 or 0.5.
+    #[arg(long)]
+    zoom: Option<f64>,
+    /// Also lay the frames out on one sheet, each under its time.
+    #[arg(long)]
+    sheet: bool,
+    /// The directory for the frames [default: kit's output directory, film/NAME, NAME being
+    /// the video's file name without its extension].
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+pub struct ProbeArgs {
+    video: PathBuf,
+    /// Files and directories the video is made from, comma-separated: probe exits 1 when a
+    /// file among them changed after the video.
+    #[arg(long, value_delimiter = ',')]
+    sources: Vec<PathBuf>,
+}
+
+#[derive(clap::Args)]
+pub struct WebArgs {
+    video: PathBuf,
+    /// 16x9 (1920x1080, crf 26), 9x16 (1080x1920, crf 24) or clip (720x1280, crf 26).
+    #[arg(long)]
+    profile: Profile,
+    /// x264 quality from 0 to 51, lower is better [default: the profile's].
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=51))]
+    crf: Option<u8>,
+    /// Also save the frame at this many seconds as a JPEG poster next to the MP4.
+    #[arg(long, value_name = "SECONDS")]
+    poster: Option<f64>,
+    /// The MP4 [default: kit's output directory, film/NAME-PROFILE.mp4].
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Profile {
+    #[value(name = "16x9")]
+    Wide,
+    #[value(name = "9x16")]
+    Tall,
+    Clip,
+}
+
+impl Profile {
+    /// The name, the size and the crf, within the 24 to 28 of the Sundial and polyshop sites.
+    fn spec(self) -> (&'static str, u32, u32, u8) {
+        match self {
+            Profile::Wide => ("16x9", 1920, 1080, 26),
+            Profile::Tall => ("9x16", 1080, 1920, 24),
+            Profile::Clip => ("clip", 720, 1280, 26),
+        }
+    }
+}
+
+/// What ffprobe tells about a video.
+#[derive(Serialize)]
+struct Media {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    fps: f64,
+    duration: f64,
+    codec: String,
+    pix_fmt: String,
+    bytes: u64,
+    audio: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Report {
+    #[serde(flatten)]
+    media: Media,
+    /// Integrated loudness in LUFS, loudness range in LU and true peak in dBTP.
+    loudness: Option<[f64; 3]>,
+    black: Vec<(f64, f64)>,
+    frozen: Vec<(f64, f64)>,
+    sources: Option<Sources>,
+}
+
+#[derive(Serialize)]
+struct Sources {
+    files: usize,
+    /// The files that changed after the video.
+    newer: usize,
+    newest: Option<PathBuf>,
+}
+
+pub fn look(ctx: &Ctx, args: LookArgs) -> Result<()> {
+    let ffmpeg = program("ffmpeg")?;
+    let media = media(&args.video)?;
+    let (times, stamps) = moments(args.at, args.every, media.duration)?;
+    if let Some(t) = times.iter().find(|&&t| t >= media.duration) {
+        return Err(usage(format!("{t}s is past the end of the {:.2}s video", media.duration)));
+    }
+    if let Some([x, y, w, h]) = args.crop {
+        let inside = u64::from(x) + u64::from(w) <= u64::from(media.width)
+            && u64::from(y) + u64::from(h) <= u64::from(media.height);
+        if w == 0 || h == 0 || !inside {
+            let (width, height) = (media.width, media.height);
+            return Err(usage(format!(
+                "--crop {x},{y},{w},{h} is not inside the {width}x{height} video"
+            )));
+        }
+    }
+    let (width, height) = args.crop.map_or((media.width, media.height), |[_, _, w, h]| (w, h));
+    let zoomed = |side: u32| (f64::from(side) * args.zoom.unwrap_or(1.0)).round().max(1.0) as u32;
+    if args.zoom.is_some_and(|zoom| !(zoom > 0.0 && zoom.is_finite()))
+        || zoomed(width).max(zoomed(height)) > 16_384
+    {
+        return Err(usage("--zoom must be over 0 and give frames up to 16384 pixels a side"));
+    }
+    let dir = match args.out {
+        Some(dir) => dir,
+        None => default_out(ctx.project.as_ref(), "film")?.join(stem(&args.video)),
+    };
+    let mut files = Vec::new();
+    let mut labels = Vec::new();
+    for (t, stamp) in times.iter().zip(&stamps) {
+        let mut command = Process::new(&ffmpeg);
+        command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &t.to_string()]);
+        command.arg("-i").arg(&args.video);
+        command.args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"]);
+        let png = run(&mut command)?.stdout;
+        if png.is_empty() {
+            bail!("ffmpeg gave no frame at {stamp}s");
+        }
+        let mut frame = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .context("reading a frame")?;
+        if let Some([x, y, w, h]) = args.crop {
+            frame = frame.crop_imm(x, y, w, h);
+        }
+        if args.zoom.is_some() {
+            let (to_width, to_height) = (zoomed(width), zoomed(height));
+            let filter = img::filter_for(frame.dimensions(), to_width, None);
+            frame = img::resize(&frame, to_width, to_height, filter);
+        }
+        files.push(img::save(&frame, &dir.join(format!("look-{stamp}.png")), Format::Png)?);
+        labels.push(format!("{stamp}s"));
+    }
+    if args.sheet {
+        let paths = files.iter().map(|file| file.path.clone()).collect();
+        let width = files[0].width.min(480);
+        let sheet = SheetArgs::new(paths, labels, width, dir.join("look-sheet.png"));
+        files.push(img::draw_sheet(ctx, sheet)?);
+    }
+    print_files(ctx.json, &files)
+}
+
+pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
+    let ffmpeg = program("ffmpeg")?;
+    let media = media(&args.video)?;
+    let sources =
+        (!args.sources.is_empty()).then(|| sources(&args.video, &args.sources)).transpose()?;
+    let mut command = Process::new(&ffmpeg);
+    command.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-i"]);
+    command.arg(&args.video);
+    // A black frame is one with 98% of its pixels under 10% brightness; a freeze lasts a second.
+    command.args(["-vf", "blackdetect=d=0.1:pix_th=0.1,freezedetect=d=1"]);
+    if media.audio.is_some() {
+        command.args(["-af", "ebur128=peak=true:framelog=quiet"]);
+    }
+    let log = run(command.args(["-f", "null", "-"]))?.stderr;
+    let log = String::from_utf8_lossy(&log);
+    let black = spans(&log, "black_start:", "black_end:", media.duration);
+    let frozen = spans(&log, "freeze_start:", "freeze_end:", media.duration);
+    let report = Report { loudness: loudness(&log), black, frozen, sources, media };
+    if ctx.json {
+        print_json(&report)?;
+    } else {
+        print_report(&report);
+    }
+    if let Some(sources) = &report.sources
+        && sources.newer > 0
+    {
+        bail!("the video is older than {} of its {} source files", sources.newer, sources.files);
+    }
+    Ok(())
+}
+
+fn print_report(report: &Report) {
+    let Media { path, width, height, fps, duration, codec, pix_fmt, bytes, audio } = &report.media;
+    let path = path.display();
+    let fps = (fps * 1000.0).round() / 1000.0;
+    println!("{path} {width}x{height} {fps} fps {duration:.2}s {codec} {pix_fmt} {}", size(*bytes));
+    println!("audio: {}", audio.as_deref().unwrap_or("none"));
+    if let Some([integrated, range, peak]) = report.loudness {
+        println!("loudness: {integrated} LUFS, range {range} LU, true peak {peak} dBTP");
+    }
+    let spans = |spans: &[(f64, f64)]| match spans {
+        [] => "none".to_owned(),
+        spans => {
+            let spans = spans.iter().map(|(start, end)| format!("{start:.2}-{end:.2}s"));
+            spans.collect::<Vec<_>>().join(", ")
+        }
+    };
+    println!("black: {}", spans(&report.black));
+    println!("frozen: {}", spans(&report.frozen));
+    match &report.sources {
+        Some(Sources { files, newer: 0, .. }) => {
+            println!("fresh: newer than its {files} source files")
+        }
+        Some(Sources { files, newer, newest }) => {
+            let newest = newest.as_deref().unwrap_or(Path::new("?")).display();
+            println!("stale: {newer} of {files} source files changed after it, the last {newest}");
+        }
+        None => {}
+    }
+}
+
+pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
+    let ffmpeg = program("ffmpeg")?;
+    let media = media(&args.video)?;
+    let (name, width, height, crf) = args.profile.spec();
+    if u64::from(media.width) * u64::from(height) != u64::from(media.height) * u64::from(width) {
+        let (w, h) = (media.width, media.height);
+        return Err(usage(format!("a {w}x{h} video: the {name} profile takes {width}:{height}")));
+    }
+    if let Some(t) = args.poster
+        && !(t >= 0.0 && t < media.duration)
+    {
+        return Err(usage(format!("--poster {t}: the video lasts {:.2}s", media.duration)));
+    }
+    let out = match args.out {
+        Some(out) if out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) => out,
+        Some(out) => {
+            return Err(usage(format!("--out {}: kit film web writes .mp4", out.display())));
+        }
+        None => default_out(ctx.project.as_ref(), "film")?
+            .join(format!("{}-{name}.mp4", stem(&args.video))),
+    };
+    let scale = format!("scale={width}:{height}:flags=lanczos");
+    let crf = args.crf.unwrap_or(crf).to_string();
+    let bytes = write_with(&ffmpeg, &out, |command| {
+        command.arg("-i").arg(&args.video).args(["-vf", &scale]);
+        command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
+        command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
+    })?;
+    let mut warnings = Vec::new();
+    if media.width < width {
+        warnings.push(format!("upscaled from {}x{}", media.width, media.height));
+    }
+    let mut files = vec![FileResult { path: out.clone(), width, height, bytes, warnings }];
+    if let Some(t) = args.poster {
+        let path = out.with_extension("jpg");
+        let bytes = write_with(&ffmpeg, &path, |command| {
+            command.args(["-ss", &t.to_string(), "-i"]).arg(&args.video);
+            command.args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-f", "mjpeg"]);
+        })?;
+        files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
+    }
+    print_files(ctx.json, &files)
+}
+
+fn program(name: &str) -> Result<PathBuf> {
+    tools::on_path(name)
+        .ok_or_else(|| missing(format!("no {name}: {}", doctor::install_hint(name))))
+}
+
+/// Runs ffmpeg or ffprobe in its own process group. A failure gives the last line it logged.
+fn run(command: &mut Process) -> Result<Output> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .stdin(Stdio::null())
+        .process_group(0)
+        .output()
+        .with_context(|| format!("starting {name}"))?;
+    if !output.status.success() {
+        let log = String::from_utf8_lossy(&output.stderr);
+        let last = log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
+        bail!("{name} failed ({}): {}", output.status, last.trim());
+    }
+    Ok(output)
+}
+
+/// Runs ffmpeg with its output in a new temporary file next to `out`, then renames that over
+/// `out`, so a failed encode leaves the old file. Returns the size written.
+fn write_with(ffmpeg: &Path, out: &Path, args: impl FnOnce(&mut Process)) -> Result<u64> {
+    let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
+    let (temp, _) = img::temp_file(dir)?;
+    let mut command = Process::new(ffmpeg);
+    command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+    args(&mut command);
+    let written = run(command.arg(&temp))
+        .and_then(|_| fs::rename(&temp, out).with_context(|| format!("writing {}", out.display())));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written?;
+    Ok(fs::metadata(out)?.len())
+}
+
+/// The first video stream, the length and the first audio stream, from ffprobe. A file that is
+/// not a video exits with 2.
+fn media(path: &Path) -> Result<Media> {
+    let ffprobe = program("ffprobe")?;
+    if !path.is_file() {
+        return Err(usage(format!("{}: no such video", path.display())));
+    }
+    let mut command = Process::new(ffprobe);
+    command.args(["-v", "error", "-of", "json", "-show_entries"]);
+    command.arg("format=duration:stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,sample_rate,channels");
+    let output =
+        run(command.arg(path)).map_err(|error| usage(format!("{}: {error:#}", path.display())))?;
+    let json: Value = serde_json::from_slice(&output.stdout).context("reading ffprobe's report")?;
+    let streams = json["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let stream = |kind: &str| streams.iter().find(|stream| stream["codec_type"] == kind);
+    let text = |value: &Value| value.as_str().unwrap_or("?").to_owned();
+    let side = |value: &Value| value.as_u64().and_then(|side| u32::try_from(side).ok());
+    let duration = json["format"]["duration"].as_str().and_then(|text| text.parse().ok());
+    let duration = duration.filter(|&duration: &f64| duration > 0.0);
+    let (Some(video), Some(duration)) = (stream("video"), duration) else {
+        return Err(usage(format!("{}: no video stream with a length", path.display())));
+    };
+    let (Some(width), Some(height)) = (side(&video["width"]), side(&video["height"])) else {
+        return Err(usage(format!("{}: the video stream has no size", path.display())));
+    };
+    let rate = text(&video["avg_frame_rate"]);
+    let fps = rate.split_once('/').and_then(|(frames, seconds)| {
+        Some(frames.parse::<f64>().ok()? / seconds.parse::<f64>().ok()?)
+    });
+    let audio = stream("audio").map(|audio| {
+        let (codec, rate) = (text(&audio["codec_name"]), text(&audio["sample_rate"]));
+        format!("{codec} {rate} Hz {} ch", audio["channels"])
+    });
+    Ok(Media {
+        path: path.to_path_buf(),
+        width,
+        height,
+        fps: fps.filter(|fps| fps.is_finite()).unwrap_or(0.0),
+        duration,
+        codec: text(&video["codec_name"]),
+        pix_fmt: text(&video["pix_fmt"]),
+        bytes: fs::metadata(path)?.len(),
+        audio,
+    })
+}
+
+/// The spans a detect filter logged as `START value` and `END value`; one still open at the end
+/// of the log lasts to `end`.
+fn spans(log: &str, start: &str, stop: &str, end: f64) -> Vec<(f64, f64)> {
+    let value = |line: &str, key: &str| {
+        let rest = line[line.find(key)? + key.len()..].trim_start();
+        rest.split_whitespace().next()?.parse::<f64>().ok()
+    };
+    let mut spans = Vec::new();
+    let mut open = None;
+    for line in log.lines() {
+        if let Some(t) = value(line, start) {
+            open = Some(t);
+        }
+        if let (Some(t), Some(from)) = (value(line, stop), open) {
+            spans.push((from, t));
+            open = None;
+        }
+    }
+    spans.extend(open.map(|from| (from, end)));
+    spans
+}
+
+/// Integrated loudness, loudness range and true peak from ebur128's summary.
+fn loudness(log: &str) -> Option<[f64; 3]> {
+    let summary = &log[log.rfind("Summary:")?..];
+    let value = |key: &str| {
+        let line = summary.lines().find_map(|line| line.trim().strip_prefix(key))?;
+        line.split_whitespace().next()?.parse().ok()
+    };
+    Some([value("I:")?, value("LRA:")?, value("Peak:")?])
+}
+
+/// Counts the files under `sources`, hidden ones and `video` aside, and those changed after
+/// `video`.
+fn sources(video: &Path, sources: &[PathBuf]) -> Result<Sources> {
+    let made = fs::metadata(video)?.modified()?;
+    let mut found = Sources { files: 0, newer: 0, newest: None };
+    let mut newest = None;
+    let mut pending = sources.to_vec();
+    while let Some(path) = pending.pop() {
+        let meta = fs::metadata(&path)
+            .map_err(|error| usage(format!("--sources {}: {error}", path.display())))?;
+        if meta.is_dir() {
+            for entry in
+                fs::read_dir(&path).with_context(|| format!("reading {}", path.display()))?
+            {
+                let entry = entry?;
+                let hidden = entry.file_name().to_string_lossy().starts_with('.');
+                // A symlinked directory is not followed, so a link loop cannot run forever.
+                if !hidden && !(entry.file_type()?.is_symlink() && entry.path().is_dir()) {
+                    pending.push(entry.path());
+                }
+            }
+            continue;
+        }
+        // A video rendered into a source directory is not its own source.
+        if img::same_file(&path, video) {
+            continue;
+        }
+        let changed = meta.modified()?;
+        found.files += 1;
+        found.newer += usize::from(changed > made);
+        if newest.is_none_or(|time| changed > time) {
+            newest = Some(changed);
+            found.newest = Some(path);
+        }
+    }
+    Ok(found)
+}
+
+/// The file name without its extension, naming the default outputs.
+fn stem(path: &Path) -> String {
+    path.file_stem().map_or("video".into(), |stem| stem.to_string_lossy().into())
+}
