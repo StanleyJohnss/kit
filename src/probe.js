@@ -1,7 +1,7 @@
 // kit probe's measurements of the page as it is now, a function of the --select selectors and
-// the --style properties. The checks follow the page as drawn, open shadow roots included. The
-// text checks skip text inside [role=img] and [inert], which is a picture or out of use, hidden
-// text, and text in a clipped box under 2 px, which is for screen readers.
+// the --style properties. The checks follow the page as drawn, open shadow roots and slots
+// included. The text checks skip text inside [role=img] and [inert], which is a picture or out
+// of use, hidden text, and text in a clipped box under 2 px, which is for screen readers.
 (({ selects, styles }) => {
   // Flags the page cannot use fail before any measuring.
   for (const property of styles) {
@@ -38,32 +38,55 @@
     const line = text.replace(/\s+/g, ' ').trim();
     return line.length > 40 ? `${line.slice(0, 39)}…` : line;
   };
-  const readable = (element) => element.innerText ?? element.textContent;
   // The parent in the tree as drawn: a slotted node's slot, a shadow root's host.
   const up = (node) => node.assignedSlot || node.parentElement || node.parentNode?.host || null;
-  // The children as drawn: a host's shadow tree, a slot's elements or its fallback.
-  const kids = (element) => {
-    if (element.shadowRoot) return [...element.shadowRoot.children];
+  // The child nodes as drawn: a host's shadow tree, a slot's nodes or its fallback.
+  const flat = (element) => {
+    if (element.shadowRoot) return [...element.shadowRoot.childNodes];
     if (element.localName === 'slot') {
-      const assigned = element.assignedElements({ flatten: true });
+      const assigned = element.assignedNodes({ flatten: true });
       if (assigned.length) return assigned;
     }
-    return [...element.children];
+    return [...element.childNodes];
   };
-  // The document and every open shadow root, for the checks that read text.
+  const kids = (element) => flat(element).filter((node) => node.nodeType === Node.ELEMENT_NODE);
+  // An element and the nodes under it as drawn, in order. Scripts and styles hold no text.
+  const silent = ['script', 'style', 'template', 'noscript'];
+  const tree = (element) => {
+    const nodes = [];
+    const stack = [element];
+    while (stack.length) {
+      const node = stack.pop();
+      nodes.push(node);
+      if (node.nodeType === Node.ELEMENT_NODE && !silent.includes(node.localName)) {
+        stack.push(...flat(node).reverse());
+      }
+    }
+    return nodes;
+  };
+  const texts = (element) =>
+    tree(element).filter((node) => node.nodeType === Node.TEXT_NODE && /\S/.test(node.data));
+  // innerText leaves out the text a slot shows, so the text as drawn stands in when it is empty.
+  const readable = (element) => {
+    const text = element.innerText ?? '';
+    return /\S/.test(text) ? text : texts(element).map((node) => node.data).join('');
+  };
+  // The document and every open shadow root, for the checks that look for elements.
   const scopes = [document];
   for (let index = 0; index < scopes.length; index++) {
     for (const element of scopes[index].querySelectorAll('*')) {
       if (element.shadowRoot) scopes.push(element.shadowRoot);
     }
   }
-  const texts = function* (scope) {
-    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (/\S/.test(node.data) && up(node)) yield node;
-    }
-  };
   const all = (selector) => scopes.flatMap((scope) => [...scope.querySelectorAll(selector)]);
+  const within = (element, selector) => {
+    for (let node = element; node; node = up(node)) {
+      if (node.matches(selector)) return true;
+    }
+    return false;
+  };
+  const pictured = (element) => within(element, '[role=img], [inert]');
+  const breaks = (element) => tree(element).some((node) => node.localName === 'br');
   const tiny = (element) => {
     const box = element.getBoundingClientRect();
     return box.width < 2 || box.height < 2;
@@ -80,11 +103,33 @@
     style.overflowY !== 'visible' ||
     style.clip !== 'auto' ||
     style.clipPath !== 'none';
-  const pictured = (element) => {
-    for (let node = element; node; node = up(node)) {
-      if (node.matches('[role=img], [inert]')) return true;
+  // A box that clips its content sideways. Overflow does not apply to an inline box, and an <svg>
+  // clips what it draws.
+  const clipping = (element, style) =>
+    style.overflowX !== 'visible' &&
+    (!['inline', 'contents'].includes(style.display) || element.localName === 'svg');
+  const absolute = (style) => style.position === 'absolute' && style.display !== 'contents';
+  // The containing block of an absolutely positioned box. offsetParent skips the boxes of the
+  // shadow tree that a slotted box is drawn in, so those are told by their style.
+  const anchors = (style) =>
+    style.position !== 'static' ||
+    style.transform !== 'none' ||
+    style.perspective !== 'none' ||
+    style.filter !== 'none' ||
+    /layout|paint|strict|content/.test(style.contain) ||
+    /transform|perspective|filter/.test(style.willChange);
+  const anchorOf = (element) => {
+    const parent = element.offsetParent;
+    for (let node = up(element); node && node !== parent; node = up(node)) {
+      if (node.getRootNode() !== element.getRootNode() && anchors(getComputedStyle(node))) return node;
     }
-    return false;
+    return parent;
+  };
+  // The nearest element with a box above a node: a slot and display: contents have none.
+  const boxOf = (node) => {
+    let element = up(node);
+    while (element && getComputedStyle(element).display === 'contents') element = up(element);
+    return element;
   };
   // Screen-reader text: a clipped box under 2 px on the way up to `top`.
   const unread = (node, top) => {
@@ -116,62 +161,65 @@
     }
     return lines;
   };
+  // The block whose lines hold an element: inline boxes, inline blocks among them, sit on the
+  // lines of the block around them.
   const blockOf = (element) => {
     let block = element;
-    while (up(block) && ['inline', 'contents'].includes(getComputedStyle(block).display)) {
-      block = up(block);
-    }
+    while (up(block) && /^(inline|contents$)/.test(getComputedStyle(block).display)) block = up(block);
     return block;
   };
 
   // Overflow: the outermost boxes and runs of text past the end edge. Fixed boxes do not scroll
   // with the page, and a container that scrolls or clips sideways holds its content, except the
-  // absolutely positioned boxes placed outside it. The body's overflow belongs to the viewport.
+  // absolutely positioned boxes whose containing block is outside it. The body's overflow belongs
+  // to the viewport. With overflow-x on both html and body there is no sideways scroll, and body
+  // cuts off what is past the edge.
   const overflow = root.scrollWidth - root.clientWidth;
-  let beyond = [];
+  const cutOff =
+    body !== null && [root, body].every((element) => getComputedStyle(element).overflowX !== 'visible');
+  const beyond = [];
   const past = (rect) => (rtl ? -rect.left : rect.right - width);
-  const walk = (element, clip) => {
-    if (!clip) {
-      for (const node of element.childNodes) {
-        if (node.nodeType !== Node.TEXT_NODE || !/\S/.test(node.data)) continue;
+  // Whether a container holds each walked element's content.
+  const kept = new Map();
+  const walk = (element, inside) => {
+    kept.set(element, inside);
+    let listed = inside;
+    for (const node of flat(element)) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (listed || !/\S/.test(node.data)) continue;
         const line = rectsOf(node).sort((a, b) => past(b) - past(a))[0];
         if (line && past(line) > 0.5) {
-          beyond.push({ node: element, text: snippet(node.data), rect: line });
-          break;
+          beyond.push({ node: node.parentElement ?? element, text: snippet(node.data), rect: line });
+          listed = true;
         }
+        continue;
       }
-    }
-    for (const child of kids(element)) {
-      const style = getComputedStyle(child);
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      const style = getComputedStyle(node);
       if (style.display === 'none' || style.position === 'fixed') continue;
-      let holder = clip;
-      if (holder && style.position === 'absolute' && !holder.contains(child.offsetParent)) {
-        holder = null;
-      }
-      if (!holder) {
-        const box = child.getBoundingClientRect();
+      const held = absolute(style) ? (kept.get(anchorOf(node)) ?? false) : inside;
+      if (!held) {
+        const box = node.getBoundingClientRect();
         if (box.width > 0 && box.height > 0 && past(box) > 0.5) {
-          beyond.push({ node: child, rect: box });
+          beyond.push({ node, rect: box });
           continue;
         }
       }
-      walk(child, child !== body && style.overflowX !== 'visible' ? child : holder);
+      walk(node, held || (node !== body && clipping(node, style)));
     }
   };
-  walk(root, null);
-  if (overflow <= 0) {
-    // Without a sideways scroll, what is past the edge matters when overflow-x on both html and
-    // body cuts it off: the visible boxes that hold text or media, not decoration.
-    const media = 'img, video, canvas, svg, picture, iframe, input, button, select, textarea';
-    const content = ({ node, text }) =>
-      text !== undefined ||
-      (shown(node) &&
-        !node.closest('[aria-hidden=true]') &&
-        (/\S/.test(readable(node)) || node.matches(media) || node.querySelector(media) !== null));
-    const cut = body && [root, body].every((element) => getComputedStyle(element).overflowX !== 'visible');
-    beyond = cut ? beyond.filter(content) : [];
-  }
-  const culprits = beyond
+  if (overflow > 0 || cutOff) walk(root, false);
+  // What body cuts off matters when it is content: a visible box that holds text or media, not
+  // decoration.
+  const media =
+    'img:not([alt=""]), video, iframe, input, select, textarea, button, [role=img], svg[aria-label]';
+  const content = ({ node, text }) =>
+    text !== undefined ||
+    (shown(node) &&
+      !within(node, '[aria-hidden=true]') &&
+      (/\S/.test(readable(node)) ||
+        tree(node).some((item) => item.nodeType === Node.ELEMENT_NODE && item.matches(media))));
+  const culprits = (overflow > 0 ? beyond : beyond.filter(content))
     .map(({ node, text, rect }) => ({
       element: name(node),
       text,
@@ -181,58 +229,79 @@
     }))
     .sort((a, b) => b.out - a.out);
 
-  // Clipped text: text that runs past an edge of the nearest container that clips sideways,
-  // partly shown. A box that moves between them, as the track of a carousel or a ticker does,
-  // is cut on purpose, and so is text wholly outside the container.
+  // Clipped text: text that runs past an edge of the nearest container that clips it sideways,
+  // partly shown. A box that moves between them is cut on purpose, as a ticker's text or the
+  // next slide of a carousel are, and so is text wholly outside the container.
   const clipped = [];
   const ellipsis = [];
+  // The nearest container that clips an element's content. An absolutely positioned box answers
+  // to its containing block, and no container holds a fixed one.
   const clippers = new Map();
   const clipper = (element) => {
     const path = [];
     let found = null;
-    for (let node = element; node && node !== body && node !== root; node = up(node)) {
+    for (let node = element; node && node !== body && node !== root; ) {
       if (clippers.has(node)) {
         found = clippers.get(node);
         break;
       }
       path.push(node);
-      if (getComputedStyle(node).overflowX !== 'visible') {
+      const style = getComputedStyle(node);
+      if (clipping(node, style)) {
         found = node;
         break;
       }
+      if (style.position === 'fixed') break;
+      node = absolute(style) ? anchorOf(node) : up(node);
     }
     for (const node of path) clippers.set(node, found);
     return found;
   };
+  // A box moves when an animation of its place runs, as a ticker's does, or when it is a
+  // transformed track of items side by side, as a carousel's is.
+  const slides = (animation) =>
+    ['running', 'paused'].includes(animation.playState) &&
+    (animation.effect?.getKeyframes() ?? []).some((frame) =>
+      ['transform', 'translate', 'left', 'marginLeft'].some((property) => property in frame),
+    );
+  const row = (element) => {
+    const [first, second] = kids(element)
+      .map((kid) => kid.getBoundingClientRect())
+      .filter((rect) => rect.width > 0 && rect.height > 0);
+    return (
+      second !== undefined &&
+      second.top < first.bottom &&
+      second.bottom > first.top &&
+      (second.left >= first.right - 1 || second.right <= first.left + 1)
+    );
+  };
   const moving = (element, box) => {
     for (let node = element; node && node !== box; node = up(node)) {
       const style = getComputedStyle(node);
-      if (style.transform !== 'none' || style.willChange.includes('transform')) return true;
-      if (node.getAnimations().length) return true;
+      if (['inline', 'contents'].includes(style.display)) continue;
+      if (node.getAnimations().some(slides)) return true;
+      if ((style.transform !== 'none' || style.willChange.includes('transform')) && row(node)) return true;
     }
     return false;
   };
   const reported = new Set();
-  for (const scope of scopes) {
-    for (const node of texts(scope === document ? body || root : scope)) {
-      const parent = up(node);
-      const box = clipper(parent);
-      if (!box || reported.has(box)) continue;
-      const style = getComputedStyle(box);
-      if (!['hidden', 'clip'].includes(style.overflowX) || tiny(box)) continue;
-      const left = box.getBoundingClientRect().left + box.clientLeft;
-      const right = left + box.clientWidth;
-      let cut = 0;
-      for (const line of rectsOf(node)) {
-        if (line.left < right - 0.5 && line.right > right + 1) cut = Math.max(cut, line.right - right);
-        if (line.right > left + 0.5 && line.left < left - 1) cut = Math.max(cut, left - line.left);
-      }
-      if (cut === 0 || !shown(parent) || pictured(parent) || moving(parent, box)) continue;
-      reported.add(box);
-      const finding = { element: name(box), text: snippet(node.data), cut: round(cut) };
-      const dots = [box, blockOf(parent)].some((element) => getComputedStyle(element).textOverflow === 'ellipsis');
-      (dots ? ellipsis : clipped).push(finding);
+  for (const node of texts(body || root)) {
+    const parent = boxOf(node);
+    const box = parent && clipper(parent);
+    if (!box || reported.has(box)) continue;
+    const style = getComputedStyle(box);
+    if (!['hidden', 'clip'].includes(style.overflowX) || tiny(box)) continue;
+    const left = box.getBoundingClientRect().left + box.clientLeft;
+    const right = left + box.clientWidth;
+    let cut = 0;
+    for (const line of rectsOf(node)) {
+      if (line.left < right - 0.5 && line.right > right + 1) cut = Math.max(cut, line.right - right);
+      if (line.right > left + 0.5 && line.left < left - 1) cut = Math.max(cut, left - line.left);
     }
+    if (cut === 0 || !shown(parent) || pictured(parent) || moving(parent, box)) continue;
+    reported.add(box);
+    const finding = { element: name(box), text: snippet(node.data), cut: round(cut) };
+    (style.textOverflow === 'ellipsis' ? ellipsis : clipped).push(finding);
   }
 
   // Buttons whose label wraps within one run of text: a button, a [role=button], or a link
@@ -247,7 +316,7 @@
     return border || style.backgroundColor !== 'rgba(0, 0, 0, 0)' || style.backgroundImage !== 'none';
   };
   for (const element of all('button, [role=button], a')) {
-    if (element.querySelector('br') || !shown(element) || pictured(element)) continue;
+    if (!shown(element) || pictured(element) || breaks(element)) continue;
     const style = getComputedStyle(element);
     if (element.localName === 'a' && element.getAttribute('role') !== 'button') {
       if (style.display === 'inline' || !drawn(style)) continue;
@@ -267,7 +336,7 @@
   // heading on purpose.
   const orphans = [];
   for (const heading of all('h1, h2, h3, h4, h5, h6')) {
-    if (heading.querySelector('br') || !shown(heading) || pictured(heading)) continue;
+    if (!shown(heading) || pictured(heading) || breaks(heading)) continue;
     const words = [];
     for (const node of texts(heading)) {
       if (unread(node, heading)) continue;

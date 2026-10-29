@@ -179,14 +179,17 @@ Problems make `kit probe` exit 1:
   whose containing block is outside it, which escapes the clip. The body's `overflow-x` belongs
   to the viewport, so `overflow-x: hidden` on `body` alone still shows the overflow.
 - cut off: with no sideways scroll, because `overflow-x` on both `html` and `body` clips the
-  page, the visible boxes past the edge that hold text or media
-  (`cut off by overflow-x on html and body: table +210`). Decoration, hidden boxes and
-  `aria-hidden` ones are left out.
+  page, the visible boxes past the edge that hold content: text, an image, a video, a frame, a
+  form control or a labelled graphic (`[role=img]`, `svg[aria-label]`)
+  (`cut off by overflow-x on html and body: table +210`). Decoration (an `<svg>` or `<canvas>`
+  without a label, an image with `alt=""`), hidden boxes and `aria-hidden` ones are left out.
 - clipped: text partly cut off by the nearest container with `overflow-x: hidden` or `clip`:
   it starts inside and runs past an edge, as a nowrap link in a flex row that does not fit.
-  One line per container. A box that moves between the text and the container (a `transform`,
-  `will-change: transform` or an animation, as on the track of a carousel or a ticker) is cut
-  on purpose, and so is text wholly outside the container.
+  One line per container. A box that moves between the text and the container is cut on
+  purpose: a box with a running animation of its place, as a ticker, or a track of items side
+  by side with a `transform` or `will-change: transform`, as a carousel. A transform on a lone
+  box (a centring `translate`, a `scale` for hover) does not count, nor does an animation that
+  has finished. Text wholly outside the container is cut on purpose too.
 - wraps: a button whose label of up to five words wraps within one run of text: a `button`, a
   `[role=button]`, or a link drawn as a button (not inline, with a background or a border all
   around). Longer text, as a question in a FAQ or a card that is a link, may wrap, and a `<br>`
@@ -197,8 +200,8 @@ Notes leave the exit code alone:
 
 - ellipsis: clipped text with `text-overflow: ellipsis`;
 - orphan: a heading whose last line holds one word under a line of several. Only the last
-  word's block counts, since a block inside the heading starts lines of its own, and a heading
-  with a `<br>` is broken on purpose.
+  word's block counts, since a block inside the heading starts lines of its own (an inline
+  block sits on the heading's lines), and a heading with a `<br>` is broken on purpose.
 
 The checks follow the page as drawn, open shadow roots and slots included. The text checks
 leave out text inside `[role=img]` (mockups drawn in HTML) and `[inert]`, hidden text, and
