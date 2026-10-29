@@ -36,6 +36,9 @@ pub struct PageConfig {
     /// CSS selectors of the elements `kit shot` hides.
     #[serde(default)]
     hide: Vec<String>,
+    /// The paths of the project's pages, for `kit site check` instead of the sitemap's.
+    #[serde(default)]
+    pub pages: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

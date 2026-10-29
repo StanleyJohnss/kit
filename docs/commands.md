@@ -19,8 +19,13 @@ come from the transcript study described there.
     consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
     stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
     table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `hide`
-    is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`;
-  - `[shot]`: defaults and presets of `kit shot`.
+    is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
+    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
+  - `[shot]`: defaults and presets of `kit shot`;
+  - `[dev]`: the dev server of `kit dev`;
+  - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
+  - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
+  - `[test.NAME]`: the stages of `kit test`.
 - Commands that start a browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
   slots, by default half the cores and at least 2. A command that waits for a slot says so on
@@ -474,25 +479,85 @@ either of the other two.
 
 28 PRs needed several attempts.
 
-**`task start NAME`** creates a worktree (sparse checkout by the patterns in `kit.toml`; for
-acme `--no-checkout` and the patterns from its AGENTS.md), sets the branch prefix and runs the
-project's bootstrap (`uv sync`, `pnpm install`).
+A task is NAME (letters, digits, `.`, `_`, `-`) on the branch PREFIX+NAME in the worktree
+`.claude/worktrees/NAME` of the main checkout. `[task]` in `kit.toml` sets it up:
 
-**`task land`**
+```toml
+[task]
+branch_prefix = "agent/"        # default: none
+sparse = ["/src/", "/*.toml"]   # git sparse-checkout set --no-cone; default: everything
+bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
+```
 
-- checks that the PR is merged, runs `fetch --prune`;
-- deletes the remote branch only if it still exists: 13 times the deletion failed because the
-  server had already deleted it;
-- removes a clean worktree without `--force`, and not from inside it: 6 times that broke the
-  cwd;
-- deletes the local branch after checking that it is in the base, and the `runtime/<task>`
-  folder.
+**`kit task start NAME`**
+
+- refuses with exit 2 when git does not ignore `.claude/` (with the hint to add it to
+  `.gitignore`), when the worktree directory or the branch exists;
+- reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
+  creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
+  sets it when it pushes);
+- with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
+  with the patterns and then checks the branch out, as acme needs;
+- runs the `bootstrap` commands with their output on stderr; a failing one exits 1 and leaves
+  the worktree in place;
+- prints the path and the branch (`--json` adds the base and the head SHA):
+
+```
+/home/me/dev/app/.claude/worktrees/demo ag/demo
+```
+
+**`kit task land NAME`** cleans up after the task's PR merged. It finds the open PR from the
+branch in this repository, or else the most recently updated one in any state, and
+
+- refuses with exit 2 when the current directory is inside the task's worktree (6 times
+  removing it broke the cwd), and with exit 1, deleting nothing, when the PR is not merged;
+- runs `git fetch --prune origin`;
+- deletes the remote branch only when `git ls-remote --heads` still shows it (13 times the
+  deletion failed because the server had already deleted it), and only at the PR's merged head
+  or a commit in the base;
+- removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
+  too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
+  task with the same name stays; a PR head missing locally (Gitea's merge commit from
+  `kit pr merge --update`) is fetched from `refs/pull/N/head`; `git worktree remove` runs
+  without `--force`, so changes and untracked files keep it;
+- deletes the local branch only after `git merge-base --is-ancestor` finds it in
+  `origin/BASE`, so the branch of a squash merge stays;
+- removes `runtime/NAME/` when it exists and git ignores it;
+- prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
+  and exits 1 when something was kept:
+
+```
+skipped origin/kit-pr: not on origin
+deleted /home/me/dev/toolkit/.claude/worktrees/kit-pr
+deleted branch kit-pr
+deleted runtime/kit-pr/
+```
 
 General cleanup stays with `box-hygiene`.
 
-**`issue`**: `show N [--comments]`, `comment N --file F`, `edit N --replace OLD NEW | --tick
-TEXT`, `close N [--comment F]`, `new --title T --body-file F`. Agents wrote `issue_edit.py` 53
-times.
+**`kit issue`** shows, edits and opens issues; agents wrote `issue_edit.py` 53 times. Each
+write prints one line: the number, what it did, the URL and, for `edit`, what changed or, for
+`close --comment`, the comment's URL. With `--json` it prints the same as an object whose
+`detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
+the issue endpoints too, and kit would otherwise close or rewrite the PR.
+
+```
+#14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
+```
+
+- `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
+  each comment under a line with its author, time and URL.
+- `comment N --file F` adds a comment with the file's text.
+- `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
+  `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
+  `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
+  update` does. `--tick` checks the one `- [ ]` line (at any indent) that contains `TEXT`; it
+  exits 2 when no unticked line or several contain it, and says so when the matching item is
+  already ticked.
+- `close N [--comment F]` comments first, then closes; an issue that is not open exits 1. The
+  close sends no `content_version`: it changes only the state, and Gitea would refuse it with
+  409 after an edit made since the read, with the comment already posted.
+- `new --title T --body-file F` opens an issue.
 
 **`issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label bug] [--to N | --new]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
@@ -512,16 +577,62 @@ rules of its own, in a separate box PR.
 
 ## kit dev, kit wait — local runs
 
-**`dev start [NAME]`**
+**`kit dev start [NAME]`** starts the project's dev server on a free port, waits until it
+answers and prints its URL:
 
-- takes the command from `kit.toml`: astro dev, next dev, vite `--strictPort`,
-  `python -m http.server`;
-- picks a free port under a lock and writes the log into the state directory;
-- waits until the server answers over HTTP and prints the URL. `--open` opens it through
-  `show --port`;
-- a second `start` returns the server this worktree already runs.
+```
+$ kit dev start
+web http://localhost:38367/ ready after 0.2s, pid 274530, log /Users/me/.local/state/kit/logs/dev-fa7cc30fec1ddc98-web.log
+$ kit dev start
+web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/state/kit/logs/dev-fa7cc30fec1ddc98-web.log
+```
 
-**`dev stop [NAME]`** and **`dev ls`** stop and list the servers.
+- The command comes from `[dev]` in `kit.toml`: `command` is a shell command with `{port}`
+  where the port goes, `ready` the path that answers 200 once the server is ready (`/` by
+  default). `[dev.servers.NAME]` adds servers of the same shape, started as `kit dev start
+  NAME`; `[dev]` itself is `web`. A command without `{port}` or an unknown key exits with 2.
+  ```toml
+  [dev]
+  command = "pnpm astro dev --port {port} --ignore-lock"
+  ready = "/"
+  [dev.servers.api]
+  command = "uv run uvicorn app:app --port {port}"
+  ready = "/health"
+  ```
+- Without `[dev] command` kit guesses from the project: a package.json `dev` script that runs
+  `astro` gets `--port {port} --ignore-lock` (Astro 7 moves itself to the background when it
+  detects an agent, and `--ignore-lock` keeps it in the foreground), `next` gets
+  `--port {port} --hostname 127.0.0.1` (Next listens on every interface by default), `vite`
+  gets `--port {port} --strictPort`. It runs through pnpm, yarn or bun when their lock file is
+  there, else `npm run dev --`. A folder with `index.html` gets
+  `python3 -m http.server {port} --bind 127.0.0.1`. A missing package manager or python3 exits
+  with 3.
+- The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` that the
+  server inherits and holds as long as it runs, so two worktrees starting at once never pick
+  the same one, even when the start that picked it is cut off.
+- The server runs through `sh -c` in its own process group, with the project root as its
+  directory. Its pidfile is `<state>/pids/dev-<worktree hash>-NAME.json` and its log
+  `<state>/logs/dev-<worktree hash>-NAME.log`, emptied at each start.
+- kit waits until `http://localhost:PORT<ready>` answers 200, checking every 200 ms, for
+  `--timeout S` seconds (120 by default). A request may take all the time left, since a page
+  compiled on its first request can take longer than `kit wait`'s 5 seconds. When the server
+  exits first or the time runs out, kit prints the last 20 lines of the log, stops the group and
+  exits with 1. A timeout too large for the clock exits with 2 before anything starts.
+- Starts of the same server in the same worktree take turns under a flock, and `--timeout`
+  counts from the moment a start gets it. A second `start` waits the same way until the running
+  server answers and prints its URL, so a start that was cut off before it answered is never
+  reported as ready. When the server never answered, kit stops it as above. When it answered
+  once (the pidfile records `"ready": true`), kit prints the log and exits with 1 but leaves it
+  running, since an agent may be using it and a compile error can fail its page for a while.
+- `--open` puts the server in front of the owner through box's `show --port PORT`; where `show`
+  is missing or fails, kit prints a warning and still exits with 0.
+
+**`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
+and removes its pidfile. It never matches processes by name.
+
+**`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
+worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended.
+`--json` prints the results of all three commands as structured data.
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
 and 296 times with an `until grep` loop over a log.
@@ -553,30 +664,114 @@ request short and it times out, kit names what the attempt before it saw. `--jso
 
 ## kit site check — site checks
 
-Walks the pages from the sitemap or from `kit.toml`. For each page it checks:
+`kit site check TARGET [--timeout 30]` opens every page of a site at 1440, 390 and 360 and
+checks it the way `~/dev/appdock/tests/smoke.spec.ts` does. TARGET is a site such as
+`localhost:4321` or `https://example.com`. The pages are, in order:
 
-- a 200 response;
-- no `pageerror` and no console errors;
-- no horizontal scroll at 360 and 390;
+- `pages` in `[page]` of `kit.toml`, paths on TARGET;
+- the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
+  with their production host replaced by TARGET's;
+- TARGET alone, with a note on stderr.
+
+Each page opens as in `kit probe` (a fresh browser context, cookie consent from `[page]`,
+network idle, fonts, a fresh start when the dev server reloads the page). The problems, one
+line each, after the page's path:
+
+```
+/ dash: span "…tickets during April–September 2025 than…"
+/customers/ dash: span "…e: 2 days, July 2025–June 2026, versus 1…"
+/integrations/ duplicate: p.int-text "Route AppDock app requests for approval." 2 times
+/ forbidden "beta": p "This is a beta release of the dashboard …"
+/ anchor: a "Pricing" -> #pricing: no such element
+/ 360 overflow 28px: div +28
+/ console error: analytics failed to load
+/gone.html status 404
+/about.html no problems
+kit: problems on 4 of 22 pages
+```
+
+- `status N`: a response other than 200;
+- `page error` and `console error`: what Playwright's `pageerror` and `console` events give,
+  except the failed load of a page whose status is already reported;
+- overflow at any of the three widths, the line of `kit probe` after the width;
+- `dash`: an em or en dash in visible text;
+- `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
+  case, such as `forbidden = ["бета", "демо", "макет"]`;
+- `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
+  page shows more than once;
+- `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
+  has, by `id` or `name` (`#top` is fine), as on a one-page site whose section was renamed;
+- `did not load`: the page did not open within `--timeout`; its other widths are skipped.
+
+The text checks read visible text, as `kit probe` does: text inside `[role=img]` mockups,
+`[inert]` and `aria-hidden` boxes and hidden text are left out. Each problem prints once per
+page, 20 at most, and a page without problems prints `no problems`. Warnings (a busy network,
+fonts still loading) print as `warning:` lines and leave the exit code alone. Problems on any
+page exit 1. `--json` prints an array with one object per page: `url`, `status`, `problems`
+and `warnings`. `--timeout` bounds the browser slot, each sitemap and each page load.
+
+Next:
+
 - accessibility by axe WCAG 2.2 AA, without the `[role=img]` mockups and sandboxed frames, as
-  in `~/dev/appdock/scripts/axe.mjs`. axe-core is embedded in the binary and runs in the page;
-- texts: dashes, forbidden words from `kit.toml` («бета», «демо», «макет»), identical blocks on
-  a page, the header links of a one-page site.
+  in `~/dev/appdock/scripts/axe.mjs` and `tests/a11y.spec.ts`; axe-core embedded in the binary
+  and run in the page;
+- `--live URL`: noindex and robots, the sitemap, OG images, TLS and redirects.
 
-`--live URL` also checks noindex and robots, the sitemap, OG images, TLS and redirects. The
-model tests are `~/dev/appdock/tests/{smoke,a11y}.spec.ts`.
+## kit test — test selection
 
-## kit test --changed — test selection
+`kit test --changed | --all | --rerun-failed [--profile P] [--keep-going]` runs the project's
+test stages from `kit.toml` and prints one line per stage: name, `ok` or `FAILED`, seconds and
+the log, then a summary. It exits 1 when a stage failed. The models are
+`~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
+(flock, a log, an exit marker).
 
-Stages are a table in `kit.toml`: command, path glob, profile, weight. The stages whose paths
-the changes against the base touch are run. Also:
+```toml
+[test.unit]
+command = "cargo test"
+paths = ["src/**", "Cargo.*"]
+profiles = ["quick"]
 
-- `--all`, `--rerun-failed`, `--keep-going`;
-- a summary and logs on disk;
-- a flock slot.
+[test.e2e]
+command = "pnpm exec playwright test"
+paths = ["site/**", "tests/**"]
+weight = 2
+```
 
-Models: `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh`
-wrappers (flock, a temporary HOME, a log, an exit marker).
+- A stage is `[test.NAME]`, run in the order of the file. The name takes ASCII letters,
+  digits, `-` and `_`. `command` is a shell line, run with `sh -c` at the project root, so
+  `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
+  relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one.
+  Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
+  `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
+  slots the stage takes.
+- `--changed` takes the files changed since the merge base with origin's default branch
+  (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
+  unstaged changes, both names of a rename, and untracked files that git does not ignore. It
+  runs the stages whose paths match one of them; without changes or matches it says so and
+  exits 0.
+- `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
+  worktree's runs and have not passed since, kept in `<state>/test/`: each run records the
+  stages it ran and keeps the earlier record of the others. `--profile P` keeps the stages of
+  profile P; a profile no stage has exits 2.
+- A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
+- Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
+  with `kit: exit N after S s`. When the stage's shell exits, kit kills what it left running
+  in its group.
+- A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
+  all at once. Waiters poll, so they get no fixed order, but one that waits for several slots
+  is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
+  the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
+  positive number exits 2.
+- `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
+  runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
+  SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
+  exits with 128 + the signal.
+- `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
+  `seconds`, `log` and `note`.
+
+Next: a stage's own timeout and environment (a temporary HOME as in `suite.sh`), stages in
+parallel, removal of old runs.
 
 ## kit sessions — transcripts
 
@@ -636,13 +831,58 @@ and a total, and writes each file through a temporary file that keeps its permis
 
 ## kit ssh run, kit deploy
 
-**`ssh run ALIAS SCRIPT [--out F] [--timeout S]`**
+**`ssh run ALIAS SCRIPT [--write] [--out F] [--timeout 60] [--lines 80]`** runs a local script
+on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
+`-` or holds a space exits 2, so it cannot pass an ssh option.
 
-- only reads by default;
-- changes go through `--write` or a separate subcommand, so that auto mode can tell them
-  apart: the classifier refused 80 commands, 37 of them on remote hosts;
-- the script goes through stdin (`bash -s`, `python3 -`) with `BatchMode=yes`, and the output is
-  saved.
+- The script goes through stdin to `ssh -o BatchMode=yes -T -- ALIAS bash -O extglob -s`, or
+  `python3 -` for a `.py` file or a python shebang (`#!/usr/bin/env python3`). A `bash` or `sh`
+  shebang and none run with bash; any other shebang, and a script that cannot be read, exit 2.
+  The shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs
+  `bash -O extglob -e -s`, `#!/usr/bin/env -S bash -euo pipefail` runs
+  `bash -O extglob -euo pipefail -s`, `#!/usr/bin/python3 -u` runs `python3 -u -`; an option
+  with characters other than letters, digits and `-_.,=+/:` exits 2. kit sends a bash script
+  wrapped in `{ ` and `}`, so bash reads it whole before it runs any of it: a command in it
+  that reads stdin (`cat`, `ffmpeg`, `docker exec -i`) gets an empty stdin, and a script cut
+  short in transfer fails as a syntax error instead of running in part. bash's errors and
+  `$LINENO` keep the script's own line numbers. Because bash parses the script before any of
+  its `shopt` lines run, kit turns extglob on itself, and an alias the script defines is not
+  expanded in it: use a function instead. `python3 -` reads the whole script before it runs
+  it too. BatchMode makes
+  ssh fail at once where it would ask for a password or to accept a new host key.
+- stdout and stderr go to one file: `--out F` (replaced if it exists; the script itself exits
+  2), else
+  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write].log` in kit's output directory. kit prints all the lines
+  when there are at most `--lines`, else the first half and the last half around a line naming
+  the file, each line cut to 200 characters, then a summary line:
+
+```
+$ kit ssh run web check-nginx.sh --lines 4
+/dev/vda2       394G  145G  229G  39% /
+-- No entries --
+[118 lines cut, all of them in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log]
+GET /api/119 200
+GET /api/120 200
+web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log
+```
+
+- ssh runs in a process group of its own. After `--timeout` seconds, or on Ctrl-C, SIGTERM or
+  SIGHUP, kit kills the group with SIGKILL, ssh and a `ProxyCommand` it started together. The
+  script on the host gets no signal (sshd sends SIGHUP only with a terminal): it goes on to its
+  remaining lines and runs until it ends or writes to the closed connection, so check the host
+  before running a `--write` script again. A timeout exits 1 with `ssh stopped after Ns`; a
+  signal exits 128 + the signal.
+- The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
+  255 means no connection or login, or a script that exited 255. `--json` prints `host`,
+  `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`
+  and the `shown` lines.
+
+Reading is the default; `--write` declares that the script changes the host: files, packages,
+services, users, data. It changes how kit runs nothing: kit cannot see what a script does. It
+puts `write` instead of `read` in the summary line and in `--json`, and `-write` in the default
+log name. The flag is for auto mode, which refused 80 commands, 37 of them on remote hosts: a
+`kit ssh run` without `--write` is a read-only inspection, and an agent that passes no
+`--write` for a script that writes misleads it.
 
 `ssh run` is built and merged on its own, before `deploy`.
 
