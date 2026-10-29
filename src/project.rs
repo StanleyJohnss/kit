@@ -103,9 +103,14 @@ impl Project {
 }
 
 /// The parsed file, or a one-line reason with the line it is on.
-fn load(path: &Path) -> Result<Config, String> {
+pub fn load(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    toml::from_str(&text).map_err(|error| match error.span() {
+    parse(&text)
+}
+
+/// `kit.toml`'s text parsed, or a one-line reason with the line it is on.
+pub fn parse(text: &str) -> Result<Config, String> {
+    toml::from_str(text).map_err(|error| match error.span() {
         Some(span) => {
             let line = text[..span.start].matches('\n').count() + 1;
             format!("line {line}: {}", error.message())

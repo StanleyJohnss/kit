@@ -1151,6 +1151,9 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 - reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
   sets it when it pushes);
+- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, since the
+  checkout may predate it (box's main checkout named a task `kit-adoption` instead of
+  `feat/kit-adoption`), and the defaults when origin has none either;
 - with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
   with the patterns and then checks the branch out, as acme needs; when either fails, it
   removes the new worktree and branch, so a rerun can start afresh, and exits 1;
@@ -1162,8 +1165,13 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 ```
 
-**`kit task land NAME`** cleans up after the task's PR merged. It finds the open PR from the
-branch in this repository, or else the most recently updated one in any state, and
+**`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
+checked out in `.claude/worktrees/NAME`, or on a detached HEAD the `branch_prefix` of that
+worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current
+directory count, or origin's when that directory has none, as in `start`, because a main
+checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
+`feat/NAME`. land finds the open PR from the branch in this repository, or else the most
+recently updated one in any state, and
 
 - refuses with exit 2 when the current directory is inside the task's worktree (6 times
   removing it broke the cwd) or when the branch is origin's default branch or the one the main
@@ -1173,19 +1181,22 @@ branch in this repository, or else the most recently updated one in any state, a
   deletion failed because the server had already deleted it), and only at the PR's merged head
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
-- removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
-  too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
-  task with the same name stays once it has commits of its own (one started from a base that
-  fast-forwarded to the PR's head, with no commits yet, is removed); a PR head missing locally
+- removes the task's worktree `.claude/worktrees/NAME` (a detached HEAD too), and no other,
+  only when its HEAD is in the PR's head, so the worktree of a later task with the same name
+  stays once it has commits of its own (one started from a base that fast-forwarded to the
+  PR's head, with no commits yet, is removed); a PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
+- keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
+  naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
   `origin/BASE`, so the branch of a squash merge stays;
-- removes `runtime/NAME/` when it exists and git ignores it; keeps it when a worktree stays
-  for its HEAD (it may belong to a later task), when the current directory is inside it, or
-  when it or `runtime/` is a symbolic link, and never touches `runtime/kit/`, kit's own
-  output directory, which a task named `kit` skips (on macOS, which ignores case, `KIT` too);
+- removes `runtime/NAME/` when it exists, git ignores it, and land removed the task's worktree
+  or there was none; keeps it when that worktree stays for any reason (it may belong to a
+  later task) or another one has the branch, when the current directory is inside it, or when
+  it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
+  directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
   and exits 1 when something was kept:
 
