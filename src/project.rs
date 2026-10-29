@@ -4,6 +4,7 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -127,6 +128,15 @@ pub fn absolute(path: &Path) -> PathBuf {
         }
     }
     folded
+}
+
+/// A hash of a worktree's root for the names of its files in kit's state directory: FNV-1a,
+/// stable across Rust releases, unlike DefaultHasher.
+pub fn root_hash(root: &Path) -> String {
+    let hash = root.as_os_str().as_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
 }
 
 /// The letters, digits and underscores of `text`, with a dash between the runs: a file name.

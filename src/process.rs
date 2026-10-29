@@ -79,7 +79,20 @@ pub fn spawn(
         unsafe { libc::close(fd) };
     }
     let child = child.with_context(|| format!("starting {program}"))?;
-    let pid = i32::try_from(child.id())?;
+    register(name, i32::try_from(child.id())?, command, cwd, log, url)
+}
+
+/// Writes the pidfile under `name` for process `pid`, which kit started as the leader of its
+/// own group. When that fails, kit kills the group: without a pidfile no later call could stop
+/// it.
+pub fn register(
+    name: &str,
+    pid: i32,
+    command: &[String],
+    cwd: &Path,
+    log: &Path,
+    url: Option<&str>,
+) -> Result<Record> {
     let record = Record {
         pid,
         pgid: pid,
@@ -91,7 +104,6 @@ pub fn spawn(
         ready: false,
     };
     if let Err(error) = save(name, &record) {
-        // A process without a pidfile could not be stopped by name later.
         signal_group(pid, libc::SIGKILL);
         return Err(error);
     }

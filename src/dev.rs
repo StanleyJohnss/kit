@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -19,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::output::{missing, print_json, usage};
 use crate::process::{self, Record};
-use crate::project::{Project, state_dir};
+use crate::project::{Project, root_hash, state_dir};
 use crate::{slot, tools, wait};
 
 /// The name of the server `[dev]` describes, or kit guesses.
@@ -414,11 +413,7 @@ fn key(root: &Path, name: &str) -> Result<String> {
     if name.is_empty() || !name.chars().all(valid) {
         return Err(usage(format!("{name:?}: a server name takes letters, digits, - and _")));
     }
-    // FNV-1a, stable across Rust releases, unlike DefaultHasher.
-    let hash = root.as_os_str().as_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    Ok(format!("{PREFIX}{hash:016x}-{name}"))
+    Ok(format!("{PREFIX}{}-{name}", root_hash(root)))
 }
 
 /// The lock on the starts of server `name`, `key` on disk. kit waits for it until `deadline`, and

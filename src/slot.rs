@@ -100,7 +100,9 @@ fn capacity(variable: &str) -> Result<usize> {
 fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Result<Slot> {
     let dir = state_dir()?.join("slots");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| usage(format!("--timeout {}: too long", timeout.as_secs())))?;
     let mut waiting = false;
     // Only the holder of the turn takes slots, all it needs or none, so a waiter that needs
     // several is not overtaken by others that need one.
