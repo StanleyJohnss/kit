@@ -2219,8 +2219,9 @@ removed old release 20261027T110312Z-0c9a7e1
    host follows once `after` ends. A good deploy exits 0, a release that did not stay live
    exits 1.
 6. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
-   run in a process group of their own, so a signal reaches kit alone, and on Linux they die
-   with kit, also with a kit killed with SIGKILL.
+   run in a process group of their own, so a signal reaches kit alone. A signal kit catches
+   stops the whole group; on Linux the build's `sh -c` and each ssh also die with a kit killed
+   with SIGKILL, but what the build started may run on.
    - Before the transaction started, kit kills the build or the upload under way; the host's
      side of an interrupted upload removes `releases/NAME.partial`. kit removes a complete
      release that was never live and lets the lock go, each call bounded by 60 seconds, so
