@@ -1958,7 +1958,8 @@ web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
 **`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
-**`deploy unlock`** removes the lock an interrupted deploy or rollback left on the host.
+**`deploy unlock`** removes the lock that a deploy or rollback killed with SIGKILL left on the
+host.
 
 ```toml
 [deploy]
@@ -1987,10 +1988,10 @@ removed 1 old releases, kept 5
    line, and only `deploy list` runs past it. Under the lock kit removes the
    `releases/*.partial` directories that an interrupted upload or a failed removal left; one
    it cannot remove stays, with a warning in the log, and the deploy goes on. kit lets the lock
-   go when the deploy ends, also after a failure, and when taking it fails partway, ssh
-   dropping among the causes; an interrupted kit leaves it, and `deploy unlock` removes it once
-   nothing deploys any more. With `build` set, changes that are not committed, untracked files
-   among them, stop the deploy before the lock.
+   go when the deploy ends, also after a failure or a signal (step 8), and when taking it fails
+   partway, ssh dropping among the causes; a kit killed with SIGKILL leaves it, and
+   `deploy unlock` removes it once nothing deploys any more. With `build` set, changes that are
+   not committed, untracked files among them, stop the deploy before the lock.
 2. `build`, when set, runs under the lock, so a second deploy cannot rewrite the files this one
    packs, with `sh -c` in the project root, its output in the log. A build that fails stops the
    deploy with the build's last line. kit runs it to the end: `--timeout` does not bound it.
@@ -2031,6 +2032,32 @@ removed 1 old releases, kept 5
 7. After a good deploy kit removes the releases older than the newest `keep`, never the live
    one or the one live before it, which a rollback goes back to. A removal renames the release
    to `NAME.partial` first, so a delete that fails partway leaves no half release in the list.
+8. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
+   run in a process group of their own, so a signal reaches kit alone, and kit decides:
+   - before the switch, it kills the build or the upload under way and removes what the
+     deploy made, `releases/NAME.partial` or `releases/NAME`; `current` stays as it was;
+   - after the switch and until the health check passed, it stops `after` or the check under
+     way and switches back as in step 6; on a first deploy the release stays live;
+   - after the health check passed, the release is good; a signal before the removal of old
+     releases skips it, and one during it lets it finish.
+
+   kit then lets the lock go, prints the outcome, with `--json` too, and the release that is
+   live, and exits with 128 + the signal (130, 143, 129). The switch and every call after the
+   decision, the switch back, `after` for the release switched back to, the removals and the
+   unlock, run to the end: a second or third signal changes nothing. Only SIGKILL stops kit
+   there; it leaves the lock and maybe the new release live, which `deploy list` shows. A
+   killed call may leave its command running on the host, as a timed-out `after` does. A
+   signal kit ignored at start, such as SIGINT in a script's background job, stays ignored.
+
+```
+$ kit deploy        # SIGTERM while after runs; exit 143
+web:/srv/app/releases/20261029T181147Z-891cc13: 418 B in 0.4s
+web:/srv/app/current -> 20261029T181147Z-891cc13, was 20261029T181110Z-291003b
+interrupted by SIGTERM
+web:/srv/app/current -> 20261029T181110Z-291003b, was 20261029T181147Z-891cc13
+removed 20261029T181147Z-891cc13
+kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runtime/kit/deploy/web-20261029-201147-deploy.log
+```
 
 When switching back, `after` for the release switched back to, or a removal fails, kit still
 prints the outcome, and the error says which release is live. When switching back fails, kit
@@ -2038,7 +2065,8 @@ asks the host which release is live, since ssh can fail after the switch, and sa
 cannot tell. `rollback` without RELEASE picks the release that was live before the live one
 was deployed, or, when that one is gone, the newest release older than the live one; it
 switches to it, runs `after` and the health check, and a failure there exits 1 and stays on
-that release. Every call is
+that release. A signal stops `after` or the check, and the rollback stays where it got: kit
+lets the lock go, says which release is live and exits with 128 + the signal. Every call is
 `ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT
 kit ACTION ...` with kit's script and its arguments quoted for the host's shell. The host needs
 nothing of kit, but it needs:
@@ -2055,13 +2083,12 @@ it. The build's output and the host's stderr, `after`'s output among it, go to
 `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log` (`-rollback.log`) in kit's output directory, named in
 local time with `-2`, `-3` added for a second run in the same second, and an error quotes its
 last line. `--json` prints `release`, `bytes`, `uncommitted`, `previous`, `health`, `failure`,
-`live` (null when kit cannot tell), `rolled_back`, `removed` (the old releases, or the failed
-one after a switch back), `error` and `log`; for `rollback`, `release`, `previous`, `health`
-and `log`; for `list`, `live` and `releases`; for `unlock`, `unlocked`. A lock that kit cannot
+`live` (null when kit cannot tell, or after a signal before the switch), `rolled_back`,
+`removed` (the old releases, or the failed one after a switch back), `error`, `interrupted`
+(the signal's name, or null) and `log`; for `rollback`, `release`, `previous`, `health`,
+`live`, `interrupted` and `log`; for `list`, `live` and `releases`; for `unlock`, `unlocked`. A lock that kit cannot
 let go makes a good deploy exit 1 with the reason in `error`, and a good rollback exit 1 after
 its output. Settings
 missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
-
-Next: switching back when kit is interrupted after the switch.
