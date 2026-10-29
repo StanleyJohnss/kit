@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::output::{print_json, usage};
-use crate::project::{default_out, root_hash, stamp, state_dir};
+use crate::project::{OutBase, default_out, out_base, root_hash, stamp, state_dir, words};
 use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
@@ -362,7 +362,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
     let base = match &args.out {
         Some(dir) => dir.clone(),
-        None => default_out(Some(project), "test")?,
+        None => {
+            let shared = out_base(Some(project)).1 != OutBase::Runtime;
+            own_dir(default_out(Some(project), "test")?, shared, root, &project.name)
+        }
     };
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
@@ -508,6 +511,15 @@ fn with_needs<'a>(all: &'a [Stage], chosen: &[&'a Stage]) -> Vec<&'a Stage> {
         }
     }
     all.iter().filter(|stage| picked.contains(&stage.name.as_str())).collect()
+}
+
+/// `base` itself, or with `shared`, when other worktrees put their runs there too, a folder of
+/// the worktree's own in it, since `prune` keeps the newest runs of a folder.
+fn own_dir(base: PathBuf, shared: bool, root: &Path, name: &str) -> PathBuf {
+    if !shared {
+        return base;
+    }
+    base.join(format!("{}-{}", words(name), &root_hash(root)[..8]))
 }
 
 /// Adds the run to the repository's record that `kit pr` reads; a failure is a warning. A tree
@@ -873,8 +885,27 @@ impl TempHome {
 
 impl Drop for TempHome {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
+        // A tree a stage made read-only, as Go's module cache is, takes write permission first.
+        let removed = fs::remove_dir_all(&self.0).or_else(|_| {
+            writable(&self.0);
+            fs::remove_dir_all(&self.0)
+        });
+        if let Err(error) = removed {
             let _ = writeln!(io::stderr(), "kit: removing {}: {error}", self.0.display());
+        }
+    }
+}
+
+/// Gives the owner write and search permission on `dir` and the directories under it, without
+/// following symbolic links.
+fn writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(dir) else { return };
+    if meta.is_dir() {
+        let _ =
+            fs::set_permissions(dir, fs::Permissions::from_mode(meta.permissions().mode() | 0o700));
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            writable(&entry.path());
         }
     }
 }
@@ -1022,5 +1053,21 @@ mod tests {
         left.sort();
         fs::remove_dir_all(&base).unwrap();
         assert_eq!(left, ["20261029-090000", "20261029-110000", "20261029-120000", "notes"]);
+    }
+
+    #[test]
+    fn prune_in_a_shared_folder_leaves_other_worktrees_runs() {
+        let shared = std::env::temp_dir().join(format!("kit-test-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&shared);
+        let dir = |root: &str| own_dir(shared.clone(), true, Path::new(root), "app");
+        let (mine, other) = (dir("/dev/app"), dir("/dev/app/.claude/worktrees/t1"));
+        for run in ["20261029-090000", "20261029-100000"] {
+            fs::create_dir_all(other.join(run)).unwrap();
+        }
+        fs::create_dir_all(mine.join("20261029-110000")).unwrap();
+        prune(&mine, &mine.join("20261029-110000"), 1);
+        let left = other.join("20261029-090000").exists() && other.join("20261029-100000").exists();
+        fs::remove_dir_all(&shared).unwrap();
+        assert!(left);
     }
 }

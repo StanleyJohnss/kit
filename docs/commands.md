@@ -1657,7 +1657,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   slots the stage takes.
 - `timeout = S` replaces `--timeout` for the stage. `env` adds variables to its environment.
   `home = "temp"` gives it a new HOME under the system temporary directory, as box's `suite.sh`
-  does, removed after the stage; a kit killed with SIGKILL leaves it there. `{port}` in
+  does, removed after the stage, after kit gives back write permission to directories the
+  stage made read-only, as Go's module cache is; a kit killed with SIGKILL leaves it there. `{port}` in
   `command` or an `env` value takes a free loopback port under kit's port lock, as `kit dev`
   does, so stages in two worktrees get different ports; the stage gets it as `{port}` and as
   `KIT_TEST_PORT`, and holds it until its group has ended. The log's first lines name the
@@ -1686,12 +1687,14 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 - A failure starts no new stage: the running ones finish, and the stages not started print
   `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
-  kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time. When that
+  directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
+  projects and worktrees share, the runs go in `test/<project>-<worktree hash>/` instead. The log ends
   with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
   counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
   with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
   left running in its group.
-- Each run removes the oldest run directories of `test/`, or of `--out DIR`, beyond the newest
+- Each run removes the oldest run directories of its folder, or of `--out DIR`, beyond the newest
   `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
   directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, that
   hold nothing but `.log` files; other files and directories there stay. The current run's directory stays, and so does one
