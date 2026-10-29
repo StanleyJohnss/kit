@@ -408,7 +408,9 @@ Agents assembled this by hand 262 times, 32 of them through JSON.
 **`kit pr update N --body-file F | --replace OLD NEW | --base B`** reads the PR first and
 sends its `content_version`, so a concurrent edit fails instead of being overwritten (only 65
 of 157 edits by hand passed it). `--replace` refuses with exit 2 an `OLD` that is empty, not
-in the body, or in it more than once. `--base` combines with either of the other two.
+in the body, or in it more than once, and a second `--replace`. `OLD` and `NEW` may start with
+`-`, as a checklist item does (`--replace '- [ ] tests' '- [x] tests'`). `--base` combines with
+either of the other two.
 
 **`kit pr show N`** prints one line: the state (`open mergeable`, `open not mergeable`,
 `merged SHA`, `closed`), the head branch and SHA, the base branch and SHA, the URL. With

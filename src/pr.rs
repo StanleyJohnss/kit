@@ -43,6 +43,7 @@ pub struct UpdateArgs {
     body_file: Option<PathBuf>,
     /// Replace the one occurrence of OLD in the body with NEW.
     #[arg(long, num_args = 2, value_names = ["OLD", "NEW"], group = "change")]
+    #[arg(action = clap::ArgAction::Set, allow_hyphen_values = true)]
     replace: Option<Vec<String>>,
     /// Move the PR onto another base branch.
     #[arg(long, group = "change")]
