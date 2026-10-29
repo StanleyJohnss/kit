@@ -12,6 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{Child, Command as Process, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,6 +23,8 @@ use chromiumoxide::cdp::browser_protocol::page::{
 };
 use futures::future::Either;
 use serde_json::{Map, Value};
+use tokio::io::AsyncWriteExt;
+use tokio::process::ChildStdin;
 use tokio::sync::{Notify, mpsc};
 
 use crate::Ctx;
@@ -32,7 +35,7 @@ use crate::page::{self, Load, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
-use crate::{doctor, slot, soundtrack, tools};
+use crate::{doctor, process, slot, soundtrack, tools};
 
 mod video;
 
@@ -171,7 +174,6 @@ struct Scene {
     film: Map<String, Value>,
     width: u32,
     height: u32,
-    fps: u32,
     duration: f64,
     scale: f64,
     timeout: Duration,
@@ -218,7 +220,6 @@ impl Scene {
                 html.display()
             )));
         };
-        let whole = |value: f64| (value.fract() == 0.0 && value >= 1.0).then_some(value as u32);
         let (Some(width), Some(height)) = (whole(width), whole(height)) else {
             return Err(usage("the film's width and height must be whole numbers of pixels"));
         };
@@ -226,22 +227,35 @@ impl Scene {
         if !(duration > 0.0 && duration <= 3600.0) {
             return Err(usage("the film's duration must be over 0 and up to 3600 seconds"));
         }
-        let fps = match number("fps") {
-            None => 30,
-            Some(fps) => whole(fps).filter(|&fps| fps <= 240).ok_or_else(|| {
-                usage("the film's fps must be a whole number from 1 to 240".to_owned())
-            })?,
-        };
         let scale = args.scale.or(number("scale")).unwrap_or(1.0);
         if !(0.25..=8.0).contains(&scale) {
             return Err(usage("the scale must be 0.25 to 8"));
         }
         let url = url::Url::from_file_path(dir.join(html.file_name().unwrap_or_default()))
             .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", html.display()))?;
-        let name = dir.file_name().map_or("film".into(), |name| name.to_string_lossy().into());
+        // A film's directory names it. A scene file of another name adds its stem, so that the
+        // scenes in one directory get files of their own and `a/index.html` and `b/index.html`
+        // do not share one.
+        let dir_name = dir.file_name().unwrap_or("film".as_ref()).to_string_lossy();
+        let name = match (html.file_name(), html.file_stem()) {
+            (Some(file), Some(stem)) if file != "scene.html" => {
+                format!("{dir_name}-{}", stem.to_string_lossy())
+            }
+            _ => dir_name.into_owned(),
+        };
         let timeout = Duration::from_secs(args.timeout);
         let url = url.into();
-        Ok(Scene { name, dir, url, film, width, height, fps, duration, scale, timeout })
+        Ok(Scene { name, dir, url, film, width, height, duration, scale, timeout })
+    }
+
+    /// The frame rate, which only `render` uses, so that stills of a 29.97 fps film work.
+    fn fps(&self) -> Result<u32> {
+        match self.film.get("fps").and_then(Value::as_f64) {
+            None => Ok(30),
+            Some(fps) => whole(fps).filter(|&fps| fps <= 240).ok_or_else(|| {
+                usage("the film's fps must be a whole number from 1 to 240".to_owned())
+            }),
+        }
     }
 
     /// Opens the scene, waits for its assets and runs `work` with the page and the box of
@@ -292,6 +306,11 @@ impl Scene {
         })
         .await
     }
+}
+
+/// `value` as a whole number of at least 1.
+fn whole(value: f64) -> Option<u32> {
+    (value.fract() == 0.0 && value >= 1.0).then_some(value as u32)
 }
 
 struct Visit<T> {
@@ -383,7 +402,11 @@ fn ffmpeg() -> Result<PathBuf> {
 fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     let ffmpeg = ffmpeg()?;
     let scene = Scene::load(&args.scene, args.fps)?;
+    let fps = scene.fps()?;
     let mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
+    // The browser's handlers stay installed after its run and chain to these, so a signal
+    // while the encoder finishes and the soundtrack goes in still stops kit.
+    let _signals = process::Signals::catch();
     // yuv420p keeps colour for 2×2 pixel blocks, so x264 refuses odd sides.
     if scene.width % 2 == 1 || scene.height % 2 == 1 {
         return Err(usage(format!(
@@ -398,8 +421,9 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
         }
         None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.mp4", scene.name)),
     };
+    let out = img::shown(&out)?;
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let total = (scene.duration * f64::from(scene.fps)).round().max(1.0) as usize;
+    let total = (scene.duration * f64::from(fps)).round().max(1.0) as usize;
     let jobs = usize::from(args.jobs).min(total);
     let visit = scene.open_tabs(jobs, async |browser, jobs, page, stage| {
         // The video and the size kit reports are the film's, so the frames must be its size.
@@ -421,9 +445,10 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             mix.write(&ffmpeg, &audio.0).await?;
             Some(audio)
         };
-        let mut encoder = Encoder::start(&ffmpeg, &scene, args.crf, &out)?;
-        let tabs = Tabs { scene: &scene, browser, jobs, total };
+        let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, &out)?;
+        let tabs = Tabs { scene: &scene, browser, jobs, total, fps };
         let warnings = tabs.draw(page, &stage, &mut encoder).await?;
+        encoder.end_input();
         Ok((encoder, audio, warnings))
     })?;
     let (encoder, audio, tab_warnings) = visit.value;
@@ -434,6 +459,9 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             let (video, film) = (Temp::new(dir)?, Temp::new(dir)?);
             encoder.finish(&video.0)?;
             soundtrack::mux(&ffmpeg, &video.0, &audio.0, &film.0)?;
+            if process::interrupted() != 0 {
+                bail!("interrupted");
+            }
             film.keep(&out)?
         }
     };
@@ -458,6 +486,7 @@ struct Tabs<'a> {
     browser: &'a Browser,
     jobs: usize,
     total: usize,
+    fps: u32,
 }
 
 impl Tabs<'_> {
@@ -469,7 +498,7 @@ impl Tabs<'_> {
         stage: &Viewport,
         encoder: &mut Encoder,
     ) -> Result<Vec<String>, Stop> {
-        let (total, fps, started) = (self.total, f64::from(self.scene.fps), Instant::now());
+        let (total, fps, started) = (self.total, f64::from(self.fps), Instant::now());
         // The next frame no tab has taken, and frames a tab took and failed to draw.
         let (next, dropped) = (Cell::new(0), RefCell::new(Vec::new()));
         let (written, moved) = (Cell::new(0), Notify::new());
@@ -559,7 +588,7 @@ impl Tabs<'_> {
                     };
                     waiting.insert(drawn, jpeg);
                 };
-                encoder.write(&jpeg)?;
+                encoder.write(&jpeg).await?;
                 written.set(index + 1);
                 moved.notify_waiters();
                 if (index + 1) % PROGRESS == 0 {
@@ -599,8 +628,11 @@ type Sender = mpsc::UnboundedSender<(usize, Vec<u8>)>;
 
 /// ffmpeg encoding the JPEG frames piped to it into a temporary file next to the MP4. Dropped
 /// before `finish`, it kills ffmpeg and removes the file, so a failed render leaves the old MP4.
+/// It is started and fed inside the browser's run, where the frames' pipe is asynchronous, so a
+/// signal stops the render while ffmpeg is not reading.
 struct Encoder {
     child: Child,
+    stdin: Option<ChildStdin>,
     temp: PathBuf,
     /// ffmpeg has been waited for, so its pid and group id may already be another process's.
     reaped: bool,
@@ -608,36 +640,39 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn start(ffmpeg: &Path, scene: &Scene, crf: u8, out: &Path) -> Result<Encoder> {
+    fn start(ffmpeg: &Path, scene: &Scene, fps: u32, crf: u8, out: &Path) -> Result<Encoder> {
         let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
         let (temp, _) = img::temp_file(dir)?;
-        let child = Self::spawn(ffmpeg, scene, crf, &temp);
+        let child = Self::spawn(ffmpeg, scene, fps, crf, &temp);
         if child.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        Ok(Encoder { child: child?, temp, reaped: false, done: false })
+        let mut encoder = Encoder { child: child?, stdin: None, temp, reaped: false, done: false };
+        let stdin = encoder.child.stdin.take().context("ffmpeg has no input")?;
+        encoder.stdin = Some(ChildStdin::from_std(stdin)?);
+        Ok(encoder)
     }
 
-    fn spawn(ffmpeg: &Path, scene: &Scene, crf: u8, temp: &Path) -> Result<Child> {
-        let fps = scene.fps.to_string();
+    fn spawn(ffmpeg: &Path, scene: &Scene, fps: u32, crf: u8, temp: &Path) -> Result<Child> {
+        let fps = fps.to_string();
         let mut command = Process::new(ffmpeg);
         command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
         command.args(["-f", "image2pipe", "-framerate", &fps, "-c:v", "mjpeg", "-i", "-"]);
         // Frames drawn at a higher pixel ratio are scaled down to the film's size. The JPEG
         // frames are full range, which ffmpeg 9 keeps in the H.264 stream (6.1 converted them),
-        // so the filter converts them to the limited range players expect and -color_range
-        // tags the stream.
+        // and BT.601, while players assume BT.709 for HD, so the filter converts them to the
+        // limited range and the BT.709 matrix, and the flags tag the stream.
         let scale = if scene.scale != 1.0 {
-            format!("scale={}:{}:flags=lanczos:out_range=tv", scene.width, scene.height)
+            format!("scale={}:{}:flags=lanczos:{TO_BT709}", scene.width, scene.height)
         } else {
-            "scale=out_range=tv".to_owned()
+            format!("scale={TO_BT709}")
         };
-        command.args(["-vf", &scale, "-color_range", "tv"]);
+        command.args(["-vf", &scale]).args(BT709);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string()]);
         command.args(["-pix_fmt", "yuv420p", "-profile:v", "high", "-fps_mode", "cfr"]);
-        command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(temp);
+        command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(tools::ffmpeg_url(temp));
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -646,27 +681,39 @@ impl Encoder {
             .with_context(|| format!("starting {}", ffmpeg.display()))
     }
 
-    fn write(&mut self, frame: &[u8]) -> Result<()> {
-        let stdin = self.child.stdin.as_mut().context("ffmpeg's input is closed")?;
-        if stdin.write_all(frame).is_err() {
+    async fn write(&mut self, frame: &[u8]) -> Result<()> {
+        let stdin = self.stdin.as_mut().context("ffmpeg's input is closed")?;
+        if stdin.write_all(frame).await.is_err() {
             let status = self.kill()?;
             bail!("ffmpeg stopped taking frames ({status})");
         }
         Ok(())
     }
 
-    /// Ends the input, waits for ffmpeg and moves the video to `out`. Returns its size.
+    /// Closes ffmpeg's input, inside the run its pipe belongs to.
+    fn end_input(&mut self) {
+        drop(self.stdin.take());
+    }
+
+    /// Waits for ffmpeg, whose input `end_input` closed, and moves the video to `out`. Returns
+    /// its size. A signal kit caught meanwhile stops ffmpeg, as dropping the encoder does.
     fn finish(mut self, out: &Path) -> Result<u64> {
-        drop(self.child.stdin.take());
-        let status = self.child.wait();
-        self.reaped = status.is_ok();
-        let status = status?;
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            if process::interrupted() != 0 {
+                bail!("interrupted");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        self.reaped = true;
         if !status.success() {
             bail!("ffmpeg failed ({status})");
         }
-        fs::rename(&self.temp, out).with_context(|| format!("writing {}", out.display()))?;
+        let bytes = img::rename_over(&self.temp, out)?;
         self.done = true;
-        Ok(fs::metadata(out)?.len())
+        Ok(bytes)
     }
 
     /// Kills ffmpeg's group and reaps ffmpeg, in this order: until it is reaped, its pid, which
@@ -679,6 +726,24 @@ impl Encoder {
         status
     }
 }
+
+/// The end of a `scale` filter that converts the frames to limited-range BT.709 and tags their
+/// primaries and transfer, which ffmpeg 9 takes from the frames rather than from the flags.
+pub const TO_BT709: &str =
+    "out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709";
+
+/// The flags that tag an H.264 stream as limited-range BT.709, as `film render` and `film web`
+/// write it.
+pub const BT709: [&str; 8] = [
+    "-color_range",
+    "tv",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+];
 
 impl Drop for Encoder {
     fn drop(&mut self) {
@@ -698,6 +763,7 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
         Some(dir) => dir,
         None => default_out(ctx.project.as_ref(), "film")?.join(&scene.name),
     };
+    let dir = img::shown(&dir)?;
     let visit = scene.open(async |page, stage| {
         let mut frames = Vec::new();
         for &t in &times {
@@ -850,7 +916,8 @@ fn moments(at: Vec<f64>, every: Option<f64>, duration: f64) -> Result<(Vec<f64>,
         None if at.len() > MAX_STILLS => {
             return Err(usage(format!("--at gives over {MAX_STILLS} frames")));
         }
-        None => at,
+        // -0 passes as 0 seconds, and is named so.
+        None => at.into_iter().map(f64::abs).collect(),
     };
     // A file is named by its time to two decimals, so two times that round alike would write
     // one file.
@@ -876,6 +943,7 @@ fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
         }
         None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.m4a", scene.name)),
     };
+    let out = img::shown(&out)?;
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // The fetches and the mix run in the browser's run, where a signal stops them.
     let visit = scene.open(async |page, _| {
@@ -883,7 +951,11 @@ fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
         let mut mix = mix.clone();
         mix.add_cues(&ffmpeg, cues).await?;
         if mix.is_empty() {
-            let message = format!("{}: no music and no window.CUES, nothing to mix", scene.name);
+            // The one warning of the mix is that film.json's music file was not found.
+            let music =
+                mix.warnings.first().map(|warning| warning.trim_end_matches(": effects only"));
+            let music = music.unwrap_or("no music");
+            let message = format!("{}: {music} and no window.CUES, nothing to mix", scene.name);
             return Err(Stop::Failed(usage(message)));
         }
         let temp = Temp::new(dir)?;

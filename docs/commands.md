@@ -6,14 +6,14 @@ come from the transcript study described there.
 
 ## Common flags and files
 
-- `--project DIR` finds the project from DIR instead of the current directory; `--json` prints
-  the results as JSON. Both go before or after the command.
+- `--project DIR` finds the project from DIR instead of the current directory (`kit sessions`
+  also takes a project's name); `--json` prints the results as JSON. Both go before or after the command.
 - The project root is `git rev-parse --show-toplevel`, so a linked worktree is a project of its
   own; outside git it is the nearest directory with a `kit.toml`. The project name is `name`
   from `kit.toml`, else the directory of the main worktree.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
-  exit 2. Keys:
+  exit 2, except `kit doctor`, which reports it, and `kit sessions`, which does not read it. Keys:
   - `name`: the project name, for the consent key among others;
   - `[page]`: how the browser commands open the project's pages. `consent` is the cookie
     consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
@@ -33,18 +33,21 @@ come from the transcript study described there.
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a
   Chromium of its own. Chromium gets no `TMPDIR`, which may lie in a job's directory that goes
-  away while Chromium runs on. The first command starts it through the hidden
-  `kit browser-keeper`, which leads a process group of its own with Chromium in it and has the pidfile
-  `<state>/pids/browser-<hash>.json`. Chromium writes its DevTools endpoint into its profile,
-  `<state>/browser/<hash>/profile/DevToolsActivePort`, and later commands connect there. They
-  connect one at a time under the flock `<state>/browser/<hash>/launch.lock`, so two never
-  start two browsers. A keeper that is gone, or a Chromium that does not answer, is replaced:
-  kit stops its process group, Chromium with it, removes the profile and starts anew. On Linux
-  Chromium also dies with a keeper that was killed outright, and a keeper whose Chromium exits
-  removes the profile and its pidfile and exits too. It first writes Chromium's exit status
-  into `<state>/browser/<hash>/exited`, so a command waiting for a Chromium that exits at
-  start fails within a second with that status. Chromium's output is in
-  `<state>/browser/<hash>/chromium.log`.
+  away while Chromium runs on. The hash is FNV-1a, so kit builds from any Rust release name the
+  same browser. The first command starts it through the hidden `kit browser-keeper`, which
+  skips the project lookup, leads a process group of its own with Chromium in it and has the
+  pidfile `<state>/pids/browser-<hash>.json`. Chromium writes its DevTools endpoint into its
+  profile, `<state>/browser/<hash>/profile/DevToolsActivePort`, and later commands connect
+  there. They connect one at a time under the flock `<state>/browser/<hash>/launch.lock`, so
+  two never start two browsers. A keeper that is gone, or a Chromium that does not answer, is
+  replaced: kit stops its process group, Chromium with it, removes the profile and starts
+  anew; a signal still stops the command while it waits for that. Chromium also dies with a
+  keeper that was killed outright: on Linux at once, on the Mac within a second, through a
+  watchdog the keeper forks into its group. A keeper whose Chromium exits removes the profile
+  and its pidfile and exits too. It first writes Chromium's exit status into
+  `<state>/browser/<hash>/exited`, so a command waiting for a Chromium that exits at start
+  fails within a second with that status. Chromium's output is in
+  `<state>/browser/<hash>/chromium.log`, which the keeper empties when it passes 16 MB.
 - Each command works in browser contexts of its own, a fresh one per page, and disposes them
   when it ends; it never closes the shared Chromium. A command that is killed outright loses
   its connection, and Chromium disposes its contexts by itself.
@@ -52,7 +55,8 @@ come from the transcript study described there.
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds
   old (default 120, read by the command that starts the keeper), it ends Chromium (SIGTERM,
-  then SIGKILL after 5 s), removes the profile and its pidfile, and exits. The next command
+  then SIGKILL after 5 s), removes the profile, the log, `use.lock` and its pidfile, and exits;
+  the empty `launch.lock` stays, since a command may already hold it open. The next command
   starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
 - Commands that use the browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
@@ -90,7 +94,7 @@ browser, with the same flags and settings for each. The pages are paths joined t
 all in one directory:
 
 ```
-$ kit shot --pages --base localhost:4321 --out /tmp/main
+$ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
 /tmp/main/index-1440.png 1440x900 11 KB
 /tmp/main/index-390.png 780x1800 19 KB
 /tmp/main/pricing-1440.png 1440x900 11 KB
@@ -100,14 +104,19 @@ $ kit shot --pages --base localhost:4321 --out /tmp/main
 The scenario: shoot main into one directory, change the code, shoot the branch into another
 and compare the two directories with `kit img diff DIR_A DIR_B`. It replaces acme-dashboard's
 `capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
-`https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `kit.toml` without `pages`, a path
-that does not join to the base and two pages that would write the same file, such as `/a/` and
-`/a.html`, exit with 2. A page that fails stops the run as a failing capture does, with the
-page's URL in the error.
+`https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `--base`
+that is not such a site, a `kit.toml` without `pages`, a page that is not a path (an absolute
+URL or `//host` names a host, even the base's) and two pages that would write the
+same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
+fails stops the run as a failing capture does, with the page's URL in the error. A page that
+answers with an HTTP error status such as 404 does not fail: kit captures what the server
+sent, and Chromium's console error about the status is the line's warning.
 
-`--serve` shoots the project's dev server, the `web` server of `kit dev`: the target is a path
-on it such as `/pricing`, `/` when there is none, and `--pages --serve` takes the server as the
-base. When the worktree already runs the server, kit waits until it answers and leaves it
+`--serve` shoots the project's dev server, `web` (the `[dev]` server of `kit dev`), or with
+`--serve=NAME` the server of `[dev.servers.NAME]`: the target is a path on it such as
+`/pricing`, `/` when there is none, and `--pages --serve` takes the server as the base. NAME
+needs the `=`, so `--serve /pricing` still names the target. When the worktree already runs
+the server, kit waits until it answers and leaves it
 running; otherwise it starts it as `kit dev start` does, waits up to 120 seconds for it, and
 stops it when the command ends, after a failure, Ctrl-C, SIGTERM or SIGHUP too; kit then exits
 with 128 + the signal. One line on stderr says which:
@@ -127,9 +136,11 @@ While a command uses a server it started, other starts of that server in the wor
 start` and another `--serve`, wait for it to end, up to their `--timeout` (120 seconds for
 `--serve`); a server a `kit` killed with SIGKILL left behind is reused by the next `--serve`
 and stopped with `kit dev stop`. A target that is not a path on the server, such as one
-starting with `//` or `/\`, which URL parsing reads as another host, `--serve` with `--base`
-and `--serve` outside a project exit with 2, before anything starts. `capture-app.sh` stopped
-Studio with `pkill -f`.
+starting with `//` or `/\`, which URL parsing reads as another host, `--serve` with `--base`,
+an unknown NAME and `--serve` outside a project exit with 2, before anything starts. So do the
+other mistakes of the run (the steps file, the pages, `--out`), and a missing Chromium exits
+with 3: kit checks them all on a stand-in URL before it starts the server, since a start can
+take up to 120 seconds. `capture-app.sh` stopped Studio with `pkill -f`.
 
 Flags, with what agents used in ~480 scratch scripts:
 
@@ -210,7 +221,8 @@ Each capture:
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
 still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
-page with no document by the timeout, a `--wait-for` element that does not show up, a
+page with no document by the timeout, a page that failed to load (with Chromium's network error
+such as `net::ERR_EMPTY_RESPONSE`), a `--wait-for` element that does not show up, a
 `--selector` with no match or no size and a `--clip` box outside the page are errors: kit lists
 the captures already taken and exits with 1 (2 for a `--hide` selector the browser does not
 parse).
@@ -351,8 +363,8 @@ Flags:
   pixel ratio is 2 under 600 px, as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
-- `--serve` measures a path on the project's dev server, as in `kit shot`: `kit probe --serve
-  /pricing`.
+- `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
+  `kit probe --serve /pricing`.
 - `--wait-for`, `--settle` and `--timeout` work as in `kit shot`. A selector the browser
   cannot parse and an unknown `--style` property exit 2.
 
@@ -442,18 +454,25 @@ inline Pillow snippets.
   exit with 1.
 - `diff DIR_A DIR_B` pairs the PNG, JPEG, WebP and SVG files of two folders and their
   subfolders by relative path, without following linked folders or walking into one folder
-  when it sits inside the other, and prints a line per pair as above, then a line per file
-  without a pair and a line per `-diff.png` picture or `sheet.png` in `--out` that this run did
-  not write. That last check reads only the folders of `--out` that mirror a folder holding
-  compared images, never the compared folders, and passes over a folder it cannot read. The
-  pictures go to `--out`, a directory (by default `img/DIR_A-diff/` in the output
-  directory), under the pair's relative path; when `home.png` and `home.svg` share a folder (on
-  the Mac also `Home.svg`), their pictures keep the extension: `home.png-diff.png`. The pairs
-  with red pixels go on `sheet.png` there, a row each: A, B and the difference under labels,
-  with images at most 720 px wide, and narrower until the sheet fits the 100 million pixel
-  limit. Red pixels in any pair or a file without a pair exit with 1; an `--out` inside either
-  folder, a file and a folder, or two folders without images exit with 2. `--json` prints the
-  folders, every pair as above, `only_in_a`, `only_in_b`, the sheet and `earlier_pictures`.
+  when it sits inside the other. On a volume that ignores case or Unicode normalization, as
+  the Mac's do, `Home.png` in A and `home.png` in B are a pair too. kit prints a line per pair
+  as above, then a line per file without a pair and a line per `-diff.png` picture or
+  `sheet.png` in `--out` that this run neither wrote nor named on a pair's `identical` line.
+  That last check reads only the folders of `--out` that mirror a folder holding compared
+  images, never the compared folders, and passes over a folder it cannot read. The pictures go
+  to `--out`, a directory (by default `img/A-B-HASH-diff/` in the output directory, where A and
+  B are the folders' names and HASH tells apart folders of the same names elsewhere), under
+  the pair's relative path. A picture keeps its image's extension when another image in the
+  folder has the same name without its extension, as `home.png` beside `home.svg` (on the Mac
+  also `Home.svg`), or with it, as `home.png` beside `home.png.svg`: then it is
+  `home.png-diff.png`. The pairs with red pixels go on `sheet.png` there, a row each: A, B and
+  the difference under labels, with images at most 720 px wide, and narrower until the sheet
+  fits the 100 million pixel limit; a sheet that still does not fit at 16 px is not written,
+  with a warning on stderr. Red pixels in any pair or a file without a pair exit with 1; a
+  path that does not exist, an `--out` inside either folder or that is a file, a file and a
+  folder, or two folders without images exit with 2. `--json` prints the folders, every pair
+  as above, `only_in_a`, `only_in_b`, the sheet (`null` when none is written) and
+  `earlier_pictures`: the pictures of those "from an earlier run" lines.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
@@ -488,6 +507,7 @@ kit checks every input and result before it writes a result, and exits with 2 fo
 - a result that would replace an input, also through a symlink, a hard link or, on the Mac,
   another case of the name, unless `--out` names the single input itself;
 - two results with one name, or two names that turn out to be one file;
+- an `--out` directory that is a file or lies under one;
 - a result with more than 100 million pixels, which kit could not read back, or more than
   WebP's 16384 or JPEG's 65535 px on a side;
 - an SVG that would be drawn at more than 100 million pixels.
@@ -546,27 +566,30 @@ $ kit render lockup.html --preset email --param name=AppDock
 ```
 
 - **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
-  string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for
-  `window.ready` (a promise, or a function kit calls with the parameters) and
-  `document.fonts.ready`, all within `--timeout`; a network still busy at the end leaves them
-  5 s each. A `window.ready` that rejects, for a headline longer than the card holds, fails
-  the command. kit captures the viewport
-  (`--width`, `--height`, `--dpr`) or the element `--selector` names, transparent where the
-  template paints no background. `--scheme light,dark` renders each scheme, the dark one as
-  `NAME-dark`.
+  string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for fonts,
+  `window.ready` (a promise, or a function kit calls with the parameters) and the fonts it
+  adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
+  or a short `--timeout` has used the time up. Fonts still loading are a warning. A
+  `window.ready` that rejects or does not settle, for a headline longer than the card holds,
+  fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
+  `--selector` names, transparent where the template paints no background. `--scheme
+  light,dark` renders each scheme once, the dark one as `NAME-dark`.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
-  XML; a `{{K}}` left without a value exits with 2. An `.svgz` template is read gunzipped. `--param dark:K=V` adds a dark version with that value.
-- `--param dark:K=V` also sets a value for the dark version of an HTML template only.
+  XML; values are not searched for placeholders again, and a `{{K}}` left without a value
+  exits with 2. An `.svgz` template is read gunzipped.
+- `--param dark:K=V` sets a value for the dark version only and adds that version to an SVG,
+  and to an HTML template without `--scheme`. A `--scheme` without `dark` exits with 2.
 - The size limit: `--max-kb N` warns on every file larger than N KB and exits with 1 after
   printing them; `--max-kb 0` turns a preset's limit off.
 - `--format png|jpeg[:Q]|webp`, or the extension of `--out`, picks the format. JPEG has no
   transparency, so transparent pixels go on white; PNG and kit's WebP, which is lossless, keep
   them.
-- Files go to `render/` in the output directory, named after the template. A `--out` with an
-  image extension is the file of a single image, and several images put their suffix (`-dark`)
-  before its extension; any other `--out` is a directory. An image too large for its format
-  exits with 2 before any file is written.
+- Files go to `render/` in the output directory, named after the template (`render` when its
+  name has no letters, digits or underscores). A `--out` with an image extension is the file of
+  a single image, and several images put their suffix (`-dark`) before its extension; any other
+  `--out` is a directory. An image too large for its format exits with 2 before any file is
+  written. A save that fails stops the command after the files already written are listed.
 
 Presets set defaults that the flags override:
 
@@ -584,8 +607,9 @@ Presets set defaults that the flags override:
   larger; `--format jpeg:86` gives a lossy file.
 - `icons` draws a square SVG, such as `favicon.svg`, to `favicon-16.png`, `favicon-32.png`,
   `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. It warns
-  about an SVG that is not square and about transparent pixels in the 180 px icon, which iOS
-  shows black.
+  once about an SVG that is not square and, unless JPEG puts them on white, about transparent
+  pixels in the 180 px icon, which iOS shows black. `--width`, `--height`, `--dpr`,
+  `--scheme`, `--selector` and `dark:` parameters exit with 2.
 
 Next, in separate PRs:
 
@@ -613,13 +637,15 @@ The scene contract of the four project renderers stays:
 - `film.json` next to the scene sets `width`, `height`, `duration`, `fps` (30 by default) and
   `scale` (1), and reaches the scene as `window.FILM` before its own scripts run;
 - `window.CUES`, read once the assets are ready, lists the sound effects as
-  `{ sfx, t, gain = 0.5 }`: the effect `sfx.json` names `sfx` peaks at film time `t`. kit takes
-  the first `sfx.json` in the film's directory or above it, up to its repository. An entry
+  `{ sfx, t, gain = 0.5 }`: the effect `sfx.json` names `sfx` peaks at film time `t`; a cue
+  earlier than the effect's `peak` starts it at 0, so it peaks at `peak`. A negative `t` or
+  `gain` exits with 2. kit takes the first `sfx.json` in the film's directory or above it, up
+  to its repository, or outside a repository up to the film's parent directory. An entry
   `{ url | file, peak }` is a URL fetched once into `$XDG_CACHE_HOME/kit/sfx/` (`~/.cache/kit`)
-  or a file next to sfx.json, and `peak` is the second of its peak. A download with no audio
-  ffmpeg can decode, such as an HTML page served with 200, an image or a silent video, is an
-  error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop the downloads
-  and the mix too;
+  or a file next to sfx.json, and `peak` is the second of its peak. A download over 20 MB, or
+  with no audio ffmpeg can decode, such as an HTML page served with 200, an image or a silent
+  video, is an error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop
+  the downloads and the mix too;
 - film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
   `trackDrop`, the second of the drop in the audio file, and `drop`, the film's second it lands
   on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit` (0.84) and `leadLowpass` (Hz).
@@ -637,20 +663,28 @@ height or duration exit with 2.
 
 ```
 $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 1920x1080 1.2 MB
+/tmp/kit/film/mac-demo.mp4 1920x1080 1.2 MB
 ```
 
 - for each frame `i` of `round(duration × fps)` it calls `renderFrame(i / fps)`, waits for the
   images still loading and takes a JPEG q95 screenshot of `#stage`;
 - the frames go through a pipe to `ffmpeg -f image2pipe -c:v mjpeg -i -` and libx264 with
   `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -fps_mode cfr -movflags +faststart`;
-  `scale=out_range=tv` and `-color_range tv` turn the full-range JPEG frames into the limited
-  range players expect, which ffmpeg 9 no longer does by itself (6.1 did); with `--scale`
-  other than 1, the filter is `scale=W:H:flags=lanczos:out_range=tv` and also brings the video
-  back to the film's size. There is no glob in `-i`, no `-vsync` and no `drawtext`;
-- the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
-  succeeds, so a failed or interrupted render leaves the old MP4; ffmpeg runs in its own
-  process group and is killed with it;
+  `scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709`
+  with `-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709` turns the
+  full-range BT.601 JPEG frames into the limited-range BT.709 video players assume for HD:
+  ffmpeg 9 no longer converts the range by itself (6.1 did), and it takes the primaries and
+  transfer from the frames rather than from the flags; with `--scale` other than 1, the scale
+  is `scale=W:H:flags=lanczos:…` and also brings the video back to the film's size. There is
+  no glob in `-i`, no `-vsync` and no `drawtext`;
+- the video is written to a new hidden file `.kit-PID-N.tmp` next to `--out` and renamed over
+  it when ffmpeg succeeds, keeping the old MP4's permissions, so a failed or interrupted render
+  leaves the old MP4; the encoding ffmpeg runs in its own process group and is killed with it.
+  The frames go to ffmpeg through an asynchronous pipe, so Ctrl-C, SIGTERM and SIGHUP stop the
+  render also while ffmpeg is not reading, and after the last frame, while ffmpeg finishes; a
+  signal while the soundtrack goes in stops the render when that stream copy ends. A kit killed
+  with SIGKILL leaves the hidden file behind, since ffmpeg then sees the end of its input and
+  finishes it;
 - the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
   so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
   more ffmpeg run copies the video and the soundtrack into the MP4:
@@ -665,7 +699,8 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
 - `--music F` takes another audio file for the same cut, `--no-music` leaves the effects alone.
   A music file film.json names and nobody has fetched is a warning, and the film gets its
   effects only; a missing `--music` file, bad `music` values, a cue sfx.json does not name and
-  cues without sfx.json exit with 2;
+  cues without sfx.json exit with 2. Of the `music` values only `limit` is checked when no
+  music plays, since the limiter finishes the effects too;
 - `--jobs N` (1 to 32) draws the frames in N tabs of the shared browser side by side, each a
   scene loaded on its own and taking a browser slot; N is at most the machine's slots and the
   film's frames. Each tab takes the next frame nobody has drawn and waits while it is 48
@@ -675,25 +710,31 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   passes. Four tabs took mac-demo's first 4 s from 7.1 s to 4.2 s on the Mac; a scene that
   keeps no state rendered byte-identical. The page errors of all tabs are printed once each;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
-  directory; `--out` must end in `.mp4`. Every 300 frames kit prints the progress to stderr;
+  directory, or `DIR-STEM` when FILM is an HTML file other than `scene.html`, STEM being its
+  name without `.html`, so the scenes of one directory get files of their own; `--out` must end
+  in `.mp4`, and the path is printed absolute. Every 300 frames kit prints the progress to stderr;
 - missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
   whose box is not the film's width and height, exit with 2. The page's errors are printed as
   warnings after the file.
 
 **`kit film stills FILM --at T1,T2… | --every S [--sheet] [--out DIR]`** takes the same scene
 flags and saves PNG frames, `still-T.png` with T to two decimals, in `film/NAME/` of kit's
-output directory or in `--out DIR`. `--every S` takes a frame every S seconds from 0 to the end.
+output directory or in `--out DIR`, NAME as for `render`; the paths are printed absolute.
+`--every S` takes a frame every S seconds from 0 to the end.
 `--sheet` also lays them out on `sheet.png`, each under its time, through `kit img sheet`'s
 code, scaled to at most 480 pixels wide. A call takes 200 stills at most, and two times that
-give the same file name, such as 0.501 and 0.504, exit with 2. This was the most
+give the same file name, such as 0.501 and 0.504, or 0 and -0, exit with 2. Stills do not
+use the frame rate, so a film.json `fps` such as 29.97, which `render` refuses, does not stop
+them. Two calls that write stills of one film at once, with different `--param` values,
+need their own `--out`. This was the most
 common run: 283 of 551 render runs in polyshop.
 
 ```
 $ kit film stills ~/dev/polyshop/design/video/films/mac-demo --at 1,4.5,10 --sheet
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-1.00.png 1920x1080 728 KB
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-4.50.png 1920x1080 476 KB
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/still-10.00.png 1920x1080 663 KB
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
+/tmp/kit/film/mac-demo/still-1.00.png 1920x1080 728 KB
+/tmp/kit/film/mac-demo/still-4.50.png 1920x1080 476 KB
+/tmp/kit/film/mac-demo/still-10.00.png 1920x1080 663 KB
+/tmp/kit/film/mac-demo/sheet.png 1496x326 317 KB
 ```
 
 **`kit film check FILM --pure T1,T2… [--out DIR]`** takes the same scene flags and checks that
@@ -715,34 +756,33 @@ kit: 2 of 2 frames changed when drawn again
 
 The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
 ffprobe (exit 3 without them). A missing file and one ffprobe cannot read as a video exit
-with 2. They pass the file to ffmpeg as `file:PATH`, so a name that starts with `-` or holds a
-colon stays a file name. The video's size is the picture's after the stream's rotation, as
-ffmpeg decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's,
-up to the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C,
-SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its temporary file and exits with
-128 plus the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays
+with 2. Like `render` and `sound`, they pass every file to ffmpeg as `file:PATH`, so a name
+that starts with `-` or holds a colon stays a file name. The video's size is the picture's
+after the stream's rotation, as ffmpeg decodes it, so a phone's portrait video is 1080x1920.
+Its length is the video stream's, up to the end of its last frame, even when the sound runs
+longer. Interrupted by Ctrl-C, SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its
+temporary file and exits with 128 plus the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays
 ignored, and the encode goes on.
 
 **`kit film look MP4 --at T1,T2… | --every S [--crop X,Y,W,H] [--zoom F] [--sheet] [--out DIR]`**
 saves the frames at those times as `look-T.png` in `film/NAME/` of kit's output directory, NAME
 being the file name without `.mp4`, or in `--out DIR`. Each frame comes from its own
 `ffmpeg -ss T -i MP4 -frames:v 1` through a pipe, without a glob or `-vsync`; a time inside
-the last frame's span gives that frame. `--crop` cuts a
-box in the video's pixels, `--zoom` then scales by the factor with `kit img zoom`'s filters,
-and `--sheet` lays the frames out on `look-sheet.png` like `stills --sheet`. Times follow the
-rules of `stills`; a time at or past the end, a box outside the video and a frame over 16,384
-pixels a side exit with 2.
+the last frame's span gives that frame. `--crop` cuts a box in the video's pixels, `--zoom`
+then scales by the factor with `kit img zoom`'s filters, and `--sheet` lays the frames out on
+`look-sheet.png` like `stills --sheet`. Times follow the rules of `stills`; a time at or past
+the end, a box outside the video and a frame over 16,384 pixels a side exit with 2.
 
 ```
-$ kit film look /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/look-2.00.png 960x540 97 KB
+$ kit film look /tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
+/tmp/kit/film/mac-demo/look-2.00.png 960x540 97 KB
 ```
 
 **`kit film probe MP4 [--sources PATH,…]`** prints what a check of a finished film needs:
 
 ```
-$ kit film probe /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.mp4 1080x1920 30 fps 3.00s h264 yuv420p 3.0 MB
+$ kit film probe /tmp/kit/film/results.mp4
+/tmp/kit/film/results.mp4 1080x1920 30 fps 3.00s h264 yuv420p 3.0 MB
 audio: aac 48000 Hz 2 ch
 loudness: -20.2 LUFS, range 20 LU, true peak -1.4 dBTP
 black: none
@@ -754,46 +794,55 @@ frozen: none
 - one decoding pass of ffmpeg: `ebur128=peak=true` gives the integrated loudness, the
   loudness range and the true peak of the audio; `blackdetect=d=0.1:pix_th=0.1` the spans of
   black frames; `freezedetect=d=1` the spans where the picture stands still for a second or
-  more, a span still open at the end lasting to the end;
-- `--sources` names the files and directories the video is made from. kit walks them, skipping
-  hidden names, symlinked directories, dangling symlinks and the video itself, and prints `fresh` when every file
-  is older than the video, or `stale` with the count and the newest file, and then exits
-  with 1. A source that does not exist exits with 2.
+  more. `tpad=stop=1:color=white` before them adds a white frame after the last, so a black or
+  frozen span that runs to the end ends at the end of the last frame;
+- a warning line when the video is full range (`yuvj420p` or `color_range=pc`), as
+  `kit film render` wrote with ffmpeg 7 and later before #41: players that ignore the flag show
+  crushed blacks and clipped whites, and `kit film web` re-encodes it in the limited range;
+- `--sources` names the files and directories the video is made from. kit walks them,
+  skipping hidden names, symlinked directories, dangling symlinks and the video itself, and
+  prints `fresh` when every file is older than the video, or `stale` with the count and the
+  newest file, and then exits with 1. A source that does not exist, and sources that hold no
+  file, exit with 2.
 
-Black and frozen spans and the loudness are facts for the agent to judge, since a fade from
-black or a held title card is often intended, so they do not change the exit code.
+Black and frozen spans, the loudness and the range warning are facts for the agent to judge,
+since a fade from black or a held title card is often intended, so they do not change the exit
+code.
 
 **`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]`** encodes
 the video for a site, the step `site-files.sh` repeats in Sundial and polyshop:
 
 ```
-$ kit film web /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.mp4 1920x1080 536 KB
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo-16x9.jpg 1920x1080 155 KB
+$ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
+/tmp/kit/film/mac-demo-16x9.mp4 1920x1080 536 KB
+/tmp/kit/film/mac-demo-16x9.jpg 1920x1080 155 KB
 ```
 
 - the profiles are 16x9 at 1920×1080 and crf 26, 9x16 at 1080×1920 and crf 24, and clip at
   720×1280 and crf 26; `--crf` overrides the profile's;
-- the video goes through `scale=W:H:flags=lanczos:out_range=tv`, libx264 `-preset slow
-  -pix_fmt yuv420p -color_range tv -movflags +faststart` and AAC 128k, so a full-range source
-  comes out in the limited range;
+- the video goes through `scale=W:H:flags=lanczos` with `render`'s conversion to
+  limited-range BT.709 and its color flags, libx264 `-preset slow -pix_fmt yuv420p -movflags
+  +faststart` and AAC 128k, so a full-range or BT.601 source comes out as limited-range
+  BT.709. An untagged source is taken as BT.709 and only gets the tags. A BT.2020 or HDR (PQ,
+  HLG) source is scaled with its own matrix and tags and a warning, as kit does not tone-map;
 - `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
   through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
 - a video whose aspect ratio is not the profile's, a poster time at or past the end and an
   `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
 - the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
-  written to a new hidden file next to it and renamed over it when ffmpeg succeeds and wrote
-  something.
+  written to a new hidden file and renamed over it when ffmpeg succeeds and wrote something,
+  as `kit img` writes: through the user's own symlink, keeping an existing file's permissions.
 
 **`kit film sound FILM [--out F.m4a | --measure]`** takes the scene flags and `--music F |
 --no-music`, opens the scene for its cues and mixes the soundtrack alone into `film/NAME.m4a` of
-kit's output directory. `--measure` mixes it to a temporary file and prints the loudness of what
+kit's output directory, NAME as for `render`. `--measure` mixes it to a temporary file and prints the loudness of what
 the film would get, AAC encode included, which can push the true peak over the limiter's
-ceiling. A film with no music and no cues exits with 2.
+ceiling. A film with no music and no cues exits with 2, and the message names film.json's music
+file when it was not found.
 
 ```
 $ kit film sound ~/dev/polyshop/design/video/films/results
-/Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/results.m4a 12s 100 KB  music runtime/music/drake-idgaf.m4a not found: effects only
+/tmp/kit/film/results.m4a 12s 100 KB  music runtime/music/drake-idgaf.m4a not found: effects only
 $ kit film sound ~/dev/polyshop/design/video/films/results --no-music --measure
 -15.4 LUFS, true peak -1.4 dBTP, range 10.7 LU
 ```
@@ -818,14 +867,18 @@ Gitea goes only through `tea api --login selfhost --repo OWNER/REPO`, with the s
 `git remote get-url origin` (`ssh://`, `git@host:` and `https://` forms); recipes and verified
 endpoints are in `~/.codex/docs/gitea.md`. tea keeps the token, and kit never reads or prints
 it. Without tea kit exits 3, outside git or without an origin 2. tea exits 0 on HTTP errors,
-so kit reads the status line of `tea api -i` and fails with the status and Gitea's message.
+so kit reads the status line of `tea api -i` and fails with the status and Gitea's message;
+when tea itself fails, kit prints what tea wrote. A tea call that has not finished after 60
+seconds (a proxy stall) is killed and fails the command. tea stays in kit's process group, so
+a Ctrl-C ends it with kit.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
 is no CI, so the evidence of checks goes into the PR body.
 
 **`kit pr open --body-file F [--base main] [--title T]`** opens the current branch's PR:
 
 - fetches the base and takes the title from the subject of the branch's first commit after
-  `origin/BASE`; a branch with no such commit, a detached HEAD and the base itself exit 2;
+  `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
+  repository's default branch, whatever `--base` names, exit 2;
 - pushes the branch with `git push -u origin BRANCH`;
 - looks through every page of open PRs for one from this repository with the same head and
   base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
@@ -841,11 +894,12 @@ Agents assembled this by hand 262 times, 32 of them through JSON.
 sends its `content_version`, so a concurrent edit fails instead of being overwritten (only 65
 of 157 edits by hand passed it). `--replace` refuses with exit 2 an `OLD` that is empty, not
 in the body, or in it more than once, and a second `--replace`. `OLD` and `NEW` may start with
-`-`, as a checklist item does (`--replace '- [ ] tests' '- [x] tests'`). `--base` combines with
-either of the other two.
+`-`, as a checklist item does (`--replace '- [ ] tests' '- [x] tests'`), so an `OLD` or `NEW`
+that is one of the command's options (`--base`, `--body-file`, `--replace`, `--json`, also as
+`--base=B`) exits 2: it means NEW was left out. `--base` combines with either of the other two.
 
 **`kit pr show N`** prints one line: the state (`open mergeable`, `open not mergeable`,
-`merged SHA`, `closed`), the head branch and SHA, the base branch and SHA, the URL. With
+`merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the head branch and SHA, the base branch and SHA, the URL. With
 `--json` it prints those fields with Gitea's names.
 
 **`kit pr merge N --head FULLSHA [--update] [--wait] [--timeout 120]`**
@@ -887,7 +941,8 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
   sets it when it pushes);
 - with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
-  with the patterns and then checks the branch out, as acme needs;
+  with the patterns and then checks the branch out, as acme needs; when either fails, it
+  removes the new worktree and branch, so a rerun can start afresh, and exits 1;
 - runs the `bootstrap` commands with their output on stderr; a failing one exits 1 and leaves
   the worktree in place;
 - prints the path and the branch (`--json` adds the base and the head SHA):
@@ -900,19 +955,26 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 branch in this repository, or else the most recently updated one in any state, and
 
 - refuses with exit 2 when the current directory is inside the task's worktree (6 times
-  removing it broke the cwd), and with exit 1, deleting nothing, when the PR is not merged;
+  removing it broke the cwd) or when the branch is origin's default branch or the one the main
+  checkout is on, and with exit 1, deleting nothing, when the PR is not merged;
 - runs `git fetch --prune origin`;
 - deletes the remote branch only when `git ls-remote --heads` still shows it (13 times the
   deletion failed because the server had already deleted it), and only at the PR's merged head
-  or a commit in the base;
+  or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
+  push in between keeps the branch;
 - removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
   too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
-  task with the same name stays; a PR head missing locally (Gitea's merge commit from
-  `kit pr merge --update`) is fetched from `refs/pull/N/head`; `git worktree remove` runs
-  without `--force`, so changes and untracked files keep it;
+  task with the same name stays once it has commits of its own (one started from a base that
+  fast-forwarded to the PR's head, with no commits yet, is removed); a PR head missing locally
+  (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
+  `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
+  ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
   `origin/BASE`, so the branch of a squash merge stays;
-- removes `runtime/NAME/` when it exists and git ignores it;
+- removes `runtime/NAME/` when it exists and git ignores it; keeps it when a worktree stays
+  for its HEAD (it may belong to a later task), when the current directory is inside it, or
+  when it or `runtime/` is a symbolic link, and never touches `runtime/kit/`, kit's own
+  output directory, which a task named `kit` skips (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
   and exits 1 when something was kept:
 
@@ -941,12 +1003,16 @@ the issue endpoints too, and kit would otherwise close or rewrite the PR.
 - `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
   `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
   `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
-  update` does. `--tick` checks the one `- [ ]` line (at any indent) that contains `TEXT`; it
-  exits 2 when no unticked line or several contain it, and says so when the matching item is
-  already ticked.
+  update` does, and one that is an option of the command (`--tick`), which means NEW was left
+  out. `--tick` checks the one unticked task list line that contains `TEXT`, marker included: a
+  `[ ]` after a `-`, `*` or `+` bullet or a `1.` or `1)` number, at any indent. It exits 2 when
+  no unticked line or several contain it, and says so when the matching item is already ticked.
 - `close N [--comment F]` comments first, then closes; an issue that is not open exits 1. The
   close sends no `content_version`: it changes only the state, and Gitea would refuse it with
-  409 after an edit made since the read, with the comment already posted.
+  409 after an edit made since the read, with the comment already posted. When the close fails
+  after the comment, the error names the comment's URL: the comment stays, and the issue may
+  still be open or, after a timeout or an unreadable answer, already closed (`kit issue show N`
+  tells).
 - `new --title T --body-file F` opens an issue.
 
 **`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new]`**
@@ -1038,12 +1104,13 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   counts from the moment it gets the flock. A second `start` waits the same way until the running
   server answers and prints its URL, so a start that was cut off before it answered is never
   reported as ready. When the server never answered, kit stops it as above. When it answered
-  once (the pidfile records `"ready": true`), kit prints the log and exits with 1 but leaves it
+  once (the pidfile records `"ready": true`), kit prints the log (except after a signal)
+  and exits with 1 but leaves it
   running, since an agent may be using it and a compile error can fail its page for a while.
 - `--open` puts the server in front of the owner through box's `show --port PORT`; where `show`
   is missing or fails, kit prints a warning and still exits with 0.
-- `kit shot --serve` and `kit probe --serve` start `web` the same way and stop it when they
-  end, unless it was already running.
+- `kit shot --serve` and `kit probe --serve` start `web`, and `--serve=NAME` the server NAME,
+  the same way and stop it when they end, unless it was already running.
 
 **`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
 and removes its pidfile. It never matches processes by name.
@@ -1094,7 +1161,8 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
 
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
-  with their production host replaced by TARGET's;
+  with their production host replaced by TARGET's; a gzipped sitemap is read unpacked, and a
+  listed sitemap that is missing or is not a sitemap stops the check with exit 1;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, cookie consent from `[page]`,
@@ -1121,26 +1189,34 @@ kit: problems on 4 of 22 pages
 - overflow at any of the three widths, the line of `kit probe` after the width;
 - `dash`: an em or en dash in visible text;
 - `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
-  case, such as `forbidden = ["бета", "демо", "макет"]`;
+  case, such as `forbidden = ["бета", "демо", "макет"]`; an empty word exits 2;
 - `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
   page shows more than once;
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
-  has, by `id` or `name` (`#top` is fine), as on a one-page site whose section was renamed;
+  has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
+  renamed;
 - `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at 1440, one line per rule:
   the first element, how many more there are, and what is wrong with the first. axe-core 4.13.0
   is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
-  sandboxed frames, where axe cannot run and would hold the audit up;
+  sandboxed frames, where axe cannot run and would hold the audit up. A page that is not HTML,
+  such as a feed, is not audited;
 - `axe failed`: the audit itself failed, such as when the page's own axe-core is running; the
   width's other checks stand;
-- `did not load`: the page did not open within `--timeout`; its other widths are skipped.
+- `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
+  error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
+  `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
+  `script failed: ...` when a check's script threw.
 
-The text checks read visible text, as `kit probe` does: text inside `[role=img]` mockups,
-`[inert]` and `aria-hidden` boxes and hidden text are left out. Each problem prints once per
-page, 20 at most, and a page without problems prints `no problems`. Warnings (a busy network,
-fonts still loading) print as `warning:` lines and leave the exit code alone. Problems on any
-page exit 1. `--json` prints an array with one object per page: `url`, `status`, `problems`
-and `warnings`. `--timeout` bounds the browser slot, each sitemap and each page load.
+The text checks read the visible text of the document: text inside `[role=img]` mockups,
+`[inert]` and `aria-hidden` boxes and hidden text are left out. Unlike `kit probe`, they do not
+enter shadow roots. A user name and password in TARGET reach the browser and stay out of the
+output. Each problem prints once per page, 20 at most, and a page without problems prints
+`no problems`. Warnings (a busy network, fonts still loading) print as `warning:` lines and
+leave the exit code alone. Problems on any page exit 1. `--json` prints an array with one
+object per page: `url`, `status`, `problems` and `warnings`; `status` is left out when the page
+did not load at its first width or the browser does not know it, as for `file://`. `--timeout`
+bounds the browser slot, each sitemap and each page load.
 
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
@@ -1160,13 +1236,15 @@ kit: problems on 3 of 5 pages
 - `http://HOST/` and the www twin (`www.HOST`, or HOST without `www.`, when its name resolves;
   `www.HOST` only when a made-up name under HOST does not, as under the wildcards of github.io
   and netlify.app) must reach URL's origin over https with 200, in at most 2 redirects, each
-  permanent; a 302, 303 or 307 is reported as `temporary redirect`;
+  permanent; a 302, 303 or 307 is reported as `temporary redirect`. Each name gets
+  `--timeout` to resolve, and a www twin left out under a wildcard gets a note on stderr;
 - `/robots.txt` must answer 200, name the sitemap in a `Sitemap:` line and not
   `Disallow: /` for `User-agent: *`. When the site is not indexable, a missing robots.txt and
   sitemap are fine;
 - the sitemaps robots.txt names, else the first of `/sitemap.xml` and `/sitemap-index.xml`
   that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
-  sitemaps are checked in its report;
+  sitemaps are checked in its report. Without a `Sitemap:` line, a usual path that does not
+  load at all is reported with its error;
 - every page, from `[page] pages`, else the sitemap, else URL alone, must answer 200 without a
   redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
   may say `noindex` or `none`; with `indexable = false` one of them must. Its
@@ -1203,9 +1281,12 @@ weight = 2
 ```
 
 - A stage is `[test.NAME]`, run in the order of the file. The name takes ASCII letters,
-  digits, `-` and `_`. `command` is a shell line, run with `sh -c` at the project root, so
+  digits, `-` and `_`, and two names that differ only in case exit 2, since their logs would
+  be one file on the Mac. `command` is a shell line, run with `sh -c` at the project root, so
   `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
   relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one.
+  Unlike in .gitignore, a pattern without a slash matches from the root: `*.md` takes only
+  top-level files, `**/*.md` takes them all.
   Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
   `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
   slots the stage takes.
@@ -1215,14 +1296,22 @@ weight = 2
   runs the stages whose paths match one of them; without changes or matches it says so and
   exits 0.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
-  worktree's runs and have not passed since, kept in `<state>/test/`: each run records the
-  stages it ran and keeps the earlier record of the others. `--profile P` keeps the stages of
-  profile P; a profile no stage has exits 2.
+  worktree's runs and have not passed since, kept in `<state>/test/<worktree hash>.json`: each
+  run records the stages it ran, also when an error or a signal cuts it short, with the stage
+  it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
+  stages of profile P; a profile no stage has exits 2.
 - A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
   kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
-  with `kit: exit N after S s`. When the stage's shell exits, kit kills what it left running
-  in its group.
+  with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
+  counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
+  with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
+  left running in its group.
+- While a stage runs, its group has the pidfile
+  `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
+  signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree, also one that
+  finds nothing to run, stops the groups whose kit is gone, as `kit dev stop` does, and prints
+  a line for each.
 - A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
   all at once. Waiters poll, so they get no fixed order, but one that waits for several slots
   is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
@@ -1231,7 +1320,9 @@ weight = 2
 - `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
   SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
-  exits with 128 + the signal.
+  exits with 128 + the signal; a signal during that grace, between stages or while a stage
+  waits for its slots ends the run too, and no further stage starts. A timeout too large for
+  the clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
 
@@ -1257,7 +1348,8 @@ the transcript entries that hold PATTERN, newest first:
 - PATTERN is literal and case-sensitive.
 - One line per match: the UTC time to the minute, the project, the first 8 characters of the
   session id, the role (`prompt`, `reply`, `command/TOOL`, `output`) and ~160 characters around
-  the match with whitespace folded. After `--limit` lines it prints the count of the rest;
+  the match with whitespace and control characters (so no escape sequence reaches the terminal)
+  folded into spaces. Matches of the same time sort by file, part and call or line id. After `--limit` lines it prints the count of the rest;
   `--json` prints `matches` (with the full session id and the file) and `rest`.
 - `--since` takes `14d`, `12h` or a UTC date (`2026-10-20`). Files modified earlier are not
   opened, and entries older than that are left out.
@@ -1271,13 +1363,15 @@ the transcript entries that hold PATTERN, newest first:
   `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
   one per line, when each `cmd` is a lone string literal. A `cmd` built another way
   (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search. kit reads
-  the JavaScript literal by literal and passes over `//` and `/* */` comments, so `cmd` inside
-  a string or a comment is not a key. Each literal that starts with `*** Begin Patch`, passed to
+  the JavaScript literal by literal and passes over `//` and `/* */` comments and regular
+  expressions (`s.replace(/'/g, "")`), so `cmd` inside a string or a comment is not a key. Each literal that starts with `*** Begin Patch`, passed to
   `tools.apply_patch` directly or through a variable, is searched on its own, unescaped, as an
   `apply_patch` command, and is cut out of the JavaScript, so a patch prints once. A template
   with `${...}` and the first part of a concatenation stay in the JavaScript.
 - An entry repeated in several files (a resumed or forked session) prints once: a call and its
-  output by the call id, text by the line's id.
+  output by the call id, text by the line's id. The copy kept is the newest, then the first by
+  file path. While it reads, `grep` keeps only the first `--limit` matches and the ids of the
+  rest.
 
 On box, `kit sessions grep 'kit shot' --since 14d` reads 2,150 files and 7.3 GB, nearly all of
 it, in ~1.5 s from the page cache on 16 cores (release build, 56 MB of memory), and in ~10 s
@@ -1300,13 +1394,13 @@ in bytes:
   `exec` whose `cmd` is not a string literal is left out.
 - A call is split into simple commands at `|`, `||`, `&&`, `;`, `&`, parentheses and newlines,
   outside quotes, and each one counts by its program: `cd x && git diff | head` counts
-  `git diff` and `head`. Heredoc bodies and the commands inside `$(...)` and backticks are not
-  counted.
+  `git diff` and `head`. Heredoc bodies and the commands inside `$(...)`, `<(...)`, `>(...)`
+  and backticks are not counted, and an array assignment `a=(x y)` is an assignment.
 - The program is the first word after assignments (`A=1`), `sudo`, `env`, `time`, `nohup`,
   `exec`, `command`, `nice`, `timeout DURATION` with their options and the options' values
-  (`env -u NAME`, `nice -n 10`, `sudo -u USER`, `timeout -s KILL`), and keywords such as `if`,
-  `then` and `do`, without its folder (`target/debug/kit` is `kit`). `command -v X` counts as
-  `command`. `cd`, `pushd`, `popd`, `for`, `case` and block ends (`fi`, `done`, `}`) are not
+  (`env -u NAME`, `nice -n 10`, `sudo -u USER`, `sudo -nu USER`, `timeout -s KILL`), and
+  keywords such as `if`, `then` and `do`, without its folder (`target/debug/kit` is `kit`).
+  `command -v X` and `command -pv X` count as `command`. `cd`, `pushd`, `popd`, `for`, `case` and block ends (`fi`, `done`, `}`) are not
   counted.
 - The subcommand is the next word when it is lowercase letters, digits, `-`, `_` and `:`
   (`git diff`, `tea api`, `kit shot`); git's `-C DIR` and `-c NAME=VALUE` before it are
@@ -1318,6 +1412,30 @@ in bytes:
   command shares its error.
 - The last line gives the commands, the calls and the files read; `--json` prints `commands`
   (with `count`, `errors` and the total output `bytes`), `calls`, `total` and `rest`.
+
+```
+$ kit sessions cmds --match '^tea api' --since 10d --limit 3
+day          count  errors  project
+2026-10-29      34    8.8%  acme-dashboard
+2026-10-29      14   21.4%  box
+2026-10-29      11    0.0%  toolkit
+2026-10-29 16:25 toolkit a5a71fe7: tea api --login selfhost --repo owner/toolkit repos/owner/toolkit/pulls/37
+2026-10-29 16:12 toolkit a5a71fe7: tea api --login selfhost repos/owner/vaultly/pulls/4
+2026-10-29 16:09 toolkit a5a71fe7: tea api -i --login selfhost --repo owner/toolkit repos/{owner}/{repo}/pulls/999999
+408 commands in 289 calls, 732 files; 18 more rows, raise --limit
+```
+
+**`sessions cmds --match REGEX`** counts only the commands the regular expression finds (Rust
+`regex` syntax, case-sensitive; an invalid one exits 2), per UTC day and project:
+
+- It runs on the commands counted above, each one's words joined by single spaces with the
+  quotes gone, the wrappers and the program's folder kept: `'^tea api'` misses `env X=1 tea
+  api`, and `(^|/)kit shot` finds `target/debug/kit shot`.
+- Rows go newest day first, then by count. A call's error counts for every command it found.
+- After the rows come three examples: the newest three different commands, ~160 characters
+  around the match, with the time, the project and the session as in `grep`.
+- `--json` prints `days` (`day`, `project`, `count`, `errors`), `examples` (`time`, `project`,
+  the full `session`, `command`), `calls`, `total` and `rest`.
 
 ```
 $ kit sessions scripts --since 7d --limit 3
@@ -1333,9 +1451,9 @@ agents wrote, the second half of the adoption check:
 
 - A script is a file with the extension `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.sh`,
   `.bash`, `.zsh`, `.rb` or `.pl` written with Claude's Write, a heredoc (`cat > F <<EOF`,
-  `tee F <<EOF`) or apply_patch's `*** Add File: F` into a scratch folder: `/tmp`, the Mac's
+  `tee F <<EOF`, `cat <<EOF | tee F`) or apply_patch's `*** Add File: F` into a scratch folder: `/tmp`, the Mac's
   `/var/folders`, a `scratchpad/`, a `runtime/` at the root of a project or worktree (or a
-  relative `runtime/...`), a Claude job folder (`~/.claude*/jobs/`), `$TMPDIR` or
+  relative `runtime/...` or `./runtime/...`), a Claude job folder (`~/.claude*/jobs/`), `$TMPDIR` or
   `$CLAUDE_JOB_DIR`.
 - Scripts group by file name without the extension and digits: `shot2.mjs` and `shot-390.mjs`
   are `shot`. The newest one's path is printed.
@@ -1352,16 +1470,14 @@ agents wrote, the second half of the adoption check:
 `cmds` and `scripts` parse every line. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.
 
-Next: `sessions cmds --match REGEX`, which prints the matching commands per day and project,
-and three examples.
-
 The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
 `~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders (`subagents/`) included and a file or
 folder reached through symlinks read once (box's `~/.claude-2/projects` is a symlink to
 `~/.claude/projects`), and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`, decoded in Rust
 (box has no `.zst` files, the Mac has). The files are read on every core, largest first, and a
 line is parsed only when it holds the longest piece of the pattern without `"`, `\` and control
-characters, which JSON escapes. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
+characters, which JSON escapes, as is or with each character outside ASCII as a `\uXXXX`
+escape. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
 box 7.5 GB and 153 MB. Token usage is left out: box has it (`claude-usage`, usage in
 `box-info`), design rule 14.
 
@@ -1397,27 +1513,34 @@ The formats, as of October 2026:
 name, and box's worktree isolation refused `sed` with a computed value 76 times.
 
 - **`kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--count N]
-  [--regex]`** replaces every match of the old text with the new, byte for byte, so files
-  that are not UTF-8 work too. `--regex` reads the old text as a regular expression (Rust
-  `regex` syntax; `(?m)` makes `^` and `$` match at lines), and the new text may then use
-  `$1` and `${name}`. An empty old text exits 2.
+  [--regex] [--timeout 60]`** replaces every match of the old text with the new, byte for
+  byte, so files that are not UTF-8 work too; a long old text, such as an `--old-file` of
+  hundreds of KB, works as well. `--regex` reads the old text as a regular expression (Rust `regex` syntax;
+  `(?m)` makes `^` and `$` match at lines), and the new text may then use `$1`, `${name}` and
+  `$$` for a dollar sign. A group name runs as far as letters, digits and `_` go, so `$1_x` is
+  the group `1_x`: write `${1}_x`. An empty old text, and a `$` reference to a group the regex
+  does not have, `${}` included, exit 2.
 - **`kit replace DOC.md --section '## Heading' (--new TEXT | --new-file F)`** replaces the
   section from the heading line to the last line that is not blank before the next heading of
   the same or a higher level, or the end of the file. The new text replaces the heading too,
   so it starts with the heading, kept or renamed; its trailing blank lines are dropped and the
   file keeps the blank lines it had before the next heading. Lines in fenced code blocks are
   not headings; a fence closes only with a bare line of its own character, at least as long,
-  so a three-backtick example inside a four-backtick block stays inside it. `--section` takes
-  neither `--regex` nor `--count`.
+  so a three-backtick example inside a four-backtick block stays inside it. In a file with
+  CRLF line endings the new text gets CRLF too. A named file that is not UTF-8 exits 2; one
+  that a folder or glob brings in has no sections. `--section` takes neither `--regex` nor
+  `--count`.
 
 A PATH is a file, a folder or a quoted glob that kit expands itself, since zsh fails on a glob
 without matches. A folder and a glob cover only regular files under git (`git ls-files`, so no
 build output, symlinks or submodules); a glob follows git's glob pathspec, where `*` stays
 within a folder and `**/` crosses folders. A folder name is taken literally, so `app/[id]`
-is that folder only. git runs in the folder, or for a glob in the folder before its first part
-with a wildcard, so a path into another repository or worktree uses that repository. Paths are
-relative to the current directory. A folder or glob without files under git, a missing file
-and a folder outside git exit 2. A file named twice is edited once.
+is that folder only, and so is a leading part of a glob that names an existing folder:
+`app/[id]/*.ts` covers `app/[id]/` and not `app/i/`. git runs in the folder, or for a glob in
+the folder before its first part with a wildcard, so a path into another repository or
+worktree uses that repository. Paths are relative to the current directory. A folder or glob
+without files under git, a missing or unreadable file and a folder outside git exit 2. A file
+named twice is edited once.
 
 All or nothing: kit reads every file and applies the change in memory first. The matches must
 be as many as expected: `--count N` for all files together; without it, at least one in each
@@ -1434,11 +1557,24 @@ kit: nothing written: b.txt: no match
 ```
 
 On success it prints `path: N` per changed file and a total. kit writes every changed file to a
-temporary file next to it that keeps its permissions, as `kit img` does, and renames them over
-the files only when all are written; a write that fails, such as a read-only folder or a full
-disk, removes the temporary files, writes nothing and exits 1, and so does a failure of the
-first rename. If a rename fails after others, kit lists the files it wrote before the error. `--json` prints the files with their counts, the
-total and whether kit wrote them.
+temporary file next to it, as `kit img` does, and renames them over the files only when all
+are written; a write that fails, such as a read-only folder or a full disk, removes the
+temporary files, writes nothing and exits 1, and so does a failure of the first rename. If a
+rename fails after others, kit lists the files it wrote before the error. `--json` prints the
+files with their counts, the total and whether kit wrote them; bytes of a file name that are
+not UTF-8 show as U+FFFD.
+
+The rename makes each changed file a new file of the user who runs kit. It keeps the old
+file's permission bits without set-id bits, its other hard links keep the old text, a symlink
+of yours is followed and somebody else's symlink is replaced with a regular file.
+
+kit replace calls of one user on one machine take turns, so two of them on one file both land.
+A call waits for the one before it up to `--timeout` seconds, says so on stderr, and exits 1
+when the time runs out. Before the first rename kit compares each changed file's size,
+modification time and text with what it read; a file that another program changed stops the
+run, kit writes nothing and exits 1. Right before each rename kit checks the size and time once
+more; a change found then stops the run, and kit lists the files it wrote before it. A write
+that lands between that last check and the rename is lost.
 
 ## kit ssh run, kit deploy
 
@@ -1447,8 +1583,10 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
 `-` or holds a space exits 2, so it cannot pass an ssh option.
 
 - The script goes through stdin to `ssh -o BatchMode=yes -T -- ALIAS bash -O extglob -s`, or
-  `python3 -` for a `.py` file or a python shebang (`#!/usr/bin/env python3`). A `bash` or `sh`
-  shebang and none run with bash; any other shebang, and a script that cannot be read, exit 2.
+  `python3 -` for a `python` or `python3` shebang (`#!/usr/bin/env python3`) or a `.py` file
+  without a shebang. The shebang decides over the extension: a `bash` or `sh` shebang runs with
+  bash, also in a `.py` file, and so does a script with neither. Any other shebang, `python2`
+  and `node` among them, and a script that cannot be read, exit 2.
   The shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs
   `bash -O extglob -e -s`, `#!/usr/bin/env -S bash -euo pipefail` runs
   `bash -O extglob -euo pipefail -s`, `#!/usr/bin/python3 -u` runs `python3 -u -`; an option
@@ -1461,9 +1599,12 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   expanded in it: use a function instead. `python3 -` reads the whole script before it runs
   it too. BatchMode makes
   ssh fail at once where it would ask for a password or to accept a new host key.
-- stdout and stderr go to one file: `--out F` (replaced if it exists; the script itself exits
-  2), else
-  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write].log` in kit's output directory. kit prints all the lines
+- stdout and stderr go to one file: `--out F`, which replaces an existing file, else
+  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-N].log` in kit's output directory, with ALIAS's runs of
+  letters, digits and `_` joined by `-` (`deploy@web.example.com` gives
+  `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. An `--out` that is a
+  symbolic link, or that names the script file itself (also through a hard link), makes kit
+  exit 2 before it runs anything. kit prints all the lines
   when there are at most `--lines`, else the first half and the last half around a line naming
   the file, each line cut to 200 characters, then a summary line:
 
@@ -1482,7 +1623,10 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   script on the host gets no signal (sshd sends SIGHUP only with a terminal): it goes on to its
   remaining lines and runs until it ends or writes to the closed connection, so check the host
   before running a `--write` script again. A timeout exits 1 with `ssh stopped after Ns`; a
-  signal exits 128 + the signal.
+  signal exits 128 + the signal. Once ssh has ended, kit puts the signals' handlers back, so a
+  signal during the reading of a long log stops kit at once. On Linux ssh also dies with kit,
+  so a kit killed with SIGKILL leaves no ssh behind; on the Mac such an ssh keeps running until
+  the script ends or the connection drops.
 - The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
   255 means no connection or login, or a script that exited 255. `--json` prints `host`,
   `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`
@@ -1491,9 +1635,14 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
 Reading is the default; `--write` declares that the script changes the host: files, packages,
 services, users, data. It changes how kit runs nothing: kit cannot see what a script does. It
 puts `write` instead of `read` in the summary line and in `--json`, and `-write` in the default
-log name. The flag is for auto mode, which refused 80 commands, 37 of them on remote hosts: a
-`kit ssh run` without `--write` is a read-only inspection, and an agent that passes no
-`--write` for a script that writes misleads it.
+log name. The flag is for auto mode, which refused 80 commands, 37 of them on remote hosts.
+box's auto-mode rules (`setup/files/claude/settings.json`) count `kit ssh run HOST FILE` as a
+remote command with a visible payload when the session wrote FILE itself, and take a run
+without `--write` for a read only when the script's content only reads, so an agent that
+passes no `--write` for a script that writes misleads them. Read-Only Inspection does not cover
+`kit ssh run`: on the owner's servers only Acme Server Operations does, once the owner has
+allowed server work in the session, and it excludes a script that prints database rows, logs,
+mail or other user data, which kit would keep in its log on box.
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
@@ -1518,7 +1667,8 @@ removed 1 old releases, kept 5
 ```
 
 1. `git archive --format=tar.gz HEAD -- PATHS` goes to the host over ssh; uncommitted changes
-   stay out, and kit says so. On the host it unpacks into `releases/NAME.partial` and renames
+   and untracked files under PATHS that git does not ignore stay out, and kit says so
+   (`uncommitted` in `--json`). On the host it unpacks into `releases/NAME.partial` and renames
    that to `releases/NAME`, where NAME is the UTC time and the short SHA, so names sort by the
    time of the deploy, and records the live release in `releases/NAME.previous`. A name that
    exists, or an archive that fails, stops the deploy with the live release untouched, and the
@@ -1531,7 +1681,7 @@ removed 1 old releases, kept 5
 3. kit prints the switch, then runs `after`, when set, with `sh -c` in `current` as a call of
    its own. It waits for it up to `--timeout`; past that it stops waiting, though the command
    may still run on the host, and counts it as a failure. Then the health URL must answer with
-   a 2xx status, asked every half second through the proxy until `--timeout`.
+   a 2xx status, asked every 200 ms through the proxy until `--timeout`, as `kit wait` does.
 4. A failed `after` or health check switches `current` back to the release that was live,
    runs `after` again for it, removes the failed release and exits 1. On a first deploy there
    is nothing to go back to: the failed release stays live, and kit exits 1.
@@ -1546,12 +1696,24 @@ cannot tell. `rollback` without RELEASE picks the release that was live before t
 was deployed, or, when that one is gone, the newest release older than the live one; it
 switches to it, runs `after` and the health check, and a failure there exits 1 and stays on
 that release. Every call is
-`ssh -o BatchMode=yes -o ConnectTimeout=15 -T -- HOST sh -c SCRIPT kit ACTION ...` with kit's
-script and its arguments quoted for the host's shell, so the host needs a POSIX `sh`, `tar`
-and `gzip`, and nothing of kit. The host's stderr, `after`'s output among it, goes to
-`deploy/HOST-TIME-deploy.log` (`-rollback.log`) in kit's output directory, and an error quotes
-its last line. `--json` prints `release`, `bytes`, `previous`, `health`, `failure`, `live`
-(null when kit cannot tell), `rolled_back`, `removed`, `error` and `log`; for `rollback`,
+`ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT
+kit ACTION ...` with kit's script and its arguments quoted for the host's shell. The host needs
+nothing of kit, but it needs:
+
+- a Bourne-style login shell (`sh`, `bash`, `dash`, `zsh`): the quoted script spans several
+  lines, which csh and tcsh refuse, and fish reads backslashes inside single quotes;
+- a POSIX `sh`, `tar`, `gzip` and `readlink`;
+- `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
+  uses `mv -h`.
+
+`--timeout` bounds `after` and the health check; the upload, the switch, the list and the
+removals have no limit besides ssh's keepalives, and `list` ignores it. The host's stderr,
+`after`'s output among it, goes to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
+(`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
+second run in the same second, and an error quotes its last line. `--json` prints `release`,
+`bytes`, `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
+`rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`
+and `log`; for `rollback`,
 `release`, `previous`, `health` and `log`; for `list`, `live` and `releases`. Settings
 missing or wrong exit 2.
 

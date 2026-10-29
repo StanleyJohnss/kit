@@ -10,7 +10,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
-use chromiumoxide::cdp::browser_protocol::page::{EventLifecycleEvent, GetFrameTreeParams};
+use chromiumoxide::cdp::browser_protocol::network::{
+    EventLoadingFailed, EventRequestWillBeSent, ResourceType,
+};
+use chromiumoxide::cdp::browser_protocol::page::{
+    EventLifecycleEvent, FrameId, GetFrameTreeParams,
+};
 use chromiumoxide::cdp::js_protocol::runtime::{
     ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
 };
@@ -94,11 +99,32 @@ pub struct Load {
     pub init_scripts: Vec<String>,
 }
 
+impl Load {
+    /// The URL for messages: without a user name and password.
+    fn bare_url(&self) -> String {
+        let Ok(mut url) = url::Url::parse(&self.url) else { return self.url.clone() };
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.into()
+    }
+}
+
 /// What a visit gives: the work's value, warnings about the load and the page's errors.
 pub struct Visit<T> {
     pub value: T,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+}
+
+/// `path` joined to `base` when it is a path on that site. An absolute URL or `//host` names a
+/// host of its own, even the base's, so a check on a stand-in base holds on the real one; URL
+/// parsing reads a backslash, tab or newline after the first `/` as a slash, so `/\host` names
+/// one too. Joined to two bases with different hosts, only a path keeps both of them.
+pub fn on_site(base: &url::Url, path: &str) -> Option<url::Url> {
+    let keeps = |base: &url::Url| base.join(path).ok().filter(|url| url.origin() == base.origin());
+    let others = ["http://a.invalid/", "http://b.invalid/"].map(url::Url::parse);
+    let names_host = others.iter().flatten().any(|other| keeps(other).is_none());
+    keeps(base).filter(|_| !names_host)
 }
 
 /// A URL as given, `localhost:4321/…` with http:// added, or an existing file as a file:// URL.
@@ -218,6 +244,54 @@ impl Drop for Listeners {
     }
 }
 
+/// The main frame's document requests and the network errors of requests that failed, kept
+/// apart because the two events reach their listeners in any order.
+#[derive(Default)]
+struct Navigations {
+    requests: HashSet<String>,
+    failed: Vec<(String, String)>,
+}
+
+impl Navigations {
+    /// The error of the main frame's last document request that failed, such as
+    /// `net::ERR_EMPTY_RESPONSE`.
+    fn error(&self) -> Option<String> {
+        let failed = self.failed.iter().rev().find(|(id, _)| self.requests.contains(id));
+        failed.map(|(_, error)| error.clone())
+    }
+}
+
+/// Follows the requests of the main frame's documents and the requests that fail.
+async fn navigation_failures(
+    page: &Page,
+    frame: FrameId,
+    listeners: &mut Listeners,
+) -> Result<Arc<Mutex<Navigations>>, Stop> {
+    let navigations = Arc::new(Mutex::new(Navigations::default()));
+    let mut sent = page.event_listener::<EventRequestWillBeSent>().await?;
+    let sink = navigations.clone();
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = sent.next().await {
+            if event.r#type == Some(ResourceType::Document)
+                && event.frame_id.as_ref() == Some(&frame)
+            {
+                sink.lock().unwrap().requests.insert(event.request_id.inner().clone());
+            }
+        }
+    }));
+    let mut failed = page.event_listener::<EventLoadingFailed>().await?;
+    let sink = navigations.clone();
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = failed.next().await {
+            if event.r#type == ResourceType::Document {
+                let request = event.request_id.inner().clone();
+                sink.lock().unwrap().failed.push((request, event.error_text.clone()));
+            }
+        }
+    }));
+    Ok(navigations)
+}
+
 /// Opens `load.url` in `tab`, waits until it is ready and runs `work` on it. A document other
 /// than the one that went idle at the end is a reload.
 pub async fn open<T>(
@@ -230,6 +304,7 @@ pub async fn open<T>(
     let frame = page.mainframe().await?.context("the page has no main frame")?;
     let loads = Arc::new(Mutex::new(Loads::default()));
     let mut listeners = Listeners::default();
+    let failures = navigation_failures(page, frame.clone(), &mut listeners).await?;
     let mut lifecycle = page.event_listener::<EventLifecycleEvent>().await?;
     let sink = loads.clone();
     listeners.0.push(tokio::spawn(async move {
@@ -253,7 +328,7 @@ pub async fn open<T>(
     let shown_url = format!("{}{}", shown.url, shown.url_fragment.as_deref().unwrap_or_default());
     let same_document = same_document(&shown_url, &load.url);
     let not_loaded =
-        || Stop::Failed(anyhow!("{} did not load in {}s", load.url, load.timeout.as_secs()));
+        || Stop::Failed(anyhow!("{} did not load in {}s", load.bare_url(), load.timeout.as_secs()));
     if same_document {
         // chromiumoxide's goto, and any Page.navigate sent through it, waits for a load that a
         // fragment never brings, so the page moves itself, and the hashchange handlers run.
@@ -274,7 +349,7 @@ pub async fn open<T>(
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left, page.goto(load.url.as_str())).await {
             Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
-            Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.url))?,
+            Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.bare_url()))?,
         };
     }
     let mut warnings = Vec::new();
@@ -301,7 +376,7 @@ pub async fn open<T>(
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     };
-    let value = ready(page, load, deadline, &mut warnings, work).await;
+    let value = ready(page, load, deadline, &failures, &mut warnings, work).await;
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
     let tree = match page.execute(GetFrameTreeParams::default()).await {
@@ -342,13 +417,17 @@ async fn ready<T>(
     page: &Page,
     load: &Load,
     deadline: Instant,
+    failures: &Mutex<Navigations>,
     warnings: &mut Vec<String>,
     work: &impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
-    // A navigation that fails after chromiumoxide stopped waiting shows Chromium's error page.
+    // A navigation that fails after chromiumoxide stopped waiting shows Chromium's error page,
+    // which is empty in the headless shell, so the error comes from the Network events.
     let location: String = evaluate(page, "location.href".into()).await?;
     if location.starts_with("chrome-error:") {
-        return Err(Stop::Failed(anyhow!("{} did not load", load.url)));
+        let error = failures.lock().unwrap().error();
+        let error = error.map(|error| format!(": {error}")).unwrap_or_default();
+        return Err(Stop::Failed(anyhow!("{} did not load{error}", load.bare_url())));
     }
     if let Some(selector) = &load.wait_for {
         // A page that never goes idle has used the timeout up; the element still gets 5 s.
