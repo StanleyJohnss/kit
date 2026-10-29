@@ -2,7 +2,7 @@
 //! network idle, an element to wait for, fonts and a pause, and a fresh start when the dev
 //! server reloads the page.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,10 +11,12 @@ use anyhow::{Context, Result, anyhow};
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, EventLoadingFailed, EventRequestWillBeSent, ResourceType, SetCookiesParams,
+    CookieParam, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, ResourceType,
+    SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    EventLifecycleEvent, FrameId, GetFrameTreeParams,
+    EventFrameNavigated, EventLifecycleEvent, EventNavigatedWithinDocument, FrameId,
+    GetFrameTreeParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
     ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
@@ -337,6 +339,13 @@ impl Drop for Listeners {
 struct Navigations {
     requests: Vec<(String, Instant)>,
     failed: Vec<(String, String)>,
+    /// The document requests that load the URL shown again with a GET, as a reload does.
+    reloads: HashSet<String>,
+    /// The URL the main frame shows, without its fragment.
+    url: String,
+    /// When the requests of every frame started and ended, but those of event sources and
+    /// media, which stay open.
+    times: HashMap<String, (Instant, Option<Instant>)>,
 }
 
 impl Navigations {
@@ -352,39 +361,84 @@ impl Navigations {
     }
 }
 
-/// Follows the requests of the main frame's documents and the requests that fail.
+/// Follows the main frame's documents and URL, the times of the requests and the requests that
+/// fail.
 async fn navigation_failures(
     page: &Page,
     frame: FrameId,
     listeners: &mut Listeners,
 ) -> Result<Arc<Mutex<Navigations>>, Stop> {
     let navigations = Arc::new(Mutex::new(Navigations::default()));
+    let mut navigated = page.event_listener::<EventFrameNavigated>().await?;
+    let (sink, main) = (navigations.clone(), frame.clone());
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = navigated.next().await {
+            if event.frame.id == main {
+                sink.lock().unwrap().url = event.frame.url.clone();
+            }
+        }
+    }));
+    let mut moved = page.event_listener::<EventNavigatedWithinDocument>().await?;
+    let (sink, main) = (navigations.clone(), frame.clone());
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = moved.next().await {
+            if event.frame_id == main {
+                let url = event.url.split('#').next().unwrap_or_default();
+                sink.lock().unwrap().url = url.to_owned();
+            }
+        }
+    }));
     let mut sent = page.event_listener::<EventRequestWillBeSent>().await?;
     let sink = navigations.clone();
     listeners.0.push(tokio::spawn(async move {
         while let Some(event) = sent.next().await {
-            if event.r#type == Some(ResourceType::Document)
-                && event.frame_id.as_ref() == Some(&frame)
-            {
-                // A redirect keeps the request's id.
-                let mut sink = sink.lock().unwrap();
-                if !sink.requested(event.request_id.inner()) {
-                    sink.requests.push((event.request_id.inner().clone(), Instant::now()));
+            // A redirect keeps the request's id.
+            let mut sink = sink.lock().unwrap();
+            let id = event.request_id.inner();
+            let document = event.r#type == Some(ResourceType::Document)
+                && event.frame_id.as_ref() == Some(&frame);
+            if document {
+                if !sink.requested(id) {
+                    sink.requests.push((id.clone(), Instant::now()));
+                    if event.request.method == "GET" && event.request.url == sink.url {
+                        sink.reloads.insert(id.clone());
+                    }
                 }
+                continue;
             }
+            let open = [ResourceType::EventSource, ResourceType::Media];
+            if !event.r#type.as_ref().is_some_and(|kind| open.contains(kind)) {
+                sink.times.entry(id.clone()).or_insert((Instant::now(), None));
+            }
+        }
+    }));
+    let mut finished = page.event_listener::<EventLoadingFinished>().await?;
+    let sink = navigations.clone();
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = finished.next().await {
+            ended(&mut sink.lock().unwrap(), event.request_id.inner());
         }
     }));
     let mut failed = page.event_listener::<EventLoadingFailed>().await?;
     let sink = navigations.clone();
     listeners.0.push(tokio::spawn(async move {
         while let Some(event) = failed.next().await {
+            let mut sink = sink.lock().unwrap();
+            ended(&mut sink, event.request_id.inner());
             if event.r#type == ResourceType::Document {
                 let request = event.request_id.inner().clone();
-                sink.lock().unwrap().failed.push((request, event.error_text.clone()));
+                sink.failed.push((request, event.error_text.clone()));
             }
         }
     }));
     Ok(navigations)
+}
+
+/// Notes that request `id` ended now.
+fn ended(navigations: &mut Navigations, id: &str) {
+    if let Some((_, end)) = navigations.times.get_mut(id) {
+        *end = Some(Instant::now());
+    }
 }
 
 /// Opens `load.url` in `tab`, waits until it is ready and runs `work` on it. A document other
@@ -484,6 +538,9 @@ pub async fn open<T>(
     Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
 }
 
+/// How long after a request ends a navigation still follows from it.
+const AFTER_REQUEST: Duration = Duration::from_millis(200);
+
 /// The main frame's documents while a visit's work runs, so that a step that navigates can wait
 /// for the next document as `open` waits for the first.
 pub struct Watch {
@@ -523,6 +580,30 @@ impl Watch {
         *self.document.lock().unwrap() = (Some(document), requests);
         self.ready(page, deadline, "the new page").await?;
         Ok(true)
+    }
+
+    /// Whether the pending navigation loads the URL shown again with a GET, as a reload does,
+    /// or brought a new document with no request.
+    pub fn reloading(&self) -> bool {
+        let seen = self.document.lock().unwrap().1;
+        let navigations = self.navigations.lock().unwrap();
+        match navigations.requests.get(seen) {
+            Some((id, _)) => navigations.reloads.contains(id),
+            None => true,
+        }
+    }
+
+    /// Whether a request that started from `from` until `until` was in flight at `at`, or had
+    /// ended less than `AFTER_REQUEST` before: a script that moves on once its API answers
+    /// navigates then.
+    pub fn busy(&self, from: Instant, until: Option<Instant>, at: Instant) -> bool {
+        let navigations = self.navigations.lock().unwrap();
+        navigations.times.values().any(|(start, end)| {
+            *start >= from
+                && until.is_none_or(|until| *start < until)
+                && *start <= at
+                && end.is_none_or(|end| end + AFTER_REQUEST >= at)
+        })
     }
 
     async fn ready(&self, page: &Page, deadline: Instant, name: &str) -> Result<(), Stop> {
@@ -661,17 +742,22 @@ async fn ready(
     Ok(())
 }
 
-/// Waits until an element that matches `selector` is visible, as Playwright's `visible` state:
-/// a box that is not empty and no `visibility: hidden`.
+/// `shown(node)`: whether an element is visible, as Playwright's `visible` state: a box that is
+/// not empty and no `visibility: hidden`.
+pub const SHOWN: &str = "  const shown = (node) => {
+    const box = node.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+  };";
+
+/// Waits until an element that matches `selector` is visible, as `SHOWN` says.
 pub async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Result<(), Stop> {
+    let quoted = serde_json::to_string(selector).unwrap_or_default();
     let script = format!(
         "(() => {{
-  const element = document.querySelector({});
-  if (!element) return false;
-  const box = element.getBoundingClientRect();
-  return getComputedStyle(element).visibility !== 'hidden' && box.width > 0 && box.height > 0;
-}})()",
-        serde_json::to_string(selector).unwrap_or_default()
+{SHOWN}
+  const element = document.querySelector({quoted});
+  return !!element && shown(element);
+}})()"
     );
     while !evaluate::<bool>(page, script.clone()).await? {
         if Instant::now() >= deadline {

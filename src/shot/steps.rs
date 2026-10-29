@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::{HIDE_CARET, Plan, screenshot, write_capture};
 use crate::browser::{Browser, View};
 use crate::output::{FileResult, file_line, print_json, short, usage};
-use crate::page::{self, Load, Stop, Watch, evaluate};
+use crate::page::{self, Load, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -129,6 +129,37 @@ impl Action {
                 | Action::Navigate(_)
         )
     }
+
+    /// The selectors the step names.
+    fn selectors(&self) -> Vec<&str> {
+        fn css(target: &Target) -> Option<&str> {
+            match target {
+                Target::Css(css) => Some(css),
+                Target::Text(_) => None,
+            }
+        }
+        match self {
+            Action::Visible(css) => vec![css],
+            Action::Click(target)
+            | Action::Hover(target)
+            | Action::Fill(target, _)
+            | Action::Dispatch(_, target)
+            | Action::Select(target, _)
+            | Action::Tick(target, _)
+            | Action::ScrollTo(target) => css(target).into_iter().collect(),
+            Action::Press(_, on) => on.iter().filter_map(css).collect(),
+            Action::Check(
+                Check::Visible(css)
+                | Check::Hidden(css)
+                | Check::Count(css, _)
+                | Check::Focus(css)
+                | Check::Attr(css, ..)
+                | Check::Value(css, _),
+            ) => vec![css],
+            Action::Check(Check::Text(_, within)) => within.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// A check: it waits until its condition holds, then prints OK or FAIL with what kit saw.
@@ -167,6 +198,8 @@ pub struct Steps {
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
+    /// The selectors of the steps, after the file and step that name them.
+    selectors: Vec<(String, String)>,
 }
 
 /// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
@@ -182,11 +215,15 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
     let mut stages = vec![first];
     // Names in lower case, since the Mac's file system ignores case, and their steps.
     let mut names: Vec<(String, usize)> = Vec::new();
+    let mut selectors = Vec::new();
     for (index, fields) in file.steps.into_iter().enumerate() {
         let number = index + 1;
         let fail = |message: String| usage(format!("{file_name}: step {number}: {message}"));
         let timeout = fields.timeout.map(Duration::from_millis);
         let (key, value, action) = parse(fields).map_err(fail)?;
+        for css in action.selectors() {
+            selectors.push((format!("{file_name}: step {number}"), css.to_owned()));
+        }
         let shown = format!("{key}{value}");
         let label = format!("step {number} ({shown})");
         let step =
@@ -254,7 +291,7 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
     if stages.len() > 1 && stages[0].steps.is_empty() {
         stages.remove(0);
     }
-    Ok(Steps { on_open: file.on_open, stages, shoots: !names.is_empty() })
+    Ok(Steps { on_open: file.on_open, stages, shoots: !names.is_empty(), selectors })
 }
 
 /// A URL glob as a regular expression for the page: `**/` is any number of path segments,
@@ -560,6 +597,11 @@ struct Run<'a> {
     /// `-WIDTH` with several widths and `-light` or `-dark` with several schemes.
     suffix: String,
     out: &'a RefCell<Vec<Entry>>,
+    /// The captures written and where their lines start in `out`: with `--look` a capture's
+    /// strips take its place there.
+    captures: RefCell<Vec<(usize, PathBuf)>>,
+    /// When the step that runs began to change the page, once it did.
+    acted: Cell<Option<Instant>>,
 }
 
 /// Runs the steps once per view and lists the captures, checks and values. A failed step stops
@@ -575,6 +617,9 @@ pub async fn run(
     // Without a file name in --out every path is in the output directory.
     let dir = plan.paths.first().and_then(|path| path.parent()).unwrap_or(Path::new("."));
     let out = RefCell::new(Vec::new());
+    if let Err(error) = check_selectors(browser, plan, steps).await {
+        return (Vec::new(), Some(error));
+    }
     let mut failures = Vec::new();
     for &view in &plan.views {
         let mut suffix = String::new();
@@ -586,7 +631,9 @@ pub async fn run(
         }
         let name = format!("{}px{}", view.width, if view.dark { " dark" } else { "" });
         let view = Cell::new(view);
-        let run = Run { plan, steps, view, name: name.clone(), dir, suffix, out: &out };
+        let captures = RefCell::new(Vec::new());
+        let (out, acted) = (&out, Cell::new(None));
+        let run = Run { plan, steps, view, name: name.clone(), dir, suffix, out, captures, acted };
         let errors = run_view(browser, &run).await;
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
@@ -596,6 +643,35 @@ pub async fn run(
         count => Some(anyhow!("{count} failures:\n{}", failures.join("\n"))),
     };
     (out.into_inner(), failure)
+}
+
+/// Exits with 2 for a selector the browser cannot parse, before any step runs.
+async fn check_selectors(browser: &Browser, plan: &Plan, steps: &Steps) -> Result<()> {
+    if steps.selectors.is_empty() {
+        return Ok(());
+    }
+    let list = serde_json::to_string(&steps.selectors)?;
+    let script = format!(
+        "(() => {{
+  for (const [step, css] of {list}) {{
+    try {{
+      document.querySelector(css);
+    }} catch {{
+      return `${{step}}: ${{css}}: not a valid CSS selector`;
+    }}
+  }}
+  return '';
+}})()"
+    );
+    let tab = browser.page(plan.views[0], &plan.load.setup).await?;
+    let invalid = evaluate::<String>(&tab.page, script).await;
+    tab.close(browser).await;
+    match invalid {
+        Ok(invalid) if invalid.is_empty() => Ok(()),
+        Ok(invalid) => Err(usage(invalid)),
+        Err(Stop::Failed(error) | Stop::Reloaded(Some(error))) => Err(error),
+        Err(Stop::Reloaded(None)) => Err(anyhow!("checking the selectors: the page went away")),
+    }
 }
 
 /// Runs every stage in one tab and returns the failed steps, followed by the reload or other
@@ -612,7 +688,7 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
     let view = run.view.get();
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         run.view.set(view);
-        forget(run.out, start);
+        run.forget(start);
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
         for stage in &run.steps.stages {
@@ -635,12 +711,8 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
                 }
                 // The stage's captures after the change show another document.
                 Err(Stop::Reloaded(cause)) => {
-                    forget(run.out, first);
-                    let cause = cause.unwrap_or_else(|| {
-                        anyhow!(
-                            "the page navigated with no step acting, as a dev server reload does"
-                        )
-                    });
+                    run.forget(first);
+                    let cause = cause.unwrap_or_else(|| anyhow!(RELOADED));
                     return Err(Stop::Reloaded(Some(cause.context(stage.label.clone()))));
                 }
             }
@@ -659,17 +731,47 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Vec<anyhow::Error> {
     failures
 }
 
-/// Drops the lines from `from` on and deletes the files of their captures, which show a
-/// document that a reload replaced.
-fn forget(out: &RefCell<Vec<Entry>>, from: usize) {
-    for entry in out.borrow_mut().drain(from..) {
-        if let Entry::File(file) = entry {
-            let _ = std::fs::remove_file(&file.path);
-        }
+/// The step that last acted on the page, and when it began and ended.
+struct Acted<'a> {
+    start: Instant,
+    end: Instant,
+    step: &'a Step,
+}
+
+impl Acted<'_> {
+    /// Whether the pending navigation is this step's: it started while the step acted or at
+    /// once after, while requests sent since the step began, up to `until`, were in flight or
+    /// had just ended, or in the 5 seconds after the step and to another page than a reload.
+    fn owns(&self, watch: &Watch, until: Option<Instant>) -> bool {
+        let Some(started) = watch.pending() else { return false };
+        started >= self.start
+            && (started <= self.end + Duration::from_millis(100)
+                || watch.busy(self.start, until, started)
+                || (!watch.reloading() && started <= self.end + Duration::from_secs(5)))
     }
 }
 
+/// Why a view started over when the page navigated on its own.
+const RELOADED: &str = "the page navigated with no step acting, as a dev server reload does";
+
 impl Run<'_> {
+    /// Drops the lines from `from` on and deletes the files of their captures, which show a
+    /// document that a reload replaced.
+    fn forget(&self, from: usize) {
+        for entry in self.out.borrow_mut().drain(from..) {
+            if let Entry::File(file) = entry {
+                let _ = std::fs::remove_file(&file.path);
+            }
+        }
+        self.captures.borrow_mut().retain(|(at, path)| {
+            let keep = *at < from;
+            if !keep {
+                let _ = std::fs::remove_file(path);
+            }
+            keep
+        });
+    }
+
     /// Adds a line of the view, for a step or of the whole view.
     fn line(&self, result: &'static str, step: Option<&Step>, text: String) {
         let action = step.map(|step| step.shown.clone());
@@ -689,34 +791,32 @@ impl Run<'_> {
         if let Err(error) = self.on_open(page, &stage.label).await? {
             return Ok(Err(error));
         }
-        let mut acted: Option<Acted> = None;
+        let mut last: Option<Acted> = None;
         for step in &stage.steps {
-            if let Err(error) = self.follow(page, watch, acted.as_ref()).await? {
+            let owner = last.as_ref().filter(|last| last.owns(watch, None)).map(|last| last.step);
+            if let Err(error) = self.follow(page, watch, owner).await? {
                 return Ok(Err(error));
             }
             let start = Instant::now();
             let mut result = self.act(page, watch, step).await;
             if let Err(Stop::Reloaded(None)) = result {
-                // The step's document went away: a navigation of this step, when it started
-                // while the step acted, or of the last one that acted. A step that the last
-                // one's navigation cut short runs again on the new page; a script or a history
-                // move that navigated itself does not.
-                let now = Acted { start, end: Instant::now(), step };
-                // The new document's events may come after the error.
+                // The step's document went away. The new document's events may come after the
+                // error.
                 let until = Instant::now() + Duration::from_secs(1);
                 while watch.pending().is_none() && Instant::now() < until {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                let own = step.action.acts() && watch.pending().is_some_and(|at| at >= start);
-                let owner = if own { Some(&now) } else { acted.as_ref() };
+                // The navigation is the step's once it acted, unless it follows the requests of
+                // the step that acted before it; that one's navigation runs the step again.
+                let Some(started) = watch.pending() else { return Err(Stop::Reloaded(None)) };
+                let before = last.as_ref().filter(|last| last.owns(watch, Some(start)));
+                let own = before.is_none_or(|last| !watch.busy(last.start, Some(start), started))
+                    && self.acted.get().is_some_and(|acted| started >= acted);
+                let owner = if own { Some(step) } else { before.map(|last| last.step) };
                 result = match self.follow(page, watch, owner).await? {
                     Err(error) => return Ok(Err(error)),
                     Ok(false) => Err(Stop::Reloaded(None)),
-                    Ok(true)
-                        if own && matches!(step.action, Action::Js(_) | Action::Navigate(_)) =>
-                    {
-                        Ok(())
-                    }
+                    Ok(true) if own => Ok(()),
                     Ok(true) => self.act(page, watch, step).await,
                 };
             }
@@ -727,7 +827,7 @@ impl Run<'_> {
             if !step.action.acts() {
                 continue;
             }
-            acted = Some(Acted { start, end: Instant::now(), step });
+            last = Some(Acted { start, end: Instant::now(), step });
             // A link or a form starts its navigation at once, so the next step waits for its page.
             let until = Instant::now() + Duration::from_millis(50);
             while watch.pending().is_none() && Instant::now() < until {
@@ -735,7 +835,7 @@ impl Run<'_> {
             }
             // A move within the document brings no page to wait for, and on-open runs now.
             if matches!(step.action, Action::Navigate(_)) {
-                let result = match self.follow(page, watch, acted.as_ref()).await? {
+                let result = match self.follow(page, watch, Some(step)).await? {
                     Ok(false) => self.on_open(page, &step.label).await?,
                     result => result.map(drop),
                 };
@@ -744,7 +844,8 @@ impl Run<'_> {
                 }
             }
         }
-        if let Err(error) = self.follow(page, watch, acted.as_ref()).await? {
+        let owner = last.as_ref().filter(|last| last.owns(watch, None)).map(|last| last.step);
+        if let Err(error) = self.follow(page, watch, owner).await? {
             return Ok(Err(error));
         }
         Ok(Ok(()))
@@ -759,29 +860,37 @@ impl Run<'_> {
         }
     }
 
-    /// Follows a navigation that started since the last step. One that started while a step
-    /// acted, or in the 5 seconds after, is the step's: kit waits until its page is ready as
-    /// after an open and runs `on-open`. Any other is a reload. Returns whether a page came.
+    /// Follows a navigation that started since the last step: the navigation of `owner`, the
+    /// step that acted, or else a reload. kit waits until its page is ready as after an open and
+    /// runs `on-open`. Returns whether a page came.
     async fn follow(
         &self,
         page: &Page,
         watch: &Watch,
-        acted: Option<&Acted<'_>>,
+        owner: Option<&Step>,
     ) -> Result<Result<bool>, Stop> {
-        let Some(started) = watch.pending() else { return Ok(Ok(false)) };
-        let owner = acted
-            .filter(|acted| started >= acted.start && started <= acted.end + NAVIGATION_WINDOW);
-        let Some(acted) = owner else { return Err(Stop::Reloaded(None)) };
+        if watch.pending().is_none() {
+            return Ok(Ok(false));
+        }
+        let Some(step) = owner else { return Err(Stop::Reloaded(None)) };
         match watch.follow(page, Instant::now() + self.plan.load.timeout).await {
             Ok(true) => {}
             Ok(false) => return Ok(Ok(false)),
-            Err(Stop::Failed(error)) => return Ok(Err(error.context(acted.step.label.clone()))),
+            Err(Stop::Failed(error)) => return Ok(Err(error.context(step.label.clone()))),
             Err(stop) => return Err(stop),
         }
-        Ok(self.on_open(page, &acted.step.label).await?.map(|()| true))
+        Ok(self.on_open(page, &step.label).await?.map(|()| true))
     }
 
+    /// Runs the step. `acted` says when it began to change the page, once it did.
     async fn act(&self, page: &Page, watch: &Watch, step: &Step) -> Result<(), Stop> {
+        let now = || self.acted.set(Some(Instant::now()));
+        self.acted.set(None);
+        // A select or a dispatch acts in the script that finds its element.
+        let inline = matches!(step.action, Action::Select(..) | Action::Dispatch(..));
+        if inline || matches!(step.action, Action::Js(_) | Action::Navigate(_)) {
+            now();
+        }
         let default = if matches!(step.action, Action::Check(_)) {
             CHECK_TIMEOUT
         } else {
@@ -798,17 +907,20 @@ impl Run<'_> {
                 }
             }
             Action::Click(target) => {
-                let [x, y]: [f64; 2] = find(page, target, CLICK, deadline).await?;
+                let [x, y]: [f64; 2] = find(page, Some(watch), target, CLICK, deadline).await?;
+                now();
                 page.click(Point::new(x, y)).await?;
             }
             Action::Hover(target) => {
-                let [x, y]: [f64; 2] = find(page, target, CLICK, deadline).await?;
+                let [x, y]: [f64; 2] = find(page, Some(watch), target, CLICK, deadline).await?;
+                now();
                 page.move_mouse(Point::new(x, y)).await?;
             }
             Action::Fill(target, text) => {
                 let empty = if text.is_empty() { "document.execCommand('delete');" } else { "" };
-                let _: bool =
-                    find(page, target, &format!("{SELECT}{empty} return true;"), deadline).await?;
+                let script = format!("{SELECT}{empty} return true;");
+                let _: bool = find(page, Some(watch), target, &script, deadline).await?;
+                now();
                 if !text.is_empty() {
                     page.execute(InsertTextParams::new(text.clone())).await?;
                 }
@@ -816,8 +928,9 @@ impl Run<'_> {
             Action::Press(key, on) => {
                 if let Some(target) = on {
                     let script = "if (!shown(element)) return null; element.focus(); return true;";
-                    let _: bool = find(page, target, script, deadline).await?;
+                    let _: bool = find(page, Some(watch), target, script, deadline).await?;
                 }
+                now();
                 press(page, key).await?;
             }
             Action::Dispatch(event, target) => {
@@ -825,17 +938,19 @@ impl Run<'_> {
                 let script = format!(
                     "element.dispatchEvent(new Event({event}, {{ bubbles: true, cancelable: true }})); return true;"
                 );
-                let _: bool = find(page, target, &script, deadline).await?;
+                let _: bool = find(page, Some(watch), target, &script, deadline).await?;
             }
             Action::Select(target, option) => {
                 let option = serde_json::to_string(option).unwrap_or_default();
                 let script = format!("const option = {option};\n{SELECT_OPTION}");
-                let error: String = find(page, target, &script, deadline).await?;
+                let error: String = find(page, Some(watch), target, &script, deadline).await?;
                 if !error.is_empty() {
                     return Err(Stop::Failed(anyhow!(error)));
                 }
             }
-            Action::Tick(target, checked) => tick(page, target, *checked, deadline).await?,
+            Action::Tick(target, checked) => {
+                tick(page, watch, target, *checked, deadline, now).await?
+            }
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
                 let view = View { width: *width, height: *height, ..self.view.get() };
@@ -849,7 +964,7 @@ impl Run<'_> {
                 let script = "if (!shown(element)) return null;\n  \
                               element.scrollIntoView({ block: 'center', behavior: 'instant' });\n  \
                               return true;";
-                let _: bool = find(page, target, script, deadline).await?;
+                let _: bool = find(page, Some(watch), target, script, deadline).await?;
             }
             Action::Shot(name) => self.shot(page, name).await?,
             Action::Check(check) => {
@@ -896,22 +1011,12 @@ impl Run<'_> {
         let extension = self.plan.format.extension();
         let path = self.dir.join(format!("{name}{}.{extension}", self.suffix));
         let mut written = Vec::new();
+        self.captures.borrow_mut().push((self.out.borrow().len(), path.clone()));
         let result = write_capture(&shots[0], warnings, self.plan, &path, &mut written);
         self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
         result.map_err(Stop::Failed)
     }
 }
-
-/// The step that last acted on the page, and when it began and ended.
-struct Acted<'a> {
-    start: Instant,
-    end: Instant,
-    step: &'a Step,
-}
-
-/// How long after a step acted a navigation that starts is still the step's: a form that
-/// waits for its API before it moves on navigates later than the click.
-const NAVIGATION_WINDOW: Duration = Duration::from_secs(5);
 
 /// A key such as `Enter`, or a combo such as `Control+A` or `Shift+Tab`: the modifiers'
 /// names with their bits, and the key.
@@ -1006,18 +1111,47 @@ struct Checkable {
 }
 
 /// Checks or unchecks a checkbox or radio, with a click only when its state differs, and fails
-/// when the click did not change it.
-async fn tick(page: &Page, target: &Target, checked: bool, deadline: Instant) -> Result<(), Stop> {
+/// when the click did not change it. A click that navigates, as a checkbox whose change submits
+/// its form does, is done.
+async fn tick(
+    page: &Page,
+    watch: &Watch,
+    target: &Target,
+    checked: bool,
+    deadline: Instant,
+    acting: impl Fn(),
+) -> Result<(), Stop> {
     let script = CHECKABLE.replace("WANT", &checked.to_string());
-    let seen: Checkable = find(page, target, &script, deadline).await?;
+    let seen: Checkable = find(page, Some(watch), target, &script, deadline).await?;
     if let Some(error) = seen.error {
         return Err(Stop::Failed(anyhow!(error)));
     }
     let Some([x, y]) = seen.point else { return Ok(()) };
+    acting();
     page.click(Point::new(x, y)).await?;
-    let after: Checkable = find(page, target, &CHECKABLE.replace("WANT", "null"), deadline).await?;
-    if after.checked != checked {
-        let state = if after.checked { "checked" } else { "unchecked" };
+    // The control CHECKABLE kept, which a new document does not have.
+    let script = "(() => {
+  const control = window.kitTicked;
+  if (!control) return null;
+  delete window.kitTicked;
+  if (!control.isConnected) return 'replaced';
+  return control instanceof HTMLInputElement ? control.checked : control.getAttribute('aria-checked') === 'true';
+})()";
+    let after = match evaluate(page, script.into()).await {
+        Ok(serde_json::Value::Bool(after)) => after,
+        Ok(serde_json::Value::Null) | Err(Stop::Reloaded(None)) => return Ok(()),
+        Ok(_) => {
+            let script = CHECKABLE.replace("WANT", "null");
+            match find::<Checkable>(page, None, target, &script, deadline).await {
+                Ok(after) => after.checked,
+                Err(Stop::Reloaded(None)) => return Ok(()),
+                Err(stop) => return Err(stop),
+            }
+        }
+        Err(stop) => return Err(stop),
+    };
+    if after != checked {
+        let state = if after { "checked" } else { "unchecked" };
         return Err(Stop::Failed(anyhow!("the click left it {state}")));
     }
     Ok(())
@@ -1057,9 +1191,11 @@ async fn navigate(page: &Page, watch: &Watch, offset: i64, deadline: Instant) ->
 }
 
 /// Runs `action` on the target's element, retrying every 100 ms until it returns a value or
-/// the deadline passes.
+/// the deadline passes. With `watch` it stops once a navigation starts, so the step does not
+/// act on the next page.
 async fn find<T: DeserializeOwned>(
     page: &Page,
+    watch: Option<&Watch>,
     target: &Target,
     action: &str,
     deadline: Instant,
@@ -1071,20 +1207,21 @@ async fn find<T: DeserializeOwned>(
     // Whether the element exists, and the action's value: null while the element is hidden, or
     // while `why` says what else it waits for.
     let script = format!(
-        "(() => {{\n  const target = {json};\n{FIND}\n  if (!element) return [false, null, null];\n  \
+        "(() => {{\n  const target = {json};\n{SHOWN}\n{DESCRIBE}\n{FIND}\n  if (!element) return [false, null, null];\n  \
          let why = null;\n{POINT}\n  const value = (() => {{\n  {action}\n}})();\n  return [true, value, why];\n}})()"
     );
-    let mut waits = None;
     loop {
+        if watch.is_some_and(|watch| watch.pending().is_some()) {
+            return Err(Stop::Reloaded(None));
+        }
         let (exists, value, why) =
             evaluate::<(bool, Option<T>, Option<String>)>(page, script.clone()).await?;
-        waits = why.or(waits);
         if let Some(value) = value {
             return Ok(value);
         }
         if Instant::now() >= deadline {
             let error = if exists {
-                let why = waits.unwrap_or_else(|| "stayed hidden".into());
+                let why = why.unwrap_or_else(|| "stayed hidden".into());
                 anyhow!("{shown} is there but {why}")
             } else {
                 anyhow!("no element with {shown} showed up")
@@ -1119,7 +1256,7 @@ async fn expect(page: &Page, check: &Check, deadline: Instant) -> Result<(bool, 
             serde_json::json!({ "kind": "value", "css": css, "value": value })
         }
     };
-    let script = format!("(() => {{\n  const check = {json};\n{CHECK}\n}})()");
+    let script = format!("(() => {{\n  const check = {json};\n{SHOWN}\n{DESCRIBE}\n{CHECK}\n}})()");
     loop {
         let (holds, seen) = evaluate::<(bool, String)>(page, script.clone()).await?;
         if holds || Instant::now() >= deadline {
@@ -1131,18 +1268,13 @@ async fn expect(page: &Page, check: &Check, deadline: Instant) -> Result<(bool, 
 
 /// The body of a check: `[holds, what kit saw]`. Selectors reach into open shadow roots, as
 /// Playwright's do, and visible is what `wait` waits for.
-const CHECK: &str = r#"  const shown = (node) => {
-    const box = node.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility !== 'hidden';
-  };
-  const all = (css, root = document) => {
+const CHECK: &str = r#"  const all = (css, root = document) => {
     const found = [...root.querySelectorAll(css)];
     for (const node of root.querySelectorAll('*')) {
       if (node.shadowRoot) found.push(...all(css, node.shadowRoot));
     }
     return found;
   };
-  const flat = (text) => (text || '').replace(/\s+/g, ' ').trim();
   // innerText gives a hidden element's whole text and leaves out shadow roots, so a hidden
   // element has none and the visible text of open shadow roots follows the element's own.
   const rendered = (node) =>
@@ -1158,16 +1290,6 @@ const CHECK: &str = r#"  const shown = (node) => {
       parts.push(shadowText(node.shadowRoot));
     }
     return parts.join(' ');
-  };
-  const cut = (text, length) => (text.length > length ? text.slice(0, length) + '…' : text);
-  const describe = (node) => {
-    const classes = [...node.classList].slice(0, 2).map((name) => '.' + name).join('');
-    const text = cut(flat(node.innerText ?? node.textContent), 40);
-    const root = node.getRootNode();
-    const host = root instanceof ShadowRoot ? ` in the shadow root of ${describe(root.host)}` : '';
-    const frame = node.ownerDocument !== document ? ' in a frame' : '';
-    const id = node.id ? '#' + node.id : '';
-    return `${node.tagName.toLowerCase()}${id}${classes}${text ? ` "${text}"` : ''}${host}${frame}`;
   };
   const matches = (count) => (count === 1 ? '1 match' : `${count} matches`);
   switch (check.kind) {
@@ -1222,7 +1344,8 @@ const CHECK: &str = r#"  const shown = (node) => {
       if (!element) return [false, 'no match'];
       if (check.kind === 'value') {
         if (!('value' in element)) return [false, `${describe(element)} has no value`];
-        return [element.value === check.value, `value "${cut(element.value, 120)}"`];
+        const value = String(element.value);
+        return [value === check.value, `value "${cut(value, 120)}"`];
       }
       if (!element.hasAttribute(check.name)) return [false, `no ${check.name} on ${describe(element)}`];
       const value = element.getAttribute(check.name);
@@ -1231,13 +1354,23 @@ const CHECK: &str = r#"  const shown = (node) => {
     }
   }"#;
 
+/// `flat`, `cut` and `describe(node)`: an element in messages, `button.inner "Save" in the
+/// shadow root of x-form`.
+const DESCRIBE: &str = r#"  const flat = (text) => (text || '').replace(/\s+/g, ' ').trim();
+  const cut = (text, length) => (text.length > length ? text.slice(0, length) + '…' : text);
+  const describe = (node) => {
+    const classes = [...node.classList].slice(0, 2).map((name) => '.' + name).join('');
+    const text = cut(flat(node.innerText ?? node.textContent), 40);
+    const root = node.getRootNode();
+    const host = root instanceof ShadowRoot ? ` in the shadow root of ${describe(root.host)}` : '';
+    const frame = node.ownerDocument !== document ? ' in a frame' : '';
+    const id = node.id ? '#' + node.id : '';
+    return `${node.tagName.toLowerCase()}${id}${classes}${text ? ` "${text}"` : ''}${host}${frame}`;
+  };"#;
+
 /// Finds `element` for `target`: the first match of a selector, or the innermost visible
 /// element whose text contains the string, ignoring case and runs of spaces.
-const FIND: &str = "  const shown = (node) => {
-    const box = node.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility !== 'hidden';
-  };
-  let element = null;
+const FIND: &str = "  let element = null;
   if (target.css) {
     element = document.querySelector(target.css);
   } else {
@@ -1272,9 +1405,7 @@ const POINT: &str = "  const point = () => {
       return null;
     }
     if (!element.contains(hit)) {
-      const classes = [...hit.classList].slice(0, 2).map((name) => '.' + name).join('');
-      const text = (hit.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
-      why = `stayed covered by ${hit.tagName.toLowerCase()}${classes}${text ? ` \"${text}\"` : ''}`;
+      why = `stayed covered by ${describe(hit)}`;
       return null;
     }
     return [left * view.scale, top * view.scale];
@@ -1329,6 +1460,7 @@ const CHECKABLE: &str = "const want = WANT;
     return null;
   }
   const at = point();
+  if (at) window.kitTicked = control;
   return at && { checked, point: at };";
 
 /// Focuses a visible field and selects its text, which the typed text then replaces.

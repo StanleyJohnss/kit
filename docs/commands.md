@@ -401,7 +401,8 @@ The actions:
   the text, with input and change events, once the select is enabled and holds the option
   enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an
   element with its role and `aria-checked`, or the label of such an input) only when its state
-  differs and once it is enabled, and fail when the click did not change it.
+  differs and once it is enabled, and fail when the click did not change it; a click that
+  navigates, as on a checkbox whose change submits its form, is done.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
@@ -424,7 +425,9 @@ step 4: one action per step, not click and shot`, or for a key TOML does not kno
 do a key or combo `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
 `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`, `viewport` or
 `scroll = "top"`/`"bottom"`, two captures that write one
-file, an `--out` file name and a target that is not a URL. A file with no `shot` step writes
+file, an `--out` file name and a target that is not a URL. A selector the browser cannot parse exits
+with 2 once the browser has started, before any step runs: `menu.toml: step 3: div!: not a
+valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
@@ -434,15 +437,21 @@ text "Остановить шаг" showed up`, or `... is there but stayed hidde
 exists; a failed `on-open` names the open it followed, `393px, on-open after step 5 (open
 "/chat")`.
 
-A navigation that starts while a step acts on the page (`js`, a click, `hover`, `fill`,
-`press`, `dispatch`, `select`, `check`, `uncheck`, `reload`, `back`, `forward`) or in the
-5 seconds after it is the step's: a link, a form that submits, or a script that moves on after
-its API answers. kit waits until the new page is ready as after `open`, runs `on-open` and goes
-on with the next step; a later step that the navigation cut short runs again on the new page.
-A navigation that brings no page, such as a `mailto:` link, changes nothing. Any other new
-document is the dev server reloading the page: it starts the view over in a fresh tab, up to
-three times, and deletes the captures of the attempt it cut short; when the last attempt
-reloads too, the line of the reload follows the stages that failed before it.
+A navigation is a step's when it starts while the step acts on the page (`js`, a click,
+`hover`, `fill`, `press`, `dispatch`, `select`, `check`, `uncheck`, `reload`, `back`,
+`forward`), while requests sent since the step began are in flight or up to 200 ms after they
+end (a form whose script moves on once its API answers), or in the 5 seconds after the step to
+another page than the one shown. kit waits until the new page is ready as after `open`, runs
+`on-open` and goes on with the next step. A later step that the navigation cut short runs again
+on the new page; a step that acts and is cut short by a navigation no earlier step's requests
+explain caused it and does not run again. kit waits 50 ms after a step for its navigation to
+start, so the steps that run before a later navigation starts see the page it replaces, as a
+loading state does: before a `shot` of the new page, wait for it with `wait = "CSS"` or
+`expect-url`. A navigation that brings no page, such as a `mailto:` link, changes nothing. Any
+other new document, such as a reload of the same URL that no step explains, is the dev server
+reloading the page: it starts the view over in a fresh tab, up to three times, and deletes the
+captures of the attempt it cut short; when the last attempt reloads too, the line of the reload
+follows the stages that failed before it.
 
 In the example appdock's invite form moves to the code page once its API answers:
 
@@ -488,7 +497,8 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
   the focused element, or says nothing is focused.
 - `expect-attr = "CSS"` with `attr = "NAME"` and `value = "..."`: the first match's attribute
   equals the value; without `value` the attribute exists. `expect-value = "CSS"` with
-  `value = "..."`: the current value of the first match, a form control.
+  `value = "..."`: the current value of the first match, a form control, or as text a number
+  such as an `li`'s.
 
 The example checks vaultly's header menu, which appdock's scratch `interact.mjs` checked by
 printing `isVisible()`, `aria-expanded` and `document.activeElement`:
