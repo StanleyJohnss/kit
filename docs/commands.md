@@ -794,14 +794,17 @@ Gitea goes only through `tea api --login selfhost --repo OWNER/REPO`, with the s
 `git remote get-url origin` (`ssh://`, `git@host:` and `https://` forms); recipes and verified
 endpoints are in `~/.codex/docs/gitea.md`. tea keeps the token, and kit never reads or prints
 it. Without tea kit exits 3, outside git or without an origin 2. tea exits 0 on HTTP errors,
-so kit reads the status line of `tea api -i` and fails with the status and Gitea's message.
+so kit reads the status line of `tea api -i` and fails with the status and Gitea's message;
+when tea itself fails, kit prints what tea wrote. A tea call that has not finished after 60
+seconds (a proxy stall) is killed with its process group and fails the command.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
 is no CI, so the evidence of checks goes into the PR body.
 
 **`kit pr open --body-file F [--base main] [--title T]`** opens the current branch's PR:
 
 - fetches the base and takes the title from the subject of the branch's first commit after
-  `origin/BASE`; a branch with no such commit, a detached HEAD and the base itself exit 2;
+  `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
+  repository's default branch, whatever `--base` names, exit 2;
 - pushes the branch with `git push -u origin BRANCH`;
 - looks through every page of open PRs for one from this repository with the same head and
   base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
@@ -817,11 +820,12 @@ Agents assembled this by hand 262 times, 32 of them through JSON.
 sends its `content_version`, so a concurrent edit fails instead of being overwritten (only 65
 of 157 edits by hand passed it). `--replace` refuses with exit 2 an `OLD` that is empty, not
 in the body, or in it more than once, and a second `--replace`. `OLD` and `NEW` may start with
-`-`, as a checklist item does (`--replace '- [ ] tests' '- [x] tests'`). `--base` combines with
-either of the other two.
+`-`, as a checklist item does (`--replace '- [ ] tests' '- [x] tests'`), so an `OLD` or `NEW`
+that is one of the command's options (`--base`, `--body-file`, `--replace`, `--json`, also as
+`--base=B`) exits 2: it means NEW was left out. `--base` combines with either of the other two.
 
 **`kit pr show N`** prints one line: the state (`open mergeable`, `open not mergeable`,
-`merged SHA`, `closed`), the head branch and SHA, the base branch and SHA, the URL. With
+`merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the head branch and SHA, the base branch and SHA, the URL. With
 `--json` it prints those fields with Gitea's names.
 
 **`kit pr merge N --head FULLSHA [--update] [--wait] [--timeout 120]`**
@@ -917,12 +921,15 @@ the issue endpoints too, and kit would otherwise close or rewrite the PR.
 - `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
   `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
   `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
-  update` does. `--tick` checks the one `- [ ]` line (at any indent) that contains `TEXT`; it
-  exits 2 when no unticked line or several contain it, and says so when the matching item is
-  already ticked.
+  update` does, and one that is an option of the command (`--tick`), which means NEW was left
+  out. `--tick` checks the one unticked task list line that contains `TEXT`, marker included: a
+  `[ ]` after a `-`, `*` or `+` bullet or a `1.` or `1)` number, at any indent. It exits 2 when
+  no unticked line or several contain it, and says so when the matching item is already ticked.
 - `close N [--comment F]` comments first, then closes; an issue that is not open exits 1. The
   close sends no `content_version`: it changes only the state, and Gitea would refuse it with
-  409 after an edit made since the read, with the comment already posted.
+  409 after an edit made since the read, with the comment already posted. When the close fails
+  after the comment, the error names the comment's URL: the comment stays and the issue stays
+  open.
 - `new --title T --body-file F` opens an issue.
 
 **`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new]`**
