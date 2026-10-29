@@ -25,7 +25,7 @@ mod dirs;
 mod sheet;
 mod svg;
 
-pub use sheet::{SheetArgs, draw_sheet};
+pub use sheet::{Capture, SheetArgs, capture_sheet, draw_sheet};
 pub use svg::{draw_source as draw_svg, is_svg, size as svg_size};
 
 #[derive(clap::Subcommand)]
@@ -369,7 +369,65 @@ pub fn slice_capture(
         capture.warnings.extend(stale_parts(path, 0, format));
         return Ok(());
     }
-    let image = pixels()?;
+    cut_capture(path, pixels()?, height, format, files)
+}
+
+/// The longest side of an image kit makes for an agent to look at. Claude Code's Read keeps an
+/// image whole up to 2000 px a side and Codex's image view up to 2048; kit leaves a margin.
+pub const LOOK_SIDE: u32 = 1568;
+
+/// The most 32 px patches in such an image: Codex keeps up to 2500, Claude Code up to 4784 of
+/// 28 px.
+const LOOK_PATCHES: u32 = 2400;
+
+/// The tallest image `width` px wide (at most `LOOK_SIDE`) that keeps within the budget of
+/// `LOOK_SIDE` and `LOOK_PATCHES`: 1568 for 1440, 1536 for 1568.
+pub fn look_height(width: u32) -> u32 {
+    (LOOK_PATCHES / width.div_ceil(32).max(1) * 32).min(LOOK_SIDE)
+}
+
+/// `kit shot --look`: replaces the line of the capture `kit shot` has just written and listed
+/// last in `files` with strips an agent sees whole. A capture wider than `LOOK_SIDE` is scaled
+/// down to it, then cut into strips of `look_height` rows named as `--slice` names them; the
+/// capture stays on disk and its warnings go on the first strip. A capture within the budget
+/// stays listed and gets no strips.
+pub fn look_capture(
+    path: &Path,
+    format: Format,
+    pixels: impl FnOnce() -> Result<DynamicImage>,
+    files: &mut Vec<FileResult>,
+) -> Result<()> {
+    let capture = files.last_mut().expect("the capture is listed");
+    if capture.width <= LOOK_SIDE && capture.height <= look_height(capture.width) {
+        capture.warnings.extend(stale_parts(path, 0, format));
+        return Ok(());
+    }
+    let mut image = pixels()?;
+    let (width, height) = image.dimensions();
+    if width > LOOK_SIDE {
+        let height = scale_side(f64::from(height), f64::from(LOOK_SIDE) / f64::from(width));
+        image = resize(&image, LOOK_SIDE, height, FilterType::Lanczos3);
+    }
+    let capture = files.pop().expect("the capture is listed");
+    let first = files.len();
+    let strip_height = look_height(image.width());
+    let result = cut_capture(path, image, strip_height, format, files);
+    match files.get_mut(first) {
+        Some(strip) => drop(strip.warnings.splice(0..0, capture.warnings)),
+        None => files.push(capture),
+    }
+    result
+}
+
+/// Cuts `image`, the pixels of the capture at `path`, into strips of `height` rows next to it
+/// and lists them in `files`.
+fn cut_capture(
+    path: &Path,
+    image: DynamicImage,
+    height: u32,
+    format: Format,
+    files: &mut Vec<FileResult>,
+) -> Result<()> {
     let (width, total) = image.dimensions();
     let input = Input { path: path.to_path_buf(), format, width, height: total, svg: None };
     let base = Job { input, path: path.to_path_buf(), format, rows: None, warnings: Vec::new() };
@@ -475,6 +533,12 @@ struct DiffReport {
     /// A picture an earlier run left where this one would be, when the images are identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     earlier_picture: Option<PathBuf>,
+}
+
+/// `kit img diff DIR_A DIR_B --out OUT` with the default threshold.
+pub fn diff_dirs(ctx: &Ctx, a: &Path, b: &Path, out: &Path) -> Result<()> {
+    let (a, b, out) = (a.to_owned(), b.to_owned(), Some(out.to_owned()));
+    dirs::diff(ctx, DiffArgs { a, b, threshold: 24, out })
 }
 
 fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {

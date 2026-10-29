@@ -140,6 +140,7 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
     let dir = state_dir()?.join("slots");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let deadline = deadline(timeout)?;
+    let asked = Instant::now();
     let mut waiting = false;
     // Only the holder of the turn takes slots, all it needs or none, so a waiter that needs
     // several is not overtaken by others that need one.
@@ -167,7 +168,9 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
             let busy = format!("{count} of {capacity} {kind} slots stayed busy");
             return Err(Busy(format!("{busy} for {}s", timeout.as_secs())).into());
         }
-        if !waiting {
+        // A wait under a second, such as for the turn between a run's own parallel stages, says
+        // nothing.
+        if !waiting && asked.elapsed() >= Duration::from_secs(1) {
             eprintln!("kit: waiting for {count} of {capacity} {kind} slots in {}", dir.display());
             waiting = true;
         }

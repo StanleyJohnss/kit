@@ -140,10 +140,11 @@ remove) # NAME...: never the live one.
             echo "kit: $name is live; not removed" >&2
             exit 1
         fi
-        # Out of the list first, so a delete that fails partway leaves no half release.
+        # Out of the list first, so a delete that fails partway leaves no half release. A
+        # NAME.partial alone is an upload a signal stopped.
         dir=$base/releases/$name
+        rm -rf -- "$dir.partial"
         if [ -e "$dir" ]; then
-            rm -rf -- "$dir.partial"
             mv -- "$dir" "$dir.partial"
             rm -rf -- "$dir.partial"
         fi

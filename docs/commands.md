@@ -46,8 +46,9 @@ come from the transcript study described there.
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
-  - `[site]`: `forbidden`, the words `kit site check` reports in visible text, and
-    `indexable`, whether search engines may index the live site (by default `true`);
+  - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
+    text, `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
+    whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
@@ -122,13 +123,10 @@ $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
 /tmp/main/pricing-390.png 780x1800 20 KB
 ```
 
-The scenario: shoot main into one directory, change the code, shoot the branch into another
-and compare the two directories with `kit img diff DIR_A DIR_B`. It replaces acme-dashboard's
-`capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
-`https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `--base`
-that is not such a site, a `kit.toml` without `pages`, a page that is not a path (an absolute
-URL or `//host` names a host, even the base's) and two pages that would write the
-same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
+`--base` is an `http://` or `https://` site, and `--out` is a directory; `--steps` does not go
+with `--pages`. A `--base` that is not such a site, a `kit.toml` without `pages`, a page that
+is not a path (an absolute URL or `//host` names a host, even the base's) and two pages that
+would write the same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
 fails stops the run as a failing capture does, with the page's URL in the error. A page that
 answers with an HTTP error status such as 404 does not fail: kit captures what the server
 sent, and Chromium's console error about the status is the line's warning.
@@ -143,14 +141,38 @@ stops it when the command ends, after a failure, Ctrl-C, SIGTERM or SIGHUP too; 
 with 128 + the signal. One line on stderr says which:
 
 ```
-$ git checkout main
-$ kit shot --pages --serve --out /tmp/main
+$ kit shot --pages --serve --out /tmp/pages
 kit: web http://localhost:44451/ ready after 0.2s, kit stops it after the run
-/tmp/main/index-1440.png 1440x900 12 KB
-/tmp/main/pricing-1440.png 1440x900 13 KB
-$ git checkout my-change
-$ kit shot --pages --serve --out /tmp/branch
-$ kit img diff /tmp/main /tmp/branch
+/tmp/pages/index-1440.png 1440x900 12 KB
+/tmp/pages/pricing-1440.png 1440x900 13 KB
+```
+
+`--pages --serve --compare REF` shoots the pages of this worktree and of commit REF and compares
+them, in place of acme-dashboard's `capture-app.sh` (98 runs) on two checkouts and
+`compare.mjs` (~230 runs). kit adds a detached worktree of REF under its state directory, with
+the `[task]` sparse patterns and bootstrap commands of `kit.toml` as `kit task start` does, and
+starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
+every page with the same flags into `OUT/current/` and `OUT/<REF>/` (REF as a file name:
+`main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there, and
+compares the two folders as `kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png`
+of the pages that differ in `OUT/diff/`. It prints that comparison's lines instead of the
+captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
+output directory. kit then stops the servers it started and removes the worktree (`git worktree
+remove --force`, then `git worktree prune`), also after an error, Ctrl-C, SIGTERM or SIGHUP; this
+worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in
+`worktrees/` of kit's state directory. `--compare` without `--pages` and `--serve`, outside git
+or with a REF that is not a commit exits with 2.
+
+```
+$ kit shot --pages --serve --compare main~4
+kit: web http://localhost:34205/ ready after 7.0s, kit stops it after the run
+kit: pnpm install --frozen-lockfile
+kit: web at main~4 http://localhost:42939/ ready after 7.6s, kit stops it after the run
+.../compare-main-4/diff/account-sign-in-1440-diff.png 1440x900 19 KB  261317 of 1296000 pixels (20.16%) differ by more than 24, box 0,14 1440x886; 885110 more by 24 or less
+.../compare-main-4/current/pricing-1440.png = .../compare-main-4/main-4/pricing-1440.png: identical, 1440x900
+...
+.../compare-main-4/diff/sheet.png 2232x9906 2.8 MB
+kit: 10 of 50 pairs differ, 0 files have no pair
 ```
 
 While a command uses a server it started, other starts of that server in the worktree, `kit dev
@@ -213,6 +235,31 @@ Flags, with what agents used in ~480 scratch scripts:
   keep its format. A JPEG capture to slice comes from Chromium as a PNG, and kit compresses the
   capture and each strip once. kit's JPEG keeps colour at full resolution and is about 1.4 times
   larger than Chromium's at the same quality.
+- `--sheet` and `--look` make images an agent reads whole. Claude Code's Read keeps an image
+  as it is up to 2000 px a side and 4784 patches of 28 px, Codex's image view up to 2048 px and
+  2500 patches of 32 px, and Claude Code recompresses a PNG over about 3 MB (read from Claude
+  Code 2.1.312 and Codex 0.159.2 on 2026-10-29). kit keeps within 1568 px a side and 2400
+  patches of 32 px: a 1440 wide image may be 1568 tall (2205 patches). Agents looked at 4 to 8
+  separate images per check, and at full pages shrunk until the text was unreadable.
+- `--sheet` adds one PNG after a target's captures, `<name>-sheet.png` next to them, with every
+  capture under its label: widths across, schemes down, each scaled by one factor of its CSS
+  pixels so the widths compare, the sheet within the budget. A capture taller than its cell
+  shows its top, and a second line of its label says how much in CSS pixels:
+  `top 878 of 17192 px`.
+  With `--pages` each page gets its sheet. `--sheet` does not go with `--all` or `--steps`.
+- `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
+  instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
+  then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
+  disk under the name its strips start with; one within the budget is listed itself.
+  `--look` with `--dpr` or `--slice` exits with 2.
+
+  ```
+  $ kit shot localhost:4329/pricing --width 1440,390 --scheme light,dark --full --look --sheet
+  .../pricing-1440-light-part1.png 1440x1568 133 KB
+  ...
+  .../pricing-390-dark-part6.png 390x931 43 KB
+  .../pricing-sheet.png 1567x1536 536 KB
+  ```
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
 - `--steps FILE` runs a scenario of opens, clicks, typing and checks, prints the checks and
   saves the captures it names; see "Steps" below.
@@ -489,6 +536,16 @@ Flags:
   `kit probe --serve /pricing`.
 - `--wait-for`, `--settle` and `--timeout` work as in `kit shot`. A selector the browser
   cannot parse and an unknown `--style` property exit 2.
+- `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
+  element without a full-page shot to search: the part of the element's box that its
+  scrolling and clipping containers show and 24 CSS px around it, inside the page, up to
+  800×600 CSS px at the probe's device pixel ratio, taken beyond the viewport where needed.
+  The overflow line gets the first culprit the page shows, a crop too wide for the limit keeps
+  the edge of the viewport or of the clipping container in view, and a box wholly outside the
+  page or hidden by its containers, as an item scrolled out of view in a list, gets none.
+  Files go to `probe/PAGE-WIDTH-N.png` in the output
+  directory, or to `--out DIR`, and each path ends its line:
+  `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`.
 
 Each finding is a line that starts with its width:
 
@@ -545,7 +602,8 @@ text in a clipped box under 2 px, which is for screen readers. A width without p
 `no problems`, and a warning about the page (page and console errors, a busy network) prints
 once, at the first width that has it. The text output shows 10 findings of a kind per width;
 `--json` prints all of them, as an array with one object per width: `width`, `overflow`,
-`culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `selected` and `warnings`.
+`culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `selected` and `warnings`. With
+`--crops` the findings the text shows have a `crop` field with the path.
 
 ## kit img — image operations
 
@@ -1050,9 +1108,10 @@ when tea itself fails, kit prints what tea wrote. A tea call that has not finish
 seconds (a proxy stall) is killed and fails the command. tea stays in kit's process group, so
 a Ctrl-C ends it with kit.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
-is no CI, so the evidence of checks goes into the PR body.
+is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
+`kit test` recorded (see `kit test`).
 
-**`kit pr open --body-file F [--base main] [--title T]`** opens the current branch's PR:
+**`kit pr open --body-file F [--base main] [--title T] [--checks]`** opens the current branch's PR:
 
 - fetches the base and takes the title from the subject of the branch's first commit after
   `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
@@ -1060,22 +1119,42 @@ is no CI, so the evidence of checks goes into the PR body.
 - pushes the branch with `git push -u origin BRANCH`;
 - looks through every page of open PRs for one from this repository with the same head and
   base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
+- with `--checks`, puts into the body a `## Checks` section for the local HEAD (below);
 - prints the number, what it did, the URL and the local head SHA:
 
 ```
 #12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
 ```
 
+The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
+repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
+newest result, with the seconds, the UTC time and the machine. Runs on the SHA with a dirty
+tree are counted in one line and nothing more; without any run the section says so. A
+`## Checks` heading already in the body, outside a code fence, is replaced up to the next
+heading of level 1 or 2; the rest of the body stays byte for byte. Without one the section goes
+at the end, after a blank line.
+
+```
+## Checks
+
+`kit test` on 81d9636f54c662e699a92c315b4cbb2621fa6984, clean tree:
+
+- fmt ok 0.4s, 2026-10-29 20:13 UTC on box
+- test ok 31.0s, 2026-10-29 20:14 UTC on box
+```
+
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B`** reads the PR
-first and sends its `content_version`, so a concurrent edit fails instead of being overwritten
-(only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
+**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks`**
+reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
+overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
 exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
 `--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
 tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's options (`--title`,
 `--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
 left out. `--title` and `--base` combine with each other and with either of the other two.
+`--checks` puts the `## Checks` section for the head Gitea reports into the body, the new one
+when `--body-file` or `--replace` gives it, and combines with every other option.
 
 **`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
 each: the number, head `->` base, the title, the author, the last update in the server's time
@@ -1118,6 +1197,9 @@ number exits 2.
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   A head that moves while kit waits stops it;
+- prints `kit: warning: no kit test run on FULLSHA with a clean tree passed every stage it
+  ran` on stderr when no run `kit test` recorded on FULLSHA with a clean tree passed at least
+  one stage and failed none, before the head check, and merges anyway;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
@@ -1142,6 +1224,9 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 - reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
   sets it when it pushes);
+- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, since the
+  checkout may predate it (box's main checkout named a task `kit-adoption` instead of
+  `feat/kit-adoption`), and the defaults when origin has none either;
 - with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
   with the patterns and then checks the branch out, as acme needs; when either fails, it
   removes the new worktree and branch, so a rerun can start afresh, and exits 1;
@@ -1153,8 +1238,13 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 ```
 
-**`kit task land NAME`** cleans up after the task's PR merged. It finds the open PR from the
-branch in this repository, or else the most recently updated one in any state, and
+**`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
+checked out in `.claude/worktrees/NAME`, or on a detached HEAD the `branch_prefix` of that
+worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current
+directory count, or origin's when that directory has none, as in `start`, because a main
+checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
+`feat/NAME`. land finds the open PR from the branch in this repository, or else the most
+recently updated one in any state, and
 
 - refuses with exit 2 when the current directory is inside the task's worktree (6 times
   removing it broke the cwd) or when the branch is origin's default branch or the one the main
@@ -1164,19 +1254,22 @@ branch in this repository, or else the most recently updated one in any state, a
   deletion failed because the server had already deleted it), and only at the PR's merged head
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
-- removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
-  too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
-  task with the same name stays once it has commits of its own (one started from a base that
-  fast-forwarded to the PR's head, with no commits yet, is removed); a PR head missing locally
+- removes the task's worktree `.claude/worktrees/NAME` (a detached HEAD too), and no other,
+  only when its HEAD is in the PR's head, so the worktree of a later task with the same name
+  stays once it has commits of its own (one started from a base that fast-forwarded to the
+  PR's head, with no commits yet, is removed); a PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
+- keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
+  naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
   `origin/BASE`, so the branch of a squash merge stays;
-- removes `runtime/NAME/` when it exists and git ignores it; keeps it when a worktree stays
-  for its HEAD (it may belong to a later task), when the current directory is inside it, or
-  when it or `runtime/` is a symbolic link, and never touches `runtime/kit/`, kit's own
-  output directory, which a task named `kit` skips (on macOS, which ignores case, `KIT` too);
+- removes `runtime/NAME/` when it exists, git ignores it, and land removed the task's worktree
+  or there was none; keeps it when that worktree stays for any reason (it may belong to a
+  later task) or another one has the branch, when the current directory is inside it, or when
+  it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
+  directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
   and exits 1 when something was kept:
 
@@ -1338,7 +1431,10 @@ signals a process. `--json` prints the results of all three commands as structur
 seconds it took to answer, null when it was already running).
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
-and 296 times with an `until grep` loop over a log.
+and 296 times with an `until grep` loop over a log. In two weeks of October 2026 they wrote 947
+poll loops (`until` or `while` with `sleep`) in 33 sessions on box (acme-dashboard 543, vaultly
+203) and 106 on the Mac, most of them waiting for a log to show one of several markers, such as
+a ready line or an error.
 
 **`kit wait`** waits for one thing, checking again every 200 ms, and gives up after `--timeout S`
 seconds (30 by default):
@@ -1347,8 +1443,14 @@ seconds (30 by default):
   3xx status is checked on the first answer, without following the redirect. The request goes
   through the proxy variables like curl, and `NO_PROXY` keeps localhost direct;
 - `--port P`: 127.0.0.1 or ::1 accepts a TCP connection on P;
-- `--file F [--contains TEXT]`: the file or directory exists; with `--contains` it is a file
-  that holds the text, read whole at each check;
+- `--file F [--contains TEXT]... [--match REGEX]...`: the file or directory exists; with
+  markers, a line of the file holds one of the texts or matches one of the regular expressions
+  (Rust `regex` syntax). Both flags repeat, and the wait ends at the first marker found, the
+  earliest line first, then the order `--contains` before `--match`. A line ends at `\n`,
+  `\r\n` or `\r`, and the unfinished last line counts once it holds a character, so an empty
+  file has no lines. The first check reads the whole file, a later
+  one only what it gained, and the whole file again when it shrank or another file took its
+  name. A marker that was already there before the wait ends it at once;
 - `--pid N`: the process has exited; a zombie counts as exited.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
@@ -1357,21 +1459,35 @@ one line with what it saw and how long it took:
 ```
 $ kit wait --url http://localhost:4321/
 http://localhost:4321/ answered 200 OK after 2.2s
-$ kit wait --file runtime/dev.log --contains "ready in" --timeout 5
-kit: runtime/dev.log: gave up after 5s: no "ready in" in 2 KB
+$ kit wait --file runtime/dev.log --contains "ready in" --match '(?i)\berror\b' --timeout 10
+runtime/dev.log matches /(?i)\berror\b/ on line 7: Error: listen EADDRINUSE :::4321 after 1.8s
 ```
 
-On timeout it exits with 1 and names the last thing it saw: the status that came back, the
-connection error, a missing file or a process still running. When the deadline cuts the last
-request short and it times out, kit names what the attempt before it saw. `--json` prints
+The line names the marker found, with its line number and text; kit exits with 0 for any
+marker, so the agent reads which one it was. On timeout it exits with 1 and names the last thing
+it saw: the status that came back, the connection error, a missing file, a process still
+running, or for markers all of them with the bytes read and the last line that was not blank
+(`no "ready in" or /(?i)\berror\b/ in 114 B, last line: compiling module 6`). When the
+deadline cuts the last request short and it times out, kit names what the attempt before it
+saw. `--json` prints
 `target`, `ready`, `seconds` and `last` in both cases. `--status` without `--url` and
-`--contains` without `--file` exit with 2, and so does a `--timeout` too large for the clock.
+`--contains` or `--match` without `--file`, a `--match` that does not parse and a `--contains`
+with a line break exit with 2, and so does a `--timeout` too large for the clock.
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--reduced-motion] [--timeout 30]` opens every page of a
-site at 1440, 390 and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
-`tests/a11y.spec.ts` do.
+`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--timeout 30]` opens
+every page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
+`tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
+1440, 390 and 360; a width outside 1 to 10000 and an empty `widths` exit 2. A phone-only site,
+such as box's Mini App, takes its own width:
+
+```toml
+[site]
+widths = [393]
+dashes = false
+```
+
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
 site over HTTP as well, or alone without TARGET. The pages are, in order:
 
@@ -1402,8 +1518,9 @@ kit: problems on 4 of 22 pages
 - `status N`: a response other than 200;
 - `page error` and `console error`: what Playwright's `pageerror` and `console` events give,
   except the failed load of a page whose status is already reported;
-- overflow at any of the three widths, the line of `kit probe` after the width;
-- `dash`: an em or en dash in visible text;
+- overflow at any width, the line of `kit probe` after the width;
+- `dash`: an em or en dash in visible text, unless `dashes = false` in `[site]`, for sites that
+  use them on purpose, in ranges such as 50–199 and in Russian punctuation;
 - `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
   case, such as `forbidden = ["бета", "демо", "макет"]`; an empty word exits 2;
 - `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
@@ -1411,9 +1528,9 @@ kit: problems on 4 of 22 pages
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
   renamed;
-- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at 1440, one line per rule:
-  the first element, how many more there are, and what is wrong with the first. axe-core 4.13.0
-  is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
+- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at the first width, one line
+  per rule: the first element, how many more there are, and what is wrong with the first.
+  axe-core 4.13.0 is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
   sandboxed frames, where axe cannot run and would hold the audit up. A page that is not HTML,
   such as a feed, is not audited;
@@ -1483,9 +1600,9 @@ time and print in sitemap order: the 344 pages of astro.build take about 15 seco
 
 ## kit test — test selection
 
-`kit test --changed | --all | --rerun-failed [--profile P] [--keep-going]` runs the project's
-test stages from `kit.toml` and prints one line per stage: name, `ok` or `FAILED`, seconds and
-the log, then a summary. It exits 1 when a stage failed. The models are
+`kit test --changed | --all | --rerun-failed [--profile P] [--keep-going] [--jobs N]` runs the
+project's test stages from `kit.toml` and prints one line per stage as it ends: name, `ok` or
+`FAILED`, seconds and the log, then a summary. It exits 1 when a stage failed. The models are
 `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
 (flock, a log, an exit marker).
 
@@ -1512,6 +1629,14 @@ home = "temp"
 command = "tests/containers.sh"
 manual = true
 profiles = ["full"]
+```
+
+```
+$ kit test --all --jobs 3
+unit ok 41.2s runtime/kit/test/20261029-200418/unit.log
+build ok 63.0s runtime/kit/test/20261029-200418/build.log
+e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
+3 ok, 0 failed in 158.6s, logs in runtime/kit/test/20261029-200418
 ```
 
 - A stage is `[test.NAME]`, run in the order of the file, except that a stage moves after the
@@ -1549,13 +1674,23 @@ profiles = ["full"]
   run records the stages it ran, also when an error or a signal cuts it short, with the stage
   it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
   stages of profile P; a profile no stage has exits 2.
-- A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
+- `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
+  the stages it needs have passed, the first such in run order; it still waits for its weight
+  of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
+  as stages end; the summary and `--json` keep the run order.
+- A failure starts no new stage: the running ones finish, and the stages not started print
+  `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
   kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
   with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
   counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
   with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
   left running in its group.
+- Each run removes the oldest run directories of `test/`, or of `--out DIR`, beyond the newest
+  `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
+  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, that
+  hold nothing but `.log` files; other files and directories there stay. The current run's directory stays, and so does one
+  that another run still holds, by a shared flock on the directory for the length of the run.
 - While a stage runs, its group has the pidfile
   `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
   signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree, also one that
@@ -1568,14 +1703,20 @@ profiles = ["full"]
   positive number exits 2.
 - `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
-  SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
+  SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends every running stage's group the same way and
   exits with 128 + the signal; a signal during that grace, between stages or while a stage
   waits for its slots ends the run too, and no further stage starts. A timeout too large for
   the clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
-
-Next: stages in parallel, removal of old runs.
+- In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
+  by the repository's common git directory, so every worktree on the machine writes to one
+  file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
+  `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
+  `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
+  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`) and per stage
+  `name`, `status` and `seconds`. A run cut short records the stages it ran. A failure to write
+  it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
 
@@ -1930,7 +2071,8 @@ web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
 **`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
-**`deploy unlock`** removes the lock an interrupted deploy or rollback left on the host.
+**`deploy unlock`** removes the lock that a deploy or rollback killed with SIGKILL left on the
+host.
 
 ```toml
 [deploy]
@@ -1959,10 +2101,10 @@ removed 1 old releases, kept 5
    line, and only `deploy list` runs past it. Under the lock kit removes the
    `releases/*.partial` directories that an interrupted upload or a failed removal left; one
    it cannot remove stays, with a warning in the log, and the deploy goes on. kit lets the lock
-   go when the deploy ends, also after a failure, and when taking it fails partway, ssh
-   dropping among the causes; an interrupted kit leaves it, and `deploy unlock` removes it once
-   nothing deploys any more. With `build` set, changes that are not committed, untracked files
-   among them, stop the deploy before the lock.
+   go when the deploy ends, also after a failure or a signal (step 8), and when taking it fails
+   partway, ssh dropping among the causes; a kit killed with SIGKILL leaves it, and
+   `deploy unlock` removes it once nothing deploys any more. With `build` set, changes that are
+   not committed, untracked files among them, stop the deploy before the lock.
 2. `build`, when set, runs under the lock, so a second deploy cannot rewrite the files this one
    packs, with `sh -c` in the project root, its output in the log. A build that fails stops the
    deploy with the build's last line. kit runs it to the end: `--timeout` does not bound it.
@@ -2003,6 +2145,32 @@ removed 1 old releases, kept 5
 7. After a good deploy kit removes the releases older than the newest `keep`, never the live
    one or the one live before it, which a rollback goes back to. A removal renames the release
    to `NAME.partial` first, so a delete that fails partway leaves no half release in the list.
+8. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
+   run in a process group of their own, so a signal reaches kit alone, and kit decides:
+   - before the switch, it kills the build or the upload under way and removes what the
+     deploy made, `releases/NAME.partial` or `releases/NAME`; `current` stays as it was;
+   - after the switch and until the health check passed, it stops `after` or the check under
+     way and switches back as in step 6; on a first deploy the release stays live;
+   - after the health check passed, the release is good; a signal before the removal of old
+     releases skips it, and one during it lets it finish.
+
+   kit then lets the lock go, prints the outcome, with `--json` too, and the release that is
+   live, and exits with 128 + the signal (130, 143, 129). The switch and every call after the
+   decision, the switch back, `after` for the release switched back to, the removals and the
+   unlock, run to the end: a second or third signal changes nothing. Only SIGKILL stops kit
+   there; it leaves the lock and maybe the new release live, which `deploy list` shows. A
+   killed call may leave its command running on the host, as a timed-out `after` does. A
+   signal kit ignored at start, such as SIGINT in a script's background job, stays ignored.
+
+```
+$ kit deploy        # SIGTERM while after runs; exit 143
+web:/srv/app/releases/20261029T181147Z-891cc13: 418 B in 0.4s
+web:/srv/app/current -> 20261029T181147Z-891cc13, was 20261029T181110Z-291003b
+interrupted by SIGTERM
+web:/srv/app/current -> 20261029T181110Z-291003b, was 20261029T181147Z-891cc13
+removed 20261029T181147Z-891cc13
+kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runtime/kit/deploy/web-20261029-201147-deploy.log
+```
 
 When switching back, `after` for the release switched back to, or a removal fails, kit still
 prints the outcome, and the error says which release is live. When switching back fails, kit
@@ -2010,7 +2178,8 @@ asks the host which release is live, since ssh can fail after the switch, and sa
 cannot tell. `rollback` without RELEASE picks the release that was live before the live one
 was deployed, or, when that one is gone, the newest release older than the live one; it
 switches to it, runs `after` and the health check, and a failure there exits 1 and stays on
-that release. Every call is
+that release. A signal stops `after` or the check, and the rollback stays where it got: kit
+lets the lock go, says which release is live and exits with 128 + the signal. Every call is
 `ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT
 kit ACTION ...` with kit's script and its arguments quoted for the host's shell. The host needs
 nothing of kit, but it needs:
@@ -2027,13 +2196,12 @@ it. The build's output and the host's stderr, `after`'s output among it, go to
 `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log` (`-rollback.log`) in kit's output directory, named in
 local time with `-2`, `-3` added for a second run in the same second, and an error quotes its
 last line. `--json` prints `release`, `bytes`, `uncommitted`, `previous`, `health`, `failure`,
-`live` (null when kit cannot tell), `rolled_back`, `removed` (the old releases, or the failed
-one after a switch back), `error` and `log`; for `rollback`, `release`, `previous`, `health`
-and `log`; for `list`, `live` and `releases`; for `unlock`, `unlocked`. A lock that kit cannot
+`live` (null when kit cannot tell, or after a signal before the switch), `rolled_back`,
+`removed` (the old releases, or the failed one after a switch back), `error`, `interrupted`
+(the signal's name, or null) and `log`; for `rollback`, `release`, `previous`, `health`,
+`live`, `interrupted` and `log`; for `list`, `live` and `releases`; for `unlock`, `unlocked`. A lock that kit cannot
 let go makes a good deploy exit 1 with the reason in `error`, and a good rollback exit 1 after
 its output. Settings
 missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
-
-Next: switching back when kit is interrupted after the switch.

@@ -1,8 +1,13 @@
 //! `kit task`: start a task in a worktree of its own, and clean up after its PR merges.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -11,6 +16,8 @@ use crate::Ctx;
 use crate::gitea::{Repo, fetch, git};
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
+use crate::process;
+use crate::project::{self, root_hash, state_dir};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -40,8 +47,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Start { name } => start(ctx, &name),
         Command::Land { name } => {
             let repo = Repo::find(ctx)?;
-            let config = &ctx.project.as_ref().context("no project")?.config.task;
-            let task = Task::new(&repo.root, config, &name)?;
+            let project = ctx.project.as_ref().context("no project")?;
+            let task = Task::new(&repo.root, &project.config.task, &name)?;
+            let task = task.checked_out(project.config_path.is_some())?;
             let cwd = std::env::current_dir().context("reading the current directory")?;
             let steps = land(&task, &cwd, |branch| pr::latest(&repo, branch))?;
             if ctx.json {
@@ -82,6 +90,48 @@ impl Task {
         let main = worktrees(dir)?.into_iter().next().context("git lists no worktrees")?;
         Ok(Task { root: main.path, name: name.to_owned(), branch })
     }
+
+    /// `.claude/worktrees/NAME` of the main checkout.
+    fn home(&self) -> PathBuf {
+        self.root.join(".claude/worktrees").join(&self.name)
+    }
+
+    /// The task as its worktree has it: the branch checked out there, or on a detached HEAD
+    /// the `branch_prefix` of the worktree's kit.toml. The main checkout may predate a kit.toml
+    /// the task itself adds, so its settings count only without those, and a checkout without
+    /// kit.toml (`has_config` false) takes origin's, as `start` did.
+    fn checked_out(self, has_config: bool) -> Result<Task> {
+        let home = self.home();
+        let mut linked = worktrees(&self.root)?.into_iter().skip(1);
+        if let Some(worktree) = linked.find(|worktree| same(&worktree.path, &home)) {
+            if let Some(branch) = worktree.branch {
+                return Ok(Task { branch, ..self });
+            }
+            let file = worktree.path.join("kit.toml");
+            if file.is_file() {
+                let config = project::load(&file)
+                    .map_err(|error| usage(format!("{}: {error}", file.display())))?;
+                return Task::new(&self.root, &config.task, &self.name);
+            }
+        }
+        if has_config {
+            return Ok(self);
+        }
+        let remote = fetch(&self.root, &default_branch(&self.root)?)?;
+        Task::new(&self.root, &remote_config(&self.root, &remote)?, &self.name)
+    }
+}
+
+/// `[task]` of the kit.toml on `remote`, origin's default branch: a checkout without kit.toml
+/// may predate the one the project has now.
+fn remote_config(root: &Path, remote: &str) -> Result<TaskConfig> {
+    let spec = format!("{remote}:kit.toml");
+    if git(root, &["cat-file", "-e", &spec]).is_err() {
+        return Ok(TaskConfig::default());
+    }
+    let text = git(root, &["show", &spec])?;
+    let config = project::parse(&text).map_err(|error| usage(format!("{spec}: {error}")))?;
+    Ok(config.task)
 }
 
 #[derive(Serialize)]
@@ -94,9 +144,8 @@ struct Started {
 
 fn start(ctx: &Ctx, name: &str) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
-    let config = &project.config.task;
-    let task = Task::new(&project.root, config, name)?;
-    let root = &task.root;
+    let task = Task::new(&project.root, &project.config.task, name)?;
+    let root = &task.root.clone();
     let relative = format!(".claude/worktrees/{name}");
     let path = root.join(&relative);
     if git(root, &["check-ignore", "-q", &relative]).is_err() {
@@ -108,12 +157,21 @@ fn start(ctx: &Ctx, name: &str) -> Result<()> {
     if path.exists() {
         return Err(usage(format!("{} exists", path.display())));
     }
+    let base = default_branch(root)?;
+    let remote = fetch(root, &base)?;
+    let fetched;
+    let (config, task) = match project.config_path {
+        Some(_) => (&project.config.task, task),
+        None => {
+            fetched = remote_config(root, &remote)?;
+            let task = Task::new(root, &fetched, name)?;
+            (&fetched, task)
+        }
+    };
     let branch = &task.branch;
     if git(root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).is_ok() {
         return Err(usage(format!("the branch {branch} exists")));
     }
-    let base = default_branch(root)?;
-    let remote = fetch(root, &base)?;
     let path_text = path.to_string_lossy();
     let mut add = vec!["worktree", "add", "-q", "--no-track", "-b", branch];
     if !config.sparse.is_empty() {
@@ -121,35 +179,19 @@ fn start(ctx: &Ctx, name: &str) -> Result<()> {
     }
     add.extend([path_text.as_ref(), remote.as_str()]);
     git(root, &add)?;
-    if !config.sparse.is_empty() {
-        let mut set = vec!["sparse-checkout", "set", "--no-cone"];
-        set.extend(config.sparse.iter().map(String::as_str));
-        let checkout = git(&path, &set).and_then(|_| git(&path, &["checkout", "-q", branch]));
-        if let Err(error) = checkout {
-            // Nothing is in the new worktree yet, so undoing it lets a rerun start afresh.
-            let removed = git(root, &["worktree", "remove", "--force", &path_text]);
-            bail!(match removed.and_then(|_| git(root, &["branch", "-q", "-D", branch])) {
-                Ok(_) => format!("{error}; removed the new worktree and the branch {branch}"),
-                Err(_) if path.exists() => {
-                    format!("{error}; the worktree {path_text} and the branch {branch} stay")
-                }
-                Err(_) => format!("{error}; removed the new worktree, the branch {branch} stays"),
-            });
-        }
+    if let Err(error) = sparse_checkout(&path, branch, config) {
+        // Nothing is in the new worktree yet, so undoing it lets a rerun start afresh.
+        let removed = git(root, &["worktree", "remove", "--force", &path_text]);
+        bail!(match removed.and_then(|_| git(root, &["branch", "-q", "-D", branch])) {
+            Ok(_) => format!("{error}; removed the new worktree and the branch {branch}"),
+            Err(_) if path.exists() => {
+                format!("{error}; the worktree {path_text} and the branch {branch} stay")
+            }
+            Err(_) => format!("{error}; removed the new worktree, the branch {branch} stays"),
+        });
     }
-    for command in &config.bootstrap {
-        eprintln!("kit: {command}");
-        // The output goes to stderr, so stdout keeps kit's one line.
-        let status = Process::new("sh")
-            .args(["-c", command])
-            .current_dir(&path)
-            .stdin(Stdio::null())
-            .stdout(std::io::stderr())
-            .status()
-            .with_context(|| format!("starting {command}"))?;
-        if !status.success() {
-            bail!("bootstrap `{command}` failed ({status}); the worktree stays at {path_text}");
-        }
+    if let Err(error) = bootstrap(&path, &config.bootstrap, false) {
+        bail!("{error:#}; the worktree stays at {path_text}");
     }
     let head = git(&path, &["rev-parse", "HEAD"])?;
     let started = Started { path, branch: branch.clone(), base, head };
@@ -158,6 +200,130 @@ fn start(ctx: &Ctx, name: &str) -> Result<()> {
     }
     println!("{} {}", started.path.display(), started.branch);
     Ok(())
+}
+
+/// With `[task] sparse` patterns, sets them in the worktree at `path`, added with
+/// `--no-checkout`, and checks out `target` there.
+fn sparse_checkout(path: &Path, target: &str, config: &TaskConfig) -> Result<()> {
+    if config.sparse.is_empty() {
+        return Ok(());
+    }
+    let mut set = vec!["sparse-checkout", "set", "--no-cone"];
+    set.extend(config.sparse.iter().map(String::as_str));
+    git(path, &set)?;
+    git(path, &["checkout", "-q", target]).map(drop)
+}
+
+/// Runs the `[task] bootstrap` commands in the worktree at `path`, their output on stderr so
+/// stdout keeps kit's lines. With `own_group` each runs in a process group of its own, which kit
+/// stops when it catches a signal, as a Ctrl-C reaches only kit then.
+fn bootstrap(path: &Path, commands: &[String], own_group: bool) -> Result<()> {
+    for command in commands {
+        eprintln!("kit: {command}");
+        let mut shell = Process::new("sh");
+        shell.args(["-c", command]).current_dir(path).stdin(Stdio::null());
+        shell.stdout(std::io::stderr());
+        if own_group {
+            shell.process_group(0);
+        }
+        let mut child = shell.spawn().with_context(|| format!("starting {command}"))?;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if own_group && process::interrupted() != 0 {
+                let pgid = i32::try_from(child.id())?;
+                process::signal_group(pgid, libc::SIGTERM);
+                let _ = child.wait();
+                bail!("bootstrap `{command}`: interrupted");
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        if !status.success() {
+            bail!("bootstrap `{command}` failed ({status})");
+        }
+    }
+    Ok(())
+}
+
+/// The path of the temporary worktree kit has not removed yet, and the worktree it was added
+/// from, for `remove_temporary`.
+static TEMPORARY: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+
+/// A detached worktree of a commit for one run, under kit's state directory; dropping it
+/// removes it.
+pub struct Temporary {
+    pub path: PathBuf,
+}
+
+/// Adds a detached worktree of `commit` from the worktree at `root`, with the `[task]` sparse
+/// patterns and bootstrap commands, as `kit task start` adds one. Exits 2 when kit's state
+/// directory lies inside `root`.
+pub fn temporary(root: &Path, commit: &str, config: &TaskConfig) -> Result<Temporary> {
+    let hash = root_hash(root);
+    let name = format!("{}-{}", &hash[..8], std::process::id());
+    let path = state_dir()?.join("worktrees").join(name);
+    if path.starts_with(root) {
+        return Err(usage(format!("{}: kit's state directory is in the worktree", path.display())));
+    }
+    add_temporary(root, path, commit, config)
+}
+
+/// Adds the temporary worktree at `path`.
+fn add_temporary(
+    root: &Path,
+    path: PathBuf,
+    commit: &str,
+    config: &TaskConfig,
+) -> Result<Temporary> {
+    if path.exists() {
+        bail!("{} exists: remove it with git worktree remove --force", path.display());
+    }
+    // Registered before git makes anything, so an interrupted add is removed too.
+    *temporary_lock() = Some((path.clone(), root.to_owned()));
+    let worktree = Temporary { path };
+    let path_text = worktree.path.to_string_lossy();
+    let mut add = vec!["worktree", "add", "-q", "--detach"];
+    if !config.sparse.is_empty() {
+        add.push("--no-checkout");
+    }
+    add.extend([path_text.as_ref(), commit]);
+    git(root, &add)?;
+    sparse_checkout(&worktree.path, commit, config)?;
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
+    bootstrap(&worktree.path, &config.bootstrap, true)?;
+    Ok(worktree)
+}
+
+fn temporary_lock() -> MutexGuard<'static, Option<(PathBuf, PathBuf)>> {
+    TEMPORARY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Removes the temporary worktree if kit has not yet: when it is dropped, and when a signal
+/// interrupts the browser, which exits without dropping it. Then prunes what git lists of it.
+pub fn remove_temporary() {
+    let Some((path, root)) = temporary_lock().take() else { return };
+    let path_text = path.to_string_lossy();
+    let removed = git(&root, &["worktree", "remove", "--force", &path_text]);
+    if path.exists()
+        && let Err(error) = fs::remove_dir_all(&path)
+    {
+        let error = removed.err().map_or(error.to_string(), |removed| format!("{removed:#}"));
+        let _ = writeln!(std::io::stderr(), "kit: warning: removing {path_text}: {error}");
+    }
+    let _ = git(&root, &["worktree", "prune"]);
+    // The folder of temporary worktrees goes once it is empty.
+    if let Some(dir) = path.parent() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        remove_temporary();
+    }
 }
 
 /// origin's default branch, from the HEAD it points to.
@@ -213,6 +379,26 @@ fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -
     Step { action, what: what.into(), reason }
 }
 
+/// Removes the task's worktree only when its HEAD is in the merged PR, so the worktree of a
+/// later task with the same name stays; otherwise the reason it stays.
+fn remove_worktree(root: &Path, path: &Path, pr: &Landing) -> Result<(), String> {
+    // Gitea's merge commit from `kit pr merge --update` can be the PR's head and exist only on
+    // origin; Gitea keeps it at refs/pull/N/head after deleting the branch.
+    let commit = format!("{}^{{commit}}", pr.head_sha);
+    if git(root, &["cat-file", "-e", &commit]).is_err() {
+        let pull = format!("refs/pull/{}/head", pr.number);
+        git(root, &["fetch", "-q", "origin", &pull]).map_err(|error| {
+            format!("the PR's head {} is not in this repository: {error}", pr.head_sha)
+        })?;
+    }
+    let head = git(path, &["rev-parse", "HEAD"]).map_err(|error| error.to_string())?;
+    if git(root, &["merge-base", "--is-ancestor", &head, &pr.head_sha]).is_err() {
+        return Err(format!("HEAD {head} is not in #{}", pr.number));
+    }
+    let path = path.to_string_lossy();
+    git(root, &["worktree", "remove", &path]).map(drop).map_err(|error| error.to_string())
+}
+
 /// Deletes what the merged task left: the remote branch, the worktree, the local branch and
 /// `runtime/NAME/`, each only when nothing in it is lost. `lookup` finds the branch's PR.
 fn land(
@@ -222,25 +408,25 @@ fn land(
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let home = real(&root.join(".claude/worktrees").join(&task.name));
-    // The main checkout is never removed, so only linked worktrees count: the one at the task's
-    // path, even on a detached HEAD, and any with the task's branch.
-    let found: Vec<PathBuf> = worktrees(root)?
+    let home = task.home();
+    // Only the linked worktree at the task's path is removed, even on a detached HEAD; another
+    // one with the task's branch checked out stays, and keeps the branch.
+    let (own, others): (Vec<Worktree>, Vec<Worktree>) =
+        worktrees(root)?.into_iter().skip(1).partition(|worktree| same(&worktree.path, &home));
+    let own = own.into_iter().next().map(|worktree| worktree.path);
+    let others: Vec<PathBuf> = others
         .into_iter()
-        .skip(1)
-        .filter(|worktree| {
-            worktree.branch.as_deref() == Some(branch) || real(&worktree.path) == home
-        })
+        .filter(|worktree| worktree.branch.as_deref() == Some(branch))
         .map(|worktree| worktree.path)
         .collect();
-    for path in &found {
-        if real(cwd).starts_with(real(path)) {
-            return Err(usage(format!(
-                "the current directory is inside {}: run kit task land from {}",
-                path.display(),
-                root.display()
-            )));
-        }
+    if let Some(path) = &own
+        && real(cwd).starts_with(real(path))
+    {
+        return Err(usage(format!(
+            "the current directory is inside {}: run kit task land from {}",
+            path.display(),
+            root.display()
+        )));
     }
     // Landing origin's default branch or the main checkout's would delete it. Other long-lived
     // branches are not detected.
@@ -279,52 +465,33 @@ fn land(
         Some(sha) => step("kept", remote, Some(format!("at {sha}, past the merged head"))),
     });
 
-    if found.is_empty() {
-        steps.push(step("skipped", format!("worktree of {branch}"), Some("none".into())));
-    }
-    // Gitea's merge commit from `kit pr merge --update` can be the PR's head and exist only on
-    // origin; Gitea keeps it at refs/pull/N/head after deleting the branch.
-    let commit = format!("{}^{{commit}}", pr.head_sha);
-    let pr_head = if found.is_empty() || git(root, &["cat-file", "-e", &commit]).is_ok() {
-        Ok(())
-    } else {
-        let pull = format!("refs/pull/{}/head", pr.number);
-        git(root, &["fetch", "-q", "origin", &pull]).map(drop).map_err(|error| {
-            format!("the PR's head {} is not in this repository: {error}", pr.head_sha)
-        })
+    // A worktree that stays may hold a later task with the same name, which owns runtime/NAME/.
+    let worktree_stays = match own {
+        None => {
+            steps.push(step("skipped", home.display().to_string(), Some("none".into())));
+            false
+        }
+        Some(path) => {
+            let what = path.display().to_string();
+            let (removed, stays) = match remove_worktree(root, &path, &pr) {
+                Ok(()) => (step("deleted", what, None), false),
+                Err(reason) => (step("kept", what, Some(reason)), true),
+            };
+            steps.push(removed);
+            stays
+        }
     };
-    // A worktree kept for its HEAD may belong to a later task, which owns runtime/NAME/ too.
-    let mut later = false;
-    for path in found {
-        let what = path.display().to_string();
-        // Only a HEAD the PR contains: the worktree of a later task with the same name stays.
-        let head = git(&path, &["rev-parse", "HEAD"]);
-        let in_pr =
-            |head: &str| git(root, &["merge-base", "--is-ancestor", head, &pr.head_sha]).is_ok();
-        steps.push(match (head, &pr_head) {
-            (Err(error), _) => {
-                later = true;
-                step("kept", what, Some(error.to_string()))
-            }
-            (_, Err(reason)) => {
-                later = true;
-                step("kept", what, Some(reason.clone()))
-            }
-            (Ok(head), _) if !in_pr(&head) => {
-                later = true;
-                step("kept", what, Some(format!("HEAD {head} is not in #{}", pr.number)))
-            }
-            (Ok(_), _) => match git(root, &["worktree", "remove", &what]) {
-                Ok(_) => step("deleted", what, None),
-                Err(error) => step("kept", what, Some(error.to_string())),
-            },
-        });
+    for path in &others {
+        let reason = format!("{branch} is checked out there");
+        steps.push(step("kept", path.display().to_string(), Some(reason)));
     }
 
     let local = format!("branch {branch}");
     let reference = format!("refs/heads/{branch}");
     steps.push(if git(root, &["rev-parse", "--verify", "-q", &reference]).is_err() {
         step("skipped", local, Some("none".into()))
+    } else if let Some(path) = others.first() {
+        step("kept", local, Some(format!("checked out in {}", path.display())))
     } else if !in_base(&reference) {
         step("kept", local, Some(format!("not in origin/{}", pr.base)))
     } else {
@@ -341,9 +508,11 @@ fn land(
         step("skipped", relative, Some("none".into()))
     } else if same(&runtime, &root.join("runtime/kit")) {
         // By file: on macOS, which ignores case, runtime/KIT/ is runtime/kit/.
-        step("skipped", relative, Some("kit's own output directory".into()))
-    } else if later {
+        step("kept", relative, Some("kit's own output directory".into()))
+    } else if worktree_stays {
         step("kept", relative, Some("its worktree stays".into()))
+    } else if let Some(path) = others.first() {
+        step("kept", relative, Some(format!("{branch} is checked out in {}", path.display())))
     } else if real(cwd).starts_with(real(&runtime)) {
         step("kept", relative, Some("the current directory is inside it".into()))
     } else if link(&root.join("runtime")) || link(&runtime) {
@@ -487,8 +656,45 @@ mod tests {
         let fixture = fixture("dirty", true);
         fs::write(fixture.worktree.join("draft"), "unsaved").unwrap();
         let steps = fixture.land(true).unwrap();
-        assert_eq!(Fixture::actions(&steps), ["deleted", "kept", "kept", "deleted"]);
+        // The worktree stays, and with it runtime/t1/.
+        assert_eq!(Fixture::actions(&steps), ["deleted", "kept", "kept", "kept"]);
         assert!(fixture.worktree.join("draft").exists() && !fixture.branches().0.is_empty());
+        assert!(fixture.task.root.join("runtime/t1/log").exists());
+    }
+
+    #[test]
+    fn worktree_elsewhere_with_the_branch_stays() {
+        let fixture = fixture("elsewhere", true);
+        let elsewhere = fixture.dir.join("elsewhere");
+        let (from, to) = (fixture.worktree.to_str().unwrap(), elsewhere.to_str().unwrap());
+        run(&fixture.task.root, &["worktree", "move", from, to]);
+        let steps = fixture.land(true).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["deleted", "skipped", "kept", "kept", "kept"]);
+        assert!(elsewhere.join("work").exists() && !fixture.branches().0.is_empty());
+        assert!(fixture.task.root.join("runtime/t1/log").exists());
+    }
+
+    #[test]
+    fn land_takes_the_task_from_its_worktree() {
+        // The main checkout has no kit.toml with the task's branch_prefix.
+        let fixture = fixture("checked-out", true);
+        let (root, worktree) = (&fixture.task.root, &fixture.worktree);
+        let task = |has_config| {
+            Task::new(root, &TaskConfig::default(), "t1").unwrap().checked_out(has_config)
+        };
+        run(worktree, &["branch", "-m", "feat/t1"]);
+        assert_eq!(task(true).unwrap().branch, "feat/t1");
+        run(worktree, &["checkout", "-q", "--detach"]);
+        fs::write(worktree.join("kit.toml"), "[task]\nbranch_prefix = \"ag/\"\n").unwrap();
+        assert_eq!(task(true).unwrap().branch, "ag/t1");
+        // Without the worktree, a checkout without kit.toml takes origin's, as start did.
+        run(root, &["worktree", "remove", "--force", worktree.to_str().unwrap()]);
+        fs::write(root.join("kit.toml"), "[task]\nbranch_prefix = \"op/\"\n").unwrap();
+        run(root, &["add", "kit.toml"]);
+        run(root, &["commit", "-q", "-m", "kit.toml"]);
+        run(root, &["push", "-q", "origin", "main"]);
+        assert_eq!(task(false).unwrap().branch, "op/t1");
+        assert_eq!(task(true).unwrap().branch, "t1");
     }
 
     #[test]
@@ -518,9 +724,15 @@ mod tests {
         fs::create_dir_all(root.join("runtime/kit")).unwrap();
         fs::write(root.join("runtime/kit/shot.png"), "x").unwrap();
         // "Kit": macOS ignores case, so runtime/Kit/ is runtime/kit/ there.
-        let task = Task { root: root.clone(), name: "Kit".into(), branch: "t1".into() };
+        let name = if cfg!(target_os = "macos") { "Kit" } else { "kit" };
+        let task = Task { root: root.clone(), name: name.into(), branch: "t1".into() };
+        let home = task.home();
+        run(
+            root,
+            &["worktree", "move", fixture.worktree.to_str().unwrap(), home.to_str().unwrap()],
+        );
         let steps = fixture.land_as(&task, true).unwrap();
-        assert_eq!(Fixture::actions(&steps), ["deleted", "deleted", "deleted", "skipped"]);
+        assert_eq!(Fixture::actions(&steps), ["deleted", "deleted", "deleted", "kept"]);
         assert!(root.join("runtime/kit/shot.png").exists());
     }
 
@@ -538,6 +750,20 @@ mod tests {
         let steps = fixture.land(true).unwrap();
         assert_eq!(Fixture::actions(&steps), ["deleted"; 4]);
         assert!(!fixture.worktree.exists());
+    }
+
+    #[test]
+    fn temporary_worktree_is_removed() {
+        let fixture = fixture("temporary", false);
+        let path = fixture.dir.join("detached-run");
+        let config = TaskConfig { bootstrap: vec!["touch made".into()], ..TaskConfig::default() };
+        let root = &fixture.task.root;
+        let worktree = add_temporary(root, path.clone(), &fixture.head, &config).unwrap();
+        assert!(path.join("work").exists() && path.join("made").exists());
+        drop(worktree);
+        assert!(!path.exists());
+        assert!(!run(root, &["worktree", "list"]).contains("detached-run"));
+        assert!(fixture.worktree.exists());
     }
 
     #[test]

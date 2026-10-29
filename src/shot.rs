@@ -19,8 +19,9 @@ use crate::img::{self, Format};
 use crate::output::{FileResult, missing, print_files, usage};
 use crate::page::{self, Load, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
-use crate::{dev, slot, tools};
+use crate::{dev, process, slot, tools};
 
+mod compare;
 mod steps;
 
 #[derive(clap::Args)]
@@ -40,6 +41,10 @@ pub struct Args {
     #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = dev::DEFAULT, conflicts_with = "base")]
     serve: Option<String>,
+    /// With --pages --serve, also shoot commit REF from a temporary worktree and its own server,
+    /// into OUT/current and OUT/<REF>, and compare the two as kit img diff does.
+    #[arg(long, value_name = "REF", conflicts_with = "steps")]
+    compare: Option<String>,
     /// The output file, or a directory for several [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -101,6 +106,14 @@ pub struct Args {
     /// Also cut each capture into strips of this many pixels: `-part1`, `-part2`…
     #[arg(long, value_name = "PX", value_parser = clap::value_parser!(u32).range(1..))]
     slice: Option<u32>,
+    /// After a target's captures, one sheet of every width and scheme within the budget of an
+    /// image an agent looks at: NAME-sheet.png.
+    #[arg(long, conflicts_with_all = ["all", "steps"])]
+    sheet: bool,
+    /// Captures to look at: device pixel ratio 1, each cut into strips an agent sees whole;
+    /// the output lists the strips.
+    #[arg(long, conflicts_with_all = ["dpr", "slice"])]
+    look: bool,
     /// Take defaults from `[shot.preset.NAME]` in kit.toml.
     #[arg(long)]
     preset: Option<String>,
@@ -129,7 +142,7 @@ impl<'de> Deserialize<'de> for Scheme {
 }
 
 /// A list in kit.toml that cannot be empty: an empty width or scheme asks for no screenshots.
-fn non_empty<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+pub(crate) fn non_empty<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -223,13 +236,19 @@ struct Plan {
     prepare: Prepare,
     format: Format,
     slice: Option<u32>,
+    sheet: bool,
+    look: bool,
     /// The target's files, one per view; empty with `--pages`.
     paths: Vec<PathBuf>,
     /// With `--pages`, each page's URL and files.
     pages: Vec<(String, Vec<PathBuf>)>,
     steps: Option<steps::Steps>,
     /// The server of `--serve`, stopped when the plan is dropped if kit started it.
-    _server: Option<dev::Served>,
+    server: Option<dev::Served>,
+    /// With `--compare`, the folders and the server and worktree of REF, whose pages follow the
+    /// current ones in `pages`.
+    compare: Option<compare::Compare>,
+    other: Option<compare::Other>,
 }
 
 /// What kit changes on the page before it captures it.
@@ -242,7 +261,7 @@ struct Prepare {
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
-    let plan = plan(ctx, args)?;
+    let mut plan = plan(ctx, args)?;
     let slot = slot::browser(plan.load.timeout)?;
     if let Some(steps) = &plan.steps {
         let (entries, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], {
@@ -259,19 +278,37 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let mut files = Vec::new();
         for (url, paths) in targets {
             let load = Load { url: url.clone(), ..plan.load.clone() };
+            let page = if plan.pages.is_empty() { String::new() } else { format!("{url} ") };
             for (&view, path) in plan.views.iter().zip(paths) {
                 if let Err(error) = capture(browser, &plan, &load, view, path, &mut files).await {
-                    let page =
-                        if plan.pages.is_empty() { String::new() } else { format!("{url} ") };
                     let scheme = if view.dark { " dark" } else { "" };
                     let context = format!("{page}{}px{scheme}", view.width);
                     return (files, Some(error.context(context)));
+                }
+            }
+            if plan.sheet {
+                match sheet(&plan, paths) {
+                    Ok(sheet) => files.push(sheet),
+                    Err(error) => return (files, Some(error.context(format!("{page}sheet")))),
                 }
             }
         }
         (files, None)
     })?;
     drop(slot);
+    if let Some(compare) = plan.compare.take() {
+        // The servers and the worktree go before the comparison, which prints instead of the
+        // captures.
+        drop((plan.other.take(), plan.server.take()));
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        let compared = compare.diff(ctx);
+        if process::interrupted() != 0 {
+            return Err(anyhow!("interrupted"));
+        }
+        return compared;
+    }
     print_files(ctx.json, &files)?;
     failure.map_or(Ok(()), Err)
 }
@@ -306,7 +343,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let widths = widths.unwrap_or_else(|| vec![1440]);
     let height = args.height.or(pick!(height)).unwrap_or(900);
     browser::check_sizes(&widths, height)?;
-    let dpr = args.dpr.or(pick!(dpr));
+    // --look takes a capture at the size the page is laid out, and refuses --dpr.
+    let dpr = if args.look { Some(1.0) } else { args.dpr.or(pick!(dpr)) };
     if dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
         return Err(usage("the device pixel ratio must be 0.25 to 8"));
     }
@@ -335,6 +373,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     if args.pages && named.is_some() {
         return Err(usage("--out with --pages is a directory: each page gets its files"));
     }
+    if args.compare.is_some() && !(args.pages && args.serve.is_some()) {
+        return Err(usage("--compare goes with --pages and --serve"));
+    }
+    let compare = args.compare.as_deref();
+    let compare = compare.map(|at| compare::prepare(ctx, at, args.out.as_deref())).transpose()?;
     let path = if args.pages { "/" } else { args.target.as_deref().unwrap_or("/") };
     // With --serve the run is checked on a stand-in server first, so a mistake starts nothing.
     let url = match (&args.serve, &args.base) {
@@ -346,10 +389,13 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?,
         (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
-    let out = args.out.as_deref().map(|out| (out, named.is_some()));
+    let out = match &compare {
+        Some(compare) => Some((compare.current.as_path(), false)),
+        None => args.out.as_deref().map(|out| (out, named.is_some())),
+    };
     let several_schemes = schemes.len() > 1;
     // With several views every file name ends in the view's suffix, after the strips'.
-    let slice = args.slice.is_some() && views.len() == 1;
+    let slice = (args.slice.is_some() || args.look) && views.len() == 1;
     let resolve = |url: &str| -> Result<_> {
         let steps = args.steps.as_deref().map(|path| steps::read(path, url, slice)).transpose()?;
         // Steps that take no capture need no output directory.
@@ -363,8 +409,20 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Ok((steps, paths, pages))
     };
     let (mut steps, paths, mut pages) = resolve(&url)?;
+    // REF's pages, named as the current ones in their own folder.
+    let other_pages = |url: &str| match &compare {
+        Some(compare) => {
+            let out = Some((compare.other.as_path(), false));
+            page_files(ctx, url, out, &views, several_schemes, format)
+        }
+        None => Ok(Vec::new()),
+    };
+    let mut others = other_pages(&url)?;
     let chromium = tools::chromium().map_err(missing)?.path;
-    let files = paths.iter().chain(pages.iter().flat_map(|(_, files)| files));
+    if let Some(compare) = &compare {
+        compare.clear()?;
+    }
+    let files = paths.iter().chain(pages.iter().chain(&others).flat_map(|(_, files)| files));
     for dir in files.filter_map(|file| file.parent()).collect::<HashSet<_>>() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -377,6 +435,14 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         }
         None => url,
     };
+    let other = match (&compare, &args.serve) {
+        (Some(compare), Some(name)) => Some(compare.start(ctx, name)?),
+        _ => None,
+    };
+    if let Some(other) = &other {
+        others = other_pages(&other.url)?;
+    }
+    pages.extend(others);
     let load = Load {
         url,
         wait_for: args.wait_for,
@@ -400,10 +466,14 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         },
         format,
         slice: args.slice,
+        sheet: args.sheet,
+        look: args.look,
         paths,
         pages,
         steps,
-        _server: server,
+        server,
+        compare,
+        other,
     })
 }
 
@@ -499,7 +569,7 @@ fn output_paths(
 
 /// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, and a local file
 /// is named after its file name without the extension.
-fn url_stem(url: &str) -> String {
+pub fn url_stem(url: &str) -> String {
     let url = url::Url::parse(url).ok();
     let stem = match url.as_ref() {
         Some(url) if url.scheme() == "file" => {
@@ -573,6 +643,31 @@ fn numbered(path: &Path, number: usize) -> PathBuf {
     path.with_file_name(format!("{stem}-{number}.{extension}"))
 }
 
+/// `--sheet`: the captures of one target in `paths`, a column per width and a row per scheme,
+/// in `<name>-sheet.png` next to them, where the name is the first capture's without its width
+/// and scheme.
+fn sheet(plan: &Plan, paths: &[PathBuf]) -> Result<FileResult> {
+    let schemes = plan.views.iter().filter(|view| view.width == plan.views[0].width).count();
+    let mut captures = Vec::new();
+    for row in 0..schemes {
+        for (view, path) in plan.views.iter().zip(paths).skip(row).step_by(schemes) {
+            let scheme = if view.dark { "dark" } else { "light" };
+            let label = format!("{} {scheme}", view.width);
+            captures.push(img::Capture { path: path.clone(), dpr: view.dpr, label });
+        }
+    }
+    let view = plan.views[0];
+    let scheme = match (view.dark, schemes > 1) {
+        (true, _) => "-dark",
+        (false, true) => "-light",
+        (false, false) => "",
+    };
+    let stem = paths[0].file_stem().unwrap_or_default().to_string_lossy();
+    let stem = stem.strip_suffix(&format!("-{}{scheme}", view.width)).unwrap_or(&stem);
+    let path = paths[0].with_file_name(format!("{stem}-sheet.png"));
+    img::capture_sheet(captures, plan.views.len() / schemes, &path)
+}
+
 /// Writes the screenshot as the capture and, with `--slice`, its strips from the same pixels.
 fn write_capture(
     bytes: &[u8],
@@ -600,15 +695,18 @@ fn write_capture(
     };
     capture.warnings = warnings;
     files.push(capture);
-    let Some(height) = plan.slice else { return Ok(()) };
     let pixels = || image.map_or_else(decode, Ok);
+    if plan.look {
+        return img::look_capture(path, plan.format, pixels, files).context("slicing");
+    }
+    let Some(height) = plan.slice else { return Ok(()) };
     img::slice_capture(path, height, plan.format, pixels, files).context("slicing")
 }
 
 /// The format Chromium sends: the capture's, or PNG with `--slice`, so that a JPEG capture and
 /// its strips are each compressed once from the same pixels.
 fn sent_format(plan: &Plan) -> Format {
-    if plan.slice.is_some() { Format::Png } else { plan.format }
+    if plan.slice.is_some() || plan.look { Format::Png } else { plan.format }
 }
 
 /// What Playwright does before a screenshot: a style without the text caret in the document,

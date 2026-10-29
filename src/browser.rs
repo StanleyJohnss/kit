@@ -34,12 +34,12 @@ use futures::future::{Either, select, select_all};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 
-use crate::dev;
 use crate::output::usage;
 use crate::page::Setup;
 use crate::process;
 use crate::project::state_dir;
 use crate::tools;
+use crate::{dev, task};
 
 /// How long the shared browser may stand unused before it exits, unless `KIT_BROWSER_IDLE`
 /// gives other seconds.
@@ -190,10 +190,12 @@ pub fn run<T>(
     })
 }
 
-/// Leaves kit after a signal, once its browser contexts are disposed, and stops the dev server
-/// `--serve` started, since exiting skips its drop.
+/// Leaves kit after a signal, once its browser contexts are disposed, and stops the dev servers
+/// `--serve` started and removes the temporary worktree of `--compare`, since exiting skips
+/// their drops.
 fn interrupted(code: i32) -> ! {
     dev::stop_served();
+    task::remove_temporary();
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
     std::process::exit(code)

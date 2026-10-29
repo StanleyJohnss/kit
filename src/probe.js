@@ -139,6 +139,31 @@
     }
     return parent;
   };
+  // The part of an element's `rect` that its scrolling and clipping containers show, in page
+  // pixels for --crops, with the x that a crop narrower than it keeps; null when none of it
+  // shows, as for an item scrolled out of view in a list. The body's overflow belongs to the
+  // viewport, and no container clips a fixed box.
+  const area = (element, rect, focus) => {
+    let [left, top, right, bottom] = [rect.left, rect.top, rect.right, rect.bottom];
+    for (let node = element; node; ) {
+      const style = getComputedStyle(node);
+      if (style.position === 'fixed') break;
+      node = absolute(style) ? anchorOf(node) : up(node);
+      if (!node || node === body || node === root) break;
+      const outer = getComputedStyle(node);
+      if (['inline', 'contents'].includes(outer.display)) continue;
+      const box = node.getBoundingClientRect();
+      const [x, y] = [box.left + node.clientLeft, box.top + node.clientTop];
+      if (outer.overflowX !== 'visible') {
+        [left, right] = [Math.max(left, x), Math.min(right, x + node.clientWidth)];
+      }
+      if (outer.overflowY !== 'visible') {
+        [top, bottom] = [Math.max(top, y), Math.min(bottom, y + node.clientHeight)];
+      }
+    }
+    if (right < left || bottom < top) return null;
+    return { x: left + scrollX, y: top + scrollY, width: right - left, height: bottom - top, focus };
+  };
   // The nearest element with a box above a node: a slot and display: contents have none.
   const boxOf = (node) => {
     let element = up(node);
@@ -246,6 +271,7 @@
       x: round(rect.left),
       width: round(rect.width),
       out: round(past(rect)),
+      area: area(node, rect, (rtl ? 0 : width) + scrollX),
     }))
     .sort((a, b) => b.out - a.out);
 
@@ -320,13 +346,23 @@
     const left = box.getBoundingClientRect().left + box.clientLeft;
     const right = left + box.clientWidth;
     let cut = 0;
+    let edge = right;
     for (const line of rectsOf(node)) {
-      if (line.left < right - 0.5 && line.right > right + 1) cut = Math.max(cut, line.right - right);
-      if (line.right > left + 0.5 && line.left < left - 1) cut = Math.max(cut, left - line.left);
+      if (line.left < right - 0.5 && line.right > right + 1 && line.right - right > cut) {
+        [cut, edge] = [line.right - right, right];
+      }
+      if (line.right > left + 0.5 && line.left < left - 1 && left - line.left > cut) {
+        [cut, edge] = [left - line.left, left];
+      }
     }
     if (cut === 0 || !shown(parent) || pictured(parent) || moving(parent, box, left, right)) continue;
     reported.add(box);
-    const finding = { element: name(box), text: snippet(node.data), cut: round(cut) };
+    const finding = {
+      element: name(box),
+      text: snippet(node.data),
+      cut: round(cut),
+      area: area(box, box.getBoundingClientRect(), edge + scrollX),
+    };
     // The container draws an ellipsis on its own lines, not in a flex item or a block inside it.
     const dots = style.textOverflow === 'ellipsis' && blockOf(parent, () => true, box) === box;
     (dots ? ellipsis : clipped).push(finding);
@@ -355,7 +391,10 @@
     for (const node of texts(element)) {
       if (!unread(node, element)) most = Math.max(most, linesOf(rectsOf(node)).length);
     }
-    if (most > 1) wraps.push({ element: name(element), text: snippet(label), lines: most });
+    if (most > 1) {
+      const found = { element: name(element), text: snippet(label), lines: most };
+      wraps.push({ ...found, area: area(element, element.getBoundingClientRect()) });
+    }
   }
 
   // Headings whose last line holds one word under a line of several: balancing the lines would
@@ -380,7 +419,12 @@
     const lines = linesOf(words.filter((word) => word.block === block), ({ rect }) => rect);
     const [above, last] = lines.slice(-2);
     if (lines.length > 1 && last.length === 1 && above.length > 1) {
-      orphans.push({ element: name(heading), text: snippet(readable(heading)), word: last[0].word });
+      orphans.push({
+        element: name(heading),
+        text: snippet(readable(heading)),
+        word: last[0].word,
+        area: area(heading, heading.getBoundingClientRect()),
+      });
     }
   }
 
@@ -397,8 +441,12 @@
         width: round(box.width),
         height: round(box.height),
         styles: Object.fromEntries(styles.map((property) => [property, style.getPropertyValue(property)])),
+        area: area(element, box),
       };
     }),
   }));
-  return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected };
+  // The page's size and scroll, where --crops are taken. The body's own scroll size counts
+  // what overflow-x on html and body cuts off, which no capture shows.
+  const frame = [root.scrollWidth, root.scrollHeight, scrollX, scrollY];
+  return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected, frame };
 })

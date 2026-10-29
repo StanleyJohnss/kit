@@ -1,0 +1,15 @@
+# kit test stages; `kit pr open --checks` puts their results on HEAD into the PR body.
+
+[test.fmt]
+command = "cargo fmt --check"
+paths = ["src/**", "rustfmt.toml"]
+
+[test.clippy]
+command = "cargo clippy --all-targets -- -D warnings"
+paths = ["src/**", "vendor/**", "Cargo.*"]
+timeout = 1200
+
+[test.test]
+command = "cargo test"
+paths = ["src/**", "vendor/**", "Cargo.*"]
+timeout = 1200
