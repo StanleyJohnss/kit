@@ -18,9 +18,12 @@ come from the transcript study described there.
   - `[page]`: how the browser commands open the project's pages. `consent` is the cookie
     consent kit puts in `localStorage` before the page's scripts run, so the cookie banner
     stays hidden: by default `<project>:consent` = `essential`, `false` turns it off, and a
-    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item;
+    table such as `{ key = "cookie-consent", value = "accepted" }` sets another item. `pages`
+    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check`;
   - `[shot]`: defaults and presets of `kit shot`;
-  - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`.
+  - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
+  - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
+  - `[test.NAME]`: the stages of `kit test`.
 - Commands that start a browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, so parallel agents take turns. There are `KIT_BROWSER_SLOTS`
   slots, by default half the cores and at least 2. A command that waits for a slot says so on
@@ -141,6 +144,13 @@ Errors are printed per screen.
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
 
+Next, with `kit img diff` of two folders: `--pages` shoots the page list of `kit.toml` (`pages`
+in the `[page]` table, shared with `kit site check`) against the base URL from `--base` (later
+from `kit dev`), at the widths and schemes of the settings, with today's file names, into one
+folder. The scenario: shoot on main, change, shoot on the branch, diff the two folders; with
+`--serve` kit starts and stops the server. It replaces acme-dashboard's `capture-app.sh` (98
+runs), which stopped Studio with `pkill -f`, and `compare.mjs` (~230 runs).
+
 ## kit probe — layout measurements
 
 `kit probe TARGET [flags]` opens the page at each width the way `kit shot` does (a fresh
@@ -243,6 +253,9 @@ inline Pillow snippets.
   corner, and the pixels only one of them has are red. The line gives the sizes when they
   differ, the counts, their share of the pixels and the box around the red pixels. Red pixels
   exit with 1.
+- Next, `diff DIR_A DIR_B` pairs the files of two folders by relative path, prints a line per
+  pair as above, lists the files without a pair, and builds a sheet of the changed pairs: A, B
+  and the difference under labels. Differences or unpaired files exit with 1.
 - `convert FILE... --format png|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP lossless.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
@@ -494,9 +507,41 @@ deleted runtime/kit-pr/
 
 General cleanup stays with `box-hygiene`.
 
-**`issue`**: `show N [--comments]`, `comment N --file F`, `edit N --replace OLD NEW | --tick
-TEXT`, `close N [--comment F]`, `new --title T --body-file F`. Agents wrote `issue_edit.py` 53
-times.
+**`kit issue`** shows, edits and opens issues; agents wrote `issue_edit.py` 53 times. Each
+write prints one line: the number, what it did, the URL and, for `edit`, what changed or, for
+`close --comment`, the comment's URL. With `--json` it prints the same as an object whose
+`detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
+the issue endpoints too, and kit would otherwise close or rewrite the PR.
+
+```
+#14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
+```
+
+- `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
+  each comment under a line with its author, time and URL.
+- `comment N --file F` adds a comment with the file's text.
+- `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
+  `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
+  `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
+  update` does. `--tick` checks the one `- [ ]` line (at any indent) that contains `TEXT`; it
+  exits 2 when no unticked line or several contain it, and says so when the matching item is
+  already ticked.
+- `close N [--comment F]` comments first, then closes; an issue that is not open exits 1. The
+  close sends no `content_version`: it changes only the state, and Gitea would refuse it with
+  409 after an edit made since the read, with the comment already posted.
+- `new --title T --body-file F` opens an issue.
+
+**`issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label bug] [--to N | --new]`**
+files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
+issue in 26.
+
+- `--repo toolkit` means `owner/toolkit`; without `--repo` the repository comes from origin.
+- kit first searches the open issues by the title's words. With none similar it creates the
+  issue and prints `#N created URL`. With similar ones it writes nothing, prints the candidates
+  (number, title, date) and exits 1; the agent repeats with `--to N`, a comment on N, or
+  `--new`.
+- It sets the label when the repository has it, else warns, and appends to the body where the
+  bug was found: the slug and SHA of the current project.
 
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
@@ -545,40 +590,227 @@ request short and it times out, kit names what the attempt before it saw. `--jso
 
 ## kit site check — site checks
 
-Walks the pages from the sitemap or from `kit.toml`. For each page it checks:
+`kit site check TARGET [--timeout 30]` opens every page of a site at 1440, 390 and 360 and
+checks it the way `~/dev/appdock/tests/smoke.spec.ts` does. TARGET is a site such as
+`localhost:4321` or `https://example.com`. The pages are, in order:
 
-- a 200 response;
-- no `pageerror` and no console errors;
-- no horizontal scroll at 360 and 390;
+- `pages` in `[page]` of `kit.toml`, paths on TARGET;
+- the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
+  with their production host replaced by TARGET's;
+- TARGET alone, with a note on stderr.
+
+Each page opens as in `kit probe` (a fresh browser context, cookie consent from `[page]`,
+network idle, fonts, a fresh start when the dev server reloads the page). The problems, one
+line each, after the page's path:
+
+```
+/ dash: span "…tickets during April–September 2025 than…"
+/customers/ dash: span "…e: 2 days, July 2025–June 2026, versus 1…"
+/integrations/ duplicate: p.int-text "Route AppDock app requests for approval." 2 times
+/ forbidden "beta": p "This is a beta release of the dashboard …"
+/ anchor: a "Pricing" -> #pricing: no such element
+/ 360 overflow 28px: div +28
+/ console error: analytics failed to load
+/gone.html status 404
+/about.html no problems
+kit: problems on 4 of 22 pages
+```
+
+- `status N`: a response other than 200;
+- `page error` and `console error`: what Playwright's `pageerror` and `console` events give,
+  except the failed load of a page whose status is already reported;
+- overflow at any of the three widths, the line of `kit probe` after the width;
+- `dash`: an em or en dash in visible text;
+- `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
+  case, such as `forbidden = ["бета", "демо", "макет"]`;
+- `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
+  page shows more than once;
+- `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
+  has, by `id` or `name` (`#top` is fine), as on a one-page site whose section was renamed;
+- `did not load`: the page did not open within `--timeout`; its other widths are skipped.
+
+The text checks read visible text, as `kit probe` does: text inside `[role=img]` mockups,
+`[inert]` and `aria-hidden` boxes and hidden text are left out. Each problem prints once per
+page, 20 at most, and a page without problems prints `no problems`. Warnings (a busy network,
+fonts still loading) print as `warning:` lines and leave the exit code alone. Problems on any
+page exit 1. `--json` prints an array with one object per page: `url`, `status`, `problems`
+and `warnings`. `--timeout` bounds the browser slot, each sitemap and each page load.
+
+Next:
+
 - accessibility by axe WCAG 2.2 AA, without the `[role=img]` mockups and sandboxed frames, as
-  in `~/dev/appdock/scripts/axe.mjs`. axe-core is embedded in the binary and runs in the page;
-- texts: dashes, forbidden words from `kit.toml` («бета», «демо», «макет»), identical blocks on
-  a page, the header links of a one-page site.
+  in `~/dev/appdock/scripts/axe.mjs` and `tests/a11y.spec.ts`; axe-core embedded in the binary
+  and run in the page;
+- `--live URL`: noindex and robots, the sitemap, OG images, TLS and redirects.
 
-`--live URL` also checks noindex and robots, the sitemap, OG images, TLS and redirects. The
-model tests are `~/dev/appdock/tests/{smoke,a11y}.spec.ts`.
+## kit test — test selection
 
-## kit test --changed — test selection
+`kit test --changed | --all | --rerun-failed [--profile P] [--keep-going]` runs the project's
+test stages from `kit.toml` and prints one line per stage: name, `ok` or `FAILED`, seconds and
+the log, then a summary. It exits 1 when a stage failed. The models are
+`~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
+(flock, a log, an exit marker).
 
-Stages are a table in `kit.toml`: command, path glob, profile, weight. The stages whose paths
-the changes against the base touch are run. Also:
+```toml
+[test.unit]
+command = "cargo test"
+paths = ["src/**", "Cargo.*"]
+profiles = ["quick"]
 
-- `--all`, `--rerun-failed`, `--keep-going`;
-- a summary and logs on disk;
-- a flock slot.
+[test.e2e]
+command = "pnpm exec playwright test"
+paths = ["site/**", "tests/**"]
+weight = 2
+```
 
-Models: `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh`
-wrappers (flock, a temporary HOME, a log, an exit marker).
+- A stage is `[test.NAME]`, run in the order of the file. The name takes ASCII letters,
+  digits, `-` and `_`. `command` is a shell line, run with `sh -c` at the project root, so
+  `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
+  relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one.
+  Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
+  `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
+  slots the stage takes.
+- `--changed` takes the files changed since the merge base with origin's default branch
+  (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
+  unstaged changes, both names of a rename, and untracked files that git does not ignore. It
+  runs the stages whose paths match one of them; without changes or matches it says so and
+  exits 0.
+- `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
+  worktree's runs and have not passed since, kept in `<state>/test/`: each run records the
+  stages it ran and keeps the earlier record of the others. `--profile P` keeps the stages of
+  profile P; a profile no stage has exits 2.
+- A failure stops the run, and the stages after it print `skipped`; `--keep-going` runs them.
+- Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
+  with `kit: exit N after S s`. When the stage's shell exits, kit kills what it left running
+  in its group.
+- A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
+  all at once. Waiters poll, so they get no fixed order, but one that waits for several slots
+  is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
+  the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
+  positive number exits 2.
+- `--timeout S`, 600 by default, bounds a stage's wait for slots and then its run. A stage that
+  runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
+  SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends the running stage's group the same way and
+  exits with 128 + the signal.
+- `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
+  `seconds`, `log` and `note`.
+
+Next: a stage's own timeout and environment (a temporary HOME as in `suite.sh`), stages in
+parallel, removal of old runs.
+
+## kit sessions — transcripts
+
+`kit sessions` only reads: it searches and counts the transcripts of Claude Code and Codex.
+About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
+a parser again.
+
+- **`sessions grep PATTERN [--since 14d] [--project NAME] [--in prompts|replies|commands|output]`**
+  prints the matches newest first, one line each: time, project, short session id, role and a
+  fragment of ~160 characters. It prints 50 lines by default, then the count of the rest.
+- **`sessions cmds [--since] [--project] [--match REGEX]`** groups shell commands by program and
+  subcommand (`git diff`, `tea api`, `kit shot`) with their count, share of errors and output
+  size. With `--match` it prints the matching commands per day and project, and three examples.
+- **`sessions scripts [--since] [--project]`** lists the agents' scratch scripts, written with
+  Write or a heredoc into `/tmp`, a scratchpad, `runtime/` or a job folder, grouped by name
+  without digits (`shot`, `split`, `crop`, `measure`), with their run counts: the second half of
+  the adoption check.
+
+The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
+`~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders included and a file reached through
+symlinks counted once, and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`. The Mac holds
+9.6 GB of Claude transcripts and 1 GB of Codex, box 7.5 GB and 153 MB. Token usage is left out:
+box has it (`claude-usage`, usage in `box-info`), design rule 14.
+
+The formats:
+
+- Claude puts `tool_use` (`id`, `name`, `input`) in assistant lines and `tool_result`
+  (`tool_use_id`, `content`, `is_error`) in user lines, and a `timestamp` on every line. After
+  a resume the same line can appear in several files, so a call counts once by its id.
+- Codex lines are `{"type":"response_item","payload":...}`. Shell is a `function_call` named
+  `exec_command` (JSON arguments `cmd` and `workdir`), with its output in
+  `function_call_output` ("Process exited with code N", "Wall time"). Newer sessions wrap calls
+  in a `custom_tool_call` named `exec` whose input is JS with one or more
+  `tools.exec_command({"cmd": ...})`, and `custom_tool_call_output` has no exit code. Files
+  created by `apply_patch` show as `*** Add File: PATH`.
+
+## kit replace — text in files
+
+`kit replace` changes multi-line text in files without a heredoc, `sed -i` or a scratch script.
+`sed -i` and `perl -i` appear in ~8,900 commands, ~270 scratch scripts have `edit` in their
+name, and box's worktree isolation refused `sed` with a computed value 76 times.
+
+- **`kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--count N]
+  [--regex]`** replaces the old text with the new; `--regex` reads the old text as a regular
+  expression.
+- **`kit replace DOC.md --section '## Heading' --new-file F`** replaces the section from the
+  heading to the next heading of the same or a higher level.
+
+A PATH is a file, a folder (only its files under git) or a quoted glob that kit expands itself,
+since zsh fails on a glob without matches.
+
+All or nothing: kit checks every file first. When the matches are not as many as expected
+(`--count N` for all files together; without it, at least one in each named file), it writes
+nothing, prints the count per file and exits 1. Otherwise it prints `path: N` per changed file
+and a total, and writes each file through a temporary file that keeps its permissions, like
+`kit img`.
 
 ## kit ssh run, kit deploy
 
-**`ssh run ALIAS SCRIPT [--out F] [--timeout S]`**
+**`ssh run ALIAS SCRIPT [--write] [--out F] [--timeout 60] [--lines 80]`** runs a local script
+on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
+`-` or holds a space exits 2, so it cannot pass an ssh option.
 
-- only reads by default;
-- changes go through `--write` or a separate subcommand, so that auto mode can tell them
-  apart: the classifier refused 80 commands, 37 of them on remote hosts;
-- the script goes through stdin (`bash -s`, `python3 -`) with `BatchMode=yes`, and the output is
-  saved.
+- The script goes through stdin to `ssh -o BatchMode=yes -T -- ALIAS bash -O extglob -s`, or
+  `python3 -` for a `.py` file or a python shebang (`#!/usr/bin/env python3`). A `bash` or `sh`
+  shebang and none run with bash; any other shebang, and a script that cannot be read, exit 2.
+  The shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs
+  `bash -O extglob -e -s`, `#!/usr/bin/env -S bash -euo pipefail` runs
+  `bash -O extglob -euo pipefail -s`, `#!/usr/bin/python3 -u` runs `python3 -u -`; an option
+  with characters other than letters, digits and `-_.,=+/:` exits 2. kit sends a bash script
+  wrapped in `{ ` and `}`, so bash reads it whole before it runs any of it: a command in it
+  that reads stdin (`cat`, `ffmpeg`, `docker exec -i`) gets an empty stdin, and a script cut
+  short in transfer fails as a syntax error instead of running in part. bash's errors and
+  `$LINENO` keep the script's own line numbers. Because bash parses the script before any of
+  its `shopt` lines run, kit turns extglob on itself, and an alias the script defines is not
+  expanded in it: use a function instead. `python3 -` reads the whole script before it runs
+  it too. BatchMode makes
+  ssh fail at once where it would ask for a password or to accept a new host key.
+- stdout and stderr go to one file: `--out F` (replaced if it exists; the script itself exits
+  2), else
+  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write].log` in kit's output directory. kit prints all the lines
+  when there are at most `--lines`, else the first half and the last half around a line naming
+  the file, each line cut to 200 characters, then a summary line:
+
+```
+$ kit ssh run web check-nginx.sh --lines 4
+/dev/vda2       394G  145G  229G  39% /
+-- No entries --
+[118 lines cut, all of them in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log]
+GET /api/119 200
+GET /api/120 200
+web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log
+```
+
+- ssh runs in a process group of its own. After `--timeout` seconds, or on Ctrl-C, SIGTERM or
+  SIGHUP, kit kills the group with SIGKILL, ssh and a `ProxyCommand` it started together. The
+  script on the host gets no signal (sshd sends SIGHUP only with a terminal): it goes on to its
+  remaining lines and runs until it ends or writes to the closed connection, so check the host
+  before running a `--write` script again. A timeout exits 1 with `ssh stopped after Ns`; a
+  signal exits 128 + the signal.
+- The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
+  255 means no connection or login, or a script that exited 255. `--json` prints `host`,
+  `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`
+  and the `shown` lines.
+
+Reading is the default; `--write` declares that the script changes the host: files, packages,
+services, users, data. It changes how kit runs nothing: kit cannot see what a script does. It
+puts `write` instead of `read` in the summary line and in `--json`, and `-write` in the default
+log name. The flag is for auto mode, which refused 80 commands, 37 of them on remote hosts: a
+`kit ssh run` without `--write` is a read-only inspection, and an agent that passes no
+`--write` for a script that writes misleads it.
+
+`ssh run` is built and merged on its own, before `deploy`.
 
 **`deploy`**:
 

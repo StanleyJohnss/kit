@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
+use chromiumoxide::Page;
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
@@ -190,6 +191,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
+/// The overflow line `kit probe` prints for the page as it is now; None without overflow.
+pub async fn overflow(page: &Page) -> Result<Option<String>, Stop> {
+    let options = serde_json::json!({ "selects": [], "styles": [] });
+    match evaluate(page, format!("({PROBE})({options})")).await? {
+        Answer::Report(report) => Ok(report.overflow()),
+        Answer::Invalid { invalid } => Err(Stop::Failed(anyhow!(invalid))),
+    }
+}
+
 impl Report {
     /// Overflow or content cut off at the edge, clipped text, wrapping buttons and selectors
     /// that match nothing.
@@ -200,28 +210,34 @@ impl Report {
             + self.selected.iter().filter(|selected| selected.elements.is_empty()).count()
     }
 
+    /// The overflow line: how far the page scrolls sideways, or that overflow-x on html and
+    /// body cuts content off, with the boxes past the edge.
+    fn overflow(&self) -> Option<String> {
+        if self.overflow <= 0 && self.culprits.is_empty() {
+            return None;
+        }
+        let culprits: Vec<String> = (self.culprits.iter().take(SHOWN))
+            .map(|culprit| match &culprit.text {
+                Some(text) => format!("{} {text:?} +{}", culprit.element, culprit.out),
+                None => format!("{} +{}", culprit.element, culprit.out),
+            })
+            .collect();
+        let mut line = match self.overflow {
+            overflow if overflow > 0 => format!("overflow {overflow}px"),
+            _ => "cut off by overflow-x on html and body".to_owned(),
+        };
+        if !culprits.is_empty() {
+            line = format!("{line}: {}", culprits.join(", "));
+        }
+        if self.culprits.len() > SHOWN {
+            line = format!("{line} and {} more", self.culprits.len() - SHOWN);
+        }
+        Some(line)
+    }
+
     /// The lines of one width, without the width.
     fn lines(&self, styles: &[String]) -> Vec<String> {
-        let mut lines = Vec::new();
-        if self.overflow > 0 || !self.culprits.is_empty() {
-            let culprits: Vec<String> = (self.culprits.iter().take(SHOWN))
-                .map(|culprit| match &culprit.text {
-                    Some(text) => format!("{} {text:?} +{}", culprit.element, culprit.out),
-                    None => format!("{} +{}", culprit.element, culprit.out),
-                })
-                .collect();
-            let mut line = match self.overflow {
-                overflow if overflow > 0 => format!("overflow {overflow}px"),
-                _ => "cut off by overflow-x on html and body".to_owned(),
-            };
-            if !culprits.is_empty() {
-                line = format!("{line}: {}", culprits.join(", "));
-            }
-            if self.culprits.len() > SHOWN {
-                line = format!("{line} and {} more", self.culprits.len() - SHOWN);
-            }
-            lines.push(line);
-        }
+        let mut lines: Vec<String> = self.overflow().into_iter().collect();
         let cut = |kind: &str, found: &Cut| {
             format!("{kind}: {} {:?} by {}px", found.element, found.text, found.cut)
         };
