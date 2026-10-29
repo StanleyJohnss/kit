@@ -333,7 +333,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let steps = args
         .steps
         .as_deref()
-        .map(|path| steps::read(path, &url, args.slice.is_some()))
+        // With several views every file name ends in the view's suffix, after the strips'.
+        .map(|path| steps::read(path, &url, args.slice.is_some() && views.len() == 1))
         .transpose()?;
     let out = args.out.as_deref().map(|out| (out, named.is_some()));
     let several_schemes = schemes.len() > 1;
@@ -492,7 +493,11 @@ async fn capture(
     let visit = page::visit(browser, load, view, async |page| {
         let _: bool = evaluate(page, HIDE_CARET.into()).await?;
         let options = serde_json::to_string(&plan.prepare).unwrap_or_default();
-        let _: bool = evaluate(page, format!("({PREPARE})({options}, {FULL_PAGE_SIZE})")).await?;
+        let script = format!("({PREPARE})({options}, {FULL_PAGE_SIZE})");
+        if let Some(selector) = evaluate::<Option<String>>(page, script).await? {
+            let error = format!("--hide or [page] hide {selector}: not a CSS selector");
+            return Err(Stop::Failed(usage(error)));
+        }
         let shots = screenshot(page, plan, view).await?;
         let overflow: i64 = evaluate(
             page,
@@ -738,31 +743,38 @@ pub async fn element_clip(
     Ok((enclosing(x, y, width, height), fits))
 }
 
-/// `--hide`, the `[page]` hide list and `--unstick`, given the page's size. A hidden element
-/// keeps its space (`visibility: hidden`). Sticky elements become static. Fixed ones in the
-/// viewport become absolute with their size, without transitions, as far from the left of the
-/// page as from the left of the viewport and at the same distance from the top of the page as
-/// from the top of the viewport, or from the bottom when their middle is in the lower half of
-/// the viewport. A fixed element with a size parked outside the viewport, such as a closed
+/// `--hide`, the `[page]` hide list and `--unstick`, given the page's size, in the document and
+/// its open shadow roots; it returns the first selector the browser does not parse, or null. A
+/// hidden element keeps its space (`visibility: hidden`). Sticky elements become static. Fixed
+/// ones in the viewport become absolute with their size, without transitions, as far from the
+/// left of the page as from the left of the viewport and at the same distance from the top of
+/// the page as from the top of the viewport, or from the bottom when their middle is below the
+/// middle of the viewport: a full-height sidebar stays at the top. A fixed element with a size parked outside the viewport, such as a closed
 /// drawer or bottom sheet, is hidden: as absolute it would enlarge the page, and left fixed it
 /// would be painted under the first viewport of a capture beyond it. A fixed element with no
 /// size, such as a wrapper of toasts, is moved like the others.
 const PREPARE: &str = "(options, [, pageHeight]) => {
+  const roots = [document];
+  for (let index = 0; index < roots.length; index++) {
+    for (const element of roots[index].querySelectorAll('*')) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+    }
+  }
   if (options.hide.length) {
     const sheet = new CSSStyleSheet();
     for (const selector of options.hide) {
       try {
         document.querySelector(selector);
+        sheet.insertRule(`${selector} { visibility: hidden !important; }`, sheet.cssRules.length);
       } catch {
-        throw new Error(`--hide ${selector}: not a CSS selector`);
+        return selector;
       }
-      sheet.insertRule(`${selector} { visibility: hidden !important; }`, sheet.cssRules.length);
     }
-    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    for (const root of roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
   }
   if (options.unstick) {
     const fixed = [], parked = [];
-    for (const element of document.querySelectorAll('*')) {
+    for (const element of roots.flatMap((root) => [...root.querySelectorAll('*')])) {
       const style = getComputedStyle(element);
       if (style.position === 'sticky') element.style.setProperty('position', 'static', 'important');
       if (style.position !== 'fixed') continue;
@@ -777,7 +789,7 @@ const PREPARE: &str = "(options, [, pageHeight]) => {
     }
     for (const [element, box, width, height] of fixed) {
       const set = (name, value) => element.style.setProperty(name, value, 'important');
-      const y = box.top + box.height / 2 < innerHeight / 2 ? box.top : pageHeight - innerHeight + box.top;
+      const y = box.top + box.height / 2 <= innerHeight / 2 ? box.top : pageHeight - innerHeight + box.top;
       set('transition', 'none');
       set('position', 'absolute');
       set('width', width);
@@ -791,7 +803,7 @@ const PREPARE: &str = "(options, [, pageHeight]) => {
       set('top', `${y - moved.top - scrollY}px`);
     }
   }
-  return true;
+  return null;
 }";
 
 /// `--freeze` and `--at`: every animation of the document (CSS animations and transitions and
