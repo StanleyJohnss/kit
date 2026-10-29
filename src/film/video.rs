@@ -331,14 +331,46 @@ extern "C" fn caught(signal: libc::c_int) {
     CAUGHT.store(signal, Ordering::SeqCst);
 }
 
+/// SIGINT, SIGTERM and SIGHUP caught while ffmpeg or ffprobe runs. A signal kit ignored at
+/// start (under nohup or `trap '' HUP`, in a background job) stays ignored. Dropping it restores
+/// the previous actions, so a signal outside a run acts as it did before.
+struct Signals(Vec<(libc::c_int, libc::sigaction)>);
+
+impl Signals {
+    fn catch() -> Signals {
+        let mut saved = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut old);
+                if old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = caught as extern "C" fn(libc::c_int) as usize;
+                libc::sigaction(signal, &action, &mut old);
+                saved.push((signal, old));
+            }
+        }
+        Signals(saved)
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for (signal, old) in &self.0 {
+            // SAFETY: restores the action sigaction gave back.
+            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+        }
+    }
+}
+
 /// Runs ffmpeg or ffprobe in its own process group. A Ctrl-C or a kill of kit's group does not
 /// reach that group, so kit catches those signals, kills the group, removes `temp` and exits.
 /// A failure gives the last line the program logged.
 fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
-        unsafe { libc::signal(signal, caught as *const () as libc::sighandler_t) };
-    }
+    let signals = Signals::catch();
     let name = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .stdin(Stdio::null())
@@ -358,15 +390,16 @@ fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
             // the group id, cannot pass to an unrelated process.
             process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
             let _ = child.wait();
-            if let Some(temp) = temp {
-                let _ = fs::remove_file(temp);
-            }
-            // After SIGHUP the terminal may be gone, and eprintln! would panic.
-            let _ = writeln!(std::io::stderr(), "kit: interrupted");
-            std::process::exit(128 + signal);
+            interrupted(temp, signal);
         }
         thread::sleep(Duration::from_millis(10));
     };
+    drop(signals);
+    // A signal caught after the program's last check would be lost once the actions are back.
+    let signal = CAUGHT.load(Ordering::SeqCst);
+    if signal != 0 {
+        interrupted(temp, signal);
+    }
     let output = Output {
         status,
         stdout: stdout.join().unwrap_or_default(),
@@ -378,6 +411,16 @@ fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
         bail!("{name} failed ({}): {}", output.status, last.trim());
     }
     Ok(output)
+}
+
+/// Removes `temp` and exits with 128 plus the signal kit caught.
+fn interrupted(temp: Option<&Path>, signal: libc::c_int) -> ! {
+    if let Some(temp) = temp {
+        let _ = fs::remove_file(temp);
+    }
+    // After SIGHUP the terminal may be gone, and eprintln! would panic.
+    let _ = writeln!(std::io::stderr(), "kit: interrupted");
+    std::process::exit(128 + signal);
 }
 
 /// Reads a child's pipe to its end on a thread of its own, so a full pipe cannot stall it.

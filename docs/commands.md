@@ -509,7 +509,8 @@ colon stays a file name. The video's size is the picture's after the stream's ro
 ffmpeg decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's,
 up to the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C,
 SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its temporary file and exits with
-128 plus the signal.
+128 plus the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays
+ignored, and the encode goes on.
 
 **`kit film look MP4 --at T1,T2… | --every S [--crop X,Y,W,H] [--zoom F] [--sheet] [--out DIR]`**
 saves the frames at those times as `look-T.png` in `film/NAME/` of kit's output directory, NAME
