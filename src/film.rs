@@ -37,6 +37,7 @@ use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
 use crate::{doctor, process, slot, soundtrack, tools};
 
+mod music;
 mod video;
 
 #[derive(clap::Subcommand)]
@@ -55,6 +56,8 @@ pub enum Command {
     Web(video::WebArgs),
     /// Mix the soundtrack alone to an M4A, or measure its loudness.
     Sound(SoundArgs),
+    /// Measure a track's tempo, its drop and the drums' offset from it, for film.json's music.
+    Music(music::Args),
 }
 
 #[derive(clap::Args)]
@@ -163,6 +166,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Probe(args) => video::probe(ctx, args),
         Command::Web(args) => video::web(ctx, args),
         Command::Sound(args) => sound(ctx, args),
+        Command::Music(args) => music::measure(ctx, args),
     }
 }
 
