@@ -368,7 +368,7 @@ fn capture_html(ctx: &Ctx, args: &Args, preset: &Defaults, dpr: f64) -> Result<V
     let timeout = Duration::from_secs(args.timeout);
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
-    let drawn = browser::run(&chromium.path, timeout, async |browser| {
+    let drawn = browser::run(&chromium.path, timeout, &[], async |browser| {
         let mut drawn = Vec::new();
         for &scheme in &schemes {
             let dark = scheme == Scheme::Dark;
