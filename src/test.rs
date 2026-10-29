@@ -565,7 +565,8 @@ fn run_dir(base: &Path) -> Result<(PathBuf, File)> {
 /// same second. None for a name `run_dir` does not make.
 fn run_key(name: &str) -> Option<(&str, u32)> {
     let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-    let stamp = name.get(..15)?;
+    // ASCII, so the byte slices below fall on character boundaries.
+    let stamp = name.get(..15).filter(|stamp| stamp.is_ascii())?;
     if !(digits(&stamp[..8]) && &stamp[8..9] == "-" && digits(&stamp[9..])) {
         return None;
     }
@@ -602,6 +603,10 @@ fn prune(base: &Path, current: &Path, keep: usize) {
         // Another run's directory stays while that run holds its lock.
         match File::open(&dir).map(|file| file.try_lock().map(|()| file)) {
             Ok(Ok(_lock)) => {
+                // A directory with more than stage logs is not kit's: --out may name any folder.
+                if !only_logs(&dir) {
+                    continue;
+                }
                 if let Err(error) = fs::remove_dir_all(&dir) {
                     warn(&dir, &error);
                 }
@@ -610,6 +615,18 @@ fn prune(base: &Path, current: &Path, keep: usize) {
             Ok(Err(TryLockError::Error(error))) | Err(error) => warn(&dir, &error),
         }
     }
+}
+
+/// Whether `dir` holds nothing but the files `<stage>.log` that kit writes.
+fn only_logs(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.into_iter().all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && entry.file_name().as_bytes().ends_with(b".log")
+            })
+        })
+    })
 }
 
 /// The names of the directories in `base`, symlinks left out.
@@ -913,6 +930,7 @@ mod tests {
             "20261029-1200",
             "20261029-120000-1",
             "20261029-120000-x",
+            "1234567\u{e9}-123456",
         ]
         .map(String::from)
         .into();
@@ -929,10 +947,13 @@ mod tests {
     fn prune_leaves_runs_another_run_holds() {
         let base = std::env::temp_dir().join(format!("kit-test-prune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        for name in ["20261029-100000", "20261029-110000", "20261029-120000", "notes"] {
+        for name in ["20261029-090000", "20261029-100000", "20261029-110000", "20261029-120000"] {
             fs::create_dir_all(base.join(name)).unwrap();
         }
+        fs::create_dir_all(base.join("notes")).unwrap();
         fs::write(base.join("20261029-100000/unit.log"), "x").unwrap();
+        // Not kit's run: it holds more than stage logs.
+        fs::write(base.join("20261029-090000/backup.tar"), "x").unwrap();
         let held = File::open(base.join("20261029-110000")).unwrap();
         held.lock_shared().unwrap();
         prune(&base, &base.join("20261029-120000"), 1);
@@ -942,6 +963,6 @@ mod tests {
             .collect();
         left.sort();
         fs::remove_dir_all(&base).unwrap();
-        assert_eq!(left, ["20261029-110000", "20261029-120000", "notes"]);
+        assert_eq!(left, ["20261029-090000", "20261029-110000", "20261029-120000", "notes"]);
     }
 }

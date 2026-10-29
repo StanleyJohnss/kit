@@ -1558,8 +1558,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   left running in its group.
 - Each run removes the oldest run directories of `test/`, or of `--out DIR`, beyond the newest
   `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
-  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, and
-  other files and directories there stay. The current run's directory stays, and so does one
+  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, that
+  hold nothing but `.log` files; other files and directories there stay. The current run's directory stays, and so does one
   that another run still holds, by a shared flock on the directory for the length of the run.
 - While a stage runs, its group has the pidfile
   `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
