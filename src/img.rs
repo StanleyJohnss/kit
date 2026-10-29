@@ -21,11 +21,12 @@ use crate::Ctx;
 use crate::output::{FileResult, print_files, print_json, size, usage};
 use crate::project::{default_out, uid};
 
+mod dirs;
 mod sheet;
 mod svg;
 
 pub use sheet::{SheetArgs, draw_sheet};
-pub use svg::size as svg_size;
+pub use svg::{draw_source as draw_svg, is_svg, size as svg_size};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -40,7 +41,7 @@ pub enum Command {
     Zoom(ZoomArgs),
     /// Cut tall images into strips.
     Slice(SliceArgs),
-    /// Compare two images, draw where they differ and exit 1 when they do.
+    /// Compare two images or two folders, draw where they differ and exit 1 when they do.
     Diff(DiffArgs),
     /// Write images in another format.
     Convert(ConvertArgs),
@@ -107,12 +108,14 @@ pub struct SliceArgs {
 
 #[derive(clap::Args)]
 pub struct DiffArgs {
+    /// An image, or a folder whose images are paired with B's by relative path.
     a: PathBuf,
     b: PathBuf,
     /// The largest channel difference, 0 to 255, that still counts as the same.
     #[arg(long, default_value_t = 24)]
     threshold: u8,
-    /// The file or directory for the picture of the difference [default: kit's output directory].
+    /// The file or directory for the picture of the difference; for folders, the directory of
+    /// the pictures and the sheet [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
 }
@@ -464,15 +467,36 @@ struct DiffReport {
 }
 
 fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
+    if args.a.is_dir() || args.b.is_dir() {
+        return dirs::diff(ctx, args);
+    }
     // The picture is a PNG unless --out names another format, and replaces neither image.
     let a = std::slice::from_ref(&args.a);
     let (jobs, _) = name_results(ctx, a, args.out.as_deref(), "-diff", None, Some(Format::Png))?;
     let b = Input::open(&args.b)?;
     check_paths(&jobs, &[&b], false)?;
-    let Job { input: a, path, format, .. } = jobs.into_iter().next().expect("one image, one job");
+    let job = jobs.into_iter().next().expect("one image, one job");
+    let report = compare(job, &b, args.threshold)?;
+    if ctx.json {
+        print_json(&report)?;
+    } else {
+        print_diff(&report);
+    }
+    if report.differing > 0 { Err(anyhow!("the images differ")) } else { Ok(()) }
+}
+
+/// The size of the picture of the difference between `a` and `b`: both over each other.
+fn diff_size(a: &Input, b: &Input) -> (u32, u32) {
+    (a.width.max(b.width), a.height.max(b.height))
+}
+
+/// Compares the input of `job` with `b` and writes the picture of the difference to the job's
+/// file when they differ at all.
+fn compare(job: Job, b: &Input, threshold: u8) -> Result<DiffReport> {
+    let Job { input: a, path, format, .. } = job;
     // Images of different sizes are compared over each other, and the rows or columns only one
     // of them has count as differing.
-    let (width, height) = (a.width.max(b.width), a.height.max(b.height));
+    let (width, height) = diff_size(&a, b);
     check_size(width, height, format)?;
     let (pixels_a, pixels_b) = (a.load()?.into_rgba8(), b.load()?.into_rgba8());
     let mut picture = RgbImage::new(width, height);
@@ -485,7 +509,7 @@ fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
         };
         *shown = match delta {
             Some(0) => faded(pixels_a.get_pixel(x, y)),
-            Some(delta) if delta <= args.threshold => {
+            Some(delta) if delta <= threshold => {
                 close += 1;
                 Rgb([255, 190, 0])
             }
@@ -504,27 +528,21 @@ fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     let earlier_picture = (picture.is_none() && path.exists()).then_some(path);
     let pixels = u64::from(width) * u64::from(height);
     let (a_size, b_size) = ([a.width, a.height], [b.width, b.height]);
-    let report = DiffReport {
+    Ok(DiffReport {
         a: a.path,
-        b: b.path,
+        b: b.path.clone(),
         a_size,
         b_size,
         width,
         height,
         pixels,
-        threshold: args.threshold,
+        threshold,
         differing,
         close,
         area,
         picture,
         earlier_picture,
-    };
-    if ctx.json {
-        print_json(&report)?;
-    } else {
-        print_diff(&report);
-    }
-    if differing > 0 { Err(anyhow!("the images differ")) } else { Ok(()) }
+    })
 }
 
 /// One line: the picture of the difference with what it shows, or `A = B` for identical images.
@@ -796,7 +814,7 @@ fn too_many_pixels(width: u32, height: u32) -> bool {
 }
 
 /// Refuses a result that kit could not read back or its format cannot hold.
-fn check_size(width: u32, height: u32, format: Format) -> Result<()> {
+pub fn check_size(width: u32, height: u32, format: Format) -> Result<()> {
     let problem = if u64::from(width) * u64::from(height) == 0 {
         "has no pixels".to_owned()
     } else if too_many_pixels(width, height) {

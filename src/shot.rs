@@ -21,6 +21,8 @@ use crate::page::{self, Load, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
 use crate::{slot, tools};
 
+mod steps;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// A URL or a local HTML file.
@@ -91,6 +93,10 @@ pub struct Args {
     /// Take defaults from `[shot.preset.NAME]` in kit.toml.
     #[arg(long)]
     preset: Option<String>,
+    /// Run the steps of a TOML file (opens, waits, scripts, clicks, typing) in one tab per
+    /// width and scheme, and save the captures it names.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at", "pages"])]
+    steps: Option<PathBuf>,
     /// Seconds to wait for a browser slot, the page and network idle; --wait-for gets at least
     /// 5 more.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
@@ -208,6 +214,7 @@ struct Plan {
     paths: Vec<PathBuf>,
     /// With `--pages`, each page's URL and files.
     pages: Vec<(String, Vec<PathBuf>)>,
+    steps: Option<steps::Steps>,
 }
 
 /// What kit changes on the page before it captures it.
@@ -228,6 +235,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
     let (files, failure) = browser::run(&chromium.path, plan.load.timeout, &[], async |browser| {
+        if let Some(steps) = &plan.steps {
+            return steps::run(browser, &plan, steps).await;
+        }
         let mut files = Vec::new();
         for (url, paths) in targets {
             let load = Load { url: url.clone(), ..plan.load.clone() };
@@ -300,6 +310,14 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     }
     let target = if args.pages { args.base.as_deref() } else { args.target.as_deref() };
     let url = page::target_url(target.unwrap_or_default())?;
+    if args.steps.is_some() && named.is_some() {
+        return Err(usage("--out with --steps is a directory: the steps name the files"));
+    }
+    let steps = args
+        .steps
+        .as_deref()
+        .map(|path| steps::read(path, &url, args.slice.is_some()))
+        .transpose()?;
     let out = args.out.as_deref().map(|out| (out, named.is_some()));
     let several_schemes = schemes.len() > 1;
     let (paths, pages) = if args.pages {
@@ -334,6 +352,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         slice: args.slice,
         paths,
         pages,
+        steps,
     })
 }
 
@@ -675,6 +694,33 @@ async fn grab(
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
     Ok(bytes)
+}
+
+/// The whole-pixel box of the first element that matches `selector`, scrolled into view, and
+/// whether it fits the viewport.
+pub async fn element_clip(
+    page: &chromiumoxide::Page,
+    selector: &str,
+    view: View,
+) -> Result<(Viewport, bool), Stop> {
+    let script = format!(
+        "(() => {{
+  const element = document.querySelector({selector});
+  if (!element) return null;
+  element.scrollIntoViewIfNeeded(true);
+  const box = element.getBoundingClientRect();
+  return [box.x + scrollX, box.y + scrollY, box.width, box.height];
+}})()",
+        selector = serde_json::to_string(selector).unwrap_or_default()
+    );
+    let found: Option<[f64; 4]> = evaluate(page, script).await?;
+    let [x, y, width, height] =
+        found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {selector}")))?;
+    if width == 0.0 || height == 0.0 {
+        return Err(Stop::Failed(anyhow!("{selector} has no size")));
+    }
+    let fits = width <= f64::from(view.width) && height <= f64::from(view.height);
+    Ok((enclosing(x, y, width, height), fits))
 }
 
 /// `--hide`, the `[page]` hide list and `--unstick`, given the page's size. A hidden element
