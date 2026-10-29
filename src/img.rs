@@ -23,7 +23,7 @@ use crate::project::{default_out, uid};
 mod sheet;
 mod svg;
 
-pub use sheet::SheetArgs;
+pub use sheet::{SheetArgs, draw_sheet};
 pub use svg::size as svg_size;
 
 #[derive(clap::Subcommand)]
