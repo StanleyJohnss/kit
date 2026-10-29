@@ -425,8 +425,9 @@ impl Encoder {
         command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
         command.args(["-f", "image2pipe", "-framerate", &fps, "-c:v", "mjpeg", "-i", "-"]);
         // Frames drawn at a higher pixel ratio are scaled down to the film's size. The JPEG
-        // frames are full range, which ffmpeg 7 and later keep in the H.264 stream, so the
-        // filter converts them to the limited range players expect.
+        // frames are full range, which ffmpeg 9 keeps in the H.264 stream (6.1 converted them),
+        // so the filter converts them to the limited range players expect and -color_range
+        // tags the stream.
         let scale = if scene.scale != 1.0 {
             format!("scale={}:{}:flags=lanczos:out_range=tv", scene.width, scene.height)
         } else {

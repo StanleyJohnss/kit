@@ -639,7 +639,7 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
 - the frames go through a pipe to `ffmpeg -f image2pipe -c:v mjpeg -i -` and libx264 with
   `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -fps_mode cfr -movflags +faststart`;
   `scale=out_range=tv` and `-color_range tv` turn the full-range JPEG frames into the limited
-  range players expect, which ffmpeg 7 and later no longer do by themselves; with `--scale`
+  range players expect, which ffmpeg 9 no longer does by itself (6.1 did); with `--scale`
   other than 1, the filter is `scale=W:H:flags=lanczos:out_range=tv` and also brings the video
   back to the film's size. There is no glob in `-i`, no `-vsync` and no `drawtext`;
 - the video is written to a hidden file next to `--out` and renamed over it when ffmpeg
