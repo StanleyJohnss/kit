@@ -245,7 +245,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     if args.steps.is_some() && named.is_some() {
         return Err(usage("--out with --steps is a directory: the steps name the files"));
     }
-    let steps = args.steps.as_deref().map(|path| steps::read(path, &url)).transpose()?;
+    let steps = args
+        .steps
+        .as_deref()
+        .map(|path| steps::read(path, &url, args.slice.is_some()))
+        .transpose()?;
     let out = args.out.as_deref().map(|out| (out, named.is_some()));
     let paths = output_paths(ctx, out, &url, &views, schemes.len() > 1, format)?;
     let load = Load {

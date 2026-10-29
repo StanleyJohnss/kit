@@ -2,7 +2,7 @@
 //! captures, run in one tab per width and color scheme.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -86,8 +86,9 @@ pub struct Steps {
     stages: Vec<Stage>,
 }
 
-/// Reads a steps file. Every mistake in it exits 2 and names the step.
-pub fn read(path: &Path, target: &str) -> Result<Steps> {
+/// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
+/// capture also writes strips named `-part1`, `-part2`…
+pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
     let file_name = path.display();
     let text = std::fs::read_to_string(path)
         .map_err(|error| usage(format!("--steps {file_name}: {error}")))?;
@@ -96,7 +97,8 @@ pub fn read(path: &Path, target: &str) -> Result<Steps> {
     let base = url::Url::parse(target)?;
     let first = Stage { label: "the target".into(), url: target.into(), steps: Vec::new() };
     let mut stages = vec![first];
-    let mut names = HashMap::new();
+    // Names in lower case, since the Mac's file system ignores case, and their steps.
+    let mut names: Vec<(String, usize)> = Vec::new();
     for (index, fields) in file.steps.into_iter().enumerate() {
         let number = index + 1;
         let fail = |message: String| usage(format!("{file_name}: step {number}: {message}"));
@@ -111,9 +113,24 @@ pub fn read(path: &Path, target: &str) -> Result<Steps> {
                 if name.is_empty() || name.starts_with('.') || name.contains(['/', '\0']) {
                     return Err(fail(format!("shot {name:?}: not a file name")));
                 }
-                if let Some(taken) = names.insert(name.clone(), number) {
-                    return Err(fail(format!("shot {name:?}: step {taken} has this name")));
+                let key = name.to_lowercase();
+                // With --slice the capture `a-part1` and the first strip of `a` share a file.
+                let strip_of = |strip: &str, base: &str| {
+                    slice
+                        && strip
+                            .strip_prefix(base)
+                            .and_then(|rest| rest.strip_prefix("-part"))
+                            .is_some_and(|index| {
+                                !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                };
+                let taken = names.iter().find(|(other, _)| {
+                    *other == key || strip_of(&key, other) || strip_of(other, &key)
+                });
+                if let Some((_, taken)) = taken {
+                    return Err(fail(format!("shot {name:?}: step {taken} writes the same file")));
                 }
+                names.push((key, number));
                 stages.last_mut().unwrap().steps.push((label, Action::Shot(name)));
             }
             action => stages.last_mut().unwrap().steps.push((label, action)),
@@ -272,7 +289,14 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Result<Vec<anyhow::Error>
                     failures.extend(visit.value.err());
                 }
                 Err(Stop::Failed(error)) => failures.push(error.context(stage.label.clone())),
-                Err(reloaded) => return Err(reloaded),
+                // The stage's captures after the change show another document.
+                Err(Stop::Reloaded(cause)) => {
+                    run.files.borrow_mut().truncate(first);
+                    let cause = cause.unwrap_or_else(|| {
+                        anyhow!("a step left the page, or the dev server reloaded it")
+                    });
+                    return Err(Stop::Reloaded(Some(cause.context(stage.label.clone()))));
+                }
             }
         }
         Ok(failures)
@@ -320,8 +344,8 @@ impl Run<'_> {
             }
             Action::Press(key, on) => {
                 if let Some(target) = on {
-                    let _: bool =
-                        find(page, target, "element.focus(); return true;", deadline).await?;
+                    let script = "if (!shown(element)) return null; element.focus(); return true;";
+                    let _: bool = find(page, target, script, deadline).await?;
                 }
                 page.find_element(":root").await?.press_key(key).await?;
             }
@@ -336,7 +360,9 @@ impl Run<'_> {
                 let _: bool = evaluate(page, SCROLL.replace("BOTTOM", &bottom.to_string())).await?;
             }
             Action::ScrollTo(target) => {
-                let script = "element.scrollIntoView({ block: 'center' }); return true;";
+                let script = "if (!shown(element)) return null;\n  \
+                              element.scrollIntoView({ block: 'center', behavior: 'instant' });\n  \
+                              return true;";
                 let _: bool = find(page, target, script, deadline).await?;
             }
             Action::Shot(name) => self.shot(page, name).await?,
@@ -422,12 +448,13 @@ const FIND: &str = "  const shown = (node) => {
 
 /// The middle of a visible element, scrolled to the middle of the viewport, for a mouse click.
 const CLICK: &str = "if (!shown(element)) return null;
-  element.scrollIntoView({ block: 'center', inline: 'center' });
+  element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const box = element.getBoundingClientRect();
   return [box.x + box.width / 2, box.y + box.height / 2];";
 
-/// Focuses a field and selects its text, which the typed text then replaces.
-const SELECT: &str = "element.focus();
+/// Focuses a visible field and selects its text, which the typed text then replaces.
+const SELECT: &str = "if (!shown(element)) return null;
+  element.focus();
   if (typeof element.select === 'function') {
     element.select();
   } else {
@@ -437,13 +464,14 @@ const SELECT: &str = "element.focus();
     getSelection().addRange(range);
   }";
 
-/// Scrolls the page and every element that scrolls vertically to the bottom or the top.
+/// Scrolls the page and every element that scrolls vertically to the bottom or the top, at
+/// once even where CSS asks for smooth scrolling.
 const SCROLL: &str = "(() => {
   const page = document.scrollingElement || document.documentElement;
   const scrolls = (node) =>
     node.scrollHeight > node.clientHeight && /auto|scroll/.test(getComputedStyle(node).overflowY);
   for (const node of [page, ...[...document.querySelectorAll('body *')].filter(scrolls)]) {
-    node.scrollTop = BOTTOM ? node.scrollHeight : 0;
+    node.scrollTo({ top: BOTTOM ? node.scrollHeight : 0, behavior: 'instant' });
   }
   return true;
 })()";

@@ -177,9 +177,10 @@ shot = "sent"
 The actions:
 
 - `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
-  idle, `--wait-for`, fonts and `--settle`. Then `on-open` runs. The steps before the first
-  `open` run on the target, opened the same way; a file that starts with `open` does not
-  load the target.
+  idle, `--wait-for`, fonts and `--settle`. A URL that differs from the page's only by its
+  `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same document, which
+  skips the network wait. Then `on-open` runs. The steps before the first `open` run on the
+  target, opened the same way; a file that starts with `open` does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
@@ -193,20 +194,24 @@ The actions:
   in the element of `on = "CSS"` after focusing it.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `scroll = "bottom"` or `"top"` scrolls the page and every element that scrolls vertically;
-  `scroll = "CSS"` brings an element to the middle of the viewport.
+  `scroll = "CSS"` brings a visible element to the middle of the viewport. Scrolls and the
+  scroll of a click happen at once, also on pages with `scroll-behavior: smooth`.
 - `shot = "NAME"` takes a capture the way `kit shot` does (`--full`, `--selector`, `--format`
   and `--slice` apply) and saves `NAME.png` in the `--out` directory. Several widths add
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
 
-A step waits up to `--timeout` for its element. A mistake in the file exits with 2 before the
-browser starts and names the step, `miniapp.toml: step 4: one action per step, not click and
-shot`, or for a key TOML does not know its line; so do a key name `press` does not know, two
-captures with one name and an `--out` file name. A step that fails stops its stage, the steps
-up to the next `open`; the other stages and views go on, and kit lists the captures and exits
-with 1, one line per failed stage: `393px dark, step 9 (click-text "Остановить шаг"): no
-element with the text "Остановить шаг" showed up`. A reload starts the view over in a fresh
-tab, up to three times, so a click that navigates fails the view: open the URL instead.
+A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist. A
+mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
+step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
+do a key name `press` does not know, two captures that write one file and an `--out` file name.
+Names that differ only in case write one file on the Mac, and with `--slice` the capture
+`a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
+next `open`; the other stages and views go on, and kit lists the captures and exits with 1, one
+line per failed stage: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
+text "Остановить шаг" showed up`. A reload starts the view over in a fresh tab, up to three
+times, so a click that navigates fails the view, naming the stage it was in and listing none of
+that stage's captures: open the URL instead.
 
 Next, in separate PRs:
 

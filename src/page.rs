@@ -234,6 +234,11 @@ pub async fn open<T>(
         }
     }));
     let errors = collect_errors(tab, &mut listeners).await?;
+    // A URL that differs from the shown one only by its #fragment stays in the same document,
+    // which sends no lifecycle events and is ready already.
+    let shown = page.execute(GetFrameTreeParams::default()).await?.result.frame_tree.frame;
+    let shown_url = format!("{}{}", shown.url, shown.url_fragment.as_deref().unwrap_or_default());
+    let same_document = same_document(&shown_url, &load.url);
     let not_loaded =
         || Stop::Failed(anyhow!("{} did not load in {}s", load.url, load.timeout.as_secs()));
     // goto waits for the load event, and chromiumoxide stops waiting for any navigation after
@@ -247,6 +252,9 @@ pub async fn open<T>(
     let mut warnings = Vec::new();
     // Like Playwright's networkidle: no requests for 500 ms in the document now shown.
     let document = loop {
+        if same_document {
+            break Some(shown.loader_id.inner().clone());
+        }
         let state = {
             let loads = loads.lock().unwrap();
             (
@@ -284,6 +292,20 @@ pub async fn open<T>(
     tokio::task::yield_now().await;
     let errors = errors.lock().unwrap().clone();
     Ok(Visit { value, warnings, errors })
+}
+
+/// Whether opening `url` from `shown` is a fragment navigation within the document, as Chromium
+/// decides it: a #fragment in `url` and the same URL otherwise.
+fn same_document(shown: &str, url: &str) -> bool {
+    let (Ok(mut shown), Ok(mut url)) = (url::Url::parse(shown), url::Url::parse(url)) else {
+        return false;
+    };
+    if url.fragment().is_none() {
+        return false;
+    }
+    shown.set_fragment(None);
+    url.set_fragment(None);
+    shown == url
 }
 
 /// The steps once the network is idle: Chromium's error page, the element to wait for, fonts,
