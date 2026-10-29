@@ -397,10 +397,26 @@ pub(super) fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> 
     if !output.status.success() {
         let log = String::from_utf8_lossy(&output.stderr);
         let last = log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
-        bail!("{name} failed ({}): {}", output.status, last.trim());
+        let message = format!("{name} failed ({}): {}", output.status, last.trim());
+        return Err(Failed { status: output.status, message }.into());
     }
     Ok(output)
 }
+
+/// A program `run` started that ended with an error or a signal.
+#[derive(Debug)]
+pub(super) struct Failed {
+    pub status: std::process::ExitStatus,
+    message: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Failed {}
 
 /// Removes `temp` and exits with 128 plus the signal kit caught.
 fn interrupted(temp: Option<&Path>, signal: libc::c_int) -> ! {

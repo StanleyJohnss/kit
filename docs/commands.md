@@ -28,6 +28,8 @@ come from the transcript study described there.
       `__Secure-` and `__Host-` names work there;
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
       `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
+      `kit render` has no such flag and follows the key, so a template's
+      `prefers-reduced-motion` rules apply under it.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
@@ -158,11 +160,20 @@ compares the two folders as `kit img diff DIR_A DIR_B` does, with the pictures a
 of the pages that differ in `OUT/diff/`. It prints that comparison's lines instead of the
 captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
 output directory. kit then stops the servers it started and removes the worktree (`git worktree
-remove --force`, then `git worktree prune`), also after an error, Ctrl-C, SIGTERM or SIGHUP; this
-worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in
-`worktrees/` of kit's state directory. `--compare` without `--pages` and `--serve`, with
-`--sheet`, `--look` or `--slice`, whose images would be compared as pages, outside git or with a
-REF that is not a commit exits with 2.
+remove --force --force`, which also takes the lock an interrupted add leaves; when git cannot
+remove the folder, kit removes it and has git drop the entry; it also drops the entries of its
+earlier temporary worktrees whose folders are gone and whose kit no longer runs, and other
+worktrees' entries stay), also after an error, Ctrl-C, SIGTERM or SIGHUP. The bootstrap
+commands run in one process group of their own, so what they leave running in the background
+lives as long as the run: before it removes the worktree, and at once on a signal during the
+bootstrap, kit sends that group SIGTERM and what is left of it SIGKILL 5 s later. A signal
+between two commands starts no further one. The server's log and start lock in kit's state
+directory go with the worktree. When the server fails to start there, kit stops what it left
+running first; when that stop fails, they stay with it and kit says so. This worktree's files and checkout stay
+as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
+directory. `--compare` without `--pages` and `--serve`, with `--sheet`, `--look` or `--slice`,
+whose images would be compared as pages, outside git or with a REF that is not a commit exits
+with 2.
 
 ```
 $ kit shot --pages --serve --compare main~4
@@ -243,11 +254,11 @@ Flags, with what agents used in ~480 scratch scripts:
   patches of 32 px: a 1440 wide image may be 1568 tall (2205 patches). Agents looked at 4 to 8
   separate images per check, and at full pages shrunk until the text was unreadable.
 - `--sheet` adds one PNG after a target's captures, `<name>-sheet.png` next to them, with every
-  capture under its label: widths across, schemes down, each scaled by one factor of its CSS
-  pixels so the widths compare, the sheet within the budget. A capture taller than its cell
-  shows its top, and a second line of its label says how much in CSS pixels:
-  `top 878 of 17192 px`.
-  With `--pages` each page gets its sheet. `--sheet` does not go with `--all` or `--steps`.
+  capture under its label, the width and, unless the only scheme is light, the scheme: widths
+  across, schemes down, each scaled by one factor of its CSS pixels so the widths compare, the
+  sheet within the budget. A capture taller than its cell shows its top, and a second line of
+  its label says how much in CSS pixels: `top 878 of 17192 px`. With `--pages` each page gets
+  its sheet. `--sheet` does not go with `--all` or `--steps`.
 - `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
   instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
   then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
@@ -568,7 +579,12 @@ Flags:
   page or hidden by its containers, as an item scrolled out of view in a list, gets none.
   Files go to `probe/PAGE-WIDTH-N.png` in the output
   directory, or to `--out DIR`, and each path ends its line:
-  `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`.
+  `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`. Each width this run
+  measures first removes the `PAGE-WIDTH-N.png` files an earlier run left for that width, also
+  those of another URL with the same PAGE, so its crops in the directory are current; crops of
+  other widths stay. Crops end at `--timeout`, and the first crop that fails ends them for its
+  width: the lines from it on have no path, a warning says
+  `no crop for 4 of 6 findings at 390px, from a.btn on: …`, and the width's measurements stay.
 
 Each finding is a line that starts with its width:
 
@@ -685,7 +701,8 @@ transcripts hold 957 more inline Pillow snippets.
   to 4, `--width` scales every image to W px wide (icons up to 64 px with nearest-neighbour),
   and `--dark` puts the sheet on a dark background, for dark themes and light icons. A thin
   line frames each image, so a white page stays visible on white. The type grows with the
-  images, so the labels stay readable when the sheet is shown smaller. Labels use the first
+  images, so the labels stay readable when the sheet is shown smaller; a label wider than its
+  column is set smaller, down to half the size, and cut beyond that. Labels use the first
   installed of Helvetica, Arial, Noto Sans, DejaVu Sans and Liberation Sans, or else the first
   system face that is not monospaced, emoji or symbols; on a machine without fonts the sheet
   has no labels and a warning says so.
@@ -1088,21 +1105,29 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   in the 2 s after, nearest the candidate, moved onto the strongest onset within 80 ms;
 - the tempo: the grid from 88 to 176 BPM, at its best phase, that collects the most onset
   strength over up to 40 s after the slam, then a least-squares line through the onset peaks
-  on its beats over up to 120 s; a whole number when within 0.03 of one. The octave is fixed,
-  so a track felt at 75 reads 150. Trap's kicks on dotted beats make the grid at 2/3 of the
-  tempo nearly as strong as the real one, so of two tempos 3:2 apart the faster wins when it
-  scores 75 % of the slower;
+  on its beats over 40 s and over up to 120 s. Each line is kept when within 0.3 BPM of the
+  grid's tempo, or 0.3 × 40 / S over a span of S < 40 s (up to 3 BPM over 4 s), where the grid
+  is coarser, so the tempo agrees with the grid of the drop and `offset`; a whole number when
+  within 0.03 of one. The octave is fixed, so a track felt at 75 reads 150. Trap's kicks on dotted beats make
+  the grid at 2/3 of the tempo nearly as strong as the real one, so of two tempos 3:2 apart the
+  faster wins when it scores 75 % of the slower;
 - the drop is the grid's beat when the slam is within 45 ms of one, and `offset` is 0.
   Otherwise the drop stays on the slam, lined up on the hits a whole number of beats after it,
   and `offset` is the time to the drums' next beat;
 - `low` and `mix` are the power of the 2 s after the drop over the 2 s before;
 - `--near T` measures the candidate nearest T instead of the strongest one, or, with none
-  within 1 s of T, the low band's rise nearest T. A T past the end exits with 2. A file under
-  8 s or a silent one is an error, and with under 5 s after the drop, or no hits in them, the
-  line says `no tempo`;
+  within 1 s of T, the low band's rise nearest T. A T past the end, a file ffmpeg exits with
+  an error on, one under 8 s and a silent one exit with 2; ffmpeg killed by a signal exits
+  with 1. With several files kit measures them all, prints the error of each one that fails
+  on stderr (in the array with `--json`) and exits with the worst code;
+- with under 5 s after the drop, or with hits on under 8 of the beats there (half of them when
+  there are fewer than 16), the line says `no tempo`. A hit is an onset peak within 30 ms of
+  the beat, at least a tenth as high as the beats' 75th percentile, so a slam far above the
+  drums does not raise it, and above the flicker of a steady tone: a steady tone with one onset
+  has one hit;
 - `--json` prints an array: `path`, `duration`, `bpm` (null for `no tempo`), `drop`, `offset`,
   `low_db`, `mix_db` (both null for a drop in the first 0.25 s, `at the start` in the line) and
-  `others`, each `{ drop, low_db, mix_db }`;
+  `others`, each `{ drop, low_db, mix_db }`. A file that fails is `{ path, error }`;
 - on the 31 tracks of polyshop's `pool.json` and `round2.json` (October 2026) every tempo
   came within 0.5 BPM of the record, and `--near` put 30 drops within 50 ms of it. The
   strongest candidate was the recorded drop in 22 tracks, and 7 more list it after `also`. A
@@ -1151,8 +1176,11 @@ is no CI, so the evidence of checks goes into the PR body: `--checks` builds it 
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
-newest result, with the seconds, the UTC time and the machine. Runs on the SHA with a dirty
-tree are counted in one line and nothing more; without any run the section says so. A
+newest result, with the seconds, the UTC time and the machine, and each stage that
+`kit test --all` runs, by the kit.toml of those runs, without such a result, with the status
+it last had there (`skipped`, `interrupted`, or `not run`, also when no run lists it). Runs on the
+SHA with a dirty tree are counted in one line and nothing more; without any run the section
+says so. A
 `## Checks` heading already in the body, outside a code fence, is replaced up to the next
 heading of level 1 or 2; the rest of the body stays byte for byte. Without one the section goes
 at the end, after a blank line.
@@ -1220,9 +1248,12 @@ number exits 2.
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   A head that moves while kit waits stops it;
-- prints `kit: warning: no kit test run on FULLSHA with a clean tree passed every stage it
-  ran` on stderr when no run `kit test` recorded on FULLSHA with a clean tree passed at least
-  one stage and failed none, before the head check, and merges anyway;
+- prints `kit: warning: kit test on FULLSHA with a clean tree has not passed every stage of
+  --all` on stderr, before the head check, and merges anyway, unless the runs `kit test`
+  recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
+  `--all` runs is `ok`, and no stage's newest result is a failure. A subset run
+  (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
+  section of the SHA shows the same newest results and the required stages without one;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
@@ -1278,7 +1309,9 @@ recently updated one in any state, and
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
 - removes the task's worktree `.claude/worktrees/NAME` (a detached HEAD too), and no other,
-  only when its HEAD is in the PR's head, so the worktree of a later task with the same name
+  only when its HEAD, as git records it, is in the PR's head; one whose folder was deleted by
+  hand, which `git worktree list` shows as prunable, is the task's too and loses only git's
+  entry, so the worktree of a later task with the same name
   stays once it has commits of its own (one started from a base that fast-forwarded to the
   PR's head, with no commits yet, is removed); a PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
@@ -1471,9 +1504,13 @@ seconds (30 by default):
   (Rust `regex` syntax). Both flags repeat, and the wait ends at the first marker found, the
   earliest line first, then the order `--contains` before `--match`. A line ends at `\n`,
   `\r\n` or `\r`, and the unfinished last line counts once it holds a character, so an empty
-  file has no lines. The first check reads the whole file, a later
-  one only what it gained, and the whole file again when it shrank or another file took its
-  name. A marker that was already there before the wait ends it at once;
+  file has no lines. The first check reads the whole file, a later one only what it gained,
+  and the whole file again when it shrank, another file took its name or the first or last 64
+  bytes the checks read changed, as when a log is cut and written again past its old end; a
+  rewrite that keeps both goes unseen. A line still unfinished at a check is kept for the next
+  one up to its last 64 KiB, so a regular expression may miss a match that spans more of a
+  longer line, and `^` does not match where the kept part starts. A marker that was already
+  there before the wait ends it at once;
 - `--pid N`: the process has exited; a zombie counts as exited.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
@@ -1675,7 +1712,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   slots the stage takes.
 - `timeout = S` replaces `--timeout` for the stage. `env` adds variables to its environment.
   `home = "temp"` gives it a new HOME under the system temporary directory, as box's `suite.sh`
-  does, removed after the stage; a kit killed with SIGKILL leaves it there. `{port}` in
+  does, removed after the stage, after kit gives back write permission to directories the
+  stage made read-only, as Go's module cache is; a kit killed with SIGKILL leaves it there. `{port}` in
   `command` or an `env` value takes a free loopback port under kit's port lock, as `kit dev`
   does, so stages in two worktrees get different ports; the stage gets it as `{port}` and as
   `KIT_TEST_PORT`, and holds it until its group has ended. The log's first lines name the
@@ -1704,12 +1742,16 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 - A failure starts no new stage: the running ones finish, and the stages not started print
   `skipped`; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
-  kit's output directory, or under `--out DIR`, where `<run>` is the local time. The log ends
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time. When that
+  directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
+  projects and worktrees share, the runs go in `test/<project>-<worktree hash>/` instead; run
+  folders an older kit left directly in `test/` there are not pruned, so remove them by hand.
+  The log ends
   with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
   counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
   with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
   left running in its group.
-- Each run removes the oldest run directories of `test/`, or of `--out DIR`, beyond the newest
+- Each run removes the oldest run directories of its folder, or of `--out DIR`, beyond the newest
   `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
   directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, that
   hold nothing but `.log` files; other files and directories there stay. The current run's directory stays, and so does one
@@ -1737,9 +1779,14 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
   `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
-  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`) and per stage
-  `name`, `status` and `seconds`. A run cut short records the stages it ran. A failure to write
-  it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
+  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
+  stages `--all` runs by the kit.toml of the run, or when every stage is manual those of the
+  run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
+  them: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
+  The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
+  is `interrupted` (one another error cut short stays `failed`), and one whose slots stayed busy or that did not start
+  before the run ended is `not run`; neither counts as a result of the code. Past 1 MiB the next run drops the file's older half. A failure
+  to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
 
@@ -2063,19 +2110,22 @@ command and quotes every value itself, so a pattern or path with spaces and quot
 quoting of its own:
 
 - `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
-  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep` the
-  journal is filtered by `--grep=REGEX` (PCRE) and cut with `tail -n N`, since journalctl 255
-  prints `-n` with `-g` newest first. No entries, also for a unit that does not exist, print
-  `-- No entries --` and exit 0; a bad pattern exits 1.
+  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep`
+  journalctl keeps the N newest entries that match `--grep=REGEX` (PCRE) and stops there,
+  newest first with `-r`, since journalctl 255 prints `-n` with `-g` that way anyway, and kit
+  turns them back to oldest first, without the `-- Boot ID --` lines; N counts entries, so an
+  entry of several lines prints all of them. No entries, also for a unit that does not exist,
+  print `-- No entries --` and exit 0; a bad pattern exits 1.
 - `--container` runs `docker logs --timestamps --tail N [--since] [--until] -- C 2>&1`, stdout
   and stderr together. With `--grep` kit checks the container exists, then keeps the last N
-  lines of `docker logs` through `grep -E`.
+  lines of `docker logs` through `grep -E`, which reads the whole log since `--since`.
 - `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
   path, or one starting with `~/`, is in the ssh user's home directory.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
-  (also with `T`) on the host's clock; any other form, and either with `--file`, exits 2.
-  `-i` matches `--grep` regardless of case. A filter that matches nothing exits 0; a missing
-  container or file exits 1 with the host's message.
+  (also with `T`) on the host's clock; any other form, an impossible date or time such as
+  `2026-02-30` or `24:00`, a date before 1970, and either with `--file`, exit 2. `-i` matches `--grep` regardless
+  of case. A filter that matches nothing exits 0; a missing container or file fails with the
+  host's message and its exit code (grep's 2 for a missing file with `--grep`).
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
 `--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)

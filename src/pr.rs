@@ -465,7 +465,7 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     // Before the head check, so the warning also shows on a refusal; the merge goes on.
     if !checks::load(&repo.root).is_ok_and(|runs| checks::passed(&runs, &typed)) {
         eprintln!(
-            "kit: warning: no kit test run on {typed} with a clean tree passed every stage it ran"
+            "kit: warning: kit test on {typed} with a clean tree has not passed every stage of --all"
         );
     }
     same_head(&typed, &pr.head.sha).map_err(|error| anyhow!("#{number}: {error}"))?;

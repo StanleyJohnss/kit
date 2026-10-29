@@ -1,14 +1,16 @@
 //! The record of `kit test` runs, one file per repository shared by its worktrees, and the
 //! Checks section `kit pr` builds from it for a commit.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::dev::fnv1a;
+use crate::dev::{fnv1a, fnv1a_from};
 use crate::gitea::git;
 use crate::project::{root_hash, state_dir};
 
@@ -23,6 +25,9 @@ pub struct Run {
     /// `clean`, or `dirty` and a fingerprint of the changed and untracked files.
     pub tree: String,
     pub selection: Selection,
+    /// The stages `kit test --all` runs by the kit.toml of the run: those a merge needs passed.
+    #[serde(default)]
+    pub required: Vec<String>,
     pub stages: Vec<StageRun>,
 }
 
@@ -37,7 +42,8 @@ pub struct Selection {
 #[derive(Serialize, Deserialize)]
 pub struct StageRun {
     pub name: String,
-    /// ok, failed or skipped.
+    /// ok, failed or skipped; `interrupted` when a signal cut it short, `not run`
+    /// when its slots stayed busy or the run ended before it started.
     pub status: String,
     pub seconds: f64,
 }
@@ -47,20 +53,51 @@ const CLEAN: &str = "clean";
 /// The full HEAD SHA and the tree state of the worktree at `root`.
 pub fn state(root: &Path) -> Result<(String, String)> {
     let head = git(root, &["rev-parse", "HEAD"])?;
-    // Tracked changes with their content, then the untracked files git does not ignore.
-    let diff = git(root, &["diff", "HEAD", "--binary", "--no-ext-diff", "--no-renames"])?;
+    // Tracked changes with their content, then the untracked files git does not ignore, hashed
+    // as they stream in.
+    let mut hash = Fnv(fnv1a(&[]));
+    let args = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-renames"];
+    let mut diff = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("running git diff")?;
+    let copied = io::copy(&mut diff.stdout.take().context("git diff's output")?, &mut hash);
+    let status = diff.wait().context("running git diff")?;
+    if !status.success() {
+        bail!("git {}: {status}", args.join(" "));
+    }
+    let changed = copied.context("reading git diff")?;
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    if diff.is_empty() && untracked.is_empty() {
+    if changed == 0 && untracked.is_empty() {
         return Ok((head, CLEAN.to_owned()));
     }
-    let mut bytes = diff.into_bytes();
     for file in untracked.split('\0').filter(|file| !file.is_empty()) {
-        bytes.extend_from_slice(file.as_bytes());
-        bytes.push(0);
-        bytes.extend(fs::read(root.join(file)).unwrap_or_default());
-        bytes.push(0);
+        hash.write_all(file.as_bytes())?;
+        hash.write_all(&[0])?;
+        if let Ok(mut content) = File::open(root.join(file)) {
+            let _ = io::copy(&mut content, &mut hash);
+        }
+        hash.write_all(&[0])?;
     }
-    Ok((head, format!("dirty {:012x}", fnv1a(&bytes) >> 16)))
+    Ok((head, format!("dirty {:012x}", hash.0 >> 16)))
+}
+
+/// FNV-1a, as `dev::fnv1a`, fed in pieces.
+struct Fnv(u64);
+
+impl Write for Fnv {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = fnv1a_from(self.0, bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The repository's record file, keyed by the git directory its worktrees share.
@@ -70,8 +107,12 @@ fn store(root: &Path) -> Result<PathBuf> {
     Ok(state_dir()?.join("test").join(format!("runs-{}.jsonl", root_hash(&common))))
 }
 
+/// How large the record grows before `append` drops its older half.
+const KEEP_BYTES: usize = 1 << 20;
+
 /// Adds `run` to the repository's record, a JSON line under a lock, so parallel runs in its
-/// worktrees each add theirs whole.
+/// worktrees each add theirs whole. Past `KEEP_BYTES` the oldest lines go, through a rename,
+/// so a reader without the lock sees the old file or the new one.
 pub fn append(root: &Path, run: &Run) -> Result<()> {
     let path = store(root)?;
     let write = || -> std::io::Result<()> {
@@ -80,9 +121,34 @@ pub fn append(root: &Path, run: &Run) -> Result<()> {
         lock.lock()?;
         let mut line = serde_json::to_string(run)?;
         line.push('\n');
-        File::options().create(true).append(true).open(&path)?.write_all(line.as_bytes())
+        let mut file = File::options().create(true).append(true).open(&path)?;
+        file.write_all(line.as_bytes())?;
+        if file.metadata()?.len() as usize > KEEP_BYTES {
+            let bytes = fs::read(&path)?;
+            let start = trim_from(&bytes, KEEP_BYTES / 2);
+            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+            let trimmed = fs::write(&temp, &bytes[start..]).and_then(|()| fs::rename(&temp, &path));
+            if trimmed.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            trimmed?;
+        }
+        Ok(())
     };
     write().with_context(|| format!("writing {}", path.display()))
+}
+
+/// Where the record `bytes` starts once trimmed to about `keep` bytes of whole lines; never
+/// past the start of the newest line, however long.
+fn trim_from(bytes: &[u8], keep: usize) -> usize {
+    let line_after =
+        |at: usize| bytes[at..].iter().position(|&byte| byte == b'\n').map(|n| at + n + 1);
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let newest = body.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+    let cut = bytes.len().saturating_sub(keep);
+    // A cut on the start of a line keeps that line.
+    let start = if cut == 0 || bytes[cut - 1] == b'\n' { Some(cut) } else { line_after(cut) };
+    start.map_or(newest, |start| start.min(newest))
 }
 
 /// The repository's runs, oldest first; none when kit test never ran here. A line that does
@@ -97,42 +163,75 @@ pub fn load(root: &Path) -> Result<Vec<Run>> {
     Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
 }
 
-/// Whether a run on `sha` with a clean tree passed every stage it ran: what `kit pr merge`
-/// takes as proof.
-pub fn passed(runs: &[Run], sha: &str) -> bool {
-    runs.iter().any(|run| {
-        run.head == sha
-            && run.tree == CLEAN
-            && run.stages.iter().any(|stage| stage.status == "ok")
-            && run.stages.iter().all(|stage| stage.status != "failed")
-    })
+/// What the runs on `sha` with a clean tree say: the newest ok or failed result of each stage,
+/// in the order the stages first ran, and each stage they require without one, with the status
+/// it last had there (`not run` when they never list it). `required` is false when they
+/// require no stage, as records from before `required` do.
+struct Newest<'a> {
+    results: Vec<(&'a StageRun, &'a Run)>,
+    missing: Vec<(&'a str, &'a str)>,
+    required: bool,
 }
 
-/// The `## Checks` section for `sha`: the newest result of each stage that passed or failed in
-/// runs on it with a clean tree, and how many runs on it had a dirty tree.
-pub fn section(runs: &[Run], sha: &str) -> String {
-    let on_sha: Vec<&Run> = runs.iter().filter(|run| run.head == sha).collect();
-    let dirty = on_sha.iter().filter(|run| run.tree != CLEAN).count();
-    let mut newest: Vec<(&StageRun, &Run)> = Vec::new();
-    for run in on_sha.iter().filter(|run| run.tree == CLEAN) {
-        for stage in run.stages.iter().filter(|stage| stage.status != "skipped") {
-            match newest.iter_mut().find(|(seen, _)| seen.name == stage.name) {
+fn newest<'a>(runs: &'a [Run], sha: &str) -> Newest<'a> {
+    let mut results: Vec<(&StageRun, &Run)> = Vec::new();
+    let mut last: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut required: Vec<&str> = Vec::new();
+    for run in runs.iter().filter(|run| run.head == sha && run.tree == CLEAN) {
+        for name in &run.required {
+            if !required.contains(&name.as_str()) {
+                required.push(name);
+            }
+        }
+        for stage in &run.stages {
+            last.insert(&stage.name, &stage.status);
+            if !["ok", "failed"].contains(&&*stage.status) {
+                continue;
+            }
+            match results.iter_mut().find(|(seen, _)| seen.name == stage.name) {
                 Some(entry) => *entry = (stage, run),
-                None => newest.push((stage, run)),
+                None => results.push((stage, run)),
             }
         }
     }
+    let any = !required.is_empty();
+    required.retain(|name| !results.iter().any(|(stage, _)| stage.name == *name));
+    let missing =
+        required.into_iter().map(|name| (name, last.get(name).copied().unwrap_or("not run")));
+    Newest { results, missing: missing.collect(), required: any }
+}
+
+/// Whether, in the runs on `sha` with a clean tree, every stage `kit test --all` runs has
+/// passed and no stage's newest result is a failure: what `kit pr merge` takes as proof. The
+/// stages may pass in several runs.
+pub fn passed(runs: &[Run], sha: &str) -> bool {
+    let newest = newest(runs, sha);
+    newest.required
+        && newest.missing.is_empty()
+        && newest.results.iter().all(|(stage, _)| stage.status == "ok")
+}
+
+/// The `## Checks` section for `sha`: the newest result of each stage that passed or failed in
+/// runs on it with a clean tree, the stages `--all` runs that have none with the status they
+/// last had, and how many runs on it had a dirty tree.
+pub fn section(runs: &[Run], sha: &str) -> String {
+    let on_sha: Vec<&Run> = runs.iter().filter(|run| run.head == sha).collect();
+    let dirty = on_sha.iter().filter(|run| run.tree != CLEAN).count();
+    let Newest { results, missing, .. } = newest(runs, sha);
     let mut text = String::from("## Checks\n\n");
     if on_sha.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha}.\n"));
-    } else if newest.is_empty() {
+    } else if results.is_empty() && missing.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha} with a clean tree.\n"));
     } else {
         text.push_str(&format!("`kit test` on {sha}, clean tree:\n\n"));
-        for (stage, run) in &newest {
+        for (stage, run) in &results {
             let status = if stage.status == "ok" { "ok" } else { "FAILED" };
             let (name, seconds, when) = (&stage.name, stage.seconds, time(&run.time));
             text.push_str(&format!("- {name} {status} {seconds:.1}s, {when} on {}\n", run.machine));
+        }
+        for (name, status) in missing {
+            text.push_str(&format!("- {name} {status}\n"));
         }
     }
     match dirty {
@@ -235,6 +334,7 @@ mod tests {
             head: head.into(),
             tree: tree.into(),
             selection: Selection { pick: "all".into(), profile: None, base: None },
+            required: stages.iter().map(|(name, _)| (*name).into()).collect(),
             stages: stages
                 .iter()
                 .map(|(name, status)| StageRun {
@@ -257,6 +357,37 @@ mod tests {
         assert!(!passed(&[run(A, CLEAN, &[])], A));
         // An earlier failure does not undo a later run that passed.
         assert!(passed(&[run(A, CLEAN, &[("test", "failed")]), run(A, CLEAN, &ok)], A));
+    }
+
+    #[test]
+    fn a_run_cut_short_proves_nothing_about_the_stages_it_did_not_start() {
+        assert!(!passed(&[run(A, CLEAN, &[("fmt", "ok"), ("test", "not run")])], A));
+    }
+
+    #[test]
+    fn merge_proof_needs_the_newest_result_of_every_required_stage_ok() {
+        let required = vec!["fmt".to_owned(), "test".to_owned()];
+        let subset = |stages| Run { required: required.clone(), ..run(A, CLEAN, stages) };
+        // A --changed or --profile run that left a required stage out.
+        assert!(!passed(&[subset(&[("fmt", "ok")])], A));
+        // Results add up across runs, and the newest of each stage counts.
+        let full = run(A, CLEAN, &[("fmt", "ok"), ("test", "failed")]);
+        assert!(passed(&[full, subset(&[("test", "ok")])], A));
+        let full = run(A, CLEAN, &[("fmt", "ok"), ("test", "ok")]);
+        assert!(!passed(&[full, subset(&[("test", "failed")])], A));
+        // The section shows what the rule sees.
+        let text = section(&[subset(&[("fmt", "ok")])], A);
+        assert!(text.contains("- fmt ok") && text.contains("- test not run"));
+    }
+
+    #[test]
+    fn trim_keeps_the_newest_line_whole() {
+        let bytes = b"old\nolder\nnewest line\n";
+        assert_eq!(&bytes[trim_from(bytes, 14)..], b"newest line\n");
+        // A cut that falls on the start of a line keeps that line.
+        assert_eq!(&bytes[trim_from(bytes, 18)..], b"older\nnewest line\n");
+        // A newest line longer than `keep` stays whole.
+        assert_eq!(&bytes[trim_from(bytes, 5)..], b"newest line\n");
     }
 
     #[test]
