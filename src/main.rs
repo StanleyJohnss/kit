@@ -11,6 +11,7 @@ mod probe;
 mod process;
 mod project;
 mod shot;
+mod site;
 mod slot;
 mod test;
 mod tools;
@@ -56,6 +57,9 @@ enum Command {
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
+    /// Site checks: every page's response, errors, sideways overflow and text.
+    #[command(subcommand)]
+    Site(site::Command),
     /// Gitea issues: show, comment, edit, close and open.
     #[command(subcommand)]
     Issue(issue::Command),
@@ -79,6 +83,7 @@ fn main() -> ExitCode {
         Command::Gallery(args) => gallery::run(&ctx, args),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
+        Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
     });
