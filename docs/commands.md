@@ -23,16 +23,21 @@ come from the transcript study described there.
   - `[shot]`: defaults and presets of `kit shot`;
   - `[site]`: `forbidden`, the words `kit site check` reports in visible text;
   - `[test.NAME]`: the stages of `kit test`.
-- The browser commands share one Chromium per machine, one per executable and switches (the
-  proxy among them). The first command starts it through the hidden `kit browser-keeper`,
-  which leads a process group of its own with Chromium in it and has the pidfile
+- The browser commands share one Chromium per machine, one per executable, switches (the proxy
+  among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
+  which Chromium takes from the command that starts it, so a command with other values gets a
+  Chromium of its own. Chromium gets no `TMPDIR`, which may lie in a job's directory that goes
+  away while Chromium runs on. The first command starts it through the hidden
+  `kit browser-keeper`, which leads a process group of its own with Chromium in it and has the pidfile
   `<state>/pids/browser-<hash>.json`. Chromium writes its DevTools endpoint into its profile,
   `<state>/browser/<hash>/profile/DevToolsActivePort`, and later commands connect there. They
   connect one at a time under the flock `<state>/browser/<hash>/launch.lock`, so two never
   start two browsers. A keeper that is gone, or a Chromium that does not answer, is replaced:
   kit stops its process group, Chromium with it, removes the profile and starts anew. On Linux
   Chromium also dies with a keeper that was killed outright, and a keeper whose Chromium exits
-  removes the profile and its pidfile and exits too. Chromium's output is in
+  removes the profile and its pidfile and exits too. It first writes Chromium's exit status
+  into `<state>/browser/<hash>/exited`, so a command waiting for a Chromium that exits at
+  start fails within a second with that status. Chromium's output is in
   `<state>/browser/<hash>/chromium.log`.
 - Each command works in browser contexts of its own, a fresh one per page, and disposes them
   when it ends; it never closes the shared Chromium. A command that is killed outright loses

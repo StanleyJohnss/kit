@@ -1,8 +1,8 @@
 //! Chromium over CDP with the switches and emulation of Playwright 1.64, so kit's captures
-//! match the ones the projects' Playwright scripts take. One Chromium per executable and
-//! switches serves the whole machine: the first kit call starts it under a hidden
-//! `kit browser-keeper`, later calls connect to it, and each call gives every page a fresh
-//! browser context of its own. The keeper shuts Chromium down once it stands unused.
+//! match the ones the projects' Playwright scripts take. One Chromium per executable, switches
+//! and rendering environment serves the whole machine: the first kit call starts it under a
+//! hidden `kit browser-keeper`, later calls connect to it, and each call gives every page a
+//! fresh browser context of its own. The keeper shuts Chromium down once it stands unused.
 
 use std::cell::RefCell;
 use std::fs::{self, File, TryLockError};
@@ -312,6 +312,24 @@ fn idle_limit() -> Result<u64> {
     }
 }
 
+/// The variables that change what a page sees or how it renders: the time zone, the locale and
+/// fontconfig's settings. Chromium inherits them from the call that starts it, so they are part
+/// of the shared browser's hash and a call with other values gets a Chromium of its own.
+fn rendering_env() -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = std::env::vars_os()
+        .map(|(key, value)| {
+            (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())
+        })
+        .filter(|(key, _)| {
+            ["TZ", "LANG", "LANGUAGE"].contains(&key.as_str())
+                || key.starts_with("LC_")
+                || key.starts_with("FONTCONFIG_")
+        })
+        .collect();
+    env.sort();
+    env
+}
+
 /// Connects to Chromium's DevTools endpoint `url`.
 async fn attach(url: &str, timeout: Duration) -> Result<(chromiumoxide::Browser, Handler)> {
     let config = HandlerConfig {
@@ -355,8 +373,8 @@ async fn take(lock: &File, shared: bool, limit: Duration) -> Result<()> {
 }
 
 /// A shared Chromium's files: the keeper's pidfile `browser-<hash>`, and `<state>/browser/<hash>/`
-/// with the profile, Chromium's log, `launch.lock` and `use.lock`. The hash covers the
-/// executable and the switches.
+/// with the profile, Chromium's log, `launch.lock`, `use.lock` and `exited`. The hash covers the
+/// executable, the switches and the rendering environment.
 struct Shared {
     name: String,
     dir: PathBuf,
@@ -366,6 +384,7 @@ impl Shared {
     fn new(command: &[String]) -> Result<Shared> {
         let mut hasher = DefaultHasher::new();
         command.hash(&mut hasher);
+        rendering_env().hash(&mut hasher);
         Shared::named(&format!("browser-{:016x}", hasher.finish()))
     }
 
@@ -376,6 +395,12 @@ impl Shared {
 
     fn profile(&self) -> PathBuf {
         self.dir.join("profile")
+    }
+
+    /// The file where the keeper writes Chromium's exit status before it waits for the launch
+    /// lock, which the call that started Chromium holds while it waits for the endpoint.
+    fn exited(&self) -> PathBuf {
+        self.dir.join("exited")
     }
 
     fn lock(&self, name: &str) -> Result<File> {
@@ -393,6 +418,7 @@ impl Shared {
     async fn start(&self, command: &[String], idle: u64) -> Result<String> {
         process::stop(&self.name, Duration::from_secs(2))?;
         remove_profile(&self.profile());
+        let _ = fs::remove_file(self.exited());
         let log = self.dir.join("chromium.log");
         let _ = fs::remove_file(&log);
         let kit = std::env::current_exe().context("finding kit's own path")?;
@@ -409,6 +435,9 @@ impl Shared {
         loop {
             if let Some(url) = endpoint(&self.profile()) {
                 return Ok(url);
+            }
+            if let Ok(status) = fs::read_to_string(self.exited()) {
+                bail!("Chromium exited at start ({status}); its output is in {}", log.display());
             }
             if !record.leader_running() {
                 bail!("Chromium exited at start; its output is in {}", log.display());
@@ -464,7 +493,8 @@ pub fn keep(args: KeeperArgs) -> Result<()> {
     let shared = Shared::named(&args.name)?;
     let (program, rest) = args.command.split_first().context("no Chromium command")?;
     let mut command = std::process::Command::new(program);
-    command.args(rest).stdin(Stdio::null());
+    // A TMPDIR inside a job's directory would outlive that job in the shared Chromium.
+    command.args(rest).stdin(Stdio::null()).env_remove("TMPDIR");
     // On Linux Chromium dies with its keeper, so a keeper killed outright leaves no browser
     // running; the next call removes the profile.
     #[cfg(target_os = "linux")]
@@ -481,7 +511,8 @@ pub fn keep(args: KeeperArgs) -> Result<()> {
     // that is shutting down or starts one whose profile the keeper would remove.
     let _launch = loop {
         thread::sleep(Duration::from_secs(1));
-        if chromium.try_wait()?.is_some() {
+        if let Some(status) = chromium.try_wait()? {
+            let _ = fs::write(shared.exited(), status.to_string());
             let launch = shared.lock("launch")?;
             launch.lock()?;
             break launch;
