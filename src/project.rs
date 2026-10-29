@@ -130,13 +130,9 @@ pub fn absolute(path: &Path) -> PathBuf {
     folded
 }
 
-/// A hash of a worktree's root for the names of its files in kit's state directory: FNV-1a,
-/// stable across Rust releases, unlike DefaultHasher.
+/// A hash of a worktree's root for the names of its files in kit's state directory.
 pub fn root_hash(root: &Path) -> String {
-    let hash = root.as_os_str().as_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("{hash:016x}")
+    format!("{:016x}", crate::dev::fnv1a(root.as_os_str().as_bytes()))
 }
 
 /// The letters, digits and underscores of `text`, with a dash between the runs: a file name.
@@ -246,6 +242,48 @@ pub fn default_out(project: Option<&Project>, command: &str) -> Result<PathBuf> 
     let dir = base.join(command);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
+}
+
+/// A new file `STEM.log` in `dir`, or `STEM-N.log` with the first free N, so two runs in the
+/// same second write logs of their own.
+pub fn new_log(dir: &Path, stem: &str) -> Result<(PathBuf, fs::File)> {
+    for n in 1.. {
+        let name = if n == 1 { format!("{stem}.log") } else { format!("{stem}-{n}.log") };
+        let path = dir.join(name);
+        match fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).with_context(|| format!("writing {}", path.display())),
+        }
+    }
+    unreachable!("the loop returns")
+}
+
+/// The time now for file names: YYYYMMDD-HHMMSS in local time, or YYYYMMDDTHHMMSSZ in UTC.
+pub fn stamp(utc: bool) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_secs() as libc::time_t;
+    // SAFETY: tm is plain data, so all zeros is a valid value, and gmtime_r and localtime_r
+    // write only into the tm they are given.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if utc {
+            libc::gmtime_r(&now, &mut tm);
+        } else {
+            libc::localtime_r(&now, &mut tm);
+        }
+        tm
+    };
+    let (between, zone) = if utc { ("T", "Z") } else { ("-", "") };
+    format!(
+        "{:04}{:02}{:02}{between}{:02}{:02}{:02}{zone}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
 }
 
 /// Creates `dir` for this user alone, or accepts an existing one only when it is a real

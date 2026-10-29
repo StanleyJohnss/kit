@@ -8,7 +8,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::output::{print_json, usage};
-use crate::project::{default_out, root_hash, state_dir};
+use crate::project::{default_out, root_hash, stamp, state_dir};
 use crate::{process, slot};
 
 #[derive(clap::Args)]
@@ -367,22 +367,7 @@ fn print_stage(result: &StageResult) {
 /// A new directory for this run's logs, named by the local time.
 fn run_dir(base: &Path) -> Result<PathBuf> {
     fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    // SAFETY: localtime_r reads `now` and writes only into `tm`.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&(now as libc::time_t), &mut tm);
-        tm
-    };
-    let stamp = format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    );
+    let stamp = stamp(false);
     for n in 1.. {
         let dir = match n {
             1 => base.join(&stamp),

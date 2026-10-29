@@ -1,7 +1,8 @@
 //! Splits shell command lines for `kit sessions` into simple commands, close enough to the
 //! POSIX grammar to count programs and find the files a heredoc writes. It runs nothing.
 
-/// One simple command: a pipe, `&&`, `||`, `;`, `&`, a parenthesis or a newline ends it.
+/// One simple command: a pipe, `&&`, `||`, `;`, `&`, a parenthesis or a newline ends it. An
+/// array assignment's parentheses (`a=(x y)`) stay inside its word.
 #[derive(Default)]
 pub struct Simple {
     /// The words without quotes, redirections left out. A `$(...)` or backtick substitution
@@ -11,6 +12,8 @@ pub struct Simple {
     pub targets: Vec<String>,
     /// Whether it reads a heredoc (`<<`).
     pub heredoc: bool,
+    /// Whether a pipe (`|`, `|&`) feeds it the output of the command before it.
+    pub piped: bool,
 }
 
 /// What the next word is.
@@ -126,6 +129,9 @@ impl Parser {
             }
             '>' => {
                 self.end_redirect_word();
+                if self.peek() == Some('(') {
+                    return self.substitution(c);
+                }
                 if matches!(self.peek(), Some('>' | '|')) {
                     self.at += 1;
                 }
@@ -139,7 +145,19 @@ impl Parser {
                 }
                 self.next = Next::Target;
             }
-            '|' | '&' | ';' | '(' | ')' => self.end_command(),
+            '|' => {
+                let pipe = self.peek() != Some('|');
+                if matches!(self.peek(), Some('|' | '&')) {
+                    self.at += 1;
+                }
+                self.end_command();
+                self.current.piped = pipe;
+            }
+            '(' if self.started && self.word.ends_with('=') => {
+                self.at -= 1;
+                self.parens();
+            }
+            '&' | ';' | '(' | ')' => self.end_command(),
             c => self.push(c),
         }
     }
@@ -169,8 +187,7 @@ impl Parser {
         }
     }
 
-    /// Copies a `$(...)`, `<(...)` or backtick substitution into the word as written. Only
-    /// parentheses are counted, so an apostrophe in a heredoc inside it does no harm.
+    /// Copies a `$(...)`, `<(...)`, `>(...)` or backtick substitution into the word as written.
     fn substitution(&mut self, open: char) {
         self.push(open);
         if open == '`' {
@@ -182,6 +199,13 @@ impl Parser {
             }
             return;
         }
+        self.parens();
+    }
+
+    /// Copies the parentheses that open at the next character, and what they hold, into the
+    /// word. Only parentheses are counted, so an apostrophe in a heredoc inside does no harm.
+    fn parens(&mut self) {
+        self.started = true;
         let mut depth = 0;
         while let Some(c) = self.take() {
             self.word.push(c);
@@ -214,6 +238,9 @@ impl Parser {
         let current = std::mem::take(&mut self.current);
         if !current.words.is_empty() || !current.targets.is_empty() || current.heredoc {
             self.commands.push(current);
+        } else {
+            // A newline after `|` continues the pipe.
+            self.current.piped = current.piped;
         }
     }
 
@@ -235,10 +262,10 @@ impl Parser {
 
 /// The program of a simple command, and its subcommand: the next word when it is a bare
 /// lowercase word (`git diff`, `tea api`). Assignments (`A=1`), `sudo`, `env`, `time`,
-/// `nohup`, `timeout DURATION` with their options and the options' values, and the shell's
-/// keywords before it are passed over, and so are git's `-C DIR` and `-c NAME=VALUE` after it.
-/// `command -v X` is `command`. `cd`, `pushd`, `popd` and keywords that end a
-/// block or open a loop are not counted: None.
+/// `nohup`, `exec`, `command`, `nice`, `timeout DURATION` with their options and the options'
+/// values, and the shell's keywords before it are passed over, and so are git's `-C DIR` and
+/// `-c NAME=VALUE` after it. `command -v X` is `command`. `cd`, `pushd`, `popd` and keywords
+/// that end a block or open a loop are not counted: None.
 pub fn program(words: &[String]) -> Option<(String, Option<String>)> {
     let mut words = words.iter().map(String::as_str).peekable();
     let program = loop {
@@ -252,10 +279,11 @@ pub fn program(words: &[String]) -> Option<(String, Option<String>)> {
             "sudo" | "env" | "time" | "nohup" | "exec" | "command" | "nice" | "timeout" | "!"
             | "{" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" => {
                 while let Some(option) = words.next_if(|word| word.starts_with('-')) {
-                    if word == "command" && matches!(option, "-v" | "-V") {
+                    let letters = option.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
+                    if word == "command" && letters.is_some_and(|rest| rest.contains(['v', 'V'])) {
                         return Some(("command".to_owned(), None));
                     }
-                    if valued(word).contains(&option) {
+                    if takes_value(word, option) {
                         words.next();
                     }
                 }
@@ -280,6 +308,22 @@ pub fn program(words: &[String]) -> Option<(String, Option<String>)> {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_:".contains(c))
     });
     Some((program.to_owned(), sub.map(str::to_owned)))
+}
+
+/// Whether a wrapper's option takes the next word as its value: `sudo -u USER`, or a group of
+/// letters whose first valued letter is the last one, `sudo -nu USER`. A valued letter before
+/// the end takes the rest of the group, as in `nice -n10`.
+fn takes_value(wrapper: &str, option: &str) -> bool {
+    let valued = valued(wrapper);
+    if valued.contains(&option) {
+        return true;
+    }
+    let Some(letters) = option.strip_prefix('-').filter(|rest| !rest.starts_with('-')) else {
+        return false;
+    };
+    let mut letters = letters.char_indices();
+    let first = letters.find(|&(_, c)| valued.contains(&format!("-{c}").as_str()));
+    first.is_some_and(|(at, c)| at + c.len_utf8() == option.len() - 1)
 }
 
 /// A wrapper's options that take the next word as their value: `env -u NAME`, `nice -n 10`.
