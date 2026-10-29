@@ -173,29 +173,40 @@ Each finding is a line that starts with its width:
 Problems make `kit probe` exit 1:
 
 - overflow: `scrollWidth − clientWidth` of the page, as in the warning of `kit shot`, with the
-  outermost elements past the end edge of the viewport and how far they go, largest first.
-  Fixed elements and elements inside a container that scrolls or clips sideways do not count.
-  A page that hides its sideways scroll with `overflow-x: hidden` on `html` or `body` still
-  shows the overflow: the content past the edge is cut off.
-- clipped: text that runs out of its block and past the edge of the nearest container with
-  `overflow-x: hidden` or `clip`, once per container. Text that fits its block, as in the next
-  slide of a carousel, and text wholly outside the container are cut on purpose.
-- wraps: a button whose label wraps within one run of text: a `button`, a `[role=button]`, or
-  a link drawn as a button (not inline, with a background or a border all around). A `<br>`
+  outermost boxes and runs of text past the end edge of the viewport and how far they go,
+  largest first (`p "https://…" +334` is a long URL). Fixed boxes do not count, nor does the
+  content of a container that scrolls or clips sideways, except an absolutely positioned box
+  whose containing block is outside it, which escapes the clip. The body's `overflow-x` belongs
+  to the viewport, so `overflow-x: hidden` on `body` alone still shows the overflow.
+- cut off: with no sideways scroll, because `overflow-x` on both `html` and `body` clips the
+  page, the visible boxes past the edge that hold text or media
+  (`cut off by overflow-x on html and body: table +210`). Decoration, hidden boxes and
+  `aria-hidden` ones are left out.
+- clipped: text partly cut off by the nearest container with `overflow-x: hidden` or `clip`:
+  it starts inside and runs past an edge, as a nowrap link in a flex row that does not fit.
+  One line per container. A box that moves between the text and the container (a `transform`,
+  `will-change: transform` or an animation, as on the track of a carousel or a ticker) is cut
+  on purpose, and so is text wholly outside the container.
+- wraps: a button whose label of up to five words wraps within one run of text: a `button`, a
+  `[role=button]`, or a link drawn as a button (not inline, with a background or a border all
+  around). Longer text, as a question in a FAQ or a card that is a link, may wrap, and a `<br>`
   breaks a label on purpose.
 - a `--select` selector that matches nothing.
 
 Notes leave the exit code alone:
 
 - ellipsis: clipped text with `text-overflow: ellipsis`;
-- orphan: a heading whose last line holds one word under a line of several.
+- orphan: a heading whose last line holds one word under a line of several. Only the last
+  word's block counts, since a block inside the heading starts lines of its own, and a heading
+  with a `<br>` is broken on purpose.
 
-The text checks leave out text inside `[role=img]` (mockups drawn in HTML) and `[inert]`,
-hidden text, and text in a box under 2 px, which is for screen readers. A width without
-problems prints `no problems`, and a warning about the page (page and console errors, a busy
-network) prints once, at the first width that has it. The text output shows 10 findings of a
-kind per width; `--json` prints all of them, as an array with one object per width: `width`,
-`overflow`, `culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `selected` and `warnings`.
+The checks follow the page as drawn, open shadow roots and slots included. The text checks
+leave out text inside `[role=img]` (mockups drawn in HTML) and `[inert]`, hidden text, and
+text in a clipped box under 2 px, which is for screen readers. A width without problems prints
+`no problems`, and a warning about the page (page and console errors, a busy network) prints
+once, at the first width that has it. The text output shows 10 findings of a kind per width;
+`--json` prints all of them, as an array with one object per width: `width`, `overflow`,
+`culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `selected` and `warnings`.
 
 ## kit img — image operations
 

@@ -25,6 +25,7 @@ use futures::future::{Either, select, select_all};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 
+use crate::output::usage;
 use crate::project::private_temp;
 use crate::tools;
 
@@ -105,6 +106,23 @@ pub struct View {
     /// isMobile and touch, as in Playwright's `isMobile` and `hasTouch`.
     pub mobile: bool,
     pub dark: bool,
+}
+
+impl View {
+    /// A view at the device pixel ratio the projects' scripts used unless `dpr` gives one: 2 for
+    /// widths under 600, else 1.
+    pub fn new(width: u32, height: u32, dpr: Option<f64>, mobile: bool, dark: bool) -> View {
+        let dpr = dpr.unwrap_or(if width < 600 { 2.0 } else { 1.0 });
+        View { width, height, dpr, mobile, dark }
+    }
+}
+
+/// Refuses widths and a height kit does not emulate: under 1 or over 10000 pixels.
+pub fn check_sizes(widths: &[u32], height: u32) -> Result<()> {
+    if widths.iter().chain([&height]).any(|&size| !(1..=10_000).contains(&size)) {
+        return Err(usage("widths and the height must be 1 to 10000 pixels"));
+    }
+    Ok(())
 }
 
 pub struct Browser {

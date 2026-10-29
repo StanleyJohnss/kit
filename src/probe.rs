@@ -56,6 +56,8 @@ pub struct Args {
 struct Report {
     /// `scrollWidth − clientWidth` of the page.
     overflow: i64,
+    /// What is past the end edge: what scrolls the page sideways, or with no scroll, what
+    /// overflow-x on html and body cuts off.
     culprits: Vec<Culprit>,
     clipped: Vec<Cut>,
     ellipsis: Vec<Cut>,
@@ -64,10 +66,12 @@ struct Report {
     selected: Vec<Selected>,
 }
 
-/// A box past the end edge of the viewport by `out` pixels.
+/// A box, or a run of its text, past the end edge of the viewport by `out` pixels.
 #[derive(Deserialize, Serialize)]
 struct Culprit {
     element: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
     x: f64,
     width: f64,
     out: f64,
@@ -133,10 +137,12 @@ struct Probe {
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let widths =
         if args.width.is_empty() { vec![360, 390, 768, 1024, 1440] } else { args.width.clone() };
-    if widths.iter().chain([&args.height]).any(|&size| !(1..=10_000).contains(&size)) {
-        return Err(usage("widths and the height must be 1 to 10000 pixels"));
-    }
-    if !args.style.is_empty() && args.select.is_empty() {
+    browser::check_sizes(&widths, args.height)?;
+    let styles: Vec<String> = (args.style.iter().map(|name| name.trim()))
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !styles.is_empty() && args.select.is_empty() {
         return Err(usage("--style needs --select"));
     }
     let load = Load {
@@ -146,7 +152,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         timeout: Duration::from_secs(args.timeout),
         init_scripts: page::init_scripts(ctx.project.as_ref()),
     };
-    let options = serde_json::json!({ "selects": args.select, "styles": args.style });
+    let options = serde_json::json!({ "selects": args.select, "styles": styles });
     let script = format!("({PROBE})({options})");
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(load.timeout)?;
@@ -154,8 +160,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let (probes, failure) = browser::run(&chromium.path, load.timeout, async |browser| {
         let mut probes = Vec::new();
         for &width in &widths {
-            let dpr = if width < 600 { 2.0 } else { 1.0 };
-            let view = View { width, height: args.height, dpr, mobile: args.mobile, dark: false };
+            let view = View::new(width, args.height, None, args.mobile, false);
             let visit = page::visit(browser, &load, view, async |page| {
                 match evaluate(page, script.clone()).await? {
                     Answer::Report(report) => Ok(report),
@@ -174,7 +179,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         (probes, None)
     })?;
     drop(slot);
-    print(ctx.json, &probes, &args.style)?;
+    print(ctx.json, &probes, &styles)?;
     if let Some(error) = failure {
         return Err(error);
     }
@@ -186,9 +191,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 }
 
 impl Report {
-    /// Overflow, clipped text, wrapping buttons and selectors that match nothing.
+    /// Overflow or content cut off at the edge, clipped text, wrapping buttons and selectors
+    /// that match nothing.
     fn problems(&self) -> usize {
-        usize::from(self.overflow > 0)
+        usize::from(self.overflow > 0 || !self.culprits.is_empty())
             + self.clipped.len()
             + self.wraps.len()
             + self.selected.iter().filter(|selected| selected.elements.is_empty()).count()
@@ -197,11 +203,17 @@ impl Report {
     /// The lines of one width, without the width.
     fn lines(&self, styles: &[String]) -> Vec<String> {
         let mut lines = Vec::new();
-        if self.overflow > 0 {
+        if self.overflow > 0 || !self.culprits.is_empty() {
             let culprits: Vec<String> = (self.culprits.iter().take(SHOWN))
-                .map(|culprit| format!("{} +{}", culprit.element, culprit.out))
+                .map(|culprit| match &culprit.text {
+                    Some(text) => format!("{} {text:?} +{}", culprit.element, culprit.out),
+                    None => format!("{} +{}", culprit.element, culprit.out),
+                })
                 .collect();
-            let mut line = format!("overflow {}px", self.overflow);
+            let mut line = match self.overflow {
+                overflow if overflow > 0 => format!("overflow {overflow}px"),
+                _ => "cut off by overflow-x on html and body".to_owned(),
+            };
             if !culprits.is_empty() {
                 line = format!("{line}: {}", culprits.join(", "));
             }

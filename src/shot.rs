@@ -214,9 +214,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let widths = Some(args.width).filter(|widths| !widths.is_empty()).or(pick!(width));
     let widths = widths.unwrap_or_else(|| vec![1440]);
     let height = args.height.or(pick!(height)).unwrap_or(900);
-    if widths.iter().chain([&height]).any(|&size| !(1..=10_000).contains(&size)) {
-        return Err(usage("widths and the height must be 1 to 10000 pixels"));
-    }
+    browser::check_sizes(&widths, height)?;
     let dpr = args.dpr.or(pick!(dpr));
     if dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
         return Err(usage("the device pixel ratio must be 0.25 to 8"));
@@ -230,8 +228,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let mut views = Vec::new();
     for &width in &widths {
         for &scheme in &schemes {
-            let dpr = dpr.unwrap_or(if width < 600 { 2.0 } else { 1.0 });
-            views.push(View { width, height, dpr, mobile, dark: scheme == Scheme::Dark });
+            views.push(View::new(width, height, dpr, mobile, scheme == Scheme::Dark));
         }
     }
     let url = page::target_url(&args.target)?;
