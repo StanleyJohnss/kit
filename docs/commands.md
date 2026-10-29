@@ -2040,19 +2040,22 @@ command and quotes every value itself, so a pattern or path with spaces and quot
 quoting of its own:
 
 - `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
-  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep` the
-  journal is filtered by `--grep=REGEX` (PCRE) and cut with `tail -n N`, since journalctl 255
-  prints `-n` with `-g` newest first. No entries, also for a unit that does not exist, print
-  `-- No entries --` and exit 0; a bad pattern exits 1.
+  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep`
+  journalctl keeps the N newest entries that match `--grep=REGEX` (PCRE) and stops there,
+  newest first with `-r`, since journalctl 255 prints `-n` with `-g` that way anyway, and kit
+  turns them back to oldest first; N counts entries, so an entry of several lines prints all of
+  them. No entries, also for a unit that does not exist, print `-- No entries --` and exit 0;
+  a bad pattern exits 1.
 - `--container` runs `docker logs --timestamps --tail N [--since] [--until] -- C 2>&1`, stdout
   and stderr together. With `--grep` kit checks the container exists, then keeps the last N
-  lines of `docker logs` through `grep -E`.
+  lines of `docker logs` through `grep -E`, which reads the whole log since `--since`.
 - `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
   path, or one starting with `~/`, is in the ssh user's home directory.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
-  (also with `T`) on the host's clock; any other form, and either with `--file`, exits 2.
-  `-i` matches `--grep` regardless of case. A filter that matches nothing exits 0; a missing
-  container or file exits 1 with the host's message.
+  (also with `T`) on the host's clock; any other form, an impossible date or time such as
+  `2026-02-30` or `24:00`, and either with `--file`, exit 2. `-i` matches `--grep` regardless
+  of case. A filter that matches nothing exits 0; a missing container or file fails with the
+  host's message and its exit code (grep's 2 for a missing file with `--grep`).
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
 `--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)

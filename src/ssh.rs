@@ -136,17 +136,25 @@ fn parse_time(text: &str) -> Result<Time, String> {
     };
     let date_ok = matches!(date.split('-').collect::<Vec<_>>()[..],
         [year, month, day] if digits(year, 4) && digits(month, 2) && digits(day, 2));
+    // Hours, minutes and seconds within their ranges.
+    let clock = |parts: &[&str]| {
+        parts.iter().zip([24, 60, 60]).all(|(part, most)| {
+            digits(part, 2) && part.parse::<u8>().is_ok_and(|value| value < most)
+        })
+    };
     let time = match time.map(|time| time.split(':').collect::<Vec<_>>()) {
         None => Some(None),
-        Some(parts) if parts.iter().all(|part| digits(part, 2)) => match parts.len() {
+        Some(parts) if clock(&parts) => match parts.len() {
             2 => Some(Some(format!("{}:00", parts.join(":")))),
             3 => Some(Some(parts.join(":"))),
             _ => None,
         },
         Some(_) => None,
     };
+    // A month or day out of range, such as 2026-13-01 or 2026-02-30, which the host would refuse.
+    let real = date_ok && crate::sessions::seconds(&format!("{date}T00:00:00")).is_some();
     match time {
-        Some(time) if date_ok => Ok(Time::At(date.to_string(), time)),
+        Some(time) if real => Ok(Time::At(date.to_string(), time)),
         _ => Err("expected 15m, 2h, 1d, YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS]".to_string()),
     }
 }
@@ -249,8 +257,8 @@ fn remote_command(args: &ReadArgs) -> String {
         let case = if args.ignore_case { " -i" } else { "" };
         format!("{{ grep -E{case} -e {} ", quote(pattern))
     });
-    // grep exits 1 when no line matched, 2 on an error.
-    let matched = "|| [ $? = 1 ]; }";
+    // grep exits 1 when no line matched, 2 on an error; the group is a pipeline's own subshell.
+    let matched = "|| { s=$?; [ $s = 1 ] || exit $s; }; }";
     let times = |form: fn(&Time) -> String| {
         let mut flags = String::new();
         for (flag, time) in [("--since", &args.since), ("--until", &args.until)] {
@@ -268,17 +276,22 @@ fn remote_command(args: &ReadArgs) -> String {
         let Some(pattern) = &args.grep else {
             return format!("{journal} -n {lines}");
         };
-        // journalctl 255 prints the entries of -n with -g newest first, so tail keeps the last
-        // ones. -g exits 1 both when nothing matched, saying `-- No entries --`, and on a bad
-        // pattern; only the output tells them apart.
+        // -n with -g stops at the N newest matching entries, where tail would wait for the
+        // whole journal. journalctl 255 prints them newest first even without -r, so kit asks
+        // for that order and awk turns the entries around, keeping each entry's indented
+        // continuation lines under it. -g exits 1 both when nothing matched, printing
+        // `-- No entries --` on stdout, and on a bad pattern, with the error on stderr.
         let case = if args.ignore_case { "no" } else { "yes" };
         return format!(
-            "set -o pipefail\n\
-             out=$({journal} --grep={} --case-sensitive={case} 2>&1 | tail -n {lines})\n\
+            "out=$({journal} --grep={} --case-sensitive={case} -r -n {lines})\n\
              status=$?\n\
+             if [ $status = 0 ]; then\n\
+             printf '%s\\n' \"$out\" | awk '/^[[:space:]]/ && n {{ e[n] = e[n] \"\\n\" $0; next }} \
+             {{ e[++n] = $0 }} END {{ while (n) print e[n--] }}'\n\
+             else\n\
              [ -n \"$out\" ] && printf '%s\\n' \"$out\"\n\
-             last=${{out##*$'\\n'}}\n\
-             [ $status = 1 ] && [ \"$last\" = '-- No entries --' ] && status=0\n\
+             [ $status = 1 ] && [ \"$out\" = '-- No entries --' ] && status=0\n\
+             fi\n\
              exit $status",
             quote(pattern)
         );
