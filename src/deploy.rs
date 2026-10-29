@@ -2,6 +2,7 @@
 //! release directory of its own and points the `current` link at it with one rename; a failed
 //! `after` command or health check points it back. The host's side is `deploy.sh`.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -21,8 +22,10 @@ use crate::{tools, wait};
 
 const SCRIPT: &str = include_str!("deploy.sh");
 const KEEP: usize = 5;
-/// The line kit writes to the log before each call to the host.
-const HEADER: &str = "== kit deploy.sh ";
+/// How long kit waits for ssh past `--timeout`, when `timeout` on the host stops `after`.
+const AFTER_GRACE: Duration = Duration::from_secs(5);
+/// The line kit writes to the log before the build and each call to the host.
+const HEADER: &str = "== kit deploy ";
 
 /// `[deploy]` in `kit.toml`.
 #[derive(Debug, Default, Deserialize)]
@@ -35,6 +38,13 @@ pub struct DeployConfig {
     /// The paths of the commit to publish; all of it by default.
     #[serde(default)]
     paths: Vec<String>,
+    /// A command run in the project root before the upload, such as `pnpm build`.
+    build: Option<String>,
+    /// A directory of the working tree whose files make the release instead of `paths`.
+    publish: Option<String>,
+    /// Paths each release links to in the host's `shared/`, such as `.env` or `data`.
+    #[serde(default)]
+    shared: Vec<String>,
     /// How many releases to keep, the live one among them.
     keep: Option<usize>,
     /// A command run on the host in the new `current` after the switch, such as a reload.
@@ -58,6 +68,8 @@ enum Command {
     Rollback { release: Option<String> },
     /// List the releases on the host, oldest first, and mark the live one.
     List,
+    /// Remove the lock an interrupted deploy or rollback left on the host.
+    Unlock,
 }
 
 /// The settings checked: where releases go and what proves one works.
@@ -65,6 +77,9 @@ struct Target {
     host: String,
     base: String,
     paths: Vec<String>,
+    build: String,
+    publish: Option<String>,
+    shared: Vec<String>,
     keep: usize,
     after: String,
     /// The health URL and its check.
@@ -119,7 +134,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     match args.command {
         None => {
             // Checked before the log exists, so a stop on a bad path leaves no empty log.
-            let uncommitted = check_head(&project.root, &target.paths, &say)?;
+            let uncommitted = check_head(&project.root, &target, &say)?;
             let log = log_path("deploy")?;
             let remote = Remote { ssh: &ssh, target: &target, log: Some(&log) };
             let outcome = deploy(&remote, &project.root, uncommitted, timeout, &say)?;
@@ -149,12 +164,25 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Some(Command::Rollback { release }) => {
             let log = log_path("rollback")?;
             let remote = Remote { ssh: &ssh, target: &target, log: Some(&log) };
-            let (previous, release, health) = rollback(&remote, release.as_deref(), timeout, &say)?;
+            let ((previous, release, health), unlocking) =
+                remote.locked(|| rollback(&remote, release.as_deref(), timeout, &say))?;
             if ctx.json {
                 print_json(&serde_json::json!({
                     "release": release, "previous": previous, "health": health, "log": log,
                 }))?;
             }
+            match unlocking {
+                Some(error) => bail!("{release} is live, but {error}"),
+                None => Ok(()),
+            }
+        }
+        Some(Command::Unlock) => {
+            let remote = Remote { ssh: &ssh, target: &target, log: None };
+            remote.unlock(None)?;
+            if ctx.json {
+                return print_json(&serde_json::json!({ "unlocked": true }));
+            }
+            println!("{}:{}: unlocked", target.host, target.base);
             Ok(())
         }
         Some(Command::List) => {
@@ -176,21 +204,32 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 }
 
 /// Checks that HEAD has the plain `paths` and returns whether the working tree has changes or
-/// untracked files under them, which the deploy leaves out.
-fn check_head(root: &Path, paths: &[String], say: &dyn Fn(String)) -> Result<bool> {
+/// untracked files under them, which the deploy leaves out. With a `build` the working tree
+/// must be clean; a `publish` directory leaves nothing out.
+fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool> {
     // git archive takes globs and pathspec magic (`:!docs`) as well; kit checks the plain
     // paths before it reaches the host.
     let plain = |path: &&String| !path.starts_with(':') && !path.contains(['*', '?', '[']);
-    for path in paths.iter().filter(plain) {
+    for path in target.paths.iter().filter(plain) {
         let object = format!("HEAD:./{}", path.trim_end_matches('/'));
         if git(root, &["cat-file", "-e", &object]).is_err() {
             return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
         }
     }
+    // The build reads the working tree, so the release would hold changes HEAD lacks.
+    if !target.build.is_empty() {
+        if !git(root, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
+            bail!("uncommitted changes would go into the build: commit them first");
+        }
+        return Ok(false);
+    }
+    if target.publish.is_some() {
+        return Ok(false);
+    }
     // Untracked files count too, whatever status.showUntrackedFiles says: a build directory
     // git does not ignore stays out as well. Only the deployed paths matter.
     let mut status = vec!["status", "--porcelain", "--untracked-files=normal", "--"];
-    status.extend(paths.iter().map(String::as_str));
+    status.extend(target.paths.iter().map(String::as_str));
     let uncommitted = !git(root, &status)?.is_empty();
     if uncommitted {
         say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
@@ -208,24 +247,131 @@ fn deploy(
     timeout: Duration,
     say: &dyn Fn(String),
 ) -> Result<Outcome> {
+    // The lock comes before the build, so a second deploy cannot rewrite what this one packs.
+    let (mut outcome, unlocking) =
+        remote.locked(|| build_and_ship(remote, root, uncommitted, timeout, say))?;
+    if let Some(error) = unlocking {
+        let errors = outcome.error.take().into_iter().chain([error]);
+        outcome.error = Some(errors.collect::<Vec<_>>().join("; "));
+    }
+    Ok(outcome)
+}
+
+/// Runs the build, packs the release and ships it; the caller holds the host's lock.
+fn build_and_ship(
+    remote: &Remote,
+    root: &Path,
+    uncommitted: bool,
+    timeout: Duration,
+    say: &dyn Fn(String),
+) -> Result<Outcome> {
     let target = remote.target;
+    if !target.build.is_empty() {
+        let start = Instant::now();
+        let (stdout, stderr) = match remote.log_file("build", &[])? {
+            Some(file) => (Stdio::from(file.try_clone()?), Stdio::from(file)),
+            None => (Stdio::inherit(), Stdio::inherit()),
+        };
+        let status = Process::new("sh")
+            .arg("-c")
+            .arg(&target.build)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .status()
+            .context("starting sh")?;
+        if !status.success() {
+            let code = status.code().map_or("a signal".to_owned(), |code| code.to_string());
+            bail!("build exited with {code}{}", remote.last_line());
+        }
+        say(format!("built in {:.1}s", start.elapsed().as_secs_f64()));
+    }
+    let mut archive = Process::new("git");
+    archive.arg("-C").arg(root).args(["archive", "--format=tar.gz"]);
+    match &target.publish {
+        None => {
+            archive.args(["HEAD", "--"]).args(&target.paths);
+        }
+        Some(dir) => {
+            let dir = root.join(dir);
+            if !dir.is_dir() {
+                let shown = dir.display();
+                return Err(usage(format!(
+                    "kit.toml: [deploy] publish: {shown} is not a directory"
+                )));
+            }
+            let mut files = Vec::new();
+            walk(&dir, Path::new(""), &mut files)?;
+            // A file goes in under the last --prefix before it and its own name.
+            let mut prefix = None;
+            for (parent, file) in files {
+                if prefix.as_ref() != Some(&parent) {
+                    let mut arg = OsString::from("--prefix=");
+                    if !parent.as_os_str().is_empty() {
+                        arg.push(&parent);
+                        arg.push("/");
+                    }
+                    archive.arg(arg);
+                    prefix = Some(parent);
+                }
+                let mut arg = OsString::from("--add-file=");
+                arg.push(&file);
+                archive.arg(arg);
+            }
+            // The empty tree, so the release holds only the files added above.
+            archive.arg(git(root, &["hash-object", "-t", "tree", "/dev/null"])?);
+        }
+    }
     let release = format!("{}-{}", stamp(true), git(root, &["rev-parse", "--short", "HEAD"])?);
+    ship(remote, &mut archive, &release, uncommitted, timeout, say)
+}
+
+/// The files below `dir` with their parents relative to it. A link is a file to it: git
+/// archive copies the file it points to and refuses a directory.
+fn walk(dir: &Path, parent: &Path, files: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let here = dir.join(parent);
+    let entries = std::fs::read_dir(&here).with_context(|| format!("reading {}", here.display()));
+    let mut entries = entries?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if entry.file_type()?.is_dir() {
+            walk(dir, &parent.join(entry.file_name()), files)?;
+        } else {
+            files.push((parent.to_path_buf(), entry.path()));
+        }
+    }
+    Ok(())
+}
+
+/// Uploads the archive as `release` and goes on as `deploy` says, under the host's lock.
+fn ship(
+    remote: &Remote,
+    archive: &mut Process,
+    release: &str,
+    uncommitted: bool,
+    timeout: Duration,
+    say: &dyn Fn(String),
+) -> Result<Outcome> {
+    let target = remote.target;
+    let release = release.to_owned();
     let start = Instant::now();
-    let mut archive = Process::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["archive", "--format=tar.gz", "HEAD", "--"])
-        .args(&target.paths)
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("starting git archive")?;
+    let mut archive = archive.stdout(Stdio::piped()).spawn().context("starting git archive")?;
     let input = archive.stdout.take().context("git archive without stdout")?;
-    let (code, bytes, _) = remote.call("unpack", &[&release], Some(input))?;
+    let mut args = vec![release.as_str()];
+    args.extend(target.shared.iter().map(String::as_str));
+    let (code, bytes, _) = remote.call("unpack", &args, Some(input))?;
     let archived = archive.wait()?;
     // The host's error first: when the host stops reading, git archive dies of SIGPIPE.
     remote.check("unpack", code)?;
     if !archived.success() {
-        bail!("git archive failed");
+        // The host may have unpacked the part git wrote before it failed.
+        match remote.remove(&[&release]) {
+            Ok(()) => bail!("git archive failed"),
+            Err(removing) => {
+                bail!("git archive failed; {release} stays in releases/: {removing:#}")
+            }
+        }
     }
     say(format!(
         "{}:{}/releases/{release}: {} in {:.1}s",
@@ -416,21 +562,7 @@ impl Remote<'_> {
             command.push(' ');
             command.push_str(&quote(arg));
         }
-        let stderr = match self.log {
-            Some(log) => {
-                let mut file = File::options()
-                    .create(true)
-                    .append(true)
-                    .open(log)
-                    .with_context(|| format!("writing {}", log.display()))?;
-                // The header separates the calls, so an error quotes its own call's lines; it
-                // stays one line when an argument, such as `after`, has several.
-                let args = args.join(" ").replace(['\n', '\r'], " ");
-                writeln!(file, "{HEADER}{action} {args}")?;
-                Stdio::from(file)
-            }
-            None => Stdio::inherit(),
-        };
+        let stderr = self.log_file(action, args)?.map_or(Stdio::inherit(), Stdio::from);
         // BatchMode fails at once where ssh would ask; ConnectTimeout bounds an unreachable
         // host, and the keepalives end a dead connection.
         let options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"];
@@ -445,13 +577,63 @@ impl Remote<'_> {
             .context("starting ssh")
     }
 
-    /// Runs `after` in `current` for at most `timeout`. Returns why it failed, or None.
+    /// The log opened for appending, with a header for `action` written: the header separates
+    /// the steps, so an error quotes its own step's lines. It stays one line when an argument,
+    /// such as `after`, has several. None without a log.
+    fn log_file(&self, action: &str, args: &[&str]) -> Result<Option<File>> {
+        let Some(log) = self.log else { return Ok(None) };
+        let mut file = File::options()
+            .create(true)
+            .append(true)
+            .open(log)
+            .with_context(|| format!("writing {}", log.display()))?;
+        let args = args.join(" ").replace(['\n', '\r'], " ");
+        writeln!(file, "{HEADER}{action} {args}")?;
+        Ok(Some(file))
+    }
+
+    /// Runs `work` holding the host's lock, so no other deploy or rollback changes the host
+    /// meanwhile. Returns its result and why unlocking failed, if it did; after a failed
+    /// `work` that reason goes to stderr.
+    fn locked<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<(T, Option<String>)> {
+        let owner = owner();
+        let (code, _, _) = self.call("lock", &[&owner], None)?;
+        if let Err(error) = self.check("lock", code) {
+            // ssh can fail after the host made the lock, so kit lets go of what may be its
+            // own; the host's side cleans up after its own failures.
+            if matches!(code, None | Some(255)) {
+                let _ = self.unlock(Some(&owner));
+            }
+            return Err(error);
+        }
+        let result = work();
+        let unlocking = self.unlock(Some(&owner)).err().map(|error| format!("{error:#}"));
+        match (result, unlocking) {
+            (Ok(value), unlocking) => Ok((value, unlocking)),
+            (Err(error), Some(unlocking)) => {
+                eprintln!("kit: {unlocking}");
+                Err(error)
+            }
+            (Err(error), None) => Err(error),
+        }
+    }
+
+    /// Removes the lock when `owner` holds it, or whoever holds it without `owner`.
+    fn unlock(&self, owner: Option<&str>) -> Result<()> {
+        let (code, _, _) = self.call("unlock", &Vec::from_iter(owner), None)?;
+        self.check("unlock", code)
+    }
+
+    /// Runs `after` in `current`; `timeout` on the host stops it after `timeout`, and kit
+    /// stops waiting a little later. Returns why it failed, or None.
     fn after(&self, timeout: Duration) -> Result<Option<String>> {
         if self.target.after.is_empty() {
             return Ok(None);
         }
-        let mut child = self.spawn("after", &[&self.target.after], Stdio::null(), Stdio::null())?;
-        let deadline = Instant::now() + timeout;
+        let seconds = timeout.as_secs().to_string();
+        let args = [seconds.as_str(), &self.target.after];
+        let mut child = self.spawn("after", &args, Stdio::null(), Stdio::null())?;
+        let deadline = crate::output::deadline(timeout.saturating_add(AFTER_GRACE))?;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break Some(status);
@@ -466,6 +648,12 @@ impl Remote<'_> {
         let host = &self.target.host;
         Ok(match status {
             Some(status) if status.success() => None,
+            // `timeout`'s code, unless `after` exits with 124 itself.
+            Some(status) if status.code() == Some(124) => Some(format!(
+                "{host}: after did not finish in {}s and was stopped{}",
+                timeout.as_secs(),
+                self.last_line()
+            )),
             Some(status) => {
                 let code = status.code().map_or("a signal".to_owned(), |code| code.to_string());
                 Some(format!("{host}: after exited with {code}{}", self.last_line()))
@@ -562,10 +750,30 @@ impl Target {
             Some(url) => Some((url.clone(), wait::Target::url(url.clone(), None)?)),
             None => None,
         };
+        // Relative paths below the root, for the project's publish and the host's shared/.
+        let relative = |key: &str, path: &str| -> Result<String> {
+            let path = path.trim_end_matches('/');
+            let parts = path.split('/');
+            if path.is_empty() || parts.clone().any(|part| ["", ".", ".."].contains(&part)) {
+                return Err(usage(format!(
+                    "kit.toml: [deploy] {key} {path:?} is not a relative path"
+                )));
+            }
+            Ok(path.to_owned())
+        };
+        let publish = config.publish.as_deref().map(|path| relative("publish", path));
+        let publish = publish.transpose()?;
+        if publish.is_some() && !config.paths.is_empty() {
+            return Err(usage("kit.toml: [deploy] takes paths or publish, not both"));
+        }
+        let shared = config.shared.iter().map(|path| relative("shared", path));
         Ok(Target {
             host,
             base,
             paths: config.paths.clone(),
+            build: config.build.clone().unwrap_or_default(),
+            publish,
+            shared: shared.collect::<Result<_>>()?,
             keep,
             after: config.after.clone().unwrap_or_default(),
             health,
@@ -583,6 +791,17 @@ fn release_name(name: &str) -> bool {
 /// A word the host's shell reads back as `text`.
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// Who holds the host's lock: this machine, kit's pid and the time, for the error another
+/// deploy prints.
+fn owner() -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: gethostname writes at most name.len() bytes into name.
+    let found = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0;
+    let end = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
+    let machine = if found { String::from_utf8_lossy(&name[..end]) } else { "?".into() };
+    format!("kit on {machine}, pid {}, since {}", std::process::id(), stamp(true))
 }
 
 #[cfg(test)]
@@ -629,21 +848,35 @@ mod tests {
 
         /// Commits `version` and deploys it after a second, so release names sort in order.
         fn deploy(&self, target: &Target, version: &str) -> Outcome {
+            self.try_deploy(target, version).unwrap()
+        }
+
+        fn try_deploy(&self, target: &Target, version: &str) -> Result<Outcome> {
             thread::sleep(Duration::from_millis(1100));
             fs::write(self.dir.join("repo/version"), version).unwrap();
             self.git(&["add", "version"]);
             self.git(&["commit", "-q", "-m", version]);
             let remote = Remote { ssh: &self.ssh, target, log: None };
             let repo = self.dir.join("repo");
-            let uncommitted = check_head(&repo, &target.paths, &|_| {}).unwrap();
-            deploy(&remote, &repo, uncommitted, Duration::from_secs(1), &|_| {}).unwrap()
+            let uncommitted = check_head(&repo, target, &|_| {})?;
+            deploy(&remote, &repo, uncommitted, Duration::from_secs(1), &|_| {})
         }
 
         fn target(&self, health: Option<String>) -> Target {
             let base = self.dir.join("host").display().to_string();
             let after = "cat version > ../../after".into();
             let health = health.map(|url| (url.clone(), wait::Target::url(url, None).unwrap()));
-            Target { host: "stub".into(), base, paths: vec![], keep: 2, after, health }
+            Target {
+                host: "stub".into(),
+                base,
+                paths: vec![],
+                build: String::new(),
+                publish: None,
+                shared: vec![],
+                keep: 2,
+                after,
+                health,
+            }
         }
 
         fn live(&self) -> (String, String) {
@@ -725,6 +958,43 @@ mod tests {
         bench.deploy(&target, "4");
         let (_, release, _) = rollback(&remote, None, Duration::from_secs(1), &|_| {}).unwrap();
         assert_eq!(release, first.release);
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn lock_build_and_shared() {
+        let bench = Bench::new("lock");
+        let host = bench.dir.join("host");
+        fs::create_dir_all(host.join("shared/data")).unwrap();
+        fs::write(host.join("shared/data/kept"), "kept").unwrap();
+        fs::write(bench.dir.join("repo/.gitignore"), "dist/\n").unwrap();
+        bench.git(&["add", ".gitignore"]);
+        let target = Target {
+            build: "mkdir -p dist/sub && cp version dist/sub/".into(),
+            publish: Some("dist".into()),
+            shared: vec!["data".into()],
+            after: String::new(),
+            ..bench.target(None)
+        };
+        // A lock that another deploy holds stops this one before the upload.
+        fs::create_dir_all(host.join("deploy.lock")).unwrap();
+        fs::create_dir_all(host.join("releases/old.partial")).unwrap();
+        assert!(bench.try_deploy(&target, "1").is_err());
+        assert!(host.join("releases/old.partial").exists());
+        assert!(!bench.dir.join("repo/dist").exists());
+        Remote { ssh: &bench.ssh, target: &target, log: None }.unlock(None).unwrap();
+        // A leftover kit cannot remove stays and stops nothing.
+        let stuck = host.join("releases/stuck.partial/ro");
+        fs::create_dir_all(&stuck).unwrap();
+        fs::write(stuck.join("file"), "").unwrap();
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = bench.try_deploy(&target, "2");
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+        let release = host.join("releases").join(&outcome.unwrap().release);
+        assert_eq!(fs::read_to_string(release.join("sub/version")).unwrap(), "2");
+        assert_eq!(fs::read_to_string(release.join("data/kept")).unwrap(), "kept");
+        assert!(!host.join("releases/old.partial").exists());
+        assert!(!host.join("deploy.lock").exists());
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 }

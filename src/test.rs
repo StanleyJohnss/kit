@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::output::{print_json, usage};
-use crate::project::{default_out, stamp, state_dir, words};
+use crate::project::{default_out, root_hash, stamp, state_dir};
 use crate::{process, slot};
 
 #[derive(clap::Args)]
@@ -95,6 +95,17 @@ impl<'de> Deserialize<'de> for TestConfig {
                         let reason = "use ASCII letters, digits, - and _";
                         return Err(de::Error::custom(format!("stage {name:?}: {reason}")));
                     }
+                    // The Mac's filesystem ignores case, so the logs of `Unit` and `unit` would
+                    // be one file.
+                    if let Some(other) =
+                        stages.iter().find(|other: &&Stage| other.name.eq_ignore_ascii_case(&name))
+                    {
+                        let other = &other.name;
+                        let reason = "names that differ only in case share a log file";
+                        return Err(de::Error::custom(format!(
+                            "stages {other} and {name}: {reason}"
+                        )));
+                    }
                     if stage.weight == 0 {
                         return Err(de::Error::custom(format!("stage {name}: weight is 0")));
                     }
@@ -115,7 +126,8 @@ impl<'de> Deserialize<'de> for Globs {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Globs, D::Error> {
         let mut set = GlobSetBuilder::new();
         for pattern in Vec::<String>::deserialize(deserializer)? {
-            // `*` stays within a directory, as in .gitignore; `**` crosses them.
+            // `*` stays within a directory and `**` crosses them. Unlike .gitignore, a pattern
+            // without a slash is matched from the root: `*.md` takes only top-level files.
             let glob = GlobBuilder::new(&pattern).literal_separator(true).build();
             set.add(glob.map_err(de::Error::custom)?);
         }
@@ -214,7 +226,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     {
         return Err(usage(format!("no stage has the profile {profile}")));
     }
-    let state = state_dir()?.join("test").join(format!("{}.json", words(&root.to_string_lossy())));
+    let timeout = Duration::from_secs(args.timeout);
+    if Instant::now().checked_add(timeout).is_none() {
+        return Err(usage(format!("--timeout {}: too long", args.timeout)));
+    }
+    let hash = root_hash(root);
+    let state = state_dir()?.join("test").join(format!("{hash}.json"));
+    // Before the stage selection, so a run that has nothing to do also cleans up.
+    let pids = format!("test-{hash}-");
+    stop_orphans(&pids)?;
     let nothing = |message: String| {
         if ctx.json {
             print_json(&Report { run: None, stages: Vec::new() })
@@ -237,7 +257,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             .map_err(|_| usage("no earlier run of kit test in this worktree"))?;
         let last: LastRun =
             serde_json::from_str(&text).with_context(|| format!("reading {}", state.display()))?;
-        // Another worktree whose path gives the same file name.
+        // A file from another worktree, should two roots ever share a hash.
         if last.root != *root {
             return Err(usage("no earlier run of kit test in this worktree"));
         }
@@ -251,12 +271,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Some(dir) => dir.clone(),
         None => default_out(Some(project), "test")?,
     };
+    // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
+    process::catch_signals();
     let dir = run_dir(&base)?;
-    let timeout = Duration::from_secs(args.timeout);
     let started = Instant::now();
     let mut results = Vec::new();
+    let mut error = None;
     let mut stop = false;
     for stage in stages {
+        if process::interrupted() != 0 {
+            error = Some(anyhow!("interrupted"));
+            break;
+        }
         let result = if stop {
             StageResult {
                 name: stage.name.clone(),
@@ -266,10 +292,27 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 note: None,
             }
         } else {
-            run_stage(stage, root, &dir.join(format!("{}.log", stage.name)), timeout)?
+            let log = dir.join(format!("{}.log", stage.name));
+            let key = format!("{pids}{}-{}", std::process::id(), stage.name);
+            match run_stage(stage, root, &log, &key, timeout) {
+                Ok(result) => result,
+                Err(stage_error) => {
+                    // A stage cut short has not passed, so --rerun-failed runs it again.
+                    results.push(StageResult {
+                        name: stage.name.clone(),
+                        status: "failed",
+                        seconds: 0.0,
+                        log: Some(log),
+                        note: Some(format!("{stage_error:#}")),
+                    });
+                    error = Some(stage_error);
+                    break;
+                }
+            }
         };
         stop |= result.status == "failed" && !args.keep_going;
-        if !ctx.json {
+        // After SIGHUP the terminal may be gone, and println! would panic.
+        if !ctx.json && process::interrupted() == 0 {
             print_stage(&result);
         }
         results.push(result);
@@ -280,8 +323,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         .filter(|result| result.status == "failed")
         .map(|result| result.name.clone())
         .collect();
-    record(&state, root, &dir, all, &results)
-        .with_context(|| format!("writing {}", state.display()))?;
+    // The stages that ran before an error or a signal still count for --rerun-failed.
+    let recorded = record(&state, root, &dir, all, &results);
+    if let Some(error) = error {
+        return Err(error);
+    }
+    recorded.with_context(|| format!("writing {}", state.display()))?;
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
     let count = |status| results.iter().filter(|result| result.status == status).count();
     let (ok, skipped) = (count("ok"), count("skipped"));
     let seconds = started.elapsed().as_secs_f64();
@@ -377,8 +427,32 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     String::from_utf8(output.stdout).context("git printed a path that is not UTF-8")
 }
 
-/// Runs one stage under its slots with its output in `log`, and ends its whole process group.
-fn run_stage(stage: &Stage, root: &Path, log: &Path, timeout: Duration) -> Result<StageResult> {
+/// How long a stage's group gets between SIGTERM and SIGKILL.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// Stops the stage groups that a run in this worktree left behind when it was killed without
+/// a chance to end them: their pidfiles, `<prefix><kit pid>-<stage>`, name a kit that is gone.
+fn stop_orphans(prefix: &str) -> Result<()> {
+    for name in process::list(prefix)? {
+        let kit = name[prefix.len()..].split('-').next().and_then(|pid| pid.parse().ok());
+        if kit.is_some_and(|pid| !process::alive(pid))
+            && let Some(record) = process::stop(&name, GRACE)?
+        {
+            let _ = writeln!(io::stderr(), "kit: stopped {name}, pid {}", record.pid);
+        }
+    }
+    Ok(())
+}
+
+/// Runs one stage under its slots with its output in `log` and its pidfile under `key`, and
+/// ends its whole process group.
+fn run_stage(
+    stage: &Stage,
+    root: &Path,
+    log: &Path,
+    key: &str,
+    timeout: Duration,
+) -> Result<StageResult> {
     let result = |status, seconds, note| StageResult {
         name: stage.name.clone(),
         status,
@@ -387,20 +461,25 @@ fn run_stage(stage: &Stage, root: &Path, log: &Path, timeout: Duration) -> Resul
         note,
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    let waited = Instant::now();
     let _slots = match slot::test(stage.weight, timeout) {
         Ok(slots) => slots,
-        Err(error) if error.is::<slot::Busy>() => {
+        Err(error) => {
             let _ = writeln!(&file, "kit: {error:#}");
-            return Ok(result("failed", 0.0, Some(format!("{error:#}"))));
+            if !error.is::<slot::Busy>() {
+                return Err(error);
+            }
+            let seconds = waited.elapsed().as_secs_f64();
+            return Ok(result("failed", seconds, Some(format!("{error:#}"))));
         }
-        Err(error) => return Err(error),
     };
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
     let started = Instant::now();
-    // The stage runs in a group of its own, which the terminal's Ctrl-C does not reach.
-    let signals = process::Signals::catch();
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(&stage.command)
+    let command = ["sh".to_owned(), "-c".to_owned(), stage.command.clone()];
+    let mut child = Command::new(&command[0])
+        .args(&command[1..])
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(file.try_clone()?)
@@ -409,18 +488,67 @@ fn run_stage(stage: &Stage, root: &Path, log: &Path, timeout: Duration) -> Resul
         .spawn()
         .context("starting sh")?;
     let pid = child.id() as libc::pid_t;
-    let end = wait(pid, started + timeout)?;
+    if let Err(error) = process::register(key, pid, &command, root, log, None) {
+        // register killed the group.
+        let _ = child.wait();
+        return Err(error);
+    }
+    let finished = finish(&mut child, started, started + timeout);
+    let forgotten = process::forget(key, pid);
+    let (end, status, seconds) = finished?;
+    forgotten?;
+    let what = match (&end, status.code(), status.signal()) {
+        (End::Interrupted, ..) => "interrupted".to_owned(),
+        (End::TimedOut, ..) => "timed out".to_owned(),
+        (End::Exited, Some(code), _) => format!("exit {code}"),
+        (End::Exited, None, signal) => format!("signal {}", signal.unwrap_or_default()),
+    };
+    let _ = writeln!(&file, "\nkit: {what} after {seconds:.1}s");
+    Ok(match end {
+        End::Interrupted => bail!("interrupted"),
+        End::TimedOut => {
+            result("failed", seconds, Some(format!("timed out after {}s", timeout.as_secs())))
+        }
+        End::Exited if what == "exit 0" => result("ok", seconds, None),
+        End::Exited => result("failed", seconds, Some(what)),
+    })
+}
+
+enum End {
+    Exited,
+    TimedOut,
+    Interrupted,
+}
+
+/// Waits for the stage's shell until `deadline` or a signal, then ends what is left of its
+/// process group. Returns how the wait ended, the shell's status and the seconds until then.
+fn finish(
+    child: &mut Child,
+    started: Instant,
+    deadline: Instant,
+) -> Result<(End, ExitStatus, f64)> {
+    let pid = child.id() as libc::pid_t;
+    let end = wait(pid, deadline);
+    let seconds = started.elapsed().as_secs_f64();
     let mut status = None;
-    if !matches!(end, End::Exited) {
+    if !matches!(end, Ok(End::Exited)) {
         // The whole group gets SIGTERM and 5 s for its cleanup, not just the shell.
         // SAFETY: kill takes plain integers and touches no memory of ours.
         unsafe { libc::kill(-pid, libc::SIGTERM) };
-        let grace = Instant::now() + Duration::from_secs(5);
+        let grace = Instant::now() + GRACE;
         while Instant::now() < grace {
-            if status.is_none() && exited(pid)? {
-                // Reaped, the shell leaves its group, and no new process takes the group's id
-                // while the group has members, so -pid still names only the stage's processes.
-                status = Some(child.wait().context("waiting for the stage")?);
+            // An error leaves the loop with the shell unreaped, so the group gets SIGKILL below.
+            if status.is_none() {
+                match exited(pid) {
+                    // Reaped, the shell leaves its group, and no new process takes the group's
+                    // id while the group has members, so -pid still names only the stage's.
+                    Ok(true) => match child.wait() {
+                        Ok(exit) => status = Some(exit),
+                        Err(_) => break,
+                    },
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
             }
             if status.is_some() && !group_alive(pid) {
                 break;
@@ -437,29 +565,7 @@ fn run_stage(stage: &Stage, root: &Path, log: &Path, timeout: Duration) -> Resul
         Some(status) => status,
         None => child.wait().context("waiting for the stage")?,
     };
-    let seconds = started.elapsed().as_secs_f64();
-    let note = match (&end, status.code(), status.signal()) {
-        (End::Signal(_), ..) => "interrupted".to_owned(),
-        (End::TimedOut, ..) => format!("timed out after {}s", timeout.as_secs()),
-        (End::Exited, Some(code), _) => format!("exit {code}"),
-        (End::Exited, None, signal) => format!("signal {}", signal.unwrap_or_default()),
-    };
-    let _ = writeln!(&file, "\nkit: {note} after {seconds:.1}s");
-    if let End::Signal(signal) = end {
-        drop(signals);
-        let _ = writeln!(io::stderr(), "kit: interrupted");
-        std::process::exit(128 + signal);
-    }
-    Ok(match note.as_str() {
-        "exit 0" => result("ok", seconds, None),
-        _ => result("failed", seconds, Some(note)),
-    })
-}
-
-enum End {
-    Exited,
-    TimedOut,
-    Signal(i32),
+    Ok((end?, status, seconds))
 }
 
 /// Waits until the stage's shell exits, `deadline` passes or kit gets a signal.
@@ -468,11 +574,13 @@ fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
         if exited(pid)? {
             return Ok(End::Exited);
         }
-        match process::interrupted() {
-            0 if Instant::now() >= deadline => return Ok(End::TimedOut),
-            0 => thread::sleep(Duration::from_millis(50)),
-            signal => return Ok(End::Signal(signal)),
+        if process::interrupted() != 0 {
+            return Ok(End::Interrupted);
         }
+        if Instant::now() >= deadline {
+            return Ok(End::TimedOut);
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
