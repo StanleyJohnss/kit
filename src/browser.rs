@@ -36,6 +36,7 @@ use tokio::task::JoinHandle;
 
 use crate::dev;
 use crate::output::usage;
+use crate::page::Setup;
 use crate::process;
 use crate::project::state_dir;
 use crate::tools;
@@ -232,10 +233,10 @@ impl Browser {
         Ok(Browser { cdp, handler, contexts: RefCell::default(), using })
     }
 
-    /// A blank page in a fresh browser context, emulated as `view`, that runs `init_scripts`
-    /// before the scripts of every document it loads. A page that fails to start is closed
+    /// A blank page in a fresh browser context, emulated as `view` and `setup`, that runs the
+    /// setup's scripts before the scripts of every document it loads. A page that fails to start is closed
     /// with its context.
-    pub async fn page(&self, view: View, init_scripts: &[String]) -> Result<Tab> {
+    pub async fn page(&self, view: View, setup: &Setup) -> Result<Tab> {
         let context = self
             .cdp
             .create_browser_context(CreateBrowserContextParams {
@@ -261,7 +262,7 @@ impl Browser {
             }
         };
         let tab = Tab { page, context };
-        if let Err(error) = tab.emulate(view, init_scripts).await {
+        if let Err(error) = tab.emulate(view, setup).await {
             tab.close(self).await;
             return Err(error);
         }
@@ -655,7 +656,7 @@ pub struct Tab {
 }
 
 impl Tab {
-    async fn emulate(&self, view: View, init_scripts: &[String]) -> Result<()> {
+    async fn emulate(&self, view: View, setup: &Setup) -> Result<()> {
         let page = &self.page;
         page.execute(SetFocusEmulationEnabledParams::new(true)).await?;
         let mut metrics =
@@ -675,9 +676,10 @@ impl Tab {
         }
         page.execute(SetFontFamiliesParams::new(font_families())).await?;
         let scheme = if view.dark { "dark" } else { "light" };
+        let motion = if setup.reduced_motion { "reduce" } else { "no-preference" };
         let features = [
             ("prefers-color-scheme", scheme),
-            ("prefers-reduced-motion", "no-preference"),
+            ("prefers-reduced-motion", motion),
             ("forced-colors", "none"),
             ("prefers-contrast", "no-preference"),
         ];
@@ -686,7 +688,7 @@ impl Tab {
             features: Some(features.map(|(name, value)| MediaFeature::new(name, value)).to_vec()),
         })
         .await?;
-        for script in init_scripts {
+        for script in &setup.scripts {
             page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script.clone())).await?;
         }
         Ok(())

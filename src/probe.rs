@@ -41,6 +41,11 @@ pub struct Args {
     /// Emulate a phone: isMobile and touch.
     #[arg(long)]
     mobile: bool,
+    /// Emulate prefers-reduced-motion: reduce. --reduced-motion=false turns off kit.toml's
+    /// [page] reduced_motion.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = "true")]
+    reduced_motion: Option<bool>,
     /// Measure the elements that match a CSS selector; repeat it for more selectors.
     #[arg(long, value_name = "CSS")]
     select: Vec<String>,
@@ -164,7 +169,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         wait_for: args.wait_for.clone(),
         settle: args.settle.map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        init_scripts: page::init_scripts(ctx.project.as_ref()),
+        setup: page::setup(ctx.project.as_ref(), args.reduced_motion),
     };
     let options = serde_json::json!({ "selects": args.select, "styles": styles });
     let script = format!("({PROBE})({options})");

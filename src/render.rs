@@ -643,9 +643,9 @@ fn template_load(
     }
     let object: serde_json::Map<String, serde_json::Value> =
         values.into_iter().map(|(key, value)| (key, value.into())).collect();
-    let mut init_scripts = page::init_scripts(ctx.project.as_ref());
-    init_scripts.push(format!("window.KIT_PARAMS = {};", serde_json::Value::from(object)));
-    Ok(Load { url: url.into(), wait_for: None, settle: page::SETTLE, timeout, init_scripts })
+    let mut setup = page::setup(ctx.project.as_ref(), None);
+    setup.scripts.push(format!("window.KIT_PARAMS = {};", serde_json::Value::from(object)));
+    Ok(Load { url: url.into(), wait_for: None, settle: page::SETTLE, timeout, setup })
 }
 
 /// Waits for `window.ready` (a promise, or a function that returns one) and the fonts it adds,

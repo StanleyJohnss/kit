@@ -31,12 +31,13 @@ use crate::Ctx;
 use crate::browser::{self, Browser, View};
 use crate::img::{self, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, short, size, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
 use crate::{doctor, process, slot, soundtrack, tools};
 
+mod music;
 mod video;
 
 #[derive(clap::Subcommand)]
@@ -55,6 +56,8 @@ pub enum Command {
     Web(video::WebArgs),
     /// Mix the soundtrack alone to an M4A, or measure its loudness.
     Sound(SoundArgs),
+    /// Measure a track's tempo, its drop and the drums' offset from it, for film.json's music.
+    Music(music::Args),
 }
 
 #[derive(clap::Args)]
@@ -163,6 +166,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Probe(args) => video::probe(ctx, args),
         Command::Web(args) => video::web(ctx, args),
         Command::Sound(args) => sound(ctx, args),
+        Command::Music(args) => music::measure(ctx, args),
     }
 }
 
@@ -297,7 +301,7 @@ impl Scene {
             wait_for: None,
             settle: Duration::ZERO,
             timeout: self.timeout,
-            init_scripts: vec![format!("window.FILM = {film};")],
+            setup: Setup { scripts: vec![format!("window.FILM = {film};")], ..Setup::default() },
         };
         let view = View::new(self.width, self.height, Some(self.scale), false, false);
         page::visit(browser, &load, view, async |page| {
