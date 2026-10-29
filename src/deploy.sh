@@ -94,6 +94,31 @@ lines() {
     echo "$count"
 }
 
+# Whether the transaction $1 still runs: its pid is alive and its state lacks the last line.
+# Sets pid.
+running() {
+    pid=$(cat "$runs/$1.pid" 2>/dev/null) || return 1
+    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then return 1; fi
+    if [ -f "$runs/$1.state" ]; then
+        while IFS= read -r line; do
+            case $line in done\ *) return 1 ;; esac
+        done <"$runs/$1.state"
+    fi
+}
+
+# Names the pid and state of a transaction that still runs, or fails when none does.
+switching() {
+    for file in "$runs"/*.pid; do
+        name=${file##*/}
+        name=${name%.pid}
+        if [ -f "$file" ] && running "$name"; then
+            echo "pid $pid, $runs/$name.state"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Waits up to $1 seconds or until the file $2 exists; fractions of a second where `sleep`
 # takes them.
 await() {
@@ -226,8 +251,20 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
         exit 1
     fi
     mkdir -p "$runs"
-    # The lock is ours, so every other run has ended.
-    rm -f -- "$runs"/*
+    # Earlier runs' files go, but for the newest run's, which its kit may still read, and those
+    # of a run that still goes on. A run of this ID, the same kit in the same second, goes too.
+    newest=
+    for file in "$runs"/*.state; do
+        if [ -f "$file" ]; then newest=${file##*/}; fi
+    done
+    for file in "$runs"/*; do
+        name=${file##*/}
+        name=${name%%.*}
+        if [ "$name" != "$1" ] && { [ "$name.state" = "$newest" ] || running "$name"; }; then
+            continue
+        fi
+        rm -f -- "$file"
+    done
     (
         trap '' HUP
         transact "$@"
@@ -273,7 +310,11 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
     if ! error=$(mkdir -- "$base/deploy.lock" 2>&1); then
         if [ -d "$base/deploy.lock" ]; then
             owner=$(cat "$base/deploy.lock/owner" 2>/dev/null) || owner=
-            echo "kit: $base is locked by ${owner:-a deploy that is starting}; if it is gone, run kit deploy unlock" >&2
+            if run=$(switching); then
+                echo "kit: $base is locked by the switch ${owner:-a deploy} started, which still runs ($run) and lets the lock go when it ends" >&2
+            else
+                echo "kit: $base is locked by ${owner:-a deploy that is starting}; if it is gone, run kit deploy unlock" >&2
+            fi
         else
             echo "kit: $error" >&2
         fi
@@ -287,7 +328,11 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
     # every deploy and rollback: `list` skips it.
     rm -rf -- "$base"/releases/*.partial || echo "kit: a releases/*.partial stays; remove it on the host" >&2
     ;;
-unlock) # [OWNER]
+unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock go itself.
+    if [ $# -eq 0 ] && run=$(switching); then
+        echo "kit: a switch still runs ($run) and lets the lock go when it ends; left as it is" >&2
+        exit 1
+    fi
     unlock "$@"
     ;;
 list) # The live release and every release, one per line with a prefix, since a login

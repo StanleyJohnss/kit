@@ -84,7 +84,7 @@ enum Command {
     /// List the releases on the host, oldest first, and mark the live one.
     List,
     /// Remove the lock a stopped deploy or rollback, or a switch that ended without a result,
-    /// left on the host.
+    /// left on the host; never while a switch runs there.
     Unlock,
 }
 
@@ -1511,13 +1511,14 @@ exit "$code"
             names
         }
 
-        /// The state of the latest transaction on the host, which removes the earlier ones.
+        /// The state of the latest transaction on the host; run names sort by their start.
         fn state(&self) -> String {
             let Ok(runs) = fs::read_dir(self.dir.join("host/runs")) else { return String::new() };
             let state = runs
-                .map(Result::unwrap)
-                .find(|entry| entry.file_name().to_string_lossy().ends_with(".state"));
-            state.map(|entry| fs::read_to_string(entry.path()).unwrap()).unwrap_or_default()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|extension| extension == "state"))
+                .max();
+            state.map(|path| fs::read_to_string(path).unwrap()).unwrap_or_default()
         }
 
         fn locked(&self) -> bool {
@@ -1694,6 +1695,11 @@ exit "$code"
         assert!(!left.settled && left.live.is_none());
         assert!(left.error.as_deref().unwrap().contains("see kit deploy list"));
         assert_eq!(bench.live(), (format!("releases/{}", left.release), "2".into()));
+        // The switch keeps the lock while it runs: deploy unlock refuses.
+        let target = bench.target(None);
+        let unlocked = bench.remote(&target, &calm).unlock(None);
+        assert!(unlocked.unwrap_err().to_string().contains("a switch still runs"));
+        assert!(bench.locked());
         // The host waits a second past --timeout for the verdict, then switches back.
         let deadline = Instant::now() + Duration::from_secs(10);
         while !bench.state().contains("done ") && Instant::now() < deadline {

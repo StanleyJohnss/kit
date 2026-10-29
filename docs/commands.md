@@ -2122,7 +2122,8 @@ web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
 **`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
 **`deploy unlock`** removes the lock that a deploy or rollback left on the host when it was
-stopped before its switch started, or that a switch which ended without a result left.
+stopped before its switch started, or that a switch which ended without a result left. It
+refuses while a switch still runs on the host.
 
 ```toml
 [deploy]
@@ -2180,7 +2181,10 @@ removed old release 20261027T110312Z-0c9a7e1
    and the host runs it detached from the connection: in a background subshell that ignores
    SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
    ID is kit's start time and pid. Each step goes into `runs/ID.state`; a new transaction
-   removes the files of earlier ones. The transaction:
+   removes the files of earlier ones, but for the newest, whose kit may still read them, and
+   those of one whose process still runs. The transaction holds the lock until it ends: while
+   its process runs, a deploy or rollback stops with its pid and state file, and
+   `deploy unlock` refuses. The transaction:
    - makes `current.next`, a relative link to the release, and renames it over `current`
      (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A `current`
      that is a directory rather than a link stops it, and the release is removed, so a
