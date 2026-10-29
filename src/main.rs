@@ -1,4 +1,5 @@
 mod browser;
+mod checks;
 mod deploy;
 mod dev;
 mod doctor;

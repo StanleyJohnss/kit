@@ -1070,9 +1070,10 @@ when tea itself fails, kit prints what tea wrote. A tea call that has not finish
 seconds (a proxy stall) is killed and fails the command. tea stays in kit's process group, so
 a Ctrl-C ends it with kit.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
-is no CI, so the evidence of checks goes into the PR body.
+is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
+`kit test` recorded (see `kit test`).
 
-**`kit pr open --body-file F [--base main] [--title T]`** opens the current branch's PR:
+**`kit pr open --body-file F [--base main] [--title T] [--checks]`** opens the current branch's PR:
 
 - fetches the base and takes the title from the subject of the branch's first commit after
   `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
@@ -1080,22 +1081,42 @@ is no CI, so the evidence of checks goes into the PR body.
 - pushes the branch with `git push -u origin BRANCH`;
 - looks through every page of open PRs for one from this repository with the same head and
   base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
+- with `--checks`, puts into the body a `## Checks` section for the local HEAD (below);
 - prints the number, what it did, the URL and the local head SHA:
 
 ```
 #12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
 ```
 
+The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
+repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
+newest result, with the seconds, the UTC time and the machine. Runs on the SHA with a dirty
+tree are counted in one line and nothing more; without any run the section says so. A
+`## Checks` heading already in the body, outside a code fence, is replaced up to the next
+heading of level 1 or 2; the rest of the body stays byte for byte. Without one the section goes
+at the end, after a blank line.
+
+```
+## Checks
+
+`kit test` on 81d9636f54c662e699a92c315b4cbb2621fa6984, clean tree:
+
+- fmt ok 0.4s, 2026-10-29 20:13 UTC on box
+- test ok 31.0s, 2026-10-29 20:14 UTC on box
+```
+
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B`** reads the PR
-first and sends its `content_version`, so a concurrent edit fails instead of being overwritten
-(only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
+**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks`**
+reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
+overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
 exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
 `--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
 tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's options (`--title`,
 `--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
 left out. `--title` and `--base` combine with each other and with either of the other two.
+`--checks` puts the `## Checks` section for the head Gitea reports into the body, the new one
+when `--body-file` or `--replace` gives it, and combines with every other option.
 
 **`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
 each: the number, head `->` base, the title, the author, the last update in the server's time
@@ -1138,6 +1159,9 @@ number exits 2.
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   A head that moves while kit waits stops it;
+- prints `kit: warning: no kit test run on FULLSHA with a clean tree passed every stage it
+  ran` on stderr when no run `kit test` recorded on FULLSHA with a clean tree passed at least
+  one stage and failed none, before the head check, and merges anyway;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
@@ -1162,6 +1186,9 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 - reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
   sets it when it pushes);
+- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, since the
+  checkout may predate it (box's main checkout named a task `kit-adoption` instead of
+  `feat/kit-adoption`), and the defaults when origin has none either;
 - with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
   with the patterns and then checks the branch out, as acme needs; when either fails, it
   removes the new worktree and branch, so a rerun can start afresh, and exits 1;
@@ -1173,8 +1200,13 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 ```
 
-**`kit task land NAME`** cleans up after the task's PR merged. It finds the open PR from the
-branch in this repository, or else the most recently updated one in any state, and
+**`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
+checked out in `.claude/worktrees/NAME`, or on a detached HEAD the `branch_prefix` of that
+worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current
+directory count, or origin's when that directory has none, as in `start`, because a main
+checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
+`feat/NAME`. land finds the open PR from the branch in this repository, or else the most
+recently updated one in any state, and
 
 - refuses with exit 2 when the current directory is inside the task's worktree (6 times
   removing it broke the cwd) or when the branch is origin's default branch or the one the main
@@ -1184,19 +1216,22 @@ branch in this repository, or else the most recently updated one in any state, a
   deletion failed because the server had already deleted it), and only at the PR's merged head
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
-- removes the task's worktree, found by its path `.claude/worktrees/NAME` (a detached HEAD
-  too) or by the branch, only when its HEAD is in the PR's head, so the worktree of a later
-  task with the same name stays once it has commits of its own (one started from a base that
-  fast-forwarded to the PR's head, with no commits yet, is removed); a PR head missing locally
+- removes the task's worktree `.claude/worktrees/NAME` (a detached HEAD too), and no other,
+  only when its HEAD is in the PR's head, so the worktree of a later task with the same name
+  stays once it has commits of its own (one started from a base that fast-forwarded to the
+  PR's head, with no commits yet, is removed); a PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
+- keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
+  naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
   `origin/BASE`, so the branch of a squash merge stays;
-- removes `runtime/NAME/` when it exists and git ignores it; keeps it when a worktree stays
-  for its HEAD (it may belong to a later task), when the current directory is inside it, or
-  when it or `runtime/` is a symbolic link, and never touches `runtime/kit/`, kit's own
-  output directory, which a task named `kit` skips (on macOS, which ignores case, `KIT` too);
+- removes `runtime/NAME/` when it exists, git ignores it, and land removed the task's worktree
+  or there was none; keeps it when that worktree stays for any reason (it may belong to a
+  later task) or another one has the branch, when the current directory is inside it, or when
+  it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
+  directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
   and exits 1 when something was kept:
 
@@ -1636,6 +1671,14 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   the clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
+- In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
+  by the repository's common git directory, so every worktree on the machine writes to one
+  file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
+  `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
+  `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
+  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`) and per stage
+  `name`, `status` and `seconds`. A run cut short records the stages it ran. A failure to write
+  it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
 
