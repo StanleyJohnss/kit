@@ -155,17 +155,27 @@ fn time(stamp: &str) -> String {
 /// end. The section runs to the next heading of level 1 or 2 outside a code fence; the bytes
 /// around it stay as they are.
 pub fn put_section(body: &str, section: &str) -> String {
-    let mut fence = false;
+    // The marker and length of the open code fence, which only a fence as long closes.
+    let mut fence: Option<(u8, usize)> = None;
     let mut start = None;
     let mut offset = 0;
     for line in body.split_inclusive('\n') {
-        let text = line.trim_end();
-        if text.trim_start().starts_with("```") || text.trim_start().starts_with("~~~") {
-            fence = !fence;
-        } else if !fence {
+        let text = unindent(line.trim_end());
+        if let Some((mark, len)) = fence {
+            if text.is_some_and(|text| {
+                fence_run(text, mark).is_some_and(|(n, rest)| n >= len && rest.is_empty())
+            }) {
+                fence = None;
+            }
+        } else if let Some(text) = text {
+            let opens = b"`~".iter().copied().find_map(|mark| {
+                let (len, info) = fence_run(text, mark)?;
+                (mark == b'~' || !info.contains('`')).then_some((mark, len))
+            });
             let heading =
                 ["#", "##"].contains(&text) || text.starts_with("# ") || text.starts_with("## ");
             match start {
+                _ if opens.is_some() => fence = opens,
                 None if text == "## Checks" => start = Some(offset),
                 Some(from) if heading => {
                     return format!("{}{section}\n{}", &body[..from], &body[offset..]);
@@ -187,6 +197,19 @@ pub fn put_section(body: &str, section: &str) -> String {
     }
     out.push_str(section);
     out
+}
+
+/// `line` without the up to three spaces a heading or a fence may start with; None when it has
+/// more, so it is indented code.
+fn unindent(line: &str) -> Option<&str> {
+    let text = line.trim_start_matches(' ');
+    (line.len() - text.len() <= 3).then_some(text)
+}
+
+/// The length of the run of three or more `mark`s `text` starts with, and the rest trimmed.
+fn fence_run(text: &str, mark: u8) -> Option<(usize, &str)> {
+    let len = text.bytes().take_while(|&byte| byte == mark).count();
+    (len >= 3).then(|| (len, text[len..].trim()))
 }
 
 /// This machine's host name.
@@ -251,5 +274,9 @@ mod tests {
         // A heading in a code fence is not the section.
         let fenced = "```\n## Checks\n```\n";
         assert_eq!(put_section(fenced, new), format!("{fenced}\n{new}"));
+        // A fence closes only with its own marker, at least as long; ```x``` opens none.
+        let nested = "~~~~\n```\n## Checks\n~~~\n~~~~\n```x```\n## Checks\nold\n## Next\n";
+        let want = "~~~~\n```\n## Checks\n~~~\n~~~~\n```x```\n## Checks\n\nnew\n\n## Next\n";
+        assert_eq!(put_section(nested, new), want);
     }
 }
