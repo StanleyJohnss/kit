@@ -815,6 +815,8 @@ fn transaction(
     // Why kit aborts, if it does, and the verdict the host got.
     let mut reason = None;
     let mut written = None;
+    // The verdict kit could not write, and why.
+    let mut unwritten = None;
     // `after` runs on the host under `timeout`, or with no bound where the host lacks it.
     let ready_by = later(timeout + AFTER_GRACE + CALL);
     let ready = |run: &Run| run.ended() || run.value("ready").is_some();
@@ -859,10 +861,25 @@ fn transaction(
         }
         if remote.hurried() {
             outcome.fail(format!("kit wrote no {word} after a second signal"));
-        } else if let Err(error) = remote.verdict(id, word) {
-            outcome.fail(format!("writing {word} failed: {error:#}"));
         } else {
-            written = Some(word);
+            // The write is a rename, so kit tries again while the host waits for it.
+            let until = later(timeout + remote.margin);
+            loop {
+                match remote.verdict(id, word) {
+                    Ok(()) => written = Some(word),
+                    Err(error) if remote.hurried() || Instant::now() >= until => {
+                        unwritten = Some((word, format!("writing {word} failed: {error:#}")));
+                    }
+                    Err(_) => {
+                        let pause = Instant::now() + Duration::from_secs(1);
+                        while Instant::now() < pause && !remote.hurried() {
+                            thread::sleep(POLL);
+                        }
+                        continue;
+                    }
+                }
+                break;
+            }
         }
     }
     if !run.ended() && !remote.hurried() {
@@ -878,6 +895,12 @@ fn transaction(
         print(&line);
     }
     settle(remote, &run, reason, written, timeout, outcome);
+    // ssh may have dropped after the host took the verdict: its state says.
+    if let Some((word, error)) = unwritten
+        && run.value("verdict") != Some(word)
+    {
+        outcome.fail(error);
+    }
 }
 
 /// Fills in `outcome` from the transaction's state: its last line is the truth kit reports.
@@ -1612,7 +1635,14 @@ exit "$code"
         let fourth = bench.deploy(&target, "4");
         assert!(fourth.settled && fourth.failure.is_none() && fourth.error.is_none());
         assert_eq!(bench.live(), (format!("releases/{}", fourth.release), "4".into()));
-        assert_eq!(bench.releases(), vec![third.release, fourth.release]);
+        assert_eq!(bench.releases(), vec![third.release, fourth.release.clone()]);
+        // ssh drops after the host took kit's ok: kit writes it again and reads the host's end.
+        fs::write(bench.dir.join("drop-verdict"), "").unwrap();
+        let fifth = bench.deploy(&target, "5");
+        assert!(!bench.dir.join("drop-verdict").exists());
+        assert!(fifth.settled && fifth.failure.is_none() && fifth.error.is_none());
+        assert_eq!(bench.live(), (format!("releases/{}", fifth.release), "5".into()));
+        assert_eq!(bench.releases(), vec![fourth.release, fifth.release]);
         assert!(!bench.dir.join("host/current.next").exists() && !bench.locked());
         fs::remove_dir_all(&bench.dir).unwrap();
     }

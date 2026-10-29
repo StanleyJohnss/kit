@@ -2212,9 +2212,11 @@ removed old release 20261027T110312Z-0c9a7e1
 5. kit follows the state with short calls, each waiting on the host up to 10 seconds for a new
    line, and prints the switch. Once the host is ready, the health URL must answer with a 2xx
    status, asked every 200 ms through the proxy until `--timeout`, as `kit wait` does; kit
-   then writes `ok`, or `abort` when the check failed, and `ok` without a `health` URL. Then
-   kit waits for the final line and prints what the host did: the host's final state is what
-   kit reports, also in `--json`. kit waits `--timeout` + 65 seconds for `ready`; past that,
+   then writes `ok`, or `abort` when the check failed, and `ok` without a `health` URL; a
+   write that fails is tried again every second while the host waits for it, and one whose
+   connection dropped after the host took it counts as written. Then kit waits for the final
+   line and prints what the host did: the host's final state is what kit reports, also in
+   `--json`. kit waits `--timeout` + 65 seconds for `ready`; past that,
    as with an `after` that runs on with no `setsid` on the host, it writes `abort`, which the
    host follows once `after` ends. A good deploy exits 0, a release that did not stay live
    exits 1.
