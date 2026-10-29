@@ -20,7 +20,7 @@ use crate::Ctx;
 use crate::output::{deadline, missing, print_json, usage};
 use crate::process::{self, Record};
 use crate::project::{Project, state_dir};
-use crate::{slot, tools, wait};
+use crate::{page, slot, tools, wait};
 
 /// The name of the server `[dev]` describes, or kit guesses.
 pub const DEFAULT: &str = "web";
@@ -196,14 +196,22 @@ pub fn stand_in(path: &str) -> Result<String> {
     Ok(on_server(&url::Url::parse("http://localhost/")?, path)?.into())
 }
 
+/// The project of `--serve=NAME`, or exit 2 outside a project or for a NAME kit.toml does not
+/// define, so a command checks them before it makes anything.
+pub fn served_project<'a>(ctx: &'a Ctx, name: &str) -> Result<&'a Project> {
+    let project = ctx.project.as_ref();
+    let project = project
+        .ok_or_else(|| usage("--serve runs in a git worktree or a directory with kit.toml"))?;
+    spec(project, name)?;
+    Ok(project)
+}
+
 /// Starts the project's server `name`, or takes the one the worktree runs, for a command that
 /// opens `path` on it.
 pub fn serve(ctx: &Ctx, name: &str, path: &str) -> Result<Served> {
     // Checked on a stand-in base first, so a target that leaves the server starts nothing.
     stand_in(path)?;
-    let project = ctx.project.as_ref();
-    let project = project
-        .ok_or_else(|| usage("--serve runs in a git worktree or a directory with kit.toml"))?;
+    let project = served_project(ctx, name)?;
     // A signal then ends the waits early, and kit stops a server it started before it exits.
     process::catch_signals();
     let up = up(project, name, START_TIMEOUT)?;
@@ -222,11 +230,10 @@ pub fn serve(ctx: &Ctx, name: &str, path: &str) -> Result<Served> {
     Ok(served)
 }
 
-/// `path` on the server at `base`, or exit 2 for a target that is not a path there. URL parsing
-/// reads a backslash, tab or newline after the first `/` as a slash, so `/\host` is a host.
+/// `path` on the server at `base`, or exit 2 for a target that is not a path there.
 fn on_server(base: &url::Url, path: &str) -> Result<url::Url> {
-    let url = Some(path).filter(|path| path.starts_with('/')).and_then(|path| base.join(path).ok());
-    url.filter(|url| url.origin() == base.origin())
+    let url = Some(path).filter(|path| path.starts_with('/'));
+    url.and_then(|path| page::on_site(base, path))
         .ok_or_else(|| usage(format!("{path}: with --serve the target is a path such as /pricing")))
 }
 

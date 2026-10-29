@@ -329,7 +329,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let path = if args.pages { "/" } else { args.target.as_deref().unwrap_or("/") };
     // With --serve the run is checked on a stand-in server first, so a mistake starts nothing.
     let url = match (&args.serve, &args.base) {
-        (Some(_), _) => dev::stand_in(path)?,
+        (Some(name), _) => {
+            dev::served_project(ctx, name)?;
+            dev::stand_in(path)?
+        }
         (None, Some(base)) => page::target_url(base)
             .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?,
         (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
@@ -348,11 +351,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Ok((steps, paths, pages))
     };
     let (mut steps, paths, mut pages) = resolve(&url)?;
+    let chromium = tools::chromium().map_err(missing)?.path;
     let files = paths.iter().chain(pages.iter().flat_map(|(_, files)| files));
     for dir in files.filter_map(|file| file.parent()).collect::<HashSet<_>>() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let chromium = tools::chromium().map_err(missing)?.path;
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
     // The files' names come from the path alone, so only the URLs change.
     let url = match &server {
@@ -412,9 +415,8 @@ fn page_files(
     let mut pages = Vec::new();
     let mut owners: HashMap<PathBuf, &str> = HashMap::new();
     for path in listed {
-        // An absolute URL or `//host` joins to another site.
-        let url = base.join(path).ok().filter(|url| url.origin() == base.origin());
-        let url = url.ok_or_else(|| usage(format!("[page] pages: {path} is not a path")))?;
+        let url = page::on_site(&base, path)
+            .ok_or_else(|| usage(format!("[page] pages: {path} is not a path")))?;
         let url = url.to_string();
         let files = output_paths(ctx, out, &url, views, several_schemes, format)?;
         for file in &files {

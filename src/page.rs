@@ -106,6 +106,17 @@ pub struct Visit<T> {
     pub errors: Vec<String>,
 }
 
+/// `path` joined to `base` when it is a path on that site. An absolute URL or `//host` names a
+/// host of its own, even the base's, so a check on a stand-in base holds on the real one; URL
+/// parsing reads a backslash, tab or newline after the first `/` as a slash, so `/\host` names
+/// one too. Joined to two bases with different hosts, only a path keeps both of them.
+pub fn on_site(base: &url::Url, path: &str) -> Option<url::Url> {
+    let keeps = |base: &url::Url| base.join(path).ok().filter(|url| url.origin() == base.origin());
+    let others = ["http://a.invalid/", "http://b.invalid/"].map(url::Url::parse);
+    let names_host = others.iter().flatten().any(|other| keeps(other).is_none());
+    keeps(base).filter(|_| !names_host)
+}
+
 /// A URL as given, `localhost:4321/…` with http:// added, or an existing file as a file:// URL.
 pub fn target_url(target: &str) -> Result<String> {
     if target.contains("://") || target.starts_with("about:") || target.starts_with("data:") {

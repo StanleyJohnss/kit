@@ -101,8 +101,8 @@ The scenario: shoot main into one directory, change the code, shoot the branch i
 and compare the two directories with `kit img diff DIR_A DIR_B`. It replaces acme-dashboard's
 `capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
 `https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `--base`
-that is not such a site, a `kit.toml` without `pages`, a page that does not join to a path on
-the base (an absolute URL or `//host` names another site) and two pages that would write the
+that is not such a site, a `kit.toml` without `pages`, a page that is not a path (an absolute
+URL or `//host` names a host, even the base's) and two pages that would write the
 same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
 fails stops the run as a failing capture does, with the page's URL in the error. A page that
 answers with an HTTP error status such as 404 does not fail: kit captures what the server
