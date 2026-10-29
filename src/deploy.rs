@@ -1213,7 +1213,11 @@ impl Remote<'_> {
                 None => Ok(None),
                 code => self.check("status", code).map(|()| Some(stdout)),
             }) {
-                Ok(Some(stdout)) => stdout,
+                Ok(Some(stdout)) => {
+                    // An error is news only until a call works again.
+                    failed = None;
+                    stdout
+                }
                 Ok(None) => continue,
                 Err(error) => {
                     failed = Some(format!("{error:#}"));
