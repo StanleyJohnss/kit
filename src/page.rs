@@ -241,14 +241,29 @@ pub async fn open<T>(
     let same_document = same_document(&shown_url, &load.url);
     let not_loaded =
         || Stop::Failed(anyhow!("{} did not load in {}s", load.url, load.timeout.as_secs()));
-    // goto waits for the load event, and chromiumoxide stops waiting for any navigation after
-    // 30 s while Chromium goes on loading. Either way the network-idle wait below decides: it
-    // fails when no document arrived and goes on with a busy page and a warning.
-    let left = deadline.saturating_duration_since(Instant::now());
-    match tokio::time::timeout(left, page.goto(load.url.as_str())).await {
-        Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
-        Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.url))?,
-    };
+    if same_document {
+        // chromiumoxide's goto, and any Page.navigate sent through it, waits for a load that a
+        // fragment never brings, so the page moves itself, and the hashchange handlers run.
+        let url = serde_json::to_string(&load.url).unwrap_or_default();
+        let script = format!(
+            "new Promise((resolve) => {{
+  const before = location.href;
+  addEventListener('hashchange', () => resolve(true), {{ once: true }});
+  location.href = {url};
+  if (location.href === before) resolve(true);
+}})"
+        );
+        let _: bool = evaluate(page, script).await?;
+    } else {
+        // goto waits for the load event, and chromiumoxide stops waiting for any navigation
+        // after 30 s while Chromium goes on loading. Either way the network-idle wait below
+        // decides: it fails when no document arrived and goes on with a busy page and a warning.
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, page.goto(load.url.as_str())).await {
+            Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
+            Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.url))?,
+        };
+    }
     let mut warnings = Vec::new();
     // Like Playwright's networkidle: no requests for 500 ms in the document now shown.
     let document = loop {

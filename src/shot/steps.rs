@@ -261,13 +261,13 @@ pub async fn run(
 }
 
 /// Runs every stage in one tab and returns the failed steps. A reload starts the view over in a
-/// fresh tab, which takes the place of the captures already listed.
+/// fresh tab, which takes the place of the captures already listed and deletes their files.
 async fn run_view(browser: &Browser, run: &Run<'_>) -> Result<Vec<anyhow::Error>> {
     let start = run.files.borrow().len();
     let timeout = run.plan.load.timeout;
     let deadline = Instant::now() + timeout * run.steps.stages.len() as u32;
     page::retry(browser, run.view, &run.plan.load.init_scripts, deadline, async |tab| {
-        run.files.borrow_mut().truncate(start);
+        forget(run.files, start);
         let mut failures = Vec::new();
         for stage in &run.steps.stages {
             let load = Load {
@@ -291,7 +291,7 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Result<Vec<anyhow::Error>
                 Err(Stop::Failed(error)) => failures.push(error.context(stage.label.clone())),
                 // The stage's captures after the change show another document.
                 Err(Stop::Reloaded(cause)) => {
-                    run.files.borrow_mut().truncate(first);
+                    forget(run.files, first);
                     let cause = cause.unwrap_or_else(|| {
                         anyhow!("a step left the page, or the dev server reloaded it")
                     });
@@ -302,6 +302,14 @@ async fn run_view(browser: &Browser, run: &Run<'_>) -> Result<Vec<anyhow::Error>
         Ok(failures)
     })
     .await
+}
+
+/// Drops the captures from `from` on from the list and deletes their files, which show a
+/// document that a reload replaced.
+fn forget(files: &RefCell<Vec<FileResult>>, from: usize) {
+    for file in files.borrow_mut().drain(from..) {
+        let _ = std::fs::remove_file(&file.path);
+    }
 }
 
 impl Run<'_> {

@@ -178,9 +178,10 @@ The actions:
 
 - `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
   idle, `--wait-for`, fonts and `--settle`. A URL that differs from the page's only by its
-  `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same document, which
-  skips the network wait. Then `on-open` runs. The steps before the first `open` run on the
-  target, opened the same way; a file that starts with `open` does not load the target.
+  `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same document: the
+  page's `hashchange` handlers run, and there is no load or network wait. Then `on-open` runs.
+  The steps before the first `open` run on the target, opened the same way; a file that starts
+  with `open` does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
@@ -210,8 +211,8 @@ Names that differ only in case write one file on the Mac, and with `--slice` the
 next `open`; the other stages and views go on, and kit lists the captures and exits with 1, one
 line per failed stage: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
 text "Остановить шаг" showed up`. A reload starts the view over in a fresh tab, up to three
-times, so a click that navigates fails the view, naming the stage it was in and listing none of
-that stage's captures: open the URL instead.
+times, and deletes the captures of the attempt it cut short. So a click that navigates fails the
+view, naming the stage it was in and leaving none of that stage's captures: open the URL instead.
 
 Next, in separate PRs:
 
