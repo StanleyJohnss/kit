@@ -979,9 +979,9 @@ General cleanup stays with `box-hygiene`.
 
 **`kit issue`** lists, shows, edits, opens and files issues; agents wrote `issue_edit.py` 53
 times. Each write prints one line: the number, what it did, the URL and, for `edit`, what
-changed or, for `close --comment`, the comment's URL. With `--json` it prints the same as an object whose
-`detail` holds that last field. A pull request number exits 2: Gitea serves pull requests on
-the issue endpoints too, and kit would otherwise close or rewrite the PR.
+changed or, for `close --comment`, the comment's URL. With `--json` it prints the same as an
+object whose `detail` holds that last field. A pull request number exits 2: Gitea serves pull
+requests on the issue endpoints too, and kit would otherwise close or rewrite the PR.
 
 ```
 #14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
