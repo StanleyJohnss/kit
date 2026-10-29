@@ -4,6 +4,7 @@
 //! runs `after`, and keeps the release only when kit confirms it healthy, else it switches back
 //! on its own. The host's side is `deploy.sh`.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
@@ -113,6 +114,8 @@ struct Remote<'a> {
     signal: &'a dyn Fn() -> (i32, u32),
     /// How long the host waits for kit's verdict past `--timeout`.
     margin: Duration,
+    /// The log's length after the last header of a poll, so polls that bring nothing share it.
+    polled: Cell<u64>,
 }
 
 /// The signal that interrupted a deploy or rollback; JSON and messages show its name.
@@ -303,6 +306,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 log: Some(&log),
                 signal: &caught,
                 margin: MARGIN,
+                polled: Cell::default(),
             };
             let deployed = deploy(&remote, &project.root, uncommitted, timeout, &say);
             let outcome = deployed.map_err(|error| stopped_by(error, &log))?;
@@ -329,6 +333,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 log: Some(&log),
                 signal: &caught,
                 margin: MARGIN,
+                polled: Cell::default(),
             };
             let rolled = rollback(&remote, release.as_deref(), timeout, &say);
             let outcome = rolled.map_err(|error| stopped_by(error, &log))?;
@@ -365,8 +370,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
         }
         Some(Command::Unlock) => {
-            let remote =
-                Remote { ssh: &ssh, target: &target, log: None, signal: &caught, margin: MARGIN };
+            let remote = Remote {
+                ssh: &ssh,
+                target: &target,
+                log: None,
+                signal: &caught,
+                margin: MARGIN,
+                polled: Cell::default(),
+            };
             remote.unlock(None)?;
             if ctx.json {
                 return print_json(&serde_json::json!({ "unlocked": true }));
@@ -375,8 +386,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             Ok(())
         }
         Some(Command::List) => {
-            let remote =
-                Remote { ssh: &ssh, target: &target, log: None, signal: &caught, margin: MARGIN };
+            let remote = Remote {
+                ssh: &ssh,
+                target: &target,
+                log: None,
+                signal: &caught,
+                margin: MARGIN,
+                polled: Cell::default(),
+            };
             let (live, _, releases) = remote.list()?;
             if ctx.json {
                 return print_json(&serde_json::json!({ "live": live, "releases": releases }));
@@ -1131,17 +1148,14 @@ impl Remote<'_> {
             .append(true)
             .open(log)
             .with_context(|| format!("writing {}", log.display()))?;
-        let text = std::fs::read_to_string(log).unwrap_or_default();
-        if action == "status" {
-            let polled = format!("{HEADER}status {} ", args.first().unwrap_or(&""));
-            if text.lines().last().is_some_and(|line| line.starts_with(&polled)) {
-                return Ok(Some(file));
-            }
+        if action == "status" && file.metadata()?.len() == self.polled.get() {
+            return Ok(Some(file));
         }
-        // The host's output may stop within a line; the header starts a line of its own.
-        let start = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
         let args = args.join(" ").replace(['\n', '\r'], " ");
-        writeln!(file, "{start}{HEADER}{action} {args}")?;
+        writeln!(file, "{HEADER}{action} {args}")?;
+        if action == "status" {
+            self.polled.set(file.metadata()?.len());
+        }
         Ok(Some(file))
     }
 
@@ -1554,7 +1568,8 @@ exit "$code"
             signal: &'a dyn Fn() -> (i32, u32),
         ) -> Remote<'a> {
             let margin = Duration::from_secs(1);
-            Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin }
+            let polled = Cell::default();
+            Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin, polled }
         }
 
         fn git(&self, args: &[&str]) {
