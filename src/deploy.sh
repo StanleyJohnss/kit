@@ -287,10 +287,10 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
     echo "$!" >"$runs/$1.pid"
     echo "run started"
     ;;
-status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after SECONDS; then
-    # `run gone` when the transaction ended without its last line, or `run none` without a
-    # state. With that line, or gone, its output goes to stderr. Answers have a prefix, since a
-    # login script on the host may print lines of its own.
+status) # ID SECONDS SEEN [OFFSET]: the state once it has more than SEEN lines, or after
+    # SECONDS; then `run gone` when the transaction ended without its last line, or `run none`
+    # without a state. Answers have a prefix, since a login script on the host may print lines
+    # of its own.
     state=$runs/$1.state
     if [ ! -f "$state" ]; then
         echo "run none"
@@ -313,7 +313,15 @@ status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after 
         case $line in done\ *) finished=1 ;; esac
     done <"$state"
     if [ -z "$finished" ] && [ -z "$running" ]; then echo "run gone"; fi
-    if [ -n "$finished" ] || [ -z "$running" ]; then cat "$runs/$1.out" >&2 2>/dev/null || :; fi
+    # With OFFSET, the transaction's output past it goes to stderr, and its size to stdout.
+    out=$runs/$1.out
+    if [ -n "${4-}" ] && [ -f "$out" ]; then
+        size=$(($(wc -c <"$out")))
+        if [ "$size" -gt "$4" ]; then
+            tail -c "+$(($4 + 1))" "$out" | head -c "$((size - $4))" >&2
+        fi
+        echo "run out $size"
+    fi
     ;;
 verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     printf '%s\n' "$2" >"$runs/$1.verdict.next"

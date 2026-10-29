@@ -2214,9 +2214,9 @@ removed old release 20261027T110312Z-0c9a7e1
    - in every case lets the lock go and writes the final line, `done`, with the outcome and the
      release live at the end.
 5. kit follows the state with short calls, each waiting on the host up to 10 seconds for a new
-   line, and prints the switch. Once the host is ready, the health URL must answer with a 2xx
-   status, asked every 200 ms through the proxy until `--timeout`, as `kit wait` does; kit
-   then writes `ok`, or `abort` when the check failed, and `ok` without a `health` URL; a
+   line and bringing the transaction's new output into kit's log, and prints the switch. Once
+   the host is ready, the health URL must answer with a 2xx status, asked every 200 ms
+   through the proxy until `--timeout`, as `kit wait` does; kit then writes `ok`, or `abort` when the check failed, and `ok` without a `health` URL; a
    write that fails is tried again every second while the host waits for it, and one whose
    connection dropped after the host took it counts as written. Then kit waits for the final
    line and prints what the host did: the host's final state is what kit reports, also in
@@ -2272,8 +2272,8 @@ needs:
 
 - a Bourne-style login shell (`sh`, `bash`, `dash`, `zsh`): the quoted script spans several
   lines, which csh and tcsh refuse, and fish reads backslashes inside single quotes;
-- a POSIX `sh` (dash, bash and BusyBox `sh` are tested), `tar`, `gzip`, `readlink`, `sleep`
-  and `date +%s`;
+- a POSIX `sh` (dash, bash and BusyBox `sh` are tested), `tar`, `gzip`, `readlink`, `sleep`,
+  `date +%s`, `wc`, `tail` and `head -c`, which GNU coreutils, BusyBox and macOS have;
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
   uses `mv -h`;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with

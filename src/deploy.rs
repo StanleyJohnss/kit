@@ -4,7 +4,6 @@
 //! runs `after`, and keeps the release only when kit confirms it healthy, else it switches back
 //! on its own. The host's side is `deploy.sh`.
 
-use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
@@ -161,6 +160,8 @@ struct Run {
     lines: Vec<String>,
     /// The transaction ended without its last line.
     gone: bool,
+    /// The bytes of the transaction's output kit has in its log.
+    out: u64,
 }
 
 impl Run {
@@ -786,7 +787,7 @@ fn transaction(
     let target = remote.target;
     let release = outcome.release.clone();
     let place = format!("{}:{}", target.host, target.base);
-    let print = |line: &str| {
+    let show = |line: &str| {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         match word {
             "switched" => {
@@ -798,17 +799,6 @@ fn transaction(
             "removed" => say(format!("removed {rest}")),
             "pruned" => say(format!("removed old release {rest}")),
             _ => {}
-        }
-    };
-    // The host's output reaches the log when the transaction ends, so the line of a failed
-    // `after`, which quotes its output, and the lines after it wait until then.
-    let held = RefCell::new(Vec::new());
-    let show = |line: &str| {
-        let mut held = held.borrow_mut();
-        if held.is_empty() && !line.strip_prefix("after ").is_some_and(|code| code != "0") {
-            print(line);
-        } else {
-            held.push(line.to_owned());
         }
     };
     let mut run = Run::default();
@@ -890,9 +880,6 @@ fn transaction(
         if let Polled::TimedOut(Some(error)) = remote.poll(id, &mut run, done_by, 2, &done, &show) {
             outcome.fail(format!("asking the host failed: {error}"));
         }
-    }
-    for line in held.take() {
-        print(&line);
     }
     settle(remote, &run, reason, written, timeout, outcome);
     // ssh may have dropped after the host took the verdict: its state says.
@@ -1210,8 +1197,9 @@ impl Remote<'_> {
             }
             let wait = left.as_secs().clamp(1, POLL_WAIT);
             let (wait, seen) = (wait.to_string(), run.lines.len().to_string());
-            let bound = Duration::from_secs(POLL_WAIT) + CALL;
-            let called = self.call("status", &[id, &wait, &seen], None, kill_at, Some(bound));
+            let (out, bound) = (run.out.to_string(), Duration::from_secs(POLL_WAIT) + CALL);
+            let args = [id, &wait, &seen, &out];
+            let called = self.call("status", &args, None, kill_at, Some(bound));
             let stdout = match called.and_then(|(code, _, stdout)| match code {
                 // kit killed it: the loop says why.
                 None => Ok(None),
@@ -1241,6 +1229,10 @@ impl Remote<'_> {
             }
             // `run none`: the state is gone, which only another run removes.
             run.gone |= stdout.lines().any(|line| line == "run gone" || line == "run none");
+            // The host printed its output past `run.out` into the log, up to this size.
+            let sizes =
+                stdout.lines().filter_map(|line| line.strip_prefix("run out ")?.parse().ok());
+            run.out = sizes.fold(run.out, u64::max);
         }
     }
 
