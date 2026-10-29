@@ -241,7 +241,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         timeout: Duration::from_secs(args.timeout),
         setup: page::setup(ctx.project.as_ref(), args.reduced_motion),
     };
-    let options = serde_json::json!({ "selects": args.select, "styles": styles });
+    let shown = if crops.is_some() { SHOWN } else { 0 };
+    let options = serde_json::json!({ "selects": args.select, "styles": styles, "crops": shown });
     let script = format!("({PROBE})({options})");
     let stem = url_stem(&load.url);
     let slot = slot::browser(load.timeout)?;
@@ -255,17 +256,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     Answer::Report(report) => report,
                     Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
                 };
+                let mut failed = Vec::new();
                 if let Some(dir) = &crops {
                     let stem = dir.join(format!("{stem}-{width}"));
-                    take_crops(page, &mut report, view, &stem).await?;
+                    failed = take_crops(page, &mut report, view, &stem).await?;
                 }
-                Ok(report)
+                Ok((report, failed))
             });
             match visit.await {
                 Ok(visit) => {
+                    let (report, failed) = visit.value;
                     let mut warnings = visit.warnings;
                     warnings.extend(visit.errors);
-                    probes.push(Probe { width, report: visit.value, warnings });
+                    warnings.extend(failed);
+                    probes.push(Probe { width, report, warnings });
                 }
                 Err(error) => return (probes, Some(error.context(format!("{width}px")))),
             }
@@ -285,30 +289,40 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 }
 
 /// Saves a crop of each finding the text output shows, in the order of its lines, as
-/// `STEM-N.png`, and keeps its path in the finding.
-async fn take_crops(page: &Page, report: &mut Report, view: View, stem: &Path) -> Result<(), Stop> {
+/// `STEM-N.png`, keeps its path in the finding and returns a warning for each crop that failed.
+/// The crops an earlier run left for the stem go first, so none of them looks current.
+async fn take_crops(
+    page: &Page,
+    report: &mut Report,
+    view: View,
+    stem: &Path,
+) -> Result<Vec<String>, Stop> {
+    remove_crops(stem).map_err(Stop::Failed)?;
     let [page_width, page_height, left, top] = report.frame;
-    let mut spots: Vec<(Option<Area>, &mut Option<String>)> = Vec::new();
+    let mut spots: Vec<(Option<Area>, &str, &mut Option<String>)> = Vec::new();
     // What overflow-x on html and body cuts off may lie wholly past the edge.
     let shown = |area: &Area| area.x < page_width && area.x + area.width > 0.0;
     let first = report.culprits.iter_mut().find(|found| found.area.as_ref().is_some_and(shown));
     if let Some(first) = first {
-        spots.push((first.area, &mut first.crop));
+        spots.push((first.area, &first.element, &mut first.crop));
     }
-    let cuts = report.clipped.iter_mut().take(SHOWN).map(|cut| (cut.area, &mut cut.crop));
-    spots.extend(cuts);
-    spots.extend(report.wraps.iter_mut().take(SHOWN).map(|wrap| (wrap.area, &mut wrap.crop)));
-    let cuts = report.ellipsis.iter_mut().take(SHOWN).map(|cut| (cut.area, &mut cut.crop));
-    spots.extend(cuts);
+    let cuts = report.clipped.iter_mut().take(SHOWN);
+    spots.extend(cuts.map(|cut| (cut.area, &*cut.element, &mut cut.crop)));
+    let wraps = report.wraps.iter_mut().take(SHOWN);
+    spots.extend(wraps.map(|wrap| (wrap.area, &*wrap.element, &mut wrap.crop)));
+    let cuts = report.ellipsis.iter_mut().take(SHOWN);
+    spots.extend(cuts.map(|cut| (cut.area, &*cut.element, &mut cut.crop)));
     let orphans = report.orphans.iter_mut().take(SHOWN);
-    spots.extend(orphans.map(|orphan| (orphan.area, &mut orphan.crop)));
+    spots.extend(orphans.map(|orphan| (orphan.area, &*orphan.element, &mut orphan.crop)));
     for selected in &mut report.selected {
         let found = selected.elements.iter_mut().take(SHOWN);
-        spots.extend(found.map(|found| (found.area, &mut found.crop)));
+        spots.extend(found.map(|found| (found.area, &*found.element, &mut found.crop)));
     }
     let mut count = 0;
+    let mut failed = Vec::new();
     // A box that its containers hide wholly gets none, as one wholly outside the page.
-    for (area, crop) in spots.into_iter().filter_map(|(area, crop)| Some((area?, crop))) {
+    let spots = spots.into_iter().filter_map(|(area, element, crop)| Some((area?, element, crop)));
+    for (area, element, crop) in spots {
         let x = span(area.x, area.width, area.focus, page_width, MOST[0]);
         let y = span(area.y, area.height, None, page_height, MOST[1]);
         let (Some((x, right)), Some((y, bottom))) = (x, y) else { continue };
@@ -319,11 +333,40 @@ async fn take_crops(page: &Page, report: &mut Report, view: View, stem: &Path) -
             && bottom <= top + f64::from(view.height);
         count += 1;
         let path = PathBuf::from(format!("{}-{count}.png", stem.display()));
-        let png = capture(page, clip, fits).await?;
-        fs::write(&path, png)
-            .with_context(|| format!("writing {}", path.display()))
-            .map_err(Stop::Failed)?;
-        *crop = Some(path.display().to_string());
+        // A crop that fails costs its picture, not the width's measurements.
+        let saved = match capture(page, clip, fits).await {
+            Ok(png) => fs::write(&path, png).with_context(|| format!("writing {}", path.display())),
+            Err(Stop::Failed(error)) => Err(error),
+            Err(reloaded) => return Err(reloaded),
+        };
+        match saved {
+            Ok(()) => *crop = Some(path.display().to_string()),
+            Err(error) => failed.push(format!("no crop of {element}: {error:#}")),
+        }
+    }
+    Ok(failed)
+}
+
+/// Removes the files `STEM-N.png` in the stem's directory.
+fn remove_crops(stem: &Path) -> Result<()> {
+    let (Some(dir), Some(name)) = (stem.parent(), stem.file_name().and_then(|name| name.to_str()))
+    else {
+        return Ok(());
+    };
+    let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.file_name();
+        let number = file
+            .to_str()
+            .and_then(|file| file.strip_prefix(name)?.strip_prefix('-')?.strip_suffix(".png"));
+        let crop = number.is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if crop && entry.file_type()?.is_file() {
+            let path = entry.path();
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
     }
     Ok(())
 }

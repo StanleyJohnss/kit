@@ -545,7 +545,11 @@ Flags:
   page or hidden by its containers, as an item scrolled out of view in a list, gets none.
   Files go to `probe/PAGE-WIDTH-N.png` in the output
   directory, or to `--out DIR`, and each path ends its line:
-  `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`.
+  `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`. Each width first
+  removes the `PAGE-WIDTH-N.png` files an earlier run left there, also those of another URL
+  with the same PAGE, so every crop in the directory is current. A crop that fails leaves its
+  line without a path and adds a warning, `390 warning: no crop of a.btn: …`, and the width's
+  measurements stay.
 
 Each finding is a line that starts with its width:
 

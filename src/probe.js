@@ -1,8 +1,9 @@
-// kit probe's measurements of the page as it is now, a function of the --select selectors and
-// the --style properties. The checks follow the page as drawn, open shadow roots and slots
-// included. The text checks skip text inside [role=img] and [inert], which is a picture or out
-// of use, hidden text, and text in a clipped box under 2 px, which is for screen readers.
-(({ selects, styles }) => {
+// kit probe's measurements of the page as it is now, a function of the --select selectors, the
+// --style properties and how many findings of a kind get a --crops picture (none by default).
+// The checks follow the page as drawn, open shadow roots and slots included. The text checks
+// skip text inside [role=img] and [inert], which is a picture or out of use, hidden text, and
+// text in a clipped box under 2 px, which is for screen readers.
+(({ selects, styles, crops = 0 }) => {
   // Flags the page cannot use fail before any measuring.
   for (const property of styles) {
     if (!property.startsWith('--') && !CSS.supports(property, 'inherit')) {
@@ -142,7 +143,8 @@
   // The part of an element's `rect` that its scrolling and clipping containers show, in page
   // pixels for --crops, with the x that a crop narrower than it keeps; null when none of it
   // shows, as for an item scrolled out of view in a list. The body's overflow belongs to the
-  // viewport, and no container clips a fixed box.
+  // viewport, and no container clips a fixed box. A finding keeps it as a `spot` to compute
+  // until `place` knows the finding gets a crop.
   const area = (element, rect, focus) => {
     let [left, top, right, bottom] = [rect.left, rect.top, rect.right, rect.bottom];
     for (let node = element; node; ) {
@@ -271,7 +273,7 @@
       x: round(rect.left),
       width: round(rect.width),
       out: round(past(rect)),
-      area: area(node, rect, (rtl ? 0 : width) + scrollX),
+      spot: () => area(node, rect, (rtl ? 0 : width) + scrollX),
     }))
     .sort((a, b) => b.out - a.out);
 
@@ -361,7 +363,7 @@
       element: name(box),
       text: snippet(node.data),
       cut: round(cut),
-      area: area(box, box.getBoundingClientRect(), edge + scrollX),
+      spot: () => area(box, box.getBoundingClientRect(), edge + scrollX),
     };
     // The container draws an ellipsis on its own lines, not in a flex item or a block inside it.
     const dots = style.textOverflow === 'ellipsis' && blockOf(parent, () => true, box) === box;
@@ -393,7 +395,7 @@
     }
     if (most > 1) {
       const found = { element: name(element), text: snippet(label), lines: most };
-      wraps.push({ ...found, area: area(element, element.getBoundingClientRect()) });
+      wraps.push({ ...found, spot: () => area(element, element.getBoundingClientRect()) });
     }
   }
 
@@ -423,7 +425,7 @@
         element: name(heading),
         text: snippet(readable(heading)),
         word: last[0].word,
-        area: area(heading, heading.getBoundingClientRect()),
+        spot: () => area(heading, heading.getBoundingClientRect()),
       });
     }
   }
@@ -441,12 +443,27 @@
         width: round(box.width),
         height: round(box.height),
         styles: Object.fromEntries(styles.map((property) => [property, style.getPropertyValue(property)])),
-        area: area(element, box),
+        spot: () => area(element, box),
       };
     }),
   }));
   // The page's size and scroll, where --crops are taken. The body's own scroll size counts
   // what overflow-x on html and body cuts off, which no capture shows.
   const frame = [root.scrollWidth, root.scrollHeight, scrollX, scrollY];
+  // The areas of the first `crops` findings of a kind, and of the culprits up to the first one
+  // the page shows, the one the overflow line gets.
+  const place = (found, count, until = () => false) => {
+    for (const item of found) {
+      if (count > 0) {
+        item.area = item.spot();
+        count = item.area && until(item.area) ? 0 : count - 1;
+      }
+      delete item.spot;
+    }
+  };
+  const inside = ({ x, width }) => x < frame[0] && x + width > 0;
+  place(culprits, crops ? culprits.length : 0, inside);
+  for (const found of [clipped, ellipsis, wraps, orphans]) place(found, crops);
+  for (const { elements } of selected) place(elements, crops);
   return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected, frame };
 })
