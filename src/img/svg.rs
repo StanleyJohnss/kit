@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Result, anyhow};
 use image::RgbaImage;
 use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{self, ImageHrefResolver, fontdb};
+use resvg::usvg::{self, fontdb};
 
 use super::unreadable;
 
@@ -16,33 +16,34 @@ pub fn is_svg(path: &Path) -> bool {
     matches!(extension.map(str::to_ascii_lowercase).as_deref(), Some("svg" | "svgz"))
 }
 
-/// The size an SVG declares, in fractions of a pixel. Neither fonts nor the images it links to
-/// change it, so neither is loaded.
+/// The size of an SVG, in fractions of a pixel. It is read the way `draw` reads the file: an
+/// SVG with a size in percent and no viewBox measures its content, text and images included.
 pub fn size(path: &Path) -> Result<(f64, f64)> {
-    let data = std::fs::read(path).map_err(|error| unreadable(path, &error))?;
-    let image_href_resolver = ImageHrefResolver {
-        resolve_data: Box::new(|_, _, _| None),
-        resolve_string: Box::new(|_, _| None),
-    };
-    let options = usvg::Options { image_href_resolver, ..Default::default() };
-    let size = parse(path, &data, &options)?.size();
+    let size = parse(path)?.size();
     Ok((f64::from(size.width()), f64::from(size.height())))
 }
 
 /// Draws an SVG file at `width`×`height`, stretched from its own size.
 pub fn draw(path: &Path, (width, height): (u32, u32)) -> Result<RgbaImage> {
+    render(&parse(path)?, width, height)
+}
+
+fn parse(path: &Path) -> Result<usvg::Tree> {
     let data = std::fs::read(path).map_err(|error| unreadable(path, &error))?;
     let options = usvg::Options {
         // Images an SVG links to are found next to it.
         resources_dir: path.parent().map(Path::to_path_buf),
+        // The database starts empty, which lazy_fonts relies on.
+        fontdb: Arc::new(fontdb::Database::new()),
         font_resolver: lazy_fonts(),
         ..Default::default()
     };
-    render(&parse(path, &data, &options)?, width, height)
+    usvg::Tree::from_data(&data, &options).map_err(|error| unreadable(path, &error))
 }
 
 /// usvg's font choice, with the system fonts loaded when text first asks for a font: they take
-/// a while to load, and only text needs them, also in the SVGs an SVG links to.
+/// a while to load, and only text needs them, also in the SVGs an SVG links to. The database
+/// it gets must start empty: replacing one that has handed out faces would break them.
 fn lazy_fonts() -> usvg::FontResolver<'static> {
     let (select, fallback) = (
         usvg::FontResolver::default_font_selector(),
@@ -66,8 +67,14 @@ fn lazy_fonts() -> usvg::FontResolver<'static> {
 }
 
 /// Draws `text` on one line of `size` px type, `width` px wide: what does not fit is cut off.
-/// Returns `None` when no font on the machine draws it.
+/// Returns `None` when the machine has no font for it.
 pub fn label(text: &str, width: u32, size: u32, [r, g, b]: [u8; 3]) -> Result<Option<RgbaImage>> {
+    // The label asks for sans-serif, and usvg falls back to serif.
+    let fonts = system_fonts();
+    let families = [fontdb::Family::SansSerif, fontdb::Family::Serif];
+    if fonts.query(&fontdb::Query { families: &families, ..Default::default() }).is_none() {
+        return Ok(None);
+    }
     // XML has no place for control characters, U+FFFE and U+FFFF.
     let allowed = |c: &char| !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}');
     let text = text.chars().filter(allowed).fold(String::new(), |mut text, c| {
@@ -86,17 +93,8 @@ pub fn label(text: &str, width: u32, size: u32, [r, g, b]: [u8; 3]) -> Result<Op
          <text x=\"0\" y=\"{size}\" xml:space=\"preserve\" font-family=\"sans-serif\" \
          font-size=\"{size}\" fill=\"rgb({r},{g},{b})\">{text}</text></svg>"
     );
-    let options = usvg::Options { fontdb: system_fonts(), ..Default::default() };
-    let tree = usvg::Tree::from_str(&svg, &options)?;
-    // usvg leaves out text that no font can draw, and blank text, which needs none.
-    match tree.root().has_children() || text.trim().is_empty() {
-        true => Ok(Some(render(&tree, width, height)?)),
-        false => Ok(None),
-    }
-}
-
-fn parse(path: &Path, data: &[u8], options: &usvg::Options) -> Result<usvg::Tree> {
-    usvg::Tree::from_data(data, options).map_err(|error| unreadable(path, &error))
+    let options = usvg::Options { fontdb: fonts, ..Default::default() };
+    Ok(Some(render(&usvg::Tree::from_str(&svg, &options)?, width, height)?))
 }
 
 fn render(tree: &usvg::Tree, width: u32, height: u32) -> Result<RgbaImage> {

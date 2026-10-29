@@ -122,6 +122,7 @@ pub fn sheet(ctx: &Ctx, args: SheetArgs) -> Result<()> {
 /// over the background.
 fn paint(sheet: &mut RgbImage, image: &DynamicImage, x: u32, y: u32) {
     match image {
+        // A screenshot is RGB already and needs no copy.
         DynamicImage::ImageRgb8(rgb) => imageops::replace(sheet, rgb, i64::from(x), i64::from(y)),
         image if !image.color().has_alpha() => {
             imageops::replace(sheet, &image.to_rgb8(), i64::from(x), i64::from(y));
