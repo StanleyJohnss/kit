@@ -199,7 +199,8 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--sheet` adds one PNG after a target's captures, `<name>-sheet.png` next to them, with every
   capture under its label: widths across, schemes down, each scaled by one factor of its CSS
   pixels so the widths compare, the sheet within the budget. A capture taller than its cell
-  shows its top, and its label says how much in CSS pixels: `390 dark, top 878 of 17192 px`.
+  shows its top, and a second line of its label says how much in CSS pixels:
+  `top 878 of 17192 px`.
   With `--pages` each page gets its sheet. `--sheet` does not go with `--all` or `--steps`.
 - `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
   instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
