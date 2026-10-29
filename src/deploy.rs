@@ -160,8 +160,14 @@ struct Run {
     lines: Vec<String>,
     /// The transaction ended without its last line.
     gone: bool,
-    /// The bytes of the transaction's output kit has in its log.
+    /// The bytes of the transaction's output kit has in its log, and all there are.
     out: u64,
+    size: u64,
+    /// The last line of each part of that output: before the first `after`, then one per
+    /// `after` header, which the host prints first.
+    said: Vec<(String, String)>,
+    /// The output's last line while it has no end yet.
+    partial: String,
 }
 
 impl Run {
@@ -188,6 +194,40 @@ impl Run {
 
     fn ended(&self) -> bool {
         self.gone || self.done().is_some()
+    }
+
+    /// Takes the next piece of the transaction's output.
+    fn take(&mut self, stream: &str) {
+        let text = std::mem::take(&mut self.partial) + stream;
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        self.partial = lines.pop().unwrap_or_default().to_owned();
+        for line in lines {
+            if line.starts_with(&format!("{HEADER}after ")) {
+                self.said.push((line.to_owned(), String::new()));
+            } else if !line.trim().is_empty() {
+                match self.said.last_mut() {
+                    Some((_, last)) => *last = line.to_owned(),
+                    None => self.said.push((String::new(), line.to_owned())),
+                }
+            }
+        }
+    }
+
+    /// `: LINE`, the last line of the output's part under `header`, or of all of it.
+    fn said(&self, header: Option<&str>) -> String {
+        let part = match header {
+            Some(header) => self.said.iter().rposition(|(said, _)| said == header),
+            None => self.said.len().checked_sub(1),
+        };
+        let unended = Some(self.partial.trim()).filter(|line| !line.is_empty());
+        let last = match part {
+            Some(part) if part + 1 == self.said.len() => unended.or(Some(&self.said[part].1)),
+            Some(part) => Some(self.said[part].1.as_str()),
+            None if header.is_none() => unended,
+            None => None,
+        };
+        last.filter(|line| !line.is_empty())
+            .map_or(String::new(), |line| format!(": {}", short(line)))
     }
 }
 
@@ -787,14 +827,16 @@ fn transaction(
     let target = remote.target;
     let release = outcome.release.clone();
     let place = format!("{}:{}", target.host, target.base);
-    let show = |line: &str| {
+    let show = |line: &str, run: &Run| {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         match word {
             "switched" => {
                 let was = Some(rest).filter(|rest| !rest.is_empty()).unwrap_or("none");
                 say(format!("{place}/current -> {release}, was {was}"));
             }
-            "after" if rest != "0" => say(short(&remote.after_failed(rest, timeout, &release))),
+            "after" if rest != "0" => {
+                say(short(&remote.after_failed(run, rest, timeout, &release)));
+            }
             "back" => say(format!("{place}/current -> {rest}, was {release}")),
             "removed" => say(format!("removed {rest}")),
             "pruned" => say(format!("removed old release {rest}")),
@@ -872,11 +914,12 @@ fn transaction(
             }
         }
     }
-    if !run.ended() && !remote.hurried() {
+    // The end, and the rest of the output, which comes in pieces.
+    let done = |run: &Run| run.ended() && run.out >= run.size;
+    if !done(&run) && !remote.hurried() {
         // The host may wait for a verdict that never came, then run `after` again.
         let wait = timeout + remote.margin;
         let done_by = later(wait + timeout + AFTER_GRACE + CALL);
-        let done = |run: &Run| run.ended();
         if let Polled::TimedOut(Some(error)) = remote.poll(id, &mut run, done_by, 2, &done, &show) {
             outcome.fail(format!("asking the host failed: {error}"));
         }
@@ -937,9 +980,9 @@ fn settle(
     outcome.failure = match (word, after, run.value("verdict")) {
         ("kept", ..) => None,
         _ if run.value("switch-failed").is_some() => {
-            Some(format!("{host}: switch failed{}", remote.last_line()))
+            Some(format!("{host}: switch failed{}", run.said(None)))
         }
-        (_, Some(code), _) => Some(remote.after_failed(code, timeout, &release)),
+        (_, Some(code), _) => Some(remote.after_failed(run, code, timeout, &release)),
         (_, None, Some("none")) => {
             Some(format!("{host}: no verdict from kit in {}s", (timeout + remote.margin).as_secs()))
         }
@@ -952,11 +995,11 @@ fn settle(
         run.values("pruned").chain(run.values("removed")).map(str::to_owned).collect();
     if let Some(code) = run.value("back-after").filter(|code| *code != "0") {
         let previous = outcome.previous.as_deref().unwrap_or_default();
-        let failed = remote.after_failed(code, timeout, previous);
+        let failed = remote.after_failed(run, code, timeout, previous);
         outcome.fail(format!("after for {previous}: {failed}"));
     }
     if let Some(previous) = run.value("back-failed") {
-        outcome.fail(format!("switching back to {previous} failed{}", remote.last_line()));
+        outcome.fail(format!("switching back to {previous} failed{}", run.said(None)));
     }
     for name in run.values("remove-failed") {
         outcome.fail(format!("removing {name} failed"));
@@ -1191,7 +1234,7 @@ impl Remote<'_> {
         until: Instant,
         kill_at: u32,
         reached: &dyn Fn(&Run) -> bool,
-        show: &dyn Fn(&str),
+        show: &dyn Fn(&str, &Run),
     ) -> Polled {
         let mut failed = None;
         loop {
@@ -1230,23 +1273,47 @@ impl Remote<'_> {
                     continue;
                 }
             };
-            let lines: Vec<String> = stdout
+            // The answer, then `run out SENT SIZE` and the transaction's output up to SENT.
+            let mut answer = stdout.as_str();
+            let mut start = 0;
+            for line in stdout.split_inclusive('\n') {
+                let sizes = line.trim_end().strip_prefix("run out ").and_then(|sizes| {
+                    let (sent, size) = sizes.split_once(' ')?;
+                    Some((sent.parse().ok()?, size.parse().ok()?))
+                });
+                if let Some((sent, size)) = sizes {
+                    let stream = &stdout[start + line.len()..];
+                    answer = &stdout[..start];
+                    self.keep_output(stream);
+                    run.take(stream);
+                    (run.out, run.size) = (sent, size);
+                    break;
+                }
+                start += line.len();
+            }
+            let lines: Vec<String> = answer
                 .lines()
                 .filter_map(|line| line.strip_prefix("state "))
                 .map(str::to_owned)
                 .collect();
             for line in lines.iter().skip(run.lines.len()) {
-                show(line);
+                show(line, run);
             }
             if lines.len() > run.lines.len() {
                 run.lines = lines;
             }
             // `run none`: the state is gone, which only another run removes.
-            run.gone |= stdout.lines().any(|line| line == "run gone" || line == "run none");
-            // The host printed its output past `run.out` into the log, up to this size.
-            let sizes =
-                stdout.lines().filter_map(|line| line.strip_prefix("run out ")?.parse().ok());
-            run.out = sizes.fold(run.out, u64::max);
+            run.gone |= answer.lines().any(|line| line == "run gone" || line == "run none");
+        }
+    }
+
+    /// Appends the transaction's output to the log, a line at a time, so a header that follows
+    /// starts a line of its own.
+    fn keep_output(&self, stream: &str) {
+        let Some(log) = self.log.filter(|_| !stream.is_empty()) else { return };
+        if let Ok(mut file) = File::options().append(true).open(log) {
+            let end = if stream.ends_with('\n') { "" } else { "\n" };
+            let _ = write!(file, "{stream}{end}");
         }
     }
 
@@ -1257,10 +1324,10 @@ impl Remote<'_> {
     }
 
     /// Why `after` for `release` failed with `code` on the host, with the last line of its
-    /// output.
-    fn after_failed(&self, code: &str, timeout: Duration, release: &str) -> String {
+    /// output as far as kit has it.
+    fn after_failed(&self, run: &Run, code: &str, timeout: Duration, release: &str) -> String {
         let host = &self.target.host;
-        let last = self.last_line_in(Some(&format!("{HEADER}after {release}")));
+        let last = run.said(Some(&format!("{HEADER}after {release}")));
         match code {
             // `timeout`'s code, unless `after` exits with 124 itself.
             "124" => format!(
@@ -1313,29 +1380,14 @@ impl Remote<'_> {
 
     /// `: LINE`, the last line the latest call wrote to the log, or nothing.
     fn last_line(&self) -> String {
-        self.last_line_in(None)
-    }
-
-    /// `: LINE`, the last line of the latest step whose header is `header`, or of the latest
-    /// step. The host's output of a transaction marks each `after` with a header of its own,
-    /// and reaches the log in pieces between the headers of kit's calls, which it reads past.
-    fn last_line_in(&self, header: Option<&str>) -> String {
         let Some(file) = self.log.and_then(|log| File::open(log).ok()) else {
             return String::new();
         };
-        let after = format!("{HEADER}after ");
         let mut last = None;
-        let mut inside = header.is_none();
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             if line.starts_with(HEADER) {
-                match header {
-                    Some(header) if line != header && !line.starts_with(&after) => continue,
-                    _ => inside = header.is_none_or(|header| line == header),
-                }
-                if inside {
-                    last = None;
-                }
-            } else if inside && !line.trim().is_empty() {
+                last = None;
+            } else if !line.trim().is_empty() {
                 last = Some(line);
             }
         }

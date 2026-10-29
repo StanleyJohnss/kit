@@ -335,14 +335,15 @@ status) # ID SECONDS SEEN [OFFSET]: the state once it has more than SEEN lines, 
         case $line in done\ *) finished=1 ;; esac
     done <"$state"
     if [ -z "$finished" ] && [ -z "$running" ]; then echo "run gone"; fi
-    # With OFFSET, the transaction's output past it goes to stderr, and its size to stdout.
+    # With OFFSET, `run out SENT SIZE` and the transaction's output past OFFSET up to SENT, at
+    # most 64 KiB, so a chatty `after` cannot hold up a poll on a slow link.
     out=$runs/$1.out
     if [ -n "${4-}" ] && [ -f "$out" ]; then
         size=$(($(wc -c <"$out")))
-        if [ "$size" -gt "$4" ]; then
-            tail -c "+$(($4 + 1))" "$out" | head -c "$((size - $4))" >&2
-        fi
-        echo "run out $size"
+        sent=$size
+        if [ "$sent" -gt $(($4 + 65536)) ]; then sent=$(($4 + 65536)); fi
+        echo "run out $sent $size"
+        if [ "$sent" -gt "$4" ]; then tail -c "+$(($4 + 1))" "$out" | head -c "$((sent - $4))"; fi
     fi
     ;;
 verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
