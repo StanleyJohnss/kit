@@ -119,6 +119,10 @@ pub fn read(path: &Path, target: &str) -> Result<Steps> {
             action => stages.last_mut().unwrap().steps.push((label, action)),
         }
     }
+    // A file that opens its first page itself needs no load of the target.
+    if stages.len() > 1 && stages[0].steps.is_empty() {
+        stages.remove(0);
+    }
     Ok(Steps { on_open: file.on_open, stages })
 }
 
