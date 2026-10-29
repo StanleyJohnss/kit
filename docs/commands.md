@@ -468,8 +468,9 @@ ms for its navigation to start, so the steps that run before a later navigation 
 page it replaces, as a loading state does: before a `shot` of the new page, wait for it with
 `wait = "CSS"` or `expect-url`.
 
-`on-open` runs again on each page kit follows. A navigation that is pending when `on-open`
-returns is followed, and `on-open` runs on its page. A navigation kit cannot follow starts the
+`on-open` runs again on each page where kit's following stops, once per page, and not on the
+pages of a chain that navigated on while kit waited for them. A navigation that is pending when
+`on-open` returns is followed, and `on-open` runs on its page. A navigation kit cannot follow starts the
 view over in a fresh tab, up to three times, and deletes the captures of the attempt it cut
 short: one that cuts `on-open`'s own script short, one that starts while the page of an `open`
 loads, and one that starts after the stage's last step and the wait for its navigation. The
