@@ -215,7 +215,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let slot = slot::browser(plan.load.timeout)?;
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
-    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, async |browser| {
+    let (files, failure) = browser::run(&chromium.path, plan.load.timeout, &[], async |browser| {
         let mut files = Vec::new();
         for (&view, path) in plan.views.iter().zip(&plan.paths) {
             if let Err(error) = capture(browser, &plan, view, path, &mut files).await {
@@ -692,7 +692,7 @@ const FULL_PAGE_SIZE: &str = "(() => {
 })()";
 
 /// The smallest whole-pixel rectangle around a box, as Playwright's `enclosingIntRect`.
-fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
+pub fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
     let (left, top) = ((x + 1e-3).floor(), (y + 1e-3).floor());
     let (right, bottom) = ((x + width - 1e-3).ceil(), (y + height - 1e-3).ceil());
     Viewport { x: left, y: top, width: right - left, height: bottom - top, scale: 1.0 }

@@ -85,7 +85,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let init_scripts = page::init_scripts(ctx.project.as_ref());
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
-    let reports = browser::run(&chromium.path, timeout, async |browser| {
+    let reports = browser::run(&chromium.path, timeout, &[], async |browser| {
         let mut reports = Vec::new();
         for url in &urls {
             let load = Load {
