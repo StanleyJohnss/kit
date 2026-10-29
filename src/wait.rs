@@ -193,7 +193,7 @@ impl Target {
 }
 
 /// The innermost cause of a request error, such as "Connection refused (os error 111)".
-fn root(error: &reqwest::Error) -> String {
+pub fn root(error: &reqwest::Error) -> String {
     let mut cause: &dyn std::error::Error = error;
     while let Some(source) = cause.source() {
         cause = source;

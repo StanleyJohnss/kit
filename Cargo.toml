@@ -14,14 +14,16 @@ futures = "0.3.34"
 globset = { version = "0.4.21", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2.191"
+memchr = "2.8.3"
 percent-encoding = "2.3.2"
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls-no-provider"] }
 resvg = "0.49.0"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+ruzstd = "0.9.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["rt", "signal", "time"] }
+tokio = { version = "1.54.1", features = ["process", "rt", "signal", "time"] }
 toml = { version = "1.1.8", features = ["preserve_order"] }
 url = "2.5.8"
 
