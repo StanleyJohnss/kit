@@ -1,6 +1,7 @@
 //! The record of `kit test` runs, one file per repository shared by its worktrees, and the
 //! Checks section `kit pr` builds from it for a commit.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::dev::fnv1a;
+use crate::dev::{fnv1a, fnv1a_from};
 use crate::gitea::git;
 use crate::project::{root_hash, state_dir};
 
@@ -41,7 +42,8 @@ pub struct Selection {
 #[derive(Serialize, Deserialize)]
 pub struct StageRun {
     pub name: String,
-    /// ok, failed, skipped, or `not run` when the run was cut short before the stage started.
+    /// ok, failed or skipped; `interrupted` when a signal or an error cut it short, `not run`
+    /// when its slots stayed busy or the run ended before it started.
     pub status: String,
     pub seconds: f64,
 }
@@ -89,9 +91,7 @@ struct Fnv(u64);
 
 impl Write for Fnv {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = bytes
-            .iter()
-            .fold(self.0, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3));
+        self.0 = fnv1a_from(self.0, bytes);
         Ok(bytes.len())
     }
 
@@ -125,16 +125,27 @@ pub fn append(root: &Path, run: &Run) -> Result<()> {
         file.write_all(line.as_bytes())?;
         if file.metadata()?.len() as usize > KEEP_BYTES {
             let bytes = fs::read(&path)?;
-            let cut = bytes.len() - KEEP_BYTES / 2;
-            let start =
-                bytes[cut..].iter().position(|&byte| byte == b'\n').map_or(cut, |at| cut + at + 1);
+            let start = trim_from(&bytes, KEEP_BYTES / 2);
             let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            fs::write(&temp, &bytes[start..])?;
-            fs::rename(&temp, &path)?;
+            let trimmed = fs::write(&temp, &bytes[start..]).and_then(|()| fs::rename(&temp, &path));
+            if trimmed.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            trimmed?;
         }
         Ok(())
     };
     write().with_context(|| format!("writing {}", path.display()))
+}
+
+/// Where the record `bytes` starts once trimmed to about `keep` bytes of whole lines; never
+/// past the start of the newest line, however long.
+fn trim_from(bytes: &[u8], keep: usize) -> usize {
+    let line_after =
+        |at: usize| bytes[at..].iter().position(|&byte| byte == b'\n').map(|n| at + n + 1);
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let newest = body.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+    line_after(bytes.len().saturating_sub(keep)).map_or(newest, |start| start.min(newest))
 }
 
 /// The repository's runs, oldest first; none when kit test never ran here. A line that does
@@ -149,60 +160,75 @@ pub fn load(root: &Path) -> Result<Vec<Run>> {
     Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
 }
 
-/// The newest result of each stage that passed or failed in the runs on `sha` with a clean
-/// tree, in the order the stages first ran, and the stages those runs require that have none.
-fn newest<'a>(runs: &'a [Run], sha: &str) -> (Vec<(&'a StageRun, &'a Run)>, Vec<&'a str>) {
-    let clean = runs.iter().filter(|run| run.head == sha && run.tree == CLEAN);
-    let mut newest: Vec<(&StageRun, &Run)> = Vec::new();
+/// What the runs on `sha` with a clean tree say: the newest ok or failed result of each stage,
+/// in the order the stages first ran, and each stage they require without one, with the status
+/// it last had there (`not run` when they never list it). `required` is false when they
+/// require no stage, as records from before `required` do.
+struct Newest<'a> {
+    results: Vec<(&'a StageRun, &'a Run)>,
+    missing: Vec<(&'a str, &'a str)>,
+    required: bool,
+}
+
+fn newest<'a>(runs: &'a [Run], sha: &str) -> Newest<'a> {
+    let mut results: Vec<(&StageRun, &Run)> = Vec::new();
+    let mut last: BTreeMap<&str, &str> = BTreeMap::new();
     let mut required: Vec<&str> = Vec::new();
-    for run in clean {
+    for run in runs.iter().filter(|run| run.head == sha && run.tree == CLEAN) {
         for name in &run.required {
             if !required.contains(&name.as_str()) {
                 required.push(name);
             }
         }
-        for stage in run.stages.iter().filter(|stage| ["ok", "failed"].contains(&&*stage.status)) {
-            match newest.iter_mut().find(|(seen, _)| seen.name == stage.name) {
+        for stage in &run.stages {
+            last.insert(&stage.name, &stage.status);
+            if !["ok", "failed"].contains(&&*stage.status) {
+                continue;
+            }
+            match results.iter_mut().find(|(seen, _)| seen.name == stage.name) {
                 Some(entry) => *entry = (stage, run),
-                None => newest.push((stage, run)),
+                None => results.push((stage, run)),
             }
         }
     }
-    required.retain(|name| !newest.iter().any(|(stage, _)| stage.name == *name));
-    (newest, required)
+    let any = !required.is_empty();
+    required.retain(|name| !results.iter().any(|(stage, _)| stage.name == *name));
+    let missing =
+        required.into_iter().map(|name| (name, last.get(name).copied().unwrap_or("not run")));
+    Newest { results, missing: missing.collect(), required: any }
 }
 
 /// Whether, in the runs on `sha` with a clean tree, every stage `kit test --all` runs has
 /// passed and no stage's newest result is a failure: what `kit pr merge` takes as proof. The
 /// stages may pass in several runs.
 pub fn passed(runs: &[Run], sha: &str) -> bool {
-    let (newest, missing) = newest(runs, sha);
-    let required =
-        runs.iter().any(|run| run.head == sha && run.tree == CLEAN && !run.required.is_empty());
-    required && missing.is_empty() && newest.iter().all(|(stage, _)| stage.status == "ok")
+    let newest = newest(runs, sha);
+    newest.required
+        && newest.missing.is_empty()
+        && newest.results.iter().all(|(stage, _)| stage.status == "ok")
 }
 
 /// The `## Checks` section for `sha`: the newest result of each stage that passed or failed in
-/// runs on it with a clean tree, the stages `--all` runs that have none, and how many runs on
-/// it had a dirty tree.
+/// runs on it with a clean tree, the stages `--all` runs that have none with the status they
+/// last had, and how many runs on it had a dirty tree.
 pub fn section(runs: &[Run], sha: &str) -> String {
     let on_sha: Vec<&Run> = runs.iter().filter(|run| run.head == sha).collect();
     let dirty = on_sha.iter().filter(|run| run.tree != CLEAN).count();
-    let (newest, missing) = newest(runs, sha);
+    let Newest { results, missing, .. } = newest(runs, sha);
     let mut text = String::from("## Checks\n\n");
     if on_sha.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha}.\n"));
-    } else if newest.is_empty() && missing.is_empty() {
+    } else if results.is_empty() && missing.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha} with a clean tree.\n"));
     } else {
         text.push_str(&format!("`kit test` on {sha}, clean tree:\n\n"));
-        for (stage, run) in &newest {
+        for (stage, run) in &results {
             let status = if stage.status == "ok" { "ok" } else { "FAILED" };
             let (name, seconds, when) = (&stage.name, stage.seconds, time(&run.time));
             text.push_str(&format!("- {name} {status} {seconds:.1}s, {when} on {}\n", run.machine));
         }
-        for name in missing {
-            text.push_str(&format!("- {name} not run\n"));
+        for (name, status) in missing {
+            text.push_str(&format!("- {name} {status}\n"));
         }
     }
     match dirty {
@@ -349,6 +375,20 @@ mod tests {
         // The section shows what the rule sees.
         let text = section(&[subset(&[("fmt", "ok")])], A);
         assert!(text.contains("- fmt ok") && text.contains("- test not run"));
+    }
+
+    #[test]
+    fn checks_section_shows_the_recorded_status_of_a_stage_without_a_result() {
+        let text = section(&[run(A, CLEAN, &[("fmt", "failed"), ("test", "skipped")])], A);
+        assert!(text.contains("- test skipped"), "{text}");
+    }
+
+    #[test]
+    fn trim_keeps_the_newest_line_whole() {
+        let bytes = b"old\nolder\nnewest line\n";
+        assert_eq!(&bytes[trim_from(bytes, 14)..], b"newest line\n");
+        // A newest line longer than `keep` stays whole.
+        assert_eq!(&bytes[trim_from(bytes, 5)..], b"newest line\n");
     }
 
     #[test]

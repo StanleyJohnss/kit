@@ -1132,8 +1132,9 @@ is no CI, so the evidence of checks goes into the PR body: `--checks` builds it 
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
-newest result, with the seconds, the UTC time and the machine, and as `not run` each stage
-that `kit test --all` runs, by the kit.toml of those runs, without such a result. Runs on the
+newest result, with the seconds, the UTC time and the machine, and each stage that
+`kit test --all` runs, by the kit.toml of those runs, without such a result, with the status
+it last had there (`skipped`, `interrupted`, or `not run`, also when no run lists it). Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so. A
 `## Checks` heading already in the body, outside a code fence, is replaced up to the next
@@ -1208,7 +1209,7 @@ number exits 2.
   recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
   `--all` runs is `ok`, and no stage's newest result is a failure. A subset run
   (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
-  section of the SHA shows the same newest results and `not run` stages;
+  section of the SHA shows the same newest results and the required stages without one;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
@@ -1695,7 +1696,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
   kit's output directory, or under `--out DIR`, where `<run>` is the local time. When that
   directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
-  projects and worktrees share, the runs go in `test/<project>-<worktree hash>/` instead. The log ends
+  projects and worktrees share, the runs go in `test/<project>-<worktree hash>/` instead; run
+  folders an older kit left directly in `test/` there are not pruned, so remove them by hand.
+  The log ends
   with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
   counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
   with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
@@ -1729,9 +1732,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
   `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
-  stages `--all` runs by the kit.toml of the run, what `kit pr merge` checks) and per picked
-  stage `name`, `status` and `seconds`. A run cut short records the stages it ran, and those it
-  did not start as `not run`. Past 1 MiB the next run drops the file's older half. A failure
+  stages `--all` runs by the kit.toml of the run, or when every stage is manual the stages the
+  run picked: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
+  The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal or an
+  error cut short is `interrupted`, and one whose slots stayed busy or that did not start
+  before the run ended is `not run`; neither counts as a result of the code. Past 1 MiB the next run drops the file's older half. A failure
   to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts

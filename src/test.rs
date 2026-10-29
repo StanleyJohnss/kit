@@ -236,6 +236,11 @@ struct StageResult {
     seconds: f64,
     log: Option<PathBuf>,
     note: Option<String>,
+    /// The status the record of runs gets instead, for a result that says nothing about the
+    /// code: `interrupted` for a stage a signal or an error cut short, `not run` for one whose
+    /// slots stayed busy.
+    #[serde(skip)]
+    recorded: Option<&'static str>,
 }
 
 /// What `--rerun-failed` reads: a worktree's last run and the stages that failed or were
@@ -446,7 +451,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     error.get_or_insert(stage_error);
                     let name = stages[index].name.clone();
                     let log = Some(log);
-                    let failed = StageResult { name, status: "failed", seconds: 0.0, log, note };
+                    let (status, seconds, recorded) = ("failed", 0.0, Some("interrupted"));
+                    let failed = StageResult { name, status, seconds, log, note, recorded };
                     done[index] = Some(failed);
                     continue;
                 }
@@ -550,26 +556,31 @@ fn remember(
         profile: args.profile.clone(),
         base: args.base.clone(),
     };
-    let stages = picked
-        .iter()
-        .map(|stage| match results.iter().find(|result| result.name == stage.name) {
-            Some(result) => (result.status, result.seconds),
-            None => ("not run", 0.0),
-        })
-        .zip(picked)
-        .map(|((status, seconds), stage)| checks::StageRun {
-            name: stage.name.clone(),
-            status: status.to_owned(),
-            seconds,
-        })
-        .collect();
-    let every: Vec<&Stage> = all.iter().filter(|stage| !stage.manual).collect();
-    let required = with_needs(all, &every).iter().map(|stage| stage.name.clone()).collect();
+    let (stages, required) = (stage_runs(picked, results), required(all, picked));
     let (time, machine) = (stamp(true), checks::machine());
     let run = checks::Run { time, machine, head, tree, selection, required, stages };
     if let Err(error) = checks::append(root, &run) {
         let _ = writeln!(io::stderr(), "kit: {error:#}");
     }
+}
+
+/// The record of the picked stages: how each ended, or `not run` when it did not start.
+fn stage_runs(picked: &[&Stage], results: &[StageResult]) -> Vec<checks::StageRun> {
+    let run = |stage: &&Stage| {
+        let result = results.iter().find(|result| result.name == stage.name);
+        let status = result.map_or("not run", |result| result.recorded.unwrap_or(result.status));
+        let seconds = result.map_or(0.0, |result| result.seconds);
+        checks::StageRun { name: stage.name.clone(), status: status.to_owned(), seconds }
+    };
+    picked.iter().map(run).collect()
+}
+
+/// The stages a merge needs passed: those `--all` runs, or when every stage is manual, those
+/// this run picked.
+fn required(all: &[Stage], picked: &[&Stage]) -> Vec<String> {
+    let every: Vec<&Stage> = all.iter().filter(|stage| !stage.manual).collect();
+    let every = if every.is_empty() { picked.to_vec() } else { with_needs(all, &every) };
+    every.iter().map(|stage| stage.name.clone()).collect()
 }
 
 fn print_stage(result: &StageResult) {
@@ -589,7 +600,8 @@ fn print_stage(result: &StageResult) {
 }
 
 fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
-    StageResult { name: stage.name.clone(), status: "skipped", seconds: 0.0, log: None, note }
+    let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
+    StageResult { name, status: "skipped", seconds, log: None, note, recorded }
 }
 
 /// How many run directories `prune` keeps: `KIT_TEST_KEEP`, by default 20.
@@ -785,6 +797,7 @@ fn run_stage(
         seconds,
         log: Some(log.to_owned()),
         note,
+        recorded: None,
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
@@ -796,7 +809,8 @@ fn run_stage(
                 return Err(error);
             }
             let seconds = waited.elapsed().as_secs_f64();
-            return Ok(result("failed", seconds, Some(format!("{error:#}"))));
+            let busy = result("failed", seconds, Some(format!("{error:#}")));
+            return Ok(StageResult { recorded: Some("not run"), ..busy });
         }
     };
     if process::interrupted() != 0 {
@@ -1054,6 +1068,35 @@ mod tests {
         left.sort();
         fs::remove_dir_all(&base).unwrap();
         assert_eq!(left, ["20261029-090000", "20261029-110000", "20261029-120000", "notes"]);
+    }
+
+    fn stages(toml: &str) -> TestConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn a_stage_cut_short_or_kept_from_its_slots_is_recorded_as_such() {
+        let config = stages("[unit]\ncommand = \"true\"\n[e2e]\ncommand = \"true\"\n");
+        let picked: Vec<&Stage> = config.stages.iter().collect();
+        let cut = StageResult {
+            name: "unit".into(),
+            status: "failed",
+            seconds: 0.0,
+            log: None,
+            note: None,
+            recorded: Some("interrupted"),
+        };
+        let runs = stage_runs(&picked, &[cut]);
+        let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
+        assert_eq!(statuses, ["interrupted", "not run"]);
+    }
+
+    #[test]
+    fn with_every_stage_manual_a_run_requires_what_it_picked() {
+        let config = stages(
+            "[a]\ncommand = \"true\"\nmanual = true\n[b]\ncommand = \"true\"\nmanual = true\n",
+        );
+        assert_eq!(required(&config.stages, &[&config.stages[1]]), ["b"]);
     }
 
     #[test]
