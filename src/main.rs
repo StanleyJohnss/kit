@@ -35,7 +35,7 @@ enum Command {
     Doctor,
     /// Screenshot a URL or a local HTML file at one or more widths and color schemes.
     Shot(shot::Args),
-    /// Image operations: info, crop, zoom and convert.
+    /// Image operations: info, crop, zoom, slice, diff and convert.
     #[command(subcommand)]
     Img(img::Command),
 }

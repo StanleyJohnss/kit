@@ -23,7 +23,7 @@ use serde::de::DeserializeOwned;
 
 use crate::Ctx;
 use crate::browser::{self, Browser, Tab, View};
-use crate::img::Format;
+use crate::img::{self, Format};
 use crate::output::{FileResult, missing, print_files, usage};
 use crate::project::{absolute, default_out};
 use crate::{slot, tools};
@@ -67,6 +67,9 @@ pub struct Args {
     /// png, or jpeg with an optional quality such as jpeg:70 [default: png, or jpeg for a .jpg --out].
     #[arg(long, value_parser = capture_format)]
     format: Option<Format>,
+    /// Also cut each capture into strips of this many pixels: `-part1`, `-part2`…
+    #[arg(long, value_name = "PX", value_parser = clap::value_parser!(u32).range(1..))]
+    slice: Option<u32>,
     /// Take defaults from `[shot.preset.NAME]` in kit.toml.
     #[arg(long)]
     preset: Option<String>,
@@ -182,6 +185,7 @@ struct Plan {
     wait_for: Option<String>,
     settle: Duration,
     format: Format,
+    slice: Option<u32>,
     timeout: Duration,
     init_scripts: Vec<String>,
     paths: Vec<PathBuf>,
@@ -190,8 +194,8 @@ struct Plan {
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let plan = plan(ctx, args)?;
     let chromium = tools::chromium().map_err(missing)?;
-    let _slot = slot::browser(plan.timeout)?;
-    let (files, failure) = browser::run(&chromium.path, plan.timeout, async |browser| {
+    let slot = slot::browser(plan.timeout)?;
+    let (captures, failure) = browser::run(&chromium.path, plan.timeout, async |browser| {
         let mut files = Vec::new();
         for (&view, path) in plan.views.iter().zip(&plan.paths) {
             match capture(browser, &plan, view, path).await {
@@ -204,9 +208,24 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
         (files, None)
     })?;
-    // The captures taken before a failure are on disk, so they are listed too.
+    drop(slot);
+    // Each capture is followed by its strips. The captures taken before a failure are on disk,
+    // so they are listed too.
+    let mut files = Vec::new();
+    let mut slicing = None;
+    for capture in captures {
+        let path = capture.path.clone();
+        files.push(capture);
+        if let Some(height) = plan.slice
+            && slicing.is_none()
+        {
+            let (strips, error) = img::slice_capture(&path, height, plan.format);
+            files.extend(strips);
+            slicing = error.map(|error| error.context("slicing"));
+        }
+    }
     print_files(ctx.json, &files)?;
-    failure.map_or(Ok(()), Err)
+    failure.or(slicing).map_or(Ok(()), Err)
 }
 
 fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
@@ -269,6 +288,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         wait_for: args.wait_for,
         settle: Duration::from_millis(args.settle.or(pick!(settle)).unwrap_or(400)),
         format,
+        slice: args.slice,
         timeout: Duration::from_secs(args.timeout),
         init_scripts: consent_script(ctx, shot).into_iter().collect(),
         paths,
