@@ -3,6 +3,7 @@ mod doctor;
 mod gallery;
 mod gitea;
 mod img;
+mod issue;
 mod output;
 mod page;
 mod pr;
@@ -10,8 +11,10 @@ mod probe;
 mod process;
 mod project;
 mod shot;
+mod site;
 mod slot;
 mod ssh;
+mod test;
 mod tools;
 mod wait;
 
@@ -58,6 +61,14 @@ enum Command {
     /// Run a script on a host over ssh and save its output.
     #[command(subcommand)]
     Ssh(ssh::Command),
+    /// Site checks: every page's response, errors, sideways overflow and text.
+    #[command(subcommand)]
+    Site(site::Command),
+    /// Gitea issues: show, comment, edit, close and open.
+    #[command(subcommand)]
+    Issue(issue::Command),
+    /// Run the test stages from kit.toml that a change touches, or all of them.
+    Test(test::Args),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -77,6 +88,9 @@ fn main() -> ExitCode {
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
         Command::Ssh(command) => ssh::run(&ctx, command),
+        Command::Site(command) => site::run(&ctx, command),
+        Command::Issue(command) => issue::run(&ctx, command),
+        Command::Test(args) => test::run(&ctx, args),
     });
     output::exit(result)
 }

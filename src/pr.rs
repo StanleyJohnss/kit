@@ -1,6 +1,5 @@
 //! `kit pr`: open, update, show and merge a branch's pull request on Gitea.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::gitea::{Repo, fetch, git};
+use crate::gitea::{Repo, fetch, git, read_text, replace_once};
 use crate::output::{print_json, usage};
 
 #[derive(clap::Subcommand)]
@@ -145,10 +144,6 @@ fn patch(repo: &Repo, pr: &Pull, mut change: Value) -> Result<Pull> {
         .context("reading the pull request")
 }
 
-fn read_body(file: &Path) -> Result<String> {
-    fs::read_to_string(file).map_err(|error| usage(format!("{}: {error}", file.display())))
-}
-
 #[derive(Serialize)]
 struct Opened {
     number: u64,
@@ -158,7 +153,7 @@ struct Opened {
 }
 
 fn open(ctx: &Ctx, repo: &Repo, body_file: &Path, base: &str, title: Option<String>) -> Result<()> {
-    let body = read_body(body_file)?;
+    let body = read_text(body_file)?;
     let root = &repo.root;
     let branch = git(root, &["symbolic-ref", "--short", "-q", "HEAD"])
         .map_err(|_| usage("HEAD is detached: check out the task branch"))?;
@@ -227,16 +222,11 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     let pr = read(repo, args.number)?;
     let mut change = json!({});
     if let Some(file) = &args.body_file {
-        change["body"] = read_body(file)?.into();
+        change["body"] = read_text(file)?.into();
     }
     if let Some([old, new]) = args.replace.as_deref() {
         let body = pr.body.as_deref().unwrap_or_default();
-        match body.matches(old.as_str()).count() {
-            _ if old.is_empty() => return Err(usage("--replace: OLD is empty")),
-            1 => change["body"] = body.replacen(old.as_str(), new, 1).into(),
-            0 => return Err(usage(format!("--replace: #{} has no {old:?}", pr.number))),
-            n => return Err(usage(format!("--replace: {old:?} is in #{} {n} times", pr.number))),
-        }
+        change["body"] = replace_once(body, old, new, pr.number)?.into();
     }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();

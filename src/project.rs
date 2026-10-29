@@ -13,6 +13,8 @@ use serde::Deserialize;
 
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
+use crate::site::SiteConfig;
+use crate::test::TestConfig;
 
 /// Settings from `kit.toml`; every key is optional, and a misspelled one is an error.
 #[derive(Debug, Default, Deserialize)]
@@ -24,6 +26,10 @@ pub struct Config {
     pub page: PageConfig,
     #[serde(default)]
     pub shot: ShotConfig,
+    #[serde(default)]
+    pub site: SiteConfig,
+    #[serde(default)]
+    pub test: TestConfig,
 }
 
 pub struct Project {
@@ -36,7 +42,7 @@ pub struct Project {
     pub config_path: Option<PathBuf>,
     /// Why `kit.toml` could not be used; `kit doctor` reports it, other commands stop on it.
     pub config_error: Option<String>,
-    git: bool,
+    pub git: bool,
 }
 
 impl Project {
