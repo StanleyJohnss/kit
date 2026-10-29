@@ -858,9 +858,11 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
 - `low` and `mix` are the power of the 2 s after the drop over the 2 s before;
 - `--near T` measures the candidate nearest T instead of the strongest one, or, with none
   within 1 s of T, the low band's rise nearest T. A T past the end exits with 2. A file under
-  8 s is an error, and with under 4 s after the drop the line says `no tempo`;
-- `--json` prints an array: `path`, `duration`, `bpm`, `drop`, `offset`, `low_db`, `mix_db`
-  and `others`, each `{ drop, low_db, mix_db }`;
+  8 s or a silent one is an error, and with under 5 s after the drop, or no hits in them, the
+  line says `no tempo`;
+- `--json` prints an array: `path`, `duration`, `bpm` (null for `no tempo`), `drop`, `offset`,
+  `low_db`, `mix_db` (both null for a drop in the first 0.25 s, `at the start` in the line) and
+  `others`, each `{ drop, low_db, mix_db }`;
 - on the 31 tracks of polyshop's `pool.json` and `round2.json` (October 2026) every tempo
   came within 0.5 BPM of the record, and `--near` put 30 drops within 50 ms of it. The
   strongest candidate was the recorded drop in 22 tracks, and 7 more list it after `also`. A

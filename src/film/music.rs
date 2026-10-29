@@ -174,6 +174,10 @@ impl Track {
         if let Some(t) = near.filter(|&t| t >= self.duration) {
             return Err(usage(format!("--near {t}: the track ends at {:.2} s", self.duration)));
         }
+        // Digital silence is -120 dB here and 16-bit dither about -100: no drop to measure.
+        if self.loud < -90.0 {
+            bail!("{}: silent", path.display());
+        }
         let candidates = self.scan();
         let nearest = |t: f64| {
             let distance = |i: usize| (candidates[i] - t).abs();
@@ -312,7 +316,7 @@ impl Track {
             return None;
         }
         let span = span_long.min(16.0);
-        let searched = self.fit(slam, span_long);
+        let searched = self.fit(slam, span_long)?;
         let (phase, _) = self.phases(slam, searched, span, 0.001);
         let mut first = slam + phase;
         let mut beat = 60.0 / searched;
@@ -342,8 +346,9 @@ impl Track {
     }
 
     /// The tempo whose grid, at its best phase, collects the most onset strength over `span`
-    /// seconds from `t0`: 0.05 BPM steps over the octave, then 0.01 BPM steps.
-    fn fit(&self, t0: f64, span: f64) -> f64 {
+    /// seconds from `t0`: 0.05 BPM steps over the octave, then 0.01 BPM steps. None when no
+    /// grid collects any: the span has no hits.
+    fn fit(&self, t0: f64, span: f64) -> Option<f64> {
         let tempos: Vec<(f64, f32)> = (0..)
             .map(|i| SLOWEST + 0.05 * f64::from(i))
             .take_while(|&bpm| bpm <= FASTEST)
@@ -356,7 +361,7 @@ impl Track {
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .copied()
         };
-        let (mut coarse, score) = top(SLOWEST..=FASTEST).unwrap_or((SLOWEST, 0.0));
+        let (mut coarse, score) = top(SLOWEST..=FASTEST).filter(|tempo| tempo.1 > 0.0)?;
         // Trap's kicks on dotted beats make a grid at 2/3 of the tempo nearly as strong as the
         // real one. Of two tempos 3:2 apart the faster wins when it scores 75 % of the other:
         // on the pool the real tempo scored 85 to 98 %, the 3:2 tempo of a slow track at most 56.
@@ -367,7 +372,7 @@ impl Track {
             .map(|i| coarse + 0.01 * f64::from(i))
             .map(|bpm| (bpm, self.phases(t0, bpm, span, 0.001).1))
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map_or(coarse, |best| best.0)
+            .map(|best| best.0)
     }
 
     /// The best phase (seconds from `t0`, within half a beat) of a `bpm` grid and its mean
