@@ -400,7 +400,8 @@ impl Shared {
             .map(String::as_str)
             .chain(env.iter().flat_map(|(key, value)| [key.as_str(), value.as_str()]));
         // Each part ends with a 0 byte, which no argument or variable holds.
-        let hash = dev::fnv1a(parts.flat_map(|part| part.bytes().chain([0])));
+        let bytes: Vec<u8> = parts.flat_map(|part| part.bytes().chain([0])).collect();
+        let hash = dev::fnv1a(&bytes);
         Shared::named(&format!("browser-{hash:016x}"))
     }
 

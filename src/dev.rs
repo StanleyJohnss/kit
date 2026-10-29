@@ -3,7 +3,7 @@
 //! with a pidfile and a log in kit's state directory.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
-use crate::output::{missing, print_json, usage};
+use crate::output::{deadline, missing, print_json, usage};
 use crate::process::{self, Record};
 use crate::project::{Project, state_dir};
 use crate::{slot, tools, wait};
@@ -100,7 +100,7 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     let project = project(ctx)?;
     let name = args.name.as_deref().unwrap_or(DEFAULT);
     let up = up(project, name, args.timeout)?;
-    report(ctx, name, &up.record, &up.seen(), args.open)
+    report(ctx, name, &up, args.open)
 }
 
 /// A server `up` found running or started, with the lock on its starts.
@@ -129,8 +129,8 @@ fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
     // One start at a time per server, so two calls never start it twice; a `--serve` run holds
     // the lock while it uses a server it started. The wait for the lock has a --timeout of its
     // own, and the start's --timeout counts from the moment kit gets it.
-    let lock = lock(&key, name, deadline(timeout)?, timeout)?;
-    let deadline = deadline(timeout)?;
+    let lock = lock(&key, name, deadline(Duration::from_secs(timeout))?, timeout)?;
+    let deadline = deadline(Duration::from_secs(timeout))?;
     if let Some(mut record) = process::read(&key)? {
         if record.running() {
             if let Some(url) = &record.url {
@@ -152,6 +152,11 @@ fn up(project: &Project, name: &str, timeout: u64) -> Result<Up> {
         }
         process::stop(&key, GRACE)?;
     }
+    // Guessed only now, so a running server is found even when the guess would fail.
+    let command = match command {
+        Some(command) => command,
+        None => guess(&project.root)?,
+    };
     let (port, port_slot) = slot::port()?;
     let url = format!("http://localhost:{port}/");
     let log = state_dir()?.join("logs").join(format!("{key}.log"));
@@ -237,12 +242,6 @@ impl Drop for Served {
     }
 }
 
-/// The moment `timeout` seconds from now; exits with 2 when the clock cannot hold it.
-fn deadline(timeout: u64) -> Result<Instant> {
-    let deadline = Instant::now().checked_add(Duration::from_secs(timeout));
-    deadline.ok_or_else(|| usage(format!("--timeout {timeout}: too long")))
-}
-
 /// Records in the pidfile that the server has answered, so a later start never stops it.
 fn mark_ready(key: &str, record: &mut Record) -> Result<()> {
     record.ready = true;
@@ -311,12 +310,16 @@ fn check(target: &Arc<wait::Target>, limit: Duration) -> Result<String, String> 
     }
 }
 
-fn report(ctx: &Ctx, name: &str, record: &Record, seen: &str, open: bool) -> Result<()> {
-    let server = server(name, record);
+fn report(ctx: &Ctx, name: &str, up: &Up, open: bool) -> Result<()> {
+    let server = server(name, &up.record);
     if ctx.json {
-        print_json(&server)?;
+        let mut json = serde_json::to_value(&server)?;
+        json["started"] = up.started.is_some().into();
+        json["ready_after"] = up.started.map(|took| took.as_secs_f64()).into();
+        print_json(&json)?;
     } else {
         let url = server.url.as_deref().unwrap_or("-");
+        let seen = up.seen();
         println!("{name} {url} {seen}, pid {}, log {}", server.pid, server.log.display());
     }
     if open {
@@ -365,7 +368,11 @@ fn ls(ctx: &Ctx) -> Result<()> {
     for key in process::list(PREFIX)? {
         let Some(record) = process::read(&key)? else { continue };
         if !record.running() {
-            process::stop(&key, GRACE)?;
+            // Only under the lock that starts hold, and only the record seen to have ended, so
+            // a start that replaces it meanwhile keeps its server and its pidfile.
+            if let Some(_lock) = try_lock(&key)? {
+                process::forget(&key, record.pid)?;
+            }
             continue;
         }
         // The worktree hash is 16 hex digits and a dash.
@@ -414,36 +421,24 @@ fn key(root: &Path, name: &str) -> Result<String> {
     if name.is_empty() || !name.chars().all(valid) {
         return Err(usage(format!("{name:?}: a server name takes letters, digits, - and _")));
     }
-    let hash = fnv1a(root.as_os_str().as_bytes().iter().copied());
+    let hash = fnv1a(root.as_os_str().as_bytes());
     Ok(format!("{PREFIX}{hash:016x}-{name}"))
 }
 
 /// FNV-1a of `bytes`, stable across Rust releases, unlike DefaultHasher.
-pub fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
-    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
 /// The lock on the starts of server `name`, `key` on disk. kit waits for it until `deadline`, and
 /// says so when another start or a `--serve` run holds it.
 fn lock(key: &str, name: &str, deadline: Instant, timeout: u64) -> Result<File> {
-    let path = state_dir()?.join("pids").join(format!("{key}.lock"));
-    let dir = path.parent().context("a lock without a directory")?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let file = File::options()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
     let mut waiting = false;
     loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("locking {}", path.display()));
-            }
+        if let Some(file) = try_lock(key)? {
+            return Ok(file);
         }
         if process::interrupted() != 0 {
             bail!("{name}: interrupted");
@@ -459,24 +454,28 @@ fn lock(key: &str, name: &str, deadline: Instant, timeout: u64) -> Result<File> 
     }
 }
 
-/// The command template and ready path of server `name`.
-fn spec(project: &Project, name: &str) -> Result<(String, String)> {
+/// The lock on the starts of the server `key` names, or None while another command holds it.
+fn try_lock(key: &str) -> Result<Option<File>> {
+    let path = state_dir()?.join("pids").join(format!("{key}.lock"));
+    let dir = path.parent().context("a lock without a directory")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    slot::try_lock(&path)
+}
+
+/// The command template of server `name`, None when kit has to guess it, and its ready path.
+fn spec(project: &Project, name: &str) -> Result<(Option<String>, String)> {
     let dev = &project.config.dev;
     if dev.servers.contains_key(DEFAULT) {
         return Err(usage(format!("[dev.servers.{DEFAULT}]: {DEFAULT} is the [dev] command")));
     }
     let (command, ready) = if name == DEFAULT {
-        let command = match &dev.command {
-            Some(command) => command.clone(),
-            None => guess(&project.root)?,
-        };
-        (command, dev.ready.clone())
+        (dev.command.clone(), dev.ready.clone())
     } else {
         let server = dev.servers.get(name);
         let server = server.ok_or_else(|| usage(format!("no [dev.servers.{name}] in kit.toml")))?;
-        (server.command.clone(), server.ready.clone())
+        (Some(server.command.clone()), server.ready.clone())
     };
-    if !command.contains("{port}") {
+    if let Some(command) = command.as_ref().filter(|command| !command.contains("{port}")) {
         return Err(usage(format!("dev command {command:?} has no {{port}} for the port")));
     }
     let ready = ready.unwrap_or_else(|| "/".into());
