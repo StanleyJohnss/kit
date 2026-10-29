@@ -2196,7 +2196,10 @@ removed old release 20261027T110312Z-0c9a7e1
      signals reach the whole group, its children among them; without `setsid`, as on macOS,
      they reach its `sh -c` alone, and its children can run on. What `after` leaves running
      when it ends in time, such as a server it starts, stays; give it a log of its own, since
-     what it prints goes to `runs/ID.out`, which the next deploy removes;
+     what it prints goes to `runs/ID.out`, which the next deploy removes. `after` and what it
+     starts run with SIGINT, SIGQUIT and SIGHUP ignored: the host's shell starts them in the
+     background, and no shell (dash, bash, BusyBox) can undo that. So start a server through
+     its service manager, such as `systemctl restart app`, rather than with `&` from `after`;
    - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
      verdict, the file `runs/ID.verdict`;
    - on `ok`, keeps the release and removes the releases older than the newest `keep`, never
