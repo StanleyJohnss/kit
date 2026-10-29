@@ -2265,8 +2265,8 @@ host's shell. The host needs nothing of kit, but it needs:
   `KillUserProcesses=yes` kills the transaction with the session, and kit then reports that it
   ended without a result.
 
-`--timeout` bounds `after`, the health check and, with 60 seconds more, the host's wait for the
-verdict; the build runs to the end, the upload has no limit besides ssh's keepalives, and every
+`--timeout`, up to 86400 seconds (a day), bounds `after`, the health check and, with 60
+seconds more, the host's wait for the verdict; the build runs to the end, the upload has no limit besides ssh's keepalives, and every
 other call ends after 60 seconds. The build's output and the host's stderr, the transaction's
 output with `after`'s among it, go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log` (`-rollback.log`)
 in kit's output directory, named in local time with `-2`, `-3` added for a second run in the

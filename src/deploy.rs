@@ -70,8 +70,9 @@ pub struct DeployConfig {
 pub struct Args {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Seconds `after` may run, and the health check waits for a 2xx answer.
-    #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+    /// Seconds, up to a day, that `after` may run and the health check waits for a 2xx answer;
+    /// the host waits 60 more for kit's verdict.
+    #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86400))]
     timeout: u64,
 }
 
