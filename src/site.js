@@ -72,22 +72,30 @@
   }
 
   // Header and menu links to an anchor on this page that no element has, shown or not.
-  const here = location.href.split('#')[0];
+  // A URL without its fragment, and without the user name and password, which links resolved
+  // against the page keep and its location leaves out.
+  const page = (href) => {
+    const url = URL.parse(href);
+    if (!url) return '';
+    url.username = url.password = url.hash = '';
+    return url.href;
+  };
+  const here = page(location.href);
   const links = 'header a[href], nav a[href], [role=banner] a[href], [role=navigation] a[href]';
   const checked = new Set();
   for (const link of document.querySelectorAll(links)) {
     // An SVG link's href is an SVGAnimatedString, so the attribute is resolved by hand.
     const href = URL.parse(link.getAttribute('href'), document.baseURI)?.href ?? '';
-    const [page, hash] = href.split('#');
-    if (page !== here || !hash || checked.has(hash) || link.closest('[role=img]')) continue;
+    const hash = href.split('#')[1];
+    if (page(href) !== here || !hash || checked.has(hash) || link.closest('[role=img]')) continue;
     checked.add(hash);
     let id = hash;
     try {
       id = decodeURIComponent(hash);
     } catch {}
-    if (id.toLowerCase() === 'top' || document.getElementById(id) || document.getElementsByName(id).length) {
-      continue;
-    }
+    // Browsers scroll to an id or an <a name>, not to a form field's name.
+    const named = [...document.getElementsByName(id)].some((element) => element.localName === 'a');
+    if (id.toLowerCase() === 'top' || document.getElementById(id) || named) continue;
     problems.push(`anchor: ${name(link)} ${quoted(line(link.textContent))} -> #${hash}: no such element`);
   }
   return { status, url: here, problems };
