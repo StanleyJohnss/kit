@@ -3,6 +3,7 @@ mod doctor;
 mod img;
 mod output;
 mod page;
+mod probe;
 mod project;
 mod shot;
 mod slot;
@@ -36,6 +37,8 @@ enum Command {
     Doctor,
     /// Screenshot a URL or a local HTML file at one or more widths and color schemes.
     Shot(shot::Args),
+    /// Measure a page's layout at several widths: overflow, clipped text, wrapping buttons.
+    Probe(probe::Args),
     /// Image operations: info, crop, zoom, slice, diff and convert.
     #[command(subcommand)]
     Img(img::Command),
@@ -52,6 +55,7 @@ fn main() -> ExitCode {
     let result = Ctx::new(&cli).and_then(|ctx| match cli.command {
         Command::Doctor => doctor::run(&ctx),
         Command::Shot(args) => shot::run(&ctx, args),
+        Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
     });
     output::exit(result)
