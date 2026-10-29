@@ -148,13 +148,27 @@ pub async fn visit<T>(
     work: impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<Visit<T>> {
     let deadline = Instant::now() + load.timeout;
+    let init_scripts = &load.init_scripts;
+    retry(browser, view, init_scripts, deadline, async |tab| open(tab, load, deadline, &work).await)
+        .await
+}
+
+/// Runs `work` in a fresh tab emulated as `view`, and starts over in a new tab, up to three
+/// times in all and until `deadline`, when the dev server reloads the page.
+pub async fn retry<T>(
+    browser: &Browser,
+    view: View,
+    init_scripts: &[String],
+    deadline: Instant,
+    work: impl AsyncFn(&Tab) -> Result<T, Stop>,
+) -> Result<T> {
     let mut attempt = 1;
     loop {
-        let tab = browser.page(view, &load.init_scripts).await?;
-        let result = open(&tab, load, deadline, &work).await;
+        let tab = browser.page(view, init_scripts).await?;
+        let result = work(&tab).await;
         tab.close(browser).await;
         let cause = match result {
-            Ok(visit) => return Ok(visit),
+            Ok(value) => return Ok(value),
             Err(Stop::Failed(error)) => return Err(error),
             Err(Stop::Reloaded(cause)) => cause,
         };
@@ -191,7 +205,9 @@ impl Drop for Listeners {
     }
 }
 
-async fn open<T>(
+/// Opens `load.url` in `tab`, waits until it is ready and runs `work` on it. A document other
+/// than the one that went idle at the end is a reload.
+pub async fn open<T>(
     tab: &Tab,
     load: &Load,
     deadline: Instant,
@@ -304,7 +320,7 @@ async fn ready<T>(
 
 /// Waits until an element that matches `selector` is visible, as Playwright's `visible` state:
 /// a box that is not empty and no `visibility: hidden`.
-async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Result<(), Stop> {
+pub async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Result<(), Stop> {
     let script = format!(
         "(() => {{
   const element = document.querySelector({});
