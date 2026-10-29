@@ -1370,7 +1370,8 @@ profiles = ["full"]
   failed prints `skipped  needs build`. An unknown name or a cycle exits 2.
 - `manual = true` keeps a stage, such as a container suite of 30 minutes, out of `--all`,
   `--changed` and `--rerun-failed`: it runs only through a `--profile` that lists it, or as
-  the need of a picked stage.
+  the need of a picked stage. When every stage is manual, a run without `--profile` says so
+  and runs nothing.
 - `--changed` takes the files changed since the merge base with origin's default branch
   (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
   unstaged changes, both names of a rename, and untracked files that git does not ignore. It

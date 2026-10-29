@@ -323,6 +323,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             Ok(())
         }
     };
+    // Only manual stages and no profile: a summary of 0 ok would read as a pass.
+    if stages.is_empty() {
+        return nothing("every stage is manual: pick them with --profile".to_owned());
+    }
     if args.changed {
         let (base, files) = changed(root, args.base.as_deref())?;
         if files.is_empty() {
