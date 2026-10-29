@@ -1239,9 +1239,11 @@ the transcript entries that hold PATTERN, newest first:
   another tool, such as Write's path and content) and `output` (what a call returned). A Codex
   `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
   one per line, when each `cmd` is a lone string literal. A `cmd` built another way
-  (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search. Each
-  `tools.apply_patch("...")` in it whose patch is a lone string literal is also searched on its
-  own, unescaped, as an `apply_patch` command.
+  (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search. kit reads
+  the JavaScript literal by literal, so `cmd` inside a string is not a key. Each string literal
+  that starts with `*** Begin Patch`, passed to `tools.apply_patch` directly or through a
+  variable, is searched on its own, unescaped, as an `apply_patch` command, and is cut out of
+  the JavaScript, so a patch prints once.
 - An entry repeated in several files (a resumed or forked session) prints once: a call and its
   output by the call id, text by the line's id.
 

@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
+use std::iter::{Peekable, Skip};
 use std::path::{Path, PathBuf};
+use std::str::CharIndices;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -323,6 +325,7 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
     let time = text(&line["timestamp"]);
     let call = text(&payload["call_id"]).to_owned();
     let mut shell = false;
+    let mut patches = Vec::new();
     let (role, key, tool, text) = match payload["type"].as_str() {
         Some("message") => {
             let role = match payload["role"].as_str() {
@@ -351,45 +354,39 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
         }
         Some("custom_tool_call") => {
             let input = self::text(&payload["input"]);
-            // An `exec` call's patches are apply_patch calls of their own, so their files count
-            // as written.
-            let patches = if payload["name"] == "exec" { patches(input) } else { Vec::new() };
-            for (n, patch) in patches.into_iter().enumerate() {
-                emit(Item {
-                    time: time.to_owned(),
-                    project: meta.project.clone(),
-                    session: meta.session.clone(),
-                    role: Role::Command,
-                    tool: Some("apply_patch".to_owned()),
-                    error: false,
-                    key: format!("{call}:patch{n}"),
-                    text: patch,
-                    shell: false,
-                    path: None,
-                });
+            if payload["name"] == "exec" {
+                let exec = exec(input);
+                shell = exec.commands.is_some();
+                patches = exec.patches;
+                (Role::Command, call, Some(&payload["name"]), exec.commands.unwrap_or(exec.rest))
+            } else {
+                (Role::Command, call, Some(&payload["name"]), input.to_owned())
             }
-            let commands = (payload["name"] == "exec").then(|| commands(input)).flatten();
-            shell = commands.is_some();
-            let input = commands.unwrap_or_else(|| input.to_owned());
-            (Role::Command, call, Some(&payload["name"]), input)
         }
         Some("function_call_output" | "custom_tool_call_output") => {
             (Role::Output, call, None, output(&payload["output"]))
         }
         _ => return,
     };
-    emit(Item {
+    let item = |role, key, tool: Option<String>, text: String, shell| Item {
         time: time.to_owned(),
         project: meta.project.clone(),
         session: meta.session.clone(),
         role,
-        tool: tool.map(|name| self::text(name).to_owned()),
+        tool,
         error: role == Role::Output && failed(&text),
         key,
         text,
         shell,
         path: None,
-    });
+    };
+    // An `exec` call's patches are apply_patch calls of their own, so their files count as
+    // written.
+    for (n, patch) in patches.into_iter().enumerate() {
+        let tool = Some("apply_patch".to_owned());
+        emit(item(Role::Command, format!("{key}:patch{n}"), tool, patch, false));
+    }
+    emit(item(role, key, tool.map(|name| self::text(name).to_owned()), text, shell));
 }
 
 /// Whether a Codex call's output reports a failure: `exec_command`'s "Process exited with code
@@ -423,71 +420,147 @@ fn arguments(input: &Value, command: &str) -> String {
     values.filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
 }
 
-/// The shell commands of a Codex `exec` call, one per line. Its input is JavaScript that calls
-/// `tools.exec_command({cmd:"..."})`, so each `cmd` string literal is unescaped. None when the
-/// input holds no such literal, or when a `cmd` value is built some other way (`"cat "+p`, a
-/// template literal, a variable): then the caller searches the raw input.
-fn commands(input: &str) -> Option<String> {
+/// What a Codex `exec` call runs. Its input is JavaScript that calls
+/// `tools.exec_command({cmd:"..."})` and `tools.apply_patch("...")`.
+struct Exec {
+    /// The `cmd` string literals, unescaped, one per line. None when there is none, or when a
+    /// `cmd` value is built some other way (`"cat "+p`, a template literal, a variable): then
+    /// the caller searches `rest`.
+    commands: Option<String>,
+    /// The string literals that start with `*** Begin Patch`, unescaped, whether they are
+    /// passed to `tools.apply_patch` directly or through a variable.
+    patches: Vec<String>,
+    /// The input with its patches cut out, so a patch is found once.
+    rest: String,
+}
+
+/// Reads an `exec` call's input literal by literal, so `cmd` inside a string is never a key.
+fn exec(input: &str) -> Exec {
     let mut commands = Vec::new();
-    let mut rest = input;
-    while let Some(at) = rest.find("cmd") {
-        rest = &rest[at + 3..];
-        let Some(value) = rest.strip_prefix('"').unwrap_or(rest).trim_start().strip_prefix(':')
-        else {
-            continue;
-        };
-        let (command, after) = literal(value.trim_start())?;
-        rest = after;
-        // The literal must be the whole value, followed by the next key or the object's end.
-        if !rest.trim_start().starts_with([',', '}']) {
-            return None;
-        }
-        commands.push(command);
-    }
-    (!commands.is_empty()).then(|| commands.join("\n"))
-}
-
-/// The patches of a Codex `exec` call's `tools.apply_patch("...")`, unescaped. A patch passed
-/// another way (a variable, a template literal) is left in the raw input.
-fn patches(input: &str) -> Vec<String> {
+    let mut built = false;
     let mut patches = Vec::new();
-    let mut rest = input;
-    while let Some(at) = rest.find("apply_patch(") {
-        rest = &rest[at + "apply_patch(".len()..];
-        if let Some((patch, after)) = literal(rest.trim_start())
-            && after.trim_start().starts_with(')')
-        {
-            patches.push(patch);
-            rest = after;
+    let mut rest = String::new();
+    // The end of the last literal, and whether it was the quoted key `"cmd"`.
+    let mut code = 0;
+    let mut quoted_key = false;
+    while let Some(at) = input[code..].find(['"', '\'', '`']).map(|at| code + at) {
+        let Some((text, len)) = literal(&input[at..]) else { break };
+        let before = &input[code..at];
+        let after = &input[at + len..];
+        // A `cmd` key in the code before this literal whose value is not this literal.
+        let (keys, value) = cmd_keys(before, quoted_key);
+        built |= keys > usize::from(value);
+        let template = input[at..].starts_with('`');
+        let next_quoted_key = !template && !value && text == "cmd";
+        rest.push_str(before);
+        if value {
+            // The literal must be the whole value, followed by the next key or the object's end.
+            built |= template || !after.trim_start().starts_with([',', '}']);
+            commands.push(text);
+            rest.push_str(&input[at..at + len]);
+        } else if text.trim_start().starts_with("*** Begin Patch") {
+            patches.push(text);
+            rest.push_str("\"\"");
+        } else {
+            rest.push_str(&input[at..at + len]);
         }
+        quoted_key = next_quoted_key;
+        code = at + len;
     }
-    patches
+    let (keys, _) = cmd_keys(&input[code..], quoted_key);
+    built |= keys > 0;
+    rest.push_str(&input[code..]);
+    let commands = (!built && !commands.is_empty()).then(|| commands.join("\n"));
+    Exec { commands, patches, rest }
 }
 
-/// The double-quoted JavaScript string literal at the start of `code`, unescaped, and the code
-/// after it; None when `code` does not start with one or it is not closed.
-fn literal(code: &str) -> Option<(String, &str)> {
-    let literal = code.strip_prefix('"')?;
-    let mut text = String::new();
-    let mut chars = literal.char_indices();
-    while let Some((at, c)) = chars.next() {
-        match c {
-            '"' => return Some((text, &literal[at + 1..])),
-            '\\' => match chars.next().map(|(_, c)| c) {
-                Some('n') => text.push('\n'),
-                Some('t') => text.push('\t'),
-                Some('r') => text.push('\r'),
-                Some('u') => {
-                    let hex = chars.by_ref().take(4).map(|(_, c)| c).collect::<String>();
-                    text.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
-                }
-                Some(c) => text.push(c),
-                None => {}
-            },
-            c => text.push(c),
+/// The `cmd` keys in a stretch of code between two literals, and whether the last one's value
+/// is the literal that follows: `cmd:` (or `:` after the quoted key `"cmd"`) and nothing after
+/// the colon.
+fn cmd_keys(code: &str, quoted_key: bool) -> (usize, bool) {
+    let mut colons = Vec::new();
+    if quoted_key && code.trim_start().starts_with(':') {
+        colons.push(code.find(':').unwrap_or_default());
+    }
+    for (at, _) in code.match_indices("cmd") {
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        let after = &code[at + 3..];
+        if !code[..at].ends_with(word) && after.trim_start().starts_with(':') {
+            colons.push(at + 3 + after.find(':').unwrap_or_default());
         }
+    }
+    let value = colons.last().is_some_and(|&colon| code[colon + 1..].trim().is_empty());
+    (colons.len(), value)
+}
+
+/// The JavaScript string or template literal at the start of `code`, unescaped, and its length
+/// with the quotes; None when it is not closed.
+fn literal(code: &str) -> Option<(String, usize)> {
+    let quote = code.chars().next()?;
+    let mut text = String::new();
+    let mut chars = code.char_indices().skip(1).peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == quote {
+            return Some((text, at + 1));
+        }
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        let Some((_, c)) = chars.next() else { break };
+        let unit = match c {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'v' => '\u{b}',
+            '0' => '\0',
+            // A line continuation.
+            '\n' | '\u{2028}' | '\u{2029}' => continue,
+            '\r' => {
+                chars.next_if(|&(_, c)| c == '\n');
+                continue;
+            }
+            'x' => {
+                text.extend(hex(&mut chars, 2).and_then(char::from_u32));
+                continue;
+            }
+            'u' if chars.next_if(|&(_, c)| c == '{').is_some() => {
+                let digits = chars.by_ref().map_while(|(_, c)| (c != '}').then_some(c));
+                let digits = digits.collect::<String>();
+                text.extend(u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32));
+                continue;
+            }
+            'u' => {
+                let Some(unit) = hex(&mut chars, 4) else { continue };
+                // A high surrogate pairs with a `\uDC00`-`\uDFFF` that follows it.
+                let mut ahead = chars.clone();
+                let low = (0xd800..0xdc00).contains(&unit)
+                    && ahead.next().is_some_and(|(_, c)| c == '\\')
+                    && ahead.next().is_some_and(|(_, c)| c == 'u');
+                let low = low.then(|| hex(&mut ahead, 4)).flatten();
+                if let Some(low) = low.filter(|low| (0xdc00..0xe000).contains(low)) {
+                    chars = ahead;
+                    text.extend(char::from_u32(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)));
+                } else {
+                    text.extend(char::from_u32(unit));
+                }
+                continue;
+            }
+            c => c,
+        };
+        text.push(unit);
     }
     None
+}
+
+type Chars<'a> = Peekable<Skip<CharIndices<'a>>>;
+
+/// The number in the next `digits` hex digits of a literal.
+fn hex(chars: &mut Chars, digits: usize) -> Option<u32> {
+    let hex = chars.by_ref().take(digits).map(|(_, c)| c).collect::<String>();
+    u32::from_str_radix(&hex, 16).ok()
 }
 
 /// A tool's output or a message: a string, or the text of its blocks.
