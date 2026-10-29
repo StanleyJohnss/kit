@@ -1504,8 +1504,10 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
 `-` or holds a space exits 2, so it cannot pass an ssh option.
 
 - The script goes through stdin to `ssh -o BatchMode=yes -T -- ALIAS bash -O extglob -s`, or
-  `python3 -` for a `.py` file or a python shebang (`#!/usr/bin/env python3`). A `bash` or `sh`
-  shebang and none run with bash; any other shebang, and a script that cannot be read, exit 2.
+  `python3 -` for a `python` or `python3` shebang (`#!/usr/bin/env python3`) or a `.py` file
+  without a shebang. The shebang decides over the extension: a `bash` or `sh` shebang runs with
+  bash, also in a `.py` file, and so does a script with neither. Any other shebang, `python2`
+  and `node` among them, and a script that cannot be read, exit 2.
   The shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs
   `bash -O extglob -e -s`, `#!/usr/bin/env -S bash -euo pipefail` runs
   `bash -O extglob -euo pipefail -s`, `#!/usr/bin/python3 -u` runs `python3 -u -`; an option
@@ -1518,9 +1520,12 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   expanded in it: use a function instead. `python3 -` reads the whole script before it runs
   it too. BatchMode makes
   ssh fail at once where it would ask for a password or to accept a new host key.
-- stdout and stderr go to one file: `--out F` (replaced if it exists; the script itself exits
-  2), else
-  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write].log` in kit's output directory. kit prints all the lines
+- stdout and stderr go to one file: `--out F`, which replaces an existing file, else
+  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-N].log` in kit's output directory, with ALIAS's runs of
+  letters, digits and `_` joined by `-` (`deploy@web.example.com` gives
+  `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. An `--out` that is a
+  symbolic link, or that names the script file itself (also through a hard link), makes kit
+  exit 2 before it runs anything. kit prints all the lines
   when there are at most `--lines`, else the first half and the last half around a line naming
   the file, each line cut to 200 characters, then a summary line:
 
@@ -1539,7 +1544,10 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   script on the host gets no signal (sshd sends SIGHUP only with a terminal): it goes on to its
   remaining lines and runs until it ends or writes to the closed connection, so check the host
   before running a `--write` script again. A timeout exits 1 with `ssh stopped after Ns`; a
-  signal exits 128 + the signal.
+  signal exits 128 + the signal. Once ssh has ended, kit puts the signals' handlers back, so a
+  signal during the reading of a long log stops kit at once. On Linux ssh also dies with kit,
+  so a kit killed with SIGKILL leaves no ssh behind; on the Mac such an ssh keeps running until
+  the script ends or the connection drops.
 - The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
   255 means no connection or login, or a script that exited 255. `--json` prints `host`,
   `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`
@@ -1548,9 +1556,14 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
 Reading is the default; `--write` declares that the script changes the host: files, packages,
 services, users, data. It changes how kit runs nothing: kit cannot see what a script does. It
 puts `write` instead of `read` in the summary line and in `--json`, and `-write` in the default
-log name. The flag is for auto mode, which refused 80 commands, 37 of them on remote hosts: a
-`kit ssh run` without `--write` is a read-only inspection, and an agent that passes no
-`--write` for a script that writes misleads it.
+log name. The flag is for auto mode, which refused 80 commands, 37 of them on remote hosts.
+box's auto-mode rules (`setup/files/claude/settings.json`) count `kit ssh run HOST FILE` as a
+remote command with a visible payload when the session wrote FILE itself, and take a run
+without `--write` for a read only when the script's content only reads, so an agent that
+passes no `--write` for a script that writes misleads them. Read-Only Inspection does not cover
+`kit ssh run`: on the owner's servers only Acme Server Operations does, once the owner has
+allowed server work in the session, and it excludes a script that prints database rows, logs,
+mail or other user data, which kit would keep in its log on box.
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
