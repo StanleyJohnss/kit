@@ -74,10 +74,8 @@
   // The fragment's elements, those in open shadow roots too.
   const elements = (root) => [...root.querySelectorAll('*')]
     .flatMap((box) => (box.shadowRoot ? [box, ...elements(box.shadowRoot)] : [box]));
-  // A page's boxes: its elements but the head's and the body itself, so that a box a script
-  // puts into html counts.
-  const boxesOf = (doc) => elements(doc.documentElement)
-    .filter((box) => box !== doc.body && !doc.head?.contains(box));
+  // A page's boxes: its elements but the body, so that a box a script puts into html counts.
+  const boxesOf = (doc) => elements(doc.documentElement).filter((box) => box !== doc.body);
   // A fixed box has no offset parent, nor has a hidden one, one outside the body or one in the
   // top layer: these are the boxes that are or may become fixed boxes that show. A box in the
   // top layer counts only when it is fixed, as a dialog or a popover is unless styled: one
