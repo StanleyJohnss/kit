@@ -2190,14 +2190,15 @@ removed old release 20261027T110312Z-0c9a7e1
      (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A `current`
      that is a directory rather than a link stops it, and the release is removed, so a
      rollback cannot pick a release that was never live;
-   - runs `after`, when set, with `sh -c` in `current`. Past `--timeout` seconds (up to one
-     more, as the host counts whole seconds) it gets SIGTERM, and SIGKILL 3 seconds later,
-     and counts as failed (`after did not finish in Ns and was stopped`). On a host with
-     `setsid` (util-linux or BusyBox) `after` runs in a process group of its own, and the
-     signals reach the whole group, its children among them; without `setsid`, as on macOS,
-     they reach its `sh -c` alone, and its children can run on. What `after` leaves running
-     when it ends in time, such as a server it starts, stays; give it a log of its own, since
-     what it prints goes to `runs/ID.out`, which the next deploy removes. `after` and what it
+   - runs `after`, when set, with `sh -c` in `current`, in a process group of its own made
+     with `setsid` (util-linux, BusyBox) or else perl's `setpgrp` (macOS has perl). Past
+     `--timeout` seconds (up to one more, as the host counts whole seconds) the group, the
+     children of `after` among them, gets SIGTERM, and SIGKILL 3 seconds later, and `after`
+     counts as failed (`after did not finish in Ns and was stopped`). On a host with neither,
+     `after` runs until it ends, so that no child of it runs beside the release switched back
+     to; kit's `abort` (step 5) takes effect only then. What `after` leaves running when it
+     ends in time, such as a server it starts, stays; give it a log of its own, since what it
+     prints goes to `runs/ID.out`, which the next deploy removes. `after` and what it
      starts run with SIGINT, SIGQUIT and SIGHUP ignored: the host's shell starts them in the
      background, and no shell (dash, bash, BusyBox) can undo that. So start a server through
      its service manager, such as `systemctl restart app`, rather than with `&` from `after`;
