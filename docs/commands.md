@@ -993,9 +993,42 @@ parallel, removal of old runs.
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
-- **`sessions grep PATTERN [--since 14d] [--project NAME] [--in prompts|replies|commands|output]`**
-  prints the matches newest first, one line each: time, project, short session id, role and a
-  fragment of ~160 characters. It prints 50 lines by default, then the count of the rest.
+```
+$ kit sessions grep 'kit shot' --since 3d --project acme-dashboard --in commands --limit 2
+2026-10-29 11:37 acme-dashboard 26326807 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot http://127.0.0.1:5291/history?studio=ready --width 390 --out runtime/fu-select/probe-member…
+2026-10-29 11:34 acme-dashboard 26326807 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot --help 2>&1 | head -50; grep -n -i 'studio' docs/development/setup.md | head -30; grep -n '…
+2 more: narrow with --since, --project or --in, or raise --limit
+```
+
+**`sessions grep PATTERN [--since 14d] [--project NAME] [--in PART,...] [--limit 50]`** prints
+the transcript entries that hold PATTERN, newest first:
+
+- PATTERN is literal and case-sensitive.
+- One line per match: the UTC time to the minute, the project, the first 8 characters of the
+  session id, the role (`prompt`, `reply`, `command/TOOL`, `output`) and ~160 characters around
+  the match with whitespace folded. After `--limit` lines it prints the count of the rest;
+  `--json` prints `matches` (with the full session id and the file) and `rest`.
+- `--since` takes `14d`, `12h` or a UTC date (`2026-10-20`). Files modified earlier are not
+  opened, and entries older than that are left out.
+- `--project` takes a project's name, or a folder. A transcript's project is the folder under
+  `~/dev` of its working directory, else the last folder; a worktree under `.claude/worktrees/`
+  belongs to its repository. A folder is named by the same rule, from the root of the project
+  kit finds there, else from the folder itself.
+- `--in` limits the search to `prompts` (what the user or the launching agent typed),
+  `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
+  another tool, such as Write's path and content) and `output` (what a call returned). A Codex
+  `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
+  one per line, when each `cmd` is a lone string literal. A `cmd` built another way
+  (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search.
+- An entry repeated in several files (a resumed or forked session) prints once: a call and its
+  output by the call id, text by the line's id.
+
+On box, `kit sessions grep 'kit shot' --since 14d` reads 2,150 files and 7.3 GB, nearly all of
+it, in ~1.5 s from the page cache on 16 cores (release build, 56 MB of memory), and in ~10 s
+when a build has pushed the files out of the cache.
+
+Next, in separate PRs:
+
 - **`sessions cmds [--since] [--project] [--match REGEX]`** groups shell commands by program and
   subcommand (`git diff`, `tea api`, `kit shot`) with their count, share of errors and output
   size. With `--match` it prints the matching commands per day and project, and three examples.
@@ -1005,22 +1038,36 @@ a parser again.
   the adoption check.
 
 The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
-`~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders included and a file reached through
-symlinks counted once, and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`. The Mac holds
-9.6 GB of Claude transcripts and 1 GB of Codex, box 7.5 GB and 153 MB. Token usage is left out:
-box has it (`claude-usage`, usage in `box-info`), design rule 14.
+`~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders (`subagents/`) included and a file or
+folder reached through symlinks read once (box's `~/.claude-2/projects` is a symlink to
+`~/.claude/projects`), and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`, decoded in Rust
+(box has no `.zst` files, the Mac has). The files are read on every core, largest first, and a
+line is parsed only when it holds the longest piece of the pattern without `"`, `\` and control
+characters, which JSON escapes. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
+box 7.5 GB and 153 MB. Token usage is left out: box has it (`claude-usage`, usage in
+`box-info`), design rule 14.
 
-The formats:
+The formats, as of October 2026:
 
-- Claude puts `tool_use` (`id`, `name`, `input`) in assistant lines and `tool_result`
-  (`tool_use_id`, `content`, `is_error`) in user lines, and a `timestamp` on every line. After
-  a resume the same line can appear in several files, so a call counts once by its id.
-- Codex lines are `{"type":"response_item","payload":...}`. Shell is a `function_call` named
-  `exec_command` (JSON arguments `cmd` and `workdir`), with its output in
-  `function_call_output` ("Process exited with code N", "Wall time"). Newer sessions wrap calls
-  in a `custom_tool_call` named `exec` whose input is JS with one or more
-  `tools.exec_command({"cmd": ...})`, and `custom_tool_call_output` has no exit code. Files
-  created by `apply_patch` show as `*** Add File: PATH`.
+- Claude's conversation lines start with `{"parentUuid":` and have `type` `user` or
+  `assistant`, `uuid`, `sessionId`, `cwd` and `timestamp`. Lines that start with
+  `{"type":"...` (`api-request-blob`, which repeats the whole request, `queue-operation`,
+  `last-prompt` and others) hold no conversation and are skipped unparsed, and so are user lines
+  with `isMeta` or `isCompactSummary`. A prompt is `message.content` as a string or `text`
+  blocks. Assistant lines hold `text` and `tool_use` (`id`, `name`, `input`), user lines
+  `tool_result` (`tool_use_id`, `content` as a string or blocks, `is_error`). After a resume the
+  same line can appear in several files.
+- Codex lines are `{"timestamp":...,"ordinal":N,"type":...,"payload":...}`. The first
+  `session_meta` gives the session `id` and `cwd`; a forked session repeats its parent's after
+  its own. Conversation is in `response_item`: a `message` with `role` `user`, `assistant` or
+  `developer` and `input_text` or `output_text` blocks. Developer messages, and user messages
+  that start with `# AGENTS.md instructions`, `<environment_context>` or `<user_instructions>`,
+  are injected instructions and skipped. Shell is a `function_call` named `exec_command` (`arguments` is a JSON string with
+  `cmd` and `workdir`), with its output in `function_call_output` ("Process exited with code
+  N", "Wall time"). Newer sessions wrap calls in a `custom_tool_call` named `exec` whose
+  `input` is JS with one or more `tools.exec_command({cmd:"..."})`, unquoted keys, and
+  `custom_tool_call_output` has `input_text` blocks and no exit code. Files created by
+  `apply_patch` show as `*** Add File: PATH`.
 
 ## kit replace — text in files
 

@@ -14,6 +14,7 @@ mod process;
 mod project;
 mod render;
 mod replace;
+mod sessions;
 mod shot;
 mod site;
 mod slot;
@@ -21,6 +22,7 @@ mod ssh;
 mod task;
 mod test;
 mod tools;
+mod transcripts;
 mod wait;
 
 use std::path::PathBuf;
@@ -87,6 +89,9 @@ enum Command {
     Test(test::Args),
     /// Replace text, a regular expression or a Markdown section in files, all or nothing.
     Replace(replace::Args),
+    /// Search the transcripts of Claude Code and Codex.
+    #[command(subcommand)]
+    Sessions(sessions::Command),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -114,6 +119,7 @@ fn main() -> ExitCode {
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
         Command::Replace(args) => replace::run(&ctx, args),
+        Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
     });
     output::exit(result)
 }
@@ -122,6 +128,8 @@ impl Ctx {
     fn new(cli: &Cli) -> anyhow::Result<Ctx> {
         let cwd = std::env::current_dir().context("reading the current directory")?;
         let start = match &cli.project {
+            // kit sessions also takes a project's name.
+            Some(dir) if !dir.is_dir() && matches!(cli.command, Command::Sessions(_)) => cwd,
             Some(dir) if !dir.is_dir() => {
                 return Err(output::usage(format!("--project {}: not a directory", dir.display())));
             }
