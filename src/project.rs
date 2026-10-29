@@ -32,6 +32,7 @@ pub struct Config {
     pub dev: DevConfig,
     #[serde(default)]
     pub task: TaskConfig,
+    #[serde(default)]
     pub site: SiteConfig,
     #[serde(default)]
     pub test: TestConfig,
