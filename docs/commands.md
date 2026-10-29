@@ -147,15 +147,17 @@ Flags, with what agents used in ~480 scratch scripts:
   over `--full` and does not go with `--selector`. A malformed box, a negative corner or an
   empty box exits with 2; a box that reaches outside the page is an error.
 - `--hide CSS`, repeatable, and `hide` in `[page]` give elements `visibility: hidden`: they
-  keep their space, so the layout does not move. A selector the browser does not parse is an
-  error.
+  keep their space, so the layout does not move. A selector the browser does not parse exits
+  with 2 once the page has loaded. Both `--hide` and `--unstick` reach the document and its open
+  shadow roots, not the documents of frames.
 - `--unstick` keeps sticky and fixed elements from covering content when the page is captured
   beyond the viewport or scrolled to a `--selector` match. Sticky elements become static and
   stay where they are in the flow. Fixed elements in the viewport become absolute with their
   width and height and without transitions, as far from the left of the page as from the left
-  of the viewport: one whose middle is in the upper half of the viewport goes as far from the
-  top of the page as it was from the top of the viewport, the others as far from the bottom of
-  the page as from the bottom of the viewport. A full-page capture then has the header once at
+  of the viewport: one whose middle is in the upper half of the viewport or at its middle, as
+  in a full-height sidebar, goes as far from the top of the page as it was from the top of the
+  viewport, the others as far from the bottom of the page as from the bottom of the viewport.
+  A full-page capture then has the header once at
   the top and a bottom bar once at the end. A fixed element with a size parked outside the
   viewport, such as a closed drawer or bottom sheet, is hidden; a fixed wrapper with no size,
   such as a container of toasts, moves like the others.
@@ -208,10 +210,10 @@ Each capture:
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
 still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
-page with no document by the timeout, a `--wait-for` element that does not show up and a
-`--selector` with no match or no size, a `--clip` box outside the page and a `--hide`
-selector the browser does not parse are errors: kit lists the captures already taken and
-exits with 1.
+page with no document by the timeout, a `--wait-for` element that does not show up, a
+`--selector` with no match or no size and a `--clip` box outside the page are errors: kit lists
+the captures already taken and exits with 1 (2 for a `--hide` selector the browser does not
+parse).
 
 `[shot]` in `kit.toml` sets defaults for every capture and `[shot.preset.NAME]` a preset. Flags
 win over the preset, the preset over `[shot]`:
@@ -318,14 +320,18 @@ The actions:
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist. A
 mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
 step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
-do a key name `press` does not know, two captures that write one file and an `--out` file name.
-Names that differ only in case write one file on the Mac, and with `--slice` the capture
+do a key name `press` does not know, a blank `click-text`, a file with no `shot` step, two
+captures that write one file, an `--out` file name and a target that is not a URL. Names that
+differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
 next `open`; the other stages and views go on, and kit lists the captures and exits with 1, one
 line per failed stage: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
-text "Остановить шаг" showed up`. A reload starts the view over in a fresh tab, up to three
-times, and deletes the captures of the attempt it cut short. So a click that navigates fails the
-view, naming the stage it was in and leaving none of that stage's captures: open the URL instead.
+text "Остановить шаг" showed up`, or `... is there but stayed hidden` for an element that
+exists; a failed `on-open` names the open it followed, `393px, on-open after step 5 (open
+"/chat")`. A reload starts the view over in a fresh tab, up to three times, and deletes the
+captures of the attempt it cut short; when the last attempt reloads too, the line of the reload
+follows the stages that failed before it. So a click that navigates fails the view, naming the
+stage it was in and leaving none of that stage's captures: open the URL instead.
 
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
