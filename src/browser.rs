@@ -207,19 +207,18 @@ impl Browser {
                 ..Default::default()
             })
             .await?;
-        let target = CreateTargetParams::builder()
-            .url("about:blank")
-            .browser_context_id(context.clone())
-            .build()
-            .map_err(|error| anyhow!(error));
-        let page = match target {
-            Ok(target) => self.cdp.new_page(target).await.map_err(anyhow::Error::from),
-            Err(error) => Err(error),
+        let page = async {
+            let target = CreateTargetParams::builder()
+                .url("about:blank")
+                .browser_context_id(context.clone())
+                .build()
+                .map_err(|error| anyhow!(error))?;
+            Ok(self.cdp.new_page(target).await?)
         };
-        let page = match page {
+        let page = match page.await {
             Ok(page) => page,
             Err(error) => {
-                let _ = self.cdp.dispose_browser_context(context).await;
+                briefly(self.cdp.dispose_browser_context(context)).await;
                 return Err(error);
             }
         };
@@ -320,9 +319,18 @@ impl Tab {
     }
 
     pub async fn close(self, browser: &Browser) {
-        let _ = self.page.close().await;
-        let _ = browser.cdp.dispose_browser_context(self.context).await;
+        briefly(async {
+            let _ = self.page.close().await;
+            let _ = browser.cdp.dispose_browser_context(self.context).await;
+        })
+        .await;
     }
+}
+
+/// Cleanup that waits 5 seconds at most, so a browser that stopped answering does not hold up
+/// the error or the result.
+async fn briefly(cleanup: impl Future) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
 }
 
 /// The proxy URL as `--proxy-server` takes it. Chromium cannot log in with a user name and

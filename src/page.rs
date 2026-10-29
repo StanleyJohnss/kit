@@ -7,10 +7,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
-use chromiumoxide::cdp::browser_protocol::page::EventLifecycleEvent;
+use chromiumoxide::cdp::browser_protocol::page::{EventLifecycleEvent, GetFrameTreeParams};
 use chromiumoxide::cdp::js_protocol::runtime::{
     ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
 };
@@ -102,24 +102,29 @@ pub fn target_url(target: &str) -> Result<String> {
     }
     // The port ends the host, which may be an IPv6 address in brackets.
     let host_port = target.split(['/', '?', '#']).next().unwrap_or_default();
-    if host_port.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok()) {
-        return Ok(format!("http://{target}"));
+    let url = format!("http://{target}");
+    if host_port.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+        && url::Url::parse(&url).is_ok()
+    {
+        return Ok(url);
     }
     Err(usage(format!("{target}: not a URL or an existing file")))
 }
 
-/// Why an attempt stopped: the dev server reloaded the page, or something else failed.
+/// Why an attempt stopped: the dev server reloaded the page, with what failed on the new
+/// document if anything did, or something else failed.
 pub enum Stop {
-    Reloaded,
+    Reloaded(Option<anyhow::Error>),
     Failed(anyhow::Error),
 }
 
+/// A CDP error, or an error with one in it, that comes from a document going away.
 impl From<anyhow::Error> for Stop {
     fn from(error: anyhow::Error) -> Stop {
         let text = format!("{error:#}");
         let reloaded = ["context was destroyed", "Cannot find context", "frame was detached"];
         if reloaded.iter().any(|sign| text.contains(sign)) {
-            Stop::Reloaded
+            Stop::Reloaded(None)
         } else {
             Stop::Failed(error)
         }
@@ -133,26 +138,37 @@ impl From<CdpError> for Stop {
 }
 
 /// Opens the page in a fresh tab emulated as `view` and runs `work` on it once it is ready.
-/// Starts over up to three times when the dev server reloads the page, so `work` may run more
-/// than once and should only read the page.
+/// Starts over, up to three times in all and within the one timeout, when the dev server
+/// reloads the page, so `work` may run more than once and should only read the page.
 pub async fn visit<T>(
     browser: &Browser,
     load: &Load,
     view: View,
     work: impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<Visit<T>> {
-    for attempt in 1..=3 {
+    let deadline = Instant::now() + load.timeout;
+    let mut attempt = 1;
+    loop {
         let tab = browser.page(view, &load.init_scripts).await?;
-        let result = open(&tab, load, &work).await;
+        let result = open(&tab, load, deadline, &work).await;
         tab.close(browser).await;
-        match result {
+        let cause = match result {
             Ok(visit) => return Ok(visit),
-            Err(Stop::Reloaded) if attempt < 3 => continue,
-            Err(Stop::Reloaded) => bail!("the page reloaded during each of 3 attempts"),
             Err(Stop::Failed(error)) => return Err(error),
+            Err(Stop::Reloaded(cause)) => cause,
+        };
+        if attempt == 3 || Instant::now() >= deadline {
+            let reloaded = match attempt {
+                1 => "the page reloaded".to_owned(),
+                attempts => format!("the page reloaded during each of {attempts} attempts"),
+            };
+            return Err(match cause {
+                Some(error) => error.context(reloaded),
+                None => anyhow!(reloaded),
+            });
         }
+        attempt += 1;
     }
-    unreachable!("the last attempt returns")
 }
 
 /// The documents the main frame loaded and which of them reached network idle.
@@ -177,6 +193,7 @@ impl Drop for Listeners {
 async fn open<T>(
     tab: &Tab,
     load: &Load,
+    deadline: Instant,
     work: &impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<Visit<T>, Stop> {
     let page = &tab.page;
@@ -200,13 +217,13 @@ async fn open<T>(
         }
     }));
     let errors = collect_errors(tab, &mut listeners).await?;
-    let deadline = Instant::now() + load.timeout;
     let not_loaded =
         || Stop::Failed(anyhow!("{} did not load in {}s", load.url, load.timeout.as_secs()));
     // goto waits for the load event, and chromiumoxide stops waiting for any navigation after
     // 30 s while Chromium goes on loading. Either way the network-idle wait below decides: it
     // fails when no document arrived and goes on with a busy page and a warning.
-    match tokio::time::timeout(load.timeout, page.goto(load.url.as_str())).await {
+    let left = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(left, page.goto(load.url.as_str())).await {
         Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
         Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.url))?,
     };
@@ -232,11 +249,18 @@ async fn open<T>(
         }
     };
     let value = ready(page, load, deadline, &mut warnings, work).await;
-    // A reload in between replaced the document, and a step may have failed on the new one.
-    if loads.lock().unwrap().current != document {
-        return Err(Stop::Reloaded);
+    // The document the frame shows now decides whether a reload replaced the one that went
+    // idle; a step may have failed on the new one. The events may still be on their way.
+    let tree = page.execute(GetFrameTreeParams::default()).await?.result.frame_tree;
+    if document.as_ref() != Some(tree.frame.loader_id.inner()) {
+        return Err(Stop::Reloaded(match value {
+            Err(Stop::Failed(error)) => Some(error),
+            _ => None,
+        }));
     }
     let value = value?;
+    // The listeners take the errors already sent before the list is read.
+    tokio::task::yield_now().await;
     let errors = errors.lock().unwrap().clone();
     Ok(Visit { value, warnings, errors })
 }
