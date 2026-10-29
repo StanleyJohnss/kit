@@ -2251,9 +2251,10 @@ kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runt
 ```
 
 When switching back, `after` for the release switched back to, a removal or the unlock fails
-on the host, kit still prints the outcome, and the error says which release is live. When ssh
-drops during the call that starts the transaction, kit asks the host's state whether it
-started; when it cannot tell, kit says so and names `deploy list` and `deploy unlock`. When
+on the host, kit still prints the outcome, and the error says which release is live. When the
+call that starts the transaction fails, ssh dropping among the causes, kit asks the host's
+state whether it started, and takes it as not started only when the host has no state for
+it; when it cannot tell, kit says so and names `deploy list` and `deploy unlock`. When
 the transaction's process ends without its final line, killed or with the host rebooted, kit
 says so and names `deploy list` and `deploy unlock`. `rollback` without RELEASE picks the
 release that was live before the live one was deployed, or, when that one is gone, the newest

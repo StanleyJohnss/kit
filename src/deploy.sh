@@ -266,12 +266,13 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
         fi
         rm -f -- "$file"
     done
+    # Before the fork, so `status` answers `run none` only for a switch that never started.
+    : >>"$runs/$1.state"
     (
         trap '' HUP
         transact "$@"
     ) </dev/null >"$runs/$1.out" 2>&1 &
     echo "$!" >"$runs/$1.pid"
-    : >>"$runs/$1.state"
     echo "run started"
     ;;
 status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after SECONDS; then

@@ -1139,13 +1139,12 @@ impl Remote<'_> {
             Ok((Some(0), _, stdout)) if stdout.lines().any(|line| line == "run started") => {
                 return Started::Yes;
             }
-            Ok((Some(code), ..)) if code != 255 && code != 0 => {
-                return Started::No(self.check("start", Some(code)).unwrap_err());
-            }
             Ok((code, ..)) => self.check("start", code.filter(|code| *code != 0)).unwrap_err(),
+            // ssh did not start.
             Err(error) => return Started::No(error),
         };
-        // ssh can fail after the host started it, so the host's state says.
+        // ssh, or the host's side after it forked the transaction, can fail once the switch
+        // started, so the host's state says: the state file exists before the fork.
         let asked = if self.hurried() {
             Err(anyhow!("not asked after a second signal"))
         } else {
@@ -1421,17 +1420,23 @@ mod tests {
 
     /// Drops the options and the host and runs the command as the login shell would. Like
     /// sshd, it starts the command in a process group of its own, which outlives a kill of
-    /// ssh's group. With the file `drop-start`, a start drops the connection after the host
-    /// ran it.
+    /// ssh's group. With the file `drop-ACTION`, a start or verdict the host ran ends with the
+    /// code the file holds, or 255, as when ssh drops.
     const SSH: &str = r#"#!/bin/sh
 while [ "$1" != -- ]; do shift; done
 # A login script on the host may print lines of its own.
 echo started; echo none; echo gone
 perl -e 'setpgrp(0, 0); exec @ARGV' sh -c "$3"
 code=$?
-case $3 in *"' kit start '"*)
-    if [ -e "$dir/drop-start" ]; then rm "$dir/drop-start"; exit 255; fi ;;
-esac
+for action in start verdict; do
+    case $3 in *"' kit $action '"*)
+        if [ -e "$dir/drop-$action" ]; then
+            code=$(cat "$dir/drop-$action")
+            rm "$dir/drop-$action"
+            exit "${code:-255}"
+        fi ;;
+    esac
+done
 exit "$code"
 "#;
 
@@ -1601,7 +1606,13 @@ exit "$code"
         assert!(third.settled && third.failure.is_none() && third.error.is_none());
         assert_eq!(third.live.as_deref(), Some(third.release.as_str()));
         assert_eq!(third.removed, vec![first.release]);
-        assert_eq!(bench.releases(), vec![second.release, third.release]);
+        assert_eq!(bench.releases(), vec![second.release, third.release.clone()]);
+        // A start that fails after it forked the transaction: kit asks the host too.
+        fs::write(bench.dir.join("drop-start"), "1").unwrap();
+        let fourth = bench.deploy(&target, "4");
+        assert!(fourth.settled && fourth.failure.is_none() && fourth.error.is_none());
+        assert_eq!(bench.live(), (format!("releases/{}", fourth.release), "4".into()));
+        assert_eq!(bench.releases(), vec![third.release, fourth.release]);
         assert!(!bench.dir.join("host/current.next").exists() && !bench.locked());
         fs::remove_dir_all(&bench.dir).unwrap();
     }
