@@ -69,13 +69,25 @@ switch) # NAME: points current at the release in one rename.
     echo "switched $previous"
     ;;
 after) # SECONDS COMMAND: runs COMMAND in the live release; `timeout`, where the host has it,
-    # stops it after SECONDS with 124.
+    # stops it after SECONDS, and the call then exits 124.
     cd "$base/current"
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "$1" sh -c "$2" >&2
-    else
-        sh -c "$2" >&2
+    if ! command -v timeout >/dev/null 2>&1; then
+        exec sh -c "$2" >&2
     fi
+    start=$(date +%s)
+    code=0
+    if timeout --version >/dev/null 2>&1; then
+        # GNU's: SIGTERM to the command's process group, SIGKILL 3 seconds later.
+        timeout -k 3 "$1" sh -c "$2" >&2 || code=$?
+    else
+        # BusyBox's: SIGTERM to `sh -c` alone, which leaves its 143 rather than 124.
+        timeout "$1" sh -c "$2" >&2 || code=$?
+    fi
+    case $code in 124 | 137 | 143)
+        if [ $(($(date +%s) - start)) -ge "$1" ]; then exit 124; fi
+        ;;
+    esac
+    exit "$code"
     ;;
 lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time changes the host,
     # and removes the .partial directories that an interrupted upload or removal left.
@@ -89,8 +101,13 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
         fi
         exit 1
     fi
-    printf '%s\n' "$1" >"$base/deploy.lock/owner"
-    rm -rf -- "$base"/releases/*.partial
+    if ! printf '%s\n' "$1" >"$base/deploy.lock/owner"; then
+        rm -rf -- "$base/deploy.lock"
+        exit 1
+    fi
+    # A leftover that cannot go, such as files the app wrote as another user, must not stop
+    # every deploy and rollback: `list` skips it.
+    rm -rf -- "$base"/releases/*.partial || echo "kit: a releases/*.partial stays; remove it on the host" >&2
     ;;
 unlock) # [OWNER]: removes the lock when OWNER holds it, or whoever holds it without OWNER.
     if [ $# -gt 0 ] && [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$1" ]; then

@@ -1488,7 +1488,7 @@ host = "web"                    # an alias from ~/.ssh/config, or USER@HOST
 path = "/srv/app"               # holds releases/, shared/, current and deploy.lock
 paths = ["server", "package.json"]  # the paths of the commit to publish; all of it by default
 build = "pnpm build"            # run locally in the project root before the upload
-publish = "dist"                # or: this directory's files make the release, instead of paths
+# publish = "dist"              # instead of paths: this directory's files make the release
 shared = [".env", "data"]       # links in each release to the same paths in shared/
 keep = 5                        # releases kept, the default
 after = "systemctl reload app"  # run on the host in current after a switch
@@ -1504,42 +1504,47 @@ https://app.example/health: answered 200 OK
 removed 1 old releases, kept 5
 ```
 
-1. `build`, when set, runs with `sh -c` in the project root, its output in the log. The build
-   reads the working tree, so changes that are not committed, untracked files among them, stop
-   the deploy before it, and a build that fails stops it with the build's last line. kit runs
-   it to the end: `--timeout` does not bound it.
-2. kit takes the host's lock: it makes the directory `deploy.lock` and writes into it which
+1. kit takes the host's lock: it makes the directory `deploy.lock` and writes into it which
    machine, pid and time hold it. A lock that exists stops the deploy, or a rollback, with that
    line, and only `deploy list` runs past it. Under the lock kit removes the
-   `releases/*.partial` directories that an interrupted upload or a failed removal left. kit
-   lets the lock go when the deploy ends, also after a failure; an interrupted kit leaves it,
-   and `deploy unlock` removes it once nothing deploys any more.
+   `releases/*.partial` directories that an interrupted upload or a failed removal left; one
+   it cannot remove stays, with a warning in the log, and the deploy goes on. kit lets the lock
+   go when the deploy ends, also after a failure, and when taking it fails partway, ssh
+   dropping among the causes; an interrupted kit leaves it, and `deploy unlock` removes it once
+   nothing deploys any more. With `build` set, changes that are not committed, untracked files
+   among them, stop the deploy before the lock.
+2. `build`, when set, runs under the lock, so a second deploy cannot rewrite the files this one
+   packs, with `sh -c` in the project root, its output in the log. A build that fails stops the
+   deploy with the build's last line. kit runs it to the end: `--timeout` does not bound it.
 3. `git archive --format=tar.gz HEAD -- PATHS` goes to the host over ssh; uncommitted changes
    stay out, and kit says so. With `publish`, the files of that directory of the working tree
    go instead, under their paths in it, through `git archive --add-file`: a link goes as the
    file it points to, a link to a directory stops the deploy, and a `publish` that is not a
-   directory after the build exits 2. On the host the archive unpacks into
+   directory after the build exits 2. Each file is an argument of git, so a `publish` of more
+   than about 10,000 files can exceed the system's limit on arguments. On the host the archive unpacks into
    `releases/NAME.partial`, which is renamed to `releases/NAME`, where NAME is the UTC time and
    the short SHA, so names sort by the time of the deploy, and the live release is recorded in
    `releases/NAME.previous`. Before the rename each path in `shared` becomes a link to
    `BASE/shared/PATH`, replacing what the archive has there; a shared path missing on the host,
    or one below a link in the release, stops the deploy, so create `shared/.env` and the like
    on the host first. A name that exists, or an archive that fails, stops the deploy with the
-   live release untouched, and the error quotes the host's side first. A path in `paths` that
-   HEAD lacks exits 2 before kit reaches the host; kit leaves globs and pathspec magic
-   (`:!docs`) to git. `paths` and `publish` together exit 2, and so does a `publish` or
+   live release untouched, and the error quotes the host's side first; a release the host
+   unpacked from an archive that failed partway is removed. A path in `paths` that HEAD lacks
+   exits 2 before kit reaches the host; kit leaves globs and pathspec magic (`:!docs`) to git. `paths` and `publish` together exit 2, and so does a `publish` or
    `shared` path that is absolute or holds `.` or `..`.
 4. The switch makes `current.next`, a relative link to the release, and renames it over
    `current` (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A
    `current` that is a directory rather than a link stops it. A failed switch removes the
    release it was given, so a rollback cannot pick a release that was never live.
 5. kit prints the switch, then runs `after`, when set, with `sh -c` in `current` as a call of
-   its own. On a host with `timeout` (GNU coreutils, BusyBox) `timeout SECONDS` stops it after
-   `--timeout` seconds with SIGTERM and exit 124, which kit reports as `after did not finish in
-   Ns and was stopped`. kit waits 5 seconds longer for the call; past that it stops waiting,
-   though on a host without `timeout` the command may still run, and counts it as a failure.
-   Then the health URL must answer with
-   a 2xx status, asked every half second through the proxy until `--timeout`.
+   its own. On a host with `timeout`, it gets SIGTERM after `--timeout` seconds, which kit
+   reports as `after did not finish in Ns and was stopped`. GNU coreutils' `timeout` signals
+   the whole command, its children among them, and sends SIGKILL 3 seconds later; BusyBox's
+   signals only `sh -c`, so the children of a compound `after` (`a && b`), or a command that
+   ignores SIGTERM, can keep running. kit waits 5 seconds longer for the call; past that it
+   stops waiting and counts it as a failure, though the command may still run on the host, as
+   on a host without `timeout`. Then the health URL must answer with a 2xx status, asked every
+   half second through the proxy until `--timeout`.
 6. A failed `after` or health check switches `current` back to the release that was live,
    runs `after` again for it, removes the failed release and exits 1. On a first deploy there
    is nothing to go back to: the failed release stays live, and kit exits 1.

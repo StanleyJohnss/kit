@@ -221,11 +221,28 @@ fn deploy(
             return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
         }
     }
+    // The build reads the working tree, so the release would hold changes HEAD lacks.
+    if !target.build.is_empty() && !git(root, &["status", "--porcelain"])?.is_empty() {
+        bail!("uncommitted changes would go into the build: commit them first");
+    }
+    // The lock comes before the build, so a second deploy cannot rewrite what this one packs.
+    let (mut outcome, unlocking) = remote.locked(|| build_and_ship(remote, root, timeout, say))?;
+    if let Some(error) = unlocking {
+        let errors = outcome.error.take().into_iter().chain([error]);
+        outcome.error = Some(errors.collect::<Vec<_>>().join("; "));
+    }
+    Ok(outcome)
+}
+
+/// Runs the build, packs the release and ships it; the caller holds the host's lock.
+fn build_and_ship(
+    remote: &Remote,
+    root: &Path,
+    timeout: Duration,
+    say: &dyn Fn(String),
+) -> Result<Outcome> {
+    let target = remote.target;
     if !target.build.is_empty() {
-        // The build reads the working tree, so the release would hold changes HEAD lacks.
-        if !git(root, &["status", "--porcelain"])?.is_empty() {
-            bail!("uncommitted changes would go into the build: commit them first");
-        }
         let start = Instant::now();
         let (stdout, stderr) = match remote.log_file("build", &[])? {
             Some(file) => (Stdio::from(file.try_clone()?), Stdio::from(file)),
@@ -287,13 +304,7 @@ fn deploy(
         }
     }
     let release = format!("{}-{}", utc_stamp(), git(root, &["rev-parse", "--short", "HEAD"])?);
-    let (mut outcome, unlocking) =
-        remote.locked(|| ship(remote, &mut archive, &release, timeout, say))?;
-    if let Some(error) = unlocking {
-        let errors = outcome.error.take().into_iter().chain([error]);
-        outcome.error = Some(errors.collect::<Vec<_>>().join("; "));
-    }
-    Ok(outcome)
+    ship(remote, &mut archive, &release, timeout, say)
 }
 
 /// The files below `dir` with their parents relative to it. A link is a file to it: git
@@ -333,7 +344,13 @@ fn ship(
     // The host's error first: when the host stops reading, git archive dies of SIGPIPE.
     remote.check("unpack", code)?;
     if !archived.success() {
-        bail!("git archive failed");
+        // The host may have unpacked the part git wrote before it failed.
+        match remote.remove(&[&release]) {
+            Ok(()) => bail!("git archive failed"),
+            Err(removing) => {
+                bail!("git archive failed; {release} stays in releases/: {removing:#}")
+            }
+        }
     }
     say(format!(
         "{}:{}/releases/{release}: {} in {:.1}s",
@@ -557,7 +574,14 @@ impl Remote<'_> {
     fn locked<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<(T, Option<String>)> {
         let owner = owner();
         let (code, _, _) = self.call("lock", &[&owner], None)?;
-        self.check("lock", code)?;
+        if let Err(error) = self.check("lock", code) {
+            // ssh can fail after the host made the lock, so kit lets go of what may be its
+            // own; the host's side cleans up after its own failures.
+            if matches!(code, None | Some(255)) {
+                let _ = self.unlock(Some(&owner));
+            }
+            return Err(error);
+        }
         let result = work();
         let unlocking = self.unlock(Some(&owner)).err().map(|error| format!("{error:#}"));
         match (result, unlocking) {
@@ -993,9 +1017,16 @@ mod tests {
         fs::create_dir_all(host.join("releases/old.partial")).unwrap();
         assert!(bench.try_deploy(&target, "1").is_err());
         assert!(host.join("releases/old.partial").exists());
+        assert!(!bench.dir.join("repo/dist").exists());
         Remote { ssh: &bench.ssh, target: &target, log: None }.unlock(None).unwrap();
-        let outcome = bench.deploy(&target, "2");
-        let release = host.join("releases").join(&outcome.release);
+        // A leftover kit cannot remove stays and stops nothing.
+        let stuck = host.join("releases/stuck.partial/ro");
+        fs::create_dir_all(&stuck).unwrap();
+        fs::write(stuck.join("file"), "").unwrap();
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = bench.try_deploy(&target, "2");
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+        let release = host.join("releases").join(&outcome.unwrap().release);
         assert_eq!(fs::read_to_string(release.join("sub/version")).unwrap(), "2");
         assert_eq!(fs::read_to_string(release.join("data/kept")).unwrap(), "kept");
         assert!(!host.join("releases/old.partial").exists());
