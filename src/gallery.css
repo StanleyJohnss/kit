@@ -8,6 +8,8 @@
   --ink-3: rgb(238 240 242 / .48); --line: rgb(238 240 242 / .12); --dark: #07080a;
   --pick: #7aa7ff; color-scheme: dark;
 }
+/* A page scrollbar that came and went would change the frames' width, and so their height. */
+:root { overflow-y: scroll; }
 * { box-sizing: border-box; }
 body {
   margin: 0; background: var(--paper); color: var(--ink);
@@ -52,6 +54,7 @@ h1 { font-size: clamp(26px, 4vw, 38px); font-weight: 600; line-height: 1.1; marg
 .shot img { display: block; max-width: 100%; height: auto; }
 .pixel { image-rendering: pixelated; }
 iframe { display: block; width: 100%; height: 320px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.hold { position: absolute; top: 0; width: 1px; visibility: hidden; overflow-anchor: none; }
 .bar {
   position: sticky; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); margin-top: 32px;
   display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;

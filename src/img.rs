@@ -1007,7 +1007,7 @@ fn on_white(image: &DynamicImage) -> RgbImage {
 /// symlinked one it stays, because the kernel follows the link first and lands somewhere else
 /// than the name says; after a name that does not exist it is refused, so that creating the
 /// result's directory creates no other.
-fn shown(path: &Path) -> Result<PathBuf> {
+pub fn shown(path: &Path) -> Result<PathBuf> {
     let mut shown = PathBuf::new();
     for part in std::env::current_dir()?.join(path).components() {
         if part == Component::ParentDir {

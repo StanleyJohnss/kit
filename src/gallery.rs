@@ -63,17 +63,22 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let title = args.title.clone().unwrap_or_else(|| default_title(&args.files));
     let stem = Some(words(&title)).filter(|stem| !stem.is_empty());
     let name = format!("{}.html", stem.as_deref().unwrap_or("gallery"));
-    // An .html name is the page; any other, or one that ends in a slash, names a directory for
-    // it, as in `kit img`.
+    // An .html name is the page; any other, or one that ends in `/` or `/.`, names a directory
+    // for it, as in `kit img`.
     let path = match &args.out {
         Some(out) => {
-            let directory = out.as_os_str().as_encoded_bytes().ends_with(b"/");
-            let out = absolute(&std::env::current_dir()?.join(out));
+            let raw = out.as_os_str().as_encoded_bytes();
+            let directory = raw.ends_with(b"/") || raw.ends_with(b"/.");
+            let out = img::shown(out)?;
             if !directory && matches!(kind(&out), Some(Kind::Html)) && !out.is_dir() {
                 out
             } else if out.exists() && !out.is_dir() {
-                let out = out.display();
-                return Err(usage(format!("--out {out}: neither a directory nor an .html file")));
+                let what = if directory {
+                    "not a directory"
+                } else {
+                    "neither a directory nor an .html file"
+                };
+                return Err(usage(format!("--out {}: {what}", out.display())));
             } else {
                 out.join(name)
             }
@@ -83,15 +88,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if files.iter().any(|file| img::same_file(file, &path)) {
         return Err(usage(format!("{}: the page would replace an option", path.display())));
     }
+    // The page keeps its choice under a key of its options' names and contents, so a page of
+    // other options with the same title starts afresh. FNV-1a stays the same across Rust
+    // releases.
+    let mut key = 0xcbf2_9ce4_8422_2325_u64;
     let mut cards = String::new();
     for (index, (file, name)) in files.iter().zip(names(&files)).enumerate() {
-        cards.push_str(&card(&label(index), &name, &body(file)?));
+        let bytes =
+            std::fs::read(file).map_err(|error| usage(format!("{}: {error}", file.display())))?;
+        for byte in name.bytes().chain(bytes.iter().copied()) {
+            key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        cards.push_str(&card(&label(index), &name, &body(file, &bytes)?));
     }
-    // The page keeps its choice under a key of its options, so a page of other options with
-    // the same title starts afresh. FNV-1a stays the same across Rust releases.
-    let key = cards.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
     let page = format!(
         "<!doctype html>\n<html lang=\"ru\" data-key=\"{key:016x}\">\n<meta charset=\"utf-8\">\n\
          {GENERATOR}\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -119,10 +128,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 /// The files to show, in order: a folder gives its images and HTML files by name, counting
 /// numbers (`v2` before `v10`), and leaves out kit's own pages.
 fn options(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let cwd = std::env::current_dir()?;
     let mut files = Vec::new();
     for input in inputs {
-        let input = absolute(&cwd.join(input));
+        let input = img::shown(input)?;
         if input.is_dir() {
             let entries = std::fs::read_dir(&input)
                 .map_err(|error| usage(format!("{}: {error}", input.display())))?;
@@ -241,14 +249,12 @@ fn names(files: &[PathBuf]) -> Vec<String> {
     if unique(&short) { short } else { paths(true) }
 }
 
-fn body(path: &Path) -> Result<Body> {
-    let read =
-        || std::fs::read(path).map_err(|error| usage(format!("{}: {error}", path.display())));
+fn body(path: &Path, bytes: &[u8]) -> Result<Body> {
     match kind(path) {
         Some(Kind::Html) => {
             // A fragment without a doctype renders in quirks mode, where the page fills its
             // frame and the frame cannot shrink to it.
-            let html = String::from_utf8_lossy(&read()?).into_owned();
+            let html = String::from_utf8_lossy(bytes).into_owned();
             let doctype = html
                 .trim_start()
                 .get(..9)
@@ -257,7 +263,7 @@ fn body(path: &Path) -> Result<Body> {
         }
         Some(Kind::Svg) => {
             let size = img::svg_size(path)?;
-            let text = String::from_utf8_lossy(&read()?).into_owned();
+            let text = String::from_utf8_lossy(bytes).into_owned();
             let [light, dark] = ["#14161a", "#f3f4f6"].map(|ink| svg_uri(&inked(&text, ink, size)));
             if size.0.max(size.1).round() <= f64::from(ICON) {
                 Ok(Body::Icon { light, dark: Some(dark) })
@@ -272,7 +278,7 @@ fn body(path: &Path) -> Result<Body> {
                 Format::Webp => "image/webp",
                 Format::Png => "image/png",
             };
-            let data = base64::engine::general_purpose::STANDARD.encode(read()?);
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
             let uri = format!("data:{mime};base64,{data}");
             if width.max(height) <= ICON {
                 Ok(Body::Icon { light: uri, dark: None })
