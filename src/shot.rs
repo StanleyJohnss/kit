@@ -129,7 +129,7 @@ impl<'de> Deserialize<'de> for Scheme {
 }
 
 /// A list in kit.toml that cannot be empty: an empty width or scheme asks for no screenshots.
-fn non_empty<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+pub(crate) fn non_empty<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
