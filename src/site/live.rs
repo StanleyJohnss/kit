@@ -4,12 +4,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::ToSocketAddrs;
-use std::time::Duration;
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use reqwest::redirect::Policy;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use url::Url;
 
 use super::{Report, SITEMAPS, joined, locs, moved};
@@ -17,8 +24,18 @@ use super::{Report, SITEMAPS, joined, locs, moved};
 /// Redirects from http:// or the www twin to the site; a longer chain is a problem.
 const MOST_HOPS: usize = 2;
 
+/// A certificate that expires within this many days is a warning: automatic renewal starts
+/// with 30 days left, so it has been failing for two weeks by then.
+const EXPIRING_DAYS: u64 = 14;
+
+/// Pages fetched at once.
+const PARALLEL: usize = 8;
+
 /// Each redirect's status and the URL that gave it.
 type Hops = Vec<(u16, Url)>;
+
+/// What each Open Graph image URL gave, fetched once however many pages name it.
+type Images = Mutex<HashMap<Url, Arc<OnceLock<Option<String>>>>>;
 
 /// The client, which follows no redirects so each hop is seen, and the site.
 struct Live {
@@ -26,17 +43,46 @@ struct Live {
     site: Url,
 }
 
-/// The reports, in order: http:// and the www twin, robots.txt, the sitemaps, the pages.
+/// The reports, in order: http:// and the www twin, robots.txt, the sitemaps, the pages. A
+/// certificate that expires soon is a warning on the first report of an https:// URL on its
+/// host.
 pub fn check(
     site: &Url,
     listed: &[String],
     indexable: bool,
     timeout: Duration,
 ) -> Result<Vec<Report>> {
-    // reqwest checks each certificate: one that is expired or for another host fails the
-    // request.
-    let client = super::http(timeout).redirect(Policy::none()).build()?;
+    let builder = super::http(timeout).redirect(Policy::none());
+    // The platform's verifier, as reqwest's own: a certificate that is expired or for another
+    // host fails the request.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certificates = Arc::new(Certificates {
+        platform: rustls_platform_verifier::Verifier::new(provider.clone())?,
+        expiry: Mutex::default(),
+    });
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(certificates.clone())
+        .with_no_client_auth();
+    let client = builder.tls_backend_preconfigured(tls).build()?;
     let live = Live { client, site: site.clone() };
+    let mut reports = reports(&live, site, listed, indexable)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let expiry = certificates.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (host, (expires, date)) in expiry.iter() {
+        let days = expires.saturating_sub(now) / 86_400;
+        let on_host = format!("https://{host}/");
+        let report = reports.iter_mut().find(|report| report.url.starts_with(&on_host));
+        if let Some(report) = report.filter(|_| days < EXPIRING_DAYS) {
+            let warning = format!("certificate for {host} expires on {date}, in {days} days");
+            report.warnings.push(warning);
+        }
+    }
+    Ok(reports)
+}
+
+fn reports(live: &Live, site: &Url, listed: &[String], indexable: bool) -> Result<Vec<Report>> {
     let mut reports: Vec<Report> = live.entries().iter().map(|from| live.entry(from)).collect();
     let (robots, named) = live.robots(indexable);
     // Nothing else answers when robots.txt did not load.
@@ -77,14 +123,35 @@ pub fn check(
         urls.push(site.clone());
     }
     let mut seen = HashSet::new();
-    let mut images = HashMap::new();
-    for url in urls.into_iter().filter(|url| seen.insert(url.clone())) {
-        reports.push(live.page(&url, indexable, &mut images));
-    }
+    urls.retain(|url| seen.insert(url.clone()));
+    reports.extend(live.pages(&urls, indexable));
     Ok(reports)
 }
 
 impl Live {
+    /// The pages' reports, in order, PARALLEL pages at a time.
+    fn pages(&self, urls: &[Url], indexable: bool) -> Vec<Report> {
+        let (images, next) = (Images::default(), AtomicUsize::new(0));
+        let mut done: Vec<(usize, Report)> = thread::scope(|scope| {
+            let worker = || {
+                let mut done = Vec::new();
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(url) = urls.get(at) else { return done };
+                    done.push((at, self.page(url, indexable, &images)));
+                }
+            };
+            let workers: Vec<_> =
+                (0..PARALLEL.min(urls.len())).map(|_| scope.spawn(worker)).collect();
+            let joined = workers.into_iter().map(|worker| worker.join());
+            joined
+                .flat_map(|done| done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect()
+        });
+        done.sort_by_key(|(at, _)| *at);
+        done.into_iter().map(|(_, report)| report).collect()
+    }
+
     fn get(&self, url: &Url) -> Result<Response, String> {
         let response = self.client.get(url.clone()).send();
         response.map_err(|error| format!("did not load: {:#}", anyhow::Error::from(error)))
@@ -279,12 +346,7 @@ impl Live {
 
     /// A page as crawlers see it: 200 without a redirect, noindex as the site wants it, and
     /// an Open Graph image that loads. `images` holds what each image URL gave.
-    fn page(
-        &self,
-        url: &Url,
-        indexable: bool,
-        images: &mut HashMap<Url, Option<String>>,
-    ) -> Report {
+    fn page(&self, url: &Url, indexable: bool, images: &Images) -> Report {
         let mut report = Report::new(url.as_str());
         let response = match self.get(url) {
             Ok(response) => response,
@@ -330,7 +392,12 @@ impl Live {
             report.problems.push(format!("og:image {src}: not an absolute URL"));
             return report;
         };
-        if let Some(problem) = images.entry(image).or_insert_with_key(|image| self.image(image)) {
+        let once = {
+            let mut images = images.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            images.entry(image.clone()).or_default().clone()
+        };
+        // Another page may be fetching the same image; get_or_init waits for it.
+        if let Some(problem) = once.get_or_init(|| self.image(&image)) {
             report.problems.push(format!("og:image {src}: {problem}"));
         }
         report
@@ -351,6 +418,105 @@ impl Live {
             kind => Some(format!("{kind}, not an image")),
         }
     }
+}
+
+/// The platform's certificate check, which also notes when each host's certificate expires:
+/// reqwest gives no certificate of a request through the proxy tunnel.
+#[derive(Debug)]
+struct Certificates {
+    platform: rustls_platform_verifier::Verifier,
+    /// Each host, the Unix time its certificate expires and that day as YYYY-MM-DD.
+    expiry: Mutex<HashMap<String, (u64, String)>>,
+}
+
+impl ServerCertVerifier for Certificates {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verified = self.platform.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        if let Some(expires) = not_after(end_entity) {
+            let mut expiry = self.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            expiry.insert(server_name.to_str().into_owned(), expires);
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.platform.supported_verify_schemes()
+    }
+}
+
+/// When a DER certificate expires: the Unix time of its notAfter and that day as YYYY-MM-DD.
+fn not_after(certificate: &[u8]) -> Option<(u64, String)> {
+    let (_, certificate, _) = element(certificate)?;
+    let (_, mut fields, _) = element(certificate)?;
+    // An explicit version, then the serial number, the signature algorithm and the issuer.
+    if fields.first() == Some(&0xa0) {
+        fields = element(fields)?.2;
+    }
+    for _ in 0..3 {
+        fields = element(fields)?.2;
+    }
+    let (_, validity, _) = element(fields)?;
+    let (_, _, after) = element(validity)?;
+    let (tag, time, _) = element(after)?;
+    let time = std::str::from_utf8(time).ok()?;
+    // UTCTime has two digits of the year, 1950 to 2049; GeneralizedTime has four.
+    let time = match tag {
+        0x17 if time < "50" => format!("20{time}"),
+        0x17 => format!("19{time}"),
+        0x18 => time.to_owned(),
+        _ => return None,
+    };
+    let part = |range: Range<usize>| time.get(range);
+    let date = format!("{}-{}-{}", part(0..4)?, part(4..6)?, part(6..8)?);
+    let clock = format!("{}:{}:{}", part(8..10)?, part(10..12)?, part(12..14)?);
+    Some((crate::sessions::seconds(&format!("{date}T{clock}"))?, date))
+}
+
+/// The DER element at the start of `der`: its tag, its contents and what follows it.
+fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = der.split_first()?;
+    let (&length, rest) = rest.split_first()?;
+    let (length, rest) = match length {
+        0..=0x7f => (usize::from(length), rest),
+        0x81..=0x84 => {
+            let (bytes, rest) = rest.split_at_checked(usize::from(length - 0x80))?;
+            (bytes.iter().fold(0, |sum, &byte| sum << 8 | usize::from(byte)), rest)
+        }
+        _ => return None,
+    };
+    let (contents, rest) = rest.split_at_checked(length)?;
+    Some((tag, contents, rest))
 }
 
 /// The `content` of the first `<meta>` whose attribute `key` is `value` in any case, with its
