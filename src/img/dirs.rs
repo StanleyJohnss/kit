@@ -81,10 +81,15 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     }
 
     // Pairs by relative path. A volume that ignores case or Unicode normalization, as the Mac's
-    // do, also opens a file of A by its name in B: there Home.png and home.png are a pair.
+    // do, also opens a file of A by its name in B: there Home.png and home.png are a pair. A
+    // name that leads through a linked folder of B is no pair, as the walk skips those folders.
     let mut paired: Vec<_> = files_a.intersection(&files_b).map(|rel| (rel, rel)).collect();
     let mut rest_b: Vec<_> = files_b.difference(&files_a).collect();
     for rel in files_a.difference(&files_b) {
+        let mut folders = rel.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty());
+        if folders.any(|folder| dir_b.join(folder).is_symlink()) {
+            continue;
+        }
         let Some(file) = identity(&dir_b.join(rel)) else { continue };
         if let Some(at) = rest_b.iter().position(|other| identity(&dir_b.join(other)) == Some(file))
         {
