@@ -131,11 +131,13 @@ pub struct Browser {
     profile: PathBuf,
 }
 
-/// Starts Chromium, runs `work` with it and closes it. Ctrl-C, SIGTERM and SIGHUP close
-/// Chromium too, also during the launch, and kit then exits with 128 + the signal.
+/// Starts Chromium with `switches` on top of Playwright's, runs `work` with it and closes it.
+/// Ctrl-C, SIGTERM and SIGHUP close Chromium too, also during the launch, and kit then exits
+/// with 128 + the signal.
 pub fn run<T>(
     executable: &Path,
     timeout: Duration,
+    switches: &[&str],
     work: impl AsyncFnOnce(&Browser) -> T,
 ) -> Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -144,7 +146,7 @@ pub fn run<T>(
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let profile = private_temp()?.join(format!("chromium-{}-{stamp}", std::process::id()));
         // An interrupted launch is dropped with this statement, which kills its Chromium.
-        let launch = Browser::launch(executable, &profile, timeout);
+        let launch = Browser::launch(executable, &profile, timeout, switches);
         let launched = match select(pin!(launch), pin!(signals.next())).await {
             Either::Left((browser, _)) => Ok(browser),
             Either::Right((code, _)) => Err(code),
@@ -176,9 +178,14 @@ fn interrupted(code: i32) -> ! {
 }
 
 impl Browser {
-    /// Starts Chromium with the profile directory `profile`, through the proxy from the
-    /// environment.
-    async fn launch(executable: &Path, profile: &Path, timeout: Duration) -> Result<Browser> {
+    /// Starts Chromium with the profile directory `profile` and the extra `switches`, through
+    /// the proxy from the environment.
+    async fn launch(
+        executable: &Path,
+        profile: &Path,
+        timeout: Duration,
+        switches: &[&str],
+    ) -> Result<Browser> {
         let profile = profile.to_path_buf();
         let mut values: Vec<(&str, String)> =
             VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
@@ -199,7 +206,7 @@ impl Browser {
             // chromiumoxide drops a command that has waited this long; it stays above the
             // command's own --timeout, which reports the failure.
             .request_timeout(timeout.max(Duration::from_secs(30)) + Duration::from_secs(5))
-            .args(FLAGS.iter().copied())
+            .args(FLAGS.iter().chain(switches).copied())
             .args(values.iter().map(|(key, value)| (*key, value.as_str())))
             .build()
             .map_err(|error| anyhow!(error))?;
