@@ -1,6 +1,7 @@
-//! `kit sessions`: searches the transcripts of Claude Code and Codex. It only reads them.
+//! `kit sessions`: searches and counts the transcripts of Claude Code and Codex. It only reads
+//! them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,12 +14,27 @@ use serde_json::json;
 use crate::Ctx;
 use crate::output::{print_json, usage};
 use crate::project::{absolute, home};
-use crate::transcripts::{self, Role};
+use crate::shell;
+use crate::transcripts::{self, Item, Role};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Print the transcript entries that hold a text, newest first.
     Grep(GrepArgs),
+    /// Count shell commands by program and subcommand, with their errors and output size.
+    Cmds(CountArgs),
+    /// Count the scratch scripts agents wrote, by name without digits, and the commands that ran them.
+    Scripts(CountArgs),
+}
+
+#[derive(clap::Args)]
+pub struct CountArgs {
+    /// Only the last N days (14d) or hours (12h), or since a UTC date (2026-10-20).
+    #[arg(long, value_name = "WHEN", value_parser = since)]
+    since: Option<u64>,
+    /// How many rows to print.
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..))]
+    limit: u64,
 }
 
 #[derive(clap::Args)]
@@ -66,19 +82,292 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
     };
     match command {
         Command::Grep(args) => grep(ctx, args, project),
+        Command::Cmds(args) => cmds(ctx, args, project),
+        Command::Scripts(args) => scripts(ctx, args, project),
     }
+}
+
+/// Whether an item belongs to the project and is not older than `--since`.
+fn wanted(item: &Item, project: Option<&String>, since: Option<u64>) -> bool {
+    project.is_none_or(|name| *name == item.project)
+        && since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since))
+}
+
+fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
+    transcripts::sources(since.map(|secs| UNIX_EPOCH + Duration::from_secs(secs)))
+}
+
+/// A shell call's commands, or a call's output.
+enum Piece {
+    Call { key: String, programs: Vec<(String, Option<String>)> },
+    Result { key: String, error: bool, bytes: usize },
+}
+
+#[derive(Default, Serialize)]
+struct Stats {
+    command: String,
+    count: u64,
+    errors: u64,
+    /// Output bytes of all the calls.
+    bytes: u64,
+}
+
+/// A call's error and output size count for every command of the call. A program is split by
+/// subcommand when at least two in three of its commands have one.
+fn cmds(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
+    let sources = sources(args.since)?;
+    let pieces = transcripts::scan(&sources, None, |_, item| {
+        if !wanted(&item, project.as_ref(), args.since) {
+            return None;
+        }
+        match item.role {
+            Role::Command if item.shell => {
+                let commands = shell::split(&item.text);
+                let programs = commands.iter().filter_map(|command| shell::program(&command.words));
+                Some(Piece::Call { key: item.key, programs: programs.collect() })
+            }
+            Role::Output => {
+                Some(Piece::Result { key: item.key, error: item.error, bytes: item.text.len() })
+            }
+            _ => None,
+        }
+    });
+    let (mut calls, mut results) = (HashMap::new(), HashMap::new());
+    for piece in pieces {
+        match piece {
+            Piece::Call { key, programs } => {
+                calls.insert(key, programs);
+            }
+            Piece::Result { key, error, bytes } => {
+                results.insert(key, (error, bytes));
+            }
+        }
+    }
+    let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
+    for (key, commands) in &calls {
+        let (error, bytes) = results.get(key).copied().unwrap_or_default();
+        for (program, sub) in commands {
+            let share = programs.entry(program).or_default();
+            share.0 += 1;
+            share.1 += u64::from(sub.is_some());
+            let entry = stats.entry((program, sub.as_deref())).or_default();
+            entry.count += 1;
+            entry.errors += u64::from(error);
+            entry.bytes += bytes as u64;
+        }
+    }
+    let mut rows: HashMap<String, Stats> = HashMap::new();
+    for ((program, sub), found) in stats {
+        let (count, with_sub) = programs[program];
+        let command = match sub {
+            Some(sub) if with_sub * 3 >= count * 2 => format!("{program} {sub}"),
+            _ => program.to_owned(),
+        };
+        let row = rows.entry(command.clone()).or_default();
+        row.command = command;
+        row.count += found.count;
+        row.errors += found.errors;
+        row.bytes += found.bytes;
+    }
+    let mut rows = rows.into_values().collect::<Vec<_>>();
+    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.command.cmp(&b.command)));
+    let total = rows.iter().map(|row| row.count).sum::<u64>();
+    let (rows, rest) = limit(rows, args.limit);
+    if ctx.json {
+        return print_json(
+            &json!({ "commands": rows, "calls": calls.len(), "total": total, "rest": rest }),
+        );
+    }
+    if rows.is_empty() {
+        println!("no shell commands in {} files", sources.len());
+        return Ok(());
+    }
+    println!("{:>8} {:>7} {:>10}  command", "count", "errors", "avg bytes");
+    for row in &rows {
+        let errors = row.errors as f64 * 100.0 / row.count as f64;
+        println!("{:>8} {errors:>6.1}% {:>10}  {}", row.count, row.bytes / row.count, row.command);
+    }
+    let more = if rest > 0 { format!("; {rest} more rows, raise --limit") } else { String::new() };
+    println!("{total} commands in {} calls, {} files{more}", calls.len(), sources.len());
+    Ok(())
+}
+
+/// The first `limit` rows and the count of the rest.
+fn limit<T>(mut rows: Vec<T>, limit: u64) -> (Vec<T>, usize) {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let rest = rows.len().saturating_sub(limit);
+    rows.truncate(limit);
+    (rows, rest)
+}
+
+/// A command that wrote scratch scripts, or a shell command that may run them.
+struct Scratch {
+    /// The agent: a subagent's file, else the session.
+    scope: String,
+    key: String,
+    time: String,
+    writes: Vec<String>,
+    text: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+struct Group {
+    name: String,
+    files: u64,
+    runs: u64,
+    /// The newest file of the group.
+    example: String,
+    #[serde(skip)]
+    time: String,
+}
+
+const SCRIPTS: [&str; 11] =
+    [".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".sh", ".bash", ".zsh", ".rb", ".pl"];
+
+/// Scripts written with Write, a heredoc (`cat > F <<EOF`, `tee F <<EOF`) or apply_patch's
+/// `*** Add File:` into a scratch folder. A file counts once per agent; its runs are the
+/// agent's shell commands that name its file name, the one that wrote it only when it names it
+/// twice.
+fn scripts(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
+    let sources = sources(args.since)?;
+    let found = transcripts::scan(&sources, None, |source, item| {
+        if item.role != Role::Command || !wanted(&item, project.as_ref(), args.since) {
+            return None;
+        }
+        let mut writes = Vec::new();
+        if item.tool.as_deref() == Some("Write") {
+            writes.extend(item.path.clone());
+        }
+        let heredocs = if item.shell { shell::split(&item.text) } else { Vec::new() };
+        for command in heredocs.into_iter().filter(|command| command.heredoc) {
+            let tee = command.words.iter().skip_while(|word| *word != "tee").skip(1);
+            let tee = tee.filter(|word| !word.starts_with('-')).cloned().collect::<Vec<_>>();
+            writes.extend(command.targets.into_iter().chain(tee));
+        }
+        if item.shell || item.tool.as_deref() == Some("apply_patch") {
+            let added = item.text.lines().filter_map(|line| line.strip_prefix("*** Add File: "));
+            writes.extend(added.map(|path| path.trim().to_owned()));
+        }
+        writes.retain(|path| scratch(path) && SCRIPTS.iter().any(|ext| path.ends_with(ext)));
+        let runs = item.shell && SCRIPTS.iter().any(|ext| item.text.contains(ext));
+        // Claude's subagents share their session's id and have a file each.
+        let subagent = source.path.parent().is_some_and(|dir| dir.ends_with("subagents"));
+        (runs || !writes.is_empty()).then(|| Scratch {
+            scope: if subagent { source.path.to_string_lossy().into() } else { item.session },
+            key: item.key,
+            time: item.time,
+            writes,
+            text: runs.then_some(item.text),
+        })
+    });
+    let found = found.into_iter().map(|scratch| (scratch.key.clone(), scratch));
+    let found = found.collect::<HashMap<_, _>>();
+    let mut commands: HashMap<&str, Vec<&Scratch>> = HashMap::new();
+    let mut files: HashMap<(&str, &str), &Scratch> = HashMap::new();
+    for scratch in found.values() {
+        if scratch.text.is_some() {
+            commands.entry(&scratch.scope).or_default().push(scratch);
+        }
+        for path in &scratch.writes {
+            let first = files.entry((&scratch.scope, path)).or_insert(scratch);
+            if scratch.time < first.time {
+                *first = scratch;
+            }
+        }
+    }
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    // The commands that ran each file name of an agent, counted once for two folders.
+    let mut runs: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
+    for ((scope, path), writer) in files {
+        let file = path.rsplit('/').next().unwrap_or(path);
+        let ran = runs.entry((scope, file)).or_default();
+        for command in commands.get(scope).into_iter().flatten() {
+            let named = mentions(command.text.as_deref().unwrap_or_default(), file);
+            if named > usize::from(command.key == writer.key) {
+                ran.insert(&command.key);
+            }
+        }
+        let group = groups.entry(name(file)).or_default();
+        group.files += 1;
+        if writer.time > group.time {
+            group.time.clone_from(&writer.time);
+            group.example = path.to_owned();
+        }
+    }
+    for ((_, file), ran) in runs {
+        groups.entry(name(file)).or_default().runs += ran.len() as u64;
+    }
+    let mut rows =
+        groups.into_iter().map(|(name, group)| Group { name, ..group }).collect::<Vec<_>>();
+    rows.sort_by(|a, b| {
+        (b.files, b.runs).cmp(&(a.files, a.runs)).then_with(|| a.name.cmp(&b.name))
+    });
+    let (files, runs) =
+        rows.iter().fold((0, 0), |(files, runs), row| (files + row.files, runs + row.runs));
+    let (rows, rest) = limit(rows, args.limit);
+    if ctx.json {
+        return print_json(&json!({ "scripts": rows, "files": files, "runs": runs, "rest": rest }));
+    }
+    if rows.is_empty() {
+        println!("no scratch scripts in {} files", sources.len());
+        return Ok(());
+    }
+    println!("{:>6} {:>6}  name  newest", "files", "runs");
+    for row in &rows {
+        println!("{:>6} {:>6}  {}  {}", row.files, row.runs, row.name, row.example);
+    }
+    let more = if rest > 0 { format!("; {rest} more names, raise --limit") } else { String::new() };
+    println!("{files} scripts run {runs} times, {} files{more}", sources.len());
+    Ok(())
+}
+
+/// Whether a path is in a scratch folder: `/tmp`, the Mac's temporary folders, a scratchpad,
+/// a project's or worktree's `runtime/`, or a Claude job folder.
+fn scratch(path: &str) -> bool {
+    let under = |marker: &str, parent: &dyn Fn(&str) -> bool| {
+        path.match_indices(marker).any(|(at, _)| parent(&path[..at]))
+    };
+    let temporary = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"];
+    let variables = ["$TMPDIR/", "${TMPDIR}/", "$CLAUDE_JOB_DIR/", "${CLAUDE_JOB_DIR}/"];
+    temporary.iter().chain(&variables).any(|start| path.starts_with(start))
+        || path.starts_with("runtime/")
+        || path.contains("/scratchpad/")
+        || under("/runtime/", &|before| {
+            let parent = before.rsplit_once('/').map_or("", |(parent, _)| parent);
+            parent.ends_with("/dev") || parent.ends_with("/.claude/worktrees")
+        })
+        || under("/jobs/", &|before| {
+            before.rsplit('/').next().is_some_and(|dir| dir.starts_with(".claude"))
+        })
+}
+
+/// How many times a command names a file: not as the tail of a longer name.
+fn mentions(text: &str, file: &str) -> usize {
+    let part = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+    let matches = text.match_indices(file).filter(|&(at, _)| {
+        !text[..at].ends_with(part)
+            && !text[at + file.len()..].starts_with(|c: char| c.is_alphanumeric())
+    });
+    matches.count()
+}
+
+/// A script's group: its file name without the extension and digits, `shot-390.mjs` → `shot`.
+fn name(file: &str) -> String {
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let name = stem.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
+    let name = name.trim_matches(|c: char| "-_. ".contains(c));
+    if name.is_empty() { stem.to_owned() } else { name.to_owned() }
 }
 
 fn grep(ctx: &Ctx, args: GrepArgs, project: Option<String>) -> Result<()> {
     if args.pattern.is_empty() {
         return Err(usage("the pattern is empty"));
     }
-    let since = args.since.map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
-    let sources = transcripts::sources(since)?;
+    let sources = sources(args.since)?;
     let mut matches = transcripts::scan(&sources, Some(&args.pattern), |source, item| {
         if !args.parts.is_empty() && !args.parts.contains(&item.role)
-            || project.as_ref().is_some_and(|name| *name != item.project)
-            || args.since.is_some_and(|since| seconds(&item.time).is_none_or(|time| time < since))
+            || !wanted(&item, project.as_ref(), args.since)
         {
             return None;
         }
@@ -97,9 +386,7 @@ fn grep(ctx: &Ctx, args: GrepArgs, project: Option<String>) -> Result<()> {
     matches.sort_by(|a, b| b.time.cmp(&a.time));
     let mut seen = HashSet::new();
     matches.retain(|found| seen.insert((found.role, found.key.clone())));
-    let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
-    let rest = matches.len().saturating_sub(limit);
-    matches.truncate(limit);
+    let (matches, rest) = limit(matches, args.limit);
     if ctx.json {
         return print_json(&json!({ "matches": matches, "rest": rest }));
     }

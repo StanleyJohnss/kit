@@ -61,6 +61,13 @@ pub struct Item {
     /// the line's or the message's id for the rest.
     pub key: String,
     pub text: String,
+    /// A command that is shell: Claude's Bash, Codex's `exec_command`, or the commands of an
+    /// `exec` call.
+    pub shell: bool,
+    /// Output that reports a failure: Claude's `is_error`, or a non-zero exit code in Codex.
+    pub error: bool,
+    /// The `file_path` of a Claude tool such as Write.
+    pub path: Option<String>,
 }
 
 /// The transcript files modified at or after `since`: every `*.jsonl` under `projects/` of
@@ -266,6 +273,9 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
         tool: tool.map(str::to_owned),
         key,
         text,
+        shell: false,
+        error: false,
+        path: None,
     };
     let content = &line["message"]["content"];
     if let Some(prompt) = content.as_str() {
@@ -280,11 +290,18 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
             Some("tool_use") => {
                 let name = text(&block["name"]);
                 let command = arguments(&block["input"], "command");
-                emit(item(Role::Command, text(&block["id"]).to_owned(), Some(name), command));
+                let mut call =
+                    item(Role::Command, text(&block["id"]).to_owned(), Some(name), command);
+                call.shell = name == "Bash";
+                call.path = block["input"]["file_path"].as_str().map(str::to_owned);
+                emit(call);
             }
             Some("tool_result") => {
                 let output = output(&block["content"]);
-                emit(item(Role::Output, text(&block["tool_use_id"]).to_owned(), None, output));
+                let mut result =
+                    item(Role::Output, text(&block["tool_use_id"]).to_owned(), None, output);
+                result.error = block["is_error"] == true;
+                emit(result);
             }
             _ => {}
         }
@@ -305,6 +322,7 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
     }
     let time = text(&line["timestamp"]);
     let call = text(&payload["call_id"]).to_owned();
+    let mut shell = false;
     let (role, key, tool, text) = match payload["type"].as_str() {
         Some("message") => {
             let role = match payload["role"].as_str() {
@@ -328,14 +346,14 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
         }
         Some("function_call") => {
             let arguments = serde_json::from_str(text(&payload["arguments"])).unwrap_or_default();
+            shell = payload["name"] == "exec_command";
             (Role::Command, call, Some(&payload["name"]), self::arguments(&arguments, "cmd"))
         }
         Some("custom_tool_call") => {
             let input = self::text(&payload["input"]);
-            let input = match payload["name"].as_str() {
-                Some("exec") => commands(input).unwrap_or_else(|| input.to_owned()),
-                _ => input.to_owned(),
-            };
+            let commands = (payload["name"] == "exec").then(|| commands(input)).flatten();
+            shell = commands.is_some();
+            let input = commands.unwrap_or_else(|| input.to_owned());
             (Role::Command, call, Some(&payload["name"]), input)
         }
         Some("function_call_output" | "custom_tool_call_output") => {
@@ -349,9 +367,30 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
         session: meta.session.clone(),
         role,
         tool: tool.map(|name| self::text(name).to_owned()),
+        error: role == Role::Output && failed(&text),
         key,
         text,
+        shell,
+        path: None,
     });
+}
+
+/// Whether a Codex call's output reports a failure: `exec_command`'s "Process exited with code
+/// N" or an `exec` script's "Script failed", "Script error" or `"exit_code":N` of a command.
+fn failed(output: &str) -> bool {
+    let code = |text: &str, marker: &str| {
+        text.match_indices(marker).any(|(at, _)| {
+            let digits = text[at + marker.len()..].split(|c: char| !c.is_ascii_digit()).next();
+            // A command's own output inside an `exec` result is escaped: `\"exit_code\":`.
+            !text[..at].ends_with('\\')
+                && digits.is_some_and(|code| !code.is_empty() && code != "0")
+        })
+    };
+    let head = output.lines().take(4).collect::<Vec<_>>().join("\n");
+    output.starts_with("Script failed")
+        || output.starts_with("Script error")
+        || code(&head, "Process exited with code ")
+        || code(output, "\"exit_code\":")
 }
 
 fn text(value: &Value) -> &str {
