@@ -12,6 +12,7 @@ mod pr;
 mod probe;
 mod process;
 mod project;
+mod replace;
 mod shot;
 mod site;
 mod slot;
@@ -81,6 +82,8 @@ enum Command {
     Issue(issue::Command),
     /// Run the test stages from kit.toml that a change touches, or all of them.
     Test(test::Args),
+    /// Replace text, a regular expression or a Markdown section in files, all or nothing.
+    Replace(replace::Args),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -106,6 +109,7 @@ fn main() -> ExitCode {
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Test(args) => test::run(&ctx, args),
+        Command::Replace(args) => replace::run(&ctx, args),
     });
     output::exit(result)
 }
