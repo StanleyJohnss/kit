@@ -569,7 +569,7 @@ fn output_paths(
 
 /// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, and a local file
 /// is named after its file name without the extension.
-fn url_stem(url: &str) -> String {
+pub fn url_stem(url: &str) -> String {
     let url = url::Url::parse(url).ok();
     let stem = match url.as_ref() {
         Some(url) if url.scheme() == "file" => {

@@ -25,6 +25,14 @@
   const rtl = getComputedStyle(body || root).direction === 'rtl';
   const range = document.createRange();
   const round = (value) => Math.round(value * 10) / 10;
+  // A box in page pixels for --crops, with the x that a crop narrower than the box keeps.
+  const area = (rect, focus) => ({
+    x: rect.left + scrollX,
+    y: rect.top + scrollY,
+    width: rect.width,
+    height: rect.height,
+    focus,
+  });
 
   // An element as tag#id.class, with up to three classes.
   const name = (element) => {
@@ -246,6 +254,7 @@
       x: round(rect.left),
       width: round(rect.width),
       out: round(past(rect)),
+      area: area(rect, (rtl ? 0 : width) + scrollX),
     }))
     .sort((a, b) => b.out - a.out);
 
@@ -320,13 +329,23 @@
     const left = box.getBoundingClientRect().left + box.clientLeft;
     const right = left + box.clientWidth;
     let cut = 0;
+    let edge = right;
     for (const line of rectsOf(node)) {
-      if (line.left < right - 0.5 && line.right > right + 1) cut = Math.max(cut, line.right - right);
-      if (line.right > left + 0.5 && line.left < left - 1) cut = Math.max(cut, left - line.left);
+      if (line.left < right - 0.5 && line.right > right + 1 && line.right - right > cut) {
+        [cut, edge] = [line.right - right, right];
+      }
+      if (line.right > left + 0.5 && line.left < left - 1 && left - line.left > cut) {
+        [cut, edge] = [left - line.left, left];
+      }
     }
     if (cut === 0 || !shown(parent) || pictured(parent) || moving(parent, box, left, right)) continue;
     reported.add(box);
-    const finding = { element: name(box), text: snippet(node.data), cut: round(cut) };
+    const finding = {
+      element: name(box),
+      text: snippet(node.data),
+      cut: round(cut),
+      area: area(box.getBoundingClientRect(), edge + scrollX),
+    };
     // The container draws an ellipsis on its own lines, not in a flex item or a block inside it.
     const dots = style.textOverflow === 'ellipsis' && blockOf(parent, () => true, box) === box;
     (dots ? ellipsis : clipped).push(finding);
@@ -355,7 +374,10 @@
     for (const node of texts(element)) {
       if (!unread(node, element)) most = Math.max(most, linesOf(rectsOf(node)).length);
     }
-    if (most > 1) wraps.push({ element: name(element), text: snippet(label), lines: most });
+    if (most > 1) {
+      const found = { element: name(element), text: snippet(label), lines: most };
+      wraps.push({ ...found, area: area(element.getBoundingClientRect()) });
+    }
   }
 
   // Headings whose last line holds one word under a line of several: balancing the lines would
@@ -380,7 +402,12 @@
     const lines = linesOf(words.filter((word) => word.block === block), ({ rect }) => rect);
     const [above, last] = lines.slice(-2);
     if (lines.length > 1 && last.length === 1 && above.length > 1) {
-      orphans.push({ element: name(heading), text: snippet(readable(heading)), word: last[0].word });
+      orphans.push({
+        element: name(heading),
+        text: snippet(readable(heading)),
+        word: last[0].word,
+        area: area(heading.getBoundingClientRect()),
+      });
     }
   }
 
@@ -400,5 +427,8 @@
       };
     }),
   }));
-  return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected };
+  // The page's size and scroll, where --crops are taken. The body's own scroll size counts
+  // what overflow-x on html and body cuts off, which no capture shows.
+  const frame = [root.scrollWidth, root.scrollHeight, scrollX, scrollY];
+  return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected, frame };
 })
