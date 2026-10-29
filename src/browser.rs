@@ -649,6 +649,23 @@ impl Signals {
     }
 }
 
+/// Sets the page's viewport, screen and device pixel ratio to the view's.
+pub async fn resize(page: &Page, view: View) -> Result<()> {
+    let mut metrics =
+        SetDeviceMetricsOverrideParams::new(view.width, view.height, view.dpr, view.mobile);
+    metrics.screen_width = Some(view.width.into());
+    metrics.screen_height = Some(view.height.into());
+    // The orientations Playwright sets.
+    let orientation = match (view.mobile, view.width > view.height) {
+        (true, true) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 90),
+        (true, false) => ScreenOrientation::new(ScreenOrientationType::PortraitPrimary, 0),
+        (false, _) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 0),
+    };
+    metrics.screen_orientation = Some(orientation);
+    page.execute(metrics).await?;
+    Ok(())
+}
+
 /// A page and the browser context that only it uses.
 pub struct Tab {
     pub page: Page,
@@ -659,18 +676,7 @@ impl Tab {
     async fn emulate(&self, view: View, setup: &Setup) -> Result<()> {
         let page = &self.page;
         page.execute(SetFocusEmulationEnabledParams::new(true)).await?;
-        let mut metrics =
-            SetDeviceMetricsOverrideParams::new(view.width, view.height, view.dpr, view.mobile);
-        metrics.screen_width = Some(view.width.into());
-        metrics.screen_height = Some(view.height.into());
-        // The orientations Playwright sets.
-        let orientation = match (view.mobile, view.width > view.height) {
-            (true, true) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 90),
-            (true, false) => ScreenOrientation::new(ScreenOrientationType::PortraitPrimary, 0),
-            (false, _) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 0),
-        };
-        metrics.screen_orientation = Some(orientation);
-        page.execute(metrics).await?;
+        resize(page, view).await?;
         if view.mobile {
             page.execute(SetTouchEmulationEnabledParams::new(true)).await?;
         }
