@@ -289,7 +289,7 @@ fn ready_or_stop(
 /// Waits until `url` answers 200, while the server runs. A request may take all the time left,
 /// since a page compiled on its first request can take longer than kit wait's 5 seconds.
 fn until_ready(record: &Record, url: &str, deadline: Instant, timeout: u64) -> Result<()> {
-    let target = Arc::new(wait::Target::url(url.to_owned(), 200)?);
+    let target = Arc::new(wait::Target::url(url.to_owned(), Some(200))?);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let checked = check(&target, left);
