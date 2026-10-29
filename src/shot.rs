@@ -19,8 +19,9 @@ use crate::img::{self, Format};
 use crate::output::{FileResult, missing, print_files, usage};
 use crate::page::{self, Load, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
-use crate::{dev, slot, tools};
+use crate::{dev, process, slot, tools};
 
+mod compare;
 mod steps;
 
 #[derive(clap::Args)]
@@ -40,6 +41,10 @@ pub struct Args {
     #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = dev::DEFAULT, conflicts_with = "base")]
     serve: Option<String>,
+    /// With --pages --serve, also shoot commit REF from a temporary worktree and its own server,
+    /// into OUT/current and OUT/<REF>, and compare the two as kit img diff does.
+    #[arg(long, value_name = "REF", conflicts_with = "steps")]
+    compare: Option<String>,
     /// The output file, or a directory for several [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -239,7 +244,11 @@ struct Plan {
     pages: Vec<(String, Vec<PathBuf>)>,
     steps: Option<steps::Steps>,
     /// The server of `--serve`, stopped when the plan is dropped if kit started it.
-    _server: Option<dev::Served>,
+    server: Option<dev::Served>,
+    /// With `--compare`, the folders and the server and worktree of REF, whose pages follow the
+    /// current ones in `pages`.
+    compare: Option<compare::Compare>,
+    other: Option<compare::Other>,
 }
 
 /// What kit changes on the page before it captures it.
@@ -252,7 +261,7 @@ struct Prepare {
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
-    let plan = plan(ctx, args)?;
+    let mut plan = plan(ctx, args)?;
     let slot = slot::browser(plan.load.timeout)?;
     if let Some(steps) = &plan.steps {
         let (entries, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], {
@@ -287,6 +296,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         (files, None)
     })?;
     drop(slot);
+    if let Some(compare) = plan.compare.take() {
+        // The servers and the worktree go before the comparison, which prints instead of the
+        // captures.
+        drop((plan.other.take(), plan.server.take()));
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        let compared = compare.diff(ctx);
+        if process::interrupted() != 0 {
+            return Err(anyhow!("interrupted"));
+        }
+        return compared;
+    }
     print_files(ctx.json, &files)?;
     failure.map_or(Ok(()), Err)
 }
@@ -351,6 +373,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     if args.pages && named.is_some() {
         return Err(usage("--out with --pages is a directory: each page gets its files"));
     }
+    if args.compare.is_some() && !(args.pages && args.serve.is_some()) {
+        return Err(usage("--compare goes with --pages and --serve"));
+    }
+    let compare = args.compare.as_deref();
+    let compare = compare.map(|at| compare::prepare(ctx, at, args.out.as_deref())).transpose()?;
     let path = if args.pages { "/" } else { args.target.as_deref().unwrap_or("/") };
     // With --serve the run is checked on a stand-in server first, so a mistake starts nothing.
     let url = match (&args.serve, &args.base) {
@@ -362,7 +389,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?,
         (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
-    let out = args.out.as_deref().map(|out| (out, named.is_some()));
+    let out = match &compare {
+        Some(compare) => Some((compare.current.as_path(), false)),
+        None => args.out.as_deref().map(|out| (out, named.is_some())),
+    };
     let several_schemes = schemes.len() > 1;
     // With several views every file name ends in the view's suffix, after the strips'.
     let slice = (args.slice.is_some() || args.look) && views.len() == 1;
@@ -379,8 +409,20 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Ok((steps, paths, pages))
     };
     let (mut steps, paths, mut pages) = resolve(&url)?;
+    // REF's pages, named as the current ones in their own folder.
+    let other_pages = |url: &str| match &compare {
+        Some(compare) => {
+            let out = Some((compare.other.as_path(), false));
+            page_files(ctx, url, out, &views, several_schemes, format)
+        }
+        None => Ok(Vec::new()),
+    };
+    let mut others = other_pages(&url)?;
     let chromium = tools::chromium().map_err(missing)?.path;
-    let files = paths.iter().chain(pages.iter().flat_map(|(_, files)| files));
+    if let Some(compare) = &compare {
+        compare.clear()?;
+    }
+    let files = paths.iter().chain(pages.iter().chain(&others).flat_map(|(_, files)| files));
     for dir in files.filter_map(|file| file.parent()).collect::<HashSet<_>>() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -393,6 +435,14 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         }
         None => url,
     };
+    let other = match (&compare, &args.serve) {
+        (Some(compare), Some(name)) => Some(compare.start(ctx, name)?),
+        _ => None,
+    };
+    if let Some(other) = &other {
+        others = other_pages(&other.url)?;
+    }
+    pages.extend(others);
     let load = Load {
         url,
         wait_for: args.wait_for,
@@ -421,7 +471,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         paths,
         pages,
         steps,
-        _server: server,
+        server,
+        compare,
+        other,
     })
 }
 

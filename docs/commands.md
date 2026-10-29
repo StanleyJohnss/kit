@@ -123,13 +123,10 @@ $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
 /tmp/main/pricing-390.png 780x1800 20 KB
 ```
 
-The scenario: shoot main into one directory, change the code, shoot the branch into another
-and compare the two directories with `kit img diff DIR_A DIR_B`. It replaces acme-dashboard's
-`capture-app.sh` (98 runs) and `compare.mjs` (~230 runs). `--base` is an `http://` or
-`https://` site, and `--out` is a directory; `--steps` does not go with `--pages`. A `--base`
-that is not such a site, a `kit.toml` without `pages`, a page that is not a path (an absolute
-URL or `//host` names a host, even the base's) and two pages that would write the
-same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
+`--base` is an `http://` or `https://` site, and `--out` is a directory; `--steps` does not go
+with `--pages`. A `--base` that is not such a site, a `kit.toml` without `pages`, a page that
+is not a path (an absolute URL or `//host` names a host, even the base's) and two pages that
+would write the same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
 fails stops the run as a failing capture does, with the page's URL in the error. A page that
 answers with an HTTP error status such as 404 does not fail: kit captures what the server
 sent, and Chromium's console error about the status is the line's warning.
@@ -144,14 +141,38 @@ stops it when the command ends, after a failure, Ctrl-C, SIGTERM or SIGHUP too; 
 with 128 + the signal. One line on stderr says which:
 
 ```
-$ git checkout main
-$ kit shot --pages --serve --out /tmp/main
+$ kit shot --pages --serve --out /tmp/pages
 kit: web http://localhost:44451/ ready after 0.2s, kit stops it after the run
-/tmp/main/index-1440.png 1440x900 12 KB
-/tmp/main/pricing-1440.png 1440x900 13 KB
-$ git checkout my-change
-$ kit shot --pages --serve --out /tmp/branch
-$ kit img diff /tmp/main /tmp/branch
+/tmp/pages/index-1440.png 1440x900 12 KB
+/tmp/pages/pricing-1440.png 1440x900 13 KB
+```
+
+`--pages --serve --compare REF` shoots the pages of this worktree and of commit REF and compares
+them, in place of acme-dashboard's `capture-app.sh` (98 runs) on two checkouts and
+`compare.mjs` (~230 runs). kit adds a detached worktree of REF under its state directory, with
+the `[task]` sparse patterns and bootstrap commands of `kit.toml` as `kit task start` does, and
+starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
+every page with the same flags into `OUT/current/` and `OUT/<REF>/` (REF as a file name:
+`main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there, and
+compares the two folders as `kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png`
+of the pages that differ in `OUT/diff/`. It prints that comparison's lines instead of the
+captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
+output directory. kit then stops the servers it started and removes the worktree (`git worktree
+remove --force`, then `git worktree prune`), also after an error, Ctrl-C, SIGTERM or SIGHUP; this
+worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in
+`worktrees/` of kit's state directory. `--compare` without `--pages` and `--serve`, outside git
+or with a REF that is not a commit exits with 2.
+
+```
+$ kit shot --pages --serve --compare main~4
+kit: web http://localhost:34205/ ready after 7.0s, kit stops it after the run
+kit: pnpm install --frozen-lockfile
+kit: web at main~4 http://localhost:42939/ ready after 7.6s, kit stops it after the run
+.../compare-main-4/diff/account-sign-in-1440-diff.png 1440x900 19 KB  261317 of 1296000 pixels (20.16%) differ by more than 24, box 0,14 1440x886; 885110 more by 24 or less
+.../compare-main-4/current/pricing-1440.png = .../compare-main-4/main-4/pricing-1440.png: identical, 1440x900
+...
+.../compare-main-4/diff/sheet.png 2232x9906 2.8 MB
+kit: 10 of 50 pairs differ, 0 files have no pair
 ```
 
 While a command uses a server it started, other starts of that server in the worktree, `kit dev
