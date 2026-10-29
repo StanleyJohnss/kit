@@ -1,9 +1,11 @@
 mod browser;
+mod dev;
 mod doctor;
 mod film;
 mod gallery;
 mod gitea;
 mod img;
+mod issue;
 mod output;
 mod page;
 mod pr;
@@ -11,7 +13,11 @@ mod probe;
 mod process;
 mod project;
 mod shot;
+mod site;
 mod slot;
+mod ssh;
+mod task;
+mod test;
 mod tools;
 mod wait;
 
@@ -50,6 +56,9 @@ enum Command {
     Img(img::Command),
     /// Put images, SVG or HTML fragments on one page as options to pick from.
     Gallery(gallery::Args),
+    /// Start, stop and list the project's dev servers, one free port per worktree.
+    #[command(subcommand)]
+    Dev(dev::Command),
     /// Wait until a URL answers, a port accepts connections, a file appears or a process exits.
     Wait(wait::Args),
     /// Gitea pull requests: open, update, show and merge.
@@ -58,6 +67,20 @@ enum Command {
     /// Video from an HTML scene: render it to MP4 or take stills.
     #[command(subcommand)]
     Film(film::Command),
+    /// Tasks in worktrees of their own: start one, land it after its PR merged.
+    #[command(subcommand)]
+    Task(task::Command),
+    /// Run a script on a host over ssh and save its output.
+    #[command(subcommand)]
+    Ssh(ssh::Command),
+    /// Site checks: every page's response, errors, sideways overflow and text.
+    #[command(subcommand)]
+    Site(site::Command),
+    /// Gitea issues: show, comment, edit, close and open.
+    #[command(subcommand)]
+    Issue(issue::Command),
+    /// Run the test stages from kit.toml that a change touches, or all of them.
+    Test(test::Args),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -74,9 +97,15 @@ fn main() -> ExitCode {
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
         Command::Gallery(args) => gallery::run(&ctx, args),
+        Command::Dev(command) => dev::run(&ctx, command),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
         Command::Film(command) => film::run(&ctx, command),
+        Command::Task(command) => task::run(&ctx, command),
+        Command::Ssh(command) => ssh::run(&ctx, command),
+        Command::Site(command) => site::run(&ctx, command),
+        Command::Issue(command) => issue::run(&ctx, command),
+        Command::Test(args) => test::run(&ctx, args),
     });
     output::exit(result)
 }
