@@ -508,7 +508,8 @@ async fn screenshot(
             1
         };
         // With --all a match with no size is skipped. --freeze stops the animations before the
-        // match is measured, so that an animated match is captured where it was measured.
+        // scroll to the match and its measure, so that the match is scrolled to and captured
+        // where it was measured.
         let freeze = freeze(plan);
         let mut shots = Vec::new();
         for index in 0..count {
@@ -516,8 +517,8 @@ async fn screenshot(
                 "(() => {{
   const element = document.querySelectorAll({quoted})[{index}];
   if (!element) return null;
-  element.scrollIntoViewIfNeeded(true);
   {freeze};
+  element.scrollIntoViewIfNeeded(true);
   const box = element.getBoundingClientRect();
   return [box.x + scrollX, box.y + scrollY, box.width, box.height];
 }})()"
@@ -615,8 +616,10 @@ async fn grab(
 /// viewport become absolute with their size, without transitions, as far from the left of the
 /// page as from the left of the viewport and at the same distance from the top of the page as
 /// from the top of the viewport, or from the bottom when their middle is in the lower half of
-/// the viewport. A fixed element parked outside the viewport, such as a closed drawer, stays
-/// fixed: as absolute it would enlarge the page.
+/// the viewport. A fixed element with a size parked outside the viewport, such as a closed
+/// drawer or bottom sheet, is hidden: as absolute it would enlarge the page, and left fixed it
+/// would be painted under the first viewport of a capture beyond it. A fixed element with no
+/// size, such as a wrapper of toasts, is moved like the others.
 const PREPARE: &str = "(options, [, pageHeight]) => {
   if (options.hide.length) {
     const sheet = new CSSStyleSheet();
@@ -631,14 +634,19 @@ const PREPARE: &str = "(options, [, pageHeight]) => {
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
   }
   if (options.unstick) {
-    const fixed = [];
+    const fixed = [], parked = [];
     for (const element of document.querySelectorAll('*')) {
       const style = getComputedStyle(element);
       if (style.position === 'sticky') element.style.setProperty('position', 'static', 'important');
       if (style.position !== 'fixed') continue;
       const box = element.getBoundingClientRect();
       const outside = box.right <= 0 || box.bottom <= 0 || box.left >= innerWidth || box.top >= innerHeight;
-      if (!outside) fixed.push([element, box, style.width, style.height]);
+      if (box.width && box.height && outside) parked.push(element);
+      else fixed.push([element, box, style.width, style.height]);
+    }
+    for (const element of parked) {
+      element.style.setProperty('transition', 'none', 'important');
+      element.style.setProperty('visibility', 'hidden', 'important');
     }
     for (const [element, box, width, height] of fixed) {
       const set = (name, value) => element.style.setProperty(name, value, 'important');
