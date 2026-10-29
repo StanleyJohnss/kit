@@ -151,11 +151,12 @@ fn parse_time(text: &str) -> Result<Time, String> {
         },
         Some(_) => None,
     };
-    // A month or day out of range, such as 2026-13-01 or 2026-02-30, which the host would refuse.
+    // A month or day out of range, such as 2026-13-01 or 2026-02-30, which the host would
+    // refuse, and a date before 1970, which no log holds.
     let real = date_ok && crate::sessions::seconds(&format!("{date}T00:00:00")).is_some();
     match time {
         Some(time) if real => Ok(Time::At(date.to_string(), time)),
-        _ => Err("expected 15m, 2h, 1d, YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS]".to_string()),
+        _ => Err("expected 15m, 2h, 1d, or a date from 1970 on, YYYY-MM-DD[ HH:MM[:SS]]".into()),
     }
 }
 
@@ -279,14 +280,17 @@ fn remote_command(args: &ReadArgs) -> String {
         // -n with -g stops at the N newest matching entries, where tail would wait for the
         // whole journal. journalctl 255 prints them newest first even without -r, so kit asks
         // for that order and awk turns the entries around, keeping each entry's indented
-        // continuation lines under it. -g exits 1 both when nothing matched, printing
-        // `-- No entries --` on stdout, and on a bad pattern, with the error on stderr.
+        // continuation lines under it. It drops the `-- Boot ID --` lines, which name the boot
+        // on the wrong side once the entries are turned around. -g exits 1 both when nothing
+        // matched, printing `-- No entries --` on stdout, and on a bad pattern, with the error
+        // on stderr.
         let case = if args.ignore_case { "no" } else { "yes" };
         return format!(
             "out=$({journal} --grep={} --case-sensitive={case} -r -n {lines})\n\
              status=$?\n\
              if [ $status = 0 ]; then\n\
-             printf '%s\\n' \"$out\" | awk '/^[[:space:]]/ && n {{ e[n] = e[n] \"\\n\" $0; next }} \
+             printf '%s\\n' \"$out\" | awk '/^-- (Boot [0-9a-f]+|Reboot) --$/ {{ next }} \
+             /^[[:space:]]/ && n {{ e[n] = e[n] \"\\n\" $0; next }} \
              {{ e[++n] = $0 }} END {{ while (n) print e[n--] }}'\n\
              else\n\
              [ -n \"$out\" ] && printf '%s\\n' \"$out\"\n\

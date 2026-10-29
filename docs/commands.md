@@ -2052,9 +2052,9 @@ quoting of its own:
   -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep`
   journalctl keeps the N newest entries that match `--grep=REGEX` (PCRE) and stops there,
   newest first with `-r`, since journalctl 255 prints `-n` with `-g` that way anyway, and kit
-  turns them back to oldest first; N counts entries, so an entry of several lines prints all of
-  them. No entries, also for a unit that does not exist, print `-- No entries --` and exit 0;
-  a bad pattern exits 1.
+  turns them back to oldest first, without the `-- Boot ID --` lines; N counts entries, so an
+  entry of several lines prints all of them. No entries, also for a unit that does not exist,
+  print `-- No entries --` and exit 0; a bad pattern exits 1.
 - `--container` runs `docker logs --timestamps --tail N [--since] [--until] -- C 2>&1`, stdout
   and stderr together. With `--grep` kit checks the container exists, then keeps the last N
   lines of `docker logs` through `grep -E`, which reads the whole log since `--since`.
@@ -2062,7 +2062,7 @@ quoting of its own:
   path, or one starting with `~/`, is in the ssh user's home directory.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
-  `2026-02-30` or `24:00`, and either with `--file`, exit 2. `-i` matches `--grep` regardless
+  `2026-02-30` or `24:00`, a date before 1970, and either with `--file`, exit 2. `-i` matches `--grep` regardless
   of case. A filter that matches nothing exits 0; a missing container or file fails with the
   host's message and its exit code (grep's 2 for a missing file with `--grep`).
 
