@@ -33,6 +33,9 @@ pub const SETTLE: Duration = Duration::from_millis(400);
 pub struct PageConfig {
     /// `false` turns consent off; a table sets the localStorage key and value.
     consent: Option<ConsentSetting>,
+    /// CSS selectors of the elements `kit shot` hides.
+    #[serde(default)]
+    hide: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,6 +55,11 @@ struct ConsentItem {
 /// The scripts the project's pages run before their own.
 pub fn init_scripts(project: Option<&Project>) -> Vec<String> {
     project.and_then(consent_script).into_iter().collect()
+}
+
+/// The selectors of the elements `kit shot` hides on the project's pages.
+pub fn hidden(project: Option<&Project>) -> Vec<String> {
+    project.map(|project| project.config.page.hide.clone()).unwrap_or_default()
 }
 
 /// The script that records cookie consent before the page loads, so no banner covers it:

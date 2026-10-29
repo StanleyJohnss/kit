@@ -51,6 +51,24 @@ pub struct Args {
     /// Capture the first element that matches a CSS selector.
     #[arg(long, value_name = "CSS")]
     selector: Option<String>,
+    /// With --selector, capture every match, one file each: `-1`, `-2`…
+    #[arg(long, requires = "selector")]
+    all: bool,
+    /// Capture a box of the page in CSS pixels; it wins over --full.
+    #[arg(long, value_name = "X,Y,W,H", value_parser = clip_box, conflicts_with = "selector")]
+    clip: Option<[f64; 4]>,
+    /// Hide the elements that match a CSS selector and keep their space; repeatable.
+    #[arg(long, value_name = "CSS")]
+    hide: Vec<String>,
+    /// Make sticky elements static and fixed ones absolute, once at the page's top or bottom.
+    #[arg(long)]
+    unstick: bool,
+    /// Stop CSS animations, transitions and Web Animations where they are.
+    #[arg(long)]
+    freeze: bool,
+    /// Set every animation to MS milliseconds and stop it there; implies --freeze.
+    #[arg(long, value_name = "MS")]
+    at: Option<u64>,
     /// Wait until an element that matches a CSS selector is visible.
     #[arg(long, value_name = "CSS")]
     wait_for: Option<String>,
@@ -108,6 +126,20 @@ fn capture_format(text: &str) -> Result<Format, String> {
     text.parse()
 }
 
+/// `--clip X,Y,W,H`: a box with a corner at 0 or more and a width and height above 0.
+fn clip_box(text: &str) -> Result<[f64; 4], String> {
+    let [x, y, width, height] = img::four::<f64>(text)?;
+    if [x, y, width, height].iter().any(|part| !part.is_finite())
+        || x < 0.0
+        || y < 0.0
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return Err(format!("{text}: X and Y must be 0 or more, W and H above 0"));
+    }
+    Ok([x, y, width, height])
+}
+
 /// `format` in `[shot]` and its presets.
 fn capture_format_setting<'de, D>(deserializer: D) -> Result<Option<Format>, D::Error>
 where
@@ -159,9 +191,22 @@ struct Plan {
     views: Vec<View>,
     full: bool,
     selector: Option<String>,
+    all: bool,
+    clip: Option<[f64; 4]>,
+    /// The page's changes before the capture.
+    prepare: Prepare,
     format: Format,
     slice: Option<u32>,
     paths: Vec<PathBuf>,
+}
+
+/// What kit changes on the page before it captures it.
+#[derive(serde::Serialize)]
+struct Prepare {
+    hide: Vec<String>,
+    unstick: bool,
+    freeze: bool,
+    at: Option<u64>,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -246,6 +291,14 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         views,
         full: args.full.or(pick!(full)).unwrap_or(false),
         selector: args.selector,
+        all: args.all,
+        clip: args.clip,
+        prepare: Prepare {
+            hide: page::hidden(ctx.project.as_ref()).into_iter().chain(args.hide).collect(),
+            unstick: args.unstick,
+            freeze: args.freeze || args.at.is_some(),
+            at: args.at,
+        },
         format,
         slice: args.slice,
         paths,
@@ -327,7 +380,8 @@ fn url_stem(url: &str) -> String {
     if stem.is_empty() { "index".into() } else { stem }
 }
 
-/// Takes one view and lists it in `files`, followed by its strips.
+/// Takes one view and lists it in `files`, followed by its strips; with `--all`, each match
+/// and its strips.
 async fn capture(
     browser: &Browser,
     plan: &Plan,
@@ -337,21 +391,45 @@ async fn capture(
 ) -> Result<()> {
     let visit = page::visit(browser, &plan.load, view, async |page| {
         let _: bool = evaluate(page, HIDE_CARET.into()).await?;
-        let bytes = screenshot(page, plan, view).await?;
+        let options = serde_json::to_string(&plan.prepare).unwrap_or_default();
+        let _: bool = evaluate(page, format!("({PREPARE})({options}, {FULL_PAGE_SIZE})")).await?;
+        let shots = screenshot(page, plan, view).await?;
         let overflow: i64 = evaluate(
             page,
             "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
         )
         .await?;
-        Ok((bytes, overflow))
+        Ok((shots, overflow))
     })
     .await?;
-    let ((bytes, overflow), mut warnings) = (visit.value, visit.warnings);
+    let ((shots, overflow), mut warnings) = (visit.value, visit.warnings);
     if overflow > 0 {
         warnings.push(format!("horizontal overflow {overflow}px"));
     }
     warnings.extend(visit.errors);
-    write_capture(&bytes, warnings, plan, path, files)
+    if !plan.all {
+        return write_capture(&shots[0], warnings, plan, path, files);
+    }
+    // The page's warnings go on the first match's line, and a match file numbered after the
+    // last one is left from an earlier run.
+    let count = shots.len();
+    for (index, bytes) in shots.iter().enumerate() {
+        let mut warnings = if index == 0 { std::mem::take(&mut warnings) } else { Vec::new() };
+        let next = numbered(path, count + 1);
+        if index + 1 == count && next.exists() {
+            let name = next.file_name().unwrap_or_default().to_string_lossy();
+            warnings.push(format!("{name} and later matches are from an earlier run"));
+        }
+        write_capture(bytes, warnings, plan, &numbered(path, index + 1), files)?;
+    }
+    Ok(())
+}
+
+/// The file of match `number` with `--all`: `<capture name>-<number>` next to it.
+fn numbered(path: &Path, number: usize) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{stem}-{number}.{extension}"))
 }
 
 /// Writes the screenshot as the capture and, with `--slice`, its strips from the same pixels.
@@ -412,30 +490,67 @@ const HIDE_CARET: &str = "(() => {
   return true;
 })()";
 
-async fn screenshot(page: &chromiumoxide::Page, plan: &Plan, view: View) -> Result<Vec<u8>, Stop> {
-    let (clip, fits) = if let Some(selector) = &plan.selector {
-        let script = format!(
-            "(() => {{
-  const element = document.querySelector({selector});
+/// The captures of one view: the matches of `--selector`, the `--clip` box, the whole page or
+/// the viewport.
+async fn screenshot(
+    page: &chromiumoxide::Page,
+    plan: &Plan,
+    view: View,
+) -> Result<Vec<Vec<u8>>, Stop> {
+    let fits_view = |width: f64, height: f64| {
+        width <= f64::from(view.width) && height <= f64::from(view.height)
+    };
+    if let Some(selector) = &plan.selector {
+        let quoted = serde_json::to_string(selector).unwrap_or_default();
+        let count: usize = if plan.all {
+            evaluate(page, format!("document.querySelectorAll({quoted}).length")).await?
+        } else {
+            1
+        };
+        // With --all a match with no size is skipped.
+        let mut shots = Vec::new();
+        for index in 0..count {
+            let script = format!(
+                "(() => {{
+  const element = document.querySelectorAll({quoted})[{index}];
   if (!element) return null;
   element.scrollIntoViewIfNeeded(true);
   const box = element.getBoundingClientRect();
   return [box.x + scrollX, box.y + scrollY, box.width, box.height];
-}})()",
-            selector = serde_json::to_string(selector).unwrap_or_default()
-        );
-        let found: Option<[f64; 4]> = evaluate(page, script).await?;
-        let [x, y, width, height] =
-            found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {selector}")))?;
-        if width == 0.0 || height == 0.0 {
-            return Err(Stop::Failed(anyhow!("{selector} has no size")));
+}})()"
+            );
+            let found: Option<[f64; 4]> = evaluate(page, script).await?;
+            let [x, y, width, height] =
+                found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {selector}")))?;
+            if width == 0.0 || height == 0.0 {
+                if plan.all {
+                    continue;
+                }
+                return Err(Stop::Failed(anyhow!("{selector} has no size")));
+            }
+            let clip = enclosing(x, y, width, height);
+            shots.push(grab(page, plan, clip, fits_view(width, height)).await?);
         }
-        let fits = width <= f64::from(view.width) && height <= f64::from(view.height);
-        (enclosing(x, y, width, height), fits)
+        if shots.is_empty() {
+            let none = if count == 0 { "no element matches" } else { "no match has a size:" };
+            return Err(Stop::Failed(anyhow!("{none} {selector}")));
+        }
+        return Ok(shots);
+    }
+    let (clip, fits) = if let Some([x, y, width, height]) = plan.clip {
+        let script = format!("[...{FULL_PAGE_SIZE}, scrollX, scrollY]");
+        let [page_width, page_height, left, top]: [f64; 4] = evaluate(page, script).await?;
+        if x + width > page_width || y + height > page_height {
+            return Err(Stop::Failed(anyhow!(
+                "--clip {x},{y},{width},{height} reaches outside the page, \
+                 {page_width}×{page_height}"
+            )));
+        }
+        let inside = x >= left && y >= top && fits_view(x + width - left, y + height - top);
+        (Viewport { x, y, width, height, scale: 1.0 }, inside)
     } else if plan.full {
         let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
-        let fits = width <= f64::from(view.width) && height <= f64::from(view.height);
-        (Viewport { x: 0.0, y: 0.0, width, height, scale: 1.0 }, fits)
+        (Viewport { x: 0.0, y: 0.0, width, height, scale: 1.0 }, fits_view(width, height))
     } else {
         let metrics = page.execute(GetLayoutMetricsParams::default()).await?.result;
         let visual = metrics.css_visual_viewport;
@@ -450,6 +565,21 @@ async fn screenshot(page: &chromiumoxide::Page, plan: &Plan, view: View) -> Resu
         };
         (clip, true)
     };
+    Ok(vec![grab(page, plan, clip, fits).await?])
+}
+
+/// Captures `clip`, beyond the viewport unless it `fits`, after `--freeze` stops the
+/// animations again: a scroll to a match may have started new ones.
+async fn grab(
+    page: &chromiumoxide::Page,
+    plan: &Plan,
+    clip: Viewport,
+    fits: bool,
+) -> Result<Vec<u8>, Stop> {
+    if plan.prepare.freeze {
+        let at = plan.prepare.at.map_or("null".to_owned(), |at| at.to_string());
+        let _: bool = evaluate(page, format!("({FREEZE})({at})")).await?;
+    }
     let (format, quality) = match sent_format(plan) {
         Format::Png => (CaptureScreenshotFormat::Png, None),
         Format::Jpeg(quality) => (CaptureScreenshotFormat::Jpeg, Some(i64::from(quality))),
@@ -468,6 +598,54 @@ async fn screenshot(page: &chromiumoxide::Page, plan: &Plan, view: View) -> Resu
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
     Ok(bytes)
 }
+
+/// `--hide`, the `[page]` hide list and `--unstick`, given the page's size. A hidden element
+/// keeps its space (`visibility: hidden`). Sticky elements become static. Fixed ones become
+/// absolute with their height, at the same distance from the top of the page as from the top of
+/// the viewport, or from the bottom when their middle is in the lower half of the viewport.
+const PREPARE: &str = "(options, [, pageHeight]) => {
+  if (options.hide.length) {
+    const sheet = new CSSStyleSheet();
+    for (const selector of options.hide) {
+      try {
+        document.querySelector(selector);
+      } catch {
+        throw new Error(`--hide ${selector}: not a CSS selector`);
+      }
+      sheet.insertRule(`${selector} { visibility: hidden !important; }`, sheet.cssRules.length);
+    }
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  }
+  if (options.unstick) {
+    const fixed = [];
+    for (const element of document.querySelectorAll('*')) {
+      const style = getComputedStyle(element);
+      if (style.position === 'sticky') element.style.setProperty('position', 'static', 'important');
+      if (style.position === 'fixed') fixed.push([element, element.getBoundingClientRect(), style.height]);
+    }
+    for (const [element, box, height] of fixed) {
+      const set = (name, value) => element.style.setProperty(name, value, 'important');
+      const y = box.top + box.height / 2 < innerHeight / 2 ? box.top : pageHeight - innerHeight + box.top;
+      set('position', 'absolute');
+      set('height', height);
+      set('bottom', 'auto');
+      set('top', '0px');
+      set('top', `${y - element.getBoundingClientRect().top - scrollY}px`);
+    }
+  }
+  return true;
+}";
+
+/// `--freeze` and `--at`: every animation of the document (CSS animations and transitions and
+/// Web Animations) is paused, then set to `at` milliseconds when given: the time set after
+/// `pause` holds, while a pause alone takes effect on the next frame.
+const FREEZE: &str = "(at) => {
+  for (const animation of document.getAnimations()) {
+    animation.pause();
+    if (at !== null) animation.currentTime = at;
+  }
+  return true;
+}";
 
 /// Playwright's full-page size: the largest of the body's and the root's scroll, offset and
 /// client sizes.
