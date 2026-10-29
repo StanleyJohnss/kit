@@ -190,6 +190,30 @@ Flags, with what agents used in ~480 scratch scripts:
   keep its format. A JPEG capture to slice comes from Chromium as a PNG, and kit compresses the
   capture and each strip once. kit's JPEG keeps colour at full resolution and is about 1.4 times
   larger than Chromium's at the same quality.
+- `--sheet` and `--look` make images an agent reads whole. Claude Code's Read keeps an image
+  as it is up to 2000 px a side and 4784 patches of 28 px, Codex's image view up to 2048 px and
+  2500 patches of 32 px, and Claude Code recompresses a PNG over about 3 MB (read from Claude
+  Code 2.1.312 and Codex 0.159.2 on 2026-10-29). kit keeps within 1568 px a side and 2400
+  patches of 32 px: a 1440 wide image may be 1568 tall (2205 patches). Agents looked at 4 to 8
+  separate images per check, and at full pages shrunk until the text was unreadable.
+- `--sheet` adds one PNG after a target's captures, `<name>-sheet.png` next to them, with every
+  capture under its label: widths across, schemes down, each scaled by one factor of its CSS
+  pixels so the widths compare, the sheet within the budget. A capture taller than its cell
+  shows its top, and its label says how much in CSS pixels: `390 dark, top 878 of 17192 px`.
+  With `--pages` each page gets its sheet. `--sheet` does not go with `--all` or `--steps`.
+- `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
+  instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
+  then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
+  disk under the name its strips start with; one within the budget is listed itself.
+  `--look` with `--dpr` or `--slice` exits with 2.
+
+  ```
+  $ kit shot localhost:4329/pricing --width 1440,390 --scheme light,dark --full --look --sheet
+  .../pricing-1440-light-part1.png 1440x1568 133 KB
+  ...
+  .../pricing-390-dark-part6.png 390x931 43 KB
+  .../pricing-sheet.png 1567x1536 536 KB
+  ```
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
 - `--steps FILE` runs a scenario of opens, clicks and typing and saves the captures it names;
   see "Steps" below.
