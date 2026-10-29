@@ -886,7 +886,7 @@ removed 1 old releases, kept 5
    time of the deploy, and records the live release in `releases/NAME.previous`. A name that
    exists, or an archive that fails, stops the deploy with the live release untouched, and the
    error quotes the host's side first. A path in `paths` that HEAD lacks exits 2 before kit
-   reaches the host; kit leaves globs to git.
+   reaches the host; kit leaves globs and pathspec magic (`:!docs`) to git.
 2. The switch makes `current.next`, a relative link to the release, and renames it over
    `current` (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A
    `current` that is a directory rather than a link stops it. A failed switch removes the
@@ -899,11 +899,13 @@ removed 1 old releases, kept 5
    runs `after` again for it, removes the failed release and exits 1. On a first deploy there
    is nothing to go back to: the failed release stays live, and kit exits 1.
 5. After a good deploy kit removes the releases older than the newest `keep`, never the live
-   one. A removal renames the release to `NAME.partial` first, so a delete that fails partway
+   one or the one live before it, which a rollback goes back to. A removal renames the release to `NAME.partial` first, so a delete that fails partway
    leaves no half release in the list.
 
 When switching back, `after` for the release switched back to, or a removal fails, kit still
-prints the outcome, and the error says which release is live. `rollback` without RELEASE
+prints the outcome, and the error says which release is live. When switching back fails, kit
+asks the host which release is live, since ssh can fail after the switch, and says when it
+cannot tell. `rollback` without RELEASE
 picks the release that was live before the live one was deployed, or, when that one is gone,
 the newest release older than the live one; it switches to it, runs `after` and the health
 check, and a failure there exits 1 and stays on that release. Every call is
@@ -911,8 +913,8 @@ check, and a failure there exits 1 and stays on that release. Every call is
 script and its arguments quoted for the host's shell, so the host needs a POSIX `sh`, `tar`
 and `gzip`, and nothing of kit. The host's stderr, `after`'s output among it, goes to
 `deploy/HOST-TIME-deploy.log` (`-rollback.log`) in kit's output directory, and an error quotes
-its last line. `--json` prints `release`, `bytes`, `previous`, `health`, `failure`,
-`rolled_back`, `removed`, `error` and `log`; for `rollback`, `release`, `previous`, `health`
+its last line. `--json` prints `release`, `bytes`, `previous`, `health`, `failure`, `live`
+(null when kit cannot tell), `rolled_back`, `removed`, `error` and `log`; for `rollback`, `release`, `previous`, `health`
 and `log`; for `list`, `live` and `releases`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.

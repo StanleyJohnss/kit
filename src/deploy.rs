@@ -85,6 +85,8 @@ struct Outcome {
     health: Option<String>,
     /// Why the release failed after the switch; kit then points `current` back.
     failure: Option<String>,
+    /// The release live at the end, or None when kit cannot tell.
+    live: Option<String>,
     rolled_back: bool,
     removed: Vec<String>,
     /// What went wrong after the switch besides `failure`: switching back, `after` for the
@@ -116,15 +118,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             if ctx.json {
                 print_json(&outcome)?;
             }
-            let live = match (&outcome.failure, outcome.rolled_back, &outcome.previous) {
+            let live = match (&outcome.failure, &outcome.live, &outcome.previous) {
                 (None, ..) => format!("{} is live", outcome.release),
-                (Some(_), true, Some(previous)) => {
-                    format!("the release failed; {previous} is live again")
-                }
-                (Some(_), false, Some(_)) => "the release failed and stays live".to_owned(),
-                (Some(_), _, None) => {
+                (Some(_), None, _) => "the release failed, and kit cannot tell what is live".into(),
+                (Some(_), Some(live), None) if *live == outcome.release => {
                     "the release failed and stays live: there is none to roll back to".to_owned()
                 }
+                (Some(_), Some(live), _) if *live == outcome.release => {
+                    "the release failed and stays live".to_owned()
+                }
+                (Some(_), Some(live), _) if outcome.rolled_back => {
+                    format!("the release failed; {live} is live again")
+                }
+                (Some(_), Some(live), _) => format!("the release failed; {live} is live"),
             };
             match (&outcome.failure, &outcome.error) {
                 (None, None) => Ok(()),
@@ -171,8 +177,10 @@ fn deploy(
     say: &dyn Fn(String),
 ) -> Result<Outcome> {
     let target = remote.target;
-    // git archive takes globs as well; kit checks the plain paths before it reaches the host.
-    for path in target.paths.iter().filter(|path| !path.contains(['*', '?', '['])) {
+    // git archive takes globs and pathspec magic (`:!docs`) as well; kit checks the plain
+    // paths before it reaches the host.
+    let plain = |path: &&String| !path.starts_with(':') && !path.contains(['*', '?', '[']);
+    for path in target.paths.iter().filter(plain) {
         let object = format!("HEAD:./{}", path.trim_end_matches('/'));
         let found = Process::new("git")
             .arg("-C")
@@ -227,6 +235,7 @@ fn deploy(
             Err(removing) => bail!("{error:#}; {release} stays in releases/: {removing:#}"),
         },
     };
+    outcome.live = Some(release.clone());
     say(format!(
         "{}:{}/current -> {release}, was {}",
         target.host,
@@ -252,13 +261,25 @@ fn deploy(
     if let Some(failure) = &outcome.failure {
         say(short(failure));
         let Some(previous) = outcome.previous.clone() else { return Ok(outcome) };
+        let mut errors = Vec::new();
         if let Err(error) = remote.switch(&previous) {
-            outcome.error = Some(format!("switching back to {previous} failed: {error:#}"));
-            return Ok(outcome);
+            errors.push(format!("switching back to {previous} failed: {error:#}"));
+            // ssh can fail after the host's rename, so the host's list says what is live.
+            outcome.live = match remote.list() {
+                Ok((live, ..)) => live,
+                Err(error) => {
+                    errors.push(format!("listing the releases failed: {error:#}"));
+                    None
+                }
+            };
+            if outcome.live.as_ref() != Some(&previous) {
+                outcome.error = Some(errors.join("; "));
+                return Ok(outcome);
+            }
         }
+        outcome.live = Some(previous.clone());
         outcome.rolled_back = true;
         say(format!("{}:{}/current -> {previous}, was {release}", target.host, target.base));
-        let mut errors = Vec::new();
         match remote.after(timeout) {
             Ok(None) => {}
             Ok(Some(failure)) => errors.push(failure),
@@ -273,8 +294,8 @@ fn deploy(
         return Ok(outcome);
     }
     let prune = || -> Result<Vec<String>> {
-        let (live, _, releases) = remote.list()?;
-        let old = stale(&releases, live.as_deref(), target.keep);
+        let (live, before, releases) = remote.list()?;
+        let old = stale(&releases, &[live, before], target.keep);
         if !old.is_empty() {
             remote.remove(&old.iter().map(String::as_str).collect::<Vec<_>>())?;
             say(format!("removed {} old releases, kept {}", old.len(), releases.len() - old.len()));
@@ -336,15 +357,16 @@ fn rollback(
     Ok((previous, release, seen))
 }
 
-/// The releases past the newest `keep`, oldest first, never the live one.
-fn stale(releases: &[String], live: Option<&str>, keep: usize) -> Vec<String> {
+/// The releases past the newest `keep`, oldest first, never one of `spared`: the live one and
+/// the one a rollback goes back to.
+fn stale(releases: &[String], spared: &[Option<String>], keep: usize) -> Vec<String> {
     let mut kept = 0;
     let mut old: Vec<String> = releases
         .iter()
         .rev()
         .filter(|release| {
             kept += 1;
-            kept > keep && Some(release.as_str()) != live
+            kept > keep && !spared.iter().flatten().any(|name| name == *release)
         })
         .cloned()
         .collect();
@@ -702,6 +724,23 @@ mod tests {
         assert_eq!(third.removed, vec![first.release]);
         assert_eq!(bench.releases(), vec![second.release, third.release]);
         assert!(!bench.dir.join("host/current.next").exists());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_the_release_before() {
+        let bench = Bench::new("prune");
+        let target = bench.target(None);
+        let remote = Remote { ssh: &bench.ssh, target: &target, log: None };
+        let first = bench.deploy(&target, "1");
+        bench.deploy(&target, "2");
+        rollback(&remote, None, Duration::from_secs(1), &|_| {}).unwrap();
+        // Three releases with keep = 2, but the first is the one a rollback goes back to.
+        let third = bench.deploy(&target, "3");
+        assert_eq!(third.previous.as_deref(), Some(first.release.as_str()));
+        assert!(third.removed.is_empty());
+        let (_, release, _) = rollback(&remote, None, Duration::from_secs(1), &|_| {}).unwrap();
+        assert_eq!(release, first.release);
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
