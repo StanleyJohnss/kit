@@ -74,13 +74,24 @@
   // The fragment's elements, those in open shadow roots too.
   const elements = (root) => [...root.querySelectorAll('*')]
     .flatMap((box) => (box.shadowRoot ? [box, ...elements(box.shadowRoot)] : [box]));
-  // A page's boxes: its elements but the body, so that a box a script puts into html counts.
-  const boxesOf = (doc) => elements(doc.documentElement).filter((box) => box !== doc.body);
+  // A page's boxes: its elements but the head and the body, so that a box a script puts into
+  // html counts.
+  const boxesOf = (doc) => elements(doc.documentElement)
+    .filter((box) => box !== doc.body && box !== doc.head && box.parentNode !== doc.head);
+  // A box in the top layer, as a modal dialog or an open popover, shows over the page whatever
+  // its position; a browser that lacks one of the states has no such box.
+  const layered = (box) => [':modal', ':popover-open'].some((state) => {
+    try {
+      return box.matches(state);
+    } catch {
+      return false;
+    }
+  });
   // A fixed box has no offset parent, nor has a hidden one or one outside the body: these are
   // the boxes that are or may become fixed boxes that show.
   const loose = (boxes) => boxes.filter((box) => box.offsetParent === null);
   const fixedShown = (boxes, width) => boxes.some((box) => box.offsetParent === null
-    && seen(box, width) && getComputedStyle(box).position === 'fixed');
+    && (getComputedStyle(box).position === 'fixed' || layered(box)) && seen(box, width));
   const fit = (frame) => {
     const doc = frame.contentDocument;
     if (doc?.URL !== 'about:srcdoc' || !doc.body) return;
