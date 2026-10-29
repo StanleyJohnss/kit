@@ -1,4 +1,4 @@
-//! `kit issue`: show, comment on, edit, close, open and file Gitea issues.
+//! `kit issue`: list, show, comment on, edit, close, open and file Gitea issues.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,11 +10,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::gitea::{Repo, git, read_text, replace_once};
+use crate::gitea::{
+    Done, Repo, User, comment, comments, git, minute, print_comments, read_text, replace_once,
+};
 use crate::output::{print_json, usage};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// List issues, newest first: number, title, labels and last update.
+    Ls {
+        #[arg(long, value_enum, default_value_t = State::Open)]
+        state: State,
+        /// Only issues with this label.
+        #[arg(long, value_name = "NAME")]
+        label: Option<String>,
+    },
     /// Print an issue's state, title, URL and body, and with --comments its comments.
     Show {
         number: u64,
@@ -45,6 +55,24 @@ pub enum Command {
     },
     /// File a bug found outside the task, unless similar open issues exist.
     File(FileArgs),
+}
+
+/// The states `kit pr ls` and `kit issue ls` list.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum State {
+    Open,
+    Closed,
+    All,
+}
+
+impl State {
+    pub fn query(self) -> &'static str {
+        match self {
+            State::Open => "open",
+            State::Closed => "closed",
+            State::All => "all",
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -96,41 +124,26 @@ struct Issue {
     pull_request: Option<Value>,
 }
 
+/// An issue in `kit issue ls`.
 #[derive(Deserialize, Serialize)]
-struct Comment {
-    html_url: String,
-    #[serde(default)]
-    body: String,
-    created_at: String,
-    user: User,
-}
-
-#[derive(Deserialize, Serialize)]
-struct User {
-    login: String,
-}
-
-/// What a write did: one line, or one object with `--json`.
-#[derive(Serialize)]
-struct Done {
+struct Listed {
     number: u64,
-    action: &'static str,
-    url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
+    state: String,
+    title: String,
+    #[serde(default)]
+    labels: Vec<Label>,
+    user: User,
+    updated_at: String,
+    html_url: String,
+    #[serde(default, skip_serializing)]
+    pull_request: Option<Value>,
 }
 
-impl Done {
-    fn print(&self, json: bool) -> Result<()> {
-        if json {
-            return print_json(self);
-        }
-        match &self.detail {
-            Some(detail) => println!("#{} {} {} {detail}", self.number, self.action, self.url),
-            None => println!("#{} {} {}", self.number, self.action, self.url),
-        }
-        Ok(())
-    }
+#[derive(Deserialize, Serialize)]
+struct Label {
+    #[serde(skip_serializing)]
+    id: u64,
+    name: String,
 }
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
@@ -139,6 +152,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         _ => Repo::find(ctx)?,
     };
     match command {
+        Command::Ls { state, label } => list(ctx, &repo, state, label.as_deref()),
         Command::File(args) => file(ctx, &repo, args),
         Command::Show { number, comments } => show(ctx, &repo, number, comments),
         Command::Comment { number, file } => {
@@ -199,21 +213,41 @@ fn done(issue: &Issue, action: &'static str, detail: Option<String>) -> Done {
     Done { number: issue.number, action, url: issue.html_url.clone(), detail }
 }
 
-fn comment(repo: &Repo, number: u64, text: &str) -> Result<Done> {
-    let endpoint = format!("{}/comments", path(number));
-    let comment = repo.send("POST", &endpoint, &json!({ "body": text }))?;
-    let url = comment["html_url"].as_str().context("reading the new comment")?;
-    Ok(Done { number, action: "commented", url: url.to_owned(), detail: None })
+fn list(ctx: &Ctx, repo: &Repo, state: State, label: Option<&str>) -> Result<()> {
+    let mut endpoint =
+        format!("repos/{{owner}}/{{repo}}/issues?state={}&type=issues", state.query());
+    if let Some(name) = label {
+        // Gitea ignores a label it does not have and lists every issue.
+        let Some(label) = find_label(repo, name)? else {
+            return Err(usage(format!("{} has no label {name:?}", repo.slug)));
+        };
+        endpoint
+            .push_str(&format!("&labels={}", utf8_percent_encode(&label.name, NON_ALPHANUMERIC)));
+    }
+    let mut issues: Vec<Listed> = repo.pages(&endpoint)?;
+    issues.retain(|issue| issue.pull_request.is_none());
+    issues.sort_by_key(|issue| Reverse(issue.number));
+    if ctx.json {
+        return print_json(&issues);
+    }
+    for issue in &issues {
+        let mut line = format!("#{} {}", issue.number, issue.title);
+        if !issue.labels.is_empty() {
+            let names: Vec<&str> = issue.labels.iter().map(|label| label.name.as_str()).collect();
+            line.push_str(&format!(" [{}]", names.join(", ")));
+        }
+        line.push_str(&format!("  {}", minute(&issue.updated_at)));
+        if issue.state != "open" {
+            line.push_str(&format!(" {}", issue.state));
+        }
+        println!("{line}");
+    }
+    Ok(())
 }
 
 fn show(ctx: &Ctx, repo: &Repo, number: u64, with_comments: bool) -> Result<()> {
     let issue = read(repo, number)?;
-    let comments: Vec<Comment> = if with_comments {
-        let list = repo.get(&format!("{}/comments", path(number)))?;
-        serde_json::from_value(list).context("reading the comments")?
-    } else {
-        Vec::new()
-    };
+    let comments = if with_comments { comments(repo, number)? } else { Vec::new() };
     if ctx.json {
         let mut value = serde_json::to_value(&issue)?;
         if with_comments {
@@ -225,10 +259,7 @@ fn show(ctx: &Ctx, repo: &Repo, number: u64, with_comments: bool) -> Result<()> 
     if !issue.body.trim().is_empty() {
         println!("\n{}", issue.body.trim_end());
     }
-    for comment in &comments {
-        println!("\n--- {} {}  {}", comment.user.login, comment.created_at, comment.html_url);
-        println!("{}", comment.body.trim_end());
-    }
+    print_comments(&comments);
     Ok(())
 }
 
@@ -367,8 +398,8 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     let mut new = json!({ "title": args.title, "body": body });
     let mut warning = None;
     if let Some(name) = &args.label {
-        match label(repo, name)? {
-            Some(id) => new["labels"] = json!([id]),
+        match find_label(repo, name)? {
+            Some(label) => new["labels"] = json!([label.id]),
             None => warning = Some(format!("warning: {} has no label {name:?}", repo.slug)),
         }
     }
@@ -434,13 +465,8 @@ fn similar(repo: &Repo, title: &str) -> Result<Vec<Candidate>> {
     Ok(similar)
 }
 
-/// The id of the repository's label named `name`, ignoring case, looked for on every page.
-fn label(repo: &Repo, name: &str) -> Result<Option<u64>> {
-    #[derive(Deserialize)]
-    struct Label {
-        id: u64,
-        name: String,
-    }
+/// The repository's label named `name`, ignoring case, looked for on every page.
+fn find_label(repo: &Repo, name: &str) -> Result<Option<Label>> {
     let name = name.to_lowercase();
     for page in 1.. {
         let list = repo.get(&format!("repos/{{owner}}/{{repo}}/labels?limit=50&page={page}"))?;
@@ -449,7 +475,7 @@ fn label(repo: &Repo, name: &str) -> Result<Option<u64>> {
             break;
         }
         if let Some(label) = labels.into_iter().find(|label| label.name.to_lowercase() == name) {
-            return Ok(Some(label.id));
+            return Ok(Some(label));
         }
     }
     Ok(None)
