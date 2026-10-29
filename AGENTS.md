@@ -37,6 +37,19 @@ A study of ~5,900 transcripts from box and the Mac, about 260,000 agent commands
 - **The owner's requests:** options to choose from (~40 times), videos (~31), running only the
   affected tests (8), starting a project locally and opening it (~11), removing dashes (~11).
 
+A second count on 2026-10-29, by regex over the transcripts of both machines (Mac 3,873 Claude
+and Codex files, box 2,191; 261,000 shell commands), gives orders of magnitude. About 4,000
+commands in ~500 sessions read transcripts, ~1,300 of them inline Python that writes a parser
+again. Agents wrote about bugs outside their task in ~78 sessions and filed an issue in 26. ssh
+with a remote command ran ~4,300 times on the Mac and ~1,200 on box, mostly to read logs and
+files (`grep`, `head`, `tail`, `journalctl`, `docker logs`, `docker ps`), and Mac agents wrote
+their own `remote-read`, `run-remote` and `remote` (326 runs). acme-dashboard's `capture-app.sh`
+(98 runs) starts Studio, shoots a set of screens and stops the server with `pkill -f`;
+`compare.mjs` ran ~230 times, scratch `compare` and `cmp` scripts ~100 more. `sed -i` and
+`perl -i` appear in ~8,900 commands (Mac 4,694, box 4,236), ~270 scratch scripts have `edit` in
+their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `replace-lines` ran
+31 times), and box's worktree isolation refused `sed` with a computed value 76 times.
+
 ## Design rules
 
 1. **One operation is one plain command:** flags and file paths, no heredocs, `cd`, pipes or
@@ -118,8 +131,14 @@ Each PR is up to ~500 lines and delivers a working step.
 4. `kit dev`, `kit wait`.
 5. `kit film`, `kit render`.
 6. `kit site check`.
-7. `kit ssh run`, `kit deploy`.
+7. `kit ssh run`, `kit deploy`. `kit ssh run` is a PR of its own and waits for neither
+   `kit deploy` nor `kit film`.
 8. `kit test --changed`.
+9. `kit sessions`: `grep`, `cmds` and `scripts` over the transcripts.
+10. `kit issue file`, after step 3.
+11. `kit shot --pages` with `kit img diff` of two folders; `--serve` after step 4 and the
+    `kit shot` flags.
+12. `kit replace`.
 
 After step 1:
 
@@ -132,9 +151,9 @@ After step 1:
 
 ## Adoption check
 
-Two weeks after step 1, count the `kit` calls in Bash across the transcripts
-`~/.claude/projects/**/*.jsonl` and `~/.codex/sessions/**/*.jsonl[.zst]`, and compare them with
-the number of newly written `shot*.mjs`, `split*.py`, `crop*`, `measure*` and similar scripts.
+Two weeks after step 1, count the `kit` calls across the Claude Code and Codex transcripts with
+`kit sessions cmds`, and compare them with the newly written `shot*.mjs`, `split*.py`, `crop*`,
+`measure*` and similar scripts that `kit sessions scripts` counts.
 
 ## Process
 
