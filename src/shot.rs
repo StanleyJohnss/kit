@@ -448,30 +448,27 @@ fn write_capture(
     path: &Path,
     files: &mut Vec<FileResult>,
 ) -> Result<()> {
-    let image = match plan.slice {
-        Some(_) => Some(image::load_from_memory_with_format(bytes, image::ImageFormat::Png)?),
-        None => None,
+    let decode = || {
+        image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+            .context("decoding the screenshot")
     };
-    let mut capture = match &image {
+    let (mut capture, image) = if plan.format == sent_format(plan) {
+        std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()?
+            .into_dimensions()?;
+        let path = path.to_path_buf();
+        (FileResult { path, width, height, bytes: bytes.len() as u64, warnings: Vec::new() }, None)
+    } else {
         // With --slice a JPEG capture comes as a PNG, and kit compresses it.
-        Some(image) if plan.format != Format::Png => img::save(image, path, plan.format)?,
-        _ => {
-            std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
-            let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
-                .with_guessed_format()?
-                .into_dimensions()?;
-            let path = path.to_path_buf();
-            FileResult { path, width, height, bytes: bytes.len() as u64, warnings: Vec::new() }
-        }
+        let image = decode()?;
+        (img::save(&image, path, plan.format)?, Some(image))
     };
     capture.warnings = warnings;
     files.push(capture);
-    match (image, plan.slice) {
-        (Some(image), Some(height)) => {
-            img::slice_capture(&image, path, height, plan.format, files).context("slicing")
-        }
-        _ => Ok(()),
-    }
+    let Some(height) = plan.slice else { return Ok(()) };
+    let pixels = || image.map_or_else(decode, Ok);
+    img::slice_capture(path, height, plan.format, pixels, files).context("slicing")
 }
 
 /// The format Chromium sends: the capture's, or PNG with `--slice`, so that a JPEG capture and

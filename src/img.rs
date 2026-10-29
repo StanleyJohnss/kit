@@ -264,7 +264,7 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
         )));
     }
     check_size(w, h, format)?;
-    finish(ctx, write_all(&jobs, |_, image| Some(image.crop_imm(x, y, w, h))))
+    finish(ctx, write_all(&jobs, None, |_, image| Some(image.crop_imm(x, y, w, h))))
 }
 
 fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
@@ -288,7 +288,7 @@ fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
     }
     finish(
         ctx,
-        write_all(&jobs, |job, image| {
+        write_all(&jobs, None, |job, image| {
             let ((width, height), (to_width, to_height)) = (image.dimensions(), size(&job.input));
             let filter = match args.filter {
                 Some(Filter::Nearest) => FilterType::Nearest,
@@ -306,7 +306,7 @@ fn convert(ctx: &Ctx, args: ConvertArgs) -> Result<()> {
     for job in &jobs {
         check_size(job.input.width, job.input.height, job.format)?;
     }
-    finish(ctx, write_all(&jobs, |_, _| None))
+    finish(ctx, write_all(&jobs, None, |_, _| None))
 }
 
 fn slice(ctx: &Ctx, args: SliceArgs) -> Result<()> {
@@ -319,33 +319,34 @@ fn slice(ctx: &Ctx, args: SliceArgs) -> Result<()> {
     let (bases, _) = name_results(ctx, &args.files, args.out.as_deref(), "", None, None)?;
     let jobs = strip_jobs(bases, args.height, args.overlap, args.scale)?;
     check_paths(&jobs, &[], false)?;
-    finish(ctx, write_all(&jobs, |job, image| cut_strip(job, image, args.scale)))
+    finish(ctx, write_all(&jobs, None, |job, image| cut_strip(job, image, args.scale)))
 }
 
-/// Cuts a capture `kit shot` has just taken and listed last in `files` into strips of `height`
-/// rows next to its file, from its pixels and in its format, and lists them after it. A capture
-/// that fits in one strip gets none.
+/// Cuts a capture `kit shot` has just written and listed last in `files` into strips of
+/// `height` rows next to it, in its format, with the checks of `kit img slice`, and lists them
+/// after it. `pixels` gives the capture's pixels, which are not read from its file again. A
+/// capture that fits in one strip gets none.
 pub fn slice_capture(
-    image: &DynamicImage,
     path: &Path,
     height: u32,
     format: Format,
+    pixels: impl FnOnce() -> Result<DynamicImage>,
     files: &mut Vec<FileResult>,
 ) -> Result<()> {
-    let strips = match image.height() > height {
-        true => strip_rows(image.height(), height, 0),
-        false => Vec::new(),
-    };
-    for (index, &(top, rows)) in strips.iter().enumerate() {
-        check_size(image.width(), rows, format)?;
-        let strip = image.crop_imm(0, top, image.width(), rows);
-        files.push(save(&strip, &part_path(path, index + 1, format), format)?);
+    let capture = files.last_mut().expect("the capture is listed");
+    if capture.height <= height {
+        capture.warnings.extend(stale_parts(path, 0, format));
+        return Ok(());
     }
-    if let (Some(warning), Some(last)) = (stale_parts(path, strips.len(), format), files.last_mut())
-    {
-        last.warnings.push(warning);
-    }
-    Ok(())
+    let image = pixels()?;
+    let (width, total) = image.dimensions();
+    let input = Input { path: path.to_path_buf(), format, width, height: total };
+    let base = Job { input, path: path.to_path_buf(), format, rows: None, warnings: Vec::new() };
+    let jobs = strip_jobs(vec![base], height, 0, None)?;
+    check_paths(&jobs, &[], false)?;
+    let (strips, failure) = write_all(&jobs, Some(image), |job, image| cut_strip(job, image, None));
+    files.extend(strips);
+    failure.map_or(Ok(()), Err)
 }
 
 /// The strips of each base result: `<base name>-part1`, `-part2`… next to it.
@@ -730,14 +731,16 @@ fn check_size(width: u32, height: u32, format: Format) -> Result<()> {
 }
 
 /// Makes and writes the image of each job: `make` returns it, or `None` for the input as it is.
-/// Returns the files written and the error that stopped the run, if any.
+/// `taken` is the image of the first job's input when the caller has it already. Returns the
+/// files written and the error that stopped the run, if any.
 fn write_all(
     jobs: &[Job],
+    taken: Option<DynamicImage>,
     mut make: impl FnMut(&Job, &DynamicImage) -> Option<DynamicImage>,
 ) -> (Vec<FileResult>, Option<anyhow::Error>) {
     let mut results = Vec::new();
     let mut written = HashSet::new();
-    let mut decoded = None;
+    let mut decoded = jobs.first().zip(taken).map(|(job, image)| (job.input.path.as_path(), image));
     for job in jobs {
         match write_job(job, &written, &mut decoded, &mut make) {
             Ok(mut result) => {
