@@ -3,11 +3,11 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use image::{DynamicImage, GenericImageView, Rgba, RgbaImage, imageops};
+use image::{DynamicImage, GenericImageView, Rgb, RgbImage, Rgba};
 
 use super::{
     Format, Input, Job, check_paths, check_size, filter_for, finish, name_results, resize, save,
-    scale_side, stem, svg,
+    stem, svg,
 };
 use crate::Ctx;
 use crate::output::usage;
@@ -35,22 +35,16 @@ pub struct SheetArgs {
 }
 
 struct Theme {
-    background: Rgba<u8>,
+    background: Rgb<u8>,
     text: [u8; 3],
-    border: Rgba<u8>,
+    border: Rgb<u8>,
 }
 
-const LIGHT: Theme = Theme {
-    background: Rgba([255, 255, 255, 255]),
-    text: [34, 34, 34],
-    border: Rgba([208, 208, 208, 255]),
-};
+const LIGHT: Theme =
+    Theme { background: Rgb([255, 255, 255]), text: [34, 34, 34], border: Rgb([208, 208, 208]) };
 
-const DARK: Theme = Theme {
-    background: Rgba([30, 30, 34, 255]),
-    text: [230, 230, 230],
-    border: Rgba([72, 72, 78, 255]),
-};
+const DARK: Theme =
+    Theme { background: Rgb([30, 30, 34]), text: [230, 230, 230], border: Rgb([72, 72, 78]) };
 
 pub fn sheet(ctx: &Ctx, args: SheetArgs) -> Result<()> {
     // The sheet is named after the first image and replaces none of them.
@@ -73,9 +67,7 @@ pub fn sheet(ctx: &Ctx, args: SheetArgs) -> Result<()> {
     let sizes: Vec<_> = inputs
         .iter()
         .map(|input| match args.width {
-            Some(width) => {
-                (width, scale_side(input.height, f64::from(width) / f64::from(input.width)))
-            }
+            Some(width) => input.at_width(width),
             None => (input.width, input.height),
         })
         .collect();
@@ -99,22 +91,19 @@ pub fn sheet(ctx: &Ctx, args: SheetArgs) -> Result<()> {
     check_size(width, height, format)?;
 
     let theme = if args.dark { DARK } else { LIGHT };
-    let mut sheet = RgbaImage::from_pixel(width, height, theme.background);
+    let mut sheet = RgbImage::from_pixel(width, height, theme.background);
     let mut warnings = Vec::new();
     for (index, (mut input, label)) in inputs.into_iter().zip(&labels).enumerate() {
         let (column, row) = (index as u32 % cols, index / cols as usize);
         let x = gap + column * (cell + gap);
         let y = side(tops[row]);
         match svg::label(label, cell, text, theme.text)? {
-            Some(label) => imageops::overlay(&mut sheet, &label, i64::from(x), i64::from(y)),
-            None if warnings.is_empty() => warnings.push("no font for the labels".to_owned()),
+            Some(label) => paint(&mut sheet, &label, x, y),
+            None if warnings.is_empty() => warnings.push("no fonts for the labels".to_owned()),
             None => {}
         }
-        // An SVG is drawn at its size on the sheet rather than scaled from its own.
         let (to_width, to_height) = sizes[index];
-        if let Some(drawn) = &mut input.drawn {
-            *drawn = (to_width, to_height);
-        }
+        input.draw_at((to_width, to_height));
         let mut image = input.load()?;
         if image.dimensions() != (to_width, to_height) {
             let filter = filter_for(image.dimensions(), to_width, None);
@@ -122,19 +111,27 @@ pub fn sheet(ctx: &Ctx, args: SheetArgs) -> Result<()> {
         }
         let y = y + caption;
         frame(&mut sheet, x, y, to_width, to_height, theme.border);
-        match image.color().has_alpha() {
-            true => imageops::overlay(&mut sheet, &image, i64::from(x), i64::from(y)),
-            false => imageops::replace(&mut sheet, &image, i64::from(x), i64::from(y)),
-        }
+        paint(&mut sheet, &image, x, y);
     }
-    let sheet = DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(sheet).into_rgb8());
-    let mut file = save(&sheet, &path, format)?;
+    let mut file = save(&DynamicImage::ImageRgb8(sheet), &path, format)?;
     file.warnings = warnings;
     finish(ctx, (vec![file], None))
 }
 
+/// Paints `image` onto the sheet at `x`, `y`, over the background where it is transparent.
+fn paint(sheet: &mut RgbImage, image: &impl GenericImageView<Pixel = Rgba<u8>>, x: u32, y: u32) {
+    for (dx, dy, Rgba([r, g, b, alpha])) in image.pixels() {
+        let under = sheet.get_pixel_mut(x + dx, y + dy);
+        let alpha = u16::from(alpha);
+        for (channel, over) in under.0.iter_mut().zip([r, g, b]) {
+            let mixed = u16::from(over) * alpha + u16::from(*channel) * (255 - alpha);
+            *channel = ((mixed + 127) / 255) as u8;
+        }
+    }
+}
+
 /// Draws a line of `color` around the box at `x`, `y`, inside the gap that surrounds it.
-fn frame(sheet: &mut RgbaImage, x: u32, y: u32, width: u32, height: u32, color: Rgba<u8>) {
+fn frame(sheet: &mut RgbImage, x: u32, y: u32, width: u32, height: u32, color: Rgb<u8>) {
     let (left, top, right, bottom) = (x - 1, y - 1, x + width, y + height);
     for column in left..=right {
         sheet.put_pixel(column, top, color);

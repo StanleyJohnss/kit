@@ -187,12 +187,14 @@ inline Pillow snippets.
   and `--dark` puts the sheet on a dark background, for dark themes and light icons. A thin
   line frames each image, so a white page stays visible on white. The type grows with the
   images, so the labels stay readable when the sheet is shown smaller. Labels use the first
-  installed of Helvetica, Arial, Noto Sans, DejaVu Sans and Liberation Sans, or else any system
-  font; on a machine without fonts the sheet has no labels and a warning says so.
+  installed of Helvetica, Arial, Noto Sans, DejaVu Sans and Liberation Sans, or else the first
+  system face that is not monospaced, emoji or symbols; on a machine without fonts the sheet
+  has no labels and a warning says so.
 
-An SVG input is drawn through `resvg` at the size it declares, and `zoom` and `sheet` draw it
-at their size rather than scale a smaller drawing. Its text uses the system fonts, and images
-it links to are looked up next to it. The results of an SVG are PNG unless asked otherwise.
+An SVG input is drawn through `resvg` at the size it declares, rounded to whole pixels, and
+`zoom` and `sheet` draw it at their size, in the shape it declares, rather than scale a smaller
+drawing. Its text uses the system fonts, and images it links to are looked up next to it. The
+results of an SVG are PNG unless asked otherwise.
 
 Results go to `img/` in the output directory, named after the input with a suffix: `-crop`,
 `-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, `-sheet` after the first image, and none for

@@ -283,20 +283,14 @@ fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
         (None, None) => unreachable!("clap requires --scale or --width"),
     };
     let size = |input: &Input| match (args.scale, args.width) {
-        (Some(scale), _) => scaled_size(input.width, input.height, Some(scale)),
-        (None, to_width) => {
-            let to_width = to_width.unwrap_or(input.width);
-            (to_width, scale_side(input.height, f64::from(to_width) / f64::from(input.width)))
-        }
+        (Some(scale), _) => input.scaled(scale),
+        (None, to_width) => input.at_width(to_width.unwrap_or(input.width)),
     };
     let mut jobs = plan(ctx, &args.files, args.out.as_deref(), &suffix, None)?;
     for job in &mut jobs {
         let (to_width, to_height) = size(&job.input);
         check_size(to_width, to_height, job.format)?;
-        // An SVG is drawn at the new size rather than scaled from its own.
-        if let Some(drawn) = &mut job.input.drawn {
-            *drawn = (to_width, to_height);
-        }
+        job.input.draw_at((to_width, to_height));
     }
     finish(
         ctx,
@@ -361,7 +355,9 @@ pub fn slice_capture(
     }
     let image = pixels()?;
     let (width, total) = image.dimensions();
-    let input = Input { path: path.to_path_buf(), format, width, height: total, drawn: None };
+    let exact = (f64::from(width), f64::from(total));
+    let input =
+        Input { path: path.to_path_buf(), format, width, height: total, exact, drawn: None };
     let base = Job { input, path: path.to_path_buf(), format, rows: None, warnings: Vec::new() };
     let jobs = strip_jobs(vec![base], height, 0, None)?;
     check_paths(&jobs, &[], false)?;
@@ -435,12 +431,12 @@ fn cut_strip(job: &Job, image: &DynamicImage, scale: Option<f64>) -> Option<Dyna
 /// A size scaled by `scale`.
 fn scaled_size(width: u32, height: u32, scale: Option<f64>) -> (u32, u32) {
     let Some(scale) = scale else { return (width, height) };
-    (scale_side(width, scale), scale_side(height, scale))
+    (scale_side(f64::from(width), scale), scale_side(f64::from(height), scale))
 }
 
-/// A side scaled by `scale`, at least a pixel.
-fn scale_side(side: u32, scale: f64) -> u32 {
-    ((f64::from(side) * scale).round() as u32).max(1)
+/// A side scaled by `scale` and rounded, at least a pixel.
+fn scale_side(side: f64, scale: f64) -> u32 {
+    ((side * scale).round() as u32).max(1)
 }
 
 #[derive(Serialize)]
@@ -603,18 +599,21 @@ struct Input {
     format: Format,
     width: u32,
     height: u32,
+    /// The size before rounding: an SVG declares fractions of a pixel.
+    exact: (f64, f64),
     /// For an SVG: the size `load` draws it at, its own unless a command scales it.
     drawn: Option<(u32, u32)>,
 }
 
 impl Input {
-    /// Reads the header, or the size an SVG declares. A file that is missing or is not an image
-    /// is a usage error. Results of an SVG are PNG.
+    /// Reads the header, or the size an SVG declares, rounded to whole pixels. A file that is
+    /// missing or is not an image is a usage error. Results of an SVG are PNG.
     fn open(path: &Path) -> Result<Input> {
         if svg::is_svg(path) {
-            let (width, height) = svg::size(path)?;
-            let drawn = Some((width, height));
-            return Ok(Input { path: shown(path)?, format: Format::Png, width, height, drawn });
+            let exact = svg::size(path)?;
+            let (width, height) = (scale_side(exact.0, 1.0), scale_side(exact.1, 1.0));
+            let (path, drawn) = (shown(path)?, Some((width, height)));
+            return Ok(Input { path, format: Format::Png, width, height, exact, drawn });
         }
         let reader = reader(path)?;
         let format = match reader.format() {
@@ -623,14 +622,32 @@ impl Input {
             _ => Format::Png,
         };
         let (width, height) = reader.into_dimensions().map_err(|error| unreadable(path, &error))?;
-        Ok(Input { path: shown(path)?, format, width, height, drawn: None })
+        let (path, exact) = (shown(path)?, (f64::from(width), f64::from(height)));
+        Ok(Input { path, format, width, height, exact, drawn: None })
+    }
+
+    /// The size scaled by `scale`.
+    fn scaled(&self, scale: f64) -> (u32, u32) {
+        (scale_side(self.exact.0, scale), scale_side(self.exact.1, scale))
+    }
+
+    /// The size scaled to `width`, of the same shape.
+    fn at_width(&self, width: u32) -> (u32, u32) {
+        (width, scale_side(self.exact.1, f64::from(width) / self.exact.0))
+    }
+
+    /// Makes `load` draw an SVG at `size` rather than at its own size to be scaled after.
+    fn draw_at(&mut self, size: (u32, u32)) {
+        if let Some(drawn) = &mut self.drawn {
+            *drawn = size;
+        }
     }
 
     fn load(&self) -> Result<DynamicImage> {
         if let Some((width, height)) = self.drawn {
             // The image crate limits what it decodes; an SVG that declares a huge size gets the
             // limit of results.
-            if u64::from(width) * u64::from(height) > MAX_PIXELS {
+            if too_many_pixels(width, height) {
                 let path = self.path.display();
                 let problem =
                     format!("drawn at {width}x{height}, it has more than {MAX_PIXELS} pixels");
@@ -755,12 +772,15 @@ fn check_paths(jobs: &[Job], others: &[&Input], exact: bool) -> Result<()> {
 /// crate reads by default, so kit can open its own results again.
 const MAX_PIXELS: u64 = 100_000_000;
 
+fn too_many_pixels(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) > MAX_PIXELS
+}
+
 /// Refuses a result that kit could not read back or its format cannot hold.
 fn check_size(width: u32, height: u32, format: Format) -> Result<()> {
-    let pixels = u64::from(width) * u64::from(height);
-    let problem = if pixels == 0 {
+    let problem = if u64::from(width) * u64::from(height) == 0 {
         "has no pixels".to_owned()
-    } else if pixels > MAX_PIXELS {
+    } else if too_many_pixels(width, height) {
         format!("has more than {MAX_PIXELS} pixels")
     } else if width.max(height) > format.max_side() {
         format!("does not fit {}, which holds {} px on a side", format.name(), format.max_side())
