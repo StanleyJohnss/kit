@@ -73,7 +73,8 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
      acme-dashboard, folio, polyshop, Sundial, ratecard, acme-mascot);
    - otherwise the system temporary directory.
 
-   Without an explicit `--out`, `kit` never writes into files under git.
+   Without an explicit `--out`, `kit` never writes into files under git. The exception is
+   `kit replace`, which edits the files its PATHs name.
 7. **Images inside the binary:** the `image` crate, `resvg` for SVG. Pillow, ImageMagick, sharp
    and `sips` are not needed.
 8. **The only external dependencies are Chromium and ffmpeg**, besides git, tea and ssh.

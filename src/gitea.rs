@@ -26,10 +26,43 @@ impl Repo {
         let slug = project.slug.clone().ok_or_else(|| {
             usage(format!("{}: no origin remote to take OWNER/REPO from", project.root.display()))
         })?;
+        Repo::new(slug, project.root.clone())
+    }
+
+    /// The repository `--repo` names: `OWNER/REPO`, or `REPO` of the owner of origin's slug;
+    /// without `--repo` the project's. Works outside a project when it needs no origin.
+    pub fn named(ctx: &Ctx, name: Option<&str>) -> Result<Repo> {
+        let Some(name) = name else { return Repo::find(ctx) };
+        let part = |part: &str| {
+            !part.is_empty()
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        let slug = match name.split_once('/') {
+            Some((owner, repo)) if part(owner) && part(repo) => name.to_owned(),
+            None if part(name) => {
+                let origin = ctx.project.as_ref().and_then(|project| project.slug.as_deref());
+                let owner = origin.and_then(|slug| slug.split_once('/')).ok_or_else(|| {
+                    usage(format!(
+                        "--repo {name}: no origin to take the owner from; give OWNER/REPO"
+                    ))
+                })?;
+                format!("{}/{name}", owner.0)
+            }
+            _ => return Err(usage(format!("--repo {name:?}: expected NAME or OWNER/REPO"))),
+        };
+        let root = match &ctx.project {
+            Some(project) => project.root.clone(),
+            None => std::env::current_dir().context("reading the current directory")?,
+        };
+        Repo::new(slug, root)
+    }
+
+    /// `slug` through tea run in `root`; exits 3 without tea.
+    fn new(slug: String, root: PathBuf) -> Result<Repo> {
         let tea = tools::on_path("tea").ok_or_else(|| {
             missing("tea is not on PATH: install it and set up the selfhost login (kit doctor)")
         })?;
-        Ok(Repo { slug, root: project.root.clone(), tea })
+        Ok(Repo { slug, root, tea })
     }
 
     pub fn get(&self, endpoint: &str) -> Result<Value> {
