@@ -749,10 +749,11 @@ pub async fn element_clip(
 /// ones in the viewport become absolute with their size, without transitions, as far from the
 /// left of the page as from the left of the viewport and at the same distance from the top of
 /// the page as from the top of the viewport, or from the bottom when their middle is below the
-/// middle of the viewport: a full-height sidebar stays at the top. A fixed element with a size parked outside the viewport, such as a closed
-/// drawer or bottom sheet, is hidden: as absolute it would enlarge the page, and left fixed it
-/// would be painted under the first viewport of a capture beyond it. A fixed element with no
-/// size, such as a wrapper of toasts, is moved like the others.
+/// middle of the viewport: a full-height sidebar stays at the top. A fixed element with a size
+/// parked outside the viewport, such as a closed drawer or bottom sheet, is hidden: as absolute
+/// it would enlarge the page, and left fixed it would be painted under the first viewport of a
+/// capture beyond it. A fixed element with no size, such as a wrapper of toasts, is moved like
+/// the others.
 const PREPARE: &str = "(options, [, pageHeight]) => {
   const roots = [document];
   for (let index = 0; index < roots.length; index++) {
