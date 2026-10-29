@@ -789,6 +789,22 @@ const CHECK: &str = r#"  const shown = (node) => {
     return found;
   };
   const flat = (text) => (text || '').replace(/\s+/g, ' ').trim();
+  // innerText gives a hidden element's whole text and leaves out shadow roots, so a hidden
+  // element has none and the visible text of open shadow roots follows the element's own.
+  const rendered = (node) =>
+    node.getClientRects().length > 0 || getComputedStyle(node).display === 'contents';
+  const shadowText = (root) => {
+    const parts = [];
+    for (const node of [root, ...root.querySelectorAll('*')]) {
+      if (!node.shadowRoot || !rendered(node)) continue;
+      for (const child of node.shadowRoot.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) parts.push(child.data);
+        else if (child instanceof HTMLElement && rendered(child)) parts.push(child.innerText);
+      }
+      parts.push(shadowText(node.shadowRoot));
+    }
+    return parts.join(' ');
+  };
   const cut = (text, length) => (text.length > length ? text.slice(0, length) + '…' : text);
   const describe = (node) => {
     const classes = [...node.classList].slice(0, 2).map((name) => '.' + name).join('');
@@ -817,7 +833,8 @@ const CHECK: &str = r#"  const shown = (node) => {
     case 'text': {
       const scope = check.in ? all(check.in)[0] : document.body;
       if (!scope) return [false, `no match for ${check.in}`];
-      const text = flat(scope.innerText);
+      if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
+      const text = flat(`${scope.innerText} ${shadowText(scope)}`);
       const at = text.toLowerCase().indexOf(check.text);
       if (at < 0) return [false, `the text is "${cut(text, 120)}"`];
       const from = Math.max(0, at - 20);
