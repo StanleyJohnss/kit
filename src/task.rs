@@ -130,7 +130,9 @@ fn start(ctx: &Ctx, name: &str) -> Result<()> {
             let removed = git(root, &["worktree", "remove", "--force", &path_text]);
             bail!(match removed.and_then(|_| git(root, &["branch", "-q", "-D", branch])) {
                 Ok(_) => format!("{error}; removed the new worktree and the branch {branch}"),
-                Err(_) if path.exists() => format!("{error}; the worktree stays at {path_text}"),
+                Err(_) if path.exists() => {
+                    format!("{error}; the worktree {path_text} and the branch {branch} stay")
+                }
                 Err(_) => format!("{error}; removed the new worktree, the branch {branch} stays"),
             });
         }
