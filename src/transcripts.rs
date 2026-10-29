@@ -369,29 +369,26 @@ fn arguments(input: &Value, command: &str) -> String {
 
 /// The shell commands of a Codex `exec` call, one per line. Its input is JavaScript that calls
 /// `tools.exec_command({cmd:"..."})`, so each `cmd` string literal is unescaped. None when the
-/// input holds no such literal.
+/// input holds no such literal, or when a `cmd` value is built some other way (`"cat "+p`, a
+/// template literal, a variable): then the caller searches the raw input.
 fn commands(input: &str) -> Option<String> {
     let mut commands = Vec::new();
     let mut rest = input;
     while let Some(at) = rest.find("cmd") {
         rest = &rest[at + 3..];
-        let Some(literal) = rest
-            .strip_prefix('"')
-            .unwrap_or(rest)
-            .trim_start()
-            .strip_prefix(':')
-            .and_then(|value| value.trim_start().strip_prefix('"'))
+        let Some(value) = rest.strip_prefix('"').unwrap_or(rest).trim_start().strip_prefix(':')
         else {
             continue;
         };
+        let literal = value.trim_start().strip_prefix('"')?;
         let mut command = String::new();
-        // Past the closing quote, or nothing left when the literal is not closed.
-        rest = "";
+        let mut closed = false;
         let mut chars = literal.char_indices();
         while let Some((at, c)) = chars.next() {
             match c {
                 '"' => {
                     rest = &literal[at + 1..];
+                    closed = true;
                     break;
                 }
                 '\\' => match chars.next().map(|(_, c)| c) {
@@ -407,6 +404,10 @@ fn commands(input: &str) -> Option<String> {
                 },
                 c => command.push(c),
             }
+        }
+        // The literal must be the whole value, followed by the next key or the object's end.
+        if !closed || !rest.trim_start().starts_with([',', '}']) {
+            return None;
         }
         commands.push(command);
     }

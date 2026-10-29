@@ -647,7 +647,8 @@ the transcript entries that hold PATTERN, newest first:
   `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
   another tool, such as Write's path and content) and `output` (what a call returned). A Codex
   `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
-  one per line.
+  one per line, when each `cmd` is a lone string literal. A `cmd` built another way
+  (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search.
 - An entry repeated in several files (a resumed or forked session) prints once: a call and its
   output by the call id, text by the line's id.
 
