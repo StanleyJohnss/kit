@@ -8,7 +8,8 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -270,16 +271,18 @@ fn ready_or_stop(
 /// Waits until `url` answers 200, while the server runs. A request may take all the time left,
 /// since a page compiled on its first request can take longer than kit wait's 5 seconds.
 fn until_ready(record: &Record, url: &str, deadline: Instant, timeout: u64) -> Result<()> {
-    let target = wait::Target::url(url.to_owned(), 200)?;
+    let target = Arc::new(wait::Target::url(url.to_owned(), 200)?);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let seen = match target.check(left) {
-            Ok(_) => return Ok(()),
-            Err(seen) => seen,
-        };
+        let checked = check(&target, left);
+        // Also after a request that succeeded: the signal came while it ran.
         if process::interrupted() != 0 {
             bail!("{url}: interrupted");
         }
+        let seen = match checked {
+            Ok(_) => return Ok(()),
+            Err(seen) => seen,
+        };
         // The shell, the group's leader, runs as long as the command it started.
         if !process::alive(record.pid) {
             bail!("{url}: the server exited before it answered");
@@ -288,6 +291,23 @@ fn until_ready(record: &Record, url: &str, deadline: Instant, timeout: u64) -> R
             bail!("{url}: gave up after {timeout}s: {seen}");
         }
         thread::sleep(wait::POLL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+/// `target.check(limit)` on a thread of its own, so a signal ends the wait within `wait::POLL`
+/// instead of after a request that can take all the time left; that request runs on until kit
+/// exits.
+fn check(target: &Arc<wait::Target>, limit: Duration) -> Result<String, String> {
+    let (sender, receiver) = mpsc::channel();
+    let request = Arc::clone(target);
+    thread::spawn(move || sender.send(request.check(limit)));
+    loop {
+        match receiver.recv_timeout(wait::POLL) {
+            Ok(seen) => return seen,
+            Err(RecvTimeoutError::Timeout) if process::interrupted() == 0 => {}
+            Err(RecvTimeoutError::Timeout) => return Err("interrupted".into()),
+            Err(RecvTimeoutError::Disconnected) => return Err("the request failed".into()),
+        }
     }
 }
 
