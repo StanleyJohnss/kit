@@ -46,8 +46,9 @@ come from the transcript study described there.
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
-  - `[site]`: `forbidden`, the words `kit site check` reports in visible text, and
-    `indexable`, whether search engines may index the live site (by default `true`);
+  - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
+    text, `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
+    whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
@@ -213,9 +214,34 @@ Flags, with what agents used in ~480 scratch scripts:
   keep its format. A JPEG capture to slice comes from Chromium as a PNG, and kit compresses the
   capture and each strip once. kit's JPEG keeps colour at full resolution and is about 1.4 times
   larger than Chromium's at the same quality.
+- `--sheet` and `--look` make images an agent reads whole. Claude Code's Read keeps an image
+  as it is up to 2000 px a side and 4784 patches of 28 px, Codex's image view up to 2048 px and
+  2500 patches of 32 px, and Claude Code recompresses a PNG over about 3 MB (read from Claude
+  Code 2.1.312 and Codex 0.159.2 on 2026-10-29). kit keeps within 1568 px a side and 2400
+  patches of 32 px: a 1440 wide image may be 1568 tall (2205 patches). Agents looked at 4 to 8
+  separate images per check, and at full pages shrunk until the text was unreadable.
+- `--sheet` adds one PNG after a target's captures, `<name>-sheet.png` next to them, with every
+  capture under its label: widths across, schemes down, each scaled by one factor of its CSS
+  pixels so the widths compare, the sheet within the budget. A capture taller than its cell
+  shows its top, and a second line of its label says how much in CSS pixels:
+  `top 878 of 17192 px`.
+  With `--pages` each page gets its sheet. `--sheet` does not go with `--all` or `--steps`.
+- `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
+  instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
+  then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
+  disk under the name its strips start with; one within the budget is listed itself.
+  `--look` with `--dpr` or `--slice` exits with 2.
+
+  ```
+  $ kit shot localhost:4329/pricing --width 1440,390 --scheme light,dark --full --look --sheet
+  .../pricing-1440-light-part1.png 1440x1568 133 KB
+  ...
+  .../pricing-390-dark-part6.png 390x931 43 KB
+  .../pricing-sheet.png 1567x1536 536 KB
+  ```
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
-- `--steps FILE` runs a scenario of opens, clicks and typing and saves the captures it names;
-  see "Steps" below.
+- `--steps FILE` runs a scenario of opens, clicks, typing and checks, prints the checks and
+  saves the captures it names; see "Steps" below.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` gets at least 5 seconds more.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
@@ -270,9 +296,9 @@ preset too; `width` and `scheme` need at least one value.
 
 ### Steps
 
-`kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme and saves the
-captures the file names. The file is TOML: an optional `on-open` script and a list of
-`[[steps]]`, one action each. The example is the Mini App screens of a box review session (the
+`kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
+checks and saves the captures the file names. The file is TOML: an optional `on-open` script
+and a list of `[[steps]]`, one action or check each. The example is the Mini App screens of a box review session (the
 scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
 
 ```toml
@@ -334,7 +360,9 @@ The actions:
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
-  function, and its exception fails the step.
+  function, and its exception fails the step. A value other than `undefined` prints on a line
+  as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
+  step can act and then print what the page shows.
 - `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view.
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
   ignoring case and runs of spaces.
@@ -352,11 +380,14 @@ The actions:
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
 
-A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist. A
+A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
+`timeout = MS` in a step that waits for an element, or in a check, sets its own limit. A
 mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
 step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
-do a key name `press` does not know, a blank `click-text`, a file with no `shot` step, two
-captures that write one file, an `--out` file name and a target that is not a URL. Names that
+do a key name `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
+`open`, `wait = MS`, `js`, `shot` or `scroll = "top"`/`"bottom"`, two captures that write one
+file, an `--out` file name and a target that is not a URL. A file with no `shot` step writes
+no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
 next `open`; the other stages and views go on, and kit lists the captures and exits with 1, one
@@ -367,6 +398,62 @@ exists; a failed `on-open` names the open it followed, `393px, on-open after ste
 captures of the attempt it cut short; when the last attempt reloads too, the line of the reload
 follows the stages that failed before it. So a click that navigates fails the view, naming the
 stage it was in and leaving none of that stage's captures: open the URL instead.
+
+#### Checks
+
+A check waits up to 5 seconds (or its `timeout = MS`) until it holds, then prints one line,
+`OK` or `FAIL`, with the view, the step and what kit saw. A failing check does not stop its
+stage. Selectors of checks reach into open shadow roots, as Playwright's do, and visible means
+what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibility: hidden`.
+
+- `expect-visible = "CSS"`: a match is visible. FAIL says `no match` or `2 matches, all
+  hidden`.
+- `expect-hidden = "CSS"`: no match is visible, or there is none. FAIL names the visible one,
+  `button.inner "Save" in the shadow root of x-form`.
+- `expect-text = "..."`, with `in = "CSS"` for the first match instead of the page: the visible
+  text contains the string, ignoring case and runs of spaces as `click-text` does. The text of
+  open shadow roots follows the element's own, and a hidden `in` element has none. FAIL prints
+  the first 120 characters of the text searched.
+- `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
+  `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
+  a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the
+  whole URL as it is (`**/checkout?step=*`). FAIL prints the URL.
+- `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included, as in
+  Playwright's `toHaveCount`. FAIL prints the count.
+- `expect-focus = "CSS"`: the focused element matches, looking through open shadow roots and
+  same-origin frames; a shadow host or frame that holds the focus matches too. FAIL describes
+  the focused element, or says nothing is focused.
+- `expect-attr = "CSS"` with `attr = "NAME"` and `value = "..."`: the first match's attribute
+  equals the value; without `value` the attribute exists. `expect-value = "CSS"` with
+  `value = "..."`: the current value of the first match, a form control.
+
+The example checks vaultly's header menu, which appdock's scratch `interact.mjs` checked by
+printing `isVisible()`, `aria-expanded` and `document.activeElement`:
+
+```toml
+# kit shot http://127.0.0.1:4329/ --steps menu.toml --width 1440
+[[steps]]
+click = "[aria-controls=menu-product]"
+[[steps]]
+expect-attr = "[aria-controls=menu-product]"
+attr = "aria-expanded"
+value = "true"
+[[steps]]
+expect-visible = "#menu-product"
+[[steps]]
+press = "Escape"
+[[steps]]
+expect-hidden = "#menu-product"
+[[steps]]
+expect-focus = "[aria-controls=menu-product]"
+# OK 1440px step 6 (expect-focus "[aria-controls=menu-product]"): button.nav-trigger "Product"
+```
+
+The lines come in the order of the run, captures among them; page errors and console errors
+of a view follow its lines once each as `warning 1440px: page error: ...`. The last line counts
+the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1 after every view ran. `--json`
+prints the captures and a `{result, view, step, action, text}` object per line, with `result`
+`ok`, `fail`, `value` or `warning`.
 
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.
@@ -1284,9 +1371,18 @@ with a line break exit with 2, and so does a `--timeout` too large for the clock
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--reduced-motion] [--timeout 30]` opens every page of a
-site at 1440, 390 and 360 and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
-`tests/a11y.spec.ts` do.
+`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--timeout 30]` opens
+every page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
+`tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
+1440, 390 and 360; a width outside 1 to 10000 and an empty `widths` exit 2. A phone-only site,
+such as box's Mini App, takes its own width:
+
+```toml
+[site]
+widths = [393]
+dashes = false
+```
+
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
 site over HTTP as well, or alone without TARGET. The pages are, in order:
 
@@ -1317,8 +1413,9 @@ kit: problems on 4 of 22 pages
 - `status N`: a response other than 200;
 - `page error` and `console error`: what Playwright's `pageerror` and `console` events give,
   except the failed load of a page whose status is already reported;
-- overflow at any of the three widths, the line of `kit probe` after the width;
-- `dash`: an em or en dash in visible text;
+- overflow at any width, the line of `kit probe` after the width;
+- `dash`: an em or en dash in visible text, unless `dashes = false` in `[site]`, for sites that
+  use them on purpose, in ranges such as 50–199 and in Russian punctuation;
 - `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
   case, such as `forbidden = ["бета", "демо", "макет"]`; an empty word exits 2;
 - `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
@@ -1326,9 +1423,9 @@ kit: problems on 4 of 22 pages
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
   renamed;
-- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at 1440, one line per rule:
-  the first element, how many more there are, and what is wrong with the first. axe-core 4.13.0
-  is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
+- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at the first width, one line
+  per rule: the first element, how many more there are, and what is wrong with the first.
+  axe-core 4.13.0 is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
   sandboxed frames, where axe cannot run and would hold the audit up. A page that is not HTML,
   such as a feed, is not audited;
