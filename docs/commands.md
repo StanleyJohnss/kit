@@ -1240,10 +1240,11 @@ the transcript entries that hold PATTERN, newest first:
   `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
   one per line, when each `cmd` is a lone string literal. A `cmd` built another way
   (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search. kit reads
-  the JavaScript literal by literal, so `cmd` inside a string is not a key. Each string literal
-  that starts with `*** Begin Patch`, passed to `tools.apply_patch` directly or through a
-  variable, is searched on its own, unescaped, as an `apply_patch` command, and is cut out of
-  the JavaScript, so a patch prints once.
+  the JavaScript literal by literal and passes over `//` and `/* */` comments, so `cmd` inside
+  a string or a comment is not a key. Each literal that starts with `*** Begin Patch`, passed to
+  `tools.apply_patch` directly or through a variable, is searched on its own, unescaped, as an
+  `apply_patch` command, and is cut out of the JavaScript, so a patch prints once. A template
+  with `${...}` and the first part of a concatenation stay in the JavaScript.
 - An entry repeated in several files (a resumed or forked session) prints once: a call and its
   output by the call id, text by the line's id.
 
