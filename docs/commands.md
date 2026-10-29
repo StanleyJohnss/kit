@@ -1300,14 +1300,19 @@ kit: problems on 3 of 5 pages
   `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
   once.
 
-When `/robots.txt` does not load at all, the live check stops there. Pages are fetched one at a
-time: the 344 pages of astro.build take about two minutes.
+A certificate that expires within 14 days is a warning, which leaves the exit code alone, on the
+first report of an `https://` URL on its host: the www twin's on its own line, URL's host's on
+`/robots.txt`. Automatic renewal starts with 30 days left, so by then it has been failing.
+kit's TLS verifier is the platform's, as reqwest's is, and records each host's certificate as
+it checks it, through the proxy tunnel too. Hosts without a report of their own, such as an
+image CDN or a redirect's target off the site, get no warning:
 
-Next:
+```
+/robots.txt warning: certificate for verifio.example expires on 2026-11-08, in 10 days
+```
 
-- `--live`: a certificate that expires within 14 days. reqwest gives no certificate through the
-  proxy tunnel, so it needs a TLS verifier of kit's own that records it;
-- `--live`: fetch pages in parallel.
+When `/robots.txt` does not load at all, the live check stops there. Pages are fetched 8 at a
+time and print in sitemap order: the 344 pages of astro.build take about 15 seconds.
 
 ## kit test — test selection
 

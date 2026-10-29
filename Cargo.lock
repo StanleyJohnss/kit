@@ -1037,6 +1037,7 @@ dependencies = [
  "reqwest",
  "resvg",
  "rustls",
+ "rustls-platform-verifier",
  "ruzstd",
  "serde",
  "serde_json",
