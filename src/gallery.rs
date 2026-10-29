@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::Ctx;
 use crate::img::{self, Format};
 use crate::output::{print_json, size, usage};
-use crate::project::{absolute, default_out, words};
+use crate::project::{default_out, words};
 
 const CSS: &str = include_str!("gallery.css");
 const SCRIPT: &str = include_str!("gallery.js");
@@ -60,7 +60,10 @@ struct Page {
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let files = options(&args.files)?;
-    let title = args.title.clone().unwrap_or_else(|| default_title(&args.files));
+    let title = match &args.title {
+        Some(title) => title.clone(),
+        None => default_title(&args.files)?,
+    };
     let stem = Some(words(&title)).filter(|stem| !stem.is_empty());
     let name = format!("{}.html", stem.as_deref().unwrap_or("gallery"));
     // An .html name is the page; any other, or one that ends in `/` or `/.`, names a directory
@@ -88,16 +91,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if files.iter().any(|file| img::same_file(file, &path)) {
         return Err(usage(format!("{}: the page would replace an option", path.display())));
     }
-    // The page keeps its choice under a key of its options' names and contents, so a page of
-    // other options with the same title starts afresh. FNV-1a stays the same across Rust
-    // releases.
+    // The page keeps its choice under a key of its options' names and contents, each after its
+    // length so that no two sets of options run together, and a page of other options with
+    // the same title starts afresh. FNV-1a stays the same across Rust releases.
     let mut key = 0xcbf2_9ce4_8422_2325_u64;
     let mut cards = String::new();
     for (index, (file, name)) in files.iter().zip(names(&files)).enumerate() {
         let bytes =
             std::fs::read(file).map_err(|error| usage(format!("{}: {error}", file.display())))?;
-        for byte in name.bytes().chain(bytes.iter().copied()) {
-            key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        let lengths = [name.len(), bytes.len()].map(|length| (length as u64).to_le_bytes());
+        for part in [&lengths[0][..], name.as_bytes(), &lengths[1][..], &bytes] {
+            for &byte in part {
+                key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
         }
         cards.push_str(&card(&label(index), &name, &body(file, &bytes)?));
     }
@@ -170,11 +176,16 @@ fn kind(path: &Path) -> Option<Kind> {
 }
 
 /// The first option's folder, or the folder given first.
-fn default_title(inputs: &[PathBuf]) -> String {
-    let first = absolute(&std::env::current_dir().unwrap_or_default().join(&inputs[0]));
-    let folder = if first.is_dir() { Some(first.as_path()) } else { first.parent() };
-    let name = folder.and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned());
-    name.unwrap_or_else(|| "gallery".into())
+fn default_title(inputs: &[PathBuf]) -> Result<String> {
+    let first = img::shown(&inputs[0])?;
+    let mut folder =
+        if first.is_dir() { first.clone() } else { first.parent().unwrap_or(&first).to_path_buf() };
+    if folder.file_name().is_none() {
+        // A name that ends in `..` after a symlink: the folder the kernel lands in.
+        folder = folder.canonicalize().unwrap_or(folder);
+    }
+    let name = folder.file_name().map(|name| name.to_string_lossy().into_owned());
+    Ok(name.unwrap_or_else(|| "gallery".into()))
 }
 
 /// Whether an HTML file is a page of kit's: its head, where kit puts the mark, carries it.

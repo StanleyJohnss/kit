@@ -304,9 +304,9 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   An SVG draws `currentColor`, and the fill of a mark that sets none, in each background's ink.
   A larger SVG shows on light and on dark, a larger raster image as it is, and an HTML fragment
   in a frame as tall as its content, which follows the content and the page's width. A fragment
-  that grows with its frame, as a `100vh` screen does, or has no height in the flow, as a fixed
-  dialog, gets a frame 720 px tall to scroll in. A fragment carries its styles and images in
-  itself.
+  whose boxes grow or move with the frame's height, as a `100vh` hero or a bar fixed to the
+  bottom does, gets a frame 720 px tall to scroll in. A fragment carries its styles and images
+  in itself.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
   choice when it reloads, for the same set of options, and follows the system's light or dark

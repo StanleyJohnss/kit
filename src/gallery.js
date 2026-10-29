@@ -45,10 +45,11 @@
     for (const size of hero.parentElement.querySelectorAll('.sizes img')) size.src = hero.src;
   }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at
-  // that height. Content that grows or moves with the frame, as a 100vh hero or a fixed dialog
-  // does, gets a screen of 720 px to scroll in. A frame fits again when its width or its
-  // content's size changes.
+  // that height. Content that grows or moves with the frame's height, as a 100vh hero or a bar
+  // fixed to the bottom does, gets a screen of 720 px to scroll in. A frame fits again when its
+  // width or its content's size changes.
   const SCREEN = 720;
+  const PROBE = 100;
   const fit = (frame) => {
     const doc = frame.contentDocument;
     if (doc?.URL !== 'about:srcdoc' || !doc.body) return;
@@ -62,21 +63,26 @@
       const bar = doc.compatMode === 'CSS1Compat' ? frame.clientHeight - page.clientHeight : 0;
       if (bar > 0) frame.style.height = `${height + border + bar}px`;
     };
-    // The lowest edge of the content's boxes, fixed ones too.
-    const bottom = () => [...doc.body.querySelectorAll('*')]
-      .reduce((low, element) => Math.max(low, element.getBoundingClientRect().bottom), 0);
-    // Measured from the top with no scrollbars: a frame of no height would get a vertical one,
-    // and the content would wrap narrower than it shows.
-    view.scrollTo(0, 0);
-    const overflow = page.style.overflow;
-    page.style.overflow = 'hidden';
+    // The lower edges of the content's boxes, fixed ones too.
+    const bottoms = () => [...doc.body.querySelectorAll('*')]
+      .map((element) => element.getBoundingClientRect().bottom);
+    // In a frame of no height the page would get a vertical scrollbar and wrap narrower than it
+    // shows, so it is measured without one, unless it always shows one.
+    const root = getComputedStyle(page).overflowY;
+    const viewport = root === 'visible' ? getComputedStyle(doc.body).overflowY : root;
+    const scrollbar = page.style.scrollbarWidth;
+    if (viewport !== 'scroll') page.style.scrollbarWidth = 'none';
+    view.scrollTo({ left: 0, top: 0, behavior: 'instant' });
     show(0);
     const natural = page.scrollHeight;
-    const low = bottom();
-    page.style.overflow = overflow;
+    page.style.scrollbarWidth = scrollbar;
+    // Taller than the content, a page that does not depend on its frame stays as it is.
+    show(natural + PROBE);
+    const [grown, low] = [page.scrollHeight > natural + PROBE + 1, bottoms()];
     show(natural);
-    if (page.scrollHeight > natural + 1 || Math.abs(bottom() - low) > 1) show(SCREEN);
-    view.scrollTo(x, y);
+    const moved = bottoms().some((bottom, index) => Math.abs(bottom - low[index]) > 1);
+    if (grown || moved) show(SCREEN);
+    view.scrollTo({ left: x, top: y, behavior: 'instant' });
   };
   // While frames fit, a spacer holds the page's height, so the scroll does not move. A change
   // on the body itself would stop the browser from keeping the content in view.
