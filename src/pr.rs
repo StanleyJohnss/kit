@@ -462,13 +462,13 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     if pr.merged || pr.state != "open" {
         bail!("#{number} is {}", if pr.merged { "already merged" } else { &pr.state });
     }
-    same_head(&typed, &pr.head.sha).map_err(|error| anyhow!("#{number}: {error}"))?;
+    // Before the head check, so the warning also shows on a refusal; the merge goes on.
     if !checks::load(&repo.root).is_ok_and(|runs| checks::passed(&runs, &typed)) {
         eprintln!(
-            "kit: warning: no kit test run on {typed} with a clean tree passed every stage it \
-             ran; merging anyway"
+            "kit: warning: no kit test run on {typed} with a clean tree passed every stage it ran"
         );
     }
+    same_head(&typed, &pr.head.sha).map_err(|error| anyhow!("#{number}: {error}"))?;
     // The head kit will merge: the SHA typed, or the update's merge commit on top of it.
     let mut head = typed.clone();
     if args.update && pr.merge_base.as_deref() != Some(pr.base.sha.as_str()) {

@@ -1127,9 +1127,9 @@ number exits 2.
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   A head that moves while kit waits stops it;
-- prints `kit: warning: no kit test run on SHA with a clean tree passed every stage it ran;
-  merging anyway` on stderr when no run `kit test` recorded on FULLSHA with a clean tree
-  passed at least one stage and failed none, and merges anyway;
+- prints `kit: warning: no kit test run on FULLSHA with a clean tree passed every stage it
+  ran` on stderr when no run `kit test` recorded on FULLSHA with a clean tree passed at least
+  one stage and failed none, before the head check, and merges anyway;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
