@@ -2148,13 +2148,15 @@ web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
 **`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
-**`deploy unlock`** removes the lock that a deploy or rollback killed with SIGKILL left on the
-host.
+**`deploy unlock`** removes the lock that a deploy or rollback left on the host when it was
+stopped before its switch started, or that a switch which ended without a result left. It
+refuses while a switch still runs on the host. A release is a directory in `releases/` with
+a name kit gives, `YYYYMMDDTHHMMSSZ-SHA`: `list`, `rollback` and pruning see no other.
 
 ```toml
 [deploy]
 host = "web"                    # an alias from ~/.ssh/config, or USER@HOST
-path = "/srv/app"               # holds releases/, shared/, current and deploy.lock
+path = "/srv/app"               # holds releases/, shared/, runs/, current and deploy.lock
 paths = ["server", "package.json"]  # the paths of the commit to publish; all of it by default
 build = "pnpm build"            # run locally in the project root before the upload
 # publish = "dist"              # instead of paths: this directory's files make the release
@@ -2170,18 +2172,18 @@ built in 6.2s
 web:/srv/app/releases/20261029T141616Z-442bf4d: 358 B in 0.4s
 web:/srv/app/current -> 20261029T141616Z-442bf4d, was 20261028T090102Z-b484e48
 https://app.example/health: answered 200 OK
-removed 1 old releases, kept 5
+removed old release 20261027T110312Z-0c9a7e1
 ```
 
 1. kit takes the host's lock: it makes the directory `deploy.lock` and writes into it which
    machine, pid and time hold it. A lock that exists stops the deploy, or a rollback, with that
    line, and only `deploy list` runs past it. Under the lock kit removes the
    `releases/*.partial` directories that an interrupted upload or a failed removal left; one
-   it cannot remove stays, with a warning in the log, and the deploy goes on. kit lets the lock
-   go when the deploy ends, also after a failure or a signal (step 8), and when taking it fails
-   partway, ssh dropping among the causes; a kit killed with SIGKILL leaves it, and
-   `deploy unlock` removes it once nothing deploys any more. With `build` set, changes that are
-   not committed, untracked files among them, stop the deploy before the lock.
+   it cannot remove stays, with a warning in the log, and the deploy goes on. Until the switch
+   starts (step 4), kit lets the lock go when the deploy ends, also after a failure or a
+   signal, and when taking it fails partway, ssh dropping among the causes; from then on the
+   host lets it go. With `build` set, changes that are not committed, untracked files among
+   them, stop the deploy before the lock.
 2. `build`, when set, runs under the lock, so a second deploy cannot rewrite the files this one
    packs, with `sh -c` in the project root, its output in the log. A build that fails stops the
    deploy with the build's last line. kit runs it to the end: `--timeout` does not bound it.
@@ -2199,48 +2201,119 @@ removed 1 old releases, kept 5
    host, or one below a link in the release, stops the deploy, so create `shared/.env` and the
    like on the host first. A name that exists, or an archive that fails, stops the deploy with
    the live release untouched, and the error quotes the host's side first; a release the host
-   unpacked from an archive that failed partway is removed. A path in `paths` that HEAD lacks
-   exits 2 before kit reaches the host; kit leaves globs and pathspec magic (`:!docs`) to git.
-   `paths` and `publish` together exit 2, and so does a `publish` or `shared` path that is
-   absolute or holds `.` or `..`.
-4. The switch makes `current.next`, a relative link to the release, and renames it over
-   `current` (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A
-   `current` that is a directory rather than a link stops it. A failed switch removes the
-   release it was given, so a rollback cannot pick a release that was never live.
-5. kit prints the switch, then runs `after`, when set, with `sh -c` in `current` as a call of
-   its own. On a host with `timeout`, it gets SIGTERM after `--timeout` seconds, which kit
-   reports as `after did not finish in Ns and was stopped`. GNU coreutils' `timeout` signals
-   the whole command, its children among them, and sends SIGKILL 3 seconds later; BusyBox's
-   signals only `sh -c`, so the children of a compound `after` (`a && b`), or a command that
-   ignores SIGTERM, can keep running. kit waits 5 seconds longer for the call; past that it
-   stops waiting and counts it as a failure, though the command may still run on the host, as
-   on a host without `timeout`. Then the health URL must answer with a 2xx status, asked every
-   200 ms through the proxy until `--timeout`, as `kit wait` does.
-6. A failed `after` or health check switches `current` back to the release that was live,
-   runs `after` again for it, removes the failed release and exits 1. On a first deploy there
-   is nothing to go back to: the failed release stays live, and kit exits 1.
-7. After a good deploy kit removes the releases older than the newest `keep`, never the live
-   one or the one live before it, which a rollback goes back to. A removal renames the release
-   to `NAME.partial` first, so a delete that fails partway leaves no half release in the list.
-8. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
-   run in a process group of their own, so a signal reaches kit alone, and kit decides:
-   - before the switch, it kills the build or the upload under way and removes what the
-     deploy made, `releases/NAME.partial` or `releases/NAME`; `current` stays as it was;
-   - after the switch and until the health check passed, it stops `after` or the check under
-     way and switches back as in step 6; on a first deploy the release stays live;
-   - after the health check passed, the release is good; a signal before the removal of old
-     releases skips it, and one during it lets it finish.
+   unpacked from an archive that failed partway, or while ssh dropped, is removed. A path in
+   `paths` that HEAD lacks exits 2 before kit reaches the host; kit leaves globs and pathspec
+   magic (`:!docs`) to git. `paths` and `publish` together exit 2, and so does a `publish` or
+   `shared` path that is absolute or holds `.` or `..`.
+4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
+   and the host runs it detached from the connection: in a background subshell that ignores
+   SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
+   ID is kit's start time, pid and a count. Each step goes into `runs/ID.state`; a new transaction
+   removes the files of earlier ones, but for the newest, whose kit may still read them, and
+   those of one that still runs. Its heartbeat, `runs/ID.beat`, holds the host's time: it is
+   written before the switch, and the call that starts the transaction returns only once it is
+   there; when the first beat cannot be written, the start fails and leaves no state. Then the
+   transaction's parent rewrites it every 2 seconds while the transaction lives and its state
+   is there, so the beat stops when either dies; one the parent saw end without the final line
+   gets the beat 0, which kit takes as ended at once. The parent checks the transaction with
+   `kill -0` on its pid, so in theory a process that the system gives that pid within 2 seconds
+   of the transaction's death keeps the beat fresh while it lives. A transaction runs while
+   its state has no final line and its heartbeat is less than 30 seconds old; one whose
+   heartbeat went stale without the final line ended without a result, killed or with the
+   host rebooted. The transaction holds the lock until it ends: while it
+   runs, a deploy or rollback stops with the heartbeat's path and `deploy unlock` refuses. A
+   state without a heartbeat, which a start call stopped before the first beat leaves, stops
+   neither. A host that stalls for 30 seconds or more, suspended or starved under load, makes
+   a transaction that goes on afterwards look ended meanwhile: a deploy's lock error and
+   `deploy unlock` then treat it as ended, so an unlock removes its lock, but kit, which
+   follows it, waits for its final line until its own deadline. The heartbeat follows the wall
+   clock, so a clock that jumps misleads it too: one set forward 30 seconds or more makes a
+   running transaction look ended until its next beat, and one set back makes an ended one
+   look running for as long as it went back; remove `runs/ID.beat` by hand once no switch
+   runs, then run `deploy unlock`. The transaction:
+   - makes `current.next`, a relative link to the release, and renames it over `current`
+     (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A `current`
+     that is a directory rather than a link stops it, and the release is removed, so a
+     rollback cannot pick a release that was never live;
+   - runs `after`, when set, with `sh -c` in `current`, in a process group of its own made
+     with `setsid` (util-linux, BusyBox) or else perl's `setpgrp` (macOS has perl). Past
+     `--timeout` seconds (up to one more, as the host counts whole seconds) the group, the
+     children of `after` among them, gets SIGTERM, and SIGKILL 3 seconds later, and `after`
+     counts as failed (`after did not finish in Ns and was stopped`). On a host with neither,
+     `after` runs until it ends, so that no child of it runs beside the release switched back
+     to; kit's `abort` (step 5) takes effect only then. What `after` leaves running when it
+     ends in time, such as a server it starts, stays; give it a log of its own, since what it
+     prints goes to `runs/ID.after`, which a later deploy removes. `after` and what it
+     starts run with SIGINT, SIGQUIT and SIGHUP ignored: the host's shell starts them in the
+     background, and no shell (dash, bash, BusyBox) can undo that. So start a server through
+     its service manager, such as `systemctl restart app`, rather than with `&` from `after`.
+     The state records the exit code of `after` and the last line of its own output that is
+     not blank, found in that output's last 4 KiB, so what a server an earlier `after` started
+     prints stays out of it. That output stays in `runs/ID.after` (`runs/ID.back-after` for
+     the release switched back to) until the next deploy, so what a process `after` started
+     prints later reaches kit's log too. A failed switch records the last line of its error;
+   - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
+     verdict, the file `runs/ID.verdict`;
+   - on `ok`, keeps the release and removes the releases older than the newest `keep`, never
+     the live one or the one live before it, which a rollback goes back to. Only directories
+     with names kit gives (`YYYYMMDDTHHMMSSZ-SHA`) count and go, oldest first. A removal renames
+     the release to `NAME.partial` first, so a delete that fails partway leaves no half release
+     in the list;
+   - on `abort`, a failed `after` or no verdict in time, switches `current` back to the release
+     that was live, runs `after` for it and removes the new release. On a first deploy there is
+     nothing to go back to: the release stays live. An `abort` written before the switch
+     leaves `current` alone and removes the release;
+   - in every case lets the lock go and writes the final line, `done`, with the outcome and the
+     release live at the end. A lock that is no longer this deploy's, another deploy's after
+     someone ran `deploy unlock`, or one without an owner yet that another deploy is taking,
+     stays, and kit says so without naming `deploy unlock`.
+5. kit follows the state with short calls, each waiting on the host up to 10 seconds for a new
+   line, and prints the switch, quoting the last line the host recorded for a failed `after`.
+   A stale heartbeat does not end the following: kit asks until the final line or its
+   deadline, writes its verdict when the host gets ready, and reports a transaction that ended
+   without a result only when its heartbeat is still stale at the end. kit stops at once when
+   the host knows the transaction ended (beat 0) or its state is gone. Once the transaction has
+   ended, kit appends `runs/ID.out` and then each non-empty `after` output under a header of its
+   own line, `== kit deploy after output` or `== kit deploy back-after output`, to its log with
+   one call; when that call fails, kit warns that the output stays in `runs/ID.out`, `.after`
+   and `.back-after` on the host until a later deploy, on stderr and in the log, and when kit
+   stops following without it, its message names those files. Once the host is
+   ready, the health URL must answer with a 2xx status, asked every 200 ms through the proxy
+   until `--timeout`, as `kit wait` does; kit then writes `ok`, or `abort` when the check
+   failed, and `ok` without a `health` URL; a write that fails is tried again every second
+   while the host waits for it, and one whose connection dropped after the host took it
+   counts as written. Then kit waits for the final line and prints what the host did: the
+   host's final state is what kit reports, also in `--json`. kit waits `--timeout` + 65
+   seconds for `ready`; past that it writes `abort`, which the host follows once `after`
+   ends. A good deploy exits 0, a release that did not stay live exits 1.
+6. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
+   run in a process group of their own, so a signal reaches kit alone. A signal kit catches
+   stops the whole group; on Linux the build's `sh -c` and each ssh also die with a kit killed
+   with SIGKILL, but what the build started may run on.
+   - Before the transaction started, kit kills the build or the upload under way; the host's
+     side of an interrupted upload removes `releases/NAME.partial`. kit removes a complete
+     release that was never live and lets the lock go, each call bounded by 60 seconds, so
+     `current` stays as it was. A second signal stops these calls: the release and the lock
+     stay, and kit says to run `deploy unlock` once nothing deploys.
+   - After the transaction started, kit writes `abort` with one call and waits for the final
+     line, which it prints. The host follows the `abort` once `after` has ended; after the
+     health check passed and kit wrote `ok`, a signal changes nothing on the host.
+   - A second signal or a kit killed with SIGKILL leave the transaction to the host, and so
+     does an `abort` kit could not write: the host switches back when its wait for the verdict
+     runs out. kit says so, names `deploy list` and prints `"settled": false` in `--json`.
 
-   kit then lets the lock go, prints the outcome, with `--json` too, and the release that is
-   live, and exits with 128 + the signal (130, 143, 129). The switch and every call after the
-   decision, the switch back, `after` for the release switched back to, the removals and the
-   unlock, run to the end: a second or third signal changes nothing. Only SIGKILL stops kit
-   there; it leaves the lock and maybe the new release live, which `deploy list` shows. A
-   killed call may leave its command running on the host, as a timed-out `after` does. A
-   signal kit ignored at start, such as SIGINT in a script's background job, stays ignored.
+   A SIGTERM or SIGHUP right after a SIGTERM or SIGHUP belongs to the same stop, which often
+   sends several (GNU `timeout` signals kit and then its group, a closing terminal sends two
+   hangups, systemd SIGTERM and then SIGHUP); every other signal after the first is a second
+   signal: a SIGINT, Ctrl-C pressed again, and any signal after a SIGINT, as a supervisor that
+   sends SIGINT, then SIGTERM, then SIGKILL (GitHub's runner) escalates. A wrapper that
+   forwards Ctrl-C, such as `npm run`, delivers two SIGINTs, so run kit deploy directly. kit
+   then prints the outcome, with `--json` too, writes its last line to the log
+   as well, and exits with 128 + the signal (130, 143, 129). A signal kit ignored at start,
+   such as SIGINT in a script's background job, stays ignored.
 
 ```
-$ kit deploy        # SIGTERM while after runs; exit 143
+$ kit deploy        # SIGTERM during the health check; exit 143
 web:/srv/app/releases/20261029T181147Z-891cc13: 418 B in 0.4s
 web:/srv/app/current -> 20261029T181147Z-891cc13, was 20261029T181110Z-291003b
 interrupted by SIGTERM
@@ -2249,36 +2322,45 @@ removed 20261029T181147Z-891cc13
 kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runtime/kit/deploy/web-20261029-201147-deploy.log
 ```
 
-When switching back, `after` for the release switched back to, or a removal fails, kit still
-prints the outcome, and the error says which release is live. When switching back fails, kit
-asks the host which release is live, since ssh can fail after the switch, and says when it
-cannot tell. `rollback` without RELEASE picks the release that was live before the live one
-was deployed, or, when that one is gone, the newest release older than the live one; it
-switches to it, runs `after` and the health check, and a failure there exits 1 and stays on
-that release. A signal stops `after` or the check, and the rollback stays where it got: kit
-lets the lock go, says which release is live and exits with 128 + the signal. Every call is
-`ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT
-kit ACTION ...` with kit's script and its arguments quoted for the host's shell. The host needs
-nothing of kit, but it needs:
+When switching back, `after` for the release switched back to, a removal or the unlock fails
+on the host, kit still prints the outcome, and the error says which release is live. When the
+call that starts the transaction fails, ssh dropping among the causes, kit asks the host's
+state whether it started, and takes it as not started only when the host has no state for
+it; when it cannot tell, a state without a heartbeat among the causes, kit says so, leaves the
+release and names `deploy list` and `deploy unlock`. When the transaction's heartbeat goes
+stale without its final line, killed or with the host rebooted, kit says so once its wait for
+the final line runs out, or at once when the host knows it ended, and names `deploy list`
+and `deploy unlock`. `rollback` without RELEASE picks the
+release that was live before the live one was deployed, or, when that one is gone, the newest
+release older than the live one. It runs the same transaction with that release: a failed
+`after` or health check, or a signal, switches back to the release that was live and keeps the
+one it tried, and exits 1, or 128 + the signal. Every call is `ssh -o BatchMode=yes -o
+ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT kit ACTION ...` with kit's
+script and its arguments quoted for the host's shell. The host needs nothing of kit, but it
+needs:
 
 - a Bourne-style login shell (`sh`, `bash`, `dash`, `zsh`): the quoted script spans several
   lines, which csh and tcsh refuse, and fish reads backslashes inside single quotes;
-- a POSIX `sh`, `tar`, `gzip` and `readlink`;
+- a POSIX `sh` (dash, bash and BusyBox `sh` are tested), `tar`, `gzip`, `readlink`, `sleep`,
+  `date +%s`, `wc -c` and `tail -c`, which GNU coreutils, BusyBox and macOS have;
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
-  uses `mv -h`.
+  uses `mv -h`;
+- processes that outlive the ssh session: sshd leaves them, but systemd-logind with
+  `KillUserProcesses=yes` kills the transaction with the session, and kit then reports that it
+  ended without a result.
 
-`--timeout` bounds `after` and the health check; the build runs to the end, the upload, the
-switch, the list and the removals have no limit besides ssh's keepalives, and `list` ignores
-it. The build's output and the host's stderr, `after`'s output among it, go to
-`deploy/HOST-YYYYMMDD-HHMMSS-deploy.log` (`-rollback.log`) in kit's output directory, named in
-local time with `-2`, `-3` added for a second run in the same second, and an error quotes its
-last line. `--json` prints `release`, `bytes`, `uncommitted`, `previous`, `health`, `failure`,
-`live` (null when kit cannot tell, or after a signal before the switch), `rolled_back`,
-`removed` (the old releases, or the failed one after a switch back), `error`, `interrupted`
-(the signal's name, or null) and `log`; for `rollback`, `release`, `previous`, `health`,
-`live`, `interrupted` and `log`; for `list`, `live` and `releases`; for `unlock`, `unlocked`. A lock that kit cannot
-let go makes a good deploy exit 1 with the reason in `error`, and a good rollback exit 1 after
-its output. Settings
-missing or wrong exit 2.
+`--timeout`, up to 86400 seconds (a day), bounds `after`, the health check and, with 60
+seconds more, the host's wait for the verdict; the build runs to the end, the upload has no
+limit besides ssh's keepalives, a poll of the state ends after 70 seconds, and every other
+call after 60. The build's output, the host's stderr, the transaction's output with `after`'s
+among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
+(`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
+second run in the same second, and an error quotes its last line. `--json` prints `release`,
+`bytes`, `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
+`rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`,
+`interrupted` (the signal's name, or null), `settled` (false when kit left the transaction to
+the host) and `log`; for `rollback`, `release`, `previous`, `health`, `failure`, `live`,
+`rolled_back`, `error`, `interrupted`, `settled` and `log`; for `list`, `live` and `releases`;
+for `unlock`, `unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.

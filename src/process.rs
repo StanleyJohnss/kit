@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
@@ -233,9 +233,17 @@ fn exists(target: i32) -> bool {
 
 /// The last of SIGINT, SIGTERM and SIGHUP kit caught, or 0.
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
+/// How many of them kit caught. A SIGTERM or SIGHUP right after a SIGTERM or SIGHUP does not
+/// count: one stop often delivers several, as GNU `timeout` signals kit's pid and then its
+/// group, a closing terminal sends two hangups and systemd sends SIGTERM, then SIGHUP. A SIGINT,
+/// and any signal after one, counts, as a supervisor escalates from SIGINT to SIGTERM.
+static COUNT: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn caught(signal: libc::c_int) {
-    CAUGHT.store(signal, Ordering::SeqCst);
+    let last = CAUGHT.swap(signal, Ordering::SeqCst);
+    if last == 0 || last == libc::SIGINT || signal == libc::SIGINT {
+        COUNT.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Catches SIGINT, SIGTERM and SIGHUP for the rest of the run, for a command that has to stop
@@ -285,6 +293,35 @@ impl Drop for Signals {
 /// The signal `catch_signals` or `Signals` caught, or 0.
 pub fn interrupted() -> i32 {
     CAUGHT.load(Ordering::SeqCst)
+}
+
+/// How many signals `catch_signals` or `Signals` caught.
+pub fn caught_count() -> u32 {
+    COUNT.load(Ordering::SeqCst)
+}
+
+/// Starts `command` as the leader of a process group of its own, which a Ctrl-C or a kill of
+/// kit's group does not reach, so kit decides when it stops. Out of kit's group it would
+/// outlive a kit killed by a signal kit cannot catch, or a panic, so on Linux it dies with the
+/// thread that started it; a kit killed before prctl runs leaves the child reparented, so the
+/// child checks its parent and exits.
+pub fn own_group(command: &mut Command) -> &mut Command {
+    command.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: prctl, getppid and _exit are async-signal-safe and touch no memory.
+        unsafe {
+            command.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if u32::try_from(libc::getppid()).ok() != Some(parent) {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    command
 }
 
 /// Sends `signal` to the process group `pgid`; groups 0 and 1 are refused.
