@@ -2310,7 +2310,7 @@ from a hang. It only reads and exits with 0:
 - the first line: the load averages, the cores, the memory available and the swap free
   (`load 3.2 2.9 2.1 on 8 cores, memory 5.1 GB available of 16.0 GB, swap 1.0 GB free of 2.0
   GB`), from `/proc/meminfo` on Linux and on the Mac from the host's page counts, where the
-  free, speculative, inactive and purgeable pages count as available;
+  free (speculative included) and inactive pages count as available;
 - the browser, test and video slots held of their capacity (`browser 1/4 held, test 0/4 held,
   video 0/1 held`);
 - a line per held lock in `<state>/slots/`: `browser-0 pid 1234 2m kit shot … in /path`, a
@@ -2318,18 +2318,24 @@ from a hang. It only reads and exits with 0:
   lock of test stages, the `kit replace` and `kit issue file` locks and a `-turn` lock, which
   a command holds while it takes its slots, the same way. A command that takes slots writes
   this record, one JSON line, into their lock files and empties them when it lets go; `kit dev
-  start` writes the server's pid instead of its own once the server answers. A lock without a
-  record shows its holder from `/proc/locks` on Linux and `held` on the Mac. A holder that no
-  longer runs shows as `pid 1234 gone`; on Linux, when a process it started still holds the
-  lock through an inherited descriptor, as a dev server or a test stage does after its kit was
-  killed, as `pid 1234 gone, held by pid 5678 3h … in /path`;
+  start` writes the server's pid instead of its own once the server answers, also when it
+  finishes a start that was cut off. A lock without a record shows its holder from
+  `/proc/locks` on Linux and `held` on the Mac. A holder that no longer runs, or a pid another
+  process now has (its start time differs from the record's, or on Linux none of its
+  descriptors holds the lock), shows as `pid 1234 gone kit shot … in /path`; on Linux, when a
+  process it started still holds the lock through an inherited descriptor, as a dev server or
+  a test stage does after its kit was killed, as `pid 1234 gone kit dev start … in /path, held
+  by pid 5678 3h … in /path`;
 - a line per lock of `[slots] locks` in kit.toml, by its path from the project root: its
   holder as above, `held`, or `free`.
 
 On Linux kit tells a held lock from `/proc/locks` (flock, POSIX and open file description
-locks), matched by the file's device and inode, without touching the lock. The Mac lists no
-locks, so there kit takes a lock without waiting for a moment and lets go at once when it gets
-it; a command that tries the same lock in that moment finds it busy. `--json` prints `load`,
+locks), matched by the file's device and inode, without touching the lock; a file with no entry
+is free. The Mac lists no locks, so there kit takes a lock without waiting for a moment and lets
+go at once when it gets it; a command that tries the same lock in that moment finds it busy.
+Linux falls back to the same probe for a file when `/proc/locks` cannot be read, and when an
+entry has the file's inode on another device, as on btrfs and overlayfs, which list the file
+system's device there. `--json` prints `load`,
 `cores`, `memory` (`total`, `available`, `swap_total` and `swap_free` in bytes), `kinds`
 (`kind`, `held`, `capacity`) and `locks` (`path`, `kind`, `held`, `pid`, `running`,
 `command`, `cwd`, `since`, in seconds since the epoch, and `held_by`, the process that holds

@@ -95,7 +95,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         .into_iter()
         .map(|(kind, capacity)| Kind { kind, held: 0, capacity })
         .collect();
-    let table = Table::read()?;
+    let table = Table::read();
     let mut locks = Vec::new();
     for (name, path) in slot_files(&slot::dir()?)? {
         let State::Held(locker) = table.state(&path)? else { continue };
@@ -108,13 +108,13 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         let lock = match slot::holder(&path) {
             Some(holder) => Lock {
                 pid: Some(holder.pid),
-                running: Some(holder.running()),
+                running: Some(holds(holder.pid, holder.started, &path)),
                 since: Some(holder.since),
                 command: Some(holder.command),
                 cwd: Some(holder.cwd),
                 ..Lock::default()
             },
-            None => holding(locker),
+            None => holding(locker, &path),
         };
         let kind = kind.to_owned();
         locks.push(Lock { name, kind, ..found(path, lock) });
@@ -123,7 +123,10 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         for relative in project_locks(&project.root, &project.config.slots.locks)? {
             let path = project.root.join(&relative);
             let lock = match table.state(&path)? {
-                State::Held(locker) => found(path, holding(locker)),
+                State::Held(locker) => {
+                    let lock = holding(locker, &path);
+                    found(path, lock)
+                }
                 State::Free | State::Missing => Lock { path, ..Lock::default() },
             };
             let name = relative.display().to_string();
@@ -180,13 +183,13 @@ fn found(path: PathBuf, lock: Lock) -> Lock {
     Lock { path, held: true, held_by, ..lock }
 }
 
-/// The holder the system names, if it does.
-fn holding(locker: Option<i32>) -> Lock {
+/// The holder of the lock on `path` the system names, if it does.
+fn holding(locker: Option<i32>, path: &Path) -> Lock {
     let Some(pid) = locker else { return Lock::default() };
     let process = process(pid);
     Lock {
         pid: Some(pid),
-        running: Some(crate::process::alive(pid)),
+        running: Some(holds(pid, 0, path)),
         command: process.command,
         cwd: process.cwd,
         since: process.since,
@@ -206,8 +209,9 @@ fn line(lock: &Lock, now: u64) -> String {
     };
     match (&lock.held_by, lock.running) {
         (Some(by), _) => {
+            let gone = details(None, &lock.command, &lock.cwd, now);
             let details = details(by.since, &by.command, &by.cwd, now);
-            line.push_str(&format!(" pid {pid} gone, held by pid {}{details}", by.pid));
+            line.push_str(&format!(" pid {pid} gone{gone}, held by pid {}{details}", by.pid));
         }
         (None, Some(false)) => {
             line.push_str(&format!(
@@ -282,13 +286,13 @@ fn parse(name: &str) -> (&str, Option<u64>) {
 /// The locks of `/proc/locks`, read once per run: the device, the inode and the pid that took
 /// each flock, POSIX or open file description lock, which has the pid -1. A waiter's line, with
 /// `->` after its number, holds nothing.
-#[cfg(target_os = "linux")]
-struct Table(Vec<(u32, u32, u64, i32)>);
+/// None when kit cannot read it, and on the Mac, which lists no locks.
+struct Table(Option<Vec<(u32, u32, u64, i32)>>);
 
-#[cfg(target_os = "linux")]
 impl Table {
-    fn read() -> Result<Table> {
-        let text = fs::read_to_string("/proc/locks").context("reading /proc/locks")?;
+    #[cfg(target_os = "linux")]
+    fn read() -> Table {
+        let Ok(text) = fs::read_to_string("/proc/locks") else { return Table(None) };
         // `1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF`, the device numbers in hex.
         let locks = text
             .lines()
@@ -303,10 +307,18 @@ impl Table {
                 Some((major, minor, id.next()?.parse().ok()?, fields.get(4)?.parse().ok()?))
             })
             .collect();
-        Ok(Table(locks))
+        Table(Some(locks))
     }
 
-    /// Whether a lock on `path` is held, from the table alone, so kit never takes it.
+    #[cfg(not(target_os = "linux"))]
+    fn read() -> Table {
+        Table(None)
+    }
+
+    /// Whether a lock on `path` is held. An entry of the table with the file's device and inode
+    /// means held, and kit never touches the lock. Without the table, or when an entry has the
+    /// inode on another device, as on btrfs and overlayfs, where the table names the file
+    /// system's device rather than the file's, kit probes the lock itself.
     fn state(&self, path: &Path) -> Result<State> {
         use std::os::unix::fs::MetadataExt;
 
@@ -315,44 +327,78 @@ impl Table {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(State::Missing),
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
-        let id = (libc::major(meta.dev()), libc::minor(meta.dev()), meta.ino());
-        let mut pids =
-            self.0.iter().filter(|lock| (lock.0, lock.1, lock.2) == id).map(|lock| lock.3);
-        Ok(match pids.next() {
-            None => State::Free,
-            Some(first) => State::Held(std::iter::once(first).chain(pids).find(|&pid| pid > 0)),
-        })
+        let Some(locks) = &self.0 else { return probe(path) };
+        let id = device(meta.dev());
+        let mut pids = locks
+            .iter()
+            .filter(|lock| (lock.0, lock.1, lock.2) == (id.0, id.1, meta.ino()))
+            .map(|lock| lock.3);
+        match pids.next() {
+            Some(first) => Ok(State::Held(std::iter::once(first).chain(pids).find(|&pid| pid > 0))),
+            None if locks.iter().any(|lock| lock.2 == meta.ino()) => probe(path),
+            None => Ok(State::Free),
+        }
     }
 }
 
-/// The Mac lists no lock holders, so kit takes a lock nobody holds for a moment to tell.
-#[cfg(not(target_os = "linux"))]
-struct Table;
+/// A device number's major and minor parts.
+#[cfg(target_os = "linux")]
+fn device(dev: u64) -> (u32, u32) {
+    (libc::major(dev), libc::minor(dev))
+}
 
 #[cfg(not(target_os = "linux"))]
-impl Table {
-    fn read() -> Result<Table> {
-        Ok(Table)
-    }
+fn device(_dev: u64) -> (u32, u32) {
+    (0, 0)
+}
 
-    /// Whether a lock on `path` is held: kit tries to take it without waiting, and lets go at
-    /// once when it gets it.
-    fn state(&self, path: &Path) -> Result<State> {
-        use std::fs::{File, TryLockError};
+/// Whether a lock on `path` is held, by trying to take it without waiting; kit lets go at once
+/// when it gets it.
+fn probe(path: &Path) -> Result<State> {
+    use std::fs::{File, TryLockError};
 
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(State::Missing),
-            Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
-        };
-        match file.try_lock() {
-            Ok(()) => Ok(State::Free),
-            Err(TryLockError::WouldBlock) => Ok(State::Held(None)),
-            Err(TryLockError::Error(error)) => {
-                Err(error).with_context(|| format!("checking the lock on {}", path.display()))
-            }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(State::Missing),
+        Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(State::Free),
+        Err(TryLockError::WouldBlock) => Ok(State::Held(None)),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("checking the lock on {}", path.display()))
         }
     }
+}
+
+/// Whether process `pid` still holds the lock on `path`: it runs, it started at `started` when
+/// that is known (not 0), and on Linux, where kit may read its descriptors, one of them lists a
+/// lock on the file. A pid that another process reuses does not count.
+fn holds(pid: i32, started: u64, path: &Path) -> bool {
+    crate::process::alive(pid)
+        && (started == 0 || crate::process::start_time(pid) == Some(started))
+        && fs::metadata(path).map_or(true, |meta| locks_file(pid, &meta) != Some(false))
+}
+
+/// Whether a descriptor of process `pid` holds a lock on the file `meta` describes: its fdinfo
+/// lists the locks it holds, so one that only has the file open, as a command waiting for its
+/// slot, does not count. None when kit may not read the process's descriptors.
+#[cfg(target_os = "linux")]
+fn locks_file(pid: i32, meta: &fs::Metadata) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let fds = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    Some(fds.flatten().any(|fd| {
+        let same = fs::metadata(fd.path())
+            .is_ok_and(|open| open.dev() == meta.dev() && open.ino() == meta.ino());
+        let info = Path::new("/proc").join(pid.to_string()).join("fdinfo").join(fd.file_name());
+        same && fs::read_to_string(info).is_ok_and(|info| info.contains("\nlock:"))
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn locks_file(_pid: i32, _meta: &fs::Metadata) -> Option<bool> {
+    None
 }
 
 /// Process `pid` with its command line, directory and start.
@@ -373,32 +419,15 @@ fn process(pid: i32) -> Process {
 
 /// A live process that holds a lock on `path` through a descriptor it inherited: `/proc/locks`
 /// and the holder record name the process that took the lock, which may be gone while a child
-/// it started holds the lock on. The fdinfo of a descriptor lists the locks it holds, so one
-/// that only has the file open, as a command waiting for its slot, does not count.
+/// it started holds the lock on. Other users' processes, whose descriptors kit may not read,
+/// are skipped.
 #[cfg(target_os = "linux")]
 fn inheritor(path: &Path) -> Option<Process> {
-    use std::os::unix::fs::MetadataExt;
-
     let meta = fs::metadata(path).ok()?;
-    for entry in fs::read_dir("/proc").ok()?.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
-            continue;
-        };
-        // Other users' descriptors cannot be read, and are skipped.
-        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else { continue };
-        for fd in fds.flatten() {
-            let same = fs::metadata(fd.path())
-                .is_ok_and(|open| open.dev() == meta.dev() && open.ino() == meta.ino());
-            let info = entry.path().join("fdinfo").join(fd.file_name());
-            if same
-                && fs::read_to_string(info).is_ok_and(|info| info.contains("\nlock:"))
-                && crate::process::alive(pid)
-            {
-                return Some(process(pid));
-            }
-        }
-    }
-    None
+    let pids = fs::read_dir("/proc").ok()?.flatten();
+    let mut pids = pids.filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok());
+    pids.find(|&pid| locks_file(pid, &meta) == Some(true) && crate::process::alive(pid))
+        .map(process)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -484,8 +513,8 @@ fn memory() -> Memory {
     }
 }
 
-/// Memory on the Mac: the free, speculative, inactive and purgeable pages of `vm_stat` count as
-/// available, since the system hands them out without swapping.
+/// Memory on the Mac: the free (with the speculative) and inactive pages count as available,
+/// since the system hands them out without swapping.
 #[cfg(target_os = "macos")]
 fn memory() -> Memory {
     // SAFETY: vm_statistics64 is plain data, so all zeros is a valid value.
@@ -502,10 +531,8 @@ fn memory() -> Memory {
         )
     } == 0;
     // The host's free count already holds the speculative pages, which `vm_stat` prints apart
-    // as "Pages free" = free - speculative.
-    let pages = u64::from(stats.free_count)
-        + u64::from(stats.inactive_count)
-        + u64::from(stats.purgeable_count);
+    // as "Pages free" = free - speculative, and the purgeable pages sit in the page queues.
+    let pages = u64::from(stats.free_count) + u64::from(stats.inactive_count);
     // SAFETY: xsw_usage is plain data, so all zeros is a valid value.
     let mut swap: libc::xsw_usage = unsafe { std::mem::zeroed() };
     let swapped = sysctl_into("vm.swapusage", &mut swap);

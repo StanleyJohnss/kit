@@ -43,12 +43,25 @@ impl Holder {
         let started = process::start_time(pid).unwrap_or(0);
         Holder { pid, started, since, cwd, command: short(command) }
     }
+}
 
-    /// Whether the process that took the slot still runs.
-    pub fn running(&self) -> bool {
-        process::alive(self.pid)
-            && (self.started == 0 || process::start_time(self.pid) == Some(self.started))
+/// Records `pid` as the holder of the lock on `port`, for a server that inherited the lock from
+/// a start that was cut off: nobody else can take the lock while it runs, so the record goes in
+/// without it.
+pub fn claim_port(port: u16, pid: i32, command: &str, cwd: &Path) {
+    let path = state_dir().map(|dir| dir.join("slots").join(format!("port-{port}.lock")));
+    if let Ok(file) = path.and_then(|path| Ok(File::options().append(true).open(path)?)) {
+        write_record(&file, &Holder::new(pid, command, cwd.to_owned()));
     }
+}
+
+/// Replaces the record in the lock file. The record only informs, so a failed write leaves the
+/// slot held all the same.
+fn write_record(mut file: &File, holder: &Holder) {
+    let Ok(mut line) = serde_json::to_string(holder) else { return };
+    line.push('\n');
+    // The files are opened to append, so once emptied the write lands at the start.
+    let _ = file.set_len(0).and_then(|()| file.write_all(line.as_bytes()));
 }
 
 impl Slot {
@@ -75,14 +88,10 @@ impl Slot {
         self.claimed = true;
     }
 
-    /// Replaces the record in each lock file. The record only informs, so a failed write
-    /// leaves the slot held all the same.
+    /// Replaces the record in each lock file.
     fn record(&self, holder: &Holder) {
-        let Ok(mut line) = serde_json::to_string(holder) else { return };
-        line.push('\n');
-        for mut lock in &self.locks {
-            // The files are opened to append, so once emptied the write lands at the start.
-            let _ = lock.set_len(0).and_then(|()| lock.write_all(line.as_bytes()));
+        for lock in &self.locks {
+            write_record(lock, holder);
         }
     }
 }

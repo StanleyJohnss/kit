@@ -149,6 +149,10 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64) -> Result<Up> {
                 } else {
                     // A start cut off before the server answered leaves it running unchecked.
                     ready_or_stop(&key, &record, &url, deadline, timeout)?;
+                    // The server holds the port lock that start took, under the start's record.
+                    if let Some(port) = url::Url::parse(&url).ok().and_then(|url| url.port()) {
+                        slot::claim_port(port, record.pid, &format!("{name} dev server"), root);
+                    }
                     mark_ready(&key, &mut record)?;
                 }
             }
