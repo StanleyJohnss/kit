@@ -35,14 +35,22 @@ pub struct Holder {
     pub since: u64,
     pub cwd: PathBuf,
     pub command: String,
+    /// When the lease of a port from `kit port` ends, in seconds since the epoch: until then
+    /// kit hands the port to nobody else, though no process holds the lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
 }
 
 impl Holder {
     fn new(pid: i32, command: &str, cwd: PathBuf) -> Holder {
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         let started = process::start_time(pid).unwrap_or(0);
-        Holder { pid, started, since, cwd, command: short(command) }
+        Holder { pid, started, since: now(), cwd, command: short(command), until: None }
     }
+}
+
+/// Seconds since the epoch.
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs())
 }
 
 /// Records `pid` as the holder of the lock on `port`, for a server that inherited the lock from
@@ -51,29 +59,35 @@ impl Holder {
 pub fn claim_port(port: u16, pid: i32, command: &str, cwd: &Path) {
     let path = state_dir().map(|dir| dir.join("slots").join(format!("port-{port}.lock")));
     if let Ok(file) = path.and_then(|path| Ok(File::options().append(true).open(path)?)) {
-        write_record(&file, &Holder::new(pid, command, cwd.to_owned()));
+        let _ = write_record(&file, &Holder::new(pid, command, cwd.to_owned()));
     }
 }
 
-/// Replaces the record in the lock file. The record only informs, so a failed write leaves the
-/// slot held all the same.
-fn write_record(mut file: &File, holder: &Holder) {
-    let Ok(mut line) = serde_json::to_string(holder) else { return };
+/// The holder record of this kit, with its subcommand and arguments.
+fn this_kit() -> Holder {
+    // `kit` for the path it ran from, so the record shows the subcommand and its arguments.
+    // A lossy copy, since an argument need not be UTF-8.
+    let arguments = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    let command: Vec<String> = ["kit".to_owned()].into_iter().chain(arguments).collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    Holder::new(std::process::id() as i32, &command.join(" "), cwd)
+}
+
+/// Replaces the record in the lock file. The record only informs, except for a lease, so the
+/// other callers leave the slot held all the same when the write fails.
+fn write_record(mut file: &File, holder: &Holder) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(holder)?;
     line.push('\n');
     // The files are opened to append, so once emptied the write lands at the start.
-    let _ = file.set_len(0).and_then(|()| file.write_all(line.as_bytes()));
+    file.set_len(0)?;
+    file.write_all(line.as_bytes())
 }
 
 impl Slot {
     /// Slots kit took, with a holder record of this kit in each lock file.
     fn taken(locks: Vec<File>) -> Slot {
-        // `kit` for the path it ran from, so the record shows the subcommand and its arguments.
-        // A lossy copy, since an argument need not be UTF-8.
-        let arguments = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
-        let command: Vec<String> = ["kit".to_owned()].into_iter().chain(arguments).collect();
-        let cwd = std::env::current_dir().unwrap_or_default();
         let slot = Slot { locks, claimed: false };
-        slot.record(&Holder::new(std::process::id() as i32, &command.join(" "), cwd));
+        slot.record(&this_kit());
         slot
     }
 
@@ -91,7 +105,7 @@ impl Slot {
     /// Replaces the record in each lock file.
     fn record(&self, holder: &Holder) {
         for lock in &self.locks {
-            write_record(lock, holder);
+            let _ = write_record(lock, holder);
         }
     }
 }
@@ -184,8 +198,9 @@ pub fn port() -> Result<(u16, Slot)> {
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
         let path = dir.join(format!("port-{port}.lock"));
         match try_lock(&path)? {
-            // A sweep may have removed the file between the open and the lock.
-            Some(lock) if still_at(&lock, &path) && free(port) => {
+            // A sweep may have removed the file between the open and the lock, and a leased port
+            // stays out until its lease ends, though nobody holds its lock.
+            Some(lock) if still_at(&lock, &path) && !leased(&path) && free(port) => {
                 return Ok((port, Slot::taken(vec![lock])));
             }
             _ => {}
@@ -194,9 +209,27 @@ pub fn port() -> Result<(u16, Slot)> {
     bail!("found no free port in 100 tries")
 }
 
-/// Removes the port lock files nobody holds, so the directory keeps one file per running
-/// server instead of one per port ever handed out. A file is removed only under its lock, and
-/// `port` checks that the file it locked is still the one at its path.
+/// A free loopback port leased for `hold` seconds to a server kit does not start: its lock file
+/// keeps a record with the lease's end, so `port` hands it to nobody else until then, though
+/// kit lets go of the lock when it ends. Gives the port and the end in seconds since the epoch.
+pub fn lease(hold: u64) -> Result<(u16, u64)> {
+    let (port, mut slot) = port()?;
+    let until = now() + hold;
+    let holder = Holder { until: Some(until), ..this_kit() };
+    // Without the record the port would be free to the next call at once.
+    write_record(slot.file(), &holder).context("writing the lease of the port")?;
+    slot.claimed = true;
+    Ok((port, until))
+}
+
+/// Whether the lock file at `path` holds a lease that has not ended.
+fn leased(path: &Path) -> bool {
+    holder(path).and_then(|holder| holder.until).is_some_and(|until| until > now())
+}
+
+/// Removes the port lock files nobody holds and no lease keeps, so the directory keeps one file
+/// per running server or lease instead of one per port ever handed out. A file is removed only
+/// under its lock, and `port` checks that the file it locked is still the one at its path.
 fn sweep_ports(dir: &Path) -> Result<()> {
     let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
     for entry in entries.flatten() {
@@ -208,6 +241,7 @@ fn sweep_ports(dir: &Path) -> Result<()> {
         let path = entry.path();
         if let Some(lock) = try_lock(&path)?
             && still_at(&lock, &path)
+            && !leased(&path)
         {
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }

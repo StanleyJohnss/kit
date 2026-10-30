@@ -2194,8 +2194,9 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   running one is found even when the guess would fail now.
 - The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` that the
   server inherits and holds as long as it runs, so two worktrees starting at once never pick
-  the same one, even when the start that picked it is cut off. Each start removes the port
-  lock files nobody holds any more.
+  the same one, even when the start that picked it is cut off. A port `kit port` leased stays
+  out until its lease ends. Each start removes the port lock files nobody holds and no lease
+  keeps any more.
 - The server runs through `sh -c` in its own process group, with the project root as its
   directory. Its pidfile is `<state>/pids/dev-<worktree hash>-NAME.json` and its log
   `<state>/logs/dev-<worktree hash>-NAME.log`, emptied at each start.
@@ -2385,6 +2386,16 @@ parser's error, such as `error: unclosed group`), a `--contains` with a line bre
 `--changed` PATH kit cannot read exit with 2, and so does a `--timeout` too large for the
 clock.
 
+**`kit port [--hold S]`** leases a free loopback port to a server kit does not start, such as
+one a script or a test harness runs, and prints the port alone (`41234`), so a script can
+take it from the output. It takes the port the way `kit dev start` does and writes a record
+with the lease's end, now plus `--hold S` seconds (600 by default, 1 to 86400), into
+`<state>/slots/port-N.lock`. The lease outlives kit: until it ends, `kit dev start`, test
+stages that use `{port}` and other `kit port` calls skip the port, though no process holds its
+lock, and once a server listens on it they skip it anyway. The lease cannot be given back
+early; it ends at its time, and the next call that takes a port removes its file. `--json`
+prints `port` and `until`, in seconds since the epoch. A `--hold` out of range exits with 2.
+
 **`kit slots`** shows what the machine is busy with, so an agent can tell a wait for a slot
 from a hang. It only reads and exits with 0:
 
@@ -2407,6 +2418,8 @@ from a hang. It only reads and exits with 0:
   process it started still holds the lock through an inherited descriptor, as a dev server or
   a test stage does after its kit was killed, as `pid 1234 gone kit dev start … in /path, held
   by pid 5678 3h … in /path`;
+- a line per lease of `kit port` that has not ended, whose lock nobody holds once its kit has
+  ended: `port-41234 leased for 9m more, kit port in /path`;
 - a line per lock of `[slots] locks` in kit.toml, by its path from the project root: its
   holder as above, `held`, or `free`.
 
@@ -2420,8 +2433,9 @@ system's device there. `--json` prints `load`,
 `cores`, `memory` (`total`, `available`, `swap_total` and `swap_free` in bytes), `kinds`
 (`kind`, `held`, `capacity`) and `locks` (`path`, `kind`, `held`, `pid`, `running`,
 `command`, `cwd`, `since`, in seconds since the epoch, and `held_by`, the process that holds
-the lock for a gone holder, with `pid`, `command`, `cwd` and `since`), with the free project
-locks among them.
+the lock for a gone holder, with `pid`, `command`, `cwd` and `since`, and `until`, the end of a
+lease of `kit port`, in seconds since the epoch), with the free project locks and the leases,
+whose `held` is false, among them.
 
 ## kit site check — site checks
 
