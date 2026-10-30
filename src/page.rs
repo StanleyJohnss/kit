@@ -79,6 +79,8 @@ pub struct PageConfig {
     clock: Option<clock::Clock>,
     /// The page's time zone, unless a command's --timezone says otherwise.
     timezone: Option<String>,
+    /// The page's locale, unless a command's --locale says otherwise.
+    locale: Option<String>,
     /// CSS selectors of the elements `kit shot` hides.
     #[serde(default)]
     hide: Vec<String>,
@@ -182,11 +184,59 @@ pub struct Setup {
     pub clock: Option<clock::Clock>,
     /// The page's time zone instead of the machine's.
     pub timezone: Option<clock::Zone>,
+    /// The page's locale instead of the browser's: `navigator.language`, `Intl` and the
+    /// Accept-Language header.
+    pub locale: Option<Locale>,
+}
+
+/// The page's locale, a BCP 47 tag, and where it was set, for messages.
+#[derive(Clone, Debug)]
+pub struct Locale {
+    pub tag: String,
+    pub from: &'static str,
+}
+
+/// `--locale`'s value: a tag, or `false`, which turns kit.toml's key off.
+fn locale_flag(text: &str) -> Result<clock::Flag<String>, String> {
+    if text == "false" { Ok(clock::Flag::Off) } else { tag(text).map(clock::Flag::At) }
+}
+
+/// `text` if it has the shape of a BCP 47 tag: a language of 2 to 8 letters, then subtags of 1
+/// to 8 letters or digits after `-`, such as de-DE, zh-Hant-TW or th-TH-u-nu-thai. Chromium
+/// judges the rest.
+fn tag(text: &str) -> Result<String, String> {
+    let mut parts = text.split('-');
+    let language = parts.next().unwrap_or_default();
+    let shaped = (2..=8).contains(&language.len())
+        && language.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (1..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+    if !shaped {
+        return Err(format!("{text}: expected a language tag such as de, de-DE or zh-Hant-TW"));
+    }
+    Ok(text.to_owned())
+}
+
+/// The page's locale: `--locale`, else `[page] locale`. A key that is not shaped as a language
+/// tag exits 2.
+pub fn locale(project: Option<&Project>, time: &clock::Time) -> Result<Option<Locale>> {
+    let config = project.and_then(|project| project.config.page.locale.as_deref());
+    Ok(match (&time.locale, config) {
+        (Some(clock::Flag::Off), _) | (None, None) => None,
+        (Some(clock::Flag::At(tag)), _) => Some(Locale { tag: tag.clone(), from: "--locale" }),
+        (None, Some(text)) => {
+            let from = "[page] locale in kit.toml";
+            let tag = tag(text).map_err(|error| usage(format!("{from}: {error}")))?;
+            Some(Locale { tag, from })
+        }
+    })
 }
 
 /// The setup of the project's pages from `[page]`: consent and storage items, cookies, reduced
-/// motion, the clock and the time zone, which a command's flags override. A `[page] timezone`
-/// the machine's tz database lacks exits 2 here, in the commands that use it.
+/// motion, the clock, the time zone and the locale, which a command's flags override. A
+/// `[page] timezone` the machine's tz database lacks, or a `[page] locale` that is not shaped
+/// as a language tag, exits 2 here, in the commands that use it.
 pub fn setup(
     project: Option<&Project>,
     reduced_motion: Option<bool>,
@@ -209,6 +259,7 @@ pub fn setup(
             Some(clock::Zone { name, from })
         }
     };
+    let locale = locale(project, time)?;
     Ok(Setup {
         scripts: project.and_then(storage_script).into_iter().collect(),
         cookies: config.map(|config| config.cookies.clone()).unwrap_or_default(),
@@ -217,6 +268,7 @@ pub fn setup(
             .unwrap_or(false),
         clock,
         timezone,
+        locale,
     })
 }
 
@@ -463,6 +515,28 @@ impl Page {
     pub async fn resize(&self, view: View) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.resize(view).await,
+        }
+    }
+
+    /// The engine the page runs in.
+    pub fn engine(&self) -> Engine {
+        match &self.driver {
+            Driver::Chromium(_) => Engine::Chromium,
+        }
+    }
+
+    /// Adds a script that runs before the page's own in every later document, after the
+    /// setup's, and returns its id for `remove_script`.
+    pub async fn add_script(&self, source: String) -> Result<String> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.add_script(source).await,
+        }
+    }
+
+    /// Removes a script `add_script` added.
+    pub async fn remove_script(&self, id: &str) -> Result<()> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.remove_script(id).await,
         }
     }
 }

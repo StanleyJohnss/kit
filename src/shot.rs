@@ -20,7 +20,7 @@ use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_files, usage};
 use crate::page::{self, Browser, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
-use crate::{dev, gallery, process, slot, tools};
+use crate::{css, dev, process, slot, tools};
 
 mod compare;
 mod steps;
@@ -258,6 +258,8 @@ struct Plan {
     /// current ones in `pages`.
     compare: Option<compare::Compare>,
     other: Option<compare::Other>,
+    /// With `--css`, the copy of the target that `load` opens.
+    copy: Option<css::Copy>,
 }
 
 /// What kit changes on the page before it captures it.
@@ -278,6 +280,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Some(slot) => (2, slot),
         None => (1, slot::browser(plan.load.timeout)?),
     };
+    // Written once the browser is about to start, and removed when the run ends.
+    let _copy = plan.copy.as_ref().map(css::Copy::write).transpose()?;
     if let Some(steps) = &plan.steps {
         let (entries, failure) = page::run(&plan.chromium, plan.load.timeout, {
             async |browser| steps::run(browser, &plan, steps).await
@@ -464,6 +468,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?,
         (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
+    // kit opens the copy with --css; the files are named after the target.
+    let copy = Some(&args.css).filter(|css| !css.is_empty());
+    let copy = copy.map(|css| css::Copy::new(&url, css)).transpose()?;
+    let open = copy.as_ref().map_or_else(|| url.clone(), |copy| copy.url.clone());
     let out = match &compare {
         Some(compare) => Some((compare.current.as_path(), false)),
         None => args.out.as_deref().map(|out| (out, named.is_some())),
@@ -471,8 +479,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let several_schemes = schemes.len() > 1;
     // With several views every file name ends in the view's suffix, after the strips'.
     let slice = (args.slice.is_some() || args.look) && views.len() == 1;
-    let resolve = |url: &str| -> Result<_> {
-        let steps = args.steps.as_deref().map(|path| steps::read(path, url, slice)).transpose()?;
+    // The files are named after `url`, and the steps start on `open`.
+    let resolve = |url: &str, open: &str| -> Result<_> {
+        let steps = args.steps.as_deref().map(|path| steps::read(path, open, slice)).transpose()?;
         // Steps that take no capture need no output directory.
         let (paths, pages) = if args.pages {
             (Vec::new(), page_files(ctx, url, out, &views, several_schemes, format)?)
@@ -483,7 +492,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         };
         Ok((steps, paths, pages))
     };
-    let (mut steps, paths, mut pages) = resolve(&url)?;
+    let (mut steps, paths, mut pages) = resolve(&url, &open)?;
     if let Some(steps) = &steps {
         steps.view_deadline(Duration::from_secs(args.timeout))?;
     }
@@ -500,15 +509,15 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     // their own URLs, the target's only when they start on it. A served URL is on localhost,
     // as the stand-in is.
     let mut setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
-    if !args.css.is_empty() {
-        let html = Path::new(args.target.as_deref().unwrap_or_default()).extension();
-        let html = html.and_then(|it| it.to_str()).map(str::to_ascii_lowercase);
-        if !url.starts_with("file:") || !matches!(html.as_deref(), Some("html" | "htm")) {
-            return Err(usage("--css goes with a local HTML file as the target"));
+    // The steps file's leading clock steps fix the Date of its first page already.
+    if let Some(clock) = steps.as_ref().and_then(|steps| steps.clock.clone()) {
+        if setup.clock.is_some() {
+            let from = if args.time.clock.is_some() { "--clock" } else { "[page] clock" };
+            eprintln!("kit: warning: the steps file's leading clock replaces {from}");
         }
-        setup.scripts.push(css_script(&gallery::stylesheets(&args.css)?));
+        setup.clock = Some(clock);
     }
-    let opened: Vec<&str> = steps.as_ref().map_or(vec![&url], |steps| steps.urls().collect());
+    let opened: Vec<&str> = steps.as_ref().map_or(vec![&open], |steps| steps.urls().collect());
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
     page::check_cookies(&setup, opened.into_iter().chain(listed))?;
     let chromium = tools::chromium().map_err(missing)?.path;
@@ -529,10 +538,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     // The files' names come from the path alone, so only the URLs change.
     let url = match &server {
         Some(server) => {
-            (steps, _, pages) = resolve(&server.url)?;
+            (steps, _, pages) = resolve(&server.url, &server.url)?;
             server.url.clone()
         }
-        None => url,
+        None => open,
     };
     let other = match (&compare, &args.serve) {
         (Some(compare), Some(name)) => Some(compare.start(ctx, name)?),
@@ -575,19 +584,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         server,
         compare,
         other,
+        copy,
     })
-}
-
-/// The script that puts the `--css` stylesheets before the styles of a local page once it is
-/// parsed, so the page's own rules win. Steps may open other pages, which it leaves alone.
-fn css_script(css: &str) -> String {
-    let css = serde_json::to_string(css).unwrap_or_default();
-    format!(
-        "if (location.protocol === 'file:' && window === window.top) \
-         document.addEventListener('DOMContentLoaded', () => {{ \
-         const style = document.createElement('style'); style.textContent = {css}; \
-         (document.head || document.documentElement).prepend(style); }});"
-    )
 }
 
 /// `--pages`: the URL and files of each page of `[page] pages` on `base`, named as the files of

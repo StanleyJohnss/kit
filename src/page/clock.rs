@@ -31,6 +31,7 @@ pub enum Flag<T> {
     At(T),
 }
 
+// The page flags of the browser commands: the clock, the time zone and the locale.
 #[derive(clap::Args, Default)]
 pub struct Time {
     /// Fix the page's Date at a moment, such as 2026-09-14 or 2026-09-14T12:00Z, as Playwright's
@@ -41,6 +42,11 @@ pub struct Time {
     /// machine's]. --timezone=false turns off kit.toml's [page] timezone.
     #[arg(long, value_name = "TZ", value_parser = zone_flag)]
     pub timezone: Option<Flag<String>>,
+    /// The page's locale, such as de-DE, for navigator.language, Intl and Accept-Language
+    /// [default: [page] locale, else the browser's]. --locale=false turns off kit.toml's
+    /// [page] locale.
+    #[arg(long, value_name = "TAG", value_parser = super::locale_flag)]
+    pub locale: Option<Flag<String>>,
 }
 
 fn clock_flag(text: &str) -> Result<Flag<Clock>, String> {
@@ -142,5 +148,22 @@ pub fn script(clock: &Clock, engine: Engine) -> String {
          globalThis.__pwClock = (module.exports.inject())(globalThis, {engine});\n}}\n\
          const clock = globalThis.__pwClock;\n\
          clock.controller.setFixedTime(new clock.builtins.Date({moment}).getTime());\n}})();"
+    )
+}
+
+/// An expression that runs `script` now in the current document, and in each same-origin frame
+/// inside it through the frame's own `eval`, and gives true. A frame of another origin, or one
+/// whose content security policy refuses `eval`, keeps its clock.
+pub fn now(clock: &Clock, engine: Engine) -> String {
+    let script = script(clock, engine);
+    let source = serde_json::Value::from(script.as_str());
+    format!(
+        "{script}\n(() => {{\n\
+         const install = (view) => {{\n\
+         for (let index = 0; index < view.frames.length; index++) {{\n\
+         const frame = view.frames[index];\n\
+         try {{ frame.eval({source}); }} catch {{}}\n\
+         install(frame);\n}}\n}};\n\
+         install(window);\nreturn true;\n}})()"
     )
 }

@@ -10,10 +10,10 @@ use anyhow::Result;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::Ctx;
 use crate::img::{self, Format};
 use crate::output::{print_json, size, usage};
 use crate::project::{default_out, words};
+use crate::{Ctx, css};
 
 const CSS: &str = include_str!("gallery.css");
 const SCRIPT: &str = include_str!("gallery.js");
@@ -118,7 +118,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let files = options(&args.files)?;
     let folder = first_folder(&args.files)?;
     let mut metas = read_meta(args.meta.as_deref(), &folder, &files)?;
-    let css = stylesheets(&args.css)?;
+    let css = css::stylesheets(&args.css)?;
     if !css.is_empty() && !files.iter().any(|file| matches!(kind(file), Some(Kind::Html))) {
         eprintln!("kit: warning: --css: no HTML options to style");
     }
@@ -250,11 +250,13 @@ enum Kind {
 }
 
 fn kind(path: &Path) -> Option<Kind> {
+    if css::html(path) {
+        return Some(Kind::Html);
+    }
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "svg" => Some(Kind::Svg),
         "png" | "jpg" | "jpeg" | "webp" => Some(Kind::Raster),
-        "html" | "htm" => Some(Kind::Html),
         _ => None,
     }
 }
@@ -336,7 +338,7 @@ fn read_meta(given: Option<&Path>, folder: &Path, files: &[PathBuf]) -> Result<M
             {
                 *family = Some(known.clone());
             } else {
-                let Some((mime, format, magic)) = font_type(&font) else {
+                let Some((mime, format, magic)) = css::font_type(&font) else {
                     return Err(bad(&"not a woff2, woff, ttf or otf"));
                 };
                 let data = std::fs::read(&font).map_err(|error| bad(&error))?;
@@ -370,119 +372,6 @@ fn colour(text: &str) -> bool {
     text.strip_prefix('#').is_some_and(|digits| {
         matches!(digits.len(), 3 | 4 | 6 | 8) && digits.chars().all(|c| c.is_ascii_hexdigit())
     })
-}
-
-/// A font file's MIME type, CSS format and the first bytes such a file starts with, by its
-/// extension. A .ttf and an .otf are both sfnt files, with either outline.
-fn font_type(path: &Path) -> Option<(&'static str, &'static str, &'static [&'static [u8]])> {
-    const SFNT: &[&[u8]] = &[b"\0\x01\0\0", b"true", b"OTTO"];
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "woff2" => Some(("font/woff2", "woff2", &[b"wOF2"])),
-        "woff" => Some(("font/woff", "woff", &[b"wOFF"])),
-        "ttf" => Some(("font/ttf", "truetype", SFNT)),
-        "otf" => Some(("font/otf", "opentype", SFNT)),
-        _ => None,
-    }
-}
-
-/// The `--css` files' stylesheets, in order, as one.
-pub fn stylesheets(paths: &[PathBuf]) -> Result<String> {
-    let sheets: Vec<String> = paths.iter().map(|path| stylesheet(path)).collect::<Result<_>>()?;
-    Ok(sheets.join("\n"))
-}
-
-/// A `--css` file with each relative `url(...)` in it turned into a data: URI of that file,
-/// because Chromium refuses file:// fonts to a file:// page and a gallery carries everything in
-/// itself. Absolute, http(s) and data: URLs stay, and `@import` is not followed. A file that
-/// cannot be read exits 2; a `url(...)` file that cannot be embedded stays, with a warning.
-pub fn stylesheet(path: &Path) -> Result<String> {
-    let shown = path.display();
-    let css =
-        std::fs::read_to_string(path).map_err(|error| usage(format!("--css {shown}: {error}")))?;
-    let base = path.parent().unwrap_or(Path::new("."));
-    let (mut out, mut copied, mut at, mut import) = (String::new(), 0, 0, false);
-    while at < css.len() {
-        let rest = &css[at..];
-        if rest.starts_with("/*") {
-            at += rest.find("*/").map_or(rest.len(), |end| end + 2);
-            continue;
-        }
-        import |= rest.get(..7).is_some_and(|word| word.eq_ignore_ascii_case("@import"));
-        let named = rest.get(..4).is_some_and(|word| word.eq_ignore_ascii_case("url("));
-        let word = css[..at].ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_');
-        let found = if named && !word { url_token(&rest[4..]) } else { None };
-        let Some((value, length)) = found else {
-            at += rest.chars().next().map_or(1, char::len_utf8);
-            continue;
-        };
-        if let Some(uri) = embedded(base, value, &shown) {
-            out.push_str(&css[copied..at]);
-            out.push_str(&format!("url(\"{uri}\")"));
-            copied = at + 4 + length;
-        }
-        at += 4 + length;
-    }
-    if import {
-        eprintln!("kit: warning: --css {shown}: @import is not followed");
-    }
-    out.push_str(&css[copied..]);
-    Ok(out)
-}
-
-/// The URL of a `url(` token and the length of the rest of the token, through its `)`.
-fn url_token(rest: &str) -> Option<(&str, usize)> {
-    let start = rest.len() - rest.trim_start().len();
-    let inner = &rest[start..];
-    let (value, after) = match inner.chars().next()? {
-        quote @ ('"' | '\'') => {
-            let end = inner[1..].find(quote)? + 1;
-            (&inner[1..end], start + end + 1)
-        }
-        _ => {
-            let end = inner.find(')')?;
-            (inner[..end].trim_end(), start + end)
-        }
-    };
-    let close = rest[after..].trim_start();
-    close.starts_with(')').then(|| (value, rest.len() - close.len() + 1))
-}
-
-/// A relative URL of a stylesheet as a data: URI of its file, keeping a `#` fragment.
-fn embedded(base: &Path, value: &str, shown: &dyn std::fmt::Display) -> Option<String> {
-    let scheme = value.split(['/', '?', '#']).next().is_some_and(|first| first.contains(':'));
-    if value.is_empty() || value.starts_with(['/', '#']) || scheme {
-        return None;
-    }
-    let end = value.find(['?', '#']).unwrap_or(value.len());
-    let fragment = value[end..].find('#').map_or("", |at| &value[end + at..]);
-    let file = base.join(&value[..end]);
-    let extension = file.extension().and_then(|it| it.to_str()).map(str::to_ascii_lowercase);
-    let mime = match extension.as_deref() {
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        _ => font_type(&file).map(|(mime, ..)| mime).unwrap_or_default(),
-    };
-    let skipped = |why: &dyn std::fmt::Display| {
-        eprintln!("kit: warning: --css {shown}: url({value}): {why}, so not embedded");
-    };
-    if mime.is_empty() {
-        skipped(&"not a font or an image");
-        return None;
-    }
-    match std::fs::read(&file) {
-        Ok(data) => {
-            let data = base64::engine::general_purpose::STANDARD.encode(data);
-            Some(format!("data:{mime};base64,{data}{fragment}"))
-        }
-        Err(error) => {
-            skipped(&error);
-            None
-        }
-    }
 }
 
 /// Whether an HTML file is a page of kit's: its head, where kit puts the mark, carries it.
@@ -572,11 +461,8 @@ fn body(path: &Path, bytes: &[u8], css: &str) -> Result<Body> {
             if css.is_empty() {
                 return Ok(Body::Html(html));
             }
-            // Right after the doctype, so the fragment's own rules come later and win. A `</`
-            // would end the element; `<\/` is the same text in CSS.
-            let end = html.find('>').map_or(0, |at| at + 1);
-            let style = css.replace("</", "<\\/");
-            Ok(Body::Html(format!("{}\n<style>\n{style}</style>{}", &html[..end], &html[end..])))
+            let html = css::splice(html.as_bytes(), css);
+            Ok(Body::Html(String::from_utf8_lossy(&html).into_owned()))
         }
         Some(Kind::Svg) => {
             let size = img::svg_size(path)?;

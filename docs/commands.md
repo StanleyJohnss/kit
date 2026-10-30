@@ -47,7 +47,15 @@ come from the transcript study described there.
       the key, `--clock=false` turns it off;
     - `timezone`, the page's time zone instead of the machine's, a name of the tz database
       such as `Europe/Moscow` or `UTC`, as Playwright's `timezoneId` sets it; `--timezone TZ`
-      overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium.
+      overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium;
+    - `locale`, the page's locale instead of the browser's, a BCP 47 tag such as `de-DE` or
+      `ar`, as Playwright's `locale` sets it: `navigator.language` and `navigator.languages`,
+      `Intl` and the `Accept-Language` header of the page's requests follow it, while the
+      user agent and its client hints stay the browser's own. It covers the page and the
+      frames in its process; cross-site iframes, workers and popups keep the machine's
+      locale. `kit site check` sends the same `Accept-Language` from its HTTP client
+      (robots.txt, sitemaps, `--live`). `--locale TAG` overrides it, `--locale=false` turns it
+      off. Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
@@ -56,7 +64,10 @@ come from the transcript study described there.
     of the prefixes above. So does a `clock` that is not such a date or time from
     1970-01-02 on. A `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
     `/var/db/timezone/zoneinfo`) exits 2 only in the commands that use it, and so does a zone
-    Chromium itself refuses, once the first page opens; `kit site check` stops there too:
+    Chromium itself refuses, once the first page opens; `kit site check` stops there too. A
+    `locale` that is not shaped as a language tag (2 to 8 letters, then subtags of 1 to 8
+    letters or digits after `-`, so `th-TH-u-nu-thai` passes) or that Chromium refuses exits 2
+    the same way:
 
     ```toml
     [page]
@@ -65,6 +76,7 @@ come from the transcript study described there.
     reduced_motion = true
     clock = "2026-09-14T12:00Z"
     timezone = "Europe/Moscow"
+    locale = "de-DE"
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
@@ -279,6 +291,10 @@ Flags, with what agents used in ~480 scratch scripts:
   `--clock=false` and `--timezone=false` turn the keys off. Agents shot pages at a fixed date ~114 times
   with scratch scripts (`clockshot.mjs`): acme's member Studio at `2026-09-14T12:00Z` shows
   «14 сент.» where today's date shows «Сегодня».
+- `--locale TAG` sets the page's locale, such as `de-DE` or `ar`, as `locale` of `[page]`
+  does, in every mode: `navigator.language`, `Intl` and `Accept-Language` follow it, for
+  pages that pick their language from the browser, such as verifio's Arabic redirect.
+  `--locale=false` turns the key off.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
@@ -291,17 +307,24 @@ Flags, with what agents used in ~480 scratch scripts:
   keep their space, so the layout does not move. A selector the browser does not parse exits
   with 2 once the page has loaded. Both `--hide` and `--unstick` reach the document and its open
   shadow roots, not the documents of frames.
-- `--css FILE`, repeatable, puts stylesheets in front of a local HTML target's own styles, in
-  the order given, so a fragment that needs a shared stylesheet, as folio's design/brand
-  fragments need `base.css`, can be shot. kit adds one `<style>` at the start of the head
-  when the document is parsed, so the page's own rules win where both set a property; with
-  `--steps` every local page the steps open in the top frame gets it, and other pages do not.
-  Each relative `url(...)` in a file, resolved from the file's folder, becomes a data: URI of a
-  woff2, woff, ttf, otf, SVG, PNG, JPEG, WebP or GIF file, because Chromium refuses `file://`
-  fonts to a `file://` page; absolute, http(s) and data: URLs stay, and a file kit cannot
-  embed stays with a warning. `@import` is not followed and gets a warning. `--css` with a URL
-  or a target that is not an `.html` or `.htm` file, with `--pages` or `--serve`, and a file
-  that cannot be read exit with 2.
+- `--css FILE`, repeatable, styles a local `.html` or `.htm` target with shared stylesheets,
+  as folio's design/brand fragments need `base.css`. kit writes a copy of the target with the
+  files, in the order given, in one `<style>` right after its doctype, and opens that copy
+  instead: `.kit-PID-NAME` beside the target, so its relative URLs still resolve. The copy is
+  removed when the run ends, after a failure or a signal too; a run killed with SIGKILL leaves
+  it. The stylesheets apply before the
+  page's scripts run. A UTF-8 page gets a byte order mark, so a large stylesheet cannot hide
+  its `<meta charset>`. The page sees the copy's name in `location`. With `--steps`, the
+  steps start on the copy, and other pages they open are not styled. The `--css` rules come
+  first in source order, so the page's own rules win only where specificity and cascade layer
+  are equal. Files are read as UTF-8, with other bytes replaced. Each relative `url(...)` in a
+  file is resolved from the file's folder, with percent-encoding and CSS escapes decoded. It
+  becomes a data: URI of a woff2, woff, ttf, otf, SVG, PNG, JPEG, WebP or GIF file, because
+  Chromium refuses `file://` fonts to a `file://` page. A relative file kit cannot embed
+  becomes its absolute `file://` URL, with a warning. Other URLs, `/…` and `#…` stay as
+  written. A `url(` or `/*` inside a CSS string or comment is left alone. `@import` is not
+  followed and gets a warning. These exit with 2: `--css` with a URL or another kind of file
+  as the target, with `--pages` or `--serve`, or with a file that cannot be read.
 - `--unstick` keeps sticky and fixed elements from covering content when the page is captured
   beyond the viewport or scrolled to a `--selector` match. Sticky elements become static and
   stay where they are in the flow. Fixed elements in the viewport become absolute with their
@@ -485,7 +508,7 @@ The actions:
   `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same document: the
   page's `hashchange` handlers run, and there is no load or network wait. Then `on-open` runs.
   The steps before the first `open` run on the target, opened the same way; a file that starts
-  with `open` does not load the target.
+  with `open`, after its leading `clock` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
@@ -532,14 +555,30 @@ The actions:
   go with `--steps`) and saves `NAME.png` in the `--out` directory. Several widths add
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
+- `clock = "ISO"` fixes the page's `Date` from this step on, as `--clock` does and with its
+  formats. The `clock` steps at the start of the file, before any other step, act as
+  `--clock` for the whole run, the last one winning, so the first page already sees the
+  moment; with `--clock` or `[page] clock` also set, kit prints `kit: warning: the steps
+  file's leading clock replaces --clock` (or `[page] clock`). A later `clock` step sets the
+  moment at once in the current document and its same-origin frames (a frame whose content
+  security policy refuses `eval` keeps its clock), and in every later document of the tab,
+  where its script runs after kit's own (the clock, consent and `storage`) and before the
+  page's; it replaces the moment of an earlier `clock` step, and a failure to remove the
+  earlier step's script is a warning line. On a document that has no clock yet, because
+  neither `--clock` nor a leading `clock` step set one, the step installs the clock there:
+  `performance.now()` and the timestamps of `requestAnimationFrame` start again from 0, and
+  the timers the page set before the step can no longer be cleared by the page. A leading
+  `clock` step or `--clock` avoids that. When kit starts the view over in a fresh tab, the
+  steps run again.
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
 `timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
 sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
 step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
-`expect-text`, a `timeout` on `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`,
-`viewport`, `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one
+`expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
+`js`, `shot`, `reload`, `back`, `forward`, `viewport`, `clock`, `scroll = "top"`/`"bottom"`
+or a `press` without `on`, two captures that write one
 file, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
 URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
 step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
@@ -690,7 +729,7 @@ Flags:
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
   and 1440 with 390 26 times); a width given twice is measured once. `--height` is 900,
   `--mobile` emulates a phone, and the device pixel ratio is 2 under 600 px, as in `kit shot`.
-  `--reduced-motion`, `--clock` and `--timezone` work as in `kit shot`.
+  `--reduced-motion`, `--clock`, `--timezone` and `--locale` work as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
@@ -946,9 +985,10 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   and takes the 720 px frame when a fixed box shows, as a dialog that opens; content that
   outgrows its fit by more than 720 px keeps the 720 px frame. A fragment carries its styles
   and images in itself, or takes a shared stylesheet from `--css FILE`, repeatable: each HTML
-  option gets the files, in the order given, in a `<style>` right after its doctype, so its
-  own rules win, with relative `url(...)` files embedded as `kit shot --css` embeds them
-  (each option carries its own copy of the fonts). Images are unchanged, and `--css` without
+  option gets the files, in the order given, in a `<style>` right after its doctype. Its own
+  rules come later in source order and win where specificity and layer are equal. Relative
+  `url(...)` files are embedded as `kit shot --css` embeds them, and each option carries its
+  own copy of the fonts. Images are unchanged, and `--css` without
   HTML options warns. A file that cannot be read exits 2.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
@@ -986,7 +1026,8 @@ public/og/blog/first-post.png 1200x630 179 KB
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
   light,dark` renders each scheme once, the dark one as `NAME-dark`. The template gets the
-  `[page]` setup of `kit.toml`, `clock` and `timezone` included, with no flags of its own.
+  `[page]` setup of `kit.toml`, `clock`, `timezone` and `locale` included, with no flags of
+  its own.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
   XML; values are not searched for placeholders again, and a `{{K}}` left without a value
@@ -1292,33 +1333,43 @@ Black and frozen spans, the loudness and the range warning are facts for the age
 since a fade from black or a held title card is often intended, so they do not change the exit
 code.
 
-**`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]
-[--timeout S]`** encodes the video for a site, the step `site-files.sh` repeats in Sundial and
-polyshop:
+**`kit film web MP4 --profile 16x9|9x16|clip | --size WxH [--crf N] [--poster T
+[--poster-out F.jpg]] [--out F.mp4] [--timeout S]`** encodes the video for a site, the step
+`site-files.sh` repeats in Sundial and polyshop:
 
 ```
-$ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
-/tmp/kit/film/mac-demo-16x9.mp4 1920x1080 536 KB
-/tmp/kit/film/mac-demo-16x9.jpg 1920x1080 155 KB
+$ kit film web /tmp/kit/film/mac-demo.mp4 --size 1280x720 --poster 1.5 --poster-out site/hero-poster.jpg
+/tmp/kit/film/mac-demo-1280x720.mp4 1280x720 313 KB
+site/hero-poster.jpg 1280x720 87 KB
 ```
 
-- the profiles are 16x9 at 1920×1080 and crf 26, 9x16 at 1080×1920 and crf 24, and clip at
-  720×1280 and crf 26; `--crf` overrides the profile's;
+- it takes exactly one of `--profile` and `--size`. The profiles are 16x9 at 1920×1080 and
+  crf 26, 9x16 at 1080×1920 and crf 24, and clip at 720×1280 and crf 26; `--size WxH` gives
+  any size with even sides up to 4096, such as Sundial's 1280x720, at crf 26; `--crf`
+  overrides either;
 - the video goes through `scale=W:H:flags=lanczos` with `render`'s conversion to
   limited-range BT.709 and its color flags, libx264 `-preset slow -pix_fmt yuv420p -movflags
   +faststart` and AAC 128k, so a full-range or BT.601 source comes out as limited-range
   BT.709. An untagged source is taken as BT.709 and only gets the tags. A BT.2020 or HDR (PQ,
   HLG) source is scaled with its own matrix and tags and a warning, as kit does not tone-map;
 - `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
-  through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
-- a video whose aspect ratio is not the profile's, a poster time at or past the end and an
-  `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
+  or to `--poster-out F`, through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of
+  `look`;
+- a video whose aspect ratio is not the profile's or the size's, an odd or malformed size, a
+  poster time at or past the end, `--poster-out` without `--poster` or without `.jpg` or
+  `.jpeg`, and an `--out` without `.mp4` exit with 2. So do, before the encode, an MP4 or
+  poster path that is a directory, and a poster that is the input or the MP4 (through a
+  symlink or a hard link, or where a write through the user's symlink would land). The MP4
+  may be the input: both files are staged before the encode, which fails first when a
+  directory cannot take them, and renamed into place after both are written. A smaller
+  video is scaled up with a warning;
 - the encode and the poster run in a video slot, the decoder, the filters and libx264 at the
   slot's threads; kit waits for the slot up to `--timeout` seconds (600 by default) and exits
   with 1 when it stays busy;
-- the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
-  written to a new hidden file and renamed over it when ffmpeg succeeds and wrote something,
-  as `kit img` writes: through the user's own symlink, keeping an existing file's permissions.
+- the default output is `film/NAME-PROFILE.mp4` or `film/NAME-WxH.mp4` in kit's output
+  directory. Each file is written to a new hidden file and renamed over it when ffmpeg
+  succeeds and wrote something, as `kit img` writes: through the user's own symlink, keeping
+  an existing file's permissions.
 
 **`kit film sound FILM [--out F.m4a | --measure]`** takes the scene flags and `--music F |
 --no-music`, opens the scene for its cues and mixes the soundtrack alone into `film/NAME.m4a` of
@@ -1465,10 +1516,11 @@ of the heading it replaces, or else of the template's last line; the template's 
 or the one `--base` names.
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
-repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
-newest result, with the seconds, the UTC time and the machine, and each stage that
-`kit test --all` runs, by the kit.toml of those runs, without such a result, with the status
-it last had there (`skipped`, `interrupted`, or `not run`, also when no run lists it). Runs on the
+repository, each stage that passed, failed or was cut short by an error in kit (`error`) on the
+head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
+machine, and each stage that `kit test --all` runs, by the kit.toml of those runs, without such
+a result, with the status it last had there (`skipped`, `interrupted` or `not run`, also when
+no run lists it). Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
 machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
@@ -1591,7 +1643,7 @@ number exits 2.
 - prints `kit: warning: kit test on FULLSHA with a clean tree has not passed every stage of
   --all` on stderr, before the head check, and merges anyway, unless the runs `kit test`
   recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
-  `--all` runs is `ok`, and no stage's newest result is a failure. A subset run
+  `--all` runs is `ok`, and no stage's newest result is a failure or an `error`. A subset run
   (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
   section of the SHA shows the same newest results and the required stages without one. With
   `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
@@ -1701,6 +1753,45 @@ than 2.38 exits 1 once, naming the version it needs. `--json` prints an array of
 feat/x clean, 3 behind origin/main
 feat/y conflicts with origin/main: src/app.rs, docs/old.md
 ```
+
+**`kit task candidate [NAME] [--onto REF]`** builds what the task's PR would merge into, to
+test it before the merge, without touching the task's branch or worktree: acme's
+`candidate_merge.py` ran ~245 times in 45 days. It merges origin's default branch, fetched, or
+REF (taken as `sync --check` takes it) into the current worktree's HEAD with
+`git merge-tree --write-tree`, commits the merged tree with `git commit-tree` (two parents, no
+ref, kit's identity, no signature) and checks the commit out on a detached HEAD at
+`<state>/candidate/HASH/NAME`, where `<state>` is kit's state directory and HASH that of the
+git directory the repository's worktrees share: outside every worktree, one folder per
+repository, the same path from any of its worktrees and jobs. It uses the `[task]` sparse
+patterns and bootstrap commands of the `kit.toml` around the current directory, as `start`
+does. NAME is by default the current branch without its `branch_prefix`, with `/` turned into
+`-` (`feat/x` gives `x`, `fix/x` gives `fix-x`); on a detached HEAD it is required. A candidate
+is kit's scratch: kit replaces and removes it by force, with what was changed or added in it.
+It
+
+- takes HEAD only, and warns on stderr when `git status --porcelain` lists changes or untracked
+  files;
+- on conflicts, or a merge git refuses (unrelated histories), prints the line `sync --check`
+  prints (`--json`: its object), builds nothing and exits 1; a previous candidate stays as it
+  was;
+- replaces kit's previous candidate at the same path, a detached worktree of this repository,
+  with `git worktree remove --force --force`; it refuses with exit 2, removing nothing, when
+  the current directory is inside it, or when the folder there is no worktree of this
+  repository or has a branch checked out;
+- a failing bootstrap command exits 1 and leaves the candidate in place;
+- prints the path, the branch and HEAD, REF and its commit, and the merged tree; `--json` has
+  `path`, `branch`, the full `head`, `onto`, `onto_sha`, `tree` and `commit`.
+
+```
+/home/me/.local/state/kit/candidate/3f9c0a1e2b4d5c6f/x candidate of feat/x a2afc32 + origin/main 546495d: tree 8ce96e8
+```
+
+`kit task land NAME` and `--drop` remove the task's candidate, the detached worktree at that
+path for NAME, by force, when they remove the task's worktree or it has none, and print
+`deleted candidate PATH`; when the task's worktree stays, or the current directory is inside
+the candidate, they print `kept candidate PATH` with the reason. A candidate of a task whose
+worktree went outside kit stays until `git worktree remove --force` or the next candidate of
+that NAME.
 
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
 checked out in the task's worktree, or on a detached HEAD the `branch_prefix` of that
@@ -2065,9 +2156,9 @@ and so does a `--timeout` too large for the clock.
 ## kit site check — site checks
 
 `kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--width W,...]
-[--reduced-motion] [--clock ISO] [--timezone TZ] [--timeout 30]` opens every page of a site at
-each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts`
-do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
+[--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
+`tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
 does `--width` without TARGET or `--serve`. A width under 600 emulates a phone: isMobile and
 touch at device pixel ratio 2. A page without `<meta name="viewport">` then lays out 980 pixels
@@ -2098,8 +2189,8 @@ are, in order:
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
-`--reduced-motion`, `--clock` and `--timezone`, network idle, fonts, a fresh start when the dev
-server reloads the page). The problems, one line each, after the page's path:
+`--reduced-motion`, `--clock`, `--timezone` and `--locale`, network idle, fonts, a fresh start
+when the dev server reloads the page). The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"
@@ -2366,9 +2457,12 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
   as stages end; the summary and `--json` keep the run order.
 - A failure starts no new stage: the running ones finish, and the stages not started print
-  `skipped`, with `needs X` when a stage X they need failed; `--keep-going` runs them.
+  `skipped`, with `needs X` when a stage X they need failed; `--keep-going` runs them. After an
+  error in kit itself, not a stage's failure, no new stage starts either: the running ones
+  finish, and kit exits 1 with the error.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
-  kit's output directory, or under `--out DIR`, where `<run>` is the local time. When that
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time, with `-N`
+  when a run of that name exists. When that
   directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
   projects and worktrees share, the runs go in `test/<project>-<worktree hash>/` instead; run
   folders an older kit left directly in `test/` there are not pruned, so remove them by hand.
@@ -2379,9 +2473,16 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   left running in its group.
 - Each run removes the oldest run directories of its folder, or of `--out DIR`, beyond the newest
   `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
-  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, that
+  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by when the
+  directory was last modified (made, or a stage's log created in it), then by name, so a clock
+  that went back or a directory named in the future does not make the newest runs look old, that
   hold nothing but `.log` files; other files and directories there stay. The current run's directory stays, and so does one
   that another run still holds, by a shared flock on the directory for the length of the run.
+  A run makes and locks its directory, and prunes, under the exclusive flock `.kit-dirs.lock`
+  in the folder, so no prune takes a run's directory before its run holds it. It waits for
+  that flock up to 60 s, printing `kit: waiting for another kit test's run
+  folders`, and exits 1 naming the file when the time runs out. A kit built before #77 holds no such locks and its running runs can be
+  pruned, so update kit on every machine that writes to the folder.
 - While a stage runs, its group has the pidfile
   `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
   signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree, also one that
@@ -2425,8 +2526,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
   them: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
-  is `interrupted` (one another error cut short stays `failed`), and one whose slots stayed busy or that did not start
-  before the run ended is `not run`; neither counts as a result of the code. Past 1 MiB the next run drops the file's older half. A failure
+  is `interrupted` and one whose slots stayed busy or that did not start before the run ended
+  is `not run`, neither of which counts as a result of the code; one an error in kit cut short
+  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. Past 1 MiB the next run drops the file's older half. A failure
   to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts

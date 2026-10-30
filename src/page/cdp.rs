@@ -7,12 +7,13 @@ use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, ScreenOrientation, ScreenOrientationType, SetDeviceMetricsOverrideParams,
-    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetTimezoneOverrideParams,
-    SetTouchEmulationEnabledParams,
+    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetLocaleOverrideParams,
+    SetTimezoneOverrideParams, SetTouchEmulationEnabledParams, SetUserAgentOverrideParams,
 };
 use chromiumoxide::cdp::browser_protocol::network::{CookieParam, SetCookiesParams};
 use chromiumoxide::cdp::browser_protocol::page::{
-    AddScriptToEvaluateOnNewDocumentParams, FontFamilies, GetFrameTreeParams, SetFontFamiliesParams,
+    AddScriptToEvaluateOnNewDocumentParams, FontFamilies, GetFrameTreeParams,
+    RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::error::CdpError;
@@ -37,6 +38,17 @@ fn font_families() -> FontFamilies {
         .cursive(cursive)
         .fantasy(fantasy)
         .build()
+}
+
+/// An override's answer, with Chromium's refusal of the value, an error that holds `sign`, as
+/// a usage error that names where the value came from.
+fn refused<T>(set: Result<T, CdpError>, sign: &str, from: &str, value: &str) -> Result<T> {
+    match set {
+        Err(error) if error.to_string().contains(sign) => {
+            Err(usage(format!("{from}: {value}: Chromium does not know it")))
+        }
+        set => Ok(set?),
+    }
 }
 
 /// A page and the browser context that only it uses.
@@ -72,15 +84,20 @@ impl Tab {
         })
         .await?;
         if let Some(zone) = &setup.timezone {
+            // The tz database knew the name, Chromium's ICU may not.
             let set = page.execute(SetTimezoneOverrideParams::new(zone.name.clone())).await;
-            // The tz database knew the name, Chromium's ICU did not.
-            match set {
-                Err(error) if error.to_string().contains("Invalid timezone") => {
-                    let (from, name) = (zone.from, &zone.name);
-                    return Err(usage(format!("{from}: {name}: Chromium does not know it")));
-                }
-                set => set?,
-            };
+            refused(set, "Invalid timezone", zone.from, &zone.name)?;
+        }
+        if let Some(locale) = &setup.locale {
+            // The tag has a BCP 47 shape, Chromium's ICU may not take it.
+            let tag = &locale.tag;
+            let set = page.execute(SetLocaleOverrideParams { locale: Some(tag.clone()) }).await;
+            refused(set, "Invalid locale", locale.from, tag)?;
+            // As Playwright does: an empty user agent keeps the browser's own, and its client
+            // hints, while the locale sets Accept-Language and navigator.languages.
+            let mut agent = SetUserAgentOverrideParams::new(String::new());
+            agent.accept_language = Some(tag.clone());
+            page.execute(agent).await?;
         }
         for script in super::scripts(setup, Engine::Chromium) {
             page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
@@ -124,6 +141,21 @@ impl Tab {
             .execute(SetCookiesParams::new(cookies))
             .await
             .map_err(|error| anyhow!("[page] cookies: {error}"))?;
+        Ok(())
+    }
+
+    /// Adds a script that runs before the page's own in every later document of the tab, and
+    /// returns its id for `remove_script`.
+    pub async fn add_script(&self, source: String) -> Result<String> {
+        let params = AddScriptToEvaluateOnNewDocumentParams::new(source);
+        let reply = self.page.execute(params).await?;
+        Ok(reply.result.identifier.inner().clone())
+    }
+
+    /// Removes a script `add_script` added, so later documents no longer run it.
+    pub async fn remove_script(&self, id: &str) -> Result<()> {
+        let params = RemoveScriptToEvaluateOnNewDocumentParams::new(ScriptIdentifier::new(id));
+        self.page.execute(params).await?;
         Ok(())
     }
 
