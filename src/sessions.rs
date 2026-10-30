@@ -4,19 +4,20 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::fs;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::output::{print_json, usage};
+use crate::output::{cut, print_json, usage};
 use crate::project::{absolute, home};
 use crate::shell;
 use crate::transcripts::{self, Item, Only, Role};
@@ -29,6 +30,44 @@ pub enum Command {
     Cmds(CmdsArgs),
     /// Count the scratch scripts agents wrote, by name without digits, and the commands that ran them.
     Scripts(CountArgs),
+    /// Print one session's entries in order, the last 50 by default, or its subagents.
+    Show(ShowArgs),
+}
+
+#[derive(clap::Args)]
+pub struct ShowArgs {
+    /// A session id or a prefix of it, a subagent's `agent-<id>` or a prefix, or a transcript's
+    /// path.
+    session: String,
+    /// How many entries to print: the last ones, or the first ones from --from.
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..))]
+    tail: u64,
+    /// Start at entry N or at a UTC time (2026-10-29 11:37).
+    #[arg(long, value_name = "N|TIME", value_parser = start, conflicts_with = "entry")]
+    from: Option<Start>,
+    /// Print entry N whole.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..),
+        conflicts_with = "tail")]
+    entry: Option<u64>,
+    /// Print only these parts [default: all].
+    #[arg(
+        long = "in",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "PART",
+        conflicts_with = "entry"
+    )]
+    parts: Vec<Role>,
+    /// List the session's subagents instead of its entries.
+    #[arg(long, conflicts_with_all = ["tail", "from", "entry", "parts"])]
+    subagents: bool,
+}
+
+/// Where `--from` starts: an entry's number, or a UTC time as entries hold it.
+#[derive(Clone)]
+enum Start {
+    Entry(u64),
+    Time(String),
 }
 
 #[derive(clap::Args)]
@@ -103,6 +142,8 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Grep(args) => args.all,
         Command::Cmds(args) => args.count.all,
         Command::Scripts(args) => args.all,
+        // One session is named by its id, whatever project it is.
+        Command::Show(_) => false,
     };
     let named = |root: &Path| -> Result<String> {
         let home = home()?.to_string_lossy().into_owned();
@@ -123,6 +164,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Grep(args) => grep(ctx, args, &scope),
         Command::Cmds(args) => cmds(ctx, args, &scope),
         Command::Scripts(args) => scripts(ctx, args, &scope),
+        Command::Show(args) => show(ctx, args),
     }
 }
 
@@ -709,6 +751,277 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct Entry {
+    n: u64,
+    time: String,
+    role: Role,
+    tool: Option<String>,
+    key: String,
+    error: bool,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct Subagent {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    description: String,
+    entries: u64,
+    prompt: String,
+    file: PathBuf,
+}
+
+/// One transcript's entries in file order, numbered from 1: the last `--tail`, `--tail` from
+/// `--from`, or `--entry` whole. With `--subagents`, a Claude session's subagent files instead.
+fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
+    let source = find(&args.session)?;
+    let id = session_id(&source.path);
+    // A subagent's lines hold its parent's session id.
+    let agent = id.starts_with("agent-").then_some(id);
+    let (mut session, mut project) = (String::new(), String::new());
+    let mut entries = Vec::new();
+    let mut total = 0;
+    let read = transcripts::each(&source, &mut |item| {
+        total += 1;
+        if total == 1 {
+            (session, project) = (item.session.clone(), item.project.clone());
+        }
+        // The subagents' list needs only the count.
+        if !args.subagents {
+            entries.push(Entry {
+                n: total,
+                time: item.time,
+                role: item.role,
+                tool: item.tool,
+                key: item.key,
+                error: item.error,
+                text: item.text,
+            });
+        }
+    });
+    read.with_context(|| format!("reading {}", source.path.display()))?;
+    // An empty file: a subagent's session is the folder that holds its `subagents/`.
+    if session.is_empty() {
+        let dirs = source.path.ancestors().skip(1);
+        let parent = dirs.skip_while(|dir| agent.is_none() || !dir.ends_with("subagents")).nth(1);
+        let name = parent.and_then(Path::file_name).map(|name| name.to_string_lossy());
+        session = name.map_or_else(|| id.to_owned(), |name| name.into_owned());
+    }
+    let file = source.path.display();
+    let header = match agent {
+        Some(agent) => {
+            format!("session {session}, {agent}, project {project}, {total} entries: {file}")
+        }
+        None => format!("session {session}, project {project}, {total} entries: {file}"),
+    };
+    if args.subagents {
+        let subagents = subagents(&source);
+        if ctx.json {
+            return print_json(&json!({
+                "session": session, "agent": agent, "project": project, "file": source.path,
+                "total": total, "subagents": subagents
+            }));
+        }
+        println!("{header}");
+        for agent in &subagents {
+            let (id, kind, entries) = (&agent.id, &agent.kind, agent.entries);
+            let prompt = if agent.prompt.is_empty() { "" } else { ": " };
+            let line = format!("{id} {kind} {entries} entries \"{}\"", agent.description);
+            println!("{line}{prompt}{}", agent.prompt);
+        }
+        println!("{} subagents", subagents.len());
+        return Ok(());
+    }
+    let picked =
+        entries.iter().filter(|entry| args.parts.is_empty() || args.parts.contains(&entry.role));
+    let picked = picked.collect::<Vec<_>>();
+    let tail = usize::try_from(args.tail).unwrap_or(usize::MAX);
+    let (start, end) = match &args.from {
+        None => (picked.len().saturating_sub(tail), picked.len()),
+        Some(from) => {
+            let start = picked.iter().position(|entry| match from {
+                Start::Entry(n) => entry.n >= *n,
+                Start::Time(time) => entry.time.as_str() >= time.as_str(),
+            });
+            let start = start.unwrap_or(picked.len());
+            (start, start.saturating_add(tail).min(picked.len()))
+        }
+    };
+    let shown = match args.entry {
+        Some(n) => {
+            let at = usize::try_from(n - 1).unwrap_or(usize::MAX);
+            let entry = entries
+                .get(at)
+                .ok_or_else(|| usage(format!("--entry {n}: the session has {total} entries")))?;
+            vec![entry]
+        }
+        None => picked[start..end].to_vec(),
+    };
+    let (earlier, later) = match args.entry {
+        Some(_) => (0, 0),
+        None => (start, picked.len() - end),
+    };
+    if ctx.json {
+        return print_json(&json!({
+            "session": session, "agent": agent, "project": project, "file": source.path,
+            "total": total, "entries": shown, "earlier": earlier, "later": later
+        }));
+    }
+    println!("{header}");
+    for entry in &shown {
+        print_entry(entry, args.entry.is_some());
+    }
+    if earlier > 0 {
+        println!("{earlier} earlier entries: --from {}", picked[start.saturating_sub(tail)].n);
+    }
+    if later > 0 {
+        println!("{later} later entries: --from {}", picked[end].n);
+    }
+    Ok(())
+}
+
+/// An entry's header, `#57 2026-10-29 11:37:02 command/Bash`, and its text indented two spaces
+/// without control characters but newline and tab. Unless whole, an output keeps its first and
+/// last 10 lines and any other entry its first 40, each line its first 300 characters.
+fn print_entry(entry: &Entry, whole: bool) {
+    let time = entry.time.get(..19).unwrap_or(&entry.time).replacen('T', " ", 1);
+    let role = if entry.error { "error" } else { role_name(entry.role) };
+    match &entry.tool {
+        Some(tool) => println!("#{} {time} {role}/{tool}", entry.n),
+        None => println!("#{} {time} {role}", entry.n),
+    }
+    let text = entry.text.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t');
+    let text = text.collect::<String>();
+    let lines = text.lines().collect::<Vec<_>>();
+    let (head, tail) = match entry.role {
+        _ if whole => (lines.len(), 0),
+        Role::Output => (10, 10),
+        _ => (40, 0),
+    };
+    let mut shortened = false;
+    let mut print = |line: &&str| {
+        if whole {
+            return println!("  {line}");
+        }
+        let short = cut(line, 300);
+        shortened |= short.len() != line.len();
+        println!("  {short}");
+    };
+    if lines.len() <= head + tail {
+        lines.iter().for_each(&mut print);
+    } else {
+        lines[..head].iter().for_each(&mut print);
+        println!("  … {} lines cut: --entry {}", lines.len() - head - tail, entry.n);
+        lines[lines.len() - tail..].iter().for_each(&mut print);
+        return;
+    }
+    if shortened {
+        println!("  … lines cut at 300 characters: --entry {}", entry.n);
+    }
+}
+
+/// The transcript SESSION names: its path, or the one file whose id starts with it.
+fn find(session: &str) -> Result<transcripts::Source> {
+    if session.is_empty() {
+        return Err(usage("the session is empty"));
+    }
+    if session.contains('/') || session.ends_with(".jsonl") || session.ends_with(".jsonl.zst") {
+        let source = transcripts::source(Path::new(session));
+        return source.map_err(|error| usage(format!("{session}: {error}")));
+    }
+    let sources = transcripts::sources(None)?;
+    let found = sources.into_iter().filter(|source| session_id(&source.path).starts_with(session));
+    let mut found = found.collect::<Vec<_>>();
+    // A whole id wins over the longer ids it starts.
+    if found.iter().any(|source| session_id(&source.path) == session) {
+        found.retain(|source| session_id(&source.path) == session);
+    }
+    if found.len() > 1 {
+        let mut paths =
+            found.iter().map(|source| source.path.display().to_string()).collect::<Vec<_>>();
+        paths.sort();
+        let more =
+            if paths.len() > 5 { format!(" and {} more", paths.len() - 5) } else { String::new() };
+        paths.truncate(5);
+        return Err(usage(format!(
+            "{session} names {} transcripts, give more of the id: {}{more}",
+            found.len(),
+            paths.join(", ")
+        )));
+    }
+    found.into_iter().next().ok_or_else(|| {
+        usage(format!(
+            "no transcript of session {session} on this machine (transcripts are per machine)"
+        ))
+    })
+}
+
+/// A transcript's id: a Claude file's name without `.jsonl` (the session id, or a subagent's
+/// `agent-<id>`), or the uuid at the end of Codex's `rollout-<time>-<uuid>`.
+fn session_id(path: &Path) -> &str {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let stem = name.strip_suffix(".jsonl.zst").or_else(|| name.strip_suffix(".jsonl"));
+    let stem = stem.unwrap_or(name);
+    match stem.strip_prefix("rollout-") {
+        Some(rest) => rest.get(rest.len().saturating_sub(36)..).unwrap_or(rest),
+        None => stem,
+    }
+}
+
+/// A Claude session's subagent files under `<session>/subagents/`, workflows' folders
+/// included, in the order they started, with `agentType` and `description` from each one's
+/// `agent-<id>.meta.json`. Codex sessions have none.
+fn subagents(source: &transcripts::Source) -> Vec<Subagent> {
+    if source.kind == transcripts::Kind::Codex {
+        return Vec::new();
+    }
+    let files = transcripts::under(&source.path.with_extension("").join("subagents"));
+    let mut agents: HashMap<&Path, (u64, String, Option<String>)> =
+        files.iter().map(|file| (file.path.as_path(), Default::default())).collect();
+    let items = transcripts::scan(&files, None, None, |file, item| {
+        Some((file.path.as_path(), item.time, (item.role == Role::Prompt).then_some(item.text)))
+    });
+    // Each file is read by one thread, so its items come in file order.
+    for (path, time, prompt) in items {
+        let (entries, first, text) = agents.entry(path).or_default();
+        *entries += 1;
+        if first.is_empty() {
+            *first = time;
+        }
+        if text.is_none() {
+            *text = prompt;
+        }
+    }
+    let list = agents.into_iter().map(|(path, (entries, time, prompt))| {
+        let id = session_id(path).to_owned();
+        let meta = fs::read(path.with_file_name(format!("{id}.meta.json"))).ok();
+        let meta = meta.and_then(|meta| serde_json::from_slice::<Value>(&meta).ok());
+        let meta = meta.unwrap_or_default();
+        let field = |name: &str| folded(meta[name].as_str().unwrap_or_default(), 100);
+        let agent = Subagent {
+            kind: field("agentType"),
+            description: field("description"),
+            entries,
+            prompt: folded(&prompt.unwrap_or_default(), 100),
+            file: path.to_owned(),
+            id,
+        };
+        (time, agent)
+    });
+    let mut list = list.collect::<Vec<_>>();
+    list.sort_by(|(a_time, a), (b_time, b)| (a_time, &a.id).cmp(&(b_time, &b.id)));
+    list.into_iter().map(|(_, agent)| agent).collect()
+}
+
+/// The first `chars` characters of a text on one line, whitespace and control characters
+/// folded into single spaces.
+fn folded(text: &str, chars: usize) -> String {
+    let words = text.split(|c: char| c.is_whitespace() || c.is_control());
+    cut(&words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" "), chars)
+}
+
 fn role_name(role: Role) -> &'static str {
     match role {
         Role::Prompt => "prompt",
@@ -752,6 +1065,33 @@ fn since(value: &str) -> Result<u64, String> {
         _ => date(value),
     };
     start.ok_or_else(|| format!("expected 14d, 12h or a date such as 2026-10-20, got {value}"))
+}
+
+/// `--from`: an entry's number, or a UTC date and time to the hour, minute or second, with a
+/// space or `T` between (`2026-10-29 11:37`).
+fn start(value: &str) -> Result<Start, String> {
+    if let Ok(n) = value.parse::<u64>() {
+        return if n > 0 { Ok(Start::Entry(n)) } else { Err("entries count from 1".into()) };
+    }
+    let time = value.replacen(' ', "T", 1);
+    let shape = "0000-00-00T00:00:00";
+    let full = format!("{time}{}", shape.get(time.len()..).unwrap_or_default());
+    let shaped = full.len() == shape.len()
+        && full
+            .bytes()
+            .zip(shape.bytes())
+            .all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s });
+    let clock = |range: Range<usize>, max: u8| full[range].parse::<u8>().is_ok_and(|n| n <= max);
+    if [10, 13, 16, 19].contains(&time.len())
+        && shaped
+        && clock(11..13, 23)
+        && clock(14..16, 59)
+        && clock(17..19, 59)
+        && seconds(&full).is_some()
+    {
+        return Ok(Start::Time(time));
+    }
+    Err(format!("expected an entry number or a UTC time such as 2026-10-29 11:37, got {value}"))
 }
 
 /// Whether a value has the shape of a date, `YYYY-MM-DD`, a real date or not.
