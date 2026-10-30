@@ -18,6 +18,7 @@ mod process;
 mod project;
 mod render;
 mod replace;
+mod run;
 mod sessions;
 mod shell;
 mod shot;
@@ -93,6 +94,9 @@ enum Command {
     /// Gitea issues: show, comment, edit, close, open and file.
     #[command(subcommand)]
     Issue(issue::Command),
+    /// Run a program, a build or a test suite, save its whole output and print the first and
+    /// last lines.
+    Run(run::Args),
     /// Run the test stages from kit.toml that a change touches, or all of them.
     Test(test::Args),
     /// Publish HEAD to the host in kit.toml as a new release, or roll back or list releases.
@@ -130,6 +134,7 @@ fn main() -> ExitCode {
         Command::Ssh(command) => ssh::run(&ctx, command),
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
+        Command::Run(args) => run::run(&ctx, args, cli.project.as_deref()),
         Command::Test(args) => test::run(&ctx, args),
         Command::Deploy(args) => deploy::run(&ctx, args),
         Command::BrowserKeeper(args) => browser::keep(args),
