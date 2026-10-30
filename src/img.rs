@@ -25,6 +25,7 @@ use crate::{Ctx, doctor, film};
 
 mod dirs;
 mod sheet;
+mod stats;
 mod svg;
 
 pub use sheet::{Capture, SheetArgs, capture_sheet, draw_sheet};
@@ -49,6 +50,8 @@ pub enum Command {
     Convert(ConvertArgs),
     /// Lay images out in a grid, each under its label.
     Sheet(SheetArgs),
+    /// Print the content box, coverage, mean luma and main colours of images, and pixels.
+    Stats(stats::StatsArgs),
 }
 
 #[derive(clap::Args)]
@@ -293,6 +296,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Diff(args) => diff(ctx, args),
         Command::Convert(args) => convert(ctx, args),
         Command::Sheet(args) => sheet::sheet(ctx, args),
+        Command::Stats(args) => stats::stats(ctx, args),
     }
 }
 
