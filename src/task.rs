@@ -547,8 +547,9 @@ fn end_group() {
 }
 
 /// Stops the bootstrap group a killed run recorded at `record`, as `end_group` would have, and
-/// removes the record. A failure is a warning: the sweep goes on.
-fn stop_left_group(record: &Path) {
+/// removes the record. A failure is a warning: the sweep goes on. A signal kit catches meanwhile
+/// stops the sweep, the record kept for a later one: returns false then.
+fn stop_left_group(record: &Path) -> bool {
     let stopped = process::read_at(record).and_then(|group| match group {
         Some(group) => Ok(process::stop_record(&group)?.then_some(group.pgid)),
         None => Ok(None),
@@ -559,11 +560,13 @@ fn stop_left_group(record: &Path) {
         Ok(Some(pgid)) => {
             let _ = writeln!(stderr, "kit: stopped bootstrap group {pgid}, left by a killed run");
         }
+        Err(_) if process::interrupted() != 0 => return false,
         Err(error) => {
             let _ = writeln!(stderr, "kit: warning: {}: {error:#}", record.display());
         }
     }
     let _ = fs::remove_file(record);
+    true
 }
 
 /// The path of the temporary worktree kit has not removed yet, and the worktree it was added
@@ -592,6 +595,9 @@ pub fn temporary(root: &Path, commit: &str, config: &TaskConfig) -> Result<Tempo
     let dir = dir.as_path();
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     sweep_temporary(dir, root, crate::dev::stop_in);
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
     let lock_path = path.with_extension("lock");
     // A sweep may remove the lock file between its opening and its lock: then it takes another.
     let lock = loop {
@@ -641,29 +647,38 @@ fn temporary_pid(name: &str) -> Option<i32> {
 /// its `.git` file names; a folder without one goes, with `root`'s entry for it.
 fn sweep_temporary(dir: &Path, root: &Path, stop_in: impl Fn(&Path)) {
     let Ok(entries) = fs::read_dir(dir) else { return };
-    // A folder, its lock file and its group's record count once; a run killed before git added
-    // the folder leaves the lock file alone, one whose folder kit removed may leave the record.
-    let names: std::collections::BTreeSet<String> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let stem = name.strip_suffix(".lock").or_else(|| name.strip_suffix(".group"));
-            Some(stem.unwrap_or(&name).to_owned())
-        })
-        .collect();
+    let files: Vec<String> =
+        entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
+    // A folder, its lock file, its group's record and the record's temporary file count once; a
+    // run killed before git added the folder leaves the lock file alone, one whose folder kit
+    // removed may leave the record.
+    let names: std::collections::BTreeSet<&str> =
+        files.iter().filter_map(|file| file.split('.').next()).collect();
     for name in names {
-        if temporary_pid(&name).is_none_or(process::alive) {
+        let Some(pid) = temporary_pid(name) else { continue };
+        let path = dir.join(name);
+        let lock_path = path.with_extension("lock");
+        // A process that started after the run wrote its files only reuses the killed run's pid.
+        let files_of_run = [&lock_path, &path, &group_record(&path)];
+        let written = files_of_run.into_iter().find(|file| fs::symlink_metadata(file).is_ok());
+        if written.map_or(process::alive(pid), |file| process::writer_alive_at(pid, file)) {
             continue;
         }
-        let path = dir.join(&name);
-        let lock_path = path.with_extension("lock");
         let Ok(Some(lock)) = crate::slot::try_lock(&lock_path) else { continue };
         // A lock file another sweep removed meanwhile is not this folder's lock.
         if !crate::slot::still_at(&lock, &lock_path) {
             continue;
         }
         // What the run's bootstrap left running stops before its folder goes.
-        stop_left_group(&group_record(&path));
+        if !stop_left_group(&group_record(&path)) {
+            return;
+        }
+        // A record's temporary file that a kill left behind.
+        for file in files.iter().filter(|file| file.starts_with(&format!("{name}."))) {
+            if file.ends_with(".tmp") {
+                let _ = fs::remove_file(dir.join(file));
+            }
+        }
         if fs::symlink_metadata(&path).is_ok() {
             stop_in(&path);
             // `gitdir: REPO/.git/worktrees/NAME`, relative to the folder or absolute: git runs
@@ -1913,7 +1928,20 @@ mod tests {
             run(root, &["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
         }
         let lock = crate::slot::try_lock(&locked.with_extension("lock")).unwrap();
+        // The dead run's bootstrap group, with its leader still running, and the temporary file
+        // of a record write it was killed in.
+        let mut sleep = Process::new("sleep");
+        let sleep = sleep.arg("30").process_group(0).spawn().unwrap();
+        let pid = i32::try_from(sleep.id()).unwrap();
+        let (record, null) = (group_record(&dead), Path::new("/dev/null"));
+        process::register_at(Ok(record.clone()), pid, &[], &dead, null, None).unwrap();
+        let temp = dir.join("0badf00d-2147483646.json.2147483646.tmp");
+        fs::write(&temp, "{").unwrap();
+        let reaper = std::thread::spawn(move || ({ sleep }).wait());
         sweep_temporary(&dir, root, |_| {});
+        let status = reaper.join().unwrap().unwrap();
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGINT));
+        assert!(!record.exists() && !temp.exists());
         assert!(!dead.exists() && live.exists() && locked.exists());
         assert!(!dead.with_extension("lock").exists());
         let list = run(root, &["worktree", "list"]);

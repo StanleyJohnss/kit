@@ -406,10 +406,18 @@ pub fn stop_orphans(prefix: &str) -> Result<()> {
 /// Whether the kit `pid` that wrote the pidfile `name` still runs: a process with that pid that
 /// started after the pidfile was written only reuses the pid of a kit that is gone.
 fn writer_alive(pid: i32, name: &str) -> bool {
+    match pidfile(name) {
+        Ok(path) => writer_alive_at(pid, &path),
+        Err(_) => alive(pid),
+    }
+}
+
+/// Whether the kit `pid` that wrote the file at `path` still runs, as `writer_alive` tells.
+pub fn writer_alive_at(pid: i32, path: &Path) -> bool {
     if !alive(pid) {
         return false;
     }
-    let written = pidfile(name).ok().and_then(|path| fs::metadata(path).ok()?.modified().ok());
+    let written = fs::metadata(path).ok().and_then(|meta| meta.modified().ok());
     let age = written.and_then(|time| time.elapsed().ok());
     let uptime = info(pid).and_then(|info| since_start(info.started));
     match (age, uptime) {
@@ -484,33 +492,15 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
     let pid = child.id() as libc::pid_t;
     let mut status = None;
-    'stop: for (signal, grace) in [(libc::SIGINT, INT_GRACE), (libc::SIGTERM, TERM_GRACE)] {
-        signal_group(pid, signal);
-        let grace = Instant::now() + grace;
-        loop {
-            // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
-            if status.is_none() {
-                match exited(pid) {
-                    // Reaped, the leader leaves its group, and no new process takes the group's
-                    // id while the group has members, so -pid still names only this group.
-                    Ok(true) => match child.wait() {
-                        Ok(exit) => status = Some(exit),
-                        Err(_) => break 'stop,
-                    },
-                    Ok(false) => {}
-                    Err(_) => break 'stop,
-                }
-            }
-            if status.is_some() && !group_signalled(pid) {
-                break 'stop;
-            }
-            // Checked last, so the next signal follows a check that the group is still there.
-            if Instant::now() >= grace {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
+    // An error leaves the ladder with the leader unreaped, so the group gets SIGKILL below.
+    let _ = ladder(pid, || {
+        // Reaped, the leader leaves its group, and no new process takes the group's id while
+        // the group has members, so -pid still names only this group.
+        if status.is_none() && exited(pid)? {
+            status = Some(child.wait()?);
         }
-    }
+        Ok(status.is_some() && !group_signalled(pid))
+    });
     // Unless it is reaped above, the leader still names its group.
     if status.is_none() || group_signalled(pid) {
         signal_group(pid, libc::SIGKILL);
@@ -523,22 +513,47 @@ pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
 
 /// Ends the recorded process group of a kit that is gone with `stop_group`'s steps: SIGINT,
 /// SIGTERM at 3 s and SIGKILL to what is left at 5 s. A group that no longer runs, or whose
-/// leader's pid now names a process started later, is left alone. Returns whether it ran.
+/// leader's pid now names a process started later, is left alone; one kit may not signal, as
+/// with a sudo child, is an error at once, and so is a signal kit catches meanwhile. Returns
+/// whether the group ran.
 pub fn stop_record(record: &Record) -> Result<bool> {
+    let pgid = record.pgid;
     if !record.running() {
         return Ok(false);
     }
-    for (signal, grace) in [(libc::SIGINT, INT_GRACE), (libc::SIGTERM, TERM_GRACE)] {
-        signal_group(record.pgid, signal);
-        if record.gone_within(grace) {
-            return Ok(true);
-        }
+    if !group_signalled(pgid) {
+        bail!("kit may not signal process group {pgid}");
     }
-    signal_group(record.pgid, libc::SIGKILL);
-    if !record.gone_within(Duration::from_secs(2)) {
-        bail!("process group {} survived SIGKILL", record.pgid);
+    let ended = ladder(pgid, || {
+        if interrupted() != 0 {
+            bail!("interrupted");
+        }
+        Ok(!group_signalled(pgid))
+    })?;
+    if !ended {
+        signal_group(pgid, libc::SIGKILL);
     }
     Ok(true)
+}
+
+/// Sends the group `pgid` SIGINT, then SIGTERM after 3 s, checking `ended` every 50 ms until
+/// it says the group ended (true) or 5 s pass (false). An error from `ended` ends the ladder.
+fn ladder(pgid: i32, mut ended: impl FnMut() -> Result<bool>) -> Result<bool> {
+    for (signal, grace) in [(libc::SIGINT, INT_GRACE), (libc::SIGTERM, TERM_GRACE)] {
+        signal_group(pgid, signal);
+        let grace = Instant::now() + grace;
+        loop {
+            if ended()? {
+                return Ok(true);
+            }
+            // Checked last, so the next signal follows a check that the group is still there.
+            if Instant::now() >= grace {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(false)
 }
 
 /// Waits until the process, kit's child, exits, `deadline` passes or kit gets a signal, without
