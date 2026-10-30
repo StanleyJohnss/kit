@@ -1,23 +1,32 @@
 // kit probe's measurements of the page as it is now, a function of the --select selectors, the
-// --style properties and how many findings of a kind get a --crops picture (none by default),
-// and of sronly.js's test. The checks follow the page as drawn, open shadow roots and slots
-// included. The text checks skip text inside [role=img] and [inert], which is a picture or out
-// of use, hidden text, and text in an sr-only box, which is for screen readers.
-(({ selects, styles, crops = 0 }, sronly) => {
+// --style properties, the --contrast selectors, whether the width is a phone's (for the tap
+// target and tiny text notes) and how many findings of a kind get a --crops picture (none by
+// default), and of sronly.js's test. The checks follow the page as drawn, open shadow roots and
+// slots included. The text checks skip text inside [role=img] and [inert], which is a picture or
+// out of use, hidden text, and text in an sr-only box, which is for screen readers; --contrast
+// measures the text inside [role=img] too.
+(({ selects, styles, contrasts = [], phone = false, crops = 0 }, sronly) => {
   // Flags the page cannot use fail before any measuring.
   for (const property of styles) {
     if (!property.startsWith('--') && !CSS.supports(property, 'inherit')) {
       return { invalid: `--style ${property}: not a CSS property` };
     }
   }
-  const matches = [];
-  for (const selector of selects) {
-    try {
-      matches.push([selector, [...document.querySelectorAll(selector)]]);
-    } catch {
-      return { invalid: `--select ${selector}: not a valid CSS selector` };
+  const query = (flag, selectors) => {
+    const found = [];
+    for (const selector of selectors) {
+      try {
+        found.push([selector, [...document.querySelectorAll(selector)]]);
+      } catch {
+        return { invalid: `${flag} ${selector}: not a valid CSS selector` };
+      }
     }
-  }
+    return found;
+  };
+  const matches = query('--select', selects);
+  if (matches.invalid) return matches;
+  const contrastMatches = query('--contrast', contrasts);
+  if (contrastMatches.invalid) return contrastMatches;
 
   const root = document.documentElement;
   const body = document.body;
@@ -478,6 +487,126 @@
     }
   }
 
+  // Notes at a phone's width. Tap targets under 24×24 CSS px (WCAG 2.5.8) are shown interactive
+  // elements, except an inline one inside a run of text: its lines hold words outside any
+  // target. Tiny text is shown text under 12 px, one finding per box.
+  const targets = [];
+  const tiny = [];
+  const interactive =
+    'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], ' +
+    '[role=link], [role=checkbox], [role=tab], [role=menuitem]';
+  const target = (element) =>
+    element.matches(interactive) || parseInt(element.getAttribute('tabindex'), 10) >= 0;
+  const inRun = (element) => {
+    if (getComputedStyle(element).display !== 'inline') return false;
+    const block = blockOf(element);
+    return texts(block).some((node) => {
+      if (!/[\p{L}\p{N}]/u.test(node.data) || !rectsOf(node).length) return false;
+      for (let at = up(node); at && at !== block; at = up(at)) if (target(at)) return false;
+      return true;
+    });
+  };
+  if (phone) {
+    for (const element of all(`${interactive}, [tabindex]`)) {
+      if (!target(element) || !shown(element) || pictured(element)) continue;
+      if (sronly(element) || unread(element)) continue;
+      const box = element.getBoundingClientRect();
+      if (box.width === 0 || box.height === 0 || (box.width >= 24 && box.height >= 24)) continue;
+      if (inRun(element)) continue;
+      targets.push({
+        element: name(element),
+        text: snippet(readable(element) || element.getAttribute('aria-label') || ''),
+        width: round(box.width),
+        height: round(box.height),
+        spot: () => area(element, box),
+      });
+    }
+    const small = new Set();
+    for (const node of texts(body || root)) {
+      const parent = boxOf(node);
+      if (!parent || small.has(parent) || !rectsOf(node).length) continue;
+      const size = parseFloat(getComputedStyle(parent).fontSize);
+      if (!(size < 12) || !shown(parent) || pictured(parent) || unread(node)) continue;
+      small.add(parent);
+      tiny.push({
+        element: name(parent),
+        text: snippet(node.data),
+        size: round(size),
+        spot: () => area(parent, parent.getBoundingClientRect()),
+      });
+    }
+  }
+
+  // --contrast: the shown text inside the matches, [role=img] included, against the background
+  // colours of its box and the boxes around it blended down to white, one finding per box. Text
+  // over a background image or gradient, or drawn with a transparent colour (a gradient clipped
+  // to the text), is counted, not measured. Colours go through a canvas, which reads any colour
+  // space as sRGB bytes.
+  const paint = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const colors = new Map();
+  const rgba = (color) => {
+    if (!colors.has(color)) {
+      paint.clearRect(0, 0, 1, 1);
+      paint.fillStyle = color;
+      paint.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = paint.getImageData(0, 0, 1, 1).data;
+      colors.set(color, [r, g, b, a / 255]);
+    }
+    return colors.get(color);
+  };
+  const over = ([r, g, b, a], under) => [r, g, b].map((value, index) => value * a + under[index] * (1 - a));
+  const backdrop = (element) => {
+    const layers = [];
+    for (let node = element; node; node = up(node)) {
+      const style = getComputedStyle(node);
+      if (style.display === 'contents') continue;
+      if (style.backgroundImage !== 'none') return null;
+      const color = rgba(style.backgroundColor);
+      if (color[3] > 0) layers.push(color);
+      if (color[3] === 1) break;
+    }
+    return layers.reverse().reduce((under, color) => over(color, under), [255, 255, 255]);
+  };
+  const luminance = (rgb) => {
+    const [r, g, b] = rgb.map((value) => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = contrastMatches.map(([selector, elements]) => {
+    const low = [];
+    let unmeasured = 0;
+    const seen = new Set();
+    for (const node of elements.flatMap(texts)) {
+      const parent = boxOf(node);
+      if (!parent || seen.has(parent) || !rectsOf(node).length || !shown(parent)) continue;
+      if (unread(node) || within(parent, '[inert]')) continue;
+      seen.add(parent);
+      const style = getComputedStyle(parent);
+      const under = backdrop(parent);
+      const ink = rgba(style.webkitTextFillColor || style.color);
+      if (!under || ink[3] === 0) {
+        unmeasured++;
+        continue;
+      }
+      const [text, back] = [luminance(over(ink, under)), luminance(under)];
+      const ratio = (Math.max(text, back) + 0.05) / (Math.min(text, back) + 0.05);
+      const size = parseFloat(style.fontSize);
+      const needs = size >= 24 || (size >= 18.66 && parseInt(style.fontWeight, 10) >= 700) ? 3 : 4.5;
+      if (ratio < needs) {
+        low.push({
+          element: name(parent),
+          text: snippet(node.data),
+          ratio: Math.floor(ratio * 10) / 10,
+          needs,
+          spot: () => area(parent, parent.getBoundingClientRect()),
+        });
+      }
+    }
+    return { selector, matched: elements.length, low, unmeasured };
+  });
+
   // The elements --select names: their boxes in the page and the --style properties.
   const selected = matches.map(([selector, elements]) => ({
     selector,
@@ -507,8 +636,10 @@
       delete item.spot;
     });
   };
-  for (const found of [clipped, ellipsis, wraps, orphans]) place(found, crops);
+  for (const found of [clipped, ellipsis, wraps, orphans, targets, tiny]) place(found, crops);
   for (const { elements } of selected) place(elements, crops);
+  // The low contrast findings of all the selectors are one kind.
+  place(contrast.flatMap(({ low }) => low), crops);
   const inPage = (start, size, end) => start < end && start + size > 0;
   let tries = crops;
   for (const item of culprits) {
@@ -518,5 +649,5 @@
       [item.area, tries] = [spot, 0];
     }
   }
-  return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected, frame };
+  return { overflow, culprits, clipped, ellipsis, wraps, orphans, targets, tiny, contrast, selected, frame };
 })
