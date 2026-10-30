@@ -3,14 +3,15 @@
 //! and console errors, sideways overflow, the text (dashes, forbidden words, identical blocks,
 //! header links to missing anchors), accessibility by axe-core, the smoke checks (one h1, a
 //! description, images, internal links, the Open Graph image, the 404 page) and the project's
-//! own `[site] script`. `--live` checks a production site over HTTP, in `live.rs`.
+//! own `[site] script`. `--live` checks a production site over HTTP, in `live.rs`. `kit site
+//! status` sweeps URLs, in `status.rs`.
 
 mod expect;
 mod live;
+mod status;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -87,9 +88,24 @@ pub enum Command {
     /// accessibility by axe, the h1, description, images, links, Open Graph image and 404 page;
     /// with --live, a production site over HTTP, alone or after TARGET.
     Check(Args),
+    /// Each URL's final status after its redirects, the time, the certificate and the IP, 8
+    /// URLs at a time; exit 1 when one did not load or answered outside --expect.
+    Status(status::Args),
 }
 
 #[derive(clap::Args)]
+#[command(mut_arg("resolve", |arg| arg.requires("live").help(
+    "Reach --live's host directly at IP, the origin behind its CDN, such as \
+     example.com:203.0.113.7, example.com:[2001:db8::7] or the bare IP; SNI, the certificate \
+     and Host stay the host's. IP must be loopback or one NO_PROXY covers"
+)))]
+#[command(mut_arg("cacert", |arg| arg.requires("live").help(
+    "A PEM file of CA certificates trusted beside the platform's for --live, such as a \
+     Cloudflare Origin CA"
+)))]
+#[command(mut_arg("header", |arg| arg.requires("live").help(
+    "A header sent to --live's host only, as 'Name: value'; repeat it for more"
+)))]
 pub struct Args {
     /// The site, such as localhost:4321 or https://example.com; optional with --live.
     #[arg(required_unless_present_any = ["live", "serve"], conflicts_with = "serve")]
@@ -103,18 +119,9 @@ pub struct Args {
     /// robots.txt, the sitemap, noindex and Open Graph images.
     #[arg(long, value_name = "URL")]
     live: Option<String>,
-    /// Reach --live's host directly at IP, the origin behind its CDN, such as
-    /// example.com:203.0.113.7, example.com:[2001:db8::7] or the bare IP; SNI, the certificate
-    /// and Host stay the host's. IP must be loopback or one NO_PROXY covers.
-    #[arg(long, value_name = "HOST:IP", requires = "live")]
-    resolve: Option<String>,
-    /// A PEM file of CA certificates trusted beside the platform's for --live, such as a
-    /// Cloudflare Origin CA.
-    #[arg(long, value_name = "FILE", requires = "live")]
-    cacert: Option<PathBuf>,
-    /// A header sent to --live's host only, as 'Name: value'; repeat it for more.
-    #[arg(long, value_name = "HEADER", requires = "live")]
-    header: Vec<String>,
+    /// --live's origin mode.
+    #[command(flatten)]
+    origin: origin::Args,
     /// A page to check, a path or a URL on the site, in place of [page] pages and the sitemap;
     /// repeat it for more pages.
     #[arg(long, value_name = "PATH")]
@@ -282,18 +289,18 @@ impl Report {
     }
 }
 
-pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
+pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    let args = match command {
+        Command::Check(args) => args,
+        Command::Status(args) => return status::run(ctx, args),
+    };
     let target = args.target.as_deref().map(site_url).transpose()?;
     let live = args.live.as_deref().map(|live| {
         let url = Url::parse(live).ok().filter(|url| url.scheme() == "https");
         url.ok_or_else(|| usage(format!("--live {live}: not an https:// URL")))
     });
     let live = live.transpose()?;
-    let origin = live.as_ref().map(|live| {
-        let cacert = args.cacert.as_deref();
-        origin::Origin::parse(live, args.resolve.as_deref(), cacert, &args.header)
-    });
-    let origin = origin.transpose()?;
+    let origin = live.as_ref().map(|live| args.origin.origin(live)).transpose()?;
     let browsed = target.is_some() || args.serve.is_some();
     if !args.width.is_empty() && !browsed {
         return Err(usage("--width goes with TARGET or --serve"));
