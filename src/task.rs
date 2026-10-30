@@ -543,13 +543,69 @@ pub struct Temporary {
 /// patterns and bootstrap commands, as `kit task start` adds one. Exits 2 when kit's state
 /// directory lies inside `root`.
 pub fn temporary(root: &Path, commit: &str, config: &TaskConfig) -> Result<Temporary> {
+    let path = temporary_path(root)?;
+    if let Some(dir) = path.parent() {
+        sweep_temporary(dir);
+    }
+    add_temporary(root, path, commit, config)
+}
+
+/// Where `temporary` adds this run's worktree of `root`, `HASH-PID` under kit's state
+/// directory; exits 2 when that lies inside `root`, so a command can check it before it starts
+/// anything.
+pub fn temporary_path(root: &Path) -> Result<PathBuf> {
     let hash = root_hash(root);
     let name = format!("{}-{}", &hash[..8], std::process::id());
     let path = state_dir()?.join("worktrees").join(name);
     if path.starts_with(root) {
         return Err(usage(format!("{}: kit's state directory is in the worktree", path.display())));
     }
-    add_temporary(root, path, commit, config)
+    Ok(path)
+}
+
+/// The kit pid in the name of a temporary worktree's folder, `HASH-PID`.
+fn temporary_pid(name: &str) -> Option<i32> {
+    let (hash, pid) = name.split_once('-')?;
+    let hash = hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    pid.parse::<i32>().ok().filter(|&pid| hash && pid > 0)
+}
+
+/// Removes the temporary worktrees in `dir` whose kit is gone, as a SIGKILL leaves them: first
+/// the dev servers that run in them, then each worktree from the repository its `.git` file
+/// names, or its folder when git cannot.
+fn sweep_temporary(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(temporary_pid);
+        if pid.is_none_or(process::alive) {
+            continue;
+        }
+        let path = entry.path();
+        crate::dev::stop_in(&path);
+        // `gitdir: REPO/.git/worktrees/NAME`: git runs in REPO/.git, which works for a bare
+        // repository too.
+        let gitdir = fs::read_to_string(path.join(".git")).ok();
+        let gitdir = gitdir.as_deref().and_then(|text| text.trim().strip_prefix("gitdir: "));
+        let common = gitdir.and_then(|gitdir| Path::new(gitdir).parent()?.parent());
+        let common = common.filter(|common| common.is_dir()).map(Path::to_owned);
+        let path_text = path.to_string_lossy();
+        let remove = ["worktree", "remove", "--force", "--force", &path_text];
+        if let Some(common) = &common {
+            let _ = git(common, &remove);
+        }
+        if path.exists() {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => drop(common.map(|common| git(&common, &remove))),
+                Err(error) => {
+                    let _ =
+                        writeln!(std::io::stderr(), "kit: warning: removing {path_text}: {error}");
+                    continue;
+                }
+            }
+        }
+        let _ = writeln!(std::io::stderr(), "kit: removed {path_text}, left by a killed run");
+    }
 }
 
 /// Adds the temporary worktree at `path`.
@@ -623,10 +679,7 @@ fn forget_stale(root: &Path, dir: &Path) {
     for worktree in list.into_iter().skip(1) {
         let path = &worktree.path;
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        let pid = name.split_once('-').and_then(|(hash, pid)| {
-            let hash = hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit());
-            pid.parse::<i32>().ok().filter(|&pid| hash && pid > 0)
-        });
+        let pid = temporary_pid(name);
         let in_dir = path.parent().is_some_and(|parent| parent == dir || parent == real);
         if in_dir
             && pid.is_some_and(|pid| !process::alive(pid))
@@ -1528,6 +1581,21 @@ mod tests {
         assert!(!list.contains("detached-run") && list.contains("gone"));
         assert!(!list.contains("0badf00d"));
         assert!(fixture.worktree.exists());
+    }
+
+    #[test]
+    fn killed_runs_temporary_worktree_is_swept() {
+        let fixture = fixture("sweep", false);
+        let (root, dir) = (&fixture.task.root, fixture.dir.join("worktrees"));
+        let dead = dir.join("0badf00d-2147483646");
+        let live = dir.join(format!("0badf00d-{}", std::process::id()));
+        for path in [&dead, &live] {
+            run(root, &["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
+        }
+        sweep_temporary(&dir);
+        assert!(!dead.exists() && live.exists());
+        let list = run(root, &["worktree", "list"]);
+        assert!(!list.contains("2147483646") && list.contains(&std::process::id().to_string()));
     }
 
     #[test]

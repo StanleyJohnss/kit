@@ -197,11 +197,14 @@ them, in place of acme-dashboard's `capture-app.sh` (98 runs) on two checkouts a
 the `[task]` sparse patterns and bootstrap commands of `kit.toml` as `kit task start` does, and
 starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
 every page with the same flags into `OUT/current/` and `OUT/<REF>/` (REF as a file name:
-`main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there, and
-compares the two folders as `kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png`
-of the pages that differ in `OUT/diff/`. It prints that comparison's lines instead of the
-captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
-output directory. kit then stops the servers it started and removes the worktree (`git worktree
+`main~3` is `main-3`), the two sides at once in the one browser, a context per page, after
+removing the PNG and JPEG files an earlier run left there and in `OUT/diff/`. It compares the
+two folders as `kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png` of the pages
+that differ in `OUT/diff/`. It prints that comparison's lines instead of the captures, after
+the lines of the captures that carry warnings, such as an HTTP 404 (with `--json` those go to
+stderr as `kit: warning:` lines), and exits 1 when pages differ. When a capture fails, kit
+lists the files both sides wrote, current first, and exits with the error, comparing nothing.
+OUT is `--out`, by default `shot/compare-<REF>/` in the output directory. kit then stops the servers it started and removes the worktree (`git worktree
 remove --force --force`, which also takes the lock an interrupted add leaves; when git cannot
 remove the folder, kit removes it and has git drop the entry; it also drops the entries of its
 earlier temporary worktrees whose folders are gone and whose kit no longer runs, and other
@@ -215,10 +218,14 @@ SIGINT. A kit that dies otherwise, as by SIGKILL, closes a pipe the group's lead
 the leader then kills the group with SIGKILL. A signal between two commands starts no further
 one. The server's log and start lock in kit's state directory go with the worktree. When the
 server fails to start there, kit stops what it left running first; when that stop fails, they
-stay with it and kit says so. This worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
-directory. `--compare` without `--pages` and `--serve`, with `--sheet`, `--look` or `--slice`,
-whose images would be compared as pages, outside git or with a REF that is not a commit exits
-with 2.
+stay with it and kit says so. This worktree's files and checkout stay as they were. A run
+killed with SIGKILL leaves its worktree, `worktrees/HASH-PID` in kit's state directory, and the
+server there; the next `--compare` run, before it adds its own, stops the servers of each such
+folder whose kit is gone, removes their logs and locks, and removes the worktree from the
+repository its `.git` file names, or the folder when git cannot. `--compare` without `--pages` and `--serve`, with
+`--sheet`, `--look` or `--slice`, whose images would be compared as pages, outside git, with a
+REF that is not a commit or with kit's state directory inside the worktree exits with 2, as
+other usage errors do, before kit makes the output folders or starts a server.
 
 ```
 $ kit shot --pages --serve --compare main~4

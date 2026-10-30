@@ -16,9 +16,9 @@ use serde::Deserialize;
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
-use crate::output::{FileResult, missing, print_files, usage};
+use crate::output::{FileResult, file_line, missing, print_files, usage};
 use crate::page::{self, Browser, Load, Page, Stop, evaluate};
-use crate::project::{absolute, default_out, words};
+use crate::project::{absolute, default_out, out_dir, words};
 use crate::{dev, process, slot, tools};
 
 mod compare;
@@ -244,6 +244,8 @@ struct Plan {
     paths: Vec<PathBuf>,
     /// With `--pages`, each page's URL and files.
     pages: Vec<(String, Vec<PathBuf>)>,
+    /// How many of `pages` are the current worktree's; with `--compare`, REF's follow.
+    current: usize,
     steps: Option<steps::Steps>,
     /// The server of `--serve`, stopped when the plan is dropped if kit started it.
     server: Option<dev::Served>,
@@ -277,33 +279,35 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
     let (files, failure) = page::run(&plan.chromium, plan.load.timeout, async |browser| {
-        let mut files = Vec::new();
-        for (url, paths) in targets {
-            let load = Load { url: url.clone(), ..plan.load.clone() };
-            let page = if plan.pages.is_empty() { String::new() } else { format!("{url} ") };
-            for (&view, path) in plan.views.iter().zip(paths) {
-                if let Err(error) = capture(browser, &plan, &load, view, path, &mut files).await {
-                    let scheme = if view.dark { " dark" } else { "" };
-                    let context = format!("{page}{}px{scheme}", view.width);
-                    return (files, Some(error.context(context)));
-                }
-            }
-            if plan.sheet {
-                match sheet(&plan, paths) {
-                    Ok(sheet) => files.push(sheet),
-                    Err(error) => return (files, Some(error.context(format!("{page}sheet")))),
-                }
-            }
+        if plan.compare.is_none() {
+            return shoot(browser, &plan, targets).await;
         }
-        (files, None)
+        // The two sides at once, each page in a context of its own, listed current first.
+        let (current, other) = targets.split_at(plan.current);
+        let (current, other) =
+            futures::future::join(shoot(browser, &plan, current), shoot(browser, &plan, other))
+                .await;
+        let (mut files, failure) = current;
+        files.extend(other.0);
+        (files, failure.or(other.1))
     })?;
     drop(slot);
     if let Some(compare) = plan.compare.take() {
         // The servers and the worktree go before the comparison, which prints instead of the
-        // captures.
+        // captures but for those with warnings.
         drop((plan.other.take(), plan.server.take()));
         if let Some(failure) = failure {
+            print_files(ctx.json, &files)?;
             return Err(failure);
+        }
+        let warned: Vec<_> = files.into_iter().filter(|file| !file.warnings.is_empty()).collect();
+        if ctx.json {
+            // stdout holds the comparison's JSON alone.
+            for file in &warned {
+                let _ = writeln!(std::io::stderr(), "kit: warning: {}", file_line(file));
+            }
+        } else {
+            print_files(false, &warned)?;
         }
         let compared = compare.diff(ctx);
         if process::interrupted() != 0 {
@@ -313,6 +317,34 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     print_files(ctx.json, &files)?;
     failure.map_or(Ok(()), Err)
+}
+
+/// Captures each target's views, then its sheet. The files written before a failure are listed
+/// with it.
+async fn shoot(
+    browser: Browser<'_>,
+    plan: &Plan,
+    targets: &[(String, Vec<PathBuf>)],
+) -> (Vec<FileResult>, Option<anyhow::Error>) {
+    let mut files = Vec::new();
+    for (url, paths) in targets {
+        let load = Load { url: url.clone(), ..plan.load.clone() };
+        let page = if plan.pages.is_empty() { String::new() } else { format!("{url} ") };
+        for (&view, path) in plan.views.iter().zip(paths) {
+            if let Err(error) = capture(browser, plan, &load, view, path, &mut files).await {
+                let scheme = if view.dark { " dark" } else { "" };
+                let context = format!("{page}{}px{scheme}", view.width);
+                return (files, Some(error.context(context)));
+            }
+        }
+        if plan.sheet {
+            match sheet(plan, paths) {
+                Ok(sheet) => files.push(sheet),
+                Err(error) => return (files, Some(error.context(format!("{page}sheet")))),
+            }
+        }
+    }
+    (files, None)
 }
 
 fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
@@ -445,7 +477,12 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         compare.clear()?;
     }
     let files = paths.iter().chain(pages.iter().chain(&others).flat_map(|(_, files)| files));
-    for dir in files.filter_map(|file| file.parent()).collect::<HashSet<_>>() {
+    let dirs: HashSet<_> = files.filter_map(|file| file.parent()).collect();
+    // Every check has passed: kit's output directory is made only now, private in /tmp.
+    if args.out.is_none() && !dirs.is_empty() {
+        default_out(ctx.project.as_ref(), "shot")?;
+    }
+    for dir in dirs {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
@@ -464,6 +501,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     if let Some(other) = &other {
         others = other_pages(&other.url)?;
     }
+    let current = pages.len();
     pages.extend(others);
     let load = Load {
         url,
@@ -492,6 +530,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         look: args.look,
         paths,
         pages,
+        current,
         steps,
         server,
         compare,
@@ -563,10 +602,7 @@ fn output_paths(
             (dir.unwrap_or(Path::new(".")).to_path_buf(), stem, extension)
         }
         Some((out, false)) => (out.to_path_buf(), url_stem(url), format.extension().into()),
-        None => {
-            let dir = default_out(ctx.project.as_ref(), "shot")?;
-            (dir, url_stem(url), format.extension().into())
-        }
+        None => (out_dir(ctx.project.as_ref(), "shot"), url_stem(url), format.extension().into()),
     };
     let dir = absolute(&std::env::current_dir()?.join(dir));
     if let Some((out, true)) = out
