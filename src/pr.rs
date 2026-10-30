@@ -342,11 +342,13 @@ fn open(
     let new_title = title.clone();
     let title = title.unwrap_or_else(|| first.to_owned());
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
+    // Read before the push, so records kit cannot read stop it before anything changes.
+    let runs = if with_checks_section { Some(checks::load(root)?) } else { None };
     git(root, &["push", "-q", "-u", "origin", &branch])?;
     let existing = find_open(repo, &branch, base)?;
-    if with_checks_section {
+    if let Some(runs) = &runs {
         let current = existing.as_ref().and_then(|pr| pr.body.as_deref());
-        body = with_checks(root, &body, current, &head_sha)?;
+        body = checks::put_checks(&body, current, runs, &head_sha);
     }
     let (pr, action) = match existing {
         Some(pr) => {
