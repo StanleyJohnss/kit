@@ -587,14 +587,22 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
 fn styled_url(ctx: &Ctx, target: &str, paths: &[PathBuf]) -> Result<String> {
     let parsed = url::Url::parse(target).ok().filter(|url| url.scheme() == "file");
     let file = parsed.as_ref().and_then(|url| url.to_file_path().ok()).filter(|it| css::html(it));
-    let (Some(parsed), Some(file)) = (parsed, file.and_then(|file| file.canonicalize().ok()))
-    else {
+    let (Some(parsed), Some(file)) = (parsed, file) else {
         return Err(usage("--css goes with a local .html or .htm file as the target"));
     };
     let css = css::stylesheets(paths)?;
+    // A target the server could not read would be captured as its 404 page.
+    let unread = |error: std::io::Error| usage(format!("{target}: {error}"));
+    std::fs::read(&file).map_err(unread)?;
+    let file = file.canonicalize().map_err(unread)?;
     let project = ctx.project.as_ref().and_then(|project| project.root.canonicalize().ok());
     let folder = file.parent().unwrap_or(Path::new("/")).to_path_buf();
-    let root = project.filter(|root| file.starts_with(root)).unwrap_or(folder);
+    // The server leaves out paths through dot folders, so a target in one gets its folder.
+    let dotted = |root: &PathBuf| {
+        let inner = file.strip_prefix(root).map(|path| path.parent().unwrap_or(path));
+        inner.is_ok_and(|inner| inner.iter().any(|part| part.as_encoded_bytes().starts_with(b".")))
+    };
+    let root = project.filter(|root| file.starts_with(root) && !dotted(root)).unwrap_or(folder);
     let port = serve::styled(&root, css)?;
     let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/"))?;
     let parts = file.strip_prefix(&root).unwrap_or(&file).iter().map(|it| it.to_string_lossy());

@@ -300,6 +300,12 @@ fn respond(root: &Path, request: &Request) -> Response {
     if decoded.contains(&0) || decoded.split(|&byte| byte == b'/').any(|part| part == b"..") {
         return Response::plain(400);
     }
+    // A project's `.env`, `.git` and other dotfiles stay out of `kit shot --css`'s pages.
+    if STYLE.get().is_some()
+        && decoded.split(|&byte| byte == b'/').any(|part| part.starts_with(b"."))
+    {
+        return Response::plain(404);
+    }
     let relative =
         Path::new(OsStr::from_bytes(&decoded)).strip_prefix("/").unwrap_or(Path::new(""));
     let range = request.range.as_deref();
@@ -346,13 +352,18 @@ fn file(path: &Path, status: u16, range: Option<&str>) -> Option<Response> {
         return None;
     }
     let file = File::open(path).ok()?;
-    let mut headers = vec![("Content-Type", content_type(path).into())];
-    // A page read as it is now, whole, with the stylesheets in it.
+    // A page read as it is now, whole, with the stylesheets in it. A page in another encoding
+    // gets no charset, so its own `<meta charset>` or byte order mark decides; a UTF-8 page
+    // without one would otherwise be read as windows-1252, where file:// guessed right.
     if let Some(css) = STYLE.get().filter(|_| crate::css::html(path)) {
         let page = fs::read(path).ok()?;
+        let utf8 = std::str::from_utf8(&page).is_ok();
         let body = Body::Bytes(crate::css::splice_bytes(&page, css));
+        let kind = if utf8 { "text/html; charset=utf-8" } else { "text/html" };
+        let headers = vec![("Content-Type", kind.into())];
         return Some(Response { status, headers, body, close: false });
     }
+    let mut headers = vec![("Content-Type", content_type(path).into())];
     let total = file.metadata().ok()?.len();
     let (status, start, len) = match range.map_or(Range::Whole, |range| byte_range(range, total)) {
         Range::Whole => (status, 0, total),

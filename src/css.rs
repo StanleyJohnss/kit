@@ -64,7 +64,8 @@ fn stylesheet(path: &Path) -> Result<String> {
     let base = url::Url::from_directory_path(folder)
         .map_err(|()| usage(format!("--css {shown}: cannot make a file:// URL of its folder")))?;
     let (mut out, mut copied, mut at, mut import) = (String::new(), 0, 0, false);
-    // The depth of parentheses inside `image-set(`, where a string is a URL too.
+    // The depth of parentheses inside `image-set(`, where a string right inside it is a URL
+    // too; one inside `type(…)` or another function is not.
     let mut image_set = 0_usize;
     while at < css.len() {
         let rest = &css[at..];
@@ -78,7 +79,7 @@ fn stylesheet(path: &Path) -> Result<String> {
                 at += rest.find('\n').unwrap_or(rest.len());
                 continue;
             };
-            if image_set > 0
+            if image_set == 1
                 && let Some(url) = resolved(&base, &value, &shown)
             {
                 out.push_str(&css[copied..at]);
@@ -104,6 +105,9 @@ fn stylesheet(path: &Path) -> Result<String> {
             image_set += 1;
         } else if image_set > 0 && rest.starts_with(')') {
             image_set -= 1;
+        } else if rest.starts_with([';', '}']) {
+            // A declaration or block ends any image-set an unbalanced `(` left open.
+            image_set = 0;
         }
         import |= starts("@import");
         let found = if starts("url(") && !word { url_token(&rest[4..]) } else { None };

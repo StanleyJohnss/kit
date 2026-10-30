@@ -310,11 +310,13 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--css FILE`, repeatable, styles a local `.html` or `.htm` target with shared stylesheets,
   as folio's design/brand fragments need `base.css`.
   - **Serving:** kit serves the project's root over loopback with its static server, inside
-    the run, or the target's folder when the target is outside the project. A link to `../`
-    therefore resolves as it does on disk. It opens the target there, so `location` is
-    `http://127.0.0.1:PORT/PATH`; an `expect-url` pattern by file name, such as
-    `**/card.html`, still matches. Nothing is written beside the target, and the server ends
-    with the run.
+    the run, or the target's folder when the target is outside the project or under a folder
+    whose name starts with `.`. A link to `../` therefore resolves as it does on disk. It
+    opens the target there, so `location` is `http://127.0.0.1:PORT/PATH`; an `expect-url`
+    pattern by file name, such as `**/card.html`, still matches. A path with a part that
+    starts with `.`, such as `/.env` or `/.git/HEAD`, gets 404. Nothing is written beside the
+    target, and the server ends with the run. A UTF-8 page is sent as UTF-8, and a page in
+    another encoding without a charset, so its own `<meta charset>` decides.
   - **Splicing:** each HTML page the server sends, the target and pages it links to or steps
     open, is read when it is requested. It gets the files, in the order given, in one
     `<style>`. The `<style>` goes after leading comments and the doctype, or without a doctype
@@ -322,14 +324,15 @@ Flags, with what agents used in ~480 scratch scripts:
     the page's scripts run. They come first in source order, so the page's own rules win only
     where specificity and cascade layer are equal.
   - **Reading:** files are read as UTF-8, with other bytes replaced. Each relative
-    `url(...)`, and each string in `image-set()` or `-webkit-image-set()`, is resolved from the
+    `url(...)`, and each string right inside `image-set()` or `-webkit-image-set()` (not one in
+    `type(…)`), is resolved from the
     file's folder, with percent-encoding and CSS escapes decoded. It becomes a data: URI of a
     woff2, woff, ttf, otf, SVG, PNG, JPEG, WebP or GIF file, so the stylesheet works wherever
     it lands. A relative file kit cannot embed becomes its absolute `file://` URL, with a
     warning. Other URLs, `/…` and `#…` stay as written. A `url(` or `/*` inside another CSS
     string or a comment is left alone. `@import` is not followed and gets a warning.
   - **Errors:** these exit with 2: a URL or another kind of file as the target, `--pages` or
-    `--serve`, or a file that cannot be read.
+    `--serve`, or a target or `--css` file that cannot be read.
 - `--unstick` keeps sticky and fixed elements from covering content when the page is captured
   beyond the viewport or scrolled to a `--selector` match. Sticky elements become static and
   stay where they are in the flow. Fixed elements in the viewport become absolute with their
