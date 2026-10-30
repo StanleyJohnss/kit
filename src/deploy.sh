@@ -614,10 +614,17 @@ lock) # OWNER [after] [curl]: takes BASE/deploy.lock, so one deploy or rollback 
             fi
             ;;
         curl)
-            if ! command -v curl >/dev/null 2>&1; then
+            # --connect-to came with curl 7.49.
+            version=
+            if command -v curl >/dev/null 2>&1; then
+                version=$(curl --version 2>/dev/null | sed -n '1s/^curl \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+            fi
+            major=${version%%.*} minor=${version#*.}
+            if [ -z "$version" ] || [ "$major" -lt 7 ] ||
+                { [ "$major" -eq 7 ] && [ "$minor" -lt 49 ]; }; then
                 say "live $(live)"
                 say "refuse no-curl"
-                say "kit: health_resolve needs curl on the host, which asks the health URL there" >&2
+                say "kit: health_resolve needs curl 7.49 or newer on the host, which asks the health URL there; it has ${version:+curl }${version:-none}" >&2
                 exit 3
             fi
             ;;

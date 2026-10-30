@@ -1758,6 +1758,7 @@ impl Remote<'_> {
     ) -> Result<Result<String, String>, Interrupt> {
         let deadline = Instant::now() + timeout;
         let (url, ip) = (url.to_string(), ip.to_string());
+        let mut pause = Duration::from_millis(200);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let seconds = left.as_secs().max(1).to_string();
@@ -1772,19 +1773,27 @@ impl Remote<'_> {
                 Ok((code, _, stdout)) => (*code, answer_line(stdout, "health ")),
                 Err(_) => (None, None),
             };
-            // A passed answer that came with a signal still counts.
-            if let (Some(0), Some(seen)) = (code, &seen) {
+            // A passed answer proves the release healthy, also when ssh dropped after it or a
+            // signal came with it.
+            if let Some(seen) = seen.as_ref().filter(|seen| seen.starts_with("answered ")) {
                 return Ok(Ok(seen.clone()));
             }
             if let Some(signal) = self.interrupt() {
                 return Err(signal);
             }
+            // ssh failed: again after a pause that doubles up to 2 s, never past the deadline.
             if code == Some(255) && seen.is_none() && Instant::now() < deadline {
-                let until = Instant::now() + Duration::from_millis(200);
+                let until = (Instant::now() + pause).min(deadline);
                 while Instant::now() < until && self.interrupt().is_none() {
                     thread::sleep(POLL);
                 }
-                continue;
+                pause = (pause * 2).min(Duration::from_secs(2));
+                if let Some(signal) = self.interrupt() {
+                    return Err(signal);
+                }
+                if Instant::now() < deadline {
+                    continue;
+                }
             }
             return Ok(Err(match (called, seen) {
                 (_, Some(seen)) => seen,
@@ -2405,7 +2414,8 @@ exit "$code"
         fs::write(bench.dir.join("host-path"), bare.display().to_string()).unwrap();
         let error = bench.try_deploy(&target, "3").map(|_| ()).unwrap_err();
         assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Missing(_))), "{error:#}");
-        let line = "stub: lock exited with 3: kit: health_resolve needs curl on the host";
+        let line =
+            "stub: lock exited with 3: kit: health_resolve needs curl 7.49 or newer on the host";
         assert!(format!("{error:#}").starts_with(line), "{error:#}");
         assert_eq!(bench.live(), (format!("releases/{}", first.name()), "1".into()));
         assert!(!bench.locked());
