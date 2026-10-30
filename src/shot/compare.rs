@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use crate::Ctx;
 use crate::gitea::git;
 use crate::output::usage;
-use crate::project::{absolute, default_out, words};
+use crate::project::{absolute, out_dir, words};
 use crate::{dev, img, process, task};
 
 /// The commit to compare with and the folders of a comparison: OUT/current, OUT/<ref> and the
@@ -31,11 +31,12 @@ pub struct Other {
     _worktree: task::Temporary,
 }
 
-/// Resolves REF to a commit and names the folders, or exits 2 outside git and for a REF that is
-/// not a commit.
+/// Resolves REF to a commit and names the folders, creating none, or exits 2 outside git, for a
+/// REF that is not a commit and when kit's state directory lies inside the worktree.
 pub fn prepare(ctx: &Ctx, reference: &str, out: Option<&Path>) -> Result<Compare> {
     let project = ctx.project.as_ref().filter(|project| project.git);
     let project = project.ok_or_else(|| usage("--compare runs in a git worktree"))?;
+    task::temporary_path(&project.root)?;
     let commit = Some(reference)
         .filter(|reference| !reference.starts_with('-'))
         .and_then(|reference| {
@@ -49,7 +50,7 @@ pub fn prepare(ctx: &Ctx, reference: &str, out: Option<&Path>) -> Result<Compare
     let label = label.unwrap_or_else(|| commit.chars().take(12).collect());
     let out = match out {
         Some(out) => absolute(&std::env::current_dir()?.join(out)),
-        None => default_out(Some(project), "shot")?.join(format!("compare-{label}")),
+        None => out_dir(Some(project), "shot").join(format!("compare-{label}")),
     };
     Ok(Compare {
         reference: reference.to_owned(),
@@ -61,10 +62,10 @@ pub fn prepare(ctx: &Ctx, reference: &str, out: Option<&Path>) -> Result<Compare
 }
 
 impl Compare {
-    /// Removes the PNG and JPEG files an earlier run left in the two folders, so the comparison
-    /// holds only this run's captures.
+    /// Removes the PNG and JPEG files an earlier run left in the two folders and in the diff
+    /// folder, so the comparison holds only this run's captures and pictures.
     pub fn clear(&self) -> Result<()> {
-        for dir in [&self.current, &self.other] {
+        for dir in [&self.current, &self.other, &self.diff] {
             let Ok(entries) = fs::read_dir(dir) else { continue };
             for entry in entries.flatten() {
                 let path = entry.path();
