@@ -2623,8 +2623,10 @@ of each URL, else 443 or 80; HOST must be URL's host, a host name. SNI, the cert
 and the `Host` header stay HOST's, and the www twin, images and other hosts go through the
 proxy as before. A proxy picks the address by the host's name, whatever IP it is asked for,
 so IP must be one kit reaches without it: loopback, or one that no proxy variable covers, as
-when `NO_PROXY` lists it. Any other IP exits 2 before a request: `kit reaches IP only
-directly; behind HTTPS_PROXY the proxy picks the address by name`. `--cacert FILE` trusts
+when `NO_PROXY` lists it. Any other IP exits 2 before a request, naming the variable that
+applies (`HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, in the case it is set in):
+`--resolve HOST:IP: kit pins only a loopback address or one NO_PROXY already covers; through
+the proxy (HTTPS_PROXY) the address is picked by name`. `--cacert FILE` trusts
 the PEM file's CA certificates beside the platform's, such as a Cloudflare Origin CA.
 `--header 'Name: value'`, repeated for more, goes to `https://` URLs on HOST only, so it never
 travels in the clear. Each of the three needs `--live`; a bad value, a CA file that cannot be

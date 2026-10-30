@@ -101,7 +101,7 @@ pub struct Args {
     live: Option<String>,
     /// Reach --live's host directly at IP, the origin behind its CDN, such as
     /// example.com:203.0.113.7, example.com:[2001:db8::7] or the bare IP; SNI, the certificate
-    /// and Host stay the host's. IP must be loopback or outside the proxy, as in NO_PROXY.
+    /// and Host stay the host's. IP must be loopback or one NO_PROXY covers.
     #[arg(long, value_name = "HOST:IP", requires = "live")]
     resolve: Option<String>,
     /// A PEM file of CA certificates trusted beside the platform's for --live, such as a

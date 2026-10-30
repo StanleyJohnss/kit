@@ -87,9 +87,8 @@ pub fn check(
     let builder = origin.client(builder)?;
     // The platform's verifier, as reqwest's own, with --cacert's roots: a certificate that is
     // expired or for another host fails the request.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let certificates =
-        Arc::new(Certificates { platform: origin.verifier(), expiry: Mutex::default() });
+    let (platform, provider) = origin.verifier()?;
+    let certificates = Arc::new(Certificates { platform, expiry: Mutex::default() });
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
