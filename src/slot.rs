@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::fs::{self, File, TryLockError};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::os::unix::fs::MetadataExt;
@@ -191,17 +192,62 @@ pub fn browsers_now(count: usize) -> Result<Option<Slot>> {
 /// held: a server binds its port only once it runs, so a probe alone would let two calls in
 /// different worktrees pick the same port.
 pub fn port() -> Result<(u16, Slot)> {
+    take_port(None)
+}
+
+/// A free loopback port leased for `hold` seconds to a server kit does not start: its lock file
+/// keeps a record with the lease's end, so `port` hands it to nobody else until then, though
+/// kit lets go of the lock when it ends. The port lies below the ephemeral range, which the
+/// system hands to any program that binds port 0 or connects, so only a program that picks
+/// the port itself can take it meanwhile. Gives the port and the end in seconds since the
+/// epoch.
+pub fn lease(hold: u64) -> Result<(u16, u64)> {
+    let until = now() + hold;
+    take_port(Some(until)).map(|(port, _)| (port, until))
+}
+
+/// Ends the lease of `port` early. A port whose lock a process holds, or with no lease that has
+/// not ended, is an error.
+pub fn release(port: u16) -> Result<()> {
+    let path = dir()?.join(format!("port-{port}.lock"));
+    // Read first, so a port with no file gets none.
+    if leased(&path)
+        && let Some(lock) = try_lock(&path)?
+        && still_at(&lock, &path)
+        && leased(&path)
+    {
+        return fs::remove_file(&path).with_context(|| format!("removing {}", path.display()));
+    }
+    bail!("port {port} has no lease")
+}
+
+/// A port taken as `port` does, leased until `until` when it is set: from below the ephemeral
+/// range then, with a record of the lease that outlives the slot.
+fn take_port(until: Option<u64>) -> Result<(u16, Slot)> {
     let dir = state_dir()?.join("slots");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     sweep_ports(&dir)?;
-    for _ in 0..100 {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
+    let below = until.map(|_| below_ephemeral());
+    for attempt in 0..100u64 {
+        let port = match below {
+            Some((low, high)) => {
+                low + (RandomState::new().hash_one(attempt) % u64::from(high - low)) as u16
+            }
+            None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port(),
+        };
         let path = dir.join(format!("port-{port}.lock"));
         match try_lock(&path)? {
             // A sweep may have removed the file between the open and the lock, and a leased port
             // stays out until its lease ends, though nobody holds its lock.
             Some(lock) if still_at(&lock, &path) && !leased(&path) && free(port) => {
-                return Ok((port, Slot::taken(vec![lock])));
+                let holder = Holder { until, ..this_kit() };
+                if until.is_none() {
+                    let _ = write_record(&lock, &holder);
+                    return Ok((port, Slot { locks: vec![lock], claimed: false }));
+                }
+                // Without the record the port would be free to the next call at once.
+                write_record(&lock, &holder).context("writing the lease of the port")?;
+                return Ok((port, Slot { locks: vec![lock], claimed: true }));
             }
             _ => {}
         }
@@ -209,17 +255,21 @@ pub fn port() -> Result<(u16, Slot)> {
     bail!("found no free port in 100 tries")
 }
 
-/// A free loopback port leased for `hold` seconds to a server kit does not start: its lock file
-/// keeps a record with the lease's end, so `port` hands it to nobody else until then, though
-/// kit lets go of the lock when it ends. Gives the port and the end in seconds since the epoch.
-pub fn lease(hold: u64) -> Result<(u16, u64)> {
-    let (port, mut slot) = port()?;
-    let until = now() + hold;
-    let holder = Holder { until: Some(until), ..this_kit() };
-    // Without the record the port would be free to the next call at once.
-    write_record(slot.file(), &holder).context("writing the lease of the port")?;
-    slot.claimed = true;
-    Ok((port, until))
+/// The ports a lease draws from: from 20000, or 1024 when the system's ephemeral range starts
+/// lower, up to the start of that range.
+fn below_ephemeral() -> (u16, u16) {
+    #[cfg(target_os = "linux")]
+    let first = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse().ok())
+        .unwrap_or(32_768);
+    #[cfg(target_os = "macos")]
+    let first = crate::slots::sysctl("net.inet.ip.portrange.first")
+        .and_then(|first| u16::try_from(first).ok())
+        .unwrap_or(49_152);
+    let first: u16 = first.max(2048);
+    let low = if first > 21_000 { 20_000 } else { 1024 };
+    (low, first)
 }
 
 /// Whether the lock file at `path` holds a lease that has not ended.

@@ -2406,13 +2406,19 @@ clock.
 
 **`kit port [--hold S]`** leases a free loopback port to a server kit does not start, such as
 one a script or a test harness runs, and prints the port alone (`41234`), so a script can
-take it from the output. It takes the port the way `kit dev start` does and writes a record
-with the lease's end, now plus `--hold S` seconds (600 by default, 1 to 86400), into
-`<state>/slots/port-N.lock`. The lease outlives kit: until it ends, `kit dev start`, test
-stages that use `{port}` and other `kit port` calls skip the port, though no process holds its
-lock, and once a server listens on it they skip it anyway. The lease cannot be given back
-early; it ends at its time, and the next call that takes a port removes its file. `--json`
-prints `port` and `until`, in seconds since the epoch. A `--hold` out of range exits with 2.
+take it from the output. It picks the port at random below the system's ephemeral range (from
+20000 up to the range's start, `/proc/sys/net/ipv4/ip_local_port_range` on Linux and
+`net.inet.ip.portrange.first` on the Mac; from 1024 when the range starts at 21000 or lower),
+takes one that nothing listens on at 127.0.0.1 or ::1 under the same lock as `kit dev start`,
+and writes a record with the lease's end, now plus `--hold S` seconds (600 by default, 1 to
+86400), into `<state>/slots/port-N.lock`. The lease outlives kit: until it ends, `kit dev
+start`, test stages that use `{port}` and other `kit port` calls skip the port, though no
+process holds its lock, and the system hands out ports of its ephemeral range only. A program
+that picks a port number itself can still take a leased port. The next call that takes a port
+removes the files of ended leases. `kit port --release PORT` ends a lease early and prints
+`released PORT`; a port with no lease, or whose lock a process holds, exits with 1. `--json`
+prints `port` and `until`, in seconds since the epoch, or `released`. A `--hold` out of range
+exits with 2.
 
 **`kit slots`** shows what the machine is busy with, so an agent can tell a wait for a slot
 from a hang. It only reads and exits with 0:

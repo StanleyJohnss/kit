@@ -5,7 +5,6 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobMatcher};
@@ -97,6 +96,9 @@ pub struct PortArgs {
     /// Seconds the lease lasts, 1 to 86400.
     #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86_400))]
     hold: u64,
+    /// End the lease of PORT now instead of taking a port.
+    #[arg(long, value_name = "PORT", conflicts_with = "hold")]
+    release: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -108,6 +110,14 @@ struct Lease {
 
 /// `kit port`: leases a free loopback port and prints it alone, for a script to use.
 pub fn port(ctx: &Ctx, args: PortArgs) -> Result<()> {
+    if let Some(port) = args.release {
+        slot::release(port)?;
+        if ctx.json {
+            return print_json(&serde_json::json!({ "released": port }));
+        }
+        println!("released {port}");
+        return Ok(());
+    }
     let (port, until) = slot::lease(args.hold)?;
     if ctx.json {
         return print_json(&Lease { port, until });
@@ -125,44 +135,31 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     let mut locks = Vec::new();
     let now = now();
     for (name, path) in slot_files(&slot::dir()?)? {
-        let record = slot::holder(&path);
-        let until = record.as_ref().and_then(|holder| holder.until);
+        let (kind, index) = parse(&name);
         let locker = match table.state(&path)? {
             State::Held(locker) => locker,
             // A lease nobody holds the lock of, since its kit has ended.
-            _ if until.is_some_and(|until| until > now) => {
-                let Some(holder) = record else { continue };
-                locks.push(Lock {
-                    name,
-                    path,
-                    kind: "port".into(),
-                    pid: Some(holder.pid),
-                    since: Some(holder.since),
-                    command: Some(holder.command),
-                    cwd: Some(holder.cwd),
-                    until,
-                    ..Lock::default()
-                });
+            State::Free if kind == "port" => {
+                let lease = slot::holder(&path)
+                    .filter(|holder| holder.until.is_some_and(|until| until > now));
+                if let Some(holder) = lease {
+                    let kind = kind.to_owned();
+                    locks.push(Lock { name, path, kind, ..recorded(holder) });
+                }
                 continue;
             }
-            _ => continue,
+            State::Free | State::Missing => continue,
         };
-        let (kind, index) = parse(&name);
         if index.is_some()
             && let Some(counted) = kinds.iter_mut().find(|counted| counted.kind == kind)
         {
             counted.held += 1;
         }
-        let lock = match record {
-            Some(holder) => Lock {
-                pid: Some(holder.pid),
-                running: Some(holds(holder.pid, holder.started, &path)),
-                since: Some(holder.since),
-                command: Some(holder.command),
-                cwd: Some(holder.cwd),
-                until,
-                ..Lock::default()
-            },
+        let lock = match slot::holder(&path) {
+            Some(holder) => {
+                let running = Some(holds(holder.pid, holder.started, &path));
+                Lock { running, ..recorded(holder) }
+            }
             None => holding(locker, &path),
         };
         let kind = kind.to_owned();
@@ -222,6 +219,18 @@ fn machine(report: &Report) -> String {
 
 fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// A lock with what its holder record says.
+fn recorded(holder: slot::Holder) -> Lock {
+    Lock {
+        pid: Some(holder.pid),
+        since: Some(holder.since),
+        command: Some(holder.command),
+        cwd: Some(holder.cwd),
+        until: holder.until,
+        ..Lock::default()
+    }
 }
 
 /// A held lock at `path` with its holder, and the process that holds it on when that holder is
@@ -460,9 +469,8 @@ fn locks_file(_pid: i32, _meta: &fs::Metadata) -> Option<bool> {
 fn process(pid: i32) -> Process {
     let command = crate::process::cmdline(pid)
         .map(|command| crate::output::short(&String::from_utf8_lossy(&command)));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
     let ran = crate::process::running_for(pid);
-    let since = now.zip(ran).map(|(now, ran)| now.saturating_sub(ran).as_secs());
+    let since = ran.map(|ran| now().saturating_sub(ran.as_secs()));
     Process { pid, command, cwd: fs::read_link(format!("/proc/{pid}/cwd")).ok(), since }
 }
 
@@ -601,7 +609,7 @@ fn memory() -> Memory {
 /// A number from sysctl; a 4-byte one fills the low half of the zeroed value on the Mac's
 /// little-endian processors.
 #[cfg(target_os = "macos")]
-fn sysctl(name: &str) -> Option<u64> {
+pub fn sysctl(name: &str) -> Option<u64> {
     let mut value = 0u64;
     sysctl_into(name, &mut value).then_some(value)
 }
