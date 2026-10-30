@@ -206,6 +206,11 @@ pub struct Steps {
 }
 
 impl Steps {
+    /// The URLs the steps open, in their order.
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        self.stages.iter().map(|stage| stage.url.as_str())
+    }
+
     /// The end of a view's run, `--timeout` for each stage. A `--timeout` the clock holds once
     /// may be too long for several stages, which exits with 2; `plan` checks it before the
     /// browser starts.

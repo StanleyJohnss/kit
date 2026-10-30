@@ -121,23 +121,50 @@ fn strings<'de, D: serde::Deserializer<'de>>(
         .collect()
 }
 
-/// The table of `strings`, with the names and values Chromium accepts as cookies: no `;`,
-/// control characters or whitespace at the ends, and no `=` in a name.
+/// The name prefixes, in any case, of the cookies Chromium takes only as Secure.
+const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
+
+/// The name prefixes, in any case, of the cookies Chromium takes only as HttpOnly.
+const HTTP_ONLY_PREFIXES: [&str; 2] = ["__Http-", "__Host-Http-"];
+
+/// Whether `text` starts with one of `prefixes`, in any case, as Chromium compares them.
+fn prefixed(text: &str, prefixes: &[&str]) -> bool {
+    let starts = |prefix: &&str| {
+        text.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    prefixes.iter().any(starts)
+}
+
+/// The table of `strings`, with the names and values Chromium's `Network.setCookies` accepts
+/// on any origin, as Chromium 1248 answered: no `;` or ASCII control character (a tab
+/// included), no space at the ends, no `=` in a name, 4096 bytes at most together, and a value
+/// without a name that is neither empty, nor holds `=`, nor starts with a Secure prefix.
+/// Other Unicode controls and spaces, U+0085 and U+00A0 among them, pass.
 fn cookies<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<(String, String)>, D::Error> {
     let cookies = strings(deserializer)?;
     let bad = |text: &str| {
-        text.contains(';') || text.chars().any(char::is_control) || text.trim() != text
+        text.contains(';')
+            || text.chars().any(|char| char.is_ascii_control())
+            || text.starts_with(' ')
+            || text.ends_with(' ')
     };
     for (name, value) in &cookies {
         let problem = if bad(name) || name.contains('=') {
-            "the name must have no `=`, `;`, control characters or whitespace at its ends"
+            "the name must have no `=`, `;`, ASCII control characters or spaces at its ends"
         } else if bad(value) {
-            "the value must have no `;`, control characters or whitespace at its ends"
+            "the value must have no `;`, ASCII control characters or spaces at its ends"
+        } else if name.len() + value.len() > 4096 {
+            "the name and value must fit in 4096 bytes"
+        } else if name.is_empty() && value.is_empty() {
+            "a cookie without a name needs a value"
+        } else if name.is_empty() && (value.contains('=') || prefixed(value, &SECURE_PREFIXES)) {
+            "a cookie without a name needs a value without `=` that does not start with __Secure-, __Host- or __Http-"
         } else {
             continue;
         };
+        let name = if name.is_empty() { "\"\"" } else { name };
         return Err(serde::de::Error::custom(format!("{name}: {problem}")));
     }
     Ok(cookies)
@@ -754,14 +781,22 @@ impl Watch {
     }
 }
 
-/// Sets the cookies of the setup for the origin of an http or https `load.url`, for the whole
-/// site, before the page loads. They are Secure on the origins a browser trusts, https and
-/// loopback, so `__Secure-` and `__Host-` names work there.
-async fn set_cookies(page: &chromiumoxide::Page, load: &Load) -> Result<(), Stop> {
-    let cookies = &load.setup.cookies;
-    let Ok(url) = url::Url::parse(&load.url) else { return Ok(()) };
-    if cookies.is_empty() || !matches!(url.scheme(), "http" | "https") {
-        return Ok(());
+/// A cookie of the setup as the page at one URL gets it.
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    /// Set on the origins a browser trusts, https and loopback.
+    pub secure: bool,
+    /// Set for the names Chromium takes only as HttpOnly.
+    pub http_only: bool,
+}
+
+/// The setup's cookies for the page at `url`, none unless it is http or https. A name with a
+/// Secure prefix on another origin exits 2, since Chromium refuses it there.
+pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
+    let Ok(url) = url::Url::parse(url) else { return Ok(Vec::new()) };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Ok(Vec::new());
     }
     let secure = url.scheme() == "https"
         || match url.host() {
@@ -770,9 +805,43 @@ async fn set_cookies(page: &chromiumoxide::Page, load: &Load) -> Result<(), Stop
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             None => false,
         };
-    let cookies = cookies.iter().map(|(name, value)| {
+    let cookie = |(name, value): &(String, String)| {
+        if !secure && prefixed(name, &SECURE_PREFIXES) {
+            let origin = url.origin().ascii_serialization();
+            let error =
+                format!("[page] cookies: {name} needs https or a loopback host, not {origin}");
+            return Err(usage(error));
+        }
+        let http_only = prefixed(name, &HTTP_ONLY_PREFIXES);
+        Ok(Cookie { name: name.clone(), value: value.clone(), secure, http_only })
+    };
+    setup.cookies.iter().map(cookie).collect()
+}
+
+/// Exits 2 when Chromium would refuse a cookie of the setup on a page at one of `urls`: the
+/// browser commands call it before anything else they do. The answer depends on the origin
+/// alone, so each origin is checked once.
+pub fn check_cookies<'a>(setup: &Setup, urls: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut origins = HashSet::new();
+    for url in urls {
+        let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
+        if origins.insert(origin.unwrap_or_default()) {
+            cookies_for(setup, url)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sets the cookies of the setup for the origin of an http or https `load.url`, for the whole
+/// site, before the page loads.
+async fn set_cookies(page: &chromiumoxide::Page, load: &Load) -> Result<(), Stop> {
+    let cookies = cookies_for(&load.setup, &load.url).map_err(Stop::Failed)?;
+    if cookies.is_empty() {
+        return Ok(());
+    }
+    let cookies = cookies.iter().map(|Cookie { name, value, secure, http_only }| {
         let cookie = CookieParam::builder().name(name).value(value).url(&load.url).path("/");
-        let cookie = cookie.secure(secure);
+        let cookie = cookie.secure(*secure).http_only(*http_only);
         cookie.build().map_err(|error| Stop::Failed(anyhow!("[page] cookies: {name}: {error}")))
     });
     let cookies = cookies.collect::<Result<Vec<_>, Stop>>()?;
@@ -1066,5 +1135,42 @@ fn remote_text(object: &RemoteObject) -> String {
         Some(serde_json::Value::String(text)) => text.clone(),
         Some(value) => value.to_string(),
         None => object.description.clone().unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookies_chromium_refuses_exit_2_before_the_browser() {
+        let read = |cookies: &str| toml::from_str::<PageConfig>(&format!("cookies = {cookies}"));
+        let long = format!("{{ a = \"{}\" }}", "x".repeat(4096));
+        let refused = [
+            "{ \"a b \" = \"v\" }",
+            "{ \"a=b\" = \"v\" }",
+            "{ a = \"v\\tw\" }",
+            "{ a = \"v\\u007f\" }",
+            &long,
+            "{ \"\" = \"\" }",
+            "{ \"\" = \"a=b\" }",
+            "{ \"\" = \"__host-x\" }",
+        ];
+        for cookies in refused {
+            assert!(read(cookies).is_err(), "{cookies} was taken");
+        }
+        // Chromium 1248 takes Unicode controls and spaces, at the ends too.
+        for cookies in ["{ \"a b\" = \"\\u00a0v w\\u0085\" }", "{ \"\\u00a0a\" = \"v\" }"] {
+            assert!(read(cookies).is_ok(), "{cookies} was refused");
+        }
+        let config =
+            read("{ \"__Secure-a\" = \"v\", \"__HTTP-b\" = \"v\", \"\" = \"v\" }").unwrap();
+        let setup = Setup { cookies: config.cookies, ..Setup::default() };
+        let error = cookies_for(&setup, "http://example.test/a").err().unwrap();
+        assert!(matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_))));
+        let cookies = cookies_for(&setup, "http://127.0.0.1:4321/").unwrap();
+        let flags: Vec<_> =
+            cookies.iter().map(|cookie| (cookie.secure, cookie.http_only)).collect();
+        assert_eq!(flags, [(true, false), (true, true), (true, false)]);
     }
 }
