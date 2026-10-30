@@ -256,7 +256,15 @@ impl Format {
 
 /// Parses `X,Y,W,H`.
 pub fn four<T: FromStr>(text: &str) -> Result<[T; 4], String> {
-    let wrong = || format!("{text}: use X,Y,W,H");
+    numbers(text)
+}
+
+/// Parses N comma-separated numbers: `X,Y`, or `X,Y,W,H` for four.
+pub fn numbers<T: FromStr, const N: usize>(text: &str) -> Result<[T; N], String> {
+    let form = ["X", "Y", "W", "H"]
+        .get(..N)
+        .map_or_else(|| format!("{N} numbers"), |names| names.join(","));
+    let wrong = || format!("{text}: use {form}");
     let parts: Vec<T> = text
         .split(',')
         .map(|part| part.trim().parse().map_err(|_| wrong()))
