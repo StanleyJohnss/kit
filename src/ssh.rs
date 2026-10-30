@@ -975,6 +975,7 @@ fn spawn_ssh(
 struct Answer {
     /// ssh's exit code: the remote command's, or 255 when ssh could not connect or log in.
     code: i32,
+    /// With stderr when merged, then the first MiB.
     stdout: Vec<u8>,
     /// Empty when stderr went with stdout; the first MiB.
     stderr: Vec<u8>,
@@ -1038,8 +1039,10 @@ fn call(
     if matches!(end, process::End::TimedOut) {
         bail!("{at}: ssh stopped after {timeout}s{note}");
     }
+    // Merged output, as put's, is a few lines unless the host floods it: the first MiB.
+    let cap = if merge { 1 << 20 } else { u64::MAX };
     let mut stdout = Vec::new();
-    streams[0].0.read_to_end(&mut stdout)?;
+    (&mut streams[0].0).take(cap).read_to_end(&mut stdout)?;
     let mut stderr = Vec::new();
     if let Some((reader, ..)) = streams.get_mut(1) {
         reader.take(1 << 20).read_to_end(&mut stderr)?;

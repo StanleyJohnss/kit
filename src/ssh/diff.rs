@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use super::put::sha256;
-use super::{LOCALE, call, host_name, remote_path};
+use super::{call, host_name, remote_path};
 use crate::Ctx;
 use crate::gitea::git;
 use crate::output::{deadline, missing, print_json, usage};
@@ -42,19 +42,24 @@ pub struct DiffArgs {
 
 /// The script the host runs with REMOTE as `$1` and `WALK` as `$2`. It writes nothing and
 /// prints NUL-ended records: first `kit:dir`, `kit:file` and the file's hash, `kit:missing`,
-/// or `kit:unreadable` for a REMOTE the ssh user may not read or reach; for a directory then
-/// WALK's records and `kit:end`. A REMOTE that is not there is missing when the nearest
-/// directory above it that the user reaches is searchable, else unreadable.
+/// or for a REMOTE the ssh user may not read `kit:unreadable-dir`, `kit:unreadable-file`, or
+/// `kit:unreadable` when it cannot reach it; for a directory then the walk's records and
+/// `kit:end`. find prunes each directory the user may not list or search, after a
+/// `kit:unreadable PATH` record, so the walk meets no error of its own: a failure of find or of
+/// a WALK batch fails the script before `kit:end`. A REMOTE that is not there is missing when
+/// the nearest directory above it that the user reaches is searchable, else unreadable.
 const SCRIPT: &str = r#"d=$1
 command -v sha256sum >/dev/null || { echo 'sha256sum not found' >&2; exit 3; }
 if [ -d "$d" ]; then
-  [ -r "$d" ] && [ -x "$d" ] || { printf 'kit:unreadable\0'; exit 0; }
+  [ -r "$d" ] && [ -x "$d" ] || { printf 'kit:unreadable-dir\0'; exit 0; }
   cd -- "$d" || exit 1
   printf 'kit:dir\0'
-  find . -name .git -prune -o \( -type d -o -type f \) -exec sh -c "$2" sh {} + 2>/dev/null
+  find . -name .git -prune -o -type d ! -exec test -r {} -a -x {} \; \
+    -exec sh -c 'printf "kit:unreadable %s\0" "${1#./}"' sh {} \; -prune \
+    -o -type f -exec sh -c "$2" sh {} + || exit 1
   printf 'kit:end\0'
 elif [ -f "$d" ]; then
-  [ -r "$d" ] || { printf 'kit:unreadable\0'; exit 0; }
+  [ -r "$d" ] || { printf 'kit:unreadable-file\0'; exit 0; }
   o=$(sha256sum < "$d") || exit 1
   printf 'kit:file\0%s\0' "${o%% *}"
 elif [ -e "$d" ] || [ -L "$d" ]; then
@@ -69,34 +74,31 @@ else
 fi
 "#;
 
-/// The script find runs on a batch of paths below REMOTE, each `./PATH`. It prints
-/// `kit:unreadable PATH` for a directory the user may not list or search and a file it may not
-/// read, and `HASH  PATH` for every other file. One `sha256sum` hashes the batch, its lines in
-/// the order of the names; a name with a newline, which BusyBox would split over two lines, and
-/// every file of a batch that sha256sum failed on, such as one removed meanwhile, get one call
-/// each. GNU starts a line with `\` when it escaped the name.
+/// The script find runs on a batch of files below REMOTE, each `./PATH`. It prints
+/// `HASH  PATH` for each file, or `kit:unreadable PATH` for one the user may not read. One
+/// `sha256sum` hashes the batch, its lines in the order of the names (GNU starts a line with
+/// `\` when it escaped the name); when it fails, or a name has a newline, which BusyBox would
+/// split over two lines, each file of the batch gets a call of its own. A file that fails then,
+/// such as one removed during the walk, fails the batch with its error.
 const WALK: &str = r#"nl='
 '
+s=0
 one() {
-  if o=$(sha256sum < "$1" 2>/dev/null); then printf '%s  %s\0' "${o%% *}" "${1#./}"
-  else printf 'kit:unreadable %s\0' "${1#./}"; fi
-}
-n=$#
-while [ "$n" -gt 0 ]; do
-  p=$1; shift; n=$((n - 1))
-  if [ -d "$p" ]; then
-    [ "$p" = . ] || { [ -r "$p" ] && [ -x "$p" ]; } || printf 'kit:unreadable %s\0' "${p#./}"
-  elif [ ! -r "$p" ]; then printf 'kit:unreadable %s\0' "${p#./}"
-  else
-    case $p in *"$nl"*) one "$p" ;; *) set -- "$@" "$p" ;; esac
+  if [ -r "$1" ]; then
+    if o=$(sha256sum < "$1"); then printf '%s  %s\0' "${o%% *}" "${1#./}"; else s=1; fi
+  elif [ -e "$1" ]; then printf 'kit:unreadable %s\0' "${1#./}"
+  else printf '%s: removed during the walk\n' "$1" >&2; s=1
   fi
-done
-[ $# = 0 ] && exit 0
-if out=$(sha256sum "$@" 2>/dev/null); then
-  printf '%s\n' "$out" | { for p; do IFS= read -r l; l=${l#\\}; printf '%s  %s\0' "${l%% *}" "${p#./}"; done; }
+}
+case "$*" in *"$nl"*) out= ; ok= ;; *) ok=1 ;; esac
+if [ -n "$ok" ] && out=$(sha256sum "$@" 2>/dev/null); then
+  printf '%s\n' "$out" | {
+    for p; do IFS= read -r l || exit 1; l=${l#\\}; printf '%s  %s\0' "${l%% *}" "${p#./}"; done
+  } || exit 1
 else
   for p; do one "$p"; done
 fi
+exit $s
 "#;
 
 /// A file's state on the host against the local side.
@@ -195,8 +197,7 @@ pub fn run(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     } else {
         remote_path(&format!("./{}", args.remote))
     };
-    let script = format!("{LOCALE}{SCRIPT}");
-    let command = format!("sh -c {} kit {word} {}", quote(&script), quote(WALK));
+    let command = format!("sh -c {} kit {word} {}", quote(SCRIPT), quote(WALK));
     let answer =
         call(&ssh, &args.alias, &at, &command, Stdio::null(), false, true, args.timeout, "")?;
     let stderr = String::from_utf8_lossy(&answer.stderr);
@@ -220,11 +221,11 @@ pub fn run(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut push = |path: &[u8], status| entries.push(Entry { path: path.to_vec(), status });
     match (kind, &local) {
-        (b"kit:missing" | b"kit:unreadable", Side::File(_)) => {
+        (b"kit:missing" | b"kit:unreadable" | b"kit:unreadable-file", Side::File(_)) => {
             let missing = kind == b"kit:missing";
             push(remote, if missing { Status::Missing } else { Status::Unreadable })
         }
-        (b"kit:missing" | b"kit:unreadable", Side::Dir(files)) => {
+        (b"kit:missing" | b"kit:unreadable" | b"kit:unreadable-dir", Side::Dir(files)) => {
             let status = if kind == b"kit:missing" { Status::Missing } else { Status::Unreadable };
             files.keys().for_each(|path| push(path, status));
             if files.is_empty() {
@@ -279,8 +280,12 @@ pub fn run(ctx: &Ctx, args: DiffArgs) -> Result<()> {
                 }
             }
         }
-        (b"kit:dir", Side::File(_)) => bail!("{at} is a directory and {} a file", args.local),
-        (b"kit:file", Side::Dir(_)) => bail!("{at} is a file and {} a directory", args.local),
+        (b"kit:dir" | b"kit:unreadable-dir", Side::File(_)) => {
+            bail!("{at} is a directory and {} a file", args.local)
+        }
+        (b"kit:file" | b"kit:unreadable-file", Side::Dir(_)) => {
+            bail!("{at} is a file and {} a directory", args.local)
+        }
         _ => bail!("{at}: the host answered {}", shown(kind)),
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -399,17 +404,22 @@ fn commit_side(root: &Path, reference: &str, path: &str) -> Result<Side> {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|_| missing("git is not on PATH"))?;
-    let read = tar_files(child.stdout.take().context("git archive without stdout")?);
+    let stdout = child.stdout.take().context("git archive without stdout")?;
+    let read = tar_files(std::io::BufReader::new(stdout));
     if !child.wait()?.success() {
         bail!("git archive {reference} {path} failed");
     }
     let mut files = read.context("reading git archive's tar")?;
     if kind == "blob" {
-        let hash = files.remove(path.as_bytes());
-        let hash = hash.ok_or_else(|| {
-            usage(format!("{reference}:{path}: git archive leaves it out (export-ignore)"))
-        })?;
-        return Ok(Side::File(hash));
+        if let Some(hash) = files.remove(path.as_bytes()) {
+            return Ok(Side::File(hash));
+        }
+        let entry = git(root, &["--literal-pathspecs", "ls-tree", reference, "--", &path])?;
+        let why = match entry.starts_with("120000 ") {
+            true => "a symbolic link; kit ssh diff compares regular files",
+            false => "git archive leaves it out (export-ignore)",
+        };
+        return Err(usage(format!("{reference}:{path}: {why}")));
     }
     let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
     let files = files
@@ -422,7 +432,10 @@ fn commit_side(root: &Path, reference: &str, path: &str) -> Result<Side> {
 /// SHA-256.
 fn tar_files(mut tar: impl Read) -> Result<BTreeMap<Vec<u8>, String>> {
     let mut files = BTreeMap::new();
+    // The name and size of the next entry from a pax header or a GNU long name: git archive
+    // writes a size of 0 in the ustar header and the real one in pax for a file past 8 GiB.
     let mut long: Option<Vec<u8>> = None;
+    let mut long_size: Option<u64> = None;
     let mut header = [0u8; 512];
     loop {
         tar.read_exact(&mut header)?;
@@ -440,16 +453,22 @@ fn tar_files(mut tar: impl Read) -> Result<BTreeMap<Vec<u8>, String>> {
             let text = String::from_utf8_lossy(field(124..136)).trim().to_string();
             u64::from_str_radix(&text, 8).with_context(|| format!("a tar size {text:?}"))?
         };
+        let size = match header[156] {
+            b'x' | b'g' | b'L' => size,
+            _ => long_size.take().unwrap_or(size),
+        };
         let padding = (512 - size % 512) % 512;
         match header[156] {
             b'x' | b'L' => {
                 let mut data = Vec::new();
                 (&mut tar).take(size).read_to_end(&mut data)?;
-                long = if header[156] == b'L' {
-                    Some(data.split(|&byte| byte == 0).next().unwrap_or_default().to_vec())
+                if header[156] == b'L' {
+                    long = Some(data.split(|&byte| byte == 0).next().unwrap_or_default().to_vec());
                 } else {
-                    pax_path(&data).or(long)
-                };
+                    let (path, size) = pax(&data);
+                    long = path.or(long);
+                    long_size = size.or(long_size);
+                }
             }
             b'0' | 0 => {
                 let name = long.take().unwrap_or_else(|| {
@@ -480,16 +499,23 @@ fn tar_files(mut tar: impl Read) -> Result<BTreeMap<Vec<u8>, String>> {
     Ok(files)
 }
 
-/// The `path` of a pax extended header, whose records are `LENGTH key=value\n`.
-fn pax_path(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut path = None;
+/// The `path` and `size` of a pax extended header, whose records are `LENGTH key=value\n`.
+fn pax(mut data: &[u8]) -> (Option<Vec<u8>>, Option<u64>) {
+    let (mut path, mut size) = (None, None);
     while let Some(space) = data.iter().position(|&byte| byte == b' ') {
-        let length: usize = std::str::from_utf8(&data[..space]).ok()?.parse().ok()?;
-        let record = data.get(space + 1..length)?.strip_suffix(b"\n")?;
+        let length = std::str::from_utf8(&data[..space]).ok().and_then(|n| n.parse().ok());
+        let Some(length) = length.filter(|&length: &usize| length > space) else {
+            break;
+        };
+        let Some(record) = data.get(space + 1..length).and_then(|r| r.strip_suffix(b"\n")) else {
+            break;
+        };
         if let Some(value) = record.strip_prefix(b"path=") {
             path = Some(value.to_vec());
+        } else if let Some(value) = record.strip_prefix(b"size=") {
+            size = std::str::from_utf8(value).ok().and_then(|value| value.parse().ok());
         }
         data = &data[length..];
     }
-    path
+    (path, size)
 }

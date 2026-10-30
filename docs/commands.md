@@ -3624,18 +3624,21 @@ on the host, so auto mode can take it for a read.
   `git --literal-pathspecs archive --format=tar REF -- PATH`, as `kit deploy` ships it:
   `export-ignore`, `export-subst` and the `eol` attributes apply, and links and submodules
   are left out. A REF git does not know, a PATH not in it or with `..`, a file PATH that
-  `export-ignore` leaves out, and a LOCAL that is missing exit 2.
+  `export-ignore` leaves out or that is a link, and a LOCAL that is missing exit 2.
 - REMOTE is a path on the host; a relative path, or one starting with `~/`, is in the ssh
   user's home directory. kit runs a POSIX sh script through `ssh -o BatchMode=yes -T`, so a
   host without bash runs it too. It only reads and tests each entry itself: for a directory
-  it walks `find . -name .git -prune -o \( -type d -o -type f \)`, so it also leaves out
-  `.git` and links, hashes the readable files with one `sha256sum` per batch of find, and
-  reports each directory the ssh user may not list or search and each file it may not read;
-  for a file it runs `sha256sum < REMOTE`. The answer is NUL-separated records, so any byte
-  in a name comes through, and paths are compared as bytes. A REMOTE that is missing makes
+  it walks `find . -name .git -prune -o -type d ! -exec test -r {} -a -x {} \; … -prune -o
+  -type f -exec …`, so it leaves out `.git` and links, reports each directory the ssh user
+  may not list or search and leaves out what is below it, hashes the files with one
+  `sha256sum` per batch of find, and reports each file the user may not read; for a file it
+  runs `sha256sum < REMOTE`. The answer is NUL-separated records, so any byte in a name comes
+  through, and paths are compared as bytes. A failure of find or of a hash, such as a file
+  removed during the walk, exits 1 with the host's message. A REMOTE that is missing makes
   every local file `missing on host`; a REMOTE below a directory the user may not search, or
   one it may not read, makes them `unreadable on host`. A REMOTE that is neither a file nor a
-  directory, a file against a directory either way, and a host without `sha256sum` exit 1.
+  directory, a file against a directory either way, also one the user may not read, and a
+  host without `sha256sum` exit 1.
 - kit prints the files that are not the same, sorted by path, as `differs PATH`,
   `missing on host PATH`, `only on host PATH` and `unreadable on host PATH`, the first
   `--lines` of them, then `(M more; the first N shown)`, then a summary line. The local files
