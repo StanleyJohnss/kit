@@ -174,9 +174,9 @@
   }
 
   // The smoke checks of an HTML page: one rendered h1 outside [role=img] mockups (a
-  // screen-reader h1 counts, a form's hidden states do not), a description, and images that
-  // loaded; a lazy image that has not started loading is not complete. A path stands for a URL
-  // on this origin.
+  // screen-reader h1 counts, a form's hidden states do not), a description, and images whose
+  // current source failed to load, which kit's FAILED_IMAGES script records: an SVG with only a
+  // viewBox loads with no natural width. A path stands for a URL on this origin.
   const html = ['text/html', 'application/xhtml+xml'].includes(document.contentType);
   const shortened = (href) => {
     const url = URL.parse(href);
@@ -194,8 +194,9 @@
   const description = document.querySelector('meta[name="description" i]')?.content.trim();
   if (html && !skip.includes('description') && !description) problems.push('description: none');
   if (html && !skip.includes('images')) {
+    const failed = globalThis[Symbol.for('kit.failed-images')];
     for (const image of document.images) {
-      if (!image.complete || image.naturalWidth > 0 || !image.currentSrc) continue;
+      if (!failed?.has(image) || !image.complete || image.naturalWidth > 0) continue;
       problems.push(`img: ${name(image)} ${shortened(image.currentSrc)} did not load`);
     }
   }
@@ -212,10 +213,19 @@
       targets.push([href, `${name(link)} ${quoted(around(line(link.textContent), 0))}`]);
     }
   }
+  // The Open Graph image, and the origins the page names as its production site (canonical
+  // and og:url), whose images kit moves onto the site checked.
   let og = null;
+  const home = [];
   if (html && !skip.includes('og-image')) {
     const content = document.querySelector('meta[property="og:image" i]')?.content.trim() ?? '';
     og = content && (URL.parse(content, document.baseURI)?.href ?? content);
+    const canonical = document.querySelector('link[rel~="canonical" i]')?.href;
+    const site = document.querySelector('meta[property="og:url" i]')?.content.trim();
+    for (const href of [canonical, site]) {
+      const origin = href && URL.parse(href, document.baseURI)?.origin;
+      if (origin && origin !== 'null') home.push(origin);
+    }
   }
-  return { status, url: here, problems, links: targets, og };
+  return { status, url: here, problems, links: targets, og, home };
 })

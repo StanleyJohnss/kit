@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use reqwest::Method;
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{CONTENT_TYPE, LOCATION};
+use reqwest::header::LOCATION;
 use reqwest::redirect::Policy;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -570,17 +570,9 @@ impl Live<'_> {
 
     /// What is wrong with an Open Graph image, if anything: it should load as an image.
     fn image(&self, url: &Url) -> Option<String> {
-        let response = match self.follow(url) {
-            Ok((_, response, _)) => response,
-            Err(problem) => return Some(problem),
-        };
-        if !response.status().is_success() {
-            return Some(format!("status {}", response.status().as_u16()));
-        }
-        let kind = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
-        match kind.unwrap_or("no type") {
-            kind if kind.starts_with("image/") => None,
-            kind => Some(format!("{kind}, not an image")),
+        match self.follow(url) {
+            Ok((_, response, _)) => super::image_problem(&response),
+            Err(problem) => Some(problem),
         }
     }
 }

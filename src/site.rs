@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::MultiGzDecoder;
-use reqwest::header::{ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
+use reqwest::Method;
+use reqwest::header::{ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -229,16 +230,29 @@ struct Checked {
     links: Vec<(String, String)>,
     /// The Open Graph image, empty for none; None when not asked or not an HTML page.
     og: Option<String>,
+    /// The origins of the page's canonical link and og:url, its production site.
+    home: Vec<String>,
 }
 
 /// What a page's widths give to fetch after the browser run: each link with the first link
-/// to it, the Open Graph image, and the URLs the page loaded at, which resolve.
+/// to it, the Open Graph image, the URLs the page answered 2xx at, which resolve, and where
+/// it ended up, after a redirect to another origin too.
 #[derive(Default)]
 struct Found {
     links: Vec<(String, String)>,
     og: Option<String>,
     loaded: Vec<String>,
+    at: Option<Url>,
 }
+
+/// An init script that records the images whose current source failed to load, by the error
+/// events that reach the window in the capture phase; a later load takes one off.
+const FAILED_IMAGES: &str = r#"(() => {
+  const failed = (globalThis[Symbol.for('kit.failed-images')] ??= new WeakSet());
+  const image = (event) => event.target instanceof HTMLImageElement && event.target;
+  addEventListener('error', (event) => image(event) && failed.add(event.target), true);
+  addEventListener('load', (event) => image(event) && failed.delete(event.target), true);
+})()"#;
 
 /// One page and what its widths found, each problem and warning once.
 #[derive(Serialize)]
@@ -348,7 +362,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     };
     let mut groups = Vec::new();
     if let Some(((base, listed), browsing)) = base.zip(browsing) {
-        let reports = browse(browsing, &base, listed, most(MAX_PAGES))?;
+        let reports = browse(browsing, &base, listed, most(MAX_PAGES), live.as_ref())?;
         groups.push((base, reports));
     }
     drop(served);
@@ -486,13 +500,18 @@ impl Browsing {
                     if let Some(body) = &self.hatch {
                         let compiled =
                             format!("(() => {{ async (kit) => {{\n{body}\n}}; return true; }})()");
-                        if let Err(Stop::Failed(error)) = evaluate::<bool>(page, compiled).await {
-                            let error = format!("{error:#}");
-                            let error = error.trim_start_matches("script failed: ");
-                            return Err(Stop::Failed(match error.starts_with("SyntaxError") {
-                                true => usage(format!("[site] script: {error}")),
-                                false => anyhow!("[site] script: {error}"),
-                            }));
+                        // A reload goes back to page::retry, which opens the page again.
+                        match evaluate::<bool>(page, compiled).await {
+                            Err(Stop::Failed(error)) => {
+                                let error = format!("{error:#}");
+                                let error = error.trim_start_matches("script failed: ");
+                                return Err(Stop::Failed(match error.starts_with("SyntaxError") {
+                                    true => usage(format!("[site] script: {error}")),
+                                    false => anyhow!("[site] script: {error}"),
+                                }));
+                            }
+                            Err(reloaded) => return Err(reloaded),
+                            Ok(_) => {}
                         }
                     }
                     checked(evaluate(page, self.script.clone()).await?)
@@ -511,10 +530,20 @@ impl Browsing {
     }
 }
 
-/// Every page of the site at `base` in the browser, at each width.
-fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Result<Vec<Report>> {
+/// Every page of the site at `base` in the browser, at each width; `live` is the production
+/// site of `--live`.
+fn browse(
+    browsing: Browsing,
+    base: &Url,
+    listed: Vec<Url>,
+    most: usize,
+    live: Option<&Url>,
+) -> Result<Vec<Report>> {
     let Browsing { widths, chromium, setup, script, timeout, skip, hatch } = browsing;
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
+    // The production site's origins: --live's and those the pages name.
+    let mut home: Vec<String> =
+        live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
     let slot = slot::browser(timeout)?;
     let (mut reports, found) = page::run(&chromium.path, timeout, async |browser| {
         let (mut reports, mut founds) = (Vec::new(), Vec::new());
@@ -527,9 +556,9 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
                 timeout,
                 setup: setup.clone(),
             };
-            load.setup.scripts.push(AXE.to_owned());
+            load.setup.scripts.extend([AXE.to_owned(), FAILED_IMAGES.to_owned()]);
             let mut report = Report::new(bare(url).as_str());
-            let mut found = Found { loaded: vec![report.url.clone()], ..Found::default() };
+            let mut found = Found::default();
             // Each axe line with the widths that found it, and the widths audited.
             let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
             // The viewport tag is asked about once, at the first phone width.
@@ -575,7 +604,15 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
                     }
                 }
                 found.og = found.og.or(checked.og.take());
-                once(&mut found.loaded, checked.url.clone());
+                found.at = found.at.take().or_else(|| Url::parse(&checked.url).ok());
+                for origin in checked.home.drain(..) {
+                    once(&mut home, origin);
+                }
+                // A page that answered 404 is no link that resolves.
+                if (200..300).contains(&checked.status) {
+                    once(&mut found.loaded, report.url.clone());
+                    once(&mut found.loaded, checked.url.clone());
+                }
                 if report.status.is_none() && checked.status != 0 {
                     report.status = Some(checked.status);
                     if checked.status != 200 {
@@ -625,7 +662,7 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
         anyhow::Ok((reports, founds))
     })??;
     drop(slot);
-    fetched(base, &mut reports, found, &skip, timeout, setup.locale.as_ref())?;
+    fetched(base, &mut reports, found, &home, &skip, &setup, timeout)?;
     if let Some(first) = reports.first_mut() {
         first.warnings.extend(notes);
     }
@@ -660,7 +697,7 @@ fn at_widths(line: String, at: &[u32], audited: &[u32]) -> String {
 /// What each request after the browser run asks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Fetch {
-    /// A link must resolve: HEAD, or GET when HEAD is not allowed.
+    /// A link must resolve: HEAD, or GET when HEAD answers an error.
     Link,
     /// An Open Graph image must load as an image.
     Image,
@@ -668,26 +705,42 @@ enum Fetch {
     Missing,
 }
 
-/// The checks of `base` over HTTP once the browser is done, FETCHES requests at a time: each
-/// distinct link on `base`'s origin the pages did not load, as a problem of each page that has
-/// it; each Open Graph image, moved onto `base` as a sitemap's URLs are; and a made-up page,
-/// whose report goes last.
+/// The checks over HTTP once the browser is done, FETCHES requests at a time: each distinct
+/// link the pages did not load, on the origin each page has, as a problem of each page that
+/// has it; each Open Graph image, moved onto the page's origin when it is on an origin of
+/// `home`, the production site, as a sitemap's URLs are; and a made-up page on `base`, whose
+/// report goes
+/// last. Requests to `base`'s origin carry its user name and password and the `[page]`
+/// cookies.
 fn fetched(
     base: &Url,
     reports: &mut Vec<Report>,
     found: Vec<Found>,
+    home: &[String],
     skip: &[Smoke],
+    setup: &Setup,
     timeout: Duration,
-    locale: Option<&page::Locale>,
 ) -> Result<()> {
     let loaded: HashSet<&str> =
         found.iter().flat_map(|found| found.loaded.iter().map(String::as_str)).collect();
-    // A link as a URL with base's user name and password, None when it is on another origin.
-    let on_base = |href: &str| {
-        let mut url = Url::parse(href).ok().filter(|url| url.origin() == base.origin())?;
-        let _ = url.set_username(base.username());
-        let _ = url.set_password(base.password());
+    // A URL with base's user name and password when it is on base's origin.
+    let on_site = |href: &str| {
+        let mut url = Url::parse(href).ok()?;
+        if url.origin() == base.origin() {
+            let _ = url.set_username(base.username());
+            let _ = url.set_password(base.password());
+        }
         Some(url)
+    };
+    // A production image goes onto the origin the page has, base's unless it redirected away.
+    let image = |found: &Found, og: &str| {
+        let url = on_site(og)?;
+        let site = found.at.as_ref().filter(|at| at.origin() != base.origin()).unwrap_or(base);
+        let production = home.contains(&url.origin().ascii_serialization());
+        match production && url.origin() != site.origin() {
+            true => moved(site, og).ok(),
+            false => Some(url),
+        }
     };
     let (mut jobs, mut seen) = (Vec::new(), HashSet::new());
     let mut add = |url: Url, fetch| {
@@ -697,44 +750,52 @@ fn fetched(
     };
     for found in &found {
         let links = found.links.iter().filter(|(href, _)| !loaded.contains(href.as_str()));
-        for url in links.filter_map(|(href, _)| on_base(href)) {
+        for url in links.filter_map(|(href, _)| on_site(href)) {
             add(url, Fetch::Link);
         }
-        if let Some(og) = found.og.as_deref().and_then(|og| moved(base, og).ok()) {
+        if let Some(og) = found.og.as_deref().and_then(|og| image(found, og)) {
             add(og, Fetch::Image);
         }
     }
-    let missing = !skip.contains(&Smoke::NotFound);
-    if missing {
+    if !skip.contains(&Smoke::NotFound) {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let random = nanos.unwrap_or_default().subsec_nanos() ^ std::process::id();
         add(base.join(&format!("{NO_SUCH_PAGE}{random:08x}"))?, Fetch::Missing);
     }
-    let client = http(timeout, locale)?.build()?;
-    let answers = parallel(&jobs, |(url, fetch)| ask(&client, url, *fetch));
+    let cookies = setup.cookies.iter().map(|(name, value)| format!("{name}={value}"));
+    let cookies = cookies.collect::<Vec<_>>().join("; ");
+    let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
+    let client = http(timeout, setup.locale.as_ref())?.build()?;
+    let answers = parallel(&jobs, |(url, fetch)| {
+        let cookies = cookies.as_ref().filter(|_| url.origin() == base.origin());
+        ask(&client, url, *fetch, cookies)
+    });
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
     let answers: HashMap<&(Url, Fetch), _> = jobs.iter().zip(answers).collect();
     let answer = |url: &Url, fetch| answers.get(&(url.clone(), fetch)).cloned();
-    // A path on base's origin, as the output prints pages.
-    let path = |url: &Url| url[url::Position::BeforePath..].to_owned();
+    // A path on base's origin, as the output prints pages; another origin's URL in full.
+    let shown = |url: &Url| match url.origin() == base.origin() {
+        true => url[url::Position::BeforePath..].to_owned(),
+        false => bare(url).to_string(),
+    };
     for (report, found) in reports.iter_mut().zip(&found) {
         for (href, link) in &found.links {
-            let Some(url) = on_base(href).filter(|_| !loaded.contains(href.as_str())) else {
+            let Some(url) = on_site(href).filter(|_| !loaded.contains(href.as_str())) else {
                 continue;
             };
             if let Some((_, Some(problem))) = answer(&url, Fetch::Link) {
-                report.problems.push(format!("link: {link} -> {}: {problem}", path(&url)));
+                report.problems.push(format!("link: {link} -> {}: {problem}", shown(&url)));
             }
         }
         match found.og.as_deref() {
             Some("") => report.problems.push("og:image: none".into()),
-            Some(og) => match moved(base, og) {
-                Err(_) => report.problems.push(format!("og:image {og}: not a URL")),
-                Ok(url) => {
+            Some(og) => match image(found, og) {
+                None => report.problems.push(format!("og:image {og}: not a URL")),
+                Some(url) => {
                     if let Some((_, Some(problem))) = answer(&url, Fetch::Image) {
-                        report.problems.push(format!("og:image {}: {problem}", path(&url)));
+                        report.problems.push(format!("og:image {}: {problem}", shown(&url)));
                     }
                 }
             },
@@ -753,49 +814,61 @@ fn fetched(
 }
 
 /// The status of a request after redirects, when it answered, and what is wrong with it.
+/// `cookies` is the Cookie header for the site's own origin.
 fn ask(
     client: &reqwest::blocking::Client,
     url: &Url,
     fetch: Fetch,
+    cookies: Option<&HeaderValue>,
 ) -> (Option<u16>, Option<String>) {
     let send = |method| {
-        // reqwest's errors name the URL with its password.
-        let response = client.request(method, url.clone()).send();
-        response.map_err(|error| format!("did not load: {:#}", anyhow!(error.without_url())))
-    };
-    let attempt = || match fetch {
-        Fetch::Link => {
-            send(reqwest::Method::HEAD).and_then(|response| match response.status().as_u16() {
-                405 | 501 => send(reqwest::Method::GET),
-                _ => Ok(response),
-            })
+        let mut request = client.request(method, url.clone());
+        if let Some(cookies) = cookies {
+            request = request.header(COOKIE, cookies.clone());
         }
-        Fetch::Image | Fetch::Missing => send(reqwest::Method::GET),
+        // reqwest's errors name the URL with its password.
+        request.send().map_err(reqwest::Error::without_url)
+    };
+    // Some servers refuse HEAD or answer it wrongly, so GET's answer counts after an error.
+    let attempt = || match fetch {
+        Fetch::Link => send(Method::HEAD).and_then(|response| match response.status() {
+            status if status.is_client_error() || status.is_server_error() => send(Method::GET),
+            _ => Ok(response),
+        }),
+        Fetch::Image | Fetch::Missing => send(Method::GET),
     };
     // A busy site, such as astro.build's on-demand pages 8 at a time, answers some with a
-    // passing 500, so a server error or a failed request is asked once more.
+    // passing 500, so a server error or a refused connection is asked once more; a request
+    // that timed out has had its time.
     let response = match attempt() {
-        Ok(response) if !response.status().is_server_error() => Ok(response),
-        _ => attempt(),
+        Ok(response) if response.status().is_server_error() => attempt(),
+        Err(error) if error.is_connect() && !error.is_timeout() => attempt(),
+        response => response,
     };
     let response = match response {
         Ok(response) => response,
-        Err(problem) => return (None, Some(problem)),
+        Err(error) => return (None, Some(format!("did not load: {:#}", anyhow!(error)))),
     };
     let status = response.status().as_u16();
     let problem = match fetch {
         Fetch::Missing => (status != 404).then(|| format!("status {status}, not 404")),
-        _ if !response.status().is_success() => Some(format!("status {status}")),
-        Fetch::Image => {
-            let kind = response.headers().get(reqwest::header::CONTENT_TYPE);
-            match kind.and_then(|kind| kind.to_str().ok()).unwrap_or("no type") {
-                kind if kind.starts_with("image/") => None,
-                kind => Some(format!("{kind}, not an image")),
-            }
-        }
-        Fetch::Link => None,
+        Fetch::Image => image_problem(&response),
+        Fetch::Link => (!response.status().is_success()).then(|| format!("status {status}")),
     };
     (Some(status), problem)
+}
+
+/// What is wrong with the answer for an Open Graph image, if anything: it should load with an
+/// `image/*` type.
+fn image_problem(response: &reqwest::blocking::Response) -> Option<String> {
+    if !response.status().is_success() {
+        return Some(format!("status {}", response.status().as_u16()));
+    }
+    let kind = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
+    match kind.unwrap_or("no type") {
+        kind if kind.starts_with("image/") => None,
+        kind => Some(format!("{kind}, not an image")),
+    }
 }
 
 /// `work` on each item, FETCHES at a time, the answers in the items' order; a caught signal

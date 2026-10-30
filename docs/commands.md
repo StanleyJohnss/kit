@@ -2755,21 +2755,31 @@ kit: problems on 4 of 22 pages
   an HTML page must render one h1 outside `[role=img]` mockups. A screen-reader h1 counts, an
   h1 in a hidden box (a form's other states) does not;
 - `description: none`: an HTML page without `<meta name="description">` with content;
-- `img: img.logo /a/logo.png did not load`: an image the browser finished and could not show
-  (complete with no width); a lazy image that has not started loading is left out. A URL on
-  the page's origin prints as its path;
+- `img: img.logo /a/logo.png did not load`: an image whose current source failed to load (an
+  error event, and complete with no width). An SVG with only a `viewBox`, which loads with no
+  natural width, and a lazy image that has not started loading are left out. A URL on the
+  page's origin prints as its path;
 - `link: a "Docs" -> /docs/old/: status 404`: a link (`a` or `area`, outside `[role=img]`
-  mockups, hidden or not) to the page's origin, without its fragment, that does not resolve,
-  on each page that has it. After the browser run kit asks each distinct link once over HTTP,
-  8 at a time, with HEAD, or GET when HEAD answers 405 or 501, following redirects: it must
-  end in 2xx. The pages the browser loaded, and the URLs they ended at, count as links that
-  resolve. A failed request prints `did not load: …`;
+  mockups, hidden or not) to the page's own origin, without its fragment, that does not
+  resolve, on each page that has it. After the browser run kit asks each distinct link once
+  over HTTP, 8 at a time, following redirects: HEAD, and GET when HEAD answers 4xx or 5xx,
+  since some servers refuse or mishandle HEAD; the last answer must be 2xx. The pages that
+  answered 2xx in the browser, and the URLs they ended at, count as links that resolve; a
+  listed page that answered 404 does not, so the pages that link to it say so too. A page
+  that redirected to another origin has its links checked there, and they print as full URLs.
+  A failed request prints `did not load: …`;
 - `og:image: none` and `og:image /og/card.png: status 404`, or `text/html, not an image`: an
   HTML page's `<meta property="og:image">` must name an image that loads with an `image/*`
-  type on TARGET. Its path and query go onto TARGET, as a sitemap's URLs do, so the card a
-  local build will publish is checked there; each image is fetched once. A link or an image
-  that answers 5xx or does not load is asked a second time, since a busy site fails some of 8
-  requests at once;
+  type. An image on the production site, the origin of `--live` or of a page's
+  `<link rel="canonical">` or `og:url`, has its path and query moved onto the origin the page
+  has, TARGET's unless it redirected, as a sitemap's URLs are, so the card a local build will
+  publish is checked there. An image on any other origin, such as a CDN, is fetched as it is.
+  Each image is fetched once;
+- the link, image and 404 requests send `[page] cookies` and TARGET's user name and password to
+  TARGET's origin only; `[page] setup` is not replayed for them, so a link that needs the
+  login a setup step makes gets the answer a guest gets. An answer of 5xx and a refused connection are asked
+  a second time, since a busy site fails some of 8 requests at once; a request that timed out
+  is not;
 - `script: TEXT` and `script error: …`: what `[site] script` found, below;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
