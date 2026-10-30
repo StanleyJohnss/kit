@@ -40,6 +40,9 @@ struct Report {
 #[derive(Serialize)]
 struct ProjectInfo {
     root: PathBuf,
+    /// The git toplevel, when the project is a sub-project below it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub_project_of: Option<PathBuf>,
     name: String,
     slug: Option<String>,
     config: Option<PathBuf>,
@@ -73,6 +76,10 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     let report = Report {
         project: ctx.project.as_ref().map(|project| ProjectInfo {
             root: project.root.clone(),
+            sub_project_of: project
+                .worktree
+                .clone()
+                .filter(|_| !project.dir.as_os_str().is_empty()),
             name: project.name.clone(),
             slug: project.slug.clone(),
             config: project.config_path.clone(),
@@ -188,8 +195,12 @@ fn print_text(report: &Report) {
                 (Some(path), None) => path.display().to_string(),
                 (None, _) => "no kit.toml".into(),
             };
+            let sub = match &project.sub_project_of {
+                Some(top) => format!("sub-project of {}, ", top.display()),
+                None => String::new(),
+            };
             println!(
-                "{:<9} {} {} ({slug}, {config})",
+                "{:<9} {} {} ({sub}{slug}, {config})",
                 "project",
                 project.name,
                 project.root.display()

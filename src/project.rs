@@ -2,12 +2,13 @@
 //! the directories kit writes to.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -24,7 +25,7 @@ use crate::test::TestConfig;
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The project name; by default the directory of the main worktree.
+    /// The project name; by default the directory of the main worktree, or of a sub-project.
     pub name: Option<String>,
     #[serde(default)]
     pub deploy: DeployConfig,
@@ -43,8 +44,13 @@ pub struct Config {
 }
 
 pub struct Project {
-    /// The worktree root, or outside git the directory that holds `kit.toml`.
+    /// The directory of the nearest `kit.toml` from the starting directory up to the worktree
+    /// root, else the worktree root; outside git the nearest directory that holds `kit.toml`.
     pub root: PathBuf,
+    /// The worktree root (git's toplevel); None outside git.
+    pub worktree: Option<PathBuf>,
+    /// `root` relative to `worktree`: empty at the top and outside git, `sub` in a sub-project.
+    pub dir: PathBuf,
     pub name: String,
     /// `OWNER/REPO` from `git remote get-url origin`.
     pub slug: Option<String>,
@@ -58,19 +64,32 @@ pub struct Project {
 impl Project {
     /// The project around `start`, an absolute path.
     pub fn find(start: &Path) -> Option<Project> {
-        // The worktree root and the .git directory it shares with the main worktree; git
-        // prints the latter relative to `start` unless it is elsewhere.
-        let paths = git(start, &["rev-parse", "--show-toplevel", "--git-common-dir"]);
-        let (git_root, common) = match paths.as_deref().and_then(|paths| paths.split_once('\n')) {
-            Some((root, common)) => {
+        // The worktree root, the .git directory it shares with the main worktree, which git
+        // prints relative to `start` unless it is elsewhere, and `start` relative to the root,
+        // an empty line at the root that `git` trims away.
+        let args = ["rev-parse", "--show-toplevel", "--git-common-dir", "--show-prefix"];
+        let paths = git(start, &args);
+        let mut lines = paths.as_deref().map(str::lines).into_iter().flatten();
+        let (worktree, common) = match (lines.next(), lines.next()) {
+            (Some(root), Some(common)) => {
                 (Some(PathBuf::from(root)), Some(absolute(&start.join(common))))
             }
-            None => (None, None),
+            _ => (None, None),
         };
-        let is_git = git_root.is_some();
-        let root = git_root.or_else(|| {
-            start.ancestors().find(|dir| dir.join("kit.toml").is_file()).map(Path::to_path_buf)
-        })?;
+        let is_git = worktree.is_some();
+        let dir = match &worktree {
+            Some(top) => sub_project(top, Path::new(lines.next().unwrap_or_default())),
+            None => PathBuf::new(),
+        };
+        let root = match &worktree {
+            // Joining an empty folder would add a slash, and with it change the root's hash.
+            Some(top) if dir.as_os_str().is_empty() => top.clone(),
+            Some(top) => top.join(&dir),
+            None => start
+                .ancestors()
+                .find(|dir| dir.join("kit.toml").is_file())
+                .map(Path::to_path_buf)?,
+        };
         let path = root.join("kit.toml");
         let (config, config_path, config_error) = match path.is_file().then(|| load(&path)) {
             Some(Ok(config)) => (config, Some(path), None),
@@ -81,24 +100,36 @@ impl Project {
             .then(|| git(&root, &["remote", "get-url", "origin"]))
             .flatten()
             .and_then(|url| slug(&url));
+        // A sub-project is named by its own directory; a worktree by the main worktree's.
+        let main = common.as_deref().filter(|_| dir.as_os_str().is_empty());
         let name = config
             .name
             .clone()
-            .or_else(|| common.as_deref().and_then(main_worktree_name))
+            .or_else(|| main.and_then(main_worktree_name))
             .or_else(|| dir_name(&root))
             .unwrap_or_else(|| "project".into());
-        Some(Project { root, name, slug, config, config_path, config_error, git: is_git })
+        Some(Project {
+            root,
+            worktree,
+            dir,
+            name,
+            slug,
+            config,
+            config_path,
+            config_error,
+            git: is_git,
+        })
+    }
+
+    /// The worktree root, for what belongs to the repository rather than the project: Gitea,
+    /// task worktrees, the tree state, transcripts. Outside git the project root.
+    pub fn repo_root(&self) -> &Path {
+        self.worktree.as_deref().unwrap_or(&self.root)
     }
 
     /// Whether git ignores the project's `runtime/kit/`, so kit may write there.
     fn runtime_ignored(&self) -> bool {
-        self.git
-            && Command::new("git")
-                .arg("-C")
-                .arg(&self.root)
-                .args(["check-ignore", "-q", "runtime/kit/probe"])
-                .status()
-                .is_ok_and(|status| status.success())
+        self.git && !ignored(&self.root, &[PathBuf::from("runtime/kit/probe")]).is_empty()
     }
 }
 
@@ -151,6 +182,46 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
     let text = String::from_utf8(output.stdout).ok()?.trim().to_owned();
     (output.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// The deepest directory from `prefix`, the starting directory relative to the worktree root
+/// `top`, up to below `top` that holds a `kit.toml` git does not ignore, relative to `top`;
+/// empty when none does. The walk follows git's prefix, so a symlinked start climbs the
+/// worktree's own directories.
+fn sub_project(top: &Path, prefix: &Path) -> PathBuf {
+    let files: Vec<PathBuf> = prefix
+        .ancestors()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("kit.toml"))
+        .filter(|file| top.join(file).is_file())
+        .collect();
+    let ignored = ignored(top, &files);
+    let found = files.iter().find(|file| !ignored.contains(file)).and_then(|file| file.parent());
+    // git's prefix ends with a slash.
+    found.map(|dir| dir.components().collect()).unwrap_or_default()
+}
+
+/// The ones of `paths`, relative to `dir`, that git ignores there, from one
+/// `git check-ignore --stdin` call; none when git fails.
+fn ignored(dir: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut git = Command::new("git");
+    git.arg("-C").arg(dir).args(["check-ignore", "--stdin", "-z"]);
+    git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let Ok(mut child) = git.spawn() else { return Vec::new() };
+    // A few short paths fit in the pipes, so they are written in full before the answer is read.
+    if let Some(mut input) = child.stdin.take() {
+        for path in paths {
+            let _ =
+                input.write_all(path.as_os_str().as_bytes()).and_then(|_| input.write_all(b"\0"));
+        }
+    }
+    // git exits with 1 when it ignores none of them, and prints nothing then.
+    let Ok(output) = child.wait_with_output() else { return Vec::new() };
+    let found = output.stdout.split(|&byte| byte == 0).filter(|path| !path.is_empty());
+    found.map(|path| PathBuf::from(OsStr::from_bytes(path))).collect()
 }
 
 /// The directory name of the main worktree, from the .git directory every worktree shares.

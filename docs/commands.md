@@ -9,9 +9,16 @@ come from the transcript study described there.
 - `--project DIR` finds the project from DIR instead of the current directory (`kit sessions`
   also takes a project's name, and reads only that project's transcripts); `--json` prints the
   results as JSON. Both go before or after the command, and for `kit run` before its program.
-- The project root is `git rev-parse --show-toplevel`, so a linked worktree is a project of its
-  own; outside git it is the nearest directory with a `kit.toml`. The project name is `name`
-  from `kit.toml`, else the directory of the main worktree.
+- The project root is the nearest directory with a `kit.toml` from the current directory up to
+  the worktree root (`git rev-parse --show-toplevel`), else the worktree root, so a linked
+  worktree is a project of its own and a folder of a monorepo, such as `landings/sundial`, can
+  be one with its own `kit.toml`. A `kit.toml` git ignores, such as one in `runtime/`, does not
+  count. Outside git the root is the nearest directory with a `kit.toml`. The project name is
+  `name` from `kit.toml`, else the directory of the main worktree, or a sub-project's own
+  directory. What belongs to the repository works from the worktree root in a sub-project too:
+  `kit pr`, `kit issue`, `kit task` (its worktrees, branches and `runtime/NAME/`), the tree
+  state `kit pr` checks, and the transcripts `kit sessions` reads. The project's settings, the
+  dev server's and test stages' directory and `runtime/kit/` are the sub-project's.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
   exit 2, except `kit doctor`, which reports it, and `kit sessions`, which does not read it. Keys:
@@ -154,7 +161,8 @@ come from the transcript study described there.
 One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git): version, path and, for
 Chromium and WebKit, where the path came from. WebKit's version is the build number from its
 directory's name, because running `pw_run.sh` starts a browser. Then the project (name, root,
-Gitea slug, `kit.toml`), the output directory and why it was chosen, the state directory and
+Gitea slug, `kit.toml`; `sub-project of TOPLEVEL` and `sub_project_of` in `--json` for a
+sub-project), the output directory and why it was chosen, the state directory and
 the proxy. A missing program gets a line with what to install, and the command exits with 3.
 WebKit is optional: a missing WebKit gets `missing (optional)` and `"optional": true` in
 `--json` but no exit 3; a command that needs it exits 3 itself.
@@ -1757,6 +1765,17 @@ worktree, it also removes the folders of the path below the first part with `{na
 leaves empty, such as `t1/` of `~/.codex/worktrees/t1/app`, unless the current directory is in
 one.
 
+In a sub-project (a folder with its own `kit.toml`) the task commands read the sub-project's
+`[task]`, so run start, land and sync for its tasks from inside it: from the top they would
+take the top's `branch_prefix` and `worktrees`. The task's worktree is still a worktree of the
+whole repository, and `worktrees` stays relative to the main checkout. `sparse` patterns are
+relative to the repository root, so a sub-project lists its own folder
+(`/landings/sundial/`). `bootstrap` runs in the sub-project's folder of the new worktree. When
+that folder is not in the new worktree (an older REF, or sparse patterns that leave it out),
+start fails with `FOLDER is not in REF` and removes the worktree and the branch it made;
+`kit task candidate` fails the same way and keeps its worktree, as its other failures do, and
+`kit shot --compare` fails and removes its temporary worktree.
+
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
 - refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore
@@ -2586,9 +2605,10 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   and runs nothing.
 - `--changed` takes the files changed since the merge base with origin's default branch
   (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
-  unstaged changes, both names of a rename, and untracked files that git does not ignore. It
-  runs the stages whose paths match one of them; without changes or matches it says so and
-  exits 0.
+  unstaged changes, both names of a rename, and untracked files that git does not ignore. In a
+  sub-project only the changes in its own folder count, relative to it as stage paths are, so
+  a change to a shared file at the root selects none of its stages. It runs the stages whose
+  paths match one of them; without changes or matches it says so and exits 0.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
   worktree's runs and have not passed since, kept in `<state>/test/<worktree hash>.json`: each
   run records the stages it ran, also when an error or a signal cuts it short, with the stage
@@ -3153,6 +3173,8 @@ release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at 
 stopped before its switch started, or that a switch which ended without a result left. It
 refuses while a switch still runs on the host. A release is a directory in `releases/` with
 a name kit gives, `YYYYMMDDTHHMMSSZ-SHA`: `list`, `rollback` and pruning see no other.
+Every `kit deploy` command exits 2 in a sub-project (a folder below the git toplevel with its
+own `kit.toml`): it runs from a project at the git toplevel.
 
 ```toml
 [deploy]
