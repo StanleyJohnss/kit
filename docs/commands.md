@@ -517,12 +517,19 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
   of whole segments and `{a,b}` either word; `\` escapes the next character, and `?` and the
   rest are literal. A GLOB that starts with `*` or names an about:, data:, chrome:, edge: or
   file: scheme stays as it is (`**/checkout?step=*`); any other is resolved against the target
-  with its glob characters kept and the rest percent-encoded as the browser does, so
-  `expect-url = "#/settings"` checks a hash route, `./*/edit` a page under the target's folder
-  and `/search?q=hello world` the encoded URL. Only GLOB's own text is a glob: braces or
-  backslashes in the target's URL match themselves. A nested or unmatched brace exits 2, and so
-  does a GLOB the target cannot resolve, where Playwright would match the text as it is. FAIL
-  prints the URL.
+  with its glob characters kept and its literal text, inside `{a b,c}` and `\ ` too,
+  percent-encoded as the browser does, so `expect-url = "#/settings"` checks a hash route,
+  `./*/edit` a page under the target's folder and `/search?q=hello world` the encoded URL. An
+  escaped `\?` still starts the query. Only GLOB's own text is a glob: braces or backslashes in
+  the target's URL match themselves. These exit 2:
+  - a nested or unmatched brace;
+  - a GLOB the target cannot resolve, such as any relative GLOB on `about:blank`, where
+    Playwright would match the text as it is;
+  - a `{…}` group or escape that reaches from the host into the path, or holds `?` or `#` in
+    the path or `#` in the query;
+  - non-ASCII text in a host with glob characters (write it in punycode).
+
+  FAIL prints the URL.
 - `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included, as in
   Playwright's `toHaveCount`. FAIL prints the count.
 - `expect-focus = "CSS"`: the focused element matches, looking through open shadow roots and
