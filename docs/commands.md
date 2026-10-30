@@ -204,12 +204,19 @@ them, in place of acme-dashboard's `capture-app.sh` (98 runs) on two checkouts a
 the `[task]` sparse patterns and bootstrap commands of `kit.toml` as `kit task start` does, and
 starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
 every page with the same flags into `OUT/current/` and `OUT/<REF>/` (REF as a file name:
-`main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there, and
-compares the two folders as `kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png`
-of the pages that differ in `OUT/diff/`. It prints that comparison's lines instead of the
-captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
-output directory. kit then stops the servers it started and removes the worktree (`git worktree
-remove --force --force`, which also takes the lock an interrupted add leaves; when git cannot
+`main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there and in
+`OUT/diff/`. The two sides are shot at once in the one browser, a context per page, when two of
+the machine's browser slots are free right away; otherwise kit waits for one, as other runs do,
+and shoots the sides one after the other. It compares the two folders as
+`kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png` of the pages that differ in
+`OUT/diff/`. It prints that comparison's lines instead of the captures, after
+the lines of the captures that carry warnings, such as an HTTP 404 (with `--json` those go to
+stderr as `kit: warning:` lines), and exits 1 when pages differ. When a capture fails, the
+other side stops after the capture it is taking; kit lists the files both sides wrote, current
+first, and exits with the error, and with the other side's error too when both failed,
+comparing nothing. OUT is `--out`, by default `shot/compare-<REF>/` in the output directory.
+kit then stops the servers it started and removes the worktree (`git worktree remove --force
+--force`, which also takes the lock an interrupted add leaves; when git cannot
 remove the folder, kit removes it and has git drop the entry; it also drops the entries of its
 earlier temporary worktrees whose folders are gone and whose kit no longer runs, and other
 worktrees' entries stay), also after an error, Ctrl-C, SIGTERM or SIGHUP. The bootstrap
@@ -222,10 +229,17 @@ SIGINT. A kit that dies otherwise, as by SIGKILL, closes a pipe the group's lead
 the leader then kills the group with SIGKILL. A signal between two commands starts no further
 one. The server's log and start lock in kit's state directory go with the worktree. When the
 server fails to start there, kit stops what it left running first; when that stop fails, they
-stay with it and kit says so. This worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
-directory. `--compare` without `--pages` and `--serve`, with `--sheet`, `--look` or `--slice`,
-whose images would be compared as pages, outside git or with a REF that is not a commit exits
-with 2.
+stay with it and kit says so. This worktree's files and checkout stay as they were. A run
+killed with SIGKILL leaves its worktree, `worktrees/HASH-PID` in kit's state directory, and the
+server there. Each run holds a lock on `worktrees/HASH-PID.lock` while its worktree lives, and
+the next `--compare` run, before it adds its own, sweeps each folder whose pid does not run and
+whose lock it takes at once (so a run in another PID namespace keeps its own): it stops the
+servers that run there, removes their logs and locks, and removes the worktree from the
+repository its `.git` file names, or the folder when git cannot; a folder without a `.git` file
+goes, with this repository's entry for it. `--compare` without `--pages` and `--serve`, with
+`--sheet`, `--look` or `--slice`, whose images would be compared as pages, outside git, with a
+REF that is not a commit or with kit's state directory inside the worktree exits with 2, as
+other usage errors do, before kit makes the output folders or starts a server.
 
 ```
 $ kit shot --pages --serve --compare main~4
@@ -2234,7 +2248,16 @@ the agent to run the build again.
   `--out` that is a directory or a symbolic link, or that is the program's file or a file an
   argument names (`-- sh build.sh`), exits 2 before kit creates or empties it. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a
-  line naming the file, each line cut to 200 characters, then a summary line:
+  line naming the file, each line cut to 200 characters, then a summary line. When the
+  program failed (an exit other than 0, a signal or the timeout), kit prints under the line
+  that names the file the cut lines that report an error, with their line numbers in the file
+  (`  1234: error[E0425]: ...`), at most a quarter of `--lines` and at least 10, then
+  `[N more error lines in FILE]` for the rest. kit strips terminal colour codes from them
+  before it matches and prints them. The patterns cover cargo and rustc (`error:`,
+  `error[E…]:`, the `--> file:line` right after one, `panicked at`), Python (`Traceback`,
+  `…Error:`, pytest's `E   ` and `FAILED`), Jest and Playwright (indented `Error:`), go
+  (`--- FAIL:`, `file.go:line:col:`), tsc (`error TS…:`), eslint, gcc and clang
+  (`: error:`), and the `FAIL` and `ERROR` lines of test runners:
 
 ```
 $ kit run --lines 10 -- cargo clippy --all-targets -- -D warnings
@@ -2269,7 +2292,8 @@ cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-2
   interpreter that is missing, exits 3; one that cannot start for another reason, such as a
   file without execute permission, exits 1. `--json` prints `program`, `args`, `cwd`, `exit`,
   `signal` (the one that killed the program), `timed_out`, `seconds`, `output`, `lines`,
-  `bytes` and the `shown` lines.
+  `bytes`, the `shown` lines (without the error lines) and the cut middle's `errors` (`line`,
+  `text`).
 
 ## kit test — test selection
 
@@ -2407,8 +2431,12 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   between stages or while a stage waits for its slots ends the run too, and no further stage
   starts. A timeout too large for the clock exits with 2 before anything starts, as it does in
   `kit shot` and `kit probe`.
+- Under a failed stage's line kit prints the first 10 lines of its log that report an error,
+  found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. A
+  stage that timed out prints them too; a log kit cannot read prints none.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
-  `seconds`, `log` and `note`.
+  `seconds`, `log`, `note` and, for a failed stage with error lines, `errors` (`line`,
+  `text`).
 - In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
   by the repository's common git directory, so every worktree on the machine writes to one
   file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
