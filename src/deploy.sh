@@ -39,7 +39,7 @@ switch() {
 }
 
 # Runs `after` ($2) in the live release, in a subshell of its own, and in a process group of its
-# own made with `setsid`, or else perl's setpgrp; `start` refuses a host with neither, since
+# own made with `setsid`, or else perl's setpgrp; `lock` refuses a host with neither, since
 # signals to its `sh -c` alone would leave its children running beside the release switched
 # back to. Once it runs past $1 seconds, the group gets SIGTERM, and SIGKILL 3 seconds later,
 # and `after` exits 124. What `after` leaves running when it ends in time, such as a server it
@@ -72,35 +72,52 @@ after() (
     wait "$pid"
 )
 
-# Whether process $1 still unpacks into $2, NAME.partial: its working directory is releases/ or
-# $2. Only /proc shows that, so without it, as on macOS, no process counts, and a pid the system
-# gave out again is never taken for the unpack.
-unpacking() {
-    [ "/proc/$1/cwd" -ef "${2%/*}" ] || [ "/proc/$1/cwd" -ef "$2" ]
+# The parent and the start time of process $1, fields 4 and 22 of /proc/$1/stat, on one line;
+# nothing for a zombie, or without /proc, as on macOS.
+process() {
+    line=
+    read -r line 2>/dev/null <"/proc/$1/stat" || return 0
+    # The fields after the name in parentheses, the state first.
+    set -- ${line##*) }
+    if [ $# -ge 20 ] && [ "$1" != Z ]; then say "$2 ${20}"; fi
 }
 
-# The shell and the tar that `unpack` recorded in $1.pid, which still unpack into $1, with every
-# process below them, such as the tar and gzip that GNU tar starts: one line, from /proc.
+# The start time of process $1, or nothing.
+started() {
+    set -- $(process "$1")
+    say "${2-}"
+}
+
+# The processes of an unpack on one line: those that `unpack` recorded in the file $1,
+# NAME.partial.pid, as PID:START, the shell and tar, that still run with that start time, so a
+# pid the system gave out again never counts, and every process below them that started no
+# earlier, such as the tar and gzip that GNU tar starts.
 unpackers() {
-    partial=$1
     found=
-    for pid in $(cat "$partial.pid" 2>/dev/null); do
-        case $pid in '' | *[!0-9]*) continue ;; esac
-        if unpacking "$pid" "$partial"; then found="$found $pid"; fi
+    since=
+    for entry in $(cat "$1" 2>/dev/null); do
+        pid=${entry%%:*}
+        start=${entry#*:}
+        case $pid:$start in *[!0-9:]* | :* | *:) continue ;; esac
+        set -- $(process "$pid")
+        if [ "${2-}" = "$start" ]; then
+            found="$found $pid"
+            if [ -z "$since" ] || [ "$start" -lt "$since" ]; then since=$start; fi
+        fi
     done
     seen=
     while [ "$found" != "$seen" ]; do
         seen=$found
         for stat in /proc/[0-9]*/stat; do
-            line=
-            read -r line 2>/dev/null <"$stat" || continue
             pid=${stat#/proc/}
             pid=${pid%/stat}
-            # The parent's pid is the second field after the name in parentheses.
+            case " $found " in *" $pid "*) continue ;; esac
+            # As `process` does, without a fork for each process.
+            line=
+            read -r line 2>/dev/null <"$stat" || continue
             set -- ${line##*) }
-            parent=${2-}
-            case $parent in '' | *[!0-9]*) continue ;; esac
-            case " $found " in *" $pid "*) ;; *" $parent "*) found="$found $pid" ;; esac
+            if [ $# -lt 20 ] || [ "$1" = Z ] || [ "${20}" -lt "$since" ]; then continue; fi
+            case " $found " in *" $2 "*) found="$found $pid" ;; esac
         done
     done
     say $found
@@ -112,7 +129,7 @@ unpackers() {
 stop_unpack() {
     if [ ! -f "$1.pid" ]; then return 0; fi
     for _ in 1 2 3 4 5 6; do
-        tree=$(unpackers "$1")
+        tree=$(unpackers "$1.pid")
         if [ -z "$tree" ]; then break; fi
         kill -KILL $tree 2>/dev/null || :
         sleep 0.2 2>/dev/null || sleep 1
@@ -355,13 +372,14 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
     fi
     rm -rf -- "$name.partial"
     mkdir -- "$name.partial"
-    # tar runs in the background, so its pid and this shell's go to NAME.partial.pid, for
-    # `stop_unpack`. A background job reads /dev/null unless it gets stdin anew.
+    # tar runs in the background, so its pid and this shell's, each with its start time, go to
+    # NAME.partial.pid, for `stop_unpack`. A background job reads /dev/null unless it gets
+    # stdin anew.
     exec 3<&0
     tar -xzf - -C "$name.partial" <&3 &
     unpacking=$!
     exec 3<&-
-    say "$$ $unpacking" >"$name.partial.pid"
+    say "$$:$(started $$) $unpacking:$(started "$unpacking")" >"$name.partial.pid"
     if ! wait "$unpacking"; then
         rm -rf -- "$name.partial" "$name.partial.pid"
         exit 1
@@ -501,6 +519,7 @@ lock) # OWNER [after]: takes BASE/deploy.lock, so one deploy or rollback at a ti
     if [ "${2-}" = after ] && ! command -v setsid >/dev/null 2>&1 &&
         ! command -v perl >/dev/null 2>&1; then
         say "live $(live)"
+        say "refuse no-setsid"
         say "kit: after needs setsid or perl on the host to stop it past --timeout" >&2
         exit 3
     fi
@@ -526,8 +545,18 @@ lock) # OWNER [after]: takes BASE/deploy.lock, so one deploy or rollback at a ti
     say "live $(live)"
     # A leftover that cannot go, such as files the app wrote as another user, must not stop
     # every deploy and rollback: `list` skips it.
-    for dir in "$base"/releases/*.partial; do
-        if [ -e "$dir" ]; then stop_unpack "$dir"; fi
+    # An unpack that ssh left running goes first; a release it renamed in meanwhile was never
+    # live, as its upload failed, so it goes too, but for the live one and the one before it.
+    current=$(live)
+    before=$(cat "$base/releases/$current.previous" 2>/dev/null) || before=
+    for file in "$base"/releases/*.partial.pid; do
+        if [ ! -e "$file" ]; then continue; fi
+        stop_unpack "${file%.pid}"
+        name=${file%.partial.pid}
+        name=${name##*/}
+        if [ -d "$base/releases/$name" ] && [ "$name" != "$current" ] && [ "$name" != "$before" ]; then
+            remove "$name" || say "kit: $base/releases/$name stays; remove it on the host" >&2
+        fi
     done
     rm -rf -- "$base"/releases/*.partial || say "kit: a releases/*.partial stays; remove it on the host" >&2
     ;;

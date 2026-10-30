@@ -117,9 +117,11 @@ struct Remote<'a> {
     signal: &'a dyn Fn() -> (i32, u32),
     /// How long the host waits for kit's verdict past `--timeout`.
     margin: Duration,
-    /// The bound of each call to the host, `--timeout`: of the upload, while no byte goes out
-    /// and once the last went out; of a poll of the state, past its wait on the host.
+    /// The bound of each call to the host, `call_bound` of `--timeout`; of a poll of the state,
+    /// past its wait on the host.
     limit: Duration,
+    /// The bound of the upload while no byte goes out, and once the last went out: `limit`.
+    upload: Duration,
 }
 
 /// The signal that interrupted a deploy or rollback; JSON and messages show its name.
@@ -298,6 +300,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 signal: &caught,
                 margin: MARGIN,
                 limit,
+                upload: limit,
             };
             let deployed = deploy(&remote, &project.root, uncommitted, timeout, &say);
             let outcome = deployed.map_err(|error| stopped_by(error, &log))?;
@@ -325,6 +328,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 signal: &caught,
                 margin: MARGIN,
                 limit,
+                upload: limit,
             };
             let rolled = rollback(&remote, release.as_deref(), timeout, &say);
             let outcome = rolled.map_err(|error| stopped_by(error, &log))?;
@@ -377,6 +381,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 signal: &caught,
                 margin: MARGIN,
                 limit,
+                upload: limit,
             };
             remote.unlock(None)?;
             if ctx.json {
@@ -393,6 +398,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 signal: &caught,
                 margin: MARGIN,
                 limit,
+                upload: limit,
             };
             let (live, _, releases) = remote.list()?;
             if ctx.json {
@@ -796,7 +802,7 @@ fn ship(
     let input = archive.stdout.take().context("git archive without stdout")?;
     let mut args = vec![release.as_str()];
     args.extend(target.shared.iter().map(String::as_str));
-    let called = remote.call("unpack", &args, Some(input), 1, Some(remote.limit));
+    let called = remote.call("unpack", &args, Some(input), 1, Some(remote.upload));
     // git archive ends with the upload, also one that failed.
     if remote.interrupt().is_some() || called.is_err() {
         let _ = archive.kill();
@@ -984,7 +990,7 @@ fn transaction(
     let mut written = None;
     // The verdict kit could not write, and why.
     let mut unwritten = None;
-    // `after` runs on the host under `timeout`: a host that cannot bound it refuses the start.
+    // `after` runs on the host under `timeout`: a host that cannot bound it refuses the lock.
     let ready_by = later(ready_wait(timeout, remote.limit));
     let ready = |run: &Run| run.finished() || run.value("ready").is_some();
     let polled = remote.poll(id, &mut run, ready_by, 1, &ready, &show);
@@ -1390,16 +1396,16 @@ impl Remote<'_> {
     /// Takes the host's lock for `owner`, so no other deploy or rollback changes the host
     /// meanwhile. Returns the release the host answered is live, also when it refused the
     /// lock, or None without an answer, and whether kit took the lock.
-    /// A host that cannot bound `after` refuses with 3 before it takes the lock: a missing
-    /// program, which exits 3 without the outcome.
+    /// A host that cannot bound `after` answers `refuse no-setsid` before it takes the lock: a
+    /// missing program, which exits 3 without the outcome.
     fn lock(&self, owner: &str) -> (Option<String>, Result<()>) {
         let mut args = vec![owner];
         if !self.target.after.is_empty() {
             args.push("after");
         }
         match self.call("lock", &args, None, 2, Some(self.limit)) {
-            Ok((Some(3), _, stdout)) => {
-                let refused = self.check("lock", Some(3));
+            Ok((code, _, stdout)) if stdout.lines().any(|line| line == "refuse no-setsid") => {
+                let refused = self.check("lock", code);
                 (answer(&stdout, "live "), refused.map_err(|error| missing(format!("{error:#}"))))
             }
             Ok((code, _, stdout)) => (answer(&stdout, "live "), self.settle_lock(owner, code)),
@@ -1810,9 +1816,9 @@ mod tests {
         dir: PathBuf,
         ssh: PathBuf,
         log: PathBuf,
-        /// The bound of each call to the host instead of the one kit takes for the tests'
-        /// `--timeout` of 1 second.
-        limit: Option<Duration>,
+        /// The bound of the upload instead of the one kit takes for the tests' `--timeout` of 1
+        /// second.
+        upload: Option<Duration>,
     }
 
     /// Drops the options and the host and runs the command as the login shell would. Like
@@ -1875,7 +1881,7 @@ exit "$code"
             fs::write(&ssh, script).unwrap();
             fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
             let log = dir.join("log");
-            let bench = Bench { dir, ssh, log, limit: None };
+            let bench = Bench { dir, ssh, log, upload: None };
             bench.git(&["init", "-q"]);
             bench
         }
@@ -1888,8 +1894,9 @@ exit "$code"
             signal: &'a dyn Fn() -> (i32, u32),
         ) -> Remote<'a> {
             let margin = Duration::from_secs(3);
-            let limit = self.limit.unwrap_or_else(|| call_bound(Duration::from_secs(1)));
-            Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin, limit }
+            let limit = call_bound(Duration::from_secs(1));
+            let upload = self.upload.unwrap_or(limit);
+            Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin, limit, upload }
         }
 
         fn git(&self, args: &[&str]) {
@@ -2338,7 +2345,7 @@ exit "$code"
         };
         // The host reads the upload late: kit stops it the bound after the last byte went out,
         // then stops the host's unpack, which would rename the release in once the data came.
-        bench.limit = Some(Duration::from_secs(1));
+        bench.upload = Some(Duration::from_secs(1));
         fs::write(bench.dir.join("stall-unpack"), "").unwrap();
         let start = Instant::now();
         let stalled = bench.deploy(&target, "2");
@@ -2350,7 +2357,7 @@ exit "$code"
         assert_eq!(stalled.live.as_deref(), Some(first.name().as_str()));
         unchanged(&bench);
         // Where /proc shows it, no process of the host's unpack is left in releases/.
-        let releases = bench.dir.join("host/releases");
+        let releases = fs::canonicalize(bench.dir.join("host/releases")).unwrap();
         let procs = fs::read_dir("/proc").into_iter().flatten().map_while(Result::ok);
         let left: Vec<_> = procs
             .filter(|entry| {
@@ -2363,9 +2370,26 @@ exit "$code"
             })
             .collect();
         assert!(left.is_empty(), "{left:?}");
+        // A recorded pid with another start time is another process, such as a shell in
+        // releases/ that got the pid again: it stays, and the record goes.
+        if Path::new("/proc/self/stat").exists() {
+            let mut other = Process::new("sleep").arg("30").current_dir(&releases).spawn().unwrap();
+            let stat = fs::read_to_string(format!("/proc/{}/stat", other.id())).unwrap();
+            let fields = stat.rsplit_once(") ").unwrap().1;
+            let start: u64 = fields.split(' ').nth(19).unwrap().parse().unwrap();
+            let name = "20261030T000000Z-0000000";
+            let record = releases.join(format!("{name}.partial.pid"));
+            fs::create_dir(releases.join(format!("{name}.partial"))).unwrap();
+            fs::write(&record, format!("{}:{}\n", other.id(), start + 1)).unwrap();
+            bench.remote(&target, &calm).remove(&[name]).unwrap();
+            assert!(other.try_wait().unwrap().is_none());
+            assert!(!record.exists() && !releases.join(format!("{name}.partial")).exists());
+            other.kill().unwrap();
+            other.wait().unwrap();
+        }
         // A host with neither setsid nor perl cannot stop `after` past --timeout: the lock call
         // refuses a deploy and a rollback before the build, a missing program.
-        bench.limit = None;
+        bench.upload = None;
         let bare = bench.dir.join("bare");
         fs::create_dir(&bare).unwrap();
         for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap()) {
