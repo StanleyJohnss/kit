@@ -1947,22 +1947,25 @@ worktree, where its task commands run, on a line `project: FOLDER`, and as `proj
 
 In a repository without an origin (`git remote get-url origin` fails) the task commands work
 locally, at the top and in a sub-project alike. The base is the local branch `[task] base`
-names, else `main`, else `master`, whatever the main checkout has checked out; when that
-branch does not exist, start, sync, candidate and land exit 2 asking for `[task] base`. start
-branches from it without a fetch, takes `[task]` from the checkout, and records the commit it
-started from in git's config as `branch.BRANCH.kitStart` (with an origin too). sync merges the
-base (git's message `Merge branch 'main' into feat/x`); `sync --check` and candidate default
-`--onto` to it. land needs no Gitea and no PR: the task merged when its branch's tip, or
-without a branch its worktree's HEAD, is in the base and differs from `kitStart`. A task with
-no commits of its own exits 1 with `t1 has no commits of its own; use --drop to remove it`;
-without `kitStart` (a branch kit did not start), that is a tip on the base's first-parent line,
-where a merged branch's tip does not lie. An unmerged task deletes nothing and exits 1. land
-prints `skipped origin/BRANCH: no origin`, removes the worktree when its HEAD is in the base
-and deletes the local branch, by the rules below; with neither a branch nor a worktree it
-still removes `runtime/NAME/` and the candidate, and prints what it skipped. `--drop` needs no
-base: it skips the PR and the remote branch with `no origin`, and keeps a detached worktree
-only when its HEAD is outside the local branch. An `origin/X` for `--from` or `--onto` exits 2.
-`kit pr` and `kit issue` still exit 2 without an origin.
+names, else `main`, else `master`, whatever the main checkout has checked out. A `[task] base`
+that does not exist exits 2; when none of them exists, the commands that need the base (start
+without `--from`, sync, `sync --check` and candidate without `--onto`, land) exit 2 asking for
+`[task] base`. start branches from it without a fetch, takes `[task]` from the checkout, and
+records the commit it started from in git's config as `branch.BRANCH.kitStart` (with an origin
+too; a failure to record it removes the new worktree and branch). sync merges the base (git's
+message `Merge branch 'main' into feat/x`) and moves `kitStart` along when the branch had no
+commits of its own; `sync --check` and candidate default `--onto` to it. land needs no Gitea
+and no PR: the task merged when its branch's tip, or without a branch its worktree's HEAD, is
+in the base and differs from `kitStart` (a branch kit did not start has none). A task with no
+commits of its own exits 1 with `t1 has no commits of its own; use --drop to remove it`, an
+unmerged one deletes nothing and exits 1. land prints `skipped origin/BRANCH: no origin`,
+removes the worktree when its HEAD is in the base and deletes the local branch, by the rules
+below; with neither a branch nor a worktree it still removes `runtime/NAME/` and the
+candidate and prints what it skipped, and without `runtime/NAME/` either it exits 1 with
+`BRANCH has no branch or worktree to land`. `--drop` skips the PR and the remote branch with
+`no origin`, and keeps a detached worktree only when its HEAD is outside the local branch;
+when no base exists it drops only a branch kit started. An `origin/X` for `--from` or `--onto`
+exits 2. `kit pr` and `kit issue` still exit 2 without an origin.
 
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
