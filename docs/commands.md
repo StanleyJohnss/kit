@@ -50,9 +50,12 @@ come from the transcript study described there.
       overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium;
     - `locale`, the page's locale instead of the browser's, a BCP 47 tag such as `de-DE` or
       `ar`, as Playwright's `locale` sets it: `navigator.language` and `navigator.languages`,
-      `Intl` and the `Accept-Language` header of the page's requests follow it, with the
-      browser's own user agent. `--locale TAG` overrides it, `--locale=false` turns it off.
-      Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium.
+      `Intl` and the `Accept-Language` header of the page's requests follow it, while the
+      user agent and its client hints stay the browser's own. It covers the page and the
+      frames in its process; cross-site iframes, workers and popups keep the machine's
+      locale. `kit site check` sends the same `Accept-Language` from its HTTP client
+      (robots.txt, sitemaps, `--live`). `--locale TAG` overrides it, `--locale=false` turns it
+      off. Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
@@ -62,8 +65,9 @@ come from the transcript study described there.
     1970-01-02 on. A `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
     `/var/db/timezone/zoneinfo`) exits 2 only in the commands that use it, and so does a zone
     Chromium itself refuses, once the first page opens; `kit site check` stops there too. A
-    `locale` that is not shaped as a language tag (2 or 3 letters, then subtags of 2 to 8
-    letters or digits after `-`) or that Chromium refuses exits 2 the same way:
+    `locale` that is not shaped as a language tag (2 to 8 letters, then subtags of 1 to 8
+    letters or digits after `-`, so `th-TH-u-nu-thai` passes) or that Chromium refuses exits 2
+    the same way:
 
     ```toml
     [page]

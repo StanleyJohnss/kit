@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use reqwest::header::{ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -96,8 +97,6 @@ pub struct Args {
     reduced_motion: Option<bool>,
     #[command(flatten)]
     time: page::clock::Time,
-    #[command(flatten)]
-    locale: page::LocaleFlag,
     /// Viewport widths, comma-separated, a phone under 600 [default: [site] widths, else
     /// 1440,390,360].
     #[arg(long, value_delimiter = ',')]
@@ -165,6 +164,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let config = ctx.project.as_ref().map(|project| &project.config);
     let listed = config.map_or(&[][..], |config| &config.page.pages);
     // Everything is checked before a server starts or a page loads.
+    let locale = page::locale(ctx.project.as_ref(), &args.time)?;
     let sites: Vec<&Url> = target.iter().chain(&live).collect();
     let paths = page_paths(&args.page, &sites)?;
     let target_pages = target.as_ref().map(|base| pages_on(base, &paths, listed)).transpose()?;
@@ -214,7 +214,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
             bail!("interrupted");
         }
         let indexable = config.and_then(|config| config.site.indexable).unwrap_or(true);
-        let reports = live::check(&live, &listed, indexable, timeout)?;
+        let reports = live::check(&live, &listed, indexable, timeout, locale.as_ref())?;
         groups.push((live, reports));
     }
     print(ctx.json, &groups)?;
@@ -302,8 +302,7 @@ impl Browsing {
         let dashes = config.and_then(|config| config.site.dashes).unwrap_or(true);
         let options = serde_json::json!({ "forbidden": forbidden, "dashes": dashes });
         let script = format!("({CHECKS})({options}, {})", probe::SRONLY);
-        let setup =
-            page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time, &args.locale)?;
+        let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
         let chromium = tools::chromium().map_err(missing)?;
         Ok(Browsing { widths, chromium, setup, script, timeout })
     }
@@ -312,7 +311,7 @@ impl Browsing {
 /// Every page of the site at `base` in the browser, at each width.
 fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>) -> Result<Vec<Report>> {
     let Browsing { widths, chromium, setup, script, timeout } = browsing;
-    let urls = pages(base, listed, timeout)?;
+    let urls = pages(base, listed, timeout, setup.locale.as_ref())?;
     let slot = slot::browser(timeout)?;
     let reports = page::run(&chromium.path, timeout, async |browser| {
         let mut reports = Vec::new();
@@ -444,11 +443,16 @@ fn once(list: &mut Vec<String>, item: String) {
 
 /// The pages to check: `[page] pages`, else the sitemap's pages moved onto `base`, else `base`
 /// alone.
-fn pages(base: &Url, listed: Vec<Url>, timeout: Duration) -> Result<Vec<Url>> {
+fn pages(
+    base: &Url,
+    listed: Vec<Url>,
+    timeout: Duration,
+    locale: Option<&page::Locale>,
+) -> Result<Vec<Url>> {
     if !listed.is_empty() {
         return Ok(listed);
     }
-    let client = http(timeout).build()?;
+    let client = http(timeout, locale)?.build()?;
     let fetch = |url: &Url| -> Result<Option<String>> {
         // reqwest's errors name the URL with its password.
         let response = client.get(url.clone()).send().map_err(reqwest::Error::without_url);
@@ -523,11 +527,21 @@ fn joined(base: &Url, listed: &[String]) -> Result<Vec<Url>> {
 /// An HTTP client with ring, a smaller build than reqwest's default provider, aws-lc. reqwest
 /// takes the proxy from the proxy variables and leaves out the hosts in NO_PROXY. It names
 /// itself as crawlers do: sites such as wikipedia.org answer 403 to a request without a
-/// User-Agent.
-fn http(timeout: Duration) -> reqwest::blocking::ClientBuilder {
+/// User-Agent. With a locale it sends the Accept-Language the browser's pages send.
+fn http(
+    timeout: Duration,
+    locale: Option<&page::Locale>,
+) -> Result<reqwest::blocking::ClientBuilder> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let agent = concat!("Mozilla/5.0 (compatible; kit/", env!("CARGO_PKG_VERSION"), ")");
-    reqwest::blocking::Client::builder().timeout(timeout).user_agent(agent)
+    let mut headers = HeaderMap::new();
+    if let Some(locale) = locale {
+        headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_str(&locale.tag)?);
+    }
+    Ok(reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .user_agent(agent)
+        .default_headers(headers))
 }
 
 /// The `<loc>` values of a sitemap.

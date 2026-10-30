@@ -53,8 +53,9 @@ pub fn check(
     listed: &[Url],
     indexable: bool,
     timeout: Duration,
+    locale: Option<&crate::page::Locale>,
 ) -> Result<Vec<Report>> {
-    let builder = super::http(timeout).redirect(Policy::none());
+    let builder = super::http(timeout, locale)?.redirect(Policy::none());
     // The platform's verifier, as reqwest's own: a certificate that is expired or for another
     // host fails the request.
     let provider = Arc::new(rustls::crypto::ring::default_provider());

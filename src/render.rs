@@ -589,8 +589,7 @@ fn capture_html(
     let selector = args.selector.as_deref().or(preset.selector);
     let file = absolute(&std::env::current_dir()?.join(&args.template));
     let timeout = Duration::from_secs(args.timeout);
-    let (time, locale) = (page::clock::Time::default(), page::LocaleFlag::default());
-    let setup = page::setup(ctx.project.as_ref(), None, &time, &locale)?;
+    let setup = page::setup(ctx.project.as_ref(), None, &page::clock::Time::default())?;
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
     let drawn = browser::run(&chromium.path, timeout, &[], async |browser| {
