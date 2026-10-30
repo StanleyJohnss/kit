@@ -8,15 +8,16 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::Shutdown;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
 
 use crate::output::{size, usage};
 
@@ -28,6 +29,10 @@ const MAX_CONNECTIONS: usize = 64;
 
 /// The largest request line plus headers.
 const MAX_HEAD: u64 = 16 * 1024;
+
+/// What a redirect's path encodes: everything but `/` and the unreserved characters.
+const LOCATION: &AsciiSet =
+    &NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -46,49 +51,86 @@ pub fn run(args: Args) -> Result<()> {
     let port = args.port;
     let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .with_context(|| format!("listening on 127.0.0.1:{port}"))?;
-    // A machine without IPv6 still serves on 127.0.0.1.
-    let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).ok();
+    // A machine without IPv6 still serves on 127.0.0.1; any other failure, such as another
+    // server on [::1]:P, would send half of the clients elsewhere.
+    let v6 = match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+        Ok(listener) => Some(listener),
+        Err(error) if no_ipv6(&error) => None,
+        Err(error) => return Err(error).context(format!("listening on [::1]:{port}")),
+    };
     log(&format!("serving {} at http://localhost:{port}/", root.display()));
     let root = Arc::new(root);
-    let active = Arc::new(AtomicUsize::new(0));
+    let slots = Arc::new(Slots::default());
     if let Some(v6) = v6 {
-        let (root, active) = (root.clone(), active.clone());
-        thread::spawn(move || accept(&v6, &root, &active));
+        let (root, slots) = (root.clone(), slots.clone());
+        thread::spawn(move || accept(&v6, &root, &slots));
     }
-    accept(&v4, &root, &active);
+    accept(&v4, &root, &slots);
     Ok(())
 }
 
-fn accept(listener: &TcpListener, root: &Arc<PathBuf>, active: &Arc<AtomicUsize>) {
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            // Out of file descriptors, say: let connections end before the next try.
-            thread::sleep(Duration::from_millis(10));
-            continue;
+fn no_ipv6(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
+        || matches!(error.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT))
+}
+
+/// Accepts a connection only while fewer than MAX_CONNECTIONS are served, so the others wait
+/// in the kernel's backlog instead of being dropped.
+fn accept(listener: &TcpListener, root: &Arc<PathBuf>, slots: &Arc<Slots>) {
+    loop {
+        let slot = Slots::take(slots);
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                // Out of file descriptors, say: let connections end before the next try.
+                drop(slot);
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
         };
-        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            active.fetch_sub(1, Ordering::SeqCst);
-            continue;
-        }
-        // A thread that fails to start drops the guard with its closure.
-        let done = Done(active.clone());
+        let spare = stream.try_clone().ok();
         let root = root.clone();
         let spawned = thread::Builder::new().spawn(move || {
-            let _done = done;
+            let _slot = slot;
             connection(stream, &root);
         });
         if let Err(error) = spawned {
             log(&format!("kit: starting a connection thread: {error}"));
+            if let Some(mut stream) = spare {
+                let busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\
+                            Connection: close\r\n\r\n";
+                let _ = stream.write_all(busy.as_bytes());
+            }
         }
     }
 }
 
-/// Counts a connection's thread out when it ends, even by a panic.
-struct Done(Arc<AtomicUsize>);
+/// The connections being served, shared by both listeners.
+#[derive(Default)]
+struct Slots {
+    count: Mutex<usize>,
+    freed: Condvar,
+}
 
-impl Drop for Done {
+impl Slots {
+    fn take(slots: &Arc<Slots>) -> Slot {
+        let mut count = slots.count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *count >= MAX_CONNECTIONS {
+            count = slots.freed.wait(count).unwrap_or_else(PoisonError::into_inner);
+        }
+        *count += 1;
+        Slot(slots.clone())
+    }
+}
+
+/// One connection's place, given back when its thread ends, even by a panic.
+struct Slot(Arc<Slots>);
+
+impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut count = self.0.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *count -= 1;
+        self.0.freed.notify_one();
     }
 }
 
@@ -102,8 +144,10 @@ struct Request {
     method: String,
     target: String,
     range: Option<String>,
-    /// Whether the client asked to close, or sent a body this server does not read.
+    /// Whether the client asked to close or speaks HTTP/1.0.
     close: bool,
+    /// Whether it sent a body, which this server does not read.
+    body: bool,
 }
 
 fn connection(stream: TcpStream, root: &Path) {
@@ -119,18 +163,39 @@ fn connection(stream: TcpStream, root: &Path) {
             Err(status) => {
                 let mut response = Response::plain(status);
                 response.close = true;
-                let _ = send(&mut writer, response, "-", "-", false);
+                if send(&mut writer, response, "-", "-", false).is_ok() {
+                    linger(&writer, &mut reader);
+                }
                 return;
             }
         };
         let mut response = respond(root, &request);
-        response.close |= request.close;
+        response.close |= request.close || request.body;
         let close = response.close;
         let head_only = request.method == "HEAD";
-        if send(&mut writer, response, &request.method, &request.target, head_only).is_err()
-            || close
-        {
+        if send(&mut writer, response, &request.method, &request.target, head_only).is_err() {
             return;
+        }
+        if request.body {
+            linger(&writer, &mut reader);
+        }
+        if close {
+            return;
+        }
+    }
+}
+
+/// Ends the sending side and reads what the client still sends for up to 2 seconds before
+/// the socket closes: closing with unread input makes the kernel send a reset, which can
+/// destroy the response before the client reads it.
+fn linger(writer: &TcpStream, reader: &mut BufReader<TcpStream>) {
+    let _ = writer.shutdown(Shutdown::Write);
+    let _ = writer.set_read_timeout(Some(Duration::from_millis(500)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buffer = [0; 8192];
+    while Instant::now() < deadline {
+        if !matches!(reader.read(&mut buffer), Ok(1..)) {
+            break;
         }
     }
 }
@@ -184,15 +249,20 @@ fn head(reader: &mut BufReader<TcpStream>) -> Result<Option<Request>, u16> {
             "HTTP/1.0" => true,
             _ => return Err(400),
         },
+        body: false,
     };
     for line in &lines[1..] {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         let value = value.trim();
         match name.to_ascii_lowercase().as_str() {
-            "connection" if value.eq_ignore_ascii_case("close") => request.close = true,
+            "connection" => {
+                let close =
+                    value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close"));
+                request.close |= close;
+            }
             "range" => request.range = Some(value.to_owned()),
-            "transfer-encoding" => request.close = true,
-            "content-length" if value != "0" => request.close = true,
+            "transfer-encoding" => request.body = true,
+            "content-length" if value != "0" => request.body = true,
             _ => {}
         }
     }
@@ -255,7 +325,14 @@ fn respond(root: &Path, request: &Request) -> Response {
     let range = request.range.as_deref();
     match inside(root, &root.join(relative)) {
         Some(real) if real.is_dir() && !path.ends_with('/') => {
-            let mut location = format!("/{}/", path.trim_start_matches('/'));
+            // Encoded again from the decoded path, so neither a `\` nor a second `/` at the
+            // start can make the Location protocol-relative (`/\host`, `//host`).
+            let encoded = percent_encode(relative.as_os_str().as_bytes(), LOCATION);
+            let mut location = match encoded.to_string() {
+                // `/.` is the folder itself.
+                encoded if encoded.is_empty() || encoded == "." => "/".to_owned(),
+                encoded => format!("/{encoded}/"),
+            };
             if let Some(query) = query {
                 location = format!("{location}?{query}");
             }
@@ -291,13 +368,13 @@ fn file(path: &Path, status: u16, range: Option<&str>) -> Option<Response> {
     let file = File::open(path).ok()?;
     let total = file.metadata().ok()?.len();
     let mut headers = vec![("Content-Type", content_type(path).into())];
-    let (status, start, len) = match range.map(|range| byte_range(range, total)) {
-        None | Some(Ok(None)) => (status, 0, total),
-        Some(Ok(Some((start, end)))) => {
+    let (status, start, len) = match range.map_or(Range::Whole, |range| byte_range(range, total)) {
+        Range::Whole => (status, 0, total),
+        Range::Part(start, end) => {
             headers.push(("Content-Range", format!("bytes {start}-{end}/{total}")));
             (206, start, end - start + 1)
         }
-        Some(Err(())) => {
+        Range::Outside => {
             let mut response = Response::plain(416);
             response.headers.push(("Content-Range", format!("bytes */{total}")));
             return Some(response);
@@ -309,35 +386,47 @@ fn file(path: &Path, status: u16, range: Option<&str>) -> Option<Response> {
     Some(Response { status, headers, body: Body::File { file, start, len }, close: false })
 }
 
-/// The first and last byte of a single `bytes=` range; Ok(None) for several ranges, which get
-/// the whole file, and Err for a range that is malformed or outside the file.
-fn byte_range(range: &str, total: u64) -> Result<Option<(u64, u64)>, ()> {
-    let spec = range.strip_prefix("bytes=").ok_or(())?.trim();
-    if spec.contains(',') {
-        return Ok(None);
-    }
-    let (first, last) = spec.split_once('-').ok_or(())?;
-    let number = |text: &str| text.trim().parse::<u64>().map_err(|_| ());
-    let (start, end) = match (first.trim(), last.trim()) {
-        ("", "") => return Err(()),
-        ("", suffix) => {
-            let suffix = number(suffix)?;
-            if suffix == 0 {
-                return Err(());
-            }
-            (total.saturating_sub(suffix), total.checked_sub(1).ok_or(())?)
-        }
-        (first, "") => (number(first)?, total.checked_sub(1).ok_or(())?),
-        (first, last) => (number(first)?, number(last)?.min(total.saturating_sub(1))),
-    };
-    if start > end || start >= total {
-        return Err(());
-    }
-    Ok(Some((start, end)))
+/// What a Range header asks of a file.
+enum Range {
+    /// The whole file: another unit, bad syntax or several ranges, which RFC 9110 lets a
+    /// server ignore.
+    Whole,
+    /// The first and last byte.
+    Part(u64, u64),
+    /// A well-formed range that starts past the end: 416.
+    Outside,
 }
 
-/// The Content-Type by extension: appdock's scripts/serve.mjs table plus media, wasm, source
-/// maps, PDF and GIF.
+fn byte_range(range: &str, total: u64) -> Range {
+    let Some(spec) = range.strip_prefix("bytes=") else { return Range::Whole };
+    let Some((first, last)) = spec.trim().split_once('-') else { return Range::Whole };
+    let number = |text: &str| text.trim().parse::<u64>().ok();
+    match (first.trim(), last.trim()) {
+        ("", suffix) => match number(suffix) {
+            None => Range::Whole,
+            Some(0) => Range::Outside,
+            Some(_) if total == 0 => Range::Outside,
+            Some(suffix) => Range::Part(total.saturating_sub(suffix), total - 1),
+        },
+        (first, last) => {
+            let Some(start) = number(first) else { return Range::Whole };
+            let end = match last {
+                "" => u64::MAX,
+                last => match number(last) {
+                    Some(end) if end >= start => end,
+                    _ => return Range::Whole,
+                },
+            };
+            if start >= total {
+                return Range::Outside;
+            }
+            Range::Part(start, end.min(total - 1))
+        }
+    }
+}
+
+/// The Content-Type by extension: appdock's scripts/serve.mjs table plus media, fonts, CSV,
+/// wasm, source maps, PDF and GIF.
 fn content_type(path: &Path) -> &'static str {
     let extension = path.extension().and_then(OsStr::to_str).unwrap_or_default();
     match extension.to_ascii_lowercase().as_str() {
@@ -357,9 +446,16 @@ fn content_type(path: &Path) -> &'static str {
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "csv" => "text/csv; charset=utf-8",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
+        "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
         "wasm" => "application/wasm",
         "pdf" => "application/pdf",
         _ => "application/octet-stream",

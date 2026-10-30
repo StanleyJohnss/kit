@@ -1717,8 +1717,8 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   gets `--port {port} --strictPort`. It runs through pnpm, yarn or bun when their lock file is
   there, else `npm run dev --`. A folder with `index.html` gets
   `'<path of kit>' dev serve . --port {port}`, with the path of the running kit. A missing
-  package manager exits with 3. kit guesses only when it has to start the server, so a running one is found even
-  when the guess would fail now.
+  package manager exits with 3. kit guesses only when it has to start the server, so a
+  running one is found even when the guess would fail now.
 - The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` that the
   server inherits and holds as long as it runs, so two worktrees starting at once never pick
   the same one, even when the start that picked it is cut off. Each start removes the port
@@ -1761,22 +1761,26 @@ and the guess above, so start it through `kit dev start`, which picks the port, 
 it. Projects kept their own servers for this (appdock's `serve.mjs`, folio's `serve-out.mjs`,
 Sundial's `serve.py`, written because `http.server`'s listen backlog of 5 dropped connections).
 
-- It listens on 127.0.0.1:P and on [::1]:P where IPv6 works, with a backlog of 128, and
-  prints `serving DIR at http://localhost:P/` once, then one line per request
-  (`GET /a/ 200 3 KB`), which `kit dev start` sends to the log.
+- It listens on 127.0.0.1:P and on [::1]:P where the machine has IPv6, with a backlog of 128,
+  and prints `serving DIR at http://localhost:P/` once, then one line per request
+  (`GET /a/ 200 3 KB`), which `kit dev start` sends to the log. It does not read kit.toml.
 - HTTP/1.1 GET and HEAD with keep-alive; any other method gets 405. A connection silent for 30
-  seconds is closed, at most 64 are served at once (more are closed), and a request head over
-  16 KiB gets 431 and a malformed one 400.
+  seconds is closed. At most 64 connections are served at once; the next ones wait in the
+  listen backlog until one ends. A request head over 16 KiB gets 431 and a malformed one 400.
+  After an error or a request with a body, the server answers, stops sending and reads what
+  the client still sends for up to 2 seconds before it closes, so the client gets the answer.
 - Paths are percent-decoded; a NUL or a `..` segment gets 400. A path that resolves, through
   symlinks too, outside DIR gets 404. A directory without the trailing slash gets a 301 to
   `path/` with the query kept, and `path/` serves `path/index.html`. An unknown path gets
   `DIR/404.html` with status 404, or a plain `Not found`.
 - Every answer has `Cache-Control: no-store` and a Content-Length. Content-Type comes from the
-  extension (HTML, CSS, JS, JSON, source maps, SVG, PNG, JPEG, WebP, AVIF, GIF, icons, fonts,
-  MP4, WebM, MP3, WebAssembly, PDF; `application/octet-stream` otherwise). A single
-  `Range: bytes=A-B` gets 206 with that part, so videos seek; several ranges get the whole file
-  and a range outside the file or malformed gets 416.
-- A DIR that is not a folder exits with 2, a port that cannot be bound with 1.
+  extension (HTML, CSS, JS, JSON, CSV, source maps, SVG, PNG, JPEG, WebP, AVIF, GIF, icons,
+  fonts, MP4, WebM, MOV, MP3, M4A, Ogg, WAV, WebAssembly, PDF; `application/octet-stream`
+  otherwise). A single `Range: bytes=A-B` gets 206 with that part, so videos seek; a range
+  that starts past the end gets 416, and several ranges, another unit or bad syntax get the
+  whole file.
+- A DIR that is not a folder exits with 2, a port that cannot be bound on 127.0.0.1 or on
+  [::1] with 1.
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
 and 296 times with an `until grep` loop over a log. In two weeks of October 2026 they wrote 947

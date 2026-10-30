@@ -142,8 +142,9 @@ fn main() -> ExitCode {
 
 impl Ctx {
     fn new(cli: &Cli) -> anyhow::Result<Ctx> {
-        // The keeper needs no project, and a broken kit.toml around its directory must not stop it.
-        if matches!(cli.command, Command::BrowserKeeper(_)) {
+        // The keeper and the static server need no project, and a broken kit.toml around their
+        // directory must not stop them.
+        if matches!(cli.command, Command::BrowserKeeper(_) | Command::Dev(dev::Command::Serve(_))) {
             return Ok(Ctx { json: cli.json, project: None });
         }
         let cwd = std::env::current_dir().context("reading the current directory")?;
