@@ -175,6 +175,17 @@ lastline() {
     printf '%s' "$said"
 }
 
+# The port of the http(s) URL $1, else its scheme's.
+port_of() {
+    authority=${1#*://}
+    authority=${authority%%[/?#]*}
+    authority=${authority##*@}
+    case $authority in
+    *\]:* | [!\[]*:*) say "${authority##*:}" ;;
+    *) case $1 in https:*) say 443 ;; *) say 80 ;; esac ;;
+    esac
+}
+
 # Waits up to $1 seconds or until the file $2 exists; fractions of a second where `sleep`
 # takes them.
 await() {
@@ -531,18 +542,94 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     printf '%s\n' "$2" >"$runs/$1.verdict.next"
     mv -f -- "$runs/$1.verdict.next" "$runs/$1.verdict"
     ;;
-lock) # OWNER [after]: takes BASE/deploy.lock, so one deploy or rollback at a time changes the
-    # host, and removes the .partial directories that an interrupted upload or removal left.
-    # Answers `live NAME`, under the lock when it takes it, and also when it refuses it, when
-    # whoever holds the lock may still change it. With `after`, a host that cannot stop `after`
-    # past --timeout refuses with 3 before it takes the lock.
-    if [ "${2-}" = after ] && ! command -v setsid >/dev/null 2>&1 &&
-        ! command -v perl >/dev/null 2>&1; then
-        say "live $(live)"
-        say "refuse no-setsid"
-        say "kit: after needs setsid or perl on the host to stop it past --timeout" >&2
-        exit 3
+health) # SECONDS URL HOST::IP: IP [ca]: asks URL with curl, connecting to IP for HOST on any
+    # port (--connect-to), every 0.2 s until it answers with a 2xx status or SECONDS pass.
+    # Answers `health answered CODE`, or exits 1 with `health` and the last status or curl's
+    # error. An answer from another address than IP, through a proxy on the host or after a
+    # redirect to another host, fails at once. With `ca`, the PEM on stdin goes to a temporary
+    # file for curl's --cacert, removed when the check ends.
+    seconds=$1 url=$2 connect=$3 pin=$4 ca=
+    trap 'if [ -n "$ca" ]; then rm -f -- "$ca"; fi' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
+    if [ "${5-}" = ca ]; then
+        if ! ca=$(mktemp "${TMPDIR:-/tmp}/kit-health-ca.XXXXXX") || ! cat >"$ca"; then
+            say "health writing the CA file in ${TMPDIR:-/tmp} failed"
+            exit 1
+        fi
     fi
+    set -- -sS -L --max-redirs 10 -o /dev/null --connect-to "$connect"
+    set -- "$@" -w '%{http_code} %{remote_ip} %{remote_port} %{url_effective}'
+    if [ -n "$ca" ]; then set -- "$@" --cacert "$ca"; fi
+    end=$(($(date +%s) + seconds))
+    while :; do
+        left=$((end - $(date +%s)))
+        if [ "$left" -lt 1 ]; then left=1; fi
+        # -w writes the status, the address and port reached and the last URL, after any error.
+        got=$(curl "$@" --max-time "$left" "$url" 2>&1) || :
+        last=$(printf '%s\n' "$got" | tail -n 1)
+        code=${last%% *} last=${last#* }
+        reached=${last%% *} last=${last#* }
+        port=${last%% *} final=${last#* }
+        # A proxy on the host, even on the pinned loopback IP, listens on a port of its own.
+        case $code in [1-9][0-9][0-9])
+            if [ "$reached" != "$pin" ] || [ "$port" != "$(port_of "$final")" ]; then
+                say "health curl reached $reached port $port, not the pinned IP (a proxy on the host, or a redirect to another host)"
+                exit 1
+            fi
+            ;;
+        esac
+        case $code in
+        2[0-9][0-9])
+            say "health answered $code"
+            exit 0
+            ;;
+        [1-9][0-9][0-9]) seen="status $code" ;;
+        *)
+            # curl's error line, `curl: (N) ...`; advice lines may follow it.
+            seen=$(printf '%s\n' "$got" | sed -n '/^curl: (/p' | lastline)
+            if [ -z "$seen" ]; then seen=$(printf '%s\n' "$got" | sed '$d' | lastline); fi
+            ;;
+        esac
+        if [ "$(date +%s)" -ge "$end" ]; then
+            say "health ${seen:-no answer}"
+            exit 1
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    ;;
+lock) # OWNER [after] [curl]: takes BASE/deploy.lock, so one deploy or rollback at a time
+    # changes the host, and removes the .partial directories that an interrupted upload or
+    # removal left. Answers `live NAME`, under the lock when it takes it, and also when it
+    # refuses it, when whoever holds the lock may still change it. With `after`, a host that
+    # cannot stop `after` past --timeout refuses with 3 before it takes the lock; with `curl`,
+    # so does a host without curl for the pinned health check.
+    for need in "${2-}" "${3-}"; do
+        case $need in
+        after)
+            if ! command -v setsid >/dev/null 2>&1 && ! command -v perl >/dev/null 2>&1; then
+                say "live $(live)"
+                say "refuse no-setsid"
+                say "kit: after needs setsid or perl on the host to stop it past --timeout" >&2
+                exit 3
+            fi
+            ;;
+        curl)
+            # --connect-to came with curl 7.49.
+            version=
+            if command -v curl >/dev/null 2>&1; then
+                version=$(curl --version 2>/dev/null | sed -n '1s/^curl \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+            fi
+            major=${version%%.*} minor=${version#*.}
+            if [ -z "$version" ] || [ "$major" -lt 7 ] ||
+                { [ "$major" -eq 7 ] && [ "$minor" -lt 49 ]; }; then
+                say "live $(live)"
+                say "refuse no-curl"
+                say "kit: health_resolve needs curl 7.49 or newer on the host, which asks the health URL there; it has ${version:+curl }${version:-none}" >&2
+                exit 3
+            fi
+            ;;
+        esac
+    done
     mkdir -p "$base/releases"
     if ! error=$(mkdir -- "$base/deploy.lock" 2>&1); then
         say "live $(live)"
