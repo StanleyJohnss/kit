@@ -2728,10 +2728,10 @@ removed old release 20261027T110312Z-0c9a7e1
    machine, pid and time hold it. The host answers which release is live, read under the lock
    it took, or when it refuses the lock. A lock that exists stops the deploy, or a rollback,
    with that line, and only `deploy list` runs past it. Under the lock kit removes the
-   `releases/*.partial` directories that an interrupted upload or a failed removal left, after
-   it stops, where the host has `/proc`, an unpack a stalled upload left filling one (step 3);
-   a release such an unpack renamed in meanwhile goes too, unless it is live or the one before
-   the live one. One it cannot remove stays, with a warning in the log, and the deploy goes on. Until the switch
+   `releases/*.partial` directories that an interrupted upload or a failed removal left, each
+   renamed first to `releases/.NAME.partial.dead.PID` (step 3), and the
+   `releases/.*.partial.dead.*` ones earlier removals left. One it cannot remove stays, with a
+   warning in the log, and the deploy goes on. Until the switch
    starts (step 4), kit lets the lock go when the deploy ends, also after a failure or a
    signal, and when taking it fails partway, ssh dropping among the causes; from then on the
    host lets it go. With `build` set, changes that are not committed, untracked files among
@@ -2748,10 +2748,12 @@ removed old release 20261027T110312Z-0c9a7e1
    than about 10,000 files can exceed the system's limit on arguments. On the host the archive
    unpacks into `releases/NAME.partial`, which is renamed to `releases/NAME`, where NAME is the
    UTC time and the short SHA, so names sort by the time of the deploy, and the live release is
-   recorded in `releases/NAME.previous`. While it unpacks, `releases/NAME.partial.pid` holds
-   the pids of the unpack's shell and tar, each with its start time from `/proc`, so that kit
-   can stop an unpack that ssh left running: only processes whose start time still matches,
-   and those below them, get SIGKILL, never a process that got a pid again. Before the rename each path in `shared` becomes a link
+   recorded in `releases/NAME.previous`. kit stops no process on the host: ssh may leave an
+   unpack running after kit stopped a stalled upload, so a removal renames `NAME.partial` to
+   `.NAME.partial.dead.PID` in one step before it deletes it. The unpack then writes on into the
+   renamed directory, and renames `NAME.partial` to `NAME` only while that name still exists, so
+   it never puts in a release; what stays of it, the next lock removes. Before the rename each
+   path in `shared` becomes a link
    to `BASE/shared/PATH`, replacing what the archive has there; a shared path missing on the
    host, or one below a link in the release, stops the deploy, so create `shared/.env` and the
    like on the host first. A name that exists, or an archive that fails, stops the deploy with
@@ -2934,8 +2936,8 @@ seconds more it bounds the host's wait for the verdict. Each call to the host, o
 list` and `deploy unlock` too, is bounded by `--timeout` or 60 seconds, whichever is longer,
 so ssh has the time to connect; so is a poll of the state, past its 10 seconds of waiting on
 the host. The build runs to the end. The upload stops when no byte went into ssh for that
-bound, or the host has not finished that long after the last: kit then stops the host's
-unpack where the host has `/proc`, removes the release, lets the lock go and fails with
+bound, or the host has not finished that long after the last: kit then removes the release
+(step 3), lets the lock go and fails with
 `HOST: the upload stalled for Ns`, and `current` stays as it was. The bound counts from kit's
 last write into ssh's pipe, and ssh and TCP hold a few megabytes besides, so a link that
 needs longer than the bound to send them can trip it: raise `--timeout` on a slow link. ssh's

@@ -72,69 +72,14 @@ after() (
     wait "$pid"
 )
 
-# The parent and the start time of process $1, fields 4 and 22 of /proc/$1/stat, on one line;
-# nothing for a zombie, or without /proc, as on macOS.
-process() {
-    line=
-    read -r line 2>/dev/null <"/proc/$1/stat" || return 0
-    # The fields after the name in parentheses, the state first.
-    set -- ${line##*) }
-    if [ $# -ge 20 ] && [ "$1" != Z ]; then say "$2 ${20}"; fi
-}
-
-# The start time of process $1, or nothing.
-started() {
-    set -- $(process "$1")
-    say "${2-}"
-}
-
-# The processes of an unpack on one line: those that `unpack` recorded in the file $1,
-# NAME.partial.pid, as PID:START, the shell and tar, that still run with that start time, so a
-# pid the system gave out again never counts, and every process below them that started no
-# earlier, such as the tar and gzip that GNU tar starts.
-unpackers() {
-    found=
-    since=
-    for entry in $(cat "$1" 2>/dev/null); do
-        pid=${entry%%:*}
-        start=${entry#*:}
-        case $pid:$start in *[!0-9:]* | :* | *:) continue ;; esac
-        set -- $(process "$pid")
-        if [ "${2-}" = "$start" ]; then
-            found="$found $pid"
-            if [ -z "$since" ] || [ "$start" -lt "$since" ]; then since=$start; fi
-        fi
-    done
-    seen=
-    while [ "$found" != "$seen" ]; do
-        seen=$found
-        for stat in /proc/[0-9]*/stat; do
-            pid=${stat#/proc/}
-            pid=${pid%/stat}
-            case " $found " in *" $pid "*) continue ;; esac
-            # As `process` does, without a fork for each process.
-            line=
-            read -r line 2>/dev/null <"$stat" || continue
-            set -- ${line##*) }
-            if [ $# -lt 20 ] || [ "$1" = Z ] || [ "${20}" -lt "$since" ]; then continue; fi
-            case " $found " in *" $2 "*) found="$found $pid" ;; esac
-        done
-    done
-    say $found
-}
-
-# Stops the unpack that fills $1, NAME.partial, with SIGKILL to its processes: ssh may leave it
-# running after kit stopped a stalled upload, and it would rename $1 to NAME after a removal.
-# Waits up to a second for them to go.
-stop_unpack() {
-    if [ ! -f "$1.pid" ]; then return 0; fi
-    for _ in 1 2 3 4 5 6; do
-        tree=$(unpackers "$1.pid")
-        if [ -z "$tree" ]; then break; fi
-        kill -KILL $tree 2>/dev/null || :
-        sleep 0.2 2>/dev/null || sleep 1
-    done
-    rm -f -- "$1.pid"
+# Renames $1, releases/NAME.partial, to releases/.NAME.partial.dead.PID in one step, then
+# removes that as far as it can. An unpack that ssh left running after a stalled upload writes
+# on into the renamed directory, and its own rename of NAME.partial to NAME finds nothing, so it
+# never puts a release in; what stays of it, the next lock removes. kit stops no process.
+bury() {
+    if [ ! -e "$1" ]; then return 0; fi
+    mv -- "$1" "${1%/*}/.${1##*/}.dead.$$" || return 1
+    rm -rf -- "${1%/*}/.${1##*/}.dead.$$" 2>/dev/null || :
 }
 
 # Removes release $1, out of the list first, so a delete that fails partway leaves no half
@@ -142,8 +87,7 @@ stop_unpack() {
 # unpack may still run.
 remove() {
     dir=$base/releases/$1
-    stop_unpack "$dir.partial"
-    rm -rf -- "$dir.partial" || return 1
+    bury "$dir.partial" || return 1
     if [ -e "$dir" ]; then
         mv -- "$dir" "$dir.partial" || return 1
         rm -rf -- "$dir.partial" || return 1
@@ -372,33 +316,32 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
     fi
     rm -rf -- "$name.partial"
     mkdir -- "$name.partial"
-    # tar runs in the background, so its pid and this shell's, each with its start time, go to
-    # NAME.partial.pid, for `stop_unpack`. A background job reads /dev/null unless it gets
-    # stdin anew.
-    exec 3<&0
-    tar -xzf - -C "$name.partial" <&3 &
-    unpacking=$!
-    exec 3<&-
-    say "$$:$(started $$) $unpacking:$(started "$unpacking")" >"$name.partial.pid"
-    if ! wait "$unpacking"; then
-        rm -rf -- "$name.partial" "$name.partial.pid"
+    if ! tar -xzf - -C "$name.partial"; then
+        rm -rf -- "$name.partial"
         exit 1
     fi
+    # Inside the directory, so the links go into it even when a removal renamed it meanwhile
+    # (`bury`), and nothing makes NAME.partial again.
+    cd -- "$name.partial"
     for path; do
         # A link the release holds on the way could point the removal outside it.
-        dir=$name.partial/$path
-        while dir=$(dirname -- "$dir") && [ "$dir" != "$name.partial" ]; do
+        dir=$path
+        while dir=$(dirname -- "$dir") && [ "$dir" != . ]; do
             if [ -L "$dir" ]; then
-                say "kit: $base/releases/$name/${dir#*/} is a link; shared $path cannot go in it" >&2
+                say "kit: $base/releases/$name/$dir is a link; shared $path cannot go in it" >&2
                 exit 1
             fi
         done
-        rm -rf -- "$name.partial/$path"
-        mkdir -p -- "$(dirname -- "$name.partial/$path")"
-        ln -s -- "$base/shared/$path" "$name.partial/$path"
+        rm -rf -- "$path"
+        mkdir -p -- "$(dirname -- "$path")"
+        ln -s -- "$base/shared/$path" "$path"
     done
-    mv -- "$name.partial" "$name"
-    rm -f -- "$name.partial.pid"
+    cd "$base/releases"
+    # A NAME.partial that a removal renamed is gone under this name: then nothing goes in.
+    if [ ! -d "$name.partial" ] || ! mv -- "$name.partial" "$name"; then
+        say "kit: $base/releases/$name.partial was removed during the upload" >&2
+        exit 1
+    fi
     # The release live before this one, which a rollback goes back to.
     live >"$name.previous"
     ;;
@@ -545,20 +488,13 @@ lock) # OWNER [after]: takes BASE/deploy.lock, so one deploy or rollback at a ti
     say "live $(live)"
     # A leftover that cannot go, such as files the app wrote as another user, must not stop
     # every deploy and rollback: `list` skips it.
-    # An unpack that ssh left running goes first; a release it renamed in meanwhile was never
-    # live, as its upload failed, so it goes too, but for the live one and the one before it.
-    current=$(live)
-    before=$(cat "$base/releases/$current.previous" 2>/dev/null) || before=
-    for file in "$base"/releases/*.partial.pid; do
-        if [ ! -e "$file" ]; then continue; fi
-        stop_unpack "${file%.pid}"
-        name=${file%.partial.pid}
-        name=${name##*/}
-        if [ -d "$base/releases/$name" ] && [ "$name" != "$current" ] && [ "$name" != "$before" ]; then
-            remove "$name" || say "kit: $base/releases/$name stays; remove it on the host" >&2
-        fi
+    # An unpack that ssh left running may still fill one, so each is renamed out of its way
+    # first (`bury`); then what earlier removals left goes.
+    for dir in "$base"/releases/*.partial; do
+        if [ -e "$dir" ]; then bury "$dir" || :; fi
     done
-    rm -rf -- "$base"/releases/*.partial || say "kit: a releases/*.partial stays; remove it on the host" >&2
+    rm -rf -- "$base"/releases/*.partial "$base"/releases/.*.partial.dead.* ||
+        say "kit: a releases/*.partial or releases/.*.partial.dead.* stays; remove it on the host" >&2
     ;;
 unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock go itself.
     if [ $# -eq 0 ] && beat=$(switching); then

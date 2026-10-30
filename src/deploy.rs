@@ -1825,8 +1825,8 @@ mod tests {
     /// sshd, it starts the command in a process group of its own, which outlives a kill of
     /// ssh's group. With the file `drop-ACTION`, a start or verdict the host ran ends with the
     /// code the file holds, or 255, as when ssh drops. With `stall-unpack`, the host reads the
-    /// next upload 3 seconds late, and its unpack runs on once ssh is gone; with `host-path`,
-    /// the command runs with the PATH the file holds.
+    /// next upload 3 seconds late, and its unpack runs on once ssh is gone, then makes
+    /// `stall-done`; with `host-path`, the command runs with the PATH the file holds.
     const SSH: &str = r#"#!/bin/sh
 while [ "$1" != -- ]; do shift; done
 # A login script on the host may print lines of its own.
@@ -1840,7 +1840,8 @@ if [ -e "$dir/host-path" ]; then PATH=$(cat "$dir/host-path"); fi
 if [ -n "$stall" ]; then
     # A background job reads /dev/null unless it gets stdin anew.
     exec 3<&0
-    "$perl" -e 'setpgrp(0, 0); exec @ARGV' sh -c '{ sleep 3; cat; } | sh -c "$0"' "$3" <&3 &
+    "$perl" -e 'setpgrp(0, 0); exec @ARGV' sh -c '{ sleep 3; cat; } | sh -c "$0"; : >"$1"' \
+        "$3" "$dir/stall-done" <&3 &
     wait $!
 else
     "$perl" -e 'setpgrp(0, 0); exec @ARGV' sh -c "$3"
@@ -2286,7 +2287,14 @@ exit "$code"
         fs::write(stuck.join("file"), "").unwrap();
         fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
         let second = bench.deploy(&target, "2");
-        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+        // It stays renamed out of the way, so no unpack can fill it.
+        let dead: Vec<PathBuf> = fs::read_dir(host.join("releases"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.display().to_string().contains("/.stuck.partial.dead."))
+            .collect();
+        assert_eq!(dead.len(), 1, "{dead:?}");
+        fs::set_permissions(dead[0].join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
         let release = host.join("releases").join(second.name());
         assert_eq!(fs::read_to_string(release.join("sub/version")).unwrap(), "2");
         assert_eq!(fs::read_to_string(release.join("data/kept")).unwrap(), "kept");
@@ -2343,12 +2351,14 @@ exit "$code"
             assert_eq!(bench.releases(), vec![first.name()]);
             assert!(!bench.locked());
         };
-        // The host reads the upload late: kit stops it the bound after the last byte went out,
-        // then stops the host's unpack, which would rename the release in once the data came.
+        // The host reads the upload late: kit stops it the bound after the last byte went out
+        // and removes the partial release, which the host's unpack, still running, fills later.
         bench.upload = Some(Duration::from_secs(1));
         fs::write(bench.dir.join("stall-unpack"), "").unwrap();
+        fs::create_dir_all(bench.dir.join("host/shared/data")).unwrap();
+        let shared = Target { shared: vec!["data".into()], ..bench.target(None) };
         let start = Instant::now();
-        let stalled = bench.deploy(&target, "2");
+        let stalled = bench.deploy(&shared, "2");
         assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
         assert!(!bench.dir.join("stall-unpack").exists());
         let failure = stalled.failure.as_deref().unwrap();
@@ -2356,37 +2366,16 @@ exit "$code"
         assert!(stalled.settled && !stalled.switched && stalled.error.is_none());
         assert_eq!(stalled.live.as_deref(), Some(first.name().as_str()));
         unchanged(&bench);
-        // Where /proc shows it, no process of the host's unpack is left in releases/.
-        let releases = fs::canonicalize(bench.dir.join("host/releases")).unwrap();
-        let procs = fs::read_dir("/proc").into_iter().flatten().map_while(Result::ok);
-        let left: Vec<_> = procs
-            .filter(|entry| {
-                fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&releases))
-            })
-            .map(|entry| {
-                let cmdline = fs::read_to_string(entry.path().join("cmdline")).unwrap_or_default();
-                let program = cmdline.split('\0').next().unwrap_or_default().to_owned();
-                format!("{} {program}", entry.file_name().display())
-            })
-            .collect();
-        assert!(left.is_empty(), "{left:?}");
-        // A recorded pid with another start time is another process, such as a shell in
-        // releases/ that got the pid again: it stays, and the record goes.
-        if Path::new("/proc/self/stat").exists() {
-            let mut other = Process::new("sleep").arg("30").current_dir(&releases).spawn().unwrap();
-            let stat = fs::read_to_string(format!("/proc/{}/stat", other.id())).unwrap();
-            let fields = stat.rsplit_once(") ").unwrap().1;
-            let start: u64 = fields.split(' ').nth(19).unwrap().parse().unwrap();
-            let name = "20261030T000000Z-0000000";
-            let record = releases.join(format!("{name}.partial.pid"));
-            fs::create_dir(releases.join(format!("{name}.partial"))).unwrap();
-            fs::write(&record, format!("{}:{}\n", other.id(), start + 1)).unwrap();
-            bench.remote(&target, &calm).remove(&[name]).unwrap();
-            assert!(other.try_wait().unwrap().is_none());
-            assert!(!record.exists() && !releases.join(format!("{name}.partial")).exists());
-            other.kill().unwrap();
-            other.wait().unwrap();
+        // Once the host's unpack got the data and ended, no release came in.
+        let done = bench.dir.join("stall-done");
+        while !done.exists() && start.elapsed() < Duration::from_secs(20) {
+            thread::sleep(POLL);
         }
+        assert!(done.exists());
+        let releases = bench.dir.join("host/releases");
+        assert!(!releases.join(stalled.name()).exists());
+        assert!(!releases.join(format!("{}.partial", stalled.name())).exists());
+        unchanged(&bench);
         // A host with neither setsid nor perl cannot stop `after` past --timeout: the lock call
         // refuses a deploy and a rollback before the build, a missing program.
         bench.upload = None;
