@@ -13,7 +13,7 @@ use crate::gitea::{
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
-use crate::{Ctx, checks};
+use crate::{Ctx, checks, merge};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -38,12 +38,16 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = State::Open)]
         state: State,
     },
-    /// Print whether a PR is merged and mergeable, its head and base SHAs and its URL.
+    /// Print whether a PR is merged and mergeable, its head and base SHAs, its line counts and
+    /// its URL; the files that conflict when it is open and not mergeable.
     Show {
         /// [default: the PR of the current branch]
         number: Option<u64>,
         #[arg(long)]
         comments: bool,
+        /// Print the PR's description under its line.
+        #[arg(long)]
+        body: bool,
     },
     /// Add a comment with this file's text.
     Comment {
@@ -97,10 +101,17 @@ pub struct MergeArgs {
 #[derive(Deserialize, Serialize)]
 struct Pull {
     number: u64,
+    #[serde(default)]
+    title: String,
     state: String,
     merged: bool,
     #[serde(default)]
     mergeable: bool,
+    #[serde(default)]
+    draft: bool,
+    additions: Option<u64>,
+    deletions: Option<u64>,
+    changed_files: Option<u64>,
     html_url: String,
     #[serde(skip_serializing)]
     body: Option<String>,
@@ -178,7 +189,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             read(&repo, number)?;
             comment(&repo, number, &text)?.print(ctx.json)
         }
-        Command::Show { number, comments: with_comments } => {
+        Command::Show { number, comments: with_comments, body: with_body } => {
             let pr = match number {
                 Some(number) => read(&repo, number)?,
                 None => {
@@ -190,8 +201,16 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 }
             };
             let comments = if with_comments { comments(&repo, pr.number)? } else { Vec::new() };
+            let blocked = !pr.merged && pr.state == "open" && !pr.mergeable;
+            let conflicts = if blocked { conflicts(&repo, &pr) } else { None };
             if ctx.json {
                 let mut value = serde_json::to_value(&pr)?;
+                if with_body {
+                    value["body"] = pr.body.as_deref().unwrap_or_default().into();
+                }
+                if let Some(conflicts) = &conflicts {
+                    value["conflicts"] = serde_json::to_value(conflicts)?;
+                }
                 if with_comments {
                     value["comments"] = serde_json::to_value(&comments)?;
                 }
@@ -202,11 +221,23 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 _ if pr.merged => "merged".into(),
                 _ if pr.state != "open" => pr.state.clone(),
                 _ if pr.mergeable => "open mergeable".into(),
-                _ => "open not mergeable".into(),
+                _ => match conflicts.as_deref() {
+                    Some([]) => {
+                        "open not mergeable: no conflict here, Gitea may still be checking".into()
+                    }
+                    Some(files) => format!("open not mergeable: conflicts in {}", files.join(", ")),
+                    None => "open not mergeable".into(),
+                },
             };
             let (head, base) = (&pr.head, &pr.base);
+            let size = match (pr.additions, pr.deletions, pr.changed_files) {
+                (Some(added), Some(deleted), Some(files)) => {
+                    format!("+{added} -{deleted} in {files} files  ")
+                }
+                _ => String::new(),
+            };
             println!(
-                "#{} {status}  head {} {}  base {} {}  {}",
+                "#{} {status}  head {} {}  base {} {}  {size}{}",
                 pr.number,
                 head.branch(),
                 head.sha,
@@ -214,10 +245,37 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 base.sha,
                 pr.html_url
             );
+            let body = pr.body.as_deref().unwrap_or_default().trim_end();
+            if with_body && !body.trim_start().is_empty() {
+                println!("\n{body}");
+            }
             print_comments(&comments);
             Ok(())
         }
         Command::Merge(args) => merge(ctx, &repo, args),
+    }
+}
+
+/// The files that conflict when the PR's head merges into its base, the SHAs Gitea reports,
+/// predicted with `git merge-tree`; none, after a warning, when kit cannot tell. The fetch
+/// writes only FETCH_HEAD and origin's remote-tracking branch of the base.
+fn conflicts(repo: &Repo, pr: &Pull) -> Option<Vec<String>> {
+    let (root, head, base) = (&repo.root, &pr.head.sha, &pr.base.sha);
+    let present = |sha: &str| git(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok();
+    let predicted = (|| {
+        if !present(head) || !present(base) {
+            let pull = format!("refs/pull/{}/head", pr.number);
+            let branch = format!("refs/heads/{}", pr.base.name);
+            git(root, &["fetch", "-q", "origin", &pull, &branch])?;
+        }
+        merge::predict(root, base, head)?.map_err(|error| anyhow!(error))
+    })();
+    match predicted {
+        Ok(prediction) => Some(prediction.conflicts),
+        Err(error) => {
+            eprintln!("kit: warning: cannot predict the merge of #{}: {error:#}", pr.number);
+            None
+        }
     }
 }
 
