@@ -76,16 +76,16 @@ struct Lock {
 
 /// A process that holds a lock, found in the system.
 #[derive(Default, Serialize)]
-struct Process {
-    pid: i32,
-    command: Option<String>,
-    cwd: Option<PathBuf>,
+pub struct Process {
+    pub pid: i32,
+    pub command: Option<String>,
+    pub cwd: Option<PathBuf>,
     /// When it started, in seconds since the epoch.
-    since: Option<u64>,
+    pub since: Option<u64>,
 }
 
 /// A lock file: missing, free, or held by a process the system names, if it does.
-enum State {
+pub enum State {
     Missing,
     Free,
     Held(Option<i32>),
@@ -350,11 +350,11 @@ fn parse(name: &str) -> (&str, Option<u64>) {
 /// each flock, POSIX or open file description lock, which has the pid -1. A waiter's line, with
 /// `->` after its number, holds nothing.
 /// None when kit cannot read it, and on the Mac, which lists no locks.
-struct Table(Option<Vec<(u32, u32, u64, i32)>>);
+pub struct Table(Option<Vec<(u32, u32, u64, i32)>>);
 
 impl Table {
     #[cfg(target_os = "linux")]
-    fn read() -> Table {
+    pub fn read() -> Table {
         let Ok(text) = fs::read_to_string("/proc/locks") else { return Table(None) };
         // `1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF`, the device numbers in hex.
         let locks = text
@@ -374,7 +374,7 @@ impl Table {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn read() -> Table {
+    pub fn read() -> Table {
         Table(None)
     }
 
@@ -382,7 +382,7 @@ impl Table {
     /// means held, and kit never touches the lock. Without the table, or when an entry has the
     /// inode on another device, as on btrfs and overlayfs, where the table names the file
     /// system's device rather than the file's, kit probes the lock itself.
-    fn state(&self, path: &Path) -> Result<State> {
+    pub fn state(&self, path: &Path) -> Result<State> {
         use std::os::unix::fs::MetadataExt;
 
         let meta = match fs::metadata(path) {
@@ -466,7 +466,7 @@ fn locks_file(_pid: i32, _meta: &fs::Metadata) -> Option<bool> {
 
 /// Process `pid` with its command line, directory and start.
 #[cfg(target_os = "linux")]
-fn process(pid: i32) -> Process {
+pub fn process(pid: i32) -> Process {
     let command = crate::process::cmdline(pid)
         .map(|command| crate::output::short(&String::from_utf8_lossy(&command)));
     let ran = crate::process::running_for(pid);
@@ -475,7 +475,7 @@ fn process(pid: i32) -> Process {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process(pid: i32) -> Process {
+pub fn process(pid: i32) -> Process {
     Process { pid, ..Process::default() }
 }
 

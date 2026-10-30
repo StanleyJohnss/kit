@@ -368,7 +368,7 @@ fn checked(output: std::io::Result<Output>, ffmpeg: &Path, what: &str) -> Result
 }
 
 /// The top of the film's repository.
-fn root(dir: &Path) -> Option<&Path> {
+pub fn root(dir: &Path) -> Option<&Path> {
     dir.ancestors().find(|dir| dir.join(".git").exists())
 }
 

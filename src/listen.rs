@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::output::short;
+use crate::process;
 use crate::slot::{self, now};
+use crate::slots::{Process, State, Table};
 
 #[derive(Serialize)]
 pub struct Listener {
@@ -18,9 +19,11 @@ pub struct Listener {
     /// None for a socket of another user's process, whose descriptors kit may not read.
     pub pid: Option<i32>,
     pub command: Option<String>,
-    /// The nearest folder above the process's directory with `.git`, else that directory.
+    /// The nearest folder above the process's directory with `.git`, else that directory; a
+    /// removed directory as `/path (deleted)`.
     pub worktree: Option<PathBuf>,
-    /// `kit dev NAME` for a server kit started, `kit port lease` for a leased port, else None.
+    /// What of kit runs it, such as `kit dev web`, `kit browser` or `kit port lease`; None for
+    /// a listener kit did not start.
     pub kit: Option<String>,
 }
 
@@ -32,10 +35,12 @@ struct Socket {
 }
 
 /// The listeners on 127.0.0.0/8, ::1 and the wildcard addresses, by port and address. `dev`
-/// maps the process groups of running dev servers to their names.
+/// maps the process groups of the dev servers to their names.
 pub fn listeners(dev: &BTreeMap<i32, String>) -> Result<Vec<Listener>> {
     let mut sockets = sockets()?;
-    sockets.retain(|socket| on_loopback(socket.address));
+    // `::ffff:127.0.0.1` is 127.0.0.1.
+    sockets.iter_mut().for_each(|socket| socket.address = socket.address.to_canonical());
+    sockets.retain(|socket| socket.address.is_loopback() || socket.address.is_unspecified());
     sockets.sort_by_key(|socket| (socket.port, socket.address));
     // Sockets that share a port and address through SO_REUSEPORT make one listener.
     sockets.dedup_by(|next, kept| {
@@ -48,30 +53,55 @@ pub fn listeners(dev: &BTreeMap<i32, String>) -> Result<Vec<Listener>> {
     // The lowest pid of a socket, usually the parent of the workers that share it.
     let shown: Vec<i32> =
         sockets.iter().filter_map(|socket| socket.pids.iter().min()).copied().collect();
-    let (commands, cwds) = (commands(&shown), cwds(&shown));
-    let lease_dir = slot::dir().ok();
-    let now = now();
+    let mut described = described(&shown);
+    let groups = groups(dev)?;
+    let (table, slots, now) = (Table::read(), slot::dir().ok(), now());
     let listeners = sockets.into_iter().map(|socket| {
         let pid = socket.pids.iter().min().copied();
         let started = socket.pids.iter().find_map(|&pid| {
             // SAFETY: getpgid has no preconditions; it returns -1 for a pid that is gone.
-            dev.get(&unsafe { libc::getpgid(pid) })
+            groups.get(&unsafe { libc::getpgid(pid) }).cloned()
         });
-        let leased = || {
-            let path = lease_dir.as_ref()?.join(format!("port-{}.lock", socket.port));
+        // The port's lock, held by a server kit started or kept by a `kit port` lease, marks a
+        // listener outside kit's groups, such as a container's port proxy.
+        let port = || {
+            let path = slots.as_ref()?.join(format!("port-{}.lock", socket.port));
+            if let Ok(State::Held(_)) = table.state(&path) {
+                return Some("kit port lock".to_owned());
+            }
             let until = slot::holder(&path)?.until?;
             (until > now).then(|| "kit port lease".to_owned())
         };
+        let process = pid.and_then(|pid| described.remove(&pid)).unwrap_or_default();
         Listener {
             port: socket.port,
             address: socket.address,
             pid,
-            command: pid.and_then(|pid| commands.get(&pid).cloned()),
-            worktree: pid.and_then(|pid| cwds.get(&pid)).map(|cwd| worktree(cwd)),
-            kit: started.map(|name| format!("kit dev {name}")).or_else(leased),
+            command: process.command,
+            worktree: process.cwd.map(|cwd| worktree(&cwd)),
+            kit: started.or_else(port),
         }
     });
     Ok(listeners.collect())
+}
+
+/// The process groups of kit's processes from their pidfiles: the dev servers of `dev` as
+/// `kit dev NAME`, and the other running ones by the kind their pidfile's name starts with,
+/// such as `kit browser`, `kit test` or `kit run`.
+fn groups(dev: &BTreeMap<i32, String>) -> Result<BTreeMap<i32, String>> {
+    let mut groups = BTreeMap::new();
+    for key in process::list("")? {
+        if key.starts_with(crate::dev::PREFIX) {
+            continue;
+        }
+        let Ok(Some(record)) = process::read(&key) else { continue };
+        if record.running() {
+            let kind = key.split('-').next().unwrap_or(&key);
+            groups.insert(record.pgid, format!("kit {kind}"));
+        }
+    }
+    groups.extend(dev.iter().map(|(group, name)| (*group, format!("kit dev {name}"))));
+    Ok(groups)
 }
 
 /// One listener: `4321 127.0.0.1 pid 777 node astro dev in /home/u/dev/appdock (kit dev web)`.
@@ -91,16 +121,14 @@ pub fn line(listener: &Listener) -> String {
     line
 }
 
-/// Whether a connection to loopback reaches a listener on `address`.
-fn on_loopback(address: IpAddr) -> bool {
-    let address = address.to_canonical();
-    address.is_loopback() || address.is_unspecified()
-}
-
-/// The nearest folder at or above `cwd` with `.git`, or `cwd` when there is none.
+/// The repository of `cwd`, or `cwd` when it is in none. Linux reads a removed directory as
+/// `/path (deleted)`, which stays as it is rather than taking the repository of its parents.
 fn worktree(cwd: &Path) -> PathBuf {
-    let found = cwd.ancestors().find(|dir| dir.join(".git").symlink_metadata().is_ok());
-    found.unwrap_or(cwd).to_owned()
+    let removed = cwd.to_str().is_some_and(|cwd| cwd.ends_with(" (deleted)"));
+    if removed && !cwd.exists() {
+        return cwd.to_owned();
+    }
+    crate::soundtrack::root(cwd).unwrap_or(cwd).to_owned()
 }
 
 /// The listening TCP sockets from `/proc/net/tcp` and `tcp6` (state 0A), with the pids of kit's
@@ -168,6 +196,12 @@ fn parse_tcp(line: &str) -> Option<(u64, Socket)> {
     Some((inode, Socket { port, address, pids: Vec::new() }))
 }
 
+/// The command lines and directories of processes `pids`.
+#[cfg(target_os = "linux")]
+fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
+    pids.iter().map(|&pid| (pid, crate::slots::process(pid))).collect()
+}
+
 /// The listening TCP sockets from lsof, which shows a user only their own processes' sockets.
 /// Unverified on a Mac.
 #[cfg(target_os = "macos")]
@@ -204,65 +238,52 @@ fn sockets() -> Result<Vec<Socket>> {
     Ok(sockets)
 }
 
-/// The output of lsof with `args`; it exits 1 when it finds nothing.
+/// The output of lsof with `args`. lsof exits 1 when it finds nothing, and when one of the
+/// pids asked for has ended while it still prints the others, so any output counts; an exit
+/// with no output but an error message is an error. Unverified on a Mac.
 #[cfg(target_os = "macos")]
 fn lsof(args: &[&str]) -> Result<String> {
     use anyhow::{Context, bail};
     use std::process::{Command, Stdio};
 
-    let output = Command::new("lsof")
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .context("running lsof")?;
-    if !output.status.success() && !output.stdout.is_empty() {
-        bail!("lsof: {}", output.status);
+    let output =
+        Command::new("lsof").args(args).stdin(Stdio::null()).output().context("running lsof")?;
+    let error = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && output.stdout.is_empty() && !error.trim().is_empty() {
+        bail!("lsof: {}: {}", output.status, crate::output::short(error.trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The command lines of processes `pids`.
-#[cfg(target_os = "linux")]
-fn commands(pids: &[i32]) -> BTreeMap<i32, String> {
-    let command = |&pid: &i32| {
-        let command = crate::process::cmdline(pid)?;
-        Some((pid, short(&String::from_utf8_lossy(&command))))
-    };
-    pids.iter().filter_map(command).collect()
-}
-
-/// The command lines of processes `pids`, from ps.
+/// The command lines of processes `pids` from ps, and their directories from one lsof.
+/// Unverified on a Mac.
 #[cfg(target_os = "macos")]
-fn commands(pids: &[i32]) -> BTreeMap<i32, String> {
-    let all = crate::process::listing(crate::process::user()).unwrap_or_default();
-    let all = all.into_iter().filter(|listed| pids.contains(&listed.pid));
-    all.map(|listed| (listed.pid, short(&String::from_utf8_lossy(&listed.command)))).collect()
-}
+fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
+    use crate::output::short;
 
-/// The directories of processes `pids`.
-#[cfg(target_os = "linux")]
-fn cwds(pids: &[i32]) -> BTreeMap<i32, PathBuf> {
-    let cwd = |&pid: &i32| Some((pid, std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?));
-    pids.iter().filter_map(cwd).collect()
-}
-
-/// The directories of processes `pids`, from one lsof. Unverified on a Mac.
-#[cfg(target_os = "macos")]
-fn cwds(pids: &[i32]) -> BTreeMap<i32, PathBuf> {
-    let mut cwds = BTreeMap::new();
+    let mut described: BTreeMap<i32, Process> =
+        pids.iter().map(|&pid| (pid, Process { pid, ..Process::default() })).collect();
     if pids.is_empty() {
-        return cwds;
+        return described;
+    }
+    for listed in process::listing(process::user()).unwrap_or_default() {
+        if let Some(process) = described.get_mut(&listed.pid) {
+            process.command = Some(short(&String::from_utf8_lossy(&listed.command)));
+        }
     }
     let list: Vec<String> = pids.iter().map(i32::to_string).collect();
-    let Ok(text) = lsof(&["-a", "-d", "cwd", "-p", &list.join(","), "-Fn"]) else { return cwds };
+    let Ok(text) = lsof(&["-a", "-d", "cwd", "-p", &list.join(","), "-Fn"]) else {
+        return described;
+    };
     let mut pid = 0;
     for line in text.lines() {
         if let Some(value) = line.strip_prefix('p') {
             pid = value.parse().unwrap_or(0);
-        } else if let Some(path) = line.strip_prefix('n') {
-            cwds.insert(pid, PathBuf::from(path));
+        } else if let Some(path) = line.strip_prefix('n')
+            && let Some(process) = described.get_mut(&pid)
+        {
+            process.cwd = Some(PathBuf::from(path));
         }
     }
-    cwds
+    described
 }
