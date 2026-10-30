@@ -550,6 +550,31 @@ pub struct Shown {
     pub document: String,
 }
 
+/// A rectangle of the page in CSS pixels, from its top left corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// What a capture takes.
+#[derive(Clone, Copy)]
+pub enum Area {
+    /// The part of the page the view, emulated as this one, shows now, at the page's zoom.
+    Viewport(View),
+    /// `clip`, painted beyond the viewport when `beyond`: a clip outside the viewport needs it.
+    Page { clip: Clip, beyond: bool },
+}
+
+/// The format of a capture: PNG, or JPEG of a quality from 1 to 100.
+#[derive(Clone, Copy)]
+pub enum Grab {
+    Png,
+    Jpeg(u8),
+}
+
 impl Page {
     /// The Chromium page, for what kit does through CDP alone.
     pub fn cdp(&self) -> Result<&chromiumoxide::Page, Stop> {
@@ -607,6 +632,13 @@ impl Page {
     pub async fn resize(&self, view: View) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.resize(view).await,
+        }
+    }
+
+    /// The pixels of `area` at the view's device pixel ratio, encoded as `grab` says.
+    pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.capture(area, grab).await,
         }
     }
 
