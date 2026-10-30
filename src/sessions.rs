@@ -688,13 +688,16 @@ fn since(value: &str) -> Result<u64, String> {
     start.ok_or_else(|| format!("expected 14d, 12h or a date such as 2026-10-20, got {value}"))
 }
 
-/// The Unix time of the UTC midnight that starts a real date such as `2026-10-20`, from 1970 on.
-pub(crate) fn date(value: &str) -> Option<u64> {
+/// Whether a value has the shape of a date, `YYYY-MM-DD`, a real date or not.
+pub(crate) fn date_like(value: &str) -> bool {
     let digit =
         |(at, c): (usize, u8)| if at == 4 || at == 7 { c == b'-' } else { c.is_ascii_digit() };
-    (value.len() == 10 && value.bytes().enumerate().all(digit))
-        .then(|| seconds(&format!("{value}T00:00:00")))
-        .flatten()
+    value.len() == 10 && value.bytes().enumerate().all(digit)
+}
+
+/// The Unix time of the UTC midnight that starts a real date such as `2026-10-20`, from 1970 on.
+pub(crate) fn date(value: &str) -> Option<u64> {
+    date_like(value).then(|| seconds(&format!("{value}T00:00:00"))).flatten()
 }
 
 /// The Unix time of a UTC timestamp such as `2026-10-28T21:57:45.864Z`.

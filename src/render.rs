@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::dom::Rgba;
 use chromiumoxide::cdp::browser_protocol::emulation::SetDefaultBackgroundColorOverrideParams;
 use chromiumoxide::cdp::browser_protocol::page::{
@@ -21,7 +20,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_json, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::page::{self, Load, Page, Setup, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
 use crate::shot::{Scheme, element_clip};
 use crate::{slot, tools};
@@ -590,6 +589,7 @@ fn capture_html(
     let selector = args.selector.as_deref().or(preset.selector);
     let file = absolute(&std::env::current_dir()?.join(&args.template));
     let timeout = Duration::from_secs(args.timeout);
+    let setup = page::setup(ctx.project.as_ref(), None, &page::clock::Time::default())?;
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
     let drawn = browser::run(&chromium.path, timeout, &[], async |browser| {
@@ -599,7 +599,7 @@ fn capture_html(
                 let mut made = Vec::new();
                 for &scheme in &schemes {
                     let dark = scheme == Scheme::Dark;
-                    let load = template_load(ctx, &file, &job.params, dark, timeout)?;
+                    let load = template_load(&setup, &file, &job.params, dark, timeout)?;
                     let view = View::new(width, height, Some(dpr), false, dark);
                     // The visit's own deadline: window.ready gets what the load leaves of it.
                     let deadline = Instant::now() + timeout;
@@ -629,7 +629,7 @@ fn capture_html(
 
 /// How the template opens with the parameters of one version.
 fn template_load(
-    ctx: &Ctx,
+    setup: &Setup,
     file: &Path,
     params: &[Param],
     dark: bool,
@@ -643,7 +643,7 @@ fn template_load(
     }
     let object: serde_json::Map<String, serde_json::Value> =
         values.into_iter().map(|(key, value)| (key, value.into())).collect();
-    let mut setup = page::setup(ctx.project.as_ref(), None, &page::clock::Time::default())?;
+    let mut setup = setup.clone();
     setup.scripts.push(format!("window.KIT_PARAMS = {};", serde_json::Value::from(object)));
     Ok(Load { url: url.into(), wait_for: None, settle: page::SETTLE, timeout, setup })
 }
@@ -688,7 +688,7 @@ async fn capture(
     };
     let css = (clip.width as u32, clip.height as u32);
     let clear = Rgba { r: 0, g: 0, b: 0, a: Some(0.0) };
-    page.execute(SetDefaultBackgroundColorOverrideParams { color: Some(clear) }).await?;
+    page.cdp()?.execute(SetDefaultBackgroundColorOverrideParams { color: Some(clear) }).await?;
     let (format, quality) = match format {
         Format::Webp(Some(quality)) => (CaptureScreenshotFormat::Webp, Some(i64::from(quality))),
         _ => (CaptureScreenshotFormat::Png, None),
@@ -700,7 +700,7 @@ async fn capture(
         capture_beyond_viewport: Some(!fits),
         ..Default::default()
     };
-    let data = page.execute(params).await?.result.data;
+    let data = page.cdp()?.execute(params).await?.result.data;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;

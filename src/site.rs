@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::output::{missing, print_json, short, usage};
+use crate::output::{Fail, missing, print_json, short, usage};
 use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::{probe, slot, tools};
 
@@ -192,8 +192,7 @@ fn browse(
     let script = format!("({CHECKS})({options})");
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
-    let reports = browser::run(&chromium.path, timeout, &[], async |browser| {
-        browser.check_zone(&setup).await?;
+    let reports = page::run(&chromium.path, timeout, async |browser| {
         let mut reports = Vec::new();
         for url in &urls {
             let load = Load {
@@ -227,6 +226,11 @@ fn browse(
                 });
                 let visit = match visit.await {
                     Ok(visit) => visit,
+                    // A setting Chromium refused, such as the time zone, is no problem of the
+                    // page: it stops the check with exit 2.
+                    Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
+                        return Err(error);
+                    }
                     Err(error) => {
                         report.problems.push(format!("{width} {error:#}"));
                         break;

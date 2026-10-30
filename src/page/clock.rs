@@ -70,12 +70,11 @@ pub fn parse(text: &str) -> Result<Clock, String> {
     };
     let (date, time) = text.split_once('T').map_or((text, None), |(date, time)| (date, Some(time)));
     // Playwright's clock takes a time of 0 or less for "not set".
-    match sessions::date(date) {
-        None => return Err(wrong()),
-        Some(day) if day < 86_400 => {
-            return Err(format!("{text}: kit takes dates from 1970-01-02 on"));
-        }
-        Some(_) => {}
+    if !sessions::date_like(date) {
+        return Err(wrong());
+    }
+    if sessions::date(date).is_none_or(|day| day < 86_400) {
+        return Err(format!("{text}: no such date, or one before 1970-01-02"));
     }
     let Some(time) = time else { return Ok(Clock(format!("{date}T00:00"))) };
     let (clock, zone) = match time.find(['Z', '+', '-']) {
@@ -130,13 +129,17 @@ pub fn config<'de, D: serde::Deserializer<'de>>(
 }
 
 /// The script that installs Playwright's clock once per document, before the page's own
-/// scripts, and fixes it at `clock`, read by the page's native Date in its time zone.
+/// scripts, and fixes it at `clock`, read by the page's native Date in its time zone. The clock
+/// fakes `performance`, whose entries are then empty, so the native one stays for kit's own
+/// scripts under `Symbol.for('kit.performance')` (site.js reads the response status there).
 pub fn script(clock: &Clock, engine: Engine) -> String {
     let (engine, moment) =
         (serde_json::Value::from(engine.name()), serde_json::Value::from(clock.0.as_str()));
     format!(
         "(() => {{\nconst module = {{}};\n{SOURCE}\n\
-         if (!globalThis.__pwClock)\n  globalThis.__pwClock = (module.exports.inject())(globalThis, {engine});\n\
+         if (!globalThis.__pwClock) {{\n\
+         Object.defineProperty(globalThis, Symbol.for('kit.performance'), {{ value: globalThis.performance }});\n\
+         globalThis.__pwClock = (module.exports.inject())(globalThis, {engine});\n}}\n\
          const clock = globalThis.__pwClock;\n\
          clock.controller.setFixedTime(new clock.builtins.Date({moment}).getTime());\n}})();"
     )

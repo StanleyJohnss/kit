@@ -49,7 +49,7 @@ come from the transcript study described there.
     name or value, or `=` in its name. So does a `clock` that is not such a date or time from
     1970-01-02 on. A `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
     `/var/db/timezone/zoneinfo`) exits 2 only in the commands that use it, and so does a zone
-    Chromium itself refuses, checked once before the first page:
+    Chromium itself refuses, once the first page opens; `kit site check` stops there too:
 
     ```toml
     [page]

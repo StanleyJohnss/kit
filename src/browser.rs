@@ -272,22 +272,6 @@ impl Browser {
         Ok(tab)
     }
 
-    /// Exits 2 when Chromium refuses the setup's time zone, which the tz database knew but
-    /// Chromium's ICU does not. Commands call it once before their first page, so a refusal is
-    /// no problem of a page.
-    pub async fn check_zone(&self, setup: &Setup) -> Result<()> {
-        let Some(zone) = &setup.timezone else { return Ok(()) };
-        let tab = self.page(View::new(800, 600, None, false, false), &Setup::default()).await?;
-        let set = tab.page.execute(SetTimezoneOverrideParams::new(zone.name.clone())).await;
-        tab.close(self).await;
-        match set {
-            Err(error) if error.to_string().contains("Invalid timezone") => {
-                Err(usage(format!("{}: {}: Chromium does not know it", zone.from, zone.name)))
-            }
-            set => Ok(set.map(drop)?),
-        }
-    }
-
     async fn dispose(&self, context: BrowserContextId) {
         self.contexts.borrow_mut().retain(|id| *id != context);
         briefly(self.cdp.dispose_browser_context(context)).await;
@@ -714,7 +698,15 @@ impl Tab {
         })
         .await?;
         if let Some(zone) = &setup.timezone {
-            page.execute(SetTimezoneOverrideParams::new(zone.name.clone())).await?;
+            let set = page.execute(SetTimezoneOverrideParams::new(zone.name.clone())).await;
+            // The tz database knew the name, Chromium's ICU did not.
+            match set {
+                Err(error) if error.to_string().contains("Invalid timezone") => {
+                    let (from, name) = (zone.from, &zone.name);
+                    return Err(usage(format!("{from}: {name}: Chromium does not know it")));
+                }
+                set => set?,
+            };
         }
         for script in crate::page::scripts(setup, Engine::Chromium) {
             page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;

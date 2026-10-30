@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::input::{
     DispatchKeyEventParams, DispatchKeyEventType, InsertTextParams,
 };
@@ -20,9 +19,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::{HIDE_CARET, Plan, screenshot, write_capture};
-use crate::browser::{Browser, View};
-use crate::output::{FileResult, file_line, print_json, short, usage};
-use crate::page::{self, Load, SHOWN, Stop, Watch, evaluate};
+use crate::browser::View;
+use crate::output::{Fail, FileResult, file_line, print_json, short, usage};
+use crate::page::{self, Browser, Load, Page, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -635,7 +634,7 @@ fn unfollowed(stop: Stop, when: impl FnOnce() -> String) -> Stop {
 /// its stage, from one open to the next, and the other stages and views go on; a failed check
 /// stops nothing.
 pub async fn run(
-    browser: &Browser,
+    browser: Browser<'_>,
     plan: &Plan,
     steps: &Steps,
 ) -> (Vec<Entry>, Option<anyhow::Error>) {
@@ -709,7 +708,7 @@ async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Er
 /// the place of the lines and failures already listed and deletes the captures' files. With
 /// `check` the selectors are checked first, in the fresh tab, and a bad one is the error.
 async fn run_view(
-    browser: &Browser,
+    browser: Browser<'_>,
     run: &Run<'_>,
     check: bool,
 ) -> Result<Vec<anyhow::Error>, anyhow::Error> {
@@ -724,7 +723,7 @@ async fn run_view(
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
         if !checked.get() {
-            if let Some(error) = check_selectors(&tab.page, run.steps).await? {
+            if let Some(error) = check_selectors(tab, run.steps).await? {
                 invalid.replace(Some(error));
                 return Ok(());
             }
@@ -769,7 +768,7 @@ async fn run_view(
                 // The stage's captures after the change show another document.
                 Err(Stop::Reloaded(cause)) => {
                     run.forget(first);
-                    let url = tab.page.url().await.ok().flatten().unwrap_or_default();
+                    let url = tab.url().await.unwrap_or_default();
                     let cause = match cause {
                         Some(cause) => match cause.downcast_ref::<Unfollowed>() {
                             Some(Unfollowed(when)) => anyhow!("the page navigated to {url} {when}"),
@@ -790,6 +789,11 @@ async fn run_view(
     if let Some(invalid) = invalid.into_inner() {
         return Err(invalid);
     }
+    // A setting Chromium refused, such as the time zone, stops the run with exit 2.
+    let result = match result {
+        Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => return Err(error),
+        result => result,
+    };
     let mut seen = HashSet::new();
     for note in notes.into_inner() {
         if seen.insert(note.clone()) {
@@ -987,7 +991,7 @@ impl Run<'_> {
                 Ok(true) => {
                     ready = true;
                     // A page that came while kit waited for the one before shows up once.
-                    let url = page.url().await.ok().flatten().unwrap_or_default();
+                    let url = page.url().await.unwrap_or_default();
                     if urls.last() != Some(&url) {
                         urls.push(url);
                     }
@@ -1043,13 +1047,13 @@ impl Run<'_> {
                 let [x, y]: [f64; 2] =
                     find(page, Some(watch), target, CLICK, deadline, None).await?;
                 now();
-                page.click(Point::new(x, y)).await?;
+                page.cdp()?.click(Point::new(x, y)).await?;
             }
             Action::Hover(target) => {
                 let [x, y]: [f64; 2] =
                     find(page, Some(watch), target, CLICK, deadline, None).await?;
                 now();
-                page.move_mouse(Point::new(x, y)).await?;
+                page.cdp()?.move_mouse(Point::new(x, y)).await?;
             }
             Action::Fill(target, text) => {
                 // Clearing a field deletes its text in the script that finds it.
@@ -1061,7 +1065,7 @@ impl Run<'_> {
                 let _: bool = find(page, Some(watch), target, &script, deadline, fires).await?;
                 now();
                 if !text.is_empty() {
-                    page.execute(InsertTextParams::new(text.clone())).await?;
+                    page.cdp()?.execute(InsertTextParams::new(text.clone())).await?;
                 }
             }
             Action::Press(key, on) => {
@@ -1097,7 +1101,7 @@ impl Run<'_> {
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
                 let view = View { width: *width, height: *height, ..self.view.get() };
-                crate::browser::resize(page, view).await?;
+                crate::browser::resize(page.cdp()?, view).await?;
                 self.view.set(view);
             }
             Action::ScrollEnd(bottom) => {
@@ -1213,7 +1217,7 @@ async fn press(page: &Page, text: &str) -> Result<(), Stop> {
     for (name, bit) in &modifiers {
         bits |= bit;
         let key = get_key_definition(name).expect("combo checked the name");
-        page.execute(event(DispatchKeyEventType::RawKeyDown, key, bits, None)?).await?;
+        page.cdp()?.execute(event(DispatchKeyEventType::RawKeyDown, key, bits, None)?).await?;
     }
     let key = if bits & 8 != 0 { shifted(key) } else { key };
     let typed = key.text.or((key.key.chars().count() == 1).then_some(key.key));
@@ -1223,12 +1227,12 @@ async fn press(page: &Page, text: &str) -> Result<(), Stop> {
     } else {
         DispatchKeyEventType::RawKeyDown
     };
-    page.execute(event(down, key, bits, typed)?).await?;
-    page.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
+    page.cdp()?.execute(event(down, key, bits, typed)?).await?;
+    page.cdp()?.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
     for (name, bit) in modifiers.iter().rev() {
         bits &= !bit;
         let key = get_key_definition(name).expect("combo checked the name");
-        page.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
+        page.cdp()?.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
     }
     Ok(())
 }
@@ -1275,7 +1279,7 @@ async fn tick(
     }
     let Some([x, y]) = seen.point else { return Ok(()) };
     acting();
-    page.click(Point::new(x, y)).await?;
+    page.cdp()?.click(Point::new(x, y)).await?;
     // The control CHECKABLE kept, which a new document does not have.
     let script = format!(
         "(() => {{
@@ -1310,16 +1314,16 @@ async fn tick(
 /// move within the document, until the page shows the entry's URL.
 async fn navigate(page: &Page, watch: &Watch, offset: i64, deadline: Instant) -> Result<(), Stop> {
     let target = if offset == 0 {
-        page.execute(ReloadParams::default()).await?;
+        page.cdp()?.execute(ReloadParams::default()).await?;
         None
     } else {
-        let history = page.execute(GetNavigationHistoryParams::default()).await?.result;
+        let history = page.cdp()?.execute(GetNavigationHistoryParams::default()).await?.result;
         let index = usize::try_from(history.current_index + offset).ok();
         let Some(entry) = index.and_then(|index| history.entries.get(index)) else {
             let way = if offset < 0 { "back" } else { "forward" };
             return Err(Stop::Failed(anyhow!("there is no page to go {way} to")));
         };
-        page.execute(NavigateToHistoryEntryParams::new(entry.id)).await?;
+        page.cdp()?.execute(NavigateToHistoryEntryParams::new(entry.id)).await?;
         Some(entry.url.clone())
     };
     loop {

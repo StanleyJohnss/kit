@@ -14,10 +14,10 @@ use chromiumoxide::cdp::browser_protocol::page::{
 use serde::Deserialize;
 
 use crate::Ctx;
-use crate::browser::{self, Browser, View};
+use crate::browser::{self, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, missing, print_files, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::page::{self, Browser, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
 use crate::{dev, process, slot, tools};
 
@@ -266,11 +266,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut plan = plan(ctx, args)?;
     let slot = slot::browser(plan.load.timeout)?;
     if let Some(steps) = &plan.steps {
-        let (entries, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], {
-            async |browser| match browser.check_zone(&plan.load.setup).await {
-                Ok(()) => steps::run(browser, &plan, steps).await,
-                Err(error) => (Vec::new(), Some(error)),
-            }
+        let (entries, failure) = page::run(&plan.chromium, plan.load.timeout, {
+            async |browser| steps::run(browser, &plan, steps).await
         })?;
         drop(slot);
         return steps::print(ctx.json, &entries, failure);
@@ -279,10 +276,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // they are listed too.
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
-    let (files, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], async |browser| {
-        if let Err(error) = browser.check_zone(&plan.load.setup).await {
-            return (Vec::new(), Some(error));
-        }
+    let (files, failure) = page::run(&plan.chromium, plan.load.timeout, async |browser| {
         let mut files = Vec::new();
         for (url, paths) in targets {
             let load = Load { url: url.clone(), ..plan.load.clone() };
@@ -432,6 +426,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         None => Ok(Vec::new()),
     };
     let mut others = other_pages(&url)?;
+    // It may exit 2, so before the captures are cleared and the servers start.
+    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
     let chromium = tools::chromium().map_err(missing)?.path;
     if let Some(compare) = &compare {
         compare.clear()?;
@@ -462,7 +458,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         wait_for: args.wait_for,
         settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        setup: page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?,
+        setup,
     };
     Ok(Plan {
         chromium,
@@ -600,7 +596,7 @@ pub fn url_stem(url: &str) -> String {
 /// Takes one view and lists it in `files`, followed by its strips; with `--all`, each match
 /// and its strips.
 async fn capture(
-    browser: &Browser,
+    browser: Browser<'_>,
     plan: &Plan,
     load: &Load,
     view: View,
@@ -750,11 +746,7 @@ const HIDE_CARET: &str = "(() => {
 
 /// The captures of one view: the matches of `--selector`, the `--clip` box, the whole page or
 /// the viewport.
-async fn screenshot(
-    page: &chromiumoxide::Page,
-    plan: &Plan,
-    view: View,
-) -> Result<Vec<Vec<u8>>, Stop> {
+async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>, Stop> {
     let fits_view = |width: f64, height: f64| {
         width <= f64::from(view.width) && height <= f64::from(view.height)
     };
@@ -814,7 +806,7 @@ async fn screenshot(
         let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
         (Viewport { x: 0.0, y: 0.0, width, height, scale: 1.0 }, fits_view(width, height))
     } else {
-        let metrics = page.execute(GetLayoutMetricsParams::default()).await?.result;
+        let metrics = page.cdp()?.execute(GetLayoutMetricsParams::default()).await?.result;
         let visual = metrics.css_visual_viewport;
         let (width, height) =
             (f64::from(view.width) / visual.scale, f64::from(view.height) / visual.scale);
@@ -841,12 +833,7 @@ fn freeze(plan: &Plan) -> String {
 
 /// Captures `clip`, beyond the viewport unless it `fits`, after `--freeze` stops the
 /// animations again: a scroll to a match may have started new ones.
-async fn grab(
-    page: &chromiumoxide::Page,
-    plan: &Plan,
-    clip: Viewport,
-    fits: bool,
-) -> Result<Vec<u8>, Stop> {
+async fn grab(page: &Page, plan: &Plan, clip: Viewport, fits: bool) -> Result<Vec<u8>, Stop> {
     if plan.prepare.freeze {
         let _: bool = evaluate(page, freeze(plan)).await?;
     }
@@ -864,7 +851,7 @@ async fn grab(
         capture_beyond_viewport: Some(!fits),
         ..Default::default()
     };
-    let data = page.execute(params).await?.result.data;
+    let data = page.cdp()?.execute(params).await?.result.data;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
@@ -874,7 +861,7 @@ async fn grab(
 /// The whole-pixel box of the first element that matches `selector`, scrolled into view, and
 /// whether it fits the viewport.
 pub async fn element_clip(
-    page: &chromiumoxide::Page,
+    page: &Page,
     selector: &str,
     view: View,
 ) -> Result<(Viewport, bool), Stop> {
