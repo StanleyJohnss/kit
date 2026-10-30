@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::input::{
     DispatchKeyEventParams, DispatchKeyEventType, InsertTextParams,
 };
@@ -20,9 +19,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::{HIDE_CARET, Plan, screenshot, write_capture};
-use crate::browser::{Browser, View};
-use crate::output::{FileResult, file_line, print_json, short, usage};
-use crate::page::{self, Load, SHOWN, Stop, Watch, evaluate};
+use crate::browser::View;
+use crate::output::{self, FileResult, file_line, print_json, short, usage};
+use crate::page::{self, Browser, Load, Page, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -30,6 +29,8 @@ use crate::page::{self, Load, SHOWN, Stop, Watch, evaluate};
 struct File {
     /// A script that runs after every open, once the page is ready.
     on_open: Option<String>,
+    /// `[[steps]]`, or `[[step]]` as agents write it.
+    #[serde(alias = "step")]
     steps: Vec<Fields>,
 }
 
@@ -62,6 +63,7 @@ struct Fields {
     expect_visible: Option<String>,
     expect_hidden: Option<String>,
     expect_text: Option<String>,
+    exact: Option<bool>,
     #[serde(rename = "in")]
     within: Option<String>,
     expect_url: Option<String>,
@@ -156,7 +158,7 @@ impl Action {
                 | Check::Attr(css, ..)
                 | Check::Value(css, _),
             ) => vec![css],
-            Action::Check(Check::Text(_, within)) => within.iter().map(String::as_str).collect(),
+            Action::Check(Check::Text(_, within, _)) => within.iter().map(String::as_str).collect(),
             _ => Vec::new(),
         }
     }
@@ -166,8 +168,9 @@ impl Action {
 enum Check {
     Visible(String),
     Hidden(String),
-    /// The text, in lower case with runs of spaces as one, and the element it is looked for in.
-    Text(String, Option<String>),
+    /// The text as written, the element it is looked for in, and whether it must be the whole
+    /// visible text. The page flattens the spaces of both texts with one rule.
+    Text(String, Option<String>, bool),
     /// A regular expression of the URL resolved against the target, or of its glob.
     Url(String),
     Count(String, usize),
@@ -200,6 +203,18 @@ pub struct Steps {
     pub shoots: bool,
     /// The selectors of the steps, after the file and step that name them.
     selectors: Vec<(String, String)>,
+}
+
+impl Steps {
+    /// The end of a view's run, `--timeout` for each stage. A `--timeout` the clock holds once
+    /// may be too long for several stages, which exits with 2; `plan` checks it before the
+    /// browser starts.
+    pub fn view_deadline(&self, timeout: Duration) -> Result<Instant> {
+        let too_long = || usage(format!("--timeout {}: too long", timeout.as_secs()));
+        let stages = u32::try_from(self.stages.len()).ok();
+        let total = stages.and_then(|stages| timeout.checked_mul(stages));
+        output::deadline(total.ok_or_else(too_long)?).map_err(|_| too_long())
+    }
 }
 
 /// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
@@ -240,6 +255,9 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                 return Err(fail(format!(
                     "timeout goes with checks and steps that wait for an element, not {key}"
                 )));
+            }
+            Action::Press(_, None) if timeout.is_some() => {
+                return Err(fail("timeout goes with press only with on".into()));
             }
             Action::ScrollEnd(_) if timeout.is_some() => {
                 return Err(fail("timeout goes with checks and steps that wait for an element, not scroll to the top or bottom".into()));
@@ -345,6 +363,7 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         expect_visible,
         expect_hidden,
         expect_text,
+        exact,
         within,
         expect_url,
         expect_count,
@@ -358,6 +377,7 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
     } = fields;
     let pairs = [
         (within.is_some(), expect_text.is_some(), "in goes with expect-text"),
+        (exact.is_some(), expect_text.is_some(), "exact goes with expect-text"),
         (count.is_some(), expect_count.is_some(), "count goes with expect-count"),
         (attr.is_some(), expect_attr.is_some(), "attr goes with expect-attr"),
         (expect_count.is_some(), count.is_some(), "expect-count needs count = N"),
@@ -472,15 +492,19 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         check("expect-hidden", quoted(&css), Check::Hidden(css));
     }
     if let Some(text) = expect_text {
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() {
+        let flat = flat(&text);
+        if flat.is_empty() {
             return Err("expect-text is blank, and every text contains it".into());
         }
-        let shown = match &within {
-            Some(css) => format!("{} in {css:?}", quoted(&text)),
-            None => quoted(&text),
+        let exact = exact.unwrap_or(false);
+        let mut shown = match &within {
+            Some(css) => format!("{} in {css:?}", quoted(&flat)),
+            None => quoted(&flat),
         };
-        check("expect-text", shown, Check::Text(text.to_lowercase(), within));
+        if exact {
+            shown.push_str(" exact");
+        }
+        check("expect-text", shown, Check::Text(text, within, exact));
     }
     if let Some(url) = expect_url {
         check("expect-url", quoted(&url), Check::Url(url));
@@ -513,6 +537,14 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
             Err(format!("one action per step, not {}", keys.join(" and ")))
         }
     }
+}
+
+/// The text with runs of spaces as one by the rule of `flat` in the page: JavaScript's `\s` is
+/// Unicode's white space and U+FEFF, without U+0085.
+fn flat(text: &str) -> String {
+    let space = |char: char| char == '\u{feff}' || (char.is_whitespace() && char != '\u{85}');
+    let words: Vec<&str> = text.split(space).filter(|word| !word.is_empty()).collect();
+    words.join(" ")
 }
 
 /// A line of the run's output: a capture, or a check, a script's value or a warning.
@@ -635,7 +667,7 @@ fn unfollowed(stop: Stop, when: impl FnOnce() -> String) -> Stop {
 /// its stage, from one open to the next, and the other stages and views go on; a failed check
 /// stops nothing.
 pub async fn run(
-    browser: &Browser,
+    browser: Browser<'_>,
     plan: &Plan,
     steps: &Steps,
 ) -> (Vec<Entry>, Option<anyhow::Error>) {
@@ -709,13 +741,13 @@ async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Er
 /// the place of the lines and failures already listed and deletes the captures' files. With
 /// `check` the selectors are checked first, in the fresh tab, and a bad one is the error.
 async fn run_view(
-    browser: &Browser,
+    browser: Browser<'_>,
     run: &Run<'_>,
     check: bool,
 ) -> Result<Vec<anyhow::Error>, anyhow::Error> {
     let start = run.out.borrow().len();
     let timeout = run.plan.load.timeout;
-    let deadline = Instant::now() + timeout * run.steps.stages.len() as u32;
+    let deadline = run.steps.view_deadline(timeout)?;
     let failures = RefCell::new(Vec::new());
     let notes = RefCell::new(Vec::new());
     let (checked, invalid) = (Cell::new(!check), RefCell::new(None));
@@ -724,7 +756,7 @@ async fn run_view(
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
         if !checked.get() {
-            if let Some(error) = check_selectors(&tab.page, run.steps).await? {
+            if let Some(error) = check_selectors(tab, run.steps).await? {
                 invalid.replace(Some(error));
                 return Ok(());
             }
@@ -769,7 +801,7 @@ async fn run_view(
                 // The stage's captures after the change show another document.
                 Err(Stop::Reloaded(cause)) => {
                     run.forget(first);
-                    let url = tab.page.url().await.ok().flatten().unwrap_or_default();
+                    let url = tab.url().await.unwrap_or_default();
                     let cause = match cause {
                         Some(cause) => match cause.downcast_ref::<Unfollowed>() {
                             Some(Unfollowed(when)) => anyhow!("the page navigated to {url} {when}"),
@@ -987,7 +1019,7 @@ impl Run<'_> {
                 Ok(true) => {
                     ready = true;
                     // A page that came while kit waited for the one before shows up once.
-                    let url = page.url().await.ok().flatten().unwrap_or_default();
+                    let url = page.url().await.unwrap_or_default();
                     if urls.last() != Some(&url) {
                         urls.push(url);
                     }
@@ -1043,13 +1075,13 @@ impl Run<'_> {
                 let [x, y]: [f64; 2] =
                     find(page, Some(watch), target, CLICK, deadline, None).await?;
                 now();
-                page.click(Point::new(x, y)).await?;
+                page.cdp()?.click(Point::new(x, y)).await?;
             }
             Action::Hover(target) => {
                 let [x, y]: [f64; 2] =
                     find(page, Some(watch), target, CLICK, deadline, None).await?;
                 now();
-                page.move_mouse(Point::new(x, y)).await?;
+                page.cdp()?.move_mouse(Point::new(x, y)).await?;
             }
             Action::Fill(target, text) => {
                 // Clearing a field deletes its text in the script that finds it.
@@ -1061,7 +1093,7 @@ impl Run<'_> {
                 let _: bool = find(page, Some(watch), target, &script, deadline, fires).await?;
                 now();
                 if !text.is_empty() {
-                    page.execute(InsertTextParams::new(text.clone())).await?;
+                    page.cdp()?.execute(InsertTextParams::new(text.clone())).await?;
                 }
             }
             Action::Press(key, on) => {
@@ -1097,7 +1129,7 @@ impl Run<'_> {
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
                 let view = View { width: *width, height: *height, ..self.view.get() };
-                crate::browser::resize(page, view).await?;
+                crate::browser::resize(page.cdp()?, view).await?;
                 self.view.set(view);
             }
             Action::ScrollEnd(bottom) => {
@@ -1213,7 +1245,7 @@ async fn press(page: &Page, text: &str) -> Result<(), Stop> {
     for (name, bit) in &modifiers {
         bits |= bit;
         let key = get_key_definition(name).expect("combo checked the name");
-        page.execute(event(DispatchKeyEventType::RawKeyDown, key, bits, None)?).await?;
+        page.cdp()?.execute(event(DispatchKeyEventType::RawKeyDown, key, bits, None)?).await?;
     }
     let key = if bits & 8 != 0 { shifted(key) } else { key };
     let typed = key.text.or((key.key.chars().count() == 1).then_some(key.key));
@@ -1223,12 +1255,12 @@ async fn press(page: &Page, text: &str) -> Result<(), Stop> {
     } else {
         DispatchKeyEventType::RawKeyDown
     };
-    page.execute(event(down, key, bits, typed)?).await?;
-    page.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
+    page.cdp()?.execute(event(down, key, bits, typed)?).await?;
+    page.cdp()?.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
     for (name, bit) in modifiers.iter().rev() {
         bits &= !bit;
         let key = get_key_definition(name).expect("combo checked the name");
-        page.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
+        page.cdp()?.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
     }
     Ok(())
 }
@@ -1275,7 +1307,7 @@ async fn tick(
     }
     let Some([x, y]) = seen.point else { return Ok(()) };
     acting();
-    page.click(Point::new(x, y)).await?;
+    page.cdp()?.click(Point::new(x, y)).await?;
     // The control CHECKABLE kept, which a new document does not have.
     let script = format!(
         "(() => {{
@@ -1310,16 +1342,16 @@ async fn tick(
 /// move within the document, until the page shows the entry's URL.
 async fn navigate(page: &Page, watch: &Watch, offset: i64, deadline: Instant) -> Result<(), Stop> {
     let target = if offset == 0 {
-        page.execute(ReloadParams::default()).await?;
+        page.cdp()?.execute(ReloadParams::default()).await?;
         None
     } else {
-        let history = page.execute(GetNavigationHistoryParams::default()).await?.result;
+        let history = page.cdp()?.execute(GetNavigationHistoryParams::default()).await?.result;
         let index = usize::try_from(history.current_index + offset).ok();
         let Some(entry) = index.and_then(|index| history.entries.get(index)) else {
             let way = if offset < 0 { "back" } else { "forward" };
             return Err(Stop::Failed(anyhow!("there is no page to go {way} to")));
         };
-        page.execute(NavigateToHistoryEntryParams::new(entry.id)).await?;
+        page.cdp()?.execute(NavigateToHistoryEntryParams::new(entry.id)).await?;
         Some(entry.url.clone())
     };
     loop {
@@ -1406,8 +1438,8 @@ async fn expect(
     let json = match check {
         Check::Visible(css) => serde_json::json!({ "kind": "visible", "css": css }),
         Check::Hidden(css) => serde_json::json!({ "kind": "hidden", "css": css }),
-        Check::Text(text, within) => {
-            serde_json::json!({ "kind": "text", "text": text, "in": within })
+        Check::Text(text, within, exact) => {
+            serde_json::json!({ "kind": "text", "text": text, "in": within, "exact": exact })
         }
         Check::Url(pattern) => serde_json::json!({ "kind": "url", "pattern": pattern }),
         Check::Count(css, count) => {
@@ -1478,11 +1510,16 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
       const scope = check.in ? all(check.in)[0] : document.body;
       if (!scope) return [false, `no match for ${check.in}`];
       if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
+      const wanted = flat(check.text);
       const text = flat(`${scope.innerText} ${shadowText(scope)}`);
-      const at = text.toLowerCase().indexOf(check.text);
+      if (check.exact) {
+        const seen = `"${cut(text, 120)}"`;
+        return text === wanted ? [true, seen] : [false, `the text is ${seen}`];
+      }
+      const at = text.toLowerCase().indexOf(wanted.toLowerCase());
       if (at < 0) return [false, `the text is "${cut(text, 120)}"`];
       const from = Math.max(0, at - 20);
-      return [true, `"${from ? '…' : ''}${cut(text.slice(from), check.text.length + 40)}"`];
+      return [true, `"${from ? '…' : ''}${cut(text.slice(from), wanted.length + 40)}"`];
     }
     case 'url':
       return [new RegExp(check.pattern).test(location.href), location.href];
@@ -1660,3 +1697,20 @@ const SCROLL: &str = "(() => {
   }
   return true;
 })()";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::Fail;
+
+    #[test]
+    fn a_timeout_too_long_for_the_stages_is_a_usage_error() {
+        // The clock holds this timeout once, not twice.
+        let timeout = Duration::from_secs(u64::MAX / 4);
+        let stage = || Stage { label: String::new(), url: String::new(), steps: Vec::new() };
+        let stages = vec![stage(), stage()];
+        let steps = Steps { on_open: None, stages, shoots: false, selectors: Vec::new() };
+        let error = steps.view_deadline(timeout).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
+    }
+}

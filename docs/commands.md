@@ -210,6 +210,7 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--dpr N`: by default 2 for widths under 600, else 1.
 - `--mobile`: isMobile and touch (47 scripts).
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
+  A width or scheme listed twice exits with 2, from the flags or from `kit.toml`.
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
@@ -339,7 +340,8 @@ preset too; `width` and `scheme` need at least one value.
 
 `kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
 checks and saves the captures the file names. The file is TOML: an optional `on-open` script
-and a list of `[[steps]]`, one action or check each. The example is the Mini App screens of a box review session (the
+and a list of `[[steps]]` (or `[[step]]`; a file with both is a TOML error), one action or
+check each. The example is the Mini App screens of a box review session (the
 scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
 
 ```toml
@@ -438,15 +440,15 @@ The actions:
   `chat-dark.png`, `chat-end-light.png` and so on.
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
-`timeout = MS` in a step that waits for an element, or in a check, sets its own limit. A
-mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
-step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
-do a key or combo `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
-`open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`, `viewport` or
-`scroll = "top"`/`"bottom"`, two captures that write one
-file, an `--out` file name and a target that is not a URL. A selector the browser cannot parse exits
-with 2 once the browser has started, before any step runs: `menu.toml: step 3: div!: not a
-valid CSS selector`. A file with no `shot` step writes
+`timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
+sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
+step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
+not know its line; so do a key or combo `press` does not know, a blank `click-text` or
+`expect-text`, a `timeout` on `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`,
+`viewport`, `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one
+file, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
+URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
+step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
@@ -515,9 +517,11 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
 - `expect-hidden = "CSS"`: no match is visible, or there is none. FAIL names the visible one,
   `button.inner "Save" in the shadow root of x-form`.
 - `expect-text = "..."`, with `in = "CSS"` for the first match instead of the page: the visible
-  text contains the string, ignoring case and runs of spaces as `click-text` does. The text of
-  open shadow roots follows the element's own, and a hidden `in` element has none. FAIL prints
-  the first 120 characters of the text searched.
+  text contains the string, ignoring case and runs of spaces as `click-text` does; with
+  `exact = true` the whole visible text, runs of spaces as one and case kept, equals it. The
+  text of open shadow roots follows the element's own in both forms, not where its host
+  stands (`Total due 12 €` for `Total <x-price> due` with `12 €` in its shadow root), and a
+  hidden `in` element has none. FAIL prints the first 120 characters of the text searched.
 - `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
   `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
   a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the
