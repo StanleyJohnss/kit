@@ -188,6 +188,9 @@ struct Checked {
 #[derive(Serialize)]
 struct Report {
     url: String,
+    /// Whether the report is a `[[site.expect]]` rule's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    rule: bool,
     /// The method of a `[[site.expect]]` rule other than GET.
     #[serde(skip_serializing_if = "Option::is_none")]
     method: Option<String>,
@@ -202,7 +205,8 @@ struct Report {
 impl Report {
     fn new(url: &str) -> Report {
         let (problems, warnings, notes) = (vec![], vec![], vec![]);
-        Report { url: url.to_owned(), method: None, status: None, problems, warnings, notes }
+        let (rule, method, status) = (false, None, None);
+        Report { url: url.to_owned(), rule, method, status, problems, warnings, notes }
     }
 }
 
@@ -282,12 +286,11 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         if process::interrupted() != 0 {
             bail!("interrupted");
         }
-        let indexable = config.and_then(|config| config.site.indexable).unwrap_or(true);
         let most = most(live::MAX_PAGES);
         let locale = locale.as_ref();
-        let rules = config.map_or(&[][..], |config| &config.site.expect);
-        let reports =
-            live::check(&live, &origin, &listed, rules, most, indexable, timeout, locale)?;
+        let none = SiteConfig::default();
+        let settings = config.map_or(&none, |config| &config.site);
+        let reports = live::check(&live, &origin, &listed, settings, most, timeout, locale)?;
         groups.push((live, reports));
     }
     print(ctx.json, &groups)?;

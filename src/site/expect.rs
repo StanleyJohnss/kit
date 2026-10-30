@@ -4,6 +4,9 @@
 use reqwest::Method;
 use reqwest::header::{HeaderMap, HeaderName};
 use serde::Deserialize;
+use url::Url;
+
+use crate::page;
 
 /// One rule, checked when kit.toml is read, so a mistake exits 2 before any request.
 #[derive(Debug, Deserialize)]
@@ -13,7 +16,8 @@ pub struct Expect {
     pub path: String,
     pub method: Method,
     pub status: Option<u16>,
-    /// Each header must be present and hold its value, in any case.
+    /// Each header must be present with its value as the whole value or one of its
+    /// comma-separated items, in any case.
     headers: Vec<(HeaderName, String)>,
     /// Each header must be missing.
     absent: Vec<HeaderName>,
@@ -24,8 +28,7 @@ pub struct Expect {
 #[serde(deny_unknown_fields)]
 struct Rule {
     path: String,
-    #[serde(default)]
-    method: Verb,
+    method: Option<String>,
     status: Option<u16>,
     #[serde(default)]
     headers: toml::Table,
@@ -33,26 +36,34 @@ struct Rule {
     absent: Vec<String>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-enum Verb {
-    #[default]
-    Get,
-    Head,
-    Post,
-    Options,
-}
+/// The methods a rule may use.
+const METHODS: [Method; 4] = [Method::GET, Method::HEAD, Method::POST, Method::OPTIONS];
 
 impl TryFrom<Rule> for Expect {
     type Error = String;
 
     fn try_from(rule: Rule) -> Result<Expect, String> {
         let Rule { path, method, status, headers, absent } = rule;
-        let at = format!("[[site.expect]] {path}");
-        // A path that starts with `//` names another host.
-        if !path.starts_with('/') || path.starts_with("//") || path.contains('#') {
+        let at = format!("[[site.expect]] {}", path.escape_debug());
+        // URL parsing drops tabs and newlines, and reads `//host` and `/\host` as a host.
+        let stand_in = Url::parse("https://kit.invalid/").expect("a URL");
+        let on_site = page::on_site(&stand_in, &path).is_some();
+        if !on_site
+            || !path.starts_with('/')
+            || path.contains('#')
+            || path.contains(char::is_control)
+        {
             return Err(format!("{at}: path is not a path such as /login or /search?q=x"));
         }
+        let method = match method {
+            None => Method::GET,
+            Some(method) => METHODS
+                .into_iter()
+                .find(|known| known.as_str().eq_ignore_ascii_case(&method))
+                .ok_or_else(|| {
+                    format!("{at}: method {method:?} is not GET, HEAD, POST or OPTIONS")
+                })?,
+        };
         if status.is_some_and(|status| !(100..=599).contains(&status)) {
             return Err(format!("{at}: status is not 100 to 599"));
         }
@@ -75,12 +86,6 @@ impl TryFrom<Rule> for Expect {
         if status.is_none() && expected.is_empty() && absent.is_empty() {
             return Err(format!("{at}: checks nothing: give status, headers or absent"));
         }
-        let method = match method {
-            Verb::Get => Method::GET,
-            Verb::Head => Method::HEAD,
-            Verb::Post => Method::POST,
-            Verb::Options => Method::OPTIONS,
-        };
         Ok(Expect { path, method, status, headers: expected, absent })
     }
 }
@@ -107,7 +112,8 @@ impl Expect {
             // A header sent more than once, such as two Content-Security-Policy lines, counts
             // as one, its values joined as HTTP joins them.
             let value = values.join(", ");
-            if !value.to_lowercase().contains(&expected.to_lowercase()) {
+            let matches = |text: &str| text.trim().eq_ignore_ascii_case(expected.trim());
+            if !matches(&value) && !value.split(',').any(matches) {
                 problems.push(format!("header {name} {value:?}, expected {expected:?}"));
             }
         }

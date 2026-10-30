@@ -22,8 +22,8 @@ use url::Url;
 
 use super::expect::Expect;
 use super::{
-    MAX_SITEMAPS, Report, SITEMAPS, bare, body, capped, locs, moved, read, sitemap_text,
-    sitemaps_cut,
+    MAX_SITEMAPS, Report, SITEMAPS, SiteConfig, bare, body, capped, locs, moved, read,
+    sitemap_text, sitemaps_cut,
 };
 use crate::origin::Origin;
 use crate::process;
@@ -62,6 +62,8 @@ struct Live<'a> {
     most: usize,
     /// The headers for the site's host over https.
     origin: &'a Origin,
+    /// The `[[site.expect]]` rules.
+    rules: &'a [Expect],
 }
 
 /// The pages of the sitemaps read, each once, moved onto the site; `early` when an index's
@@ -75,15 +77,14 @@ struct Gathered {
 
 /// The reports, in order: http:// and the www twin, robots.txt, the sitemaps, the pages, the
 /// first `most` of a sitemap's, and the `[[site.expect]]` rules. A certificate that expires
-/// soon is a warning on the first report of an https:// URL on its host.
-#[allow(clippy::too_many_arguments)]
-pub fn check(
+/// soon is a warning on the first report of an https:// URL on its host. `settings` gives
+/// `indexable` and the rules.
+pub fn check<'a>(
     site: &Url,
-    origin: &Origin,
+    origin: &'a Origin,
     listed: &[Url],
-    rules: &[Expect],
+    settings: &'a SiteConfig,
     most: usize,
-    indexable: bool,
     timeout: Duration,
     locale: Option<&crate::page::Locale>,
 ) -> Result<Vec<Report>> {
@@ -99,8 +100,10 @@ pub fn check(
         .with_custom_certificate_verifier(certificates.clone())
         .with_no_client_auth();
     let client = builder.tls_backend_preconfigured(tls).build()?;
-    let live = Live { client, site: site.clone(), timeout, most, origin };
-    let mut reports = reports(&live, site, listed, rules, indexable)?;
+    let rules = &settings.expect;
+    let indexable = settings.indexable.unwrap_or(true);
+    let live = Live { client, site: site.clone(), timeout, most, origin, rules };
+    let mut reports = reports(&live, site, listed, indexable)?;
     if process::interrupted() != 0 {
         anyhow::bail!("interrupted");
     }
@@ -128,17 +131,18 @@ fn on_host(url: &str, host: &str) -> bool {
     url.scheme() == "https" && name.trim_start_matches('[').trim_end_matches(']') == host
 }
 
-fn reports(
-    live: &Live,
-    site: &Url,
-    listed: &[Url],
-    rules: &[Expect],
-    indexable: bool,
-) -> Result<Vec<Report>> {
+fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<Vec<Report>> {
     let mut reports: Vec<Report> = live.entries().iter().map(|from| live.entry(from)).collect();
-    let (robots, named) = live.robots(indexable);
+    let (mut robots, named) = live.robots(indexable);
     // Nothing else answers when robots.txt did not load.
     let reached = robots.status.is_some();
+    let skipped = live.rules.len();
+    if !reached && skipped > 0 {
+        let rules = if skipped == 1 { "rule" } else { "rules" };
+        let line =
+            format!("[[site.expect]]: {skipped} {rules} not checked (robots.txt did not load)");
+        robots.warnings.push(line);
+    }
     reports.push(robots);
     if !reached {
         return Ok(reports);
@@ -187,29 +191,33 @@ fn reports(
     if let Some((cut, report)) = cut.zip(reports.get_mut(first)) {
         report.warnings.push(cut);
     }
-    // A signal caught for a dev server kit started ends the checks early, as in `pages`.
-    let rules = rules.iter().take_while(|_| process::interrupted() == 0);
-    reports.extend(rules.map(|rule| live.expect(rule)));
+    reports.extend(live.parallel(live.rules, |rule| live.expect(rule)));
     Ok(reports)
 }
 
 impl Live<'_> {
     /// The pages' reports, in order, PARALLEL pages at a time.
     fn pages(&self, urls: &[Url], indexable: bool) -> Vec<Report> {
-        let (images, next) = (Images::default(), AtomicUsize::new(0));
+        let images = Images::default();
+        self.parallel(urls, |url| self.page(url, indexable, &images))
+    }
+
+    /// The reports of `check` on each item, in order, PARALLEL items at a time.
+    fn parallel<T: Sync>(&self, items: &[T], check: impl Fn(&T) -> Report + Sync) -> Vec<Report> {
+        let next = AtomicUsize::new(0);
         let mut done: Vec<(usize, Report)> = thread::scope(|scope| {
             let worker = || {
                 let mut done = Vec::new();
                 // A signal caught for a dev server kit started ends the checks early.
                 while process::interrupted() == 0 {
                     let at = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(url) = urls.get(at) else { return done };
-                    done.push((at, self.page(url, indexable, &images)));
+                    let Some(item) = items.get(at) else { return done };
+                    done.push((at, check(item)));
                 }
                 done
             };
             let workers: Vec<_> =
-                (0..PARALLEL.min(urls.len())).map(|_| scope.spawn(worker)).collect();
+                (0..PARALLEL.min(items.len())).map(|_| scope.spawn(worker)).collect();
             let joined = workers.into_iter().map(|worker| worker.join());
             joined
                 .flat_map(|done| done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
@@ -467,8 +475,17 @@ impl Live<'_> {
 
     /// A `[[site.expect]]` rule's path, asked once with its method and no redirect followed.
     fn expect(&self, rule: &Expect) -> Report {
-        let url = self.site.join(&rule.path).expect("a checked path joins an https URL");
+        let url = match self.site.join(&rule.path) {
+            Ok(url) => url,
+            Err(error) => {
+                let mut report = Report::new(&rule.path);
+                report.rule = true;
+                report.problems.push(format!("{} does not join {}: {error}", rule.path, self.site));
+                return report;
+            }
+        };
         let mut report = Report::new(bare(&url).as_str());
+        report.rule = true;
         report.method = (rule.method != Method::GET).then(|| rule.method.to_string());
         match self.send(rule.method.clone(), &url) {
             Ok(response) => {
