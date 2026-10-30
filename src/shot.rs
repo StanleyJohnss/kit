@@ -69,6 +69,8 @@ pub struct Args {
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
     reduced_motion: Option<bool>,
+    #[command(flatten)]
+    time: page::clock::Time,
     /// Capture the whole page instead of the viewport. --full=false turns off kit.toml's full.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
@@ -454,7 +456,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         wait_for: args.wait_for,
         settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        setup: page::setup(ctx.project.as_ref(), args.reduced_motion),
+        setup: page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time),
     };
     Ok(Plan {
         chromium,

@@ -29,17 +29,33 @@ come from the transcript study described there.
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
       `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
       `kit render` has no such flag and follows the key, so a template's
-      `prefers-reduced-motion` rules apply under it.
+      `prefers-reduced-motion` rules apply under it;
+    - `clock`, the moment the page's `Date` stands at, as Playwright's `clock.setFixedTime`
+      fixes it: `2026-09-14`, `2026-09-14T12:00`, `2026-09-14T12:00:30.5` or the same with `Z`
+      or an offset such as `+03:00`. A time without an offset, and a date alone at midnight,
+      are local to the page's time zone. `Date.now()`, `new Date()` and `Intl.DateTimeFormat`
+      without a date return that moment for good, while timers, `requestAnimationFrame` and
+      `performance.now()` run on. The clock is Playwright 1.63's own script
+      (`vendor/playwright-clock/`), installed in every document before its scripts. Workers
+      and cross-site iframes keep the real clock. `--clock ISO` of `kit shot`, `kit probe` and
+      `kit site check` overrides the key, `--clock=false` turns it off;
+    - `timezone`, the page's time zone instead of the machine's, a name of the tz database
+      such as `Europe/Moscow` or `UTC`, as Playwright's `timezoneId` sets it; `--timezone TZ`
+      overrides it. Unlike `TZ=`, it keeps the shared Chromium.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
-    name or value, or `=` in its name:
+    name or value, or `=` in its name. So does a `clock` that is not such a date or time from
+    1970 on, and a `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
+    `/var/db/timezone/zoneinfo`); a zone Chromium itself refuses exits 2 once it has started:
 
     ```toml
     [page]
     storage = { "acme.locale" = "en", "verifio:lang" = "en" }
     cookies = { site_consent = "all" }
     reduced_motion = true
+    clock = "2026-09-14T12:00Z"
+    timezone = "Europe/Moscow"
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
@@ -206,6 +222,12 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
+- `--clock ISO` fixes the page's `Date` at a moment, such as `2026-09-14T12:00Z`, and
+  `--timezone TZ` sets its time zone, such as `Europe/Moscow`, as `clock` and `timezone` of
+  `[page]` do, in every mode (`--pages`, `--serve`, `--compare` and `--steps` included);
+  `--clock=false` turns off `clock` of `[page]`. Agents shot pages at a fixed date ~114 times
+  with scratch scripts (`clockshot.mjs`): acme's member Studio at `2026-09-14T12:00Z` shows
+  «14 сент.» where today's date shows «Сегодня».
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
@@ -294,7 +316,8 @@ Flags, with what agents used in ~480 scratch scripts:
 Each capture:
 
 1. opens the target in a fresh browser context with the `[page]` setup in place before the
-   page's scripts run: consent and `storage` in `localStorage`, `cookies`, reduced motion;
+   page's scripts run: the clock, consent and `storage` in `localStorage`, `cookies`, reduced
+   motion, the time zone;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and the
    `--hide` elements, unsticks with `--unstick`, then for each screenshot scrolls to the match
@@ -567,7 +590,8 @@ Flags:
 
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
   and 1440 with 390 26 times). `--height` is 900, `--mobile` emulates a phone, and the device
-  pixel ratio is 2 under 600 px, as in `kit shot`. `--reduced-motion` works as in `kit shot`.
+  pixel ratio is 2 under 600 px, as in `kit shot`. `--reduced-motion`, `--clock` and
+  `--timezone` work as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
@@ -1540,9 +1564,9 @@ with a line break exit with 2, and so does a `--timeout` too large for the clock
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--timeout 30]` opens
-every page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
-`tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
+`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--clock ISO]
+[--timezone TZ] [--timeout 30]` opens every page of a site at each width and checks it the way
+`~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
 1440, 390 and 360; a width outside 1 to 10000 and an empty `widths` exit 2. A phone-only site,
 such as box's Mini App, takes its own width:
 
@@ -1562,8 +1586,8 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
-`--reduced-motion`, network idle, fonts, a fresh start when the dev server reloads the page). The
-problems, one line each, after the page's path:
+`--reduced-motion`, `--clock` and `--timezone`, network idle, fonts, a fresh start when the dev
+server reloads the page). The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"

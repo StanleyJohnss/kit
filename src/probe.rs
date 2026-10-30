@@ -58,6 +58,8 @@ pub struct Args {
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
     reduced_motion: Option<bool>,
+    #[command(flatten)]
+    time: page::clock::Time,
     /// Measure the elements that match a CSS selector; repeat it for more selectors.
     #[arg(long, value_name = "CSS")]
     select: Vec<String>,
@@ -239,7 +241,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         wait_for: args.wait_for.clone(),
         settle: args.settle.map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        setup: page::setup(ctx.project.as_ref(), args.reduced_motion),
+        setup: page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time),
     };
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let options = serde_json::json!({ "selects": args.select, "styles": styles, "crops": shown });

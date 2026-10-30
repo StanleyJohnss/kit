@@ -20,7 +20,8 @@ use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, ScreenOrientation, ScreenOrientationType, SetDeviceMetricsOverrideParams,
-    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetTouchEmulationEnabledParams,
+    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetTimezoneOverrideParams,
+    SetTouchEmulationEnabledParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, FontFamilies, SetFontFamiliesParams,
@@ -35,7 +36,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 
 use crate::output::usage;
-use crate::page::Setup;
+use crate::page::{Engine, Setup};
 use crate::process;
 use crate::project::state_dir;
 use crate::tools;
@@ -696,8 +697,18 @@ impl Tab {
             features: Some(features.map(|(name, value)| MediaFeature::new(name, value)).to_vec()),
         })
         .await?;
-        for script in &setup.scripts {
-            page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script.clone())).await?;
+        if let Some(zone) = &setup.timezone {
+            let set = page.execute(SetTimezoneOverrideParams::new(zone.clone())).await;
+            // The tz database knew the name, Chromium's ICU did not.
+            if let Err(error) = set {
+                if error.to_string().contains("Invalid timezone") {
+                    return Err(usage(format!("--timezone {zone}: Chromium does not know it")));
+                }
+                return Err(error.into());
+            }
+        }
+        for script in crate::page::scripts(setup, Engine::Chromium) {
+            page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
         }
         Ok(())
     }

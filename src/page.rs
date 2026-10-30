@@ -29,8 +29,36 @@ use crate::browser::{Browser, Tab, View};
 use crate::output::usage;
 use crate::project::{Project, absolute};
 
+pub mod clock;
+
 /// The pause once fonts have loaded, unless a command is told otherwise.
 pub const SETTLE: Duration = Duration::from_millis(400);
+
+/// A browser engine kit drives.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    Chromium,
+    Webkit,
+}
+
+impl Engine {
+    pub fn name(self) -> &'static str {
+        match self {
+            Engine::Chromium => "chromium",
+            Engine::Webkit => "webkit",
+        }
+    }
+
+    /// What a capture's name gets for the engine: Chromium's names stay as they are.
+    #[allow(dead_code, reason = "--engine names its captures with it")]
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Engine::Chromium => "",
+            Engine::Webkit => "-webkit",
+        }
+    }
+}
 
 /// `[page]` in kit.toml: how the browser commands open the project's pages.
 #[derive(Debug, Default, Deserialize)]
@@ -47,6 +75,12 @@ pub struct PageConfig {
     /// prefers-reduced-motion: reduce, unless a command's --reduced-motion=false says otherwise.
     #[serde(default)]
     reduced_motion: bool,
+    /// The moment the page's Date stands at, unless a command's --clock says otherwise.
+    #[serde(default, deserialize_with = "clock::config")]
+    clock: Option<clock::Clock>,
+    /// The page's time zone, unless a command's --timezone says otherwise.
+    #[serde(default, deserialize_with = "clock::config_zone")]
+    timezone: Option<String>,
     /// CSS selectors of the elements `kit shot` hides.
     #[serde(default)]
     hide: Vec<String>,
@@ -119,19 +153,40 @@ pub struct Setup {
     pub cookies: Vec<(String, String)>,
     /// prefers-reduced-motion: reduce instead of no-preference.
     pub reduced_motion: bool,
+    /// The moment the page's Date stands at.
+    pub clock: Option<clock::Clock>,
+    /// The page's time zone instead of the machine's.
+    pub timezone: Option<String>,
 }
 
-/// The setup of the project's pages from `[page]`: consent and storage items, cookies and
-/// reduced motion, which `reduced_motion` from a command's flag turns on or off.
-pub fn setup(project: Option<&Project>, reduced_motion: Option<bool>) -> Setup {
+/// The setup of the project's pages from `[page]`: consent and storage items, cookies, reduced
+/// motion, the clock and the time zone, which a command's flags override.
+pub fn setup(project: Option<&Project>, reduced_motion: Option<bool>, time: &clock::Time) -> Setup {
     let config = project.map(|project| &project.config.page);
+    let clock = match &time.clock {
+        Some(clock::Flag::Off) => None,
+        Some(clock::Flag::At(clock)) => Some(clock.clone()),
+        None => config.and_then(|config| config.clock.clone()),
+    };
     Setup {
         scripts: project.and_then(storage_script).into_iter().collect(),
         cookies: config.map(|config| config.cookies.clone()).unwrap_or_default(),
         reduced_motion: reduced_motion
             .or(config.map(|config| config.reduced_motion))
             .unwrap_or(false),
+        clock,
+        timezone: time
+            .timezone
+            .clone()
+            .or_else(|| config.and_then(|config| config.timezone.clone())),
     }
+}
+
+/// The scripts a page of `engine` runs before its own, in order: the clock first, so the
+/// others see it too, then the setup's.
+pub fn scripts(setup: &Setup, engine: Engine) -> Vec<String> {
+    let clock = setup.clock.as_ref().map(|clock| clock::script(clock, engine));
+    clock.into_iter().chain(setup.scripts.iter().cloned()).collect()
 }
 
 /// The selectors of the elements `kit shot` hides on the project's pages.
