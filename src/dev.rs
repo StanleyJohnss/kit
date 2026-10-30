@@ -301,6 +301,22 @@ fn stop_started(started: Started) {
     }
 }
 
+/// Stops the servers that run in the folder at `path`, a temporary worktree a killed kit left,
+/// and removes their files: their key is that worktree's, which no later call names.
+pub fn stop_in(path: &Path) {
+    let Ok(keys) = process::list(PREFIX) else { return };
+    for key in keys {
+        let Ok(Some(record)) = process::read(&key) else { continue };
+        if !record.cwd.starts_with(path) {
+            continue;
+        }
+        match process::stop(&key, GRACE) {
+            Ok(_) => remove_files(&key),
+            Err(error) => note(&format!("kit: warning: stopping {key}: {error:#}")),
+        }
+    }
+}
+
 /// Removes the log and the start lock of the server `key` names.
 fn remove_files(key: &str) {
     if let Ok(state) = state_dir() {
