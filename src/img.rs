@@ -1335,7 +1335,7 @@ impl Drop for Staged {
 /// Where a write to `path` goes: through the symlinks of this user, as other image tools write,
 /// also when the last one points at nothing yet. Somebody else's symlink is replaced rather than
 /// followed, so a link planted in a shared directory cannot aim the image at another file.
-fn link_target(path: &Path) -> Result<PathBuf> {
+pub(crate) fn link_target(path: &Path) -> Result<PathBuf> {
     let mut target = path.to_path_buf();
     for _ in 0..40 {
         match fs::symlink_metadata(&target) {

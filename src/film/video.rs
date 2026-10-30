@@ -108,22 +108,26 @@ pub enum Profile {
 
 impl Profile {
     /// The name, the size and the crf, within the 24 to 28 of the Sundial and polyshop sites.
-    fn spec(self) -> (&'static str, u32, u32, u8) {
-        match self {
+    fn spec(self) -> (String, u32, u32, u8) {
+        let (name, width, height, crf) = match self {
             Profile::Wide => ("16x9", 1920, 1080, 26),
             Profile::Tall => ("9x16", 1080, 1920, 24),
             Profile::Clip => ("clip", 720, 1280, 26),
-        }
+        };
+        (name.into(), width, height, crf)
     }
 }
 
 /// `--size WxH`: libx264's yuv420p needs even sides, and 4096 bounds a site's video.
 fn web_size(value: &str) -> Result<(u32, u32), String> {
-    let size = value.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    // Plain digits only: u32's parser also takes "+1280" and "01280".
+    let side = |side: &str| {
+        let plain = side.bytes().all(|b| b.is_ascii_digit()) && !side.starts_with('0');
+        plain.then(|| side.parse().ok()).flatten()
+    };
+    let size = value.split_once('x').and_then(|(w, h)| Some((side(w)?, side(h)?)));
     match size {
-        Some((w, h))
-            if [w, h].iter().all(|&side: &u32| side > 0 && side <= 4096 && side % 2 == 0) =>
-        {
+        Some((w, h)) if [w, h].iter().all(|&side: &u32| side <= 4096 && side % 2 == 0) => {
             Ok((w, h))
         }
         Some(_) => Err("each side must be even and from 2 to 4096".into()),
@@ -342,37 +346,24 @@ fn print_report(report: &Report) {
 pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let ffmpeg = program("ffmpeg")?;
     let media = media(&args.video, None)?;
-    let (name, shape, width, height, crf) = match (args.profile, args.size) {
-        (Some(profile), _) => {
-            let (name, width, height, crf) = profile.spec();
-            (name.to_string(), format!("the {name} profile"), width, height, crf)
-        }
-        (None, Some((width, height))) => {
-            let name = format!("{width}x{height}");
-            (name.clone(), format!("--size {name}"), width, height, 26)
-        }
-        (None, None) => unreachable!("clap requires --profile or --size"),
+    let (name, width, height, crf) = match (args.size, args.profile) {
+        (Some((width, height)), _) => (format!("{width}x{height}"), width, height, 26),
+        (None, profile) => profile.expect("clap requires --profile or --size").spec(),
     };
     if u64::from(media.width) * u64::from(height) != u64::from(media.height) * u64::from(width) {
         let (w, h) = (media.width, media.height);
-        return Err(usage(format!("a {w}x{h} video: {shape} takes {width}:{height}")));
+        let shape = if args.size.is_some() { "--size" } else { "--profile" };
+        return Err(usage(format!("a {w}x{h} video: {shape} {name} takes {width}:{height}")));
     }
     if let Some(t) = args.poster
         && !(t >= 0.0 && t < media.duration)
     {
         return Err(usage(format!("--poster {t}: the video lasts {:.2}s", media.duration)));
     }
-    if let Some(poster) = &args.poster_out {
-        let jpeg = poster.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
-        if !matches!(jpeg.as_deref(), Some("jpg" | "jpeg")) {
-            return Err(usage(format!("--poster-out {}: the poster is a .jpg", poster.display())));
-        }
-        // The MP4 ends in .mp4, so only the input can be the same file; a URL never resolves.
-        let real = |path: &Path| fs::canonicalize(path).ok();
-        if real(poster).is_some_and(|poster| real(&args.video) == Some(poster)) {
-            let poster = poster.display();
-            return Err(usage(format!("--poster-out {poster}: that is the input video")));
-        }
+    if let Some(poster) = &args.poster_out
+        && !matches!(Format::of_path(poster).ok().flatten(), Some(Format::Jpeg(_)))
+    {
+        return Err(usage(format!("--poster-out {}: the poster is a .jpg", poster.display())));
     }
     let out = match args.out {
         Some(out) if out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) => out,
@@ -382,6 +373,8 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         None => default_out(ctx.project.as_ref(), "film")?
             .join(format!("{}-{name}.mp4", stem(&args.video, None))),
     };
+    let poster = args.poster.map(|_| args.poster_out.unwrap_or_else(|| out.with_extension("jpg")));
+    check_outputs(&args.video, &out, poster.as_deref())?;
     // The poster is a JPEG and stays full range; the video is converted to the limited range,
     // which ffmpeg 9 does not do by itself for a full-range source, and to the BT.709 matrix
     // players assume for HD. An untagged video is taken as BT.709 already, so it only gets the
@@ -417,8 +410,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         warnings.push(format!("upscaled from {}x{}", media.width, media.height));
     }
     let mut files = vec![FileResult { path: out.clone(), width, height, bytes, warnings }];
-    if let Some(t) = args.poster {
-        let path = args.poster_out.clone().unwrap_or_else(|| out.with_extension("jpg"));
+    if let (Some(t), Some(path)) = (args.poster, poster) {
         let bytes = write_with(&ffmpeg, &path, None, |command| {
             limit_threads(command, threads).args(["-ss", &media.seek(t), "-i"]);
             command.arg(url(&args.video));
@@ -427,6 +419,46 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
     }
     print_files(ctx.json, &files)
+}
+
+/// Refuses, before a slow encode, an MP4 or poster that would land on the input, a poster that
+/// would land on the MP4, and a poster that cannot be written. A file is the same through a
+/// symlink or a hard link; one not written yet is compared by where a write would land.
+fn check_outputs(input: &Path, out: &Path, poster: Option<&Path>) -> Result<()> {
+    let place = |path: &Path| -> Option<PathBuf> {
+        let target = img::link_target(path).ok()?;
+        let dir = target.parent().filter(|dir| !dir.as_os_str().is_empty());
+        Some(fs::canonicalize(dir.unwrap_or(Path::new("."))).ok()?.join(target.file_name()?))
+    };
+    let same = |a: &Path, b: &Path| {
+        img::same_file(a, b) || place(a).is_some_and(|place_a| place(b) == Some(place_a))
+    };
+    let mut outputs = vec![("the MP4", out)];
+    outputs.extend(poster.map(|poster| ("the poster", poster)));
+    for (what, path) in outputs {
+        if same(path, input) {
+            return Err(usage(format!("{}: {what} would overwrite the input", path.display())));
+        }
+    }
+    let Some(poster) = poster else { return Ok(()) };
+    if same(poster, out) {
+        return Err(usage(format!("{}: the poster would overwrite the MP4", poster.display())));
+    }
+    let target = img::link_target(poster)?;
+    if target.is_dir() {
+        return Err(usage(format!("{}: the poster path is a directory", poster.display())));
+    }
+    // The poster is written after the encode: make sure now that its directory takes a file.
+    let dir = target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let writable = fs::create_dir_all(dir).is_ok()
+        && img::temp_file(dir).is_ok_and(|(temp, _)| {
+            let _ = fs::remove_file(temp);
+            true
+        });
+    if !writable {
+        return Err(usage(format!("{}: cannot write the poster there", poster.display())));
+    }
+    Ok(())
 }
 
 /// How long web and probe wait for a video slot by default, and render at least: the command

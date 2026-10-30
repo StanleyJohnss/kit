@@ -1300,9 +1300,12 @@ site/hero-poster.jpg 1280x720 87 KB
   or to `--poster-out F`, through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of
   `look`;
 - a video whose aspect ratio is not the profile's or the size's, an odd or malformed size, a
-  poster time at or past the end, `--poster-out` without `--poster`, without `.jpg` or `.jpeg`
-  or naming the input, and an `--out` without `.mp4` exit with 2; a smaller video is scaled
-  up with a warning;
+  poster time at or past the end, `--poster-out` without `--poster` or without `.jpg` or
+  `.jpeg`, and an `--out` without `.mp4` exit with 2. So do, before the encode, an MP4 or
+  poster that is the input, a poster that is the MP4 (through a symlink or a hard link, or
+  where a write through the user's symlink would land), and a poster path that is a
+  directory or whose directory cannot be created or written. A smaller video is scaled up
+  with a warning;
 - the encode and the poster run in a video slot, the decoder, the filters and libx264 at the
   slot's threads; kit waits for the slot up to `--timeout` seconds (600 by default) and exits
   with 1 when it stays busy;
