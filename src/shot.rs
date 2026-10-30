@@ -610,7 +610,8 @@ fn styled_url(ctx: &Ctx, target: &str, paths: &[PathBuf]) -> Result<String> {
         inner.is_ok_and(|inner| inner.iter().any(|part| part.as_encoded_bytes().starts_with(b".")))
     };
     let root = project.filter(|root| file.starts_with(root) && !dotted(root)).unwrap_or(folder);
-    let port = serve::styled(&root, css)?;
+    let options = serve::Options { css: Some(css), hide_dotfiles: true, quiet: true, page: None };
+    let port = serve::styled(&root, options)?;
     let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/"))?;
     let parts = file.strip_prefix(&root).unwrap_or(&file).iter().map(|it| it.to_string_lossy());
     url.path_segments_mut().map_err(|()| anyhow!("{target}: no path"))?.clear().extend(parts);
