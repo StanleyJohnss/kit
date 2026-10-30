@@ -135,6 +135,7 @@ come from the transcript study described there.
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
+  - `[db]`: the `container`, `database` and `user` of `kit db query`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
     `dashes`, whether it reports dashes, `widths`, the widths it checks, `indexable`,
@@ -3896,3 +3897,62 @@ transaction to the host, or the lock call failed) and `log`; for `rollback`, `re
 `unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
+
+## kit db query — read-only SQL
+
+**`db query (--sql SQL | --file F) [--container C] [--database D] [--user U] [--out F]
+[--timeout 60] [--lines 80]`** runs SQL with psql against PostgreSQL, on this machine or in a
+docker container, saves its whole output and prints its first and last lines, as `kit run`
+does.
+
+- `[db]` in `kit.toml` gives `container`, `database` and `user`; each flag overrides its key.
+  With neither a key nor one of the three flags kit exits 2. `--container C` runs
+  `docker exec -i C psql ...`, without it kit runs the `psql` on PATH, with the `PG*`
+  variables of kit's environment. psql or docker missing exits 3, and so does a container
+  without psql. The database and the role go into psql's connection string quoted, so a name
+  with spaces or quotes stays a name.
+- psql runs with no `~/.psqlrc` and no password prompt (`-X -w`), prints rows unaligned with
+  tabs between the fields and no row count, and stops at the first error. The connection makes
+  every transaction read-only by default, sets `statement_timeout` to `--timeout` and keeps `\`
+  literal in plain strings; the SQL runs between `BEGIN READ ONLY` and `ROLLBACK`, each sent
+  with its own `-c`, so psql reads none of it as a backslash command. An `INSERT`, `UPDATE`,
+  `DELETE`, DDL, `nextval` or a function that writes fails with
+  `ERROR:  cannot execute DELETE in a read-only transaction`, and whatever ran is rolled back.
+- Before psql starts, kit reads the SQL the way PostgreSQL does, skipping strings (`'...'`,
+  `E'...'`, `$tag$...$tag$`) and comments (`--`, nested `/* */`), and exits 2 on what would
+  end the transaction, make it writable or act outside it: a statement that starts with
+  `BEGIN`, `START`, `COMMIT`, `ROLLBACK`, `END`, `ABORT`, `PREPARE TRANSACTION`, `LOCK`,
+  `ANALYZE`, `VACUUM`, `CLUSTER`, `REINDEX`, `CHECKPOINT` or `LOAD`; `READ WRITE`;
+  `transaction_read_only`, `default_transaction_read_only`, `SESSION CHARACTERISTICS` and
+  `set_config` outside a `SHOW`; a `COPY` that writes anywhere but `TO STDOUT`; the functions
+  that signal backends, reload the configuration, switch the WAL, manage replication slots
+  and origins or backups, reset statistics, or reach files or other servers (`lo_export`,
+  `pg_file_*`, `dblink*`); a `U&"..."` identifier; SQL that starts with `\`. A double-quoted
+  identifier counts as the word it spells. This guards against mistakes, not against a
+  determined query: the boundary is a role that may only read.
+- The output, stdout and stderr in order, goes to `--out F`, a new file, else
+  `db/CONTAINER-YYYYMMDD-HHMMSS[-N].log` (`db/local-…` without a container) in kit's output
+  directory. kit prints all the lines when there are at most `--lines`, else the first half and
+  the last half around a line naming the file, then a summary line named by the database,
+  else the container:
+
+```
+$ kit db query --container kit-pg --user postgres --database postgres --sql 'SELECT * FROM t'
+id
+1
+2
+postgres read exit 0 after 0.1s: 3 lines, 7 B in $CLAUDE_JOB_DIR/tmp/kit/db/kit-pg-20261030-233250.log
+$ kit db query --container kit-pg --user postgres --sql 'COMMIT; DELETE FROM t'
+kit: kit runs only reads: COMMIT would end the read-only transaction or act outside it
+```
+
+- psql runs in a process group of its own with a pidfile, as `kit run`'s program does. After
+  `--timeout` seconds, or on Ctrl-C, SIGTERM or SIGHUP, kit sends it SIGINT, on which psql
+  cancels the query on the server, then SIGTERM and SIGKILL. A docker client stopped so leaves
+  psql in the container to the server's `statement_timeout`, which ends the query by the same
+  time.
+- The exit code is 0 when psql exits 0, else 1 with `kit: postgres: psql exited with 1` (or
+  `docker exited with 1`, also for a container that does not exist) on stderr; a timeout
+  prints `stopped after 60s` in the summary and exits 1. `--json` prints `database`, `user`,
+  `container`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes` and the `shown`
+  lines.

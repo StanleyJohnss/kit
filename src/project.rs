@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::db::DbConfig;
 use crate::deploy::DeployConfig;
 use crate::dev::DevConfig;
 use crate::page::PageConfig;
@@ -28,6 +29,8 @@ use crate::test::TestConfig;
 pub struct Config {
     /// The project name; by default the directory of the main worktree, or of a sub-project.
     pub name: Option<String>,
+    #[serde(default)]
+    pub db: DbConfig,
     #[serde(default)]
     pub deploy: DeployConfig,
     #[serde(default)]
