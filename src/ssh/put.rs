@@ -63,7 +63,7 @@ struct Put {
     /// The size of the file replaced.
     #[serde(skip_serializing_if = "Option::is_none")]
     was_bytes: Option<u64>,
-    /// What kit could not do, such as keep the owner without `--sudo`.
+    /// What kit could not do, such as keep the owner without `--sudo`, joined by `; `.
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
     /// The mode `--mode` gave an unchanged file, and the one it had, in octal.
@@ -95,32 +95,26 @@ impl Put {
 }
 
 /// The script the host runs for a file, with the target as `$1`, the local hash as `$2`,
-/// `--mode` as `$3` (empty without it), the local file's mode as `$4`, `1` for `--sudo` as `$5`
-/// and `1` for a REMOTE ending in `/` as `$6`. A link is followed, as scp does, but under sudo
-/// only a link and a target root owns. It prints `kit:put RESULT [OLD [OWNER]]` when it
-/// succeeds, OWNER being the owner it could not keep without sudo, and its errors on stderr.
-/// The hash check comes before any write, and the temporary file is checked against the hash
-/// before the rename, so a transfer cut short replaces nothing; the temporary file goes on an
-/// error and on SIGHUP, SIGINT and SIGTERM, and a closed connection is no SIGPIPE.
-const SCRIPT: &str = r#"d=$1 h=$2 m=$3 sudo=$5 into=$6 om= ow= os= lost=
-if [ -L "$d" ]; then
-  l=$d
-  d=$(readlink -f "$l") || exit 1
-  if [ -n "$sudo" ]; then
-    lo=$(stat -c '%u %U' "$l") || exit 1
-    to='0 root'
-    if [ -e "$d" ]; then to=$(stat -c '%u %U' "$d") || exit 1; fi
-    if [ "${lo%% *}" != 0 ] || [ "${to%% *}" != 0 ]; then
-      printf '%s (owner %s) links to %s (owner %s); with --sudo kit follows only a link and a target root owns\n' "$l" "${lo#* }" "$d" "${to#* }" >&2
-      exit 1
-    fi
+/// `--mode` as `$3` (empty without it) and the local file's mode as `$4`. A user other than
+/// root follows a link, as scp does; root, through sudo or its own login, writes only a path
+/// without links, so no user can point root's write elsewhere. It prints `kit:put RESULT [OLD]`
+/// when it succeeds, a `kit:warn TEXT` line for each thing it could not do, and its errors on
+/// stderr. The hash check comes before any write, and the temporary file is checked against
+/// the hash before the rename, so a transfer cut short replaces nothing; the temporary file goes
+/// on an error and on SIGHUP, SIGINT and SIGTERM, and a closed connection is no SIGPIPE.
+const SCRIPT: &str = r#"d=$1 h=$2 m=$3 root= om= ow= os=
+[ "$(id -u)" = 0 ] && root=1
+if [ -n "$root" ]; then
+  case $d in /*) a=$d ;; *) a=$PWD/${d#./} ;; esac
+  if [ -e "$d" ] || [ -L "$d" ]; then r=$(readlink -f "$a") || exit 1
+  else p=${a%/*}; r=$(readlink -f "${p:-/}") && r=${r%/}/${a##*/}; fi
+  if [ -n "$r" ] && [ "$r" != "$a" ]; then
+    printf '%s goes through a link (to %s); as root kit writes only a path without links; name %s\n' "$1" "$r" "$r" >&2
+    exit 1
   fi
+elif [ -L "$d" ]; then d=$(readlink -f "$d") || exit 1
 fi
-if [ -d "$d" ]; then
-  if [ -n "$into" ]; then printf '%s is a directory\n' "$1" >&2
-  else printf '%s is a directory; end REMOTE with / to put the file in it\n' "$1" >&2; fi
-  exit 1
-fi
+if [ -d "$d" ]; then printf '%s is a directory\n' "$1" >&2; exit 1; fi
 if [ -e "$d" ] && [ ! -f "$d" ]; then printf '%s is not a regular file\n' "$1" >&2; exit 1; fi
 if [ -f "$d" ]; then
   s=$(stat -c '%a %u:%g %s' "$d") || exit 1
@@ -140,17 +134,28 @@ trap 'exit 1' HUP INT TERM
 cat > "$t" || exit 1
 c=$(sha256sum < "$t") || exit 1
 if [ "${c%% *}" != "$h" ]; then echo 'the file arrived changed or cut short; nothing replaced' >&2; exit 1; fi
+md=${m:-${om:-$4}}
 if [ -n "$ow" ] && [ "$(stat -c %u:%g "$t")" != "$ow" ]; then
-  if [ -n "$sudo" ]; then chown "$ow" "$t" || exit 1
-  elif ! chown "$ow" "$t" 2>/dev/null; then lost=" $ow"; fi
+  if [ -n "$root" ]; then chown "$ow" "$t" || exit 1
+  elif ! chown "$ow" "$t" 2>/dev/null; then
+    chgrp "${ow#*:}" "$t" 2>/dev/null
+    n=$(stat -c %u:%g "$t") || exit 1
+    lost=
+    [ "${n%%:*}" = "${ow%%:*}" ] || lost=owner
+    [ "${n#*:}" = "${ow#*:}" ] || lost="${lost:+$lost and }group"
+    if [ -n "$lost" ]; then
+      md=$(printf '%o' $((0$md & 0777)))
+      echo "kit:warn $lost not kept (was $ow); use --sudo to keep it"
+    fi
+  fi
 fi
-chmod "${m:-${om:-$4}}" "$t" || exit 1
-if [ -n "$sudo" ] && [ -n "$os" ] && [ -e /sys/fs/selinux/enforce ] && command -v chcon >/dev/null; then
-  chcon --reference="$d" "$t" || exit 1
+chmod "$md" "$t" || exit 1
+if [ -n "$root" ] && [ -n "$os" ] && [ -e /sys/fs/selinux/enforce ] && command -v chcon >/dev/null; then
+  chcon --reference="$d" "$t" 2>/dev/null || echo 'kit:warn SELinux label not copied'
 fi
 mv -f "$t" "$d" || exit 1
 trap - EXIT
-if [ -n "$os" ]; then echo "kit:put written $os$lost"; else echo 'kit:put new'; fi
+if [ -n "$os" ]; then echo "kit:put written $os"; else echo 'kit:put new'; fi
 "#;
 
 pub fn run(ctx: &Ctx, args: PutArgs) -> Result<()> {
@@ -207,7 +212,17 @@ pub fn run(ctx: &Ctx, args: PutArgs) -> Result<()> {
             }
             Err(error) => {
                 if ctx.json {
-                    print_json(&done)?;
+                    let mut entries: Vec<Entry> = done.into_iter().map(Entry::Put).collect();
+                    if let Some(unreached) = error.downcast_ref::<Unreached>() {
+                        entries.push(Entry::Failed(Failed {
+                            host: args.alias.clone(),
+                            local: local.clone(),
+                            remote,
+                            result: "failed",
+                            errors: unreached.lines.clone(),
+                        }));
+                    }
+                    print_json(&entries)?;
                 }
                 return Err(error);
             }
@@ -218,6 +233,40 @@ pub fn run(ctx: &Ctx, args: PutArgs) -> Result<()> {
     }
     Ok(())
 }
+
+/// An entry of `--json`: a file put, or the file whose ssh could not connect or log in.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Entry {
+    Put(Put),
+    Failed(Failed),
+}
+
+#[derive(Serialize)]
+struct Failed {
+    host: String,
+    local: PathBuf,
+    remote: String,
+    /// `failed`.
+    result: &'static str,
+    /// ssh's own error lines.
+    errors: Vec<String>,
+}
+
+/// ssh exited 255: no connection or login, with ssh's lines.
+#[derive(Debug)]
+struct Unreached {
+    at: String,
+    lines: Vec<String>,
+}
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: ssh exited with 255: no connection or login", self.at)
+    }
+}
+
+impl std::error::Error for Unreached {}
 
 /// Where and how the files go.
 struct Target<'a> {
@@ -245,38 +294,46 @@ impl Target<'_> {
             remote_path(&format!("./{remote}"))
         };
         let mode = self.mode.map_or("''".to_string(), |mode| format!("{mode:o}"));
-        let flag = |on: bool| if on { "1" } else { "''" };
-        let (sudo, into) = (flag(self.sudo), flag(self.into));
-        let prefix = if self.sudo { SUDO } else { "" };
+        let sudo = if self.sudo { SUDO } else { "" };
         // ssh hands the command to the login shell on the host, which splits it into words.
-        let command = format!(
-            "{prefix}sh -c {} kit {word} {hash} {mode} {local_mode:o} {sudo} {into}",
-            quote(SCRIPT)
-        );
+        let command =
+            format!("{sudo}sh -c {} kit {word} {hash} {mode} {local_mode:o}", quote(SCRIPT));
         let (code, output, seconds) = self.call(&at, &command, file)?;
         let lines: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
-        let errors: Vec<&str> =
-            lines.iter().copied().filter(|line| !line.starts_with("kit:put ")).collect();
+        let errors: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| !line.starts_with("kit:put ") && !line.starts_with("kit:warn "))
+            .collect();
         match code {
             0 => {}
             255 => {
-                // ssh's own errors, as `ssh run` shows them.
-                for line in errors.iter().take(20) {
+                // ssh's own errors, such as a refused key, say why: put prints them on stderr
+                // as `ssh run` shows them, and `run` adds them to the failed file's `errors` in
+                // `--json`.
+                let lines: Vec<String> =
+                    errors.iter().take(20).map(|line| line.to_string()).collect();
+                for line in &lines {
                     let _ = writeln!(std::io::stderr(), "{line}");
                 }
-                bail!("{at}: ssh exited with 255: no connection or login")
+                return Err(Unreached { at, lines }.into());
             }
             code if self.sudo && sudo_refused(code, errors.last().copied()) => {
                 bail!("{}: sudo needs a password (sudo -n)", self.host)
             }
             code => match errors.last() {
+                Some(error) if error.ends_with(" is a directory") && !self.into => {
+                    bail!("{at}: {error}; end REMOTE with / to put the file in it")
+                }
                 Some(error) => bail!("{at}: {error}"),
                 None => bail!("{at}: the host's script exited with {code}"),
             },
         }
         let answer = lines.iter().find_map(|line| line.strip_prefix("kit:put "));
         let mut words = answer.unwrap_or_default().split(' ');
-        let (result, old, owner) = (words.next().unwrap_or_default(), words.next(), words.next());
+        let (result, old) = (words.next().unwrap_or_default(), words.next());
+        let warnings: Vec<&str> =
+            lines.iter().filter_map(|line| line.strip_prefix("kit:warn ")).collect();
         let mut put = Put {
             host: self.host.to_string(),
             local: local.to_path_buf(),
@@ -284,16 +341,12 @@ impl Target<'_> {
             result: result.to_string(),
             bytes,
             was_bytes: None,
-            warning: owner
-                .map(|owner| format!("owner not kept (was {owner}); use --sudo to keep it")),
+            warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
             mode: None,
             was_mode: None,
             seconds,
         };
         match (result, old) {
-            ("new" | "unchanged" | "mode", _) if owner.is_some() => {
-                bail!("{at}: the host answered {:?}", answer.unwrap_or_default())
-            }
             ("new" | "unchanged", None) => {}
             ("written", Some(old)) => put.was_bytes = old.parse().ok(),
             ("mode", Some(old)) => {

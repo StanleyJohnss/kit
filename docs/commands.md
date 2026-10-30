@@ -3239,8 +3239,8 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   `web write sudo exit 0 …` (or `read sudo`), `--json` has `sudo: true`, and the log name ends
   in `-sudo`. `-n` makes sudo fail rather than ask: when it needs a password, kit exits 1 with
   `HOST: sudo needs a password (sudo -n)`. kit knows that case by the English message as the
-  output's last line, sudo's `sudo: a password is required` or sudo-rs's
-  `sudo: interactive authentication is required`; a host that prints it in another language
+  output's last line, sudo's `a password is required` or sudo-rs's
+  `interactive authentication is required`, after `sudo: ` or `sudo-rs: `; a host that prints it in another language
   fails as any script that exited 1, with sudo's line shown. `--sudo` says nothing
   about writing: pass `--write` as well when the script changes the host.
 
@@ -3392,10 +3392,14 @@ to a host. It is a write by its name, so it takes no `--write`.
   goes. With several LOCALs, REMOTE ends in `/`, else kit exits 2; a REMOTE ending in `/` is a
   directory on the host that takes each file under its own name. A relative REMOTE, or one
   starting with `~/`, is in the ssh user's home directory. A target that is a directory on the
-  host fails, with a hint to end REMOTE with `/` when it does not. A REMOTE that is a link is
-  followed, as scp does: kit replaces the file it points to and the link stays. With `--sudo`
-  kit follows only a link that root owns to a target that root owns, else it fails and names
-  both with their owners, so a user cannot point root's write at a file of their choice.
+  host fails, with a hint to end REMOTE with `/` when it does not. For a user other than root
+  a REMOTE that is a link is followed, as scp does: kit replaces the file it points to and the
+  link stays. Root, through `--sudo` or a root login (the script asks `id -u`), follows no
+  link: when REMOTE or a directory on its path is a link, the file fails with
+  `REMOTE goes through a link (to RESOLVED); as root kit writes only a path without links; name
+  RESOLVED`, so no user can point root's write at a file of their choice. kit compares the
+  path with what `readlink -f` makes of it, so a path with `..`, `//` or `.` in it fails the
+  same way.
 - Each file goes in one ssh call (`ssh -o BatchMode=yes -T`), its content on stdin to a POSIX
   sh script kit builds and quotes, so a host without bash runs it too. The script hashes the
   host's copy with `sha256sum` and compares it with the local SHA-256: when they match it
@@ -3406,20 +3410,25 @@ to a host. It is a write by its name, so it takes no `--write`.
   old file or the new one, never a part. A failure removes the temporary file, and so do
   SIGHUP, SIGINT and SIGTERM; a closed connection raises no SIGPIPE in the script. The new
   file is a new inode: the old file's extended attributes and ACLs are not copied, and a hard
-  link to the old file keeps the old content. With `--sudo` on a host where SELinux is on,
-  `chcon --reference` copies the old file's label.
+  link to the old file keeps the old content. As root on a host where SELinux is on,
+  `chcon --reference` copies the old file's label; when that fails, the file is replaced
+  anyway and the line ends in `; SELinux label not copied`.
 - The mode is `--mode` (3 or 4 octal digits; another value exits 2), else the replaced file's,
   else the local file's (without the setuid, setgid and sticky bits). A replaced file keeps its
   owner and group, also with `--sudo`; a new file belongs to the user who wrote it, root with
-  `--sudo`. Without `--sudo` a user who may not give the file its old owner still replaces it,
-  and the line ends in `; owner not kept (was UID:GID); use --sudo to keep it` (`warning` in
-  `--json`); with `--sudo` a failed `chown` fails the file. `--mode` on a file whose content is unchanged sets the mode in place and prints
-  `unchanged, mode 600 (was 644)`.
+  `--sudo`. A user other than root who may not give the file its old owner or group still
+  replaces it: kit keeps the group when the user may, clears the setuid, setgid and sticky
+  bits, and the line ends in `; owner not kept (was UID:GID); use --sudo to keep it`, or
+  `group not kept`, or `owner and group not kept` (`warning` in `--json`). As root a failed
+  `chown` fails the file. `--mode` on a file whose content is unchanged sets the mode in place
+  and prints `unchanged, mode 600 (was 644)`.
 - `--sudo` runs the script through `sudo -n -- sh -c …`, as `ssh run --sudo` does, with the
   same `HOST: sudo needs a password (sudo -n)` exit 1.
 - One line per file; the files go in order, and the first failure stops the run with exit 1
   and the host's error, such as `mktemp: … Permission denied` for a directory the user cannot
-  write; when ssh exits 255, kit prints ssh's own error lines before `no connection or login`.
+  write. When ssh exits 255, kit prints ssh's own error lines before `no connection or login`,
+  and `--json` ends the array with the failed file's `host`, `local`, `remote`,
+  `result: "failed"` and those lines as `errors`.
   `--timeout` bounds each file's ssh call; a timeout or a signal kills ssh's process group as
   `ssh run` does, and the host replaces the file only if it got the whole content.
   `--json` prints an array of `host`, `local`, `remote`, `result` (`new`, `written`,

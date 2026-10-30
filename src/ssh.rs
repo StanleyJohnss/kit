@@ -299,10 +299,13 @@ const SUDO: &str = "sudo -n -- ";
 
 /// Whether `sudo -n` exited `code` because it needs a password, with `last` its output's last
 /// line: sudo's `a password is required` or sudo-rs's `interactive authentication is required`,
-/// matched in English only.
+/// after `sudo: ` or `sudo-rs: `, matched in English only.
 fn sudo_refused(code: i32, last: Option<&str>) -> bool {
-    let refusals = ["sudo: a password is required", "sudo: interactive authentication is required"];
-    code == 1 && last.is_some_and(|line| refusals.contains(&line.trim_end()))
+    let refusals = ["a password is required", "interactive authentication is required"];
+    let message = last
+        .map(str::trim_end)
+        .and_then(|line| line.strip_prefix("sudo: ").or_else(|| line.strip_prefix("sudo-rs: ")));
+    code == 1 && message.is_some_and(|message| refusals.contains(&message))
 }
 
 fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
