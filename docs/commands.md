@@ -1284,6 +1284,8 @@ tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's option
 left out. `--title` and `--base` combine with each other and with either of the other two.
 `--checks` puts the `## Checks` section for the head Gitea reports into the body, the new one
 when `--body-file` or `--replace` gives it, and combines with every option but `--from-base`.
+`--json` prints the updated PR's fields as `kit pr show --json` does, line counts and `draft`
+included.
 
 `--from-base` merges the base into the PR's branch on the server, Gitea's
 `pulls/N/update?style=merge` (`POST pulls/N/update` ran 40 times on box), after the other
@@ -1319,21 +1321,25 @@ $ kit pr ls --state all
 
 **`kit pr show [N] [--body] [--comments]`** prints one line: the state (`open mergeable`,
 `open not mergeable`, `merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the
-head branch and SHA, the base branch and SHA, the line counts as `+A -D in N files`, the URL.
+head branch and SHA, the base branch and SHA, the line counts as `+A -D in N files` (`in 1
+file`), the URL.
 With `--json` it prints those fields with Gitea's names, and the title, `draft`, `additions`,
 `deletions` and `changed_files`. Without N it shows the PR of the current branch, found as
 `kit task land` finds it: the open PR from the branch in this repository, or else the most
 recently updated one in any state. A detached HEAD and a branch with no PR exit 2. About 1,100
 `GET pulls/N` calls ended in jq to read these fields or the body.
 
-An open PR that is not mergeable gets the reason after the state: `open not mergeable:
-conflicts in a.rs, b.rs`, or `open not mergeable: no conflict here, Gitea may still be
-checking` (Gitea reports not mergeable while it checks). kit predicts the merge of the head and
-base SHAs Gitea reports with `git merge-tree`, as `kit task sync --check` does, which writes
-only objects; when either commit is missing it fetches `refs/pull/N/head` and the base branch
-first, which writes only FETCH_HEAD and `origin/BASE`. `--json` adds the files as `conflicts`.
-When kit cannot predict the merge (the fetch fails, git is older than 2.38) it prints a warning
-on stderr and the plain state.
+An open PR that is not mergeable gets the reason after the state: `open not mergeable: draft`
+for a draft or WIP PR, which Gitea always reports not mergeable; otherwise `open not
+mergeable: conflicts in a.rs, b.rs`, or `open not mergeable: no conflict here, Gitea may still
+be checking` (Gitea reports not mergeable while it checks). kit predicts the merge of the head
+and base SHAs Gitea reports with `git merge-tree`, as `kit task sync --check` does, which writes
+only objects. `pr show` stays a read: only for such a PR, and only when either commit is
+missing locally, it fetches the PR's head and base refs, `refs/pull/N/head` into FETCH_HEAD and
+the base into `origin/BASE`, bounded by 60 s, and predicts the commits it fetched; a head that
+moved since Gitea's read gets a warning on stderr. `--json` adds the files as `conflicts`. When
+kit cannot predict the merge (the fetch fails or times out, git is older than 2.38) it prints a
+warning on stderr and the plain state.
 
 `--body` prints the PR's description under the line after a blank line, as `kit issue show`
 does, and `--json` adds it as `body`. `--comments` prints each comment under a line with its
