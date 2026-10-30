@@ -1,5 +1,11 @@
 //! Splits shell command lines for `kit sessions` into simple commands, close enough to the
-//! POSIX grammar to count programs and find the files a heredoc writes. It runs nothing.
+//! POSIX grammar to count programs and find the files a heredoc writes, and quotes words for a
+//! shell. It runs nothing.
+
+/// A word a POSIX shell reads back as `text`.
+pub fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
 
 /// One simple command: a pipe, `&&`, `||`, `;`, `&`, a parenthesis or a newline ends it. An
 /// array assignment's parentheses (`a=(x y)`) stay inside its word.
