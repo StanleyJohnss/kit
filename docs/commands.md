@@ -725,18 +725,22 @@ once, at the first width that has it. The text output shows 10 findings of a kin
 
 ## kit img — image operations
 
-`kit img` reads PNG, JPEG, WebP and SVG and writes PNG, palette PNG (`png8`), JPEG or lossless
-WebP without Pillow, ImageMagick or `sips`. Box has ~140 scratch copies of these operations
+`kit img` reads PNG, JPEG, WebP and SVG and writes PNG, palette PNG (`png8`), JPEG or WebP
+without Pillow, ImageMagick, sharp or `sips`: lossless WebP inside kit, lossy WebP through
+ffmpeg's libwebp. Box has ~140 scratch copies of these operations
 (vaultly alone has 53 different `split.py`), the Mac has ~98 more grid scripts, and box
 transcripts hold 957 more inline Pillow snippets.
 
 - `info FILE...`: width×height and size of each file.
 - `crop FILE --box X,Y,W,H` in pixels, or `--frac X,Y,W,H` in fractions of the image. A box
   outside the image exits with 2.
-- `zoom FILE... --scale N` or `--width W`: nearest-neighbour when it enlarges an image of up to
-  64 px, such as an icon of 16–48 px, and Lanczos otherwise; `--filter nearest|smooth` picks
-  one. Lanczos works on colours premultiplied by alpha, so transparent edges get no dark
-  fringe.
+- `zoom FILE... --scale N` or `--width W[,W...]`: nearest-neighbour when it enlarges an image
+  of up to 64 px, such as an icon of 16–48 px, and Lanczos otherwise; `--filter
+  nearest|smooth` picks one. Lanczos works on colours premultiplied by alpha, so transparent
+  edges get no dark fringe. Each width of a list is a result of its own, `-w16`, `-w32`…, and
+  an SVG is drawn at each, which replaces `rsvg-convert -w`. `--bg COLOR` flattens the result
+  onto a colour: `#rgb`, `#rrggbb`, `#rrggbbaa`, `white` or `black`; a colour that is not
+  opaque leaves the result partly transparent.
 - `slice FILE... --height 2400 --overlap N --scale F`: strips of 2400 px were the most common,
   and pages reach ~17,000 px. A strip repeats the last `--overlap` pixels of the one before,
   and `--scale` resizes each strip. Strips that a longer image left in the same place earlier
@@ -771,9 +775,18 @@ transcripts hold 957 more inline Pillow snippets.
   folder, or two folders without images exit with 2. `--json` prints the folders, every pair
   as above, `only_in_a`, `only_in_b`, the sheet (`null` when none is written) and
   `earlier_pictures`: the pictures of those "from an earlier run" lines.
-- `convert FILE... --format png|png8|jpeg[:Q]|webp`: JPEG at quality 80 by default, WebP
-  lossless, `png8` a PNG of 256 colours with Floyd-Steinberg dithering, as `kit render --preset
-  og` writes.
+- `convert FILE... --format png|png8|jpeg[:Q]|webp[:Q]`: JPEG at quality 80 by default, `png8`
+  a PNG of 256 colours with Floyd-Steinberg dithering, as `kit render --preset og` writes.
+  `webp` is lossless; `webp:Q` is lossy at quality Q, encoded by ffmpeg's libwebp at effort 6
+  with transparency kept, as folio's sharp script did: a run with a file to encode exits with 3 before it
+  writes anything when ffmpeg is missing or built without libwebp. `--width 960,1600,2400` writes
+  `NAME-960`, `NAME-1600` and `NAME-2400` of each input; a width above a picture's own is
+  skipped with a warning on stderr, while an SVG is drawn at every width; when every width
+  of every input is skipped, nothing is written and kit exits with 1. `--bg COLOR`
+  flattens as in `zoom`, and replaces the white under JPEG. `--fresh` keeps a result that is
+  not older than its input and prints its line with `fresh, kept`, so a rerun over a folder
+  of masters writes only what changed. It compares only the times: after a change of quality
+  or `--bg`, run once without it. A `--fresh` whose `--out` names the input exits with 2.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
   labels are the file names unless `--labels` gives one per image. `--cols` is one per image up
@@ -792,9 +805,9 @@ drawing. Its text uses the system fonts, and images it links to are looked up ne
 results of an SVG are PNG unless asked otherwise.
 
 Results go to `img/` in the output directory, named after the input with a suffix: `-crop`,
-`-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, `-sheet` after the first image, and none for
-`convert`. A `--out` with an image
-extension is the file for a single input (for `slice`, the name the strips start with), and
+`-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, `-sheet` after the first image, and for
+`convert` none, or `-960` with `--width`. A `--out` with an image
+extension is the file for a single input and a single width (for `slice`, the name the strips start with), and
 its extension sets the format; any other `--out` is a directory. The picture of `diff` and
 the sheet are PNG unless `--out` names another format, and `--out` may name none of their
 inputs. Without such
@@ -810,7 +823,7 @@ kit checks every input and result before it writes a result, and exits with 2 fo
 - two results with one name, or two names that turn out to be one file;
 - an `--out` directory that is a file or lies under one;
 - a result with more than 100 million pixels, which kit could not read back, or more than
-  WebP's 16384 or JPEG's 65535 px on a side;
+  WebP's 16384 (lossy 16383) or JPEG's 65535 px on a side;
 - an SVG that would be drawn at more than 100 million pixels.
 
 Results have 8 bits per channel. Each goes to a new temporary file that is then renamed, so a

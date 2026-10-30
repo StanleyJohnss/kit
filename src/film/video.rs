@@ -346,7 +346,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     };
     let flags: &[&str] = if wide { &[] } else { &BT709 };
     let crf = args.crf.unwrap_or(crf).to_string();
-    let bytes = write_with(&ffmpeg, &out, |command| {
+    let bytes = write_with(&ffmpeg, &out, None, |command| {
         command.arg("-i").arg(url(&args.video)).args(["-vf", &video_scale]).args(flags);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
         command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
@@ -362,7 +362,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let mut files = vec![FileResult { path: out.clone(), width, height, bytes, warnings }];
     if let Some(t) = args.poster {
         let path = out.with_extension("jpg");
-        let bytes = write_with(&ffmpeg, &path, |command| {
+        let bytes = write_with(&ffmpeg, &path, None, |command| {
             command.args(["-ss", &media.seek(t), "-i"]).arg(url(&args.video));
             command.args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-f", "mjpeg"]);
         })?;
@@ -371,7 +371,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     print_files(ctx.json, &files)
 }
 
-pub(super) fn program(name: &str) -> Result<PathBuf> {
+pub(crate) fn program(name: &str) -> Result<PathBuf> {
     tools::on_path(name)
         .ok_or_else(|| missing(format!("no {name}: {}", doctor::install_hint(name))))
 }
@@ -379,12 +379,22 @@ pub(super) fn program(name: &str) -> Result<PathBuf> {
 /// Runs ffmpeg or ffprobe in its own process group. A Ctrl-C or a kill of kit's group does not
 /// reach that group, so kit catches those signals, kills the group, removes `temp` and exits.
 /// A failure gives the last line the program logged.
-pub(super) fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
+pub(crate) fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
+    run_fed(command, temp, None)
+}
+
+/// `run` with `input` written to the program's stdin on a thread of its own.
+fn run_fed(command: &mut Process, temp: Option<&Path>, input: Option<Vec<u8>>) -> Result<Output> {
     let signals = process::Signals::catch();
     let name = command.get_program().to_string_lossy().into_owned();
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    command.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child =
         process::own_group(command).spawn().with_context(|| format!("starting {name}"))?;
+    if let (Some(mut pipe), Some(input)) = (child.stdin.take(), input) {
+        // A program that fails before it reads everything closes the pipe; its log tells why.
+        thread::spawn(move || drop(pipe.write_all(&input)));
+    }
     let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -559,14 +569,19 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
 /// Runs ffmpeg with its output in a new temporary file, staged as `img::write_file` stages
 /// one but given the old file's permissions only after ffmpeg wrote it, then renames that over
 /// `out`, so a failed encode, or one that wrote nothing, leaves the old file, and the new one
-/// keeps its symlink and permissions. Returns the size written.
-fn write_with(ffmpeg: &Path, out: &Path, args: impl FnOnce(&mut Process)) -> Result<u64> {
+/// keeps its symlink and permissions. `input` goes to ffmpeg's stdin. Returns the size written.
+pub(crate) fn write_with(
+    ffmpeg: &Path,
+    out: &Path,
+    input: Option<Vec<u8>>,
+    args: impl FnOnce(&mut Process),
+) -> Result<u64> {
     // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
     let staged = img::stage(out, |_| Ok(()))?;
     let mut command = Process::new(ffmpeg);
     command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
     args(&mut command);
-    run(command.arg(url(staged.temp())), Some(staged.temp()))?;
+    run_fed(command.arg(url(staged.temp())), Some(staged.temp()), input)?;
     if fs::metadata(staged.temp())?.len() == 0 {
         bail!("ffmpeg wrote nothing for {}", out.display());
     }
