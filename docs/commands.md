@@ -234,7 +234,8 @@ Flags, with what agents used in ~480 scratch scripts:
   every animation to MS milliseconds from its start, so two captures with the same `--at` are
   identical; a scroll-driven animation keeps its scroll position. With `--selector` the
   animations stop before kit scrolls to the match and measures it. The text caret is always
-  hidden.
+  hidden, also on pages whose CSP refuses inline styles: kit adds a constructed stylesheet,
+  which a CSP does not govern.
 - `--wait-for CSS` waits until an element is visible: a box that is not empty and no
   `visibility: hidden`.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300

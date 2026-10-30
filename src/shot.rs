@@ -721,20 +721,36 @@ fn sent_format(plan: &Plan) -> Format {
 }
 
 /// What Playwright does before a screenshot: a style without the text caret in the document,
-/// its shadow roots and the frames kit can reach.
+/// its shadow roots and the frames kit can reach. The style is a constructed sheet, one per
+/// document since a sheet cannot be adopted across documents, because a page CSP without
+/// 'unsafe-inline' refuses a `<style>` element and logs the refusal as a console error. A
+/// browser without `adoptedStyleSheets` gets the element.
 const HIDE_CARET: &str = "(() => {
-  const hide = (root) => {
-    const document = root.ownerDocument || root;
-    const style = document.createElement('style');
-    style.textContent = '*:not(#kit-caret.kit-caret) { caret-color: transparent !important; }';
-    (root.head || root.documentElement || root).appendChild(style);
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (node.shadowRoot) hide(node.shadowRoot);
-      try {
-        if (node.contentDocument) hide(node.contentDocument);
-      } catch {}
+  const rule = '*:not(#kit-caret.kit-caret) { caret-color: transparent !important; }';
+  const hide = (document) => {
+    const view = document.defaultView;
+    let sheet = null;
+    if (view && 'adoptedStyleSheets' in document) {
+      sheet = new view.CSSStyleSheet();
+      sheet.replaceSync(rule);
     }
+    const add = (root) => {
+      if (sheet) {
+        root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+      } else {
+        const style = document.createElement('style');
+        style.textContent = rule;
+        (root.head || root.documentElement || root).appendChild(style);
+      }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.shadowRoot) add(node.shadowRoot);
+        try {
+          if (node.contentDocument) hide(node.contentDocument);
+        } catch {}
+      }
+    };
+    add(document);
   };
   hide(document);
   return true;
