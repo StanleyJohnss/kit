@@ -259,10 +259,11 @@ struct Opened {
     head_sha: String,
 }
 
-/// `body` with a new "## Checks" section from this repository's kit test runs on `sha`, or
-/// as it is when they hold none and its section is another machine's for `sha`.
-fn with_checks(root: &Path, body: &str, sha: &str) -> Result<String> {
-    Ok(checks::put_checks(body, &checks::load(root)?, sha))
+/// `body` with the "## Checks" section for `sha`: from this repository's kit test runs, or
+/// another machine's from `body` or `current`, the PR's body on the server, as
+/// `checks::put_checks` picks.
+fn with_checks(root: &Path, body: &str, current: Option<&str>, sha: &str) -> Result<String> {
+    Ok(checks::put_checks(body, current, &checks::load(root)?, sha))
 }
 
 fn open(
@@ -295,11 +296,13 @@ fn open(
     let new_title = title.clone();
     let title = title.unwrap_or_else(|| first.to_owned());
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
-    if with_checks_section {
-        body = with_checks(root, &body, &head_sha)?;
-    }
     git(root, &["push", "-q", "-u", "origin", &branch])?;
-    let (pr, action) = match find_open(repo, &branch, base)? {
+    let existing = find_open(repo, &branch, base)?;
+    if with_checks_section {
+        let current = existing.as_ref().and_then(|pr| pr.body.as_deref());
+        body = with_checks(root, &body, current, &head_sha)?;
+    }
+    let (pr, action) = match existing {
         Some(pr) => {
             let mut change = json!({ "body": body });
             if let Some(title) = new_title {
@@ -434,7 +437,7 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     }
     if args.checks {
         let body = change["body"].as_str().or(pr.body.as_deref()).unwrap_or_default();
-        change["body"] = with_checks(&repo.root, body, &pr.head.sha)?.into();
+        change["body"] = with_checks(&repo.root, body, pr.body.as_deref(), &pr.head.sha)?.into();
     }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();

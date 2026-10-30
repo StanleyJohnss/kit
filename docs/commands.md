@@ -1194,14 +1194,16 @@ newest result, with the seconds, the UTC time and the machine, and each stage th
 it last had there (`skipped`, `interrupted`, or `not run`, also when no run lists it). Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). A Checks heading already
-in the body, outside a code fence, is replaced up to the next heading of level 1 or 2; the
-rest of the body stays byte for byte. kit takes as that heading `##`, a space or tab, then
-`Checks` in any case, with closing `#`s or not (`## checks`, `##  Checks ##`). Without one
-the section goes at the end, after a blank line. The section and that blank line take the
-body's line ending, CRLF when the body has one. The records stay on the machine that ran the
-tests, so when this machine has no run on the SHA and the body's section already names the
-SHA, another machine wrote it, and kit leaves the body as it is: an update on the Mac keeps the
-section box wrote.
+in the body, outside a code fence, is replaced up to the next heading of level 1 or 2, `#` or
+underlined with `=` or `-`; the rest of the body stays byte for byte. kit takes as that
+heading `##`, a space or tab, then `Checks` in any case, with closing `#`s or not
+(`## checks`, `##  Checks ##`). Without one the section goes at the end, after a blank line.
+The section and that blank line take the line ending of the heading they replace, or else of
+the body's last line. The records stay on the machine that ran the tests. So unless this
+machine has a run on the SHA with a clean tree, a section kit wrote from another machine's
+results on the SHA (its lines end `on MACHINE`) stays: the one in the new body, or else the one
+in the PR's body on the server. An update on the Mac keeps the section box wrote; a section in
+any other form is replaced.
 
 ```
 ## Checks

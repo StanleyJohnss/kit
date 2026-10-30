@@ -250,25 +250,63 @@ fn time(stamp: &str) -> String {
     }
 }
 
-/// `body` with the Checks section of this machine's `runs` on `sha`. When they hold no run on
-/// `sha` and the body's section already names it, another machine's runs wrote that section,
-/// and the body stays as it is.
-pub fn put_checks(body: &str, runs: &[Run], sha: &str) -> String {
-    if !runs.iter().any(|run| run.head == sha)
-        && find_section(body).is_some_and(|(from, to)| body[from..to].contains(sha))
-    {
-        return body.to_owned();
+/// `body` with the Checks section for `sha`. Unless this machine's `runs` hold a run on `sha`
+/// with a clean tree, the section kit made from another machine's results on `sha` stays: the
+/// one in `body`, or else the one in `current`, the PR's body on the server. Otherwise the
+/// section comes from `runs`.
+pub fn put_checks(body: &str, current: Option<&str>, runs: &[Run], sha: &str) -> String {
+    if !runs.iter().any(|run| run.head == sha && run.tree == CLEAN) {
+        let here = machine();
+        if their_section(body, sha, &here).is_some() {
+            return body.to_owned();
+        }
+        if let Some(section) = current.and_then(|current| their_section(current, sha, &here)) {
+            return put_section(body, &format!("{}\n", section.trim_end()));
+        }
     }
     put_section(body, &section(runs, sha))
 }
 
+/// The Checks section of `text` when kit made it from another machine's results on `sha`
+/// than `here`.
+fn their_section<'a>(text: &'a str, sha: &str, here: &str) -> Option<&'a str> {
+    let (from, to) = find_section(text)?;
+    let section = &text[from..to];
+    section_machine(section, sha).is_some_and(|name| name != here).then_some(section)
+}
+
+/// The machine named in `text`, a Checks section, when kit made it from results on `sha` of
+/// that one machine; None for a section in any other form.
+fn section_machine<'a>(text: &'a str, sha: &str) -> Option<&'a str> {
+    let mut lines = text.lines().map(str::trim_end).filter(|line| !line.is_empty()).skip(1);
+    if lines.next()? != format!("`kit test` on {sha}, clean tree:") {
+        return None;
+    }
+    let mut machine = None;
+    for line in lines {
+        let Some((_, name)) = line.strip_prefix("- ").and_then(|item| item.rsplit_once(" UTC on "))
+        else {
+            continue;
+        };
+        if machine.is_some_and(|seen| seen != name) {
+            return None;
+        }
+        machine = Some(name);
+    }
+    machine
+}
+
 /// `body` with its Checks section replaced by `section`, or with `section` added at the end
-/// after a blank line, in the body's line ending. The bytes around the section stay as they
-/// are.
+/// after a blank line. The section takes the line ending of the heading it replaces, or else
+/// of the body's last line; the bytes around it stay as they are.
 pub fn put_section(body: &str, section: &str) -> String {
-    let eol = line_ending(body);
+    let found = find_section(body);
+    let eol = match found {
+        Some((from, _)) => line_ending(body[from..].split_inclusive('\n').next().unwrap_or("")),
+        None => line_ending(&body[..body.rfind('\n').map_or(0, |at| at + 1)]),
+    };
     let section = section.replace("\r\n", "\n").replace('\n', eol);
-    if let Some((from, to)) = find_section(body) {
+    if let Some((from, to)) = found {
         let gap = if to < body.len() { eol } else { "" };
         return format!("{}{section}{gap}{}", &body[..from], &body[to..]);
     }
@@ -283,9 +321,9 @@ pub fn put_section(body: &str, section: &str) -> String {
     out
 }
 
-/// The line ending of `body`: CRLF when it has one, LF otherwise.
-fn line_ending(body: &str) -> &'static str {
-    if body.contains("\r\n") { "\r\n" } else { "\n" }
+/// The line ending `line` ends with: CRLF, or LF also when it has none.
+fn line_ending(line: &str) -> &'static str {
+    if line.ends_with("\r\n") { "\r\n" } else { "\n" }
 }
 
 /// Whether `text`, a line without its indent and trailing spaces, is the Checks heading:
@@ -311,12 +349,22 @@ fn heading(text: &str) -> Option<(usize, &str)> {
     Some((level, title))
 }
 
+/// Whether `text`, a line without its indent and trailing spaces, can underline a setext
+/// heading: a run of `=`, level 1, or of `-`, level 2.
+fn is_setext_underline(text: &str) -> bool {
+    let run_of = |mark: u8| text.bytes().all(|byte| byte == mark);
+    !text.is_empty() && (run_of(b'=') || run_of(b'-'))
+}
+
 /// The bytes of `body`'s Checks section: from its heading, outside a code fence, to the next
-/// heading of level 1 or 2 outside one, or to the end.
+/// heading of level 1 or 2 outside one, ATX or setext, or to the end.
 fn find_section(body: &str) -> Option<(usize, usize)> {
     // The marker and length of the open code fence, which only a fence as long closes.
     let mut fence: Option<(u8, usize)> = None;
     let mut start = None;
+    // Where the paragraph the line before ended belongs to starts, inside the section: a setext
+    // underline makes it a heading.
+    let mut paragraph: Option<usize> = None;
     let mut offset = 0;
     for line in body.split_inclusive('\n') {
         let text = unindent(line.trim_end());
@@ -326,19 +374,29 @@ fn find_section(body: &str) -> Option<(usize, usize)> {
             }) {
                 fence = None;
             }
+            paragraph = None;
         } else if let Some(text) = text {
             let opens = b"`~".iter().copied().find_map(|mark| {
                 let (len, info) = fence_run(text, mark)?;
                 (mark == b'~' || !info.contains('`')).then_some((mark, len))
             });
+            let underline = is_setext_underline(text);
             match start {
                 _ if opens.is_some() => fence = opens,
                 None if is_checks_heading(text) => start = Some(offset),
                 Some(from) if heading(text).is_some_and(|(level, _)| level <= 2) => {
                     return Some((from, offset));
                 }
+                Some(from) if underline && paragraph.is_some() => {
+                    return paragraph.map(|at| (from, at));
+                }
                 _ => {}
             }
+            // Lists and quotes take no setext heading; kit's own lines are list items.
+            let item = ["- ", "* ", "+ ", ">"].iter().any(|mark| text.starts_with(mark));
+            let plain = !text.is_empty() && heading(text).is_none() && !underline && !item;
+            paragraph =
+                (start.is_some() && opens.is_none() && plain).then(|| paragraph.unwrap_or(offset));
         }
         offset += line.len();
     }
@@ -468,15 +526,37 @@ mod tests {
             assert_eq!(put_section(&body, new), "## Checks\n\nnew\n\n# Next\n");
         }
         assert_eq!(put_section("##Checks\n", new), "##Checks\n\n## Checks\n\nnew\n");
+        // The ending is the replaced heading's, or the last line's when added.
+        assert_eq!(put_section("a\r\n## Checks\nold\n", new), "a\r\n## Checks\n\nnew\n");
+        assert_eq!(put_section("a\r\nb\n", new), "a\r\nb\n\n## Checks\n\nnew\n");
+        // A setext heading ends the section; a list item over `---` is no heading.
+        let setext = "## Checks\n\nold\n\nNotes\n-----\nkeep\n";
+        assert_eq!(put_section(setext, new), "## Checks\n\nnew\n\nNotes\n-----\nkeep\n");
+        assert_eq!(
+            put_section("## Checks\nold\nNotes\n===\n", new),
+            "## Checks\n\nnew\n\nold\nNotes\n===\n"
+        );
+        assert_eq!(put_section("## Checks\n\n- old\n---\n", new), new);
     }
 
     #[test]
-    fn checks_section_of_another_machine_stays_without_a_run_here() {
-        let theirs = format!("a\n\n## Checks\n\n`kit test` on {A}, clean tree:\n");
-        assert_eq!(put_checks(&theirs, &[], A), theirs);
-        // A run here on the SHA, or a section for another SHA, is replaced.
-        let ours = put_checks(&theirs, &[run(A, CLEAN, &[("fmt", "ok")])], A);
-        assert!(ours.contains("- fmt ok"));
-        assert!(put_checks(&theirs, &[], B).contains(&format!("No `kit test` run on {B} on ")));
+    fn checks_section_of_another_machine_stays_without_a_clean_run_here() {
+        let item = "- test ok 9.9s, 2026-10-30 14:06 UTC on other-test-host\n";
+        let theirs = format!("a\n\n## Checks\n\n`kit test` on {A}, clean tree:\n\n{item}");
+        assert_eq!(put_checks(&theirs, None, &[], A), theirs);
+        // A dirty run here does not replace it, a clean one does.
+        let dirty = run(A, "dirty 0123456789ab", &[("fmt", "ok")]);
+        assert_eq!(put_checks(&theirs, None, &[dirty], A), theirs);
+        let clean = put_checks(&theirs, None, &[run(A, CLEAN, &[("fmt", "ok")])], A);
+        assert!(clean.contains("- fmt ok") && !clean.contains(item));
+        // It comes from the PR's body on the server when the new body has none.
+        assert_eq!(put_checks("a\n", Some(&theirs), &[], A), theirs);
+        // A section for another SHA, of this machine, or not in kit's form is replaced.
+        let no_run = format!("No `kit test` run on {A} on ");
+        let hand = format!("## Checks\n\n`kit test` on {A}, clean tree:\n\n- test ok\n");
+        let mine = theirs.replace("other-test-host", &machine());
+        for other in [theirs.replace(A, B), mine, hand] {
+            assert!(put_checks(&other, Some(&other), &[], A).contains(&no_run));
+        }
     }
 }
