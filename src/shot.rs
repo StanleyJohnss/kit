@@ -101,9 +101,16 @@ pub struct Args {
     /// Set every animation to MS milliseconds and stop it there; implies --freeze.
     #[arg(long, value_name = "MS")]
     at: Option<u64>,
+    /// Stop the page's timers, intervals and requestAnimationFrame before the capture, at 10 s
+    /// of its script time; implies --freeze.
+    #[arg(long)]
+    freeze_scripts: bool,
     /// Wait until an element that matches a CSS selector is visible.
     #[arg(long, value_name = "CSS")]
     wait_for: Option<String>,
+    /// Wait until a JavaScript expression is truthy, such as window.ready; a promise is awaited.
+    #[arg(long, value_name = "EXPR")]
+    wait_js: Option<String>,
     /// Milliseconds to wait once fonts have loaded [default: 400].
     #[arg(long, value_name = "MS")]
     settle: Option<u64>,
@@ -126,10 +133,10 @@ pub struct Args {
     preset: Option<String>,
     /// Run the steps of a TOML file (opens, waits, scripts, clicks, typing, checks) in one tab
     /// per width and scheme, print its checks and save the captures it names.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at", "pages"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at", "freeze_scripts", "pages"])]
     steps: Option<PathBuf>,
-    /// Seconds to wait for a browser slot, the page and network idle; --wait-for gets at least
-    /// 5 more.
+    /// Seconds to wait for a browser slot, the page and network idle; --wait-for and --wait-js
+    /// get at least 5 more.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 }
@@ -511,6 +518,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         }
         setup.clock = Some(clock);
     }
+    setup.freeze_scripts = args.freeze_scripts;
     let opened: Vec<&str> = steps.as_ref().map_or(vec![&open], |steps| steps.urls().collect());
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
     page::check_cookies(&setup, opened.into_iter().chain(listed))?;
@@ -549,6 +557,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let load = Load {
         url,
         wait_for: args.wait_for,
+        wait_js: args.wait_js,
         settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
         setup,
@@ -564,7 +573,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         prepare: Prepare {
             hide: page::hidden(ctx.project.as_ref()).into_iter().chain(args.hide).collect(),
             unstick: args.unstick,
-            freeze: args.freeze || args.at.is_some(),
+            freeze: args.freeze || args.at.is_some() || args.freeze_scripts,
             at: args.at,
         },
         format,

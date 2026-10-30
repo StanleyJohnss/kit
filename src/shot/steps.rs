@@ -768,6 +768,7 @@ async fn run_view(
             let load = Load {
                 url: stage.url.clone(),
                 wait_for: run.plan.load.wait_for.clone(),
+                wait_js: run.plan.load.wait_js.clone(),
                 settle: run.plan.load.settle,
                 timeout,
                 setup: setup.clone(),
@@ -1188,7 +1189,7 @@ impl Run<'_> {
         clock: &page::clock::Clock,
     ) -> Result<(), Stop> {
         let engine = page.engine();
-        let id = page.add_script(page::clock::script(clock, engine)).await?;
+        let id = page.add_script(page::clock::script(Some(clock), engine)).await?;
         let old = self.clock.replace(Some(id));
         let set: Result<bool, Stop> = evaluate(page, page::clock::now(clock, engine)).await;
         if let Some(old) = old

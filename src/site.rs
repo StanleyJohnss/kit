@@ -334,6 +334,7 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
             let mut load = Load {
                 url: url.to_string(),
                 wait_for: None,
+                wait_js: None,
                 settle: page::SETTLE,
                 timeout,
                 setup: setup.clone(),

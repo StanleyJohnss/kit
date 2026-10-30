@@ -355,9 +355,43 @@ Flags, with what agents used in ~480 scratch scripts:
   animations stop before kit scrolls to the match and measures it. The text caret is always
   hidden, also on pages whose CSP refuses inline styles: kit adds a constructed stylesheet,
   which a CSP does not govern.
+- `--freeze-scripts` also stops animation driven by scripts, such as a canvas drawn in
+  `requestAnimationFrame` or a spinner on `setInterval` (box's running-session spinner and
+  folio's scenes differed between captures). It implies `--freeze`, and installs Playwright's
+  clock as `--clock` does, running in real time: the timers, `requestAnimationFrame`, `Date`,
+  `performance`, `Event.timeStamp` and `AbortSignal.timeout` all read it. The clock stubs
+  `performance`, so the page's `performance` entries and marks are empty. Once the page is
+  ready, kit pauses the clock and moves it on to 10 s of the page's script time, as
+  Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
+  once, at that moment, and none runs after. An exception one of them throws is a
+  `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
+  for network idle (a page with an event stream, a long poll or a dev server's reload socket
+  never gets there, and has a warning), then for fonts and `--settle`, before it hides,
+  unsticks or scrolls anything. A frame drawn from the `requestAnimationFrame` timestamp or
+  `performance.now()`, which read 10000, is then the same in every run, and with `--clock` so
+  is one drawn from `Date`. A frame that counts its callbacks still depends on how long the
+  page took to load. A page or same-origin frame whose load and waits took longer than 10 s
+  stops where it is, with the warning `--freeze-scripts: the page ran past 10s of script
+  time…` (or `the frame URL`). A page that the timers navigate is followed and captured with
+  its scripts running, with the warning `--freeze-scripts: the page navigated when its clock
+  moved on to 10s…`. The document and its same-origin frames stop; workers and frames of
+  other origins run on. It does not go with `--steps`.
 - `--wait-for CSS` waits until a match, in the document or an open shadow root as the selectors
   of steps find it, is visible: a box that is not empty and no `visibility: hidden`, or for an
   element with `display: contents`, a visible child element or text.
+- `--wait-js EXPR` waits, after `--wait-for`, until a JavaScript expression is truthy, checking
+  every 100 ms and awaiting a promise it gives: `--wait-js window.ready` for a canvas or WebGL
+  page (terryim's PixiJS game) that sets the flag once it has drawn. A plain function with no
+  parameters, such as `window.ready = async () => drawn`, is called and its result awaited;
+  a class or a function with parameters, such as `window.Chart`, counts as a truthy value, as
+  does a function whose call throws. A trailing `;` is dropped. An expression that throws is an error at once, `--wait-js EXPR: script failed: …`;
+  one still false at the timeout, or a promise still pending then, is the error
+  `--wait-js EXPR stayed false`. Steps files wait for it on each `open` as for `--wait-for`.
+- WebGL: kit starts Chromium with `--enable-unsafe-swiftshader`, as Playwright does, so the
+  headless shell on box, which has no GPU, renders WebGL in software, and the Mac may render it
+  on its GPU, so a WebGL capture can differ between the machines.
+  `Math.random` has no seed in kit: a page that draws from it differs between runs unless it
+  takes a seed of its own, such as from the URL.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
   and 1500 ms most often).
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
@@ -397,7 +431,7 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--steps FILE` runs a scenario of opens, clicks, typing and checks, prints the checks and
   saves the captures it names; see "Steps" below.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
-  idle; `--wait-for` gets at least 5 seconds more.
+  idle; `--wait-for` and `--wait-js` get at least 5 seconds more.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
   is a directory; without `--out` it is `shot/` in the output directory. Several captures to a
   file name, and every capture in a directory, get `-WIDTH` before the extension, then `-dark`
@@ -418,9 +452,10 @@ Each capture:
    page's scripts run: the clock, consent and `storage` in `localStorage`, `cookies`, reduced
    motion, the time zone;
 2. waits for network idle: no requests for 500 ms in the document now shown;
-3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and the
-   `--hide` elements, unsticks with `--unstick`, then for each screenshot scrolls to the match
-   with `--selector`, freezes the animations with `--freeze` and takes it;
+3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
+   page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
+   again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
+   each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it;
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
@@ -429,6 +464,7 @@ page that stopped answering after the captures, so that a reload could not be ru
 page with no document by the timeout, a tab that stopped answering before the page opened
 (`URL stopped answering in Ns`), a page that failed to load (with Chromium's network error
 such as `net::ERR_EMPTY_RESPONSE`), a `--wait-for` element that does not show up, a
+`--wait-js` expression that throws or stays false, a
 `--selector` with no match or no size and a `--clip` box outside the page are errors: kit lists
 the captures already taken and exits with 1 (2 for a `--hide` selector the browser does not
 parse).
@@ -516,9 +552,10 @@ finds a button in the shadow root of `x-form`, while `+` and `~` stay inside one
 The actions:
 
 - `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
-  idle, `--wait-for`, fonts and `--settle`. A URL that differs from the page's only by its
-  `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same document: the
-  page's `hashchange` handlers run, and there is no load or network wait. Then `on-open` runs.
+  idle, `--wait-for`, `--wait-js`, fonts and `--settle`. A URL that differs from the page's
+  only by its `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same
+  document: the page's `hashchange` handlers run, and there is no load or network wait. Then
+  `on-open` runs.
   The steps before the first `open` run on the target, opened the same way; a file that starts
   with `open`, after its leading `clock` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
@@ -563,8 +600,8 @@ The actions:
   `scroll = "CSS"` brings a visible element to the middle of the viewport. Scrolls and the
   scroll of a click happen at once, also on pages with `scroll-behavior: smooth`.
 - `shot = "NAME"` takes a capture the way `kit shot` does (`--full`, `--selector`, `--clip`,
-  `--format` and `--slice` apply; `--all`, `--hide`, `--unstick`, `--freeze` and `--at` do not
-  go with `--steps`) and saves `NAME.png` in the `--out` directory. Several widths add
+  `--format` and `--slice` apply; `--all`, `--hide`, `--unstick`, `--freeze`, `--at` and
+  `--freeze-scripts` do not go with `--steps`) and saves `NAME.png` in the `--out` directory. Several widths add
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
 - `clock = "ISO"` fixes the page's `Date` from this step on, as `--clock` does and with its
@@ -746,8 +783,8 @@ Flags:
   pixels, and with `--style font-size,padding` its computed styles.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
-- `--wait-for`, `--settle` and `--timeout` work as in `kit shot`. A selector the browser
-  cannot parse and an unknown `--style` property exit 2.
+- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A selector the
+  browser cannot parse and an unknown `--style` property exit 2.
 - `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
   element without a full-page shot to search: the part of the element's box that its
   scrolling and clipping containers show and 24 CSS px around it, inside the page, up to
@@ -2133,7 +2170,37 @@ seconds (30 by default):
   the next write to a file that is old at the start, use `--changed`. With markers, both run in
   every check and the first to fire ends the wait, the markers once they have read the whole
   file; the line says which (`quiet for 5s: 48 KB, last line: …`, or the marker);
+- `--file F --nonempty`: F holds at least a byte, or a directory an entry (`not empty: 28 B`;
+  `empty` while it does not). It combines with markers, which a non-empty file needs anyway,
+  and with `--quiet`, which then also needs a byte;
+- `--file F --tail N` (1 to 200): after the result line, ready or not, kit prints the file's
+  last N lines, read from at most its last 64 KiB per line, each cut to 200 characters; when
+  kit gives up they come before its error line on stderr;
 - `--pid N`: the process has exited; a zombie counts as exited;
+- `--gone REGEX`: no process of this user has a command line matching REGEX, anywhere in it
+  as `pgrep -f` matches (on Linux the real uid from `/proc/*/status`, then that user's
+  `/proc/*/cmdline`, the arguments joined by spaces; on the Mac
+  `ps -axww -o pid=,ppid=,uid=,command=`, whose `ww` keeps long command lines whole). kit, the
+  parents it had when the wait started and its `ps` never count,
+  so the shell that runs `kit wait --gone 'sleep 30'` does not match itself; a pipeline
+  neighbour such as `| grep sleep` does. It only reads. While one matches, kit saw `pid 123
+  still runs: sleep 30`; then `no process matches /sleep 30/`;
+- `--until -- PROGRAM [ARGS]`: the hatch for any other condition, in place of an `until …;
+  do sleep 1; done` loop. kit runs the program, without a shell (`sh -c '…'` gives one), in
+  the current directory, at most once a second, until it exits with 0. Each run starts in a
+  process group of its own with a pidfile, `wait-<kit pid>-<pid>`, in kit's state directory,
+  its stdout and stderr go to a log, `wait/until-<kit pid>-…` in the output directory, which
+  kit removes at the end, and it may take the time left; the first run always starts, a later
+  one not with less than 100 ms left. At `--timeout`, on Ctrl-C, SIGTERM or SIGHUP (kit then exits with 128 + the signal)
+  and right after the program exits, kit kills its group with SIGKILL, so nothing it started
+  outlives the run. The next `--until` stops what a kit killed with SIGKILL left and removes
+  its log. The line names the run and its last output line (`exit 0 on run 3, last line: call
+  3`); a run the deadline cut short follows the run before it (`exit 1 on run 4, …; run 5
+  stopped at the deadline after 0.4s`). A program that is not found exits with 3 before the
+  first run. When the first run cannot start, for any reason (a missing `#!` interpreter, no
+  execute permission), kit exits with 3 at once, after the `--json`
+  object with `ready` false and the error as `last`; a later run that cannot start, as while
+  its binary is relinked, is a failed run and kit goes on;
 - `--changed PATH`: the file or directory changed since the wait started. kit keeps a file's
   size, mtime, inode and, for a regular file up to 1 MiB, a hash of its content, or a
   directory's own entries (not their contents) with their type, size, mtime and inode. A
@@ -2165,6 +2232,14 @@ $ kit wait --changed dist --timeout 60
 dist added app.css, app.js; removed old.js after 3.1s
 $ kit wait --ref origin/main --timeout 900
 origin/main moved 50db54c → 1a2b3c4 after 312.4s
+$ kit wait --file runtime/out.log --nonempty --tail 2
+runtime/out.log not empty: 28 B after 1.0s
+five
+six
+$ kit wait --gone 'sleep 30' --timeout 40
+/sleep 30/ no process matches /sleep 30/ after 27.1s
+$ kit wait --timeout 60 --until -- sh -c 'curl -fsS localhost:8080/health'
+sh -c curl -fsS localhost:8080/health exit 0 on run 3, last line: ok after 2.2s
 ```
 
 The line names the marker found, with its line number and text; kit exits with 0 for any
@@ -2181,11 +2256,13 @@ marker found (the text as given, or `/REGEX/`), `text` or `regex`, and its line 
 null when no marker ended the wait. It also prints `changes`, the list of what `--changed` saw
 change (`added a`, `size 1 KB → 3 KB`), empty otherwise, and `from` and `to`, the full SHAs of
 `--ref` at the first check and at the end, null for a missing ref, and `to` also when the wait
-gave up.
-`--status` without `--url`, `--contains`, `--match` or `--quiet` without `--file`, a `--match`
-that does not parse (kit prints the last line of the parser's error, such as `error: unclosed
-group`), a `--contains` with a line break and a `--changed` PATH kit cannot read exit with 2,
-and so does a `--timeout` too large for the clock.
+gave up; `exit`, the exit code of `--until`'s last run, or of the run before one the deadline
+cut short (null without `--until` and after a run a signal killed), and `tail`, the lines `--tail` printed, empty otherwise.
+`--status` without `--url`, `--contains`, `--match`, `--quiet`, `--nonempty` or `--tail`
+without `--file`, a `--match` or `--gone` that does not parse (kit prints the last line of the
+parser's error, such as `error: unclosed group`), a `--contains` with a line break and a
+`--changed` PATH kit cannot read exit with 2, and so does a `--timeout` too large for the
+clock.
 
 ## kit site check — site checks
 

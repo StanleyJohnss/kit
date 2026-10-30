@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
-    EventLoadingFailed, EventRequestWillBeSent, ResourceType,
+    EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, ResourceType,
 };
 use chromiumoxide::cdp::browser_protocol::page::{EventLifecycleEvent, FrameId};
 use chromiumoxide::cdp::js_protocol::runtime::{
@@ -187,6 +187,9 @@ pub struct Setup {
     /// The page's locale instead of the browser's: `navigator.language`, `Intl` and the
     /// Accept-Language header.
     pub locale: Option<Locale>,
+    /// `--freeze-scripts`: the clock is installed even with no moment, so that kit can stop the
+    /// page's timers and animation frames before a capture.
+    pub freeze_scripts: bool,
 }
 
 /// The page's locale, a BCP 47 tag, and where it was set, for messages.
@@ -269,13 +272,15 @@ pub fn setup(
         clock,
         timezone,
         locale,
+        freeze_scripts: false,
     })
 }
 
 /// The scripts a page of `engine` runs before its own, in order: the clock first, so the
 /// others see it too, then the setup's.
 pub fn scripts(setup: &Setup, engine: Engine) -> Vec<String> {
-    let clock = setup.clock.as_ref().map(|clock| clock::script(clock, engine));
+    let installed = setup.clock.is_some() || setup.freeze_scripts;
+    let clock = installed.then(|| clock::script(setup.clock.as_ref(), engine));
     clock.into_iter().chain(setup.scripts.iter().cloned()).collect()
 }
 
@@ -317,6 +322,8 @@ pub struct Load {
     pub url: String,
     /// A CSS selector of an element to wait for.
     pub wait_for: Option<String>,
+    /// A JavaScript expression to wait for until it is truthy, after `wait_for`.
+    pub wait_js: Option<String>,
     /// The pause once fonts have loaded.
     pub settle: Duration,
     /// The bound on the load and network idle.
@@ -617,9 +624,28 @@ impl Drop for Listeners {
 struct Navigations {
     requests: Vec<(String, Instant)>,
     failed: Vec<(String, String)>,
+    /// The requests of every type and frame still in flight, and when that set last changed,
+    /// for the network wait after `--freeze-scripts`.
+    active: HashSet<String>,
+    changed: Option<Instant>,
+    /// The requests that ended, since their end may reach kit before their start.
+    ended: HashSet<String>,
 }
 
 impl Navigations {
+    fn start(&mut self, id: &str) {
+        if !self.ended.contains(id) && self.active.insert(id.to_owned()) {
+            self.changed = Some(Instant::now());
+        }
+    }
+
+    fn end(&mut self, id: &str) {
+        self.ended.insert(id.to_owned());
+        if self.active.remove(id) {
+            self.changed = Some(Instant::now());
+        }
+    }
+
     /// The error of the main frame's last document request that failed, such as
     /// `net::ERR_EMPTY_RESPONSE`.
     fn error(&self) -> Option<String> {
@@ -643,6 +669,7 @@ async fn navigation_failures(
     let sink = navigations.clone();
     listeners.0.push(tokio::spawn(async move {
         while let Some(event) = sent.next().await {
+            sink.lock().unwrap().start(event.request_id.inner());
             if event.r#type == Some(ResourceType::Document)
                 && event.frame_id.as_ref() == Some(&frame)
             {
@@ -658,10 +685,18 @@ async fn navigation_failures(
     let sink = navigations.clone();
     listeners.0.push(tokio::spawn(async move {
         while let Some(event) = failed.next().await {
+            sink.lock().unwrap().end(event.request_id.inner());
             if event.r#type == ResourceType::Document {
                 let request = event.request_id.inner().clone();
                 sink.lock().unwrap().failed.push((request, event.error_text.clone()));
             }
+        }
+    }));
+    let mut finished = page.event_listener::<EventLoadingFinished>().await?;
+    let sink = navigations.clone();
+    listeners.0.push(tokio::spawn(async move {
+        while let Some(event) = finished.next().await {
+            sink.lock().unwrap().end(event.request_id.inner());
         }
     }));
     Ok(navigations)
@@ -740,7 +775,11 @@ pub async fn open<T>(
         watch.idle(None, deadline, &load.bare_url()).await?
     };
     *watch.document.lock().unwrap() = (document, watch.navigations.lock().unwrap().requests.len());
-    let value = match watch.ready(page, deadline, &load.bare_url()).await {
+    let ready = match watch.ready(page, deadline, &load.bare_url()).await {
+        Ok(()) => watch.freeze(page, deadline).await,
+        Err(stop) => Err(stop),
+    };
+    let value = match ready {
         Ok(()) => work(page, &watch).await,
         Err(stop) => Err(stop),
     };
@@ -824,6 +863,74 @@ impl Watch {
     async fn ready(&self, page: &Page, deadline: Instant, name: &str) -> Result<(), Stop> {
         let (load, navigations) = (&self.load, &*self.navigations);
         ready(page, load, deadline, navigations, &self.warnings, name).await
+    }
+
+    /// `--freeze-scripts`, once the page is ready: stops its clock with `clock::pause`, then
+    /// waits again for the network, fonts and the pause, since the timers that ran may have
+    /// started requests. A page those timers navigated is followed and taken as it is, with its
+    /// scripts running and a warning, rather than started over.
+    async fn freeze(&self, page: &Page, deadline: Instant) -> Result<(), Stop> {
+        if !self.load.setup.freeze_scripts {
+            return Ok(());
+        }
+        let warn = |warning: String| self.warnings.lock().unwrap().push(warning);
+        match evaluate::<clock::Paused>(page, clock::pause()).await {
+            Ok(paused) if !paused.clock => {
+                return Err(Stop::Failed(anyhow!("--freeze-scripts: the page has no clock")));
+            }
+            Ok(paused) => {
+                paused.errors.iter().for_each(|error| warn(format!("page error: {error}")));
+                paused.late().into_iter().for_each(warn);
+            }
+            // The timers navigated while the pause ran; the navigation's events may come late.
+            Err(Stop::Reloaded(cause)) => {
+                let until = Instant::now() + Duration::from_millis(500);
+                while self.pending().is_none() {
+                    if Instant::now() >= until {
+                        return Err(Stop::Reloaded(cause));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            Err(stop) => return Err(stop),
+        }
+        if self.pending().is_none() {
+            self.quiet(deadline).await;
+        }
+        if self.follow(page, deadline).await? {
+            warn(format!(
+                "--freeze-scripts: the page navigated when its clock moved on to {}s, so kit \
+                 took the new page with its scripts running",
+                clock::FROZEN_AT / 1000
+            ));
+            return Ok(());
+        }
+        settle(page, &self.load, deadline, &self.warnings).await
+    }
+
+    /// Waits until no request of the page has been in flight for 500 ms since now, as network
+    /// idle, for 3 s at most and not past `deadline`, so that an event stream, a long poll or
+    /// a dev server's reload socket costs no more; a network still busy then is a warning.
+    async fn quiet(&self, deadline: Instant) {
+        let start = Instant::now();
+        let until = (start + Duration::from_secs(3)).min(deadline.max(start));
+        loop {
+            let (busy, changed) = {
+                let navigations = self.navigations.lock().unwrap();
+                (!navigations.active.is_empty(), navigations.changed)
+            };
+            let since = changed.map_or(start, |changed| changed.max(start));
+            if !busy && since.elapsed() >= Duration::from_millis(500) {
+                return;
+            }
+            if Instant::now() >= until {
+                let warning = "the network was still busy after --freeze-scripts stopped the clock, \
+                               so requests its timers started may be missing";
+                self.warnings.lock().unwrap().push(warning.into());
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Waits for network idle in the document now shown: like Playwright's networkidle, no
@@ -970,6 +1077,20 @@ async fn ready(
         let until = deadline.max(Instant::now() + Duration::from_secs(5));
         wait_visible(page, None, selector, until).await?;
     }
+    if let Some(expression) = &load.wait_js {
+        let until = deadline.max(Instant::now() + Duration::from_secs(5));
+        wait_true(page, expression, until).await?;
+    }
+    settle(page, load, deadline, warnings).await
+}
+
+/// The end of `ready`: fonts, then the pause.
+async fn settle(
+    page: &Page,
+    load: &Load,
+    deadline: Instant,
+    warnings: &Mutex<Vec<String>>,
+) -> Result<(), Stop> {
     // A font request that never ends holds fonts.ready; the work goes on with a warning.
     let fonts = evaluate(page, "document.fonts.ready.then(() => true)".into());
     let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
@@ -1122,18 +1243,66 @@ pub async fn wait_visible(
   return [deep({quoted}).some(shown), unsearched];
 }})()"
     );
+    let mut unsearched = None;
+    let seen = poll(page, watch, &script, deadline, |(visible, note): (bool, Option<String>)| {
+        unsearched = note;
+        visible
+    });
+    if seen.await? {
+        return Ok(());
+    }
+    let note = unsearched.map(|note| format!(" ({note})")).unwrap_or_default();
+    Err(Stop::Failed(anyhow!("{selector} did not become visible{note}")))
+}
+
+/// `--wait-js`: waits until `expression` is truthy, awaiting a promise it gives, and calling a
+/// function it gives and awaiting the result. An exception it throws fails the wait at once.
+async fn wait_true(page: &Page, expression: &str, deadline: Instant) -> Result<(), Stop> {
+    let expression = expression.trim_end_matches(|char: char| char == ';' || char.is_whitespace());
+    // Only a plain function with no parameters is called, so `window.Chart` or `window.Stripe`
+    // stays a value; a call that throws leaves the function, which is truthy.
+    let script = format!(
+        "(async () => {{\nlet value = await ({expression}\n);\n\
+         const plain = typeof value === 'function' && value.length === 0\n\
+         && !/^class\\b/.test(Function.prototype.toString.call(value));\n\
+         if (plain) {{ try {{ value = await value(); }} catch {{}} }}\nreturn !!value;\n}})()"
+    );
+    let truthy = poll(page, None, &script, deadline, |truthy: bool| truthy).await;
+    match truthy.map_err(|stop| match stop {
+        Stop::Failed(error) => Stop::Failed(error.context(format!("--wait-js {expression}"))),
+        stop => stop,
+    })? {
+        true => Ok(()),
+        false => Err(Stop::Failed(anyhow!("--wait-js {expression} stayed false"))),
+    }
+}
+
+/// Evaluates `script` every 100 ms until `done` takes its value, and gives true then; gives
+/// false once `deadline` passes, also when an evaluation that never ends holds it. With `watch`
+/// it stops once a navigation starts, so that it does not wait on a page kit has not followed.
+async fn poll<T: DeserializeOwned>(
+    page: &Page,
+    watch: Option<&Watch>,
+    script: &str,
+    deadline: Instant,
+    mut done: impl FnMut(T) -> bool,
+) -> Result<bool, Stop> {
     loop {
         if watch.is_some_and(|watch| watch.pending().is_some()) {
             return Err(Stop::Reloaded(None));
         }
-        let (visible, unsearched) =
-            evaluate::<(bool, Option<String>)>(page, script.clone()).await?;
-        if visible {
-            return Ok(());
+        let left = deadline.saturating_duration_since(Instant::now());
+        // Each evaluation gets 100 ms at least, so one runs even past the deadline.
+        let left = left.max(Duration::from_millis(100));
+        let Ok(value) = tokio::time::timeout(left, evaluate::<T>(page, script.to_owned())).await
+        else {
+            return Ok(false);
+        };
+        if done(value?) {
+            return Ok(true);
         }
         if Instant::now() >= deadline {
-            let note = unsearched.map(|note| format!(" ({note})")).unwrap_or_default();
-            return Err(Stop::Failed(anyhow!("{selector} did not become visible{note}")));
+            return Ok(false);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
