@@ -58,7 +58,7 @@ struct Live<'a> {
     timeout: Duration,
     /// The most sitemap pages to check.
     most: usize,
-    /// The headers for the site's host.
+    /// The headers for the site's host over https.
     origin: &'a Origin,
 }
 
@@ -84,15 +84,12 @@ pub fn check(
     locale: Option<&crate::page::Locale>,
 ) -> Result<Vec<Report>> {
     let builder = super::http(timeout, locale)?.redirect(Policy::none());
-    // Kept until the checks end: the pinned host's requests go through it.
-    let (builder, _tunnel) = origin.client(builder)?;
+    let builder = origin.client(builder)?;
     // The platform's verifier, as reqwest's own, with --cacert's roots: a certificate that is
     // expired or for another host fails the request.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let certificates = Arc::new(Certificates {
-        platform: origin.verifier(provider.clone())?,
-        expiry: Mutex::default(),
-    });
+    let certificates =
+        Arc::new(Certificates { platform: origin.verifier(), expiry: Mutex::default() });
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
@@ -542,7 +539,7 @@ impl Live<'_> {
 /// reqwest gives no certificate of a request through the proxy tunnel.
 #[derive(Debug)]
 struct Certificates {
-    platform: rustls_platform_verifier::Verifier,
+    platform: Arc<rustls_platform_verifier::Verifier>,
     /// Each host, the Unix time its certificate expires and that day as YYYY-MM-DD.
     expiry: Mutex<HashMap<String, (u64, String)>>,
 }

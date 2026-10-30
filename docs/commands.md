@@ -2599,18 +2599,19 @@ the live check stops there. Pages are fetched 8 at a
 time and print in sitemap order: the 344 pages of astro.build take about 15 seconds.
 
 Origin mode checks the server behind a CDN, before DNS points at it or past the CDN's cache.
-`--resolve HOST:IP` (IPv6 in brackets, as `example.com:[2001:db8::7]`) sends URL's host to IP,
-the `http://HOST/` entry included; HOST must be URL's host, a host name. SNI, the certificate
-check and the `Host` header stay HOST's, and the www twin, images and other hosts go as before.
-An IP that is loopback or in `NO_PROXY` is reached straight, on any port. Any other goes
-through kit's own tunnel, which asks the proxy of `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`
-for `CONNECT IP:443` or `IP:80`, so URL may not name another port. A proxy that routes by the
-name it reads in the request, as box's Xray does, sends it to HOST's DNS address instead, and
-`curl --connect-to` through it does the same. `--cacert FILE` trusts the PEM file's CA
-certificates beside the platform's, such as a Cloudflare Origin CA. `--header 'Name: value'`,
-repeated for more, goes to HOST only. Each of the three needs `--live`; a bad value, a CA file
-that cannot be read or holds no certificate, and HOST with another name exit 2. The first
-report has the note `origin HOST at IP`, a `note:` line and `notes` in `--json`:
+`--resolve HOST:IP` (IPv6 in brackets, as `example.com:[2001:db8::7]`, or the bare IP for URL's
+host) connects to IP directly for URL's host, the `http://HOST/` entry included, on the port
+of each URL, else 443 or 80; HOST must be URL's host, a host name. SNI, the certificate check
+and the `Host` header stay HOST's, and the www twin, images and other hosts go through the
+proxy as before. A proxy picks the address by the host's name, whatever IP it is asked for,
+so IP must be one kit reaches without it: loopback, or one that no proxy variable covers, as
+when `NO_PROXY` lists it. Any other IP exits 2 before a request: `kit reaches IP only
+directly; behind HTTPS_PROXY the proxy picks the address by name`. `--cacert FILE` trusts
+the PEM file's CA certificates beside the platform's, such as a Cloudflare Origin CA.
+`--header 'Name: value'`, repeated for more, goes to `https://` URLs on HOST only, so it never
+travels in the clear. Each of the three needs `--live`; a bad value, a CA file that cannot be
+read or holds no certificate, and HOST with another name exit 2. The first report has the
+note `origin HOST at IP`, a `note:` line and `notes` in `--json`:
 
 ```
 $ kit site check --live https://kit.test:8443 --resolve kit.test:127.0.0.1 --cacert ca.pem
