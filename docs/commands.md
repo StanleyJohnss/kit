@@ -13,15 +13,20 @@ come from the transcript study described there.
   the worktree root (`git rev-parse --show-toplevel`), else the worktree root, so a linked
   worktree is a project of its own and a folder of a monorepo, such as `landings/sundial`, can
   be one with its own `kit.toml`. A `kit.toml` git ignores, such as one in `runtime/`, does not
-  count. Outside git the root is the nearest directory with a `kit.toml`. The project name is
-  `name` from `kit.toml`, else the directory of the main worktree, or a sub-project's own
-  directory. What belongs to the repository works from the worktree root in a sub-project too:
+  count, and when `git check-ignore` fails, none below the worktree root counts: kit warns,
+  naming the `kit.toml` it skipped, and uses the project at the worktree root.
+  Outside git the root is the nearest directory with a `kit.toml`. The project name is `name`
+  from `kit.toml`, else the directory of the main worktree, or a sub-project's own directory. What belongs to the repository works from the worktree root in a sub-project too:
   `kit pr`, `kit issue`, `kit task` (its worktrees, branches and `runtime/NAME/`), the tree
   state `kit pr` checks, and the transcripts `kit sessions` reads. The project's settings, the
   dev server's and test stages' directory and `runtime/kit/` are the sub-project's.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
-  exit 2, except `kit doctor`, which reports it, and `kit sessions`, which does not read it. Keys:
+  exit 2, except `kit doctor`, which reports it, `kit sessions`, which does not read it, and
+  the other commands that never read it, which print a warning, so a stray broken `kit.toml`
+  in a folder does not stop them: `kit pr`, `kit issue`, `kit replace`, `kit img`,
+  `kit gallery`, `kit run`, `kit ssh`, `kit wait`, `kit dev stop`, `kit dev ls` and
+  `kit film`. Keys:
   - `name`: the project name, for the consent key among others;
   - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
     included), `kit probe`, `kit site check` and `kit render` put in place before the page's
@@ -1859,10 +1864,15 @@ take the top's `branch_prefix` and `worktrees`. The task's worktree is still a w
 whole repository, and `worktrees` stays relative to the main checkout. `sparse` patterns are
 relative to the repository root, so a sub-project lists its own folder
 (`/landings/sundial/`). `bootstrap` runs in the sub-project's folder of the new worktree. When
-that folder is not in the new worktree (an older REF, or sparse patterns that leave it out),
-start fails with `FOLDER is not in REF` and removes the worktree and the branch it made;
-`kit task candidate` fails the same way and keeps its worktree, as its other failures do, and
-`kit shot --compare` fails and removes its temporary worktree.
+that folder is not in the new worktree, start exits 2 with the cause git gives: when the
+commit lacks the folder (`git cat-file -e REF:FOLDER` fails), `landings/new is not in
+origin/main: commit it (and push it, for a branch of origin), or pass another --from REF`,
+else `the sparse patterns leave landings/new out`. It removes the worktree and the branch it
+made. `kit task candidate` exits 2 the same way (`commit it`) and keeps its worktree, as its
+other failures do, and `kit shot --compare` exits 2 (`... or compare another REF`) and removes
+its temporary worktree. start and candidate print the sub-project's folder in the new
+worktree, where its task commands run, on a line `project: FOLDER`, and as `project` in
+`--json`.
 
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
@@ -1883,15 +1893,19 @@ start fails with `FOLDER is not in REF` and removes the worktree and the branch 
 - with `sparse` or `--sparse` patterns (the option adds to the setting, for this worktree
   only), adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone` with the
   patterns and then checks the branch out, as acme needs; when either fails, it removes the new
-  worktree and branch, so a rerun can start afresh, and exits 1;
+  worktree and branch, so a rerun can start afresh, and exits 1 (2 when the sub-project's
+  folder is missing);
 - runs the `bootstrap` commands with their output on stderr; a failing one exits 1 and leaves
   the worktree in place;
-- prints the path and the branch, and with `--from` the base and its short SHA (`--json` has
-  the base, REF or origin's default branch, and the head SHA):
+- prints the worktree's path and the branch, with `--from` the base and its short SHA, and in
+  a sub-project a line `project:` with its folder in the worktree (`--json` has `path`, the
+  base, REF or origin's default branch, the head SHA, and `project` in a sub-project):
 
 ```
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 /home/me/dev/app/.claude/worktrees/fix ag/fix from origin/release f3ca107
+/home/me/dev/site/.claude/worktrees/hero lp/hero
+project: /home/me/dev/site/.claude/worktrees/hero/landings/sundial
 ```
 
 **`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
@@ -1965,8 +1979,10 @@ It
   the current directory is inside it, or when the folder there is no worktree of this
   repository or has a branch checked out;
 - a failing bootstrap command exits 1 and leaves the candidate in place;
-- prints the path, the branch and HEAD, REF and its commit, and the merged tree; `--json` has
-  `path`, `branch`, the full `head`, `onto`, `onto_sha`, `tree` and `commit`.
+- prints the path, the branch and HEAD, REF and its commit, and the merged tree, and in a
+  sub-project a line `project:` with its folder in the candidate; `--json` has `path`,
+  `project` in a sub-project, `branch`, the full `head`, `onto`, `onto_sha`, `tree` and
+  `commit`.
 
 ```
 /home/me/.local/state/kit/candidate/3f9c0a1e2b4d5c6f/x candidate of feat/x a2afc32 + origin/main 546495d: tree 8ce96e8
@@ -2198,8 +2214,10 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   out until its lease ends. Each start removes the port lock files nobody holds and no lease
   keeps any more.
 - The server runs through `sh -c` in its own process group, with the project root as its
-  directory. Its pidfile is `<state>/pids/dev-<worktree hash>-NAME.json` and its log
-  `<state>/logs/dev-<worktree hash>-NAME.log`, emptied at each start.
+  directory. Its pidfile is `<state>/pids/dev-<root hash>-NAME.json` and its log
+  `<state>/logs/dev-<root hash>-NAME.log`, emptied at each start. The root hash is a hash of
+  the project root: the worktree root, or in a sub-project its folder, so each sub-project of
+  a worktree has servers of its own.
 - kit waits until `http://localhost:PORT<ready>` answers 200, checking every 200 ms, for
   `--timeout S` seconds (120 by default). A request may take all the time left, since a page
   compiled on its first request can take longer than `kit wait`'s 5 seconds. When the server
@@ -2766,7 +2784,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   a change to a shared file at the root selects none of its stages. It runs the stages whose
   paths match one of them; without changes or matches it says so and exits 0.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
-  worktree's runs and have not passed since, kept in `<state>/test/<worktree hash>.json`: each
+  project's runs and have not passed since, kept in `<state>/test/<root hash>.json` (the hash
+  of the project root, as `kit dev` names its files, so a sub-project keeps its own): each
   run records the stages it ran, also when an error or a signal cuts it short, with the stage
   it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
   stages of profile P; alone it means `--all --profile P`, and a profile no stage has exits 2.
@@ -2783,7 +2802,7 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   kit's output directory, or under `--out DIR`, where `<run>` is the local time, with `-N`
   when a run of that name exists. When that
   directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
-  projects and worktrees share, the runs go in `test/<project>-<worktree hash>/` instead; run
+  projects and worktrees share, the runs go in `test/<project>-<root hash>/` instead; run
   folders an older kit left directly in `test/` there are not pruned, so remove them by hand.
   The log ends
   with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
@@ -2803,8 +2822,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   folders`, and exits 1 naming the file when the time runs out. A kit built before #77 holds no such locks and its running runs can be
   pruned, so update kit on every machine that writes to the folder.
 - While a stage runs, its group has the pidfile
-  `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
-  signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree, also one that
+  `<state>/pids/test-<root hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
+  signal it cannot catch, such as SIGKILL, the next `kit test` in the project, also one that
   finds nothing to run, stops the groups whose kit is gone, as `kit dev stop` does, and prints
   a line for each.
 - A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
@@ -2892,8 +2911,8 @@ prints the transcript entries that hold PATTERN, newest first:
   `~/dev` of its working directory (each Claude line's top-level `cwd`, a Codex session's
   `session_meta`; an empty one is no project), else the last folder; a worktree under
   `.claude/worktrees/` belongs to its repository. A folder is named by the same rule, from the
-  root of the project kit finds there, else from the folder itself; the current directory, from
-  its project's root.
+  repository root of the project kit finds there, also in a sub-project, else from the folder
+  itself; the current directory, from its repository root.
 - `--in` limits the search to `prompts` (what the user or the launching agent typed),
   `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
   another tool, such as Write's path and content) and `output` (what a call returned). A Codex

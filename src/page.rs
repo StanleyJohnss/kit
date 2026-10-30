@@ -8,20 +8,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
-use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
-use chromiumoxide::cdp::browser_protocol::network::{
-    EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, ResourceType,
-};
-use chromiumoxide::cdp::browser_protocol::page::{EventLifecycleEvent, FrameId};
-use chromiumoxide::cdp::js_protocol::runtime::{
-    ConsoleApiCalledType, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
-};
+use anyhow::{Result, anyhow};
 use chromiumoxide::error::CdpError;
-use futures::StreamExt;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use tokio::task::JoinHandle;
 
 use crate::browser::{self, View};
 use crate::output::usage;
@@ -30,6 +20,9 @@ use crate::project::{Project, absolute};
 pub mod cdp;
 pub mod clock;
 pub mod glob;
+pub mod net;
+
+use net::{Listening, Net};
 
 /// The pause once fonts have loaded, unless a command is told otherwise.
 pub const SETTLE: Duration = Duration::from_millis(400);
@@ -638,6 +631,14 @@ impl Page {
             Driver::Chromium(tab) => tab.remove_script(id).await,
         }
     }
+
+    /// Reports the main frame's documents, the requests and the page's errors to `net` until
+    /// the `Listening` is dropped.
+    pub async fn listen(&self, net: Arc<Mutex<Net>>) -> Result<Listening, Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.listen(net).await,
+        }
+    }
 }
 
 /// Opens the page in a fresh tab emulated as `view` and runs `work` on it once it is ready.
@@ -918,109 +919,6 @@ pub async fn retry<T>(
     }
 }
 
-/// The documents the main frame loaded and which of them reached network idle.
-#[derive(Default)]
-struct Loads {
-    current: Option<String>,
-    idle: HashSet<String>,
-}
-
-/// The tasks that follow one attempt's page events, stopped when the attempt ends.
-#[derive(Default)]
-struct Listeners(Vec<JoinHandle<()>>);
-
-impl Drop for Listeners {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
-    }
-}
-
-/// The main frame's document requests, in the order they started, and the network errors of
-/// requests that failed, kept apart because the two events reach their listeners in any order.
-#[derive(Default)]
-struct Navigations {
-    requests: Vec<(String, Instant)>,
-    failed: Vec<(String, String)>,
-    /// The requests of every type and frame still in flight, and when that set last changed,
-    /// for the network wait after `--freeze-scripts`.
-    active: HashSet<String>,
-    changed: Option<Instant>,
-    /// The requests that ended, since their end may reach kit before their start.
-    ended: HashSet<String>,
-}
-
-impl Navigations {
-    fn start(&mut self, id: &str) {
-        if !self.ended.contains(id) && self.active.insert(id.to_owned()) {
-            self.changed = Some(Instant::now());
-        }
-    }
-
-    fn end(&mut self, id: &str) {
-        self.ended.insert(id.to_owned());
-        if self.active.remove(id) {
-            self.changed = Some(Instant::now());
-        }
-    }
-
-    /// The error of the main frame's last document request that failed, such as
-    /// `net::ERR_EMPTY_RESPONSE`.
-    fn error(&self) -> Option<String> {
-        let failed = self.failed.iter().rev().find(|(id, _)| self.requested(id));
-        failed.map(|(_, error)| error.clone())
-    }
-
-    fn requested(&self, id: &str) -> bool {
-        self.requests.iter().any(|(request, _)| request == id)
-    }
-}
-
-/// Follows the requests of the main frame's documents and the requests that fail.
-async fn navigation_failures(
-    page: &chromiumoxide::Page,
-    frame: FrameId,
-    listeners: &mut Listeners,
-) -> Result<Arc<Mutex<Navigations>>, Stop> {
-    let navigations = Arc::new(Mutex::new(Navigations::default()));
-    let mut sent = page.event_listener::<EventRequestWillBeSent>().await?;
-    let sink = navigations.clone();
-    listeners.0.push(tokio::spawn(async move {
-        while let Some(event) = sent.next().await {
-            sink.lock().unwrap().start(event.request_id.inner());
-            if event.r#type == Some(ResourceType::Document)
-                && event.frame_id.as_ref() == Some(&frame)
-            {
-                // A redirect keeps the request's id.
-                let mut sink = sink.lock().unwrap();
-                if !sink.requested(event.request_id.inner()) {
-                    sink.requests.push((event.request_id.inner().clone(), Instant::now()));
-                }
-            }
-        }
-    }));
-    let mut failed = page.event_listener::<EventLoadingFailed>().await?;
-    let sink = navigations.clone();
-    listeners.0.push(tokio::spawn(async move {
-        while let Some(event) = failed.next().await {
-            sink.lock().unwrap().end(event.request_id.inner());
-            if event.r#type == ResourceType::Document {
-                let request = event.request_id.inner().clone();
-                sink.lock().unwrap().failed.push((request, event.error_text.clone()));
-            }
-        }
-    }));
-    let mut finished = page.event_listener::<EventLoadingFinished>().await?;
-    let sink = navigations.clone();
-    listeners.0.push(tokio::spawn(async move {
-        while let Some(event) = finished.next().await {
-            sink.lock().unwrap().end(event.request_id.inner());
-        }
-    }));
-    Ok(navigations)
-}
-
 /// Opens `load.url` in `page`, waits until it is ready and runs `work` on it. A document other
 /// than the one that went idle at the end, or the one `work` followed to, is a reload.
 pub async fn open<T>(
@@ -1041,28 +939,8 @@ async fn open_with<T>(
     work: &impl AsyncFn(&Page, &Watch) -> Result<T, Stop>,
     follows: bool,
 ) -> Result<Visit<T>, Stop> {
-    let cdp = page.cdp()?;
-    let frame = cdp.mainframe().await?.context("the page has no main frame")?;
-    let loads = Arc::new(Mutex::new(Loads::default()));
-    let mut listeners = Listeners::default();
-    let navigations = navigation_failures(cdp, frame.clone(), &mut listeners).await?;
-    let mut lifecycle = cdp.event_listener::<EventLifecycleEvent>().await?;
-    let sink = loads.clone();
-    listeners.0.push(tokio::spawn(async move {
-        while let Some(event) = lifecycle.next().await {
-            if event.frame_id != frame {
-                continue;
-            }
-            let mut loads = sink.lock().unwrap();
-            let loader = event.loader_id.inner().clone();
-            match event.name.as_str() {
-                "init" => loads.current = Some(loader),
-                "networkIdle" => drop(loads.idle.insert(loader)),
-                _ => {}
-            }
-        }
-    }));
-    let errors = collect_errors(cdp, &mut listeners).await?;
+    let net = Arc::new(Mutex::new(Net::default()));
+    let _listening = page.listen(net.clone()).await?;
     let cookies = cookies_for(&load.setup, &load.url).map_err(Stop::Failed)?;
     page.set_cookies(&cookies).await.map_err(Stop::Failed)?;
     // A URL that differs from the shown one only by its #fragment stays in the same document,
@@ -1095,8 +973,7 @@ async fn open_with<T>(
     }
     let watch = Watch {
         load: load.clone(),
-        loads,
-        navigations,
+        net,
         document: Mutex::new((None, 0)),
         warnings: Mutex::new(Vec::new()),
     };
@@ -1105,7 +982,7 @@ async fn open_with<T>(
     } else {
         watch.idle(None, deadline, &load.bare_url()).await?
     };
-    *watch.document.lock().unwrap() = (document, watch.navigations.lock().unwrap().requests.len());
+    *watch.document.lock().unwrap() = (document, watch.net.lock().unwrap().requested());
     let ready = match watch.ready(page, deadline, &load.bare_url()).await {
         Ok(()) => watch.freeze(page, deadline).await,
         Err(stop) => Err(stop),
@@ -1147,7 +1024,7 @@ async fn open_with<T>(
     let value = value?;
     // The listeners take the errors already sent before the list is read.
     tokio::task::yield_now().await;
-    let errors = errors.lock().unwrap().clone();
+    let errors = watch.net.lock().unwrap().errors().to_vec();
     Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
 }
 
@@ -1155,8 +1032,7 @@ async fn open_with<T>(
 /// for the next document as `open` waits for the first.
 pub struct Watch {
     load: Load,
-    loads: Arc<Mutex<Loads>>,
-    navigations: Arc<Mutex<Navigations>>,
+    net: Arc<Mutex<Net>>,
     /// The document the work runs on, and how many document requests had started by then.
     document: Mutex<(Option<String>, usize)>,
     warnings: Mutex<Vec<String>>,
@@ -1167,8 +1043,10 @@ impl Watch {
     /// the main frame, or now for a new document that came without one.
     pub fn pending(&self) -> Option<Instant> {
         let (document, seen) = self.document.lock().unwrap().clone();
-        let requested = self.navigations.lock().unwrap().requests.get(seen).map(|(_, at)| *at);
-        let current = self.loads.lock().unwrap().current.clone();
+        let (requested, (current, _)) = {
+            let net = self.net.lock().unwrap();
+            (net.requested_at(seen), net.current())
+        };
         let replaced = current.is_some() && current != document;
         requested.or(replaced.then(Instant::now))
     }
@@ -1186,15 +1064,14 @@ impl Watch {
         else {
             return Ok(false);
         };
-        let requests = self.navigations.lock().unwrap().requests.len();
+        let requests = self.net.lock().unwrap().requested();
         *self.document.lock().unwrap() = (Some(document), requests);
         self.ready(page, deadline, "the new page").await?;
         Ok(true)
     }
 
     async fn ready(&self, page: &Page, deadline: Instant, name: &str) -> Result<(), Stop> {
-        let (load, navigations) = (&self.load, &*self.navigations);
-        ready(page, load, deadline, navigations, &self.warnings, name).await
+        ready(page, &self.load, deadline, &self.net, &self.warnings, name).await
     }
 
     /// `--freeze-scripts`, once the page is ready: stops its clock with `clock::pause`, then
@@ -1247,10 +1124,7 @@ impl Watch {
         let start = Instant::now();
         let until = (start + Duration::from_secs(3)).min(deadline.max(start));
         loop {
-            let (busy, changed) = {
-                let navigations = self.navigations.lock().unwrap();
-                (!navigations.active.is_empty(), navigations.changed)
-            };
+            let (busy, changed) = self.net.lock().unwrap().busy();
             let since = changed.map_or(start, |changed| changed.max(start));
             if !busy && since.elapsed() >= Duration::from_millis(500) {
                 return;
@@ -1275,23 +1149,12 @@ impl Watch {
         name: &str,
     ) -> Result<Option<String>, Stop> {
         loop {
-            let (current, idle) = {
-                let loads = self.loads.lock().unwrap();
-                let current = loads.current.clone();
-                let idle = current.as_ref().is_some_and(|current| loads.idle.contains(current));
-                (current, idle)
-            };
+            let (current, idle) = self.net.lock().unwrap().current();
             let new = match &from {
                 Some((document, _)) if current != *document => true,
                 Some((_, seen)) => {
-                    let (count, ended) = {
-                        let navigations = self.navigations.lock().unwrap();
-                        let requests = navigations.requests.get(*seen..).unwrap_or_default();
-                        let failed =
-                            |id: &String| navigations.failed.iter().any(|(it, _)| it == id);
-                        (requests.len(), requests.iter().all(|(id, _)| failed(id)))
-                    };
-                    if count > 0 && ended {
+                    let failed = self.net.lock().unwrap().all_failed_since(*seen);
+                    if let Some(count) = failed {
                         self.document.lock().unwrap().1 = seen + count;
                         return Ok(None);
                     }
@@ -1392,7 +1255,7 @@ async fn ready(
     page: &Page,
     load: &Load,
     deadline: Instant,
-    failures: &Mutex<Navigations>,
+    net: &Mutex<Net>,
     warnings: &Mutex<Vec<String>>,
     name: &str,
 ) -> Result<(), Stop> {
@@ -1400,7 +1263,7 @@ async fn ready(
     // which is empty in the headless shell, so the error comes from the Network events.
     let location: String = evaluate(page, "location.href".into()).await?;
     if location.starts_with("chrome-error:") {
-        let error = failures.lock().unwrap().error();
+        let error = net.lock().unwrap().navigation_error();
         let error = error.map(|error| format!(": {error}")).unwrap_or_default();
         return Err(Stop::Failed(anyhow!("{name} did not load{error}")));
     }
@@ -1655,62 +1518,6 @@ pub async fn evaluate_reached<T: DeserializeOwned>(
     let value = page.evaluate(expression).await?;
     serde_json::from_value(value)
         .map_err(|error| (Stop::Failed(anyhow!("unexpected script result: {error}")), true))
-}
-
-/// Page errors and console errors, as Playwright's `pageerror` and `console` events give them.
-async fn collect_errors(
-    page: &chromiumoxide::Page,
-    listeners: &mut Listeners,
-) -> Result<Arc<Mutex<Vec<String>>>, Stop> {
-    let errors = Arc::new(Mutex::new(Vec::new()));
-    let mut thrown = page.event_listener::<EventExceptionThrown>().await?;
-    let sink = errors.clone();
-    listeners.0.push(tokio::spawn(async move {
-        while let Some(event) = thrown.next().await {
-            let details = &event.exception_details;
-            let text = exception_text(&details.exception, &details.text);
-            sink.lock().unwrap().push(format!("page error: {text}"));
-        }
-    }));
-    let mut console = page.event_listener::<EventConsoleApiCalled>().await?;
-    let sink = errors.clone();
-    listeners.0.push(tokio::spawn(async move {
-        while let Some(event) = console.next().await {
-            if event.r#type == ConsoleApiCalledType::Error {
-                let parts: Vec<String> = event.args.iter().map(remote_text).collect();
-                sink.lock().unwrap().push(format!("console error: {}", parts.join(" ")));
-            }
-        }
-    }));
-    let mut log = page.event_listener::<EventEntryAdded>().await?;
-    let sink = errors.clone();
-    listeners.0.push(tokio::spawn(async move {
-        while let Some(event) = log.next().await {
-            let entry = &event.entry;
-            if entry.level == LogEntryLevel::Error && entry.source != LogEntrySource::Worker {
-                let url = entry.url.as_deref().map(|url| format!(" ({url})")).unwrap_or_default();
-                sink.lock().unwrap().push(format!("console error: {}{url}", entry.text));
-            }
-        }
-    }));
-    Ok(errors)
-}
-
-fn exception_text(exception: &Option<RemoteObject>, text: &str) -> String {
-    exception
-        .as_ref()
-        .and_then(|exception| exception.description.as_deref())
-        .and_then(|description| description.lines().next())
-        .unwrap_or(text)
-        .to_owned()
-}
-
-fn remote_text(object: &RemoteObject) -> String {
-    match &object.value {
-        Some(serde_json::Value::String(text)) => text.clone(),
-        Some(value) => value.to_string(),
-        None => object.description.clone().unwrap_or_default(),
-    }
 }
 
 #[cfg(test)]
