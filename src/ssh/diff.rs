@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use super::put::sha256;
-use super::{call, host_name, remote_path};
+use super::{LOCALE, call, host_name, remote_path};
 use crate::Ctx;
 use crate::gitea::git;
 use crate::output::{deadline, missing, print_json, usage};
@@ -45,18 +45,18 @@ pub struct DiffArgs {
 /// or for a REMOTE the ssh user may not read `kit:unreadable-dir`, `kit:unreadable-file`, or
 /// `kit:unreadable` when it cannot reach it; for a directory then the walk's records and
 /// `kit:end`. find prunes each directory the user may not list or search, after a
-/// `kit:unreadable PATH` record, so the walk meets no error of its own: a failure of find or of
-/// a WALK batch fails the script before `kit:end`. A REMOTE that is not there is missing when
-/// the nearest directory above it that the user reaches is searchable, else unreadable.
+/// `kit:unreadable PATH` record, so the walk meets no error of its own and a failure of find
+/// fails the script before `kit:end`. A REMOTE that is not there is missing when the nearest
+/// directory above it that the user reaches is searchable, else unreadable.
 const SCRIPT: &str = r#"d=$1
 command -v sha256sum >/dev/null || { echo 'sha256sum not found' >&2; exit 3; }
 if [ -d "$d" ]; then
   [ -r "$d" ] && [ -x "$d" ] || { printf 'kit:unreadable-dir\0'; exit 0; }
   cd -- "$d" || exit 1
   printf 'kit:dir\0'
-  find . -name .git -prune -o -type d ! -exec test -r {} -a -x {} \; \
-    -exec sh -c 'printf "kit:unreadable %s\0" "${1#./}"' sh {} \; -prune \
-    -o -type f -exec sh -c "$2" sh {} + || exit 1
+  find . -name .git -prune -o -type d \
+    -exec sh -c '[ -r "$1" ] && [ -x "$1" ] && exit 1; printf "kit:unreadable %s\0" "${1#./}"' sh {} \; \
+    -prune -o -type f -exec sh -c "$2" sh {} + || exit 1
   printf 'kit:end\0'
 elif [ -f "$d" ]; then
   [ -r "$d" ] || { printf 'kit:unreadable-file\0'; exit 0; }
@@ -75,30 +75,35 @@ fi
 "#;
 
 /// The script find runs on a batch of files below REMOTE, each `./PATH`. It prints
-/// `HASH  PATH` for each file, or `kit:unreadable PATH` for one the user may not read. One
-/// `sha256sum` hashes the batch, its lines in the order of the names (GNU starts a line with
-/// `\` when it escaped the name); when it fails, or a name has a newline, which BusyBox would
-/// split over two lines, each file of the batch gets a call of its own. A file that fails then,
-/// such as one removed during the walk, fails the batch with its error.
+/// `HASH  PATH` for each file, `kit:unreadable PATH` for one the user may not read, nothing for
+/// one removed during the walk, which kit then counts missing on the host, and
+/// `kit:fail PATH: ERROR` for one sha256sum could not read. A file it may read whose name holds
+/// no newline, carriage return or `\`, which sha256sum would escape or BusyBox split over two
+/// lines, goes through `xargs -0` to one `sha256sum`, so each of its lines holds the name as it
+/// is; the others, whose records go out on fd 3 meanwhile, and every file of a batch where that
+/// sha256sum failed get a call of their own.
 const WALK: &str = r#"nl='
-'
-s=0
+' cr=$(printf '\r')
 one() {
   if [ -r "$1" ]; then
-    if o=$(sha256sum < "$1"); then printf '%s  %s\0' "${o%% *}" "${1#./}"; else s=1; fi
+    if o=$(sha256sum 2>&1 < "$1"); then printf '%s  %s\0' "${o%% *}" "${1#./}"
+    elif [ -e "$1" ]; then printf 'kit:fail %s: %s\0' "${1#./}" "$o"; fi
   elif [ -e "$1" ]; then printf 'kit:unreadable %s\0' "${1#./}"
-  else printf '%s: removed during the walk\n' "$1" >&2; s=1
   fi
 }
-case "$*" in *"$nl"*) out= ; ok= ;; *) ok=1 ;; esac
-if [ -n "$ok" ] && out=$(sha256sum "$@" 2>/dev/null); then
-  printf '%s\n' "$out" | {
-    for p; do IFS= read -r l || exit 1; l=${l#\\}; printf '%s  %s\0' "${l%% *}" "${p#./}"; done
-  } || exit 1
+plain() {
+  case $1 in *"$nl"* | *"$cr"* | *\\*) return 1 ;; esac
+  [ -r "$1" ]
+}
+exec 3>&1
+if out=$(for p; do if plain "$p"; then printf '%s\0' "$p"; else one "$p" >&3; fi; done |
+  xargs -0 -r sha256sum 2>/dev/null); then
+  [ -z "$out" ] || printf '%s\n' "$out" | while IFS= read -r l; do
+    printf '%s  %s\0' "${l%% *}" "${l#*  ./}"
+  done
 else
-  for p; do one "$p"; done
+  for p; do if plain "$p"; then one "$p"; fi; done
 fi
-exit $s
 "#;
 
 /// A file's state on the host against the local side.
@@ -197,11 +202,19 @@ pub fn run(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     } else {
         remote_path(&format!("./{}", args.remote))
     };
-    let command = format!("sh -c {} kit {word} {}", quote(SCRIPT), quote(WALK));
+    // find's and sha256sum's messages reach the user as the host prints them: in English.
+    let script = format!("{LOCALE}{SCRIPT}");
+    let command = format!("sh -c {} kit {word} {}", quote(&script), quote(WALK));
     let answer =
         call(&ssh, &args.alias, &at, &command, Stdio::null(), false, true, args.timeout, "")?;
     let stderr = String::from_utf8_lossy(&answer.stderr);
     let errors: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).collect();
+    // A file sha256sum could not read fails the diff, whatever find's exit.
+    let failed =
+        answer.stdout.split(|&byte| byte == 0).find_map(|record| record.strip_prefix(b"kit:fail "));
+    if let (Some(error), false) = (failed, answer.code == 255) {
+        bail!("{at}: {}", String::from_utf8_lossy(error));
+    }
     match answer.code {
         0 => {}
         255 => {

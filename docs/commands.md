@@ -3655,13 +3655,15 @@ on the host, so auto mode can take it for a read.
 - REMOTE is a path on the host; a relative path, or one starting with `~/`, is in the ssh
   user's home directory. kit runs a POSIX sh script through `ssh -o BatchMode=yes -T`, so a
   host without bash runs it too. It only reads and tests each entry itself: for a directory
-  it walks `find . -name .git -prune -o -type d ! -exec test -r {} -a -x {} \; … -prune -o
-  -type f -exec …`, so it leaves out `.git` and links, reports each directory the ssh user
-  may not list or search and leaves out what is below it, hashes the files with one
-  `sha256sum` per batch of find, and reports each file the user may not read; for a file it
-  runs `sha256sum < REMOTE`. The answer is NUL-separated records, so any byte in a name comes
-  through, and paths are compared as bytes. A failure of find or of a hash, such as a file
-  removed during the walk, exits 1 with the host's message. A REMOTE that is missing makes
+  it walks `find . -name .git -prune -o -type d -exec sh -c … \; -prune -o -type f -exec …`,
+  so it leaves out `.git` and links, reports each directory the ssh user may not list or
+  search and leaves out what is below it, reports each file the user may not read, and hashes
+  the others with one `sha256sum` per batch of find through `xargs -0` (a name with a newline,
+  a carriage return or `\` gets a call of its own); for a file it runs `sha256sum < REMOTE`.
+  The answer is NUL-separated records, so any byte in a name comes through, and paths are
+  compared as bytes. A file removed during the walk counts as missing on the host; a failure
+  of find, or a file sha256sum cannot read, exits 1 with the host's message. A REMOTE that is
+  missing makes
   every local file `missing on host`; a REMOTE below a directory the user may not search, or
   one it may not read, makes them `unreadable on host`. A REMOTE that is neither a file nor a
   directory, a file against a directory either way, also one the user may not read, and a
