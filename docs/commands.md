@@ -7,7 +7,8 @@ come from the transcript study described there.
 ## Common flags and files
 
 - `--project DIR` finds the project from DIR instead of the current directory (`kit sessions`
-  also takes a project's name); `--json` prints the results as JSON. Both go before or after the command.
+  also takes a project's name, and reads only that project's transcripts); `--json` prints the
+  results as JSON. Both go before or after the command.
 - The project root is `git rev-parse --show-toplevel`, so a linked worktree is a project of its
   own; outside git it is the nearest directory with a `kit.toml`. The project name is `name`
   from `kit.toml`, else the directory of the main worktree.
@@ -2001,28 +2002,44 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
+`grep`, `cmds` and `scripts` read the entries of one project: `--project`'s, else the project
+around the current directory. Outside any project (`~/dev`, a Claude job folder) and with
+`--all` they read every project; `--all` with `--project` exits 2. A Codex file of another
+project is left at its `session_meta` line. The last line names the scope and counts the files
+read, which are all the files of the `--since` window whatever the scope; `--json` adds
+`project` (the name, or `null` for every project), `seen` (whether the files read hold an entry
+of the project, of any age and whether or not it matches, `null` for every project) and `read`
+(the files read). Each machine keeps only its own transcripts (box's sessions on box, the Mac's
+on the Mac), so a project worked on only on the Mac (verifio, folio) has no entries on box.
+When the files read hold no entry of the project, the last line says `no entries of project
+verifio in 1151 files read on this machine (transcripts are per machine; check the name)`, and
+kit exits 0.
+
 ```
 $ kit sessions grep 'kit shot' --since 3d --project acme-dashboard --in commands --limit 2
 2026-10-29 11:37 acme-dashboard 26326807 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot http://127.0.0.1:5291/history?studio=ready --width 390 --out runtime/fu-select/probe-member…
 2026-10-29 11:34 acme-dashboard 26326807 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot --help 2>&1 | head -50; grep -n -i 'studio' docs/development/setup.md | head -30; grep -n '…
-2 more: narrow with --since, --project or --in, or raise --limit
+2 matches in 612 files read, project acme-dashboard; --all for every project; 2 more: narrow with --since, --project or --in, or raise --limit
 ```
 
-**`sessions grep PATTERN [--since 14d] [--project NAME] [--in PART,...] [--limit 50]`** prints
-the transcript entries that hold PATTERN, newest first:
+**`sessions grep PATTERN [--since 14d] [--project NAME | --all] [--in PART,...] [--limit 50]`**
+prints the transcript entries that hold PATTERN, newest first:
 
 - PATTERN is literal and case-sensitive.
 - One line per match: the UTC time to the minute, the project, the first 8 characters of the
   session id, the role (`prompt`, `reply`, `command/TOOL`, `output`) and ~160 characters around
   the match with whitespace and control characters (so no escape sequence reaches the terminal)
-  folded into spaces. Matches of the same time sort by file, part and call or line id. After `--limit` lines it prints the count of the rest;
-  `--json` prints `matches` (with the full session id and the file) and `rest`.
+  folded into spaces. Matches of the same time sort by file, part and call or line id. The last
+  line counts the matches printed and, past `--limit`, the rest; `--json` prints `matches`
+  (with the full session id and the file) and `rest`.
 - `--since` takes `14d`, `12h` or a UTC date (`2026-10-20`). Files modified earlier are not
   opened, and entries older than that are left out.
 - `--project` takes a project's name, or a folder. A transcript's project is the folder under
-  `~/dev` of its working directory, else the last folder; a worktree under `.claude/worktrees/`
-  belongs to its repository. A folder is named by the same rule, from the root of the project
-  kit finds there, else from the folder itself.
+  `~/dev` of its working directory (each Claude line's top-level `cwd`, a Codex session's
+  `session_meta`; an empty one is no project), else the last folder; a worktree under
+  `.claude/worktrees/` belongs to its repository. A folder is named by the same rule, from the
+  root of the project kit finds there, else from the folder itself; the current directory, from
+  its project's root.
 - `--in` limits the search to `prompts` (what the user or the launching agent typed),
   `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
   another tool, such as Write's path and content) and `output` (what a call returned). A Codex
@@ -2049,10 +2066,10 @@ $ kit sessions cmds --since 7d --project acme-dashboard --limit 3
    15409    1.1%       2239  head
    10137    1.4%       1797  grep
     9026    0.7%       4282  sed
-82275 commands in 22386 calls, 1390 files; 359 more rows, raise --limit
+82275 commands in 22386 calls, 1390 files read, project acme-dashboard; --all for every project; 359 more rows, raise --limit
 ```
 
-**`sessions cmds [--since 14d] [--project NAME] [--limit 50]`** counts shell commands by
+**`sessions cmds [--since 14d] [--project NAME | --all] [--limit 50]`** counts shell commands by
 program and subcommand, most frequent first, with the share of errors and the average output
 in bytes:
 
@@ -2076,11 +2093,11 @@ in bytes:
   with code N", an `exec` "Script failed" or "Script error", or an `"exit_code"` that is not 0.
   A call's error and output size count for every command in it, so `head` after a failing
   command shares its error.
-- The last line gives the commands, the calls and the files read; `--json` prints `commands`
+- The last line gives the commands, the calls, the files read and the scope; `--json` prints `commands`
   (with `count`, `errors` and the total output `bytes`), `calls`, `total` and `rest`.
 
 ```
-$ kit sessions cmds --match '^tea api' --since 10d --limit 3
+$ kit sessions cmds --match '^tea api' --since 10d --limit 3 --all
 day          count  errors  project
 2026-10-29      34    8.8%  acme-dashboard
 2026-10-29      14   21.4%  box
@@ -2088,7 +2105,7 @@ day          count  errors  project
 2026-10-29 16:25 toolkit a5a71fe7: tea api --login selfhost --repo owner/toolkit repos/owner/toolkit/pulls/37
 2026-10-29 16:12 toolkit a5a71fe7: tea api --login selfhost repos/owner/vaultly/pulls/4
 2026-10-29 16:09 toolkit a5a71fe7: tea api -i --login selfhost --repo owner/toolkit repos/{owner}/{repo}/pulls/999999
-408 commands in 289 calls, 732 files; 18 more rows, raise --limit
+408 commands in 289 calls, 732 files read, all projects; 18 more rows, raise --limit
 ```
 
 **`sessions cmds --match REGEX`** counts only the commands the regular expression finds (Rust
@@ -2104,15 +2121,15 @@ day          count  errors  project
   the full `session`, `command`), `calls`, `total` and `rest`.
 
 ```
-$ kit sessions scripts --since 7d --limit 3
+$ kit sessions scripts --since 7d --limit 3 --all
  files   runs  name  newest
     74     74  edit  /Users/me/.claude-2/jobs/3a7c91e5/tmp/toolkit-kit-shot-serve/edit.py
     59    150  probe  /tmp/review-fu-966df6e2/bin/probe.py
     41     85  split  /Users/me/dev/acme-dashboard/.claude/worktrees/brand-horned-star/runtime/codex-brand-horned-star/scripts/split.py
-2168 scripts run 5420 times, 1393 files; 1160 more names, raise --limit
+2168 scripts run 5420 times, 1393 files read, all projects; 1160 more names, raise --limit
 ```
 
-**`sessions scripts [--since 14d] [--project NAME] [--limit 50]`** counts the scratch scripts
+**`sessions scripts [--since 14d] [--project NAME | --all] [--limit 50]`** counts the scratch scripts
 agents wrote, the second half of the adoption check:
 
 - A script is a file with the extension `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.sh`,
@@ -2133,7 +2150,7 @@ agents wrote, the second half of the adoption check:
   committed script with the same name (`scripts/shot.mjs`) counts as well.
 - `--json` prints `scripts` (`name`, `files`, `runs`, `example`), `files`, `runs` and `rest`.
 
-`cmds` and `scripts` parse every line. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
+`cmds` and `scripts` parse every line of the scope. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.
 
 The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
@@ -2143,7 +2160,10 @@ folder reached through symlinks read once (box's `~/.claude-2/projects` is a sym
 (box has no `.zst` files, the Mac has). The files are read on every core, largest first, and a
 line is parsed only when it holds the longest piece of the pattern without `"`, `\` and control
 characters, which JSON escapes, as is or with each character outside ASCII as a `\uXXXX`
-escape. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
+escape. With a project, a Claude line is parsed only when it also holds the project's name,
+which its `cwd` does when it is the project's: its top-level `cwd` is read until an entry of the
+project is found, and its other fields only when the pattern is there too. A Codex file is read
+to its `session_meta` line, and further only when that names the project. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
 box 7.5 GB and 153 MB. Token usage is left out: box has it (`claude-usage`, usage in
 `box-info`), design rule 14.
 
