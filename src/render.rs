@@ -589,7 +589,10 @@ fn capture_html(
     let selector = args.selector.as_deref().or(preset.selector);
     let file = absolute(&std::env::current_dir()?.join(&args.template));
     let timeout = Duration::from_secs(args.timeout);
-    let setup = page::setup(ctx.project.as_ref(), None, &page::clock::Time::default())?;
+    let mut setup = page::setup(ctx.project.as_ref(), None, &page::clock::Time::default())?;
+    // `[page] init` is the project's pages' script, which a template is not; `[page] setup`
+    // skips file:// targets by itself.
+    setup.init = None;
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
     let drawn = browser::run(&chromium.path, timeout, &[], async |browser| {

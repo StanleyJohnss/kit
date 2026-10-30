@@ -55,7 +55,29 @@ come from the transcript study described there.
       frames in its process; cross-site iframes, workers and popups keep the machine's
       locale. `kit site check` sends the same `Accept-Language` from its HTTP client
       (robots.txt, sitemaps, `--live`). `--locale TAG` overrides it, `--locale=false` turns it
-      off. Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium.
+      off. Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium;
+    - `init`, the project's script, run in every document before the page's own scripts and
+      after kit's (the clock, consent and `storage`), as the body of
+      `((kit) => { INIT })({ scheme, width, height, mobile })`: `kit.scheme` is `light` or
+      `dark` from `--scheme`, the rest is the view the tab opened at. Box's early theme script
+      reads `localStorage.theme`, so `init = "localStorage.setItem('theme', kit.scheme)"`
+      makes `kit shot … --scheme dark` show its dark theme. `init_file`, a path from the
+      project root, holds the script instead; both, or a file kit cannot read, exit 2. An
+      exception in it is a page error. `kit render` leaves it out, since a template is not one
+      of the project's pages;
+    - `setup`, a list run in the target's fresh tab before the target, on http and https
+      targets only (so not on `kit render`'s templates). A string is a path, relative to the
+      target, or a URL that kit opens and waits for until the network is idle, without
+      `--wait-for`, `--wait-js` or `--settle`, as acme Studio's `"/?studio=reset"`. A table
+      `{ request = "/api/v1/session/locale", method = "PATCH", body = "…", headers = { … } }`
+      is a `fetch` kit runs in the page opened before it, with the page's cookies; `method`
+      is `GET` by default. An entry that is not a path or URL, and a first entry that is a
+      request, which has no page to run in, exit 2. A page or request answered outside 200 to 299 fails the capture with exit 1,
+      `[page] setup: /reset: the server answered 500`, and so does a page that does not load;
+      a page that navigates on by itself after it loaded counts as done. `kit shot` runs the
+      list before each capture's target, and with `--steps` once per tab before the first
+      `open`; `kit probe` and `kit site check`, `--serve` included, before each page and
+      width.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
@@ -77,6 +99,11 @@ come from the transcript study described there.
     clock = "2026-09-14T12:00Z"
     timezone = "Europe/Moscow"
     locale = "de-DE"
+    init = "localStorage.setItem('theme', kit.scheme)"
+    setup = [
+      "/?studio=reset",
+      { request = "/api/v1/session/locale", method = "PATCH", body = '{"locale":"en"}', headers = { "content-type" = "application/json" } },
+    ]
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
@@ -449,8 +476,8 @@ Flags, with what agents used in ~480 scratch scripts:
 Each capture:
 
 1. opens the target in a fresh browser context with the `[page]` setup in place before the
-   page's scripts run: the clock, consent and `storage` in `localStorage`, `cookies`, reduced
-   motion, the time zone;
+   page's scripts run: the clock, consent and `storage` in `localStorage`, `init`, `cookies`,
+   reduced motion, the time zone, the locale, after the pages and requests of `setup`;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
    page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`

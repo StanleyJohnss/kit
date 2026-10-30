@@ -764,15 +764,21 @@ async fn run_view(
         notes.borrow_mut().clear();
         // The fresh tab has none of the mid-run clock steps' scripts.
         run.clock.take();
+        let load = |stage: &Stage| Load {
+            url: stage.url.clone(),
+            wait_for: run.plan.load.wait_for.clone(),
+            wait_js: run.plan.load.wait_js.clone(),
+            settle: run.plan.load.settle,
+            timeout,
+            setup: setup.clone(),
+        };
+        // `[page] setup` runs once, before the first stage's page.
+        if let Some(stage) = run.steps.stages.first() {
+            let warnings = page::before(tab, &load(stage), Instant::now() + timeout).await?;
+            notes.borrow_mut().extend(warnings);
+        }
         for stage in &run.steps.stages {
-            let load = Load {
-                url: stage.url.clone(),
-                wait_for: run.plan.load.wait_for.clone(),
-                wait_js: run.plan.load.wait_js.clone(),
-                settle: run.plan.load.settle,
-                timeout,
-                setup: setup.clone(),
-            };
+            let load = load(stage);
             let first = run.out.borrow().len();
             // Whether the stage's steps ended, and the failure of the step that ended them.
             let ended = RefCell::new(None);
