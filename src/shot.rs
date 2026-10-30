@@ -433,8 +433,13 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         None => Ok(Vec::new()),
     };
     let mut others = other_pages(&url)?;
-    // It may exit 2, so before the captures are cleared and the servers start.
+    // They may exit 2, so before the captures are cleared and the servers start. Steps open
+    // their own URLs, the target's only when they start on it. A served URL is on localhost,
+    // as the stand-in is.
     let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    let opened: Vec<&str> = steps.as_ref().map_or(vec![&url], |steps| steps.urls().collect());
+    let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
+    page::check_cookies(&setup, opened.into_iter().chain(listed))?;
     let chromium = tools::chromium().map_err(missing)?.path;
     if let Some(compare) = &compare {
         compare.clear()?;

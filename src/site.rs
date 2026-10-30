@@ -178,6 +178,18 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     }
     let timeout = Duration::from_secs(args.timeout);
     let browsing = browsed.then(|| Browsing::new(ctx, &args, timeout)).transpose()?;
+    // A visit's error becomes a page's problem, so a cookie Chromium refuses on the browsed
+    // pages exits 2 here, before a server starts or a sitemap is fetched. A sitemap's pages
+    // are moved onto the base; a served site is on localhost, as the stand-in is.
+    if let Some(browsing) = &browsing {
+        let browsed: Vec<String> = match &args.serve {
+            Some(_) => vec![dev::stand_in("/")?],
+            None => {
+                target.iter().chain(target_pages.iter().flatten()).map(Url::to_string).collect()
+            }
+        };
+        page::check_cookies(&browsing.setup, browsed.iter().map(String::as_str))?;
+    }
     // Kept until the browser checks end, when a server kit started stops.
     let served = args.serve.as_deref().map(|name| dev::serve(ctx, name, "/")).transpose()?;
     let base = match &served {
