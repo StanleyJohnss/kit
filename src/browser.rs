@@ -296,7 +296,7 @@ fn command(executable: &Path, switches: &[&str]) -> Result<Vec<String>> {
         VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
     // Chromium ignores the proxy variables; it bypasses loopback by itself.
     if let Some((proxy, variable)) = tools::proxy() {
-        values.push(("proxy-server", proxy_server(&proxy, variable, "Chromium")?));
+        values.push(("proxy-server", proxy_server(&proxy, variable, Engine::Chromium)?));
         if let Some(bypass) = tools::no_proxy() {
             values.push(("proxy-bypass-list", bypass_list(&bypass)));
         }
@@ -858,18 +858,23 @@ async fn briefly(cleanup: impl Future) {
 
 /// The proxy as Chromium's `--proxy-server` and WebKit's `--proxy` take it, without the user
 /// name and password, which `engine` cannot log in with. Neither knows `socks5h`, which becomes
-/// `socks5`, through which Chromium resolves names on the proxy anyway. Chromium does not know
-/// `socks4a` either, so for it `socks4a` becomes `socks4`; WebKit (GIO) keeps it.
-pub(crate) fn proxy_server(value: &str, variable: &str, engine: &str) -> Result<String> {
+/// `socks5`, through which Chromium resolves names on the proxy anyway. Only WebKit on Linux
+/// (GIO) knows `socks4a`; elsewhere `socks4a` becomes `socks4`.
+pub(crate) fn proxy_server(value: &str, variable: &str, engine: Engine) -> Result<String> {
     let proxy = tools::proxy_url(value)
         .ok_or_else(|| usage(format!("{variable} is not a proxy URL kit can parse")))?;
     if proxy.login {
-        eprintln!("kit: {engine} cannot log in to the proxy, so its password is left out");
+        let name = match engine {
+            Engine::Chromium => "Chromium",
+            Engine::Webkit => "WebKit",
+        };
+        eprintln!("kit: {name} cannot log in to the proxy, so its password is left out");
     }
-    let scheme = match (proxy.scheme.as_str(), engine) {
-        ("socks5h", _) => "socks5",
-        ("socks4a", "Chromium") => "socks4",
-        (other, _) => other,
+    let gio = engine == Engine::Webkit && !tools::MAC;
+    let scheme = match proxy.scheme.as_str() {
+        "socks5h" => "socks5",
+        "socks4a" if !gio => "socks4",
+        other => other,
     };
     Ok(format!("{scheme}://{}", proxy.host))
 }

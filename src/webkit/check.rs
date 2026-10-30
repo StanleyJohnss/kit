@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::pipe::{Event, Pipe};
+use super::pipe::{Event, Pipe, seconds};
 use crate::output::{self, usage};
 use crate::{Ctx, slot, tools};
 
@@ -34,9 +34,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let found = tools::webkit().map_err(output::missing)?;
     let timeout = Duration::from_secs(args.timeout);
     let deadline = output::deadline(timeout)?;
-    let _slot = slot::browser(deadline.saturating_duration_since(Instant::now()))?;
+    let _slot = slot::browser(timeout)?;
     let (title, answered, loaded) =
-        super::run(&found, async |pipe| open(pipe, &args.url, deadline, args.timeout).await)??;
+        super::run(&found, async |pipe| open(pipe, &args.url, deadline).await)??;
     let checked = Checked {
         url: args.url,
         title,
@@ -56,12 +56,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
 /// Opens `url` in a fresh context and page by `deadline` and gives the page's title, how long
 /// WebKit took to answer and how long the page took to load.
-async fn open(
-    pipe: &Pipe,
-    url: &str,
-    deadline: Instant,
-    seconds: u64,
-) -> Result<(String, Duration, Duration)> {
+async fn open(pipe: &Pipe, url: &str, deadline: Instant) -> Result<(String, Duration, Duration)> {
     let started = Instant::now();
     pipe.call("Playwright.enable", json!({}), deadline).await?;
     let answered = started.elapsed();
@@ -71,9 +66,10 @@ async fn open(
     let page = pipe.call("Playwright.createPage", page, deadline).await?;
     let proxy = text(&page, "pageProxyId")?;
     // The page's target comes paused, and its event arrives before createPage's answer.
+    let opening = Instant::now();
     let mut target = loop {
         let Some(event) = next(pipe, &proxy, deadline).await? else {
-            bail!("WebKit did not open a page in {seconds} s")
+            bail!("WebKit did not open a page in {}", seconds(opening, deadline))
         };
         if let Some((target, paused)) = created(&event) {
             start(pipe, &proxy, &target, paused, deadline).await?;
@@ -86,10 +82,11 @@ async fn open(
     let loader = navigated["loaderId"].as_str().map(str::to_owned);
     // A navigation without a loader, within the document, matches any.
     let ours = |value: &Value| loader.is_none() || value.as_str() == loader.as_deref();
+    let other = |value: &Value| matches!((value.as_str(), loader.as_deref()), (Some(theirs), Some(mine)) if !mine.is_empty() && theirs != mine);
     let mut frame = None;
     loop {
         let Some(event) = next(pipe, &proxy, deadline).await? else {
-            bail!("{url} did not load in {seconds} s")
+            bail!("{url} did not load in {}", seconds(loading, deadline))
         };
         let params = &event.params;
         match event.method.as_str() {
@@ -102,7 +99,8 @@ async fn open(
             "Target.didCommitProvisionalTarget" => {
                 target = text(params, "newTargetId")?;
             }
-            "Playwright.provisionalLoadFailed" if ours(&params["loaderId"]) => {
+            // A failure that names another navigation's loader is not ours.
+            "Playwright.provisionalLoadFailed" if !other(&params["loaderId"]) => {
                 bail!("{url}: {}", params["error"].as_str().unwrap_or("failed to load"))
             }
             "Page.frameNavigated" => {

@@ -9,6 +9,7 @@ use std::process::Command;
 use anyhow::Result;
 
 use crate::browser::{self, Signals};
+use crate::page::Engine;
 use crate::process;
 use crate::tools::{self, Found};
 
@@ -38,7 +39,7 @@ pub fn run<T>(found: &Found, work: impl AsyncFnOnce(&Pipe) -> T) -> Result<T> {
 /// skip loopback by itself, so localhost, 127.0.0.1 and ::1 always bypass the proxy.
 fn proxy_flags() -> Result<Vec<String>> {
     let Some((value, variable)) = tools::proxy() else { return Ok(Vec::new()) };
-    let proxy = format!("--proxy={}", browser::proxy_server(&value, variable, "WebKit")?);
+    let proxy = format!("--proxy={}", browser::proxy_server(&value, variable, Engine::Webkit)?);
     let no_proxy = tools::no_proxy().unwrap_or_default();
     let mut hosts: Vec<&str> =
         no_proxy.split(',').map(str::trim).filter(|host| !host.is_empty()).collect();

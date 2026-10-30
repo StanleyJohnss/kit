@@ -3,10 +3,11 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Write};
+use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as std_mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -88,29 +89,33 @@ impl Pipe {
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (events, receiver) = mpsc::unbounded_channel();
         let tail = Arc::default();
-        // The tail thread drops `output_done` when WebKit's output ends.
-        let (output_done, output_ended) = std_mpsc::channel::<()>();
+        let output = Arc::new(Output {
+            pipe: output,
+            reading: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+        });
+        let pid = child.id() as libc::pid_t;
         thread::spawn({
-            let tail = Arc::clone(&tail);
-            move || {
-                keep_tail(output, &tail);
-                drop(output_done);
-            }
+            let (output, tail) = (Arc::clone(&output), Arc::clone(&tail));
+            move || keep_tail(&output, &tail)
         });
         thread::spawn({
-            let pending = pending.clone();
+            let (pending, output) = (pending.clone(), Arc::clone(&output));
             move || {
                 read(reader, &pending, &events);
-                // Wait a little for the lines WebKit printed as it exited, so the error the
-                // waiting calls build quotes them.
-                let _ = output_ended.recv_timeout(LAST_LINES);
-                // Dropping the senders fails the waiting calls; calls made later find None.
-                lock(&pending).take();
+                fail_waiting(&pending, &output, pid);
                 drop(events);
             }
         });
         let (messages, queue) = std_mpsc::channel();
-        thread::spawn(move || write(writer, &queue));
+        thread::spawn({
+            let pending = pending.clone();
+            move || {
+                if !write(writer, &queue) {
+                    fail_waiting(&pending, &output, pid);
+                }
+            }
+        });
         Ok(Pipe {
             child: Some(child),
             writer: Some(messages),
@@ -148,6 +153,7 @@ impl Pipe {
         params: Value,
         deadline: Instant,
     ) -> Result<Value> {
+        let started = Instant::now();
         let (id, answer) = self.register()?;
         let message = json!({ "id": id, "method": method, "params": params }).to_string();
         let params = json!({ "targetId": target, "message": message });
@@ -157,7 +163,7 @@ impl Pipe {
             self.forget(id);
             return Err(error.context(format!("sending {method} to {target}")));
         }
-        self.answer(id, method, answer, deadline).await
+        self.answer(id, method, answer, started, deadline).await
     }
 
     /// The next event; an error once WebKit has exited and every event before it was taken.
@@ -189,6 +195,7 @@ impl Pipe {
         page_proxy: Option<&str>,
         deadline: Instant,
     ) -> Result<Value> {
+        let started = Instant::now();
         let (id, answer) = self.register()?;
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(page_proxy) = page_proxy {
@@ -198,7 +205,7 @@ impl Pipe {
             self.forget(id);
             return Err(error);
         }
-        self.answer(id, method, answer, deadline).await
+        self.answer(id, method, answer, started, deadline).await
     }
 
     /// A new id with the receiver its answer arrives at.
@@ -232,12 +239,13 @@ impl Pipe {
         id: i64,
         method: &str,
         answer: oneshot::Receiver<Reply>,
+        started: Instant,
         deadline: Instant,
     ) -> Result<Value> {
         match tokio::time::timeout_at(deadline.into(), answer).await {
             Err(_) => {
                 self.forget(id);
-                bail!("WebKit did not answer {method} in time")
+                bail!("WebKit did not answer {method} in {}", seconds(started, deadline))
             }
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => bail!("WebKit: {method}: {error}"),
@@ -272,16 +280,70 @@ fn end(mut child: Child) {
     let _ = child.wait();
 }
 
+/// The time from `started` to `deadline`, such as "4.0 s", for a step that ran out of it.
+pub fn seconds(started: Instant, deadline: Instant) -> String {
+    format!("{:.1} s", deadline.saturating_duration_since(started).as_secs_f64())
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Writes the queued messages to fd 3 until the queue ends or WebKit's end closes.
-fn write(mut writer: PipeWriter, queue: &std_mpsc::Receiver<Vec<u8>>) {
+/// Gives false when a write failed, as WebKit's end closed.
+fn write(mut writer: PipeWriter, queue: &std_mpsc::Receiver<Vec<u8>>) -> bool {
     while let Ok(bytes) = queue.recv() {
         if writer.write_all(&bytes).is_err() {
-            return;
+            return false;
         }
+    }
+    true
+}
+
+/// Fails the waiting calls, and any made later, once the tail holds the lines WebKit printed
+/// as it exited, so the "WebKit exited" error they build quotes them.
+fn fail_waiting(pending: &Pending, output: &Output, pid: libc::pid_t) {
+    output.settle(pid);
+    // Dropping the senders fails the waiting calls; calls made later find None.
+    lock(pending).take();
+}
+
+/// WebKit's stdout and stderr, read by the thread that keeps their tail.
+struct Output {
+    pipe: PipeReader,
+    /// Whether the tail thread waits in `read`, so every line before it is kept.
+    reading: AtomicBool,
+    /// Whether the output has ended.
+    ended: AtomicBool,
+}
+
+impl Read for &Output {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reading.store(true, Ordering::SeqCst);
+        let read = (&self.pipe).read(buf);
+        self.reading.store(false, Ordering::SeqCst);
+        read
+    }
+}
+
+impl Output {
+    /// Waits, 500 ms at most, until the output has ended, or until WebKit's leader `pid` has
+    /// exited and the tail thread waits with nothing left to read: the children WebKit started
+    /// may hold the output open after it exits.
+    fn settle(&self, pid: libc::pid_t) {
+        let give_up = Instant::now() + LAST_LINES;
+        while !self.ended.load(Ordering::SeqCst) && Instant::now() < give_up {
+            if process::exited(pid).unwrap_or(true) && self.drained() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn drained(&self) -> bool {
+        let mut poll = libc::pollfd { fd: self.pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll reads and writes only `poll`, and returns at once with a zero timeout.
+        self.reading.load(Ordering::SeqCst) && unsafe { libc::poll(&mut poll, 1, 0) } == 0
     }
 }
 
@@ -339,7 +401,12 @@ fn deliver(
 
 /// Keeps the last lines of WebKit's output, without the two kinds every run prints: a line per
 /// page about "is-controlled-by-automation" and libEGL's warnings about the GPU.
-fn keep_tail(output: PipeReader, tail: &Mutex<VecDeque<String>>) {
+fn keep_tail(output: &Output, tail: &Mutex<VecDeque<String>>) {
+    keep_lines(output, tail);
+    output.ended.store(true, Ordering::SeqCst);
+}
+
+fn keep_lines(output: &Output, tail: &Mutex<VecDeque<String>>) {
     for line in BufReader::new(output).split(b'\n') {
         let Ok(line) = line else { break };
         let line = String::from_utf8_lossy(&line).trim_end().to_owned();
