@@ -1,13 +1,14 @@
 //! `kit site check`: every page of a site, from `[page] pages` in kit.toml or the sitemap, at
 //! several widths and checked the way the projects' smoke tests check them: the response, page
 //! and console errors, sideways overflow, the text (dashes, forbidden words, identical blocks,
-//! header links to missing anchors) and accessibility by axe-core. `--live` checks a
-//! production site over HTTP, in `live.rs`.
+//! header links to missing anchors), accessibility by axe-core, the smoke checks (one h1, a
+//! description, images, internal links, the Open Graph image, the 404 page) and the project's
+//! own `[site] script`. `--live` checks a production site over HTTP, in `live.rs`.
 
 mod expect;
 mod live;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -81,8 +82,9 @@ const MAX_SITEMAPS: usize = 1000;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Check every page of a site: the response, errors, sideways overflow, the text and
-    /// accessibility by axe; with --live, a production site over HTTP, alone or after TARGET.
+    /// Check every page of a site: the response, errors, sideways overflow, the text,
+    /// accessibility by axe, the h1, description, images, links, Open Graph image and 404 page;
+    /// with --live, a production site over HTTP, alone or after TARGET.
     Check(Args),
 }
 
@@ -162,6 +164,47 @@ pub struct SiteConfig {
     /// `[[site.expect]]`: the status and headers paths of the live site must answer.
     #[serde(default)]
     expect: Vec<expect::Expect>,
+    /// The browser checks to leave out.
+    #[serde(default)]
+    skip: Vec<Smoke>,
+    /// The body of an async function of `kit` run in each page at each width, which returns
+    /// the page's problems as strings.
+    script: Option<String>,
+}
+
+/// A check `[site] skip` turns off, by the name it has there.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Smoke {
+    H1,
+    Description,
+    Images,
+    Links,
+    #[serde(rename = "404")]
+    NotFound,
+    OgImage,
+}
+
+/// The page asked for to see the site's 404, with a random end.
+const NO_SUCH_PAGE: &str = "/kit-no-such-page-";
+
+/// Links, Open Graph images and the 404 page fetched at once.
+const FETCHES: usize = 8;
+
+/// The `[site] script` hatch at one view: its problems as `script: …` lines, nothing for null
+/// or undefined, and `script error: …` when it throws.
+fn hatch(body: &str, view: View) -> String {
+    format!(
+        "(async (kit) => {{\n{body}\n}})({}).then(
+  (value) => (Array.isArray(value) ? value : [value])
+    .filter((line) => line != null)
+    .map(String)
+    .filter((line) => line.trim())
+    .map((line) => `script: ${{line}}`),
+  (error) => [`script error: ${{error}}`],
+)",
+        view.kit()
+    )
 }
 
 /// The script's answer: what it finds at one width, or exit 2 for `{invalid}`, a setting it
@@ -182,6 +225,19 @@ struct Checked {
     /// Where the page ended up after redirects, without the fragment.
     url: String,
     problems: Vec<String>,
+    /// The same-origin links as [href, the link as a problem names it].
+    links: Vec<(String, String)>,
+    /// The Open Graph image, empty for none; None when not asked or not an HTML page.
+    og: Option<String>,
+}
+
+/// What a page's widths give to fetch after the browser run: each link with the first link
+/// to it, the Open Graph image, and the URLs the page loaded at, which resolve.
+#[derive(Default)]
+struct Found {
+    links: Vec<(String, String)>,
+    og: Option<String>,
+    loaded: Vec<String>,
 }
 
 /// One page and what its widths found, each problem and warning once.
@@ -361,6 +417,9 @@ struct Browsing {
     setup: Setup,
     script: String,
     timeout: Duration,
+    skip: Vec<Smoke>,
+    /// The body of `[site] script`.
+    hatch: Option<String>,
 }
 
 impl Browsing {
@@ -383,13 +442,19 @@ impl Browsing {
             return Err(usage("[site] allow: an empty phrase"));
         }
         let dashes = site.and_then(|site| site.dashes).unwrap_or(true);
+        let skip = site.map_or(vec![], |site| site.skip.clone());
         let options = serde_json::json!({
             "forbidden": forbidden, "allow": allow, "exclude": exclude, "dashes": dashes,
+            "skip": skip,
         });
         let script = format!("({CHECKS})({options}, {})", probe::SRONLY);
+        let hatch = site.and_then(|site| site.script.clone());
+        if hatch.as_ref().is_some_and(|body| body.trim().is_empty()) {
+            return Err(usage("[site] script: empty"));
+        }
         let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
         let chromium = tools::chromium().map_err(missing)?;
-        Ok(Browsing { widths, chromium, setup, script, timeout })
+        Ok(Browsing { widths, chromium, setup, script, timeout, skip, hatch })
     }
 
     /// Runs the checks once on a blank page, before a server starts or a sitemap is fetched, so
@@ -402,6 +467,19 @@ impl Browsing {
                 let view = View::new(self.widths[0], 900, None, false, false);
                 let deadline = Instant::now() + self.timeout;
                 page::retry(browser, view, &self.setup, deadline, async |page| {
+                    // The hatch is compiled, not run: a blank page has nothing it looks for.
+                    if let Some(body) = &self.hatch {
+                        let compiled =
+                            format!("(() => {{ async (kit) => {{\n{body}\n}}; return true; }})()");
+                        if let Err(Stop::Failed(error)) = evaluate::<bool>(page, compiled).await {
+                            let error = format!("{error:#}");
+                            let error = error.trim_start_matches("script failed: ");
+                            return Err(Stop::Failed(match error.starts_with("SyntaxError") {
+                                true => usage(format!("[site] script: {error}")),
+                                false => anyhow!("[site] script: {error}"),
+                            }));
+                        }
+                    }
                     checked(evaluate(page, self.script.clone()).await?)
                 })
                 .await
@@ -420,11 +498,11 @@ impl Browsing {
 
 /// Every page of the site at `base` in the browser, at each width.
 fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Result<Vec<Report>> {
-    let Browsing { widths, chromium, setup, script, timeout } = browsing;
+    let Browsing { widths, chromium, setup, script, timeout, skip, hatch } = browsing;
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
     let slot = slot::browser(timeout)?;
-    let mut reports = page::run(&chromium.path, timeout, async |browser| {
-        let mut reports = Vec::new();
+    let (mut reports, found) = page::run(&chromium.path, timeout, async |browser| {
+        let (mut reports, mut founds) = (Vec::new(), Vec::new());
         for url in &urls {
             let mut load = Load {
                 url: url.to_string(),
@@ -436,6 +514,7 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
             };
             load.setup.scripts.push(AXE.to_owned());
             let mut report = Report::new(bare(url).as_str());
+            let mut found = Found { loaded: vec![report.url.clone()], ..Found::default() };
             // Each axe line with the widths that found it, and the widths audited.
             let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
             // The viewport tag is asked about once, at the first phone width.
@@ -444,6 +523,7 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
                 let phone = width < browser::PHONE;
                 let ask_viewport = phone && !viewport_asked;
                 let view = View::new(width, 900, None, phone, false);
+                let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
                 let visit = page::visit(browser, &load, view, async |page| {
                     let checked = checked(evaluate(page, script.clone()).await?)?;
                     let overflow = probe::overflow(page).await?;
@@ -455,7 +535,11 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
                         Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
                         axe => axe?,
                     };
-                    Ok((checked, overflow, no_viewport, axe))
+                    let own: Vec<String> = match &hatch {
+                        Some(hatch) => evaluate(page, hatch.clone()).await?,
+                        None => vec![],
+                    };
+                    Ok((checked, overflow, no_viewport, axe, own))
                 });
                 let visit = match visit.await {
                     Ok(visit) => visit,
@@ -469,7 +553,14 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
                         break;
                     }
                 };
-                let (checked, overflow, no_viewport, axe) = visit.value;
+                let (mut checked, overflow, no_viewport, axe, script) = visit.value;
+                for (href, link) in checked.links.drain(..) {
+                    if !found.links.iter().any(|(known, _)| *known == href) {
+                        found.links.push((href, link));
+                    }
+                }
+                found.og = found.og.or(checked.og.take());
+                once(&mut found.loaded, checked.url.clone());
                 if report.status.is_none() && checked.status != 0 {
                     report.status = Some(checked.status);
                     if checked.status != 200 {
@@ -483,8 +574,8 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
                 let errors = visit.errors.into_iter().filter(|error| {
                     !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
                 });
-                let found = overflow.map(|line| format!("{width} {line}"));
-                for problem in errors.chain(checked.problems).chain(found) {
+                let overflow = overflow.map(|line| format!("{width} {line}"));
+                for problem in errors.chain(checked.problems).chain(overflow).chain(script) {
                     once(&mut report.problems, problem);
                 }
                 for warning in visit.warnings {
@@ -514,10 +605,12 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
                 once(&mut report.problems, at_widths(line, &at, &audited));
             }
             reports.push(report);
+            founds.push(found);
         }
-        anyhow::Ok(reports)
+        anyhow::Ok((reports, founds))
     })??;
     drop(slot);
+    fetched(base, &mut reports, found, &skip, timeout, setup.locale.as_ref())?;
     if let Some(first) = reports.first_mut() {
         first.warnings.extend(notes);
     }
@@ -547,6 +640,174 @@ fn at_widths(line: String, at: &[u32], audited: &[u32]) -> String {
         Some((rule, rest)) => format!("{rule} ({at}): {rest}"),
         None => format!("{line} ({at})"),
     }
+}
+
+/// What each request after the browser run asks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Fetch {
+    /// A link must resolve: HEAD, or GET when HEAD is not allowed.
+    Link,
+    /// An Open Graph image must load as an image.
+    Image,
+    /// A made-up page must answer 404.
+    Missing,
+}
+
+/// The checks of `base` over HTTP once the browser is done, FETCHES requests at a time: each
+/// distinct link on `base`'s origin the pages did not load, as a problem of each page that has
+/// it; each Open Graph image, moved onto `base` as a sitemap's URLs are; and a made-up page,
+/// whose report goes last.
+fn fetched(
+    base: &Url,
+    reports: &mut Vec<Report>,
+    found: Vec<Found>,
+    skip: &[Smoke],
+    timeout: Duration,
+    locale: Option<&page::Locale>,
+) -> Result<()> {
+    let loaded: HashSet<&str> =
+        found.iter().flat_map(|found| found.loaded.iter().map(String::as_str)).collect();
+    // A link as a URL with base's user name and password, None when it is on another origin.
+    let on_base = |href: &str| {
+        let mut url = Url::parse(href).ok().filter(|url| url.origin() == base.origin())?;
+        let _ = url.set_username(base.username());
+        let _ = url.set_password(base.password());
+        Some(url)
+    };
+    let (mut jobs, mut seen) = (Vec::new(), HashSet::new());
+    let mut add = |url: Url, fetch| {
+        if seen.insert((url.clone(), fetch)) {
+            jobs.push((url, fetch));
+        }
+    };
+    for found in &found {
+        let links = found.links.iter().filter(|(href, _)| !loaded.contains(href.as_str()));
+        for url in links.filter_map(|(href, _)| on_base(href)) {
+            add(url, Fetch::Link);
+        }
+        if let Some(og) = found.og.as_deref().and_then(|og| moved(base, og).ok()) {
+            add(og, Fetch::Image);
+        }
+    }
+    let missing = !skip.contains(&Smoke::NotFound);
+    if missing {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let random = nanos.unwrap_or_default().subsec_nanos() ^ std::process::id();
+        add(base.join(&format!("{NO_SUCH_PAGE}{random:08x}"))?, Fetch::Missing);
+    }
+    let client = http(timeout, locale)?.build()?;
+    let answers = parallel(&jobs, |(url, fetch)| ask(&client, url, *fetch));
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
+    let answers: HashMap<&(Url, Fetch), _> = jobs.iter().zip(answers).collect();
+    let answer = |url: &Url, fetch| answers.get(&(url.clone(), fetch)).cloned();
+    // A path on base's origin, as the output prints pages.
+    let path = |url: &Url| url[url::Position::BeforePath..].to_owned();
+    for (report, found) in reports.iter_mut().zip(&found) {
+        for (href, link) in &found.links {
+            let Some(url) = on_base(href).filter(|_| !loaded.contains(href.as_str())) else {
+                continue;
+            };
+            if let Some((_, Some(problem))) = answer(&url, Fetch::Link) {
+                report.problems.push(format!("link: {link} -> {}: {problem}", path(&url)));
+            }
+        }
+        match found.og.as_deref() {
+            Some("") => report.problems.push("og:image: none".into()),
+            Some(og) => match moved(base, og) {
+                Err(_) => report.problems.push(format!("og:image {og}: not a URL")),
+                Ok(url) => {
+                    if let Some((_, Some(problem))) = answer(&url, Fetch::Image) {
+                        report.problems.push(format!("og:image {}: {problem}", path(&url)));
+                    }
+                }
+            },
+            None => {}
+        }
+    }
+    if let Some((url, _)) = jobs.iter().find(|(_, fetch)| *fetch == Fetch::Missing) {
+        let mut report = Report::new(bare(url).as_str());
+        if let Some((status, problem)) = answer(url, Fetch::Missing) {
+            report.status = status;
+            report.problems.extend(problem);
+        }
+        reports.push(report);
+    }
+    Ok(())
+}
+
+/// The status of a request after redirects, when it answered, and what is wrong with it.
+fn ask(
+    client: &reqwest::blocking::Client,
+    url: &Url,
+    fetch: Fetch,
+) -> (Option<u16>, Option<String>) {
+    let send = |method| {
+        // reqwest's errors name the URL with its password.
+        let response = client.request(method, url.clone()).send();
+        response.map_err(|error| format!("did not load: {:#}", anyhow!(error.without_url())))
+    };
+    let attempt = || match fetch {
+        Fetch::Link => {
+            send(reqwest::Method::HEAD).and_then(|response| match response.status().as_u16() {
+                405 | 501 => send(reqwest::Method::GET),
+                _ => Ok(response),
+            })
+        }
+        Fetch::Image | Fetch::Missing => send(reqwest::Method::GET),
+    };
+    // A busy site, such as astro.build's on-demand pages 8 at a time, answers some with a
+    // passing 500, so a server error or a failed request is asked once more.
+    let response = match attempt() {
+        Ok(response) if !response.status().is_server_error() => Ok(response),
+        _ => attempt(),
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(problem) => return (None, Some(problem)),
+    };
+    let status = response.status().as_u16();
+    let problem = match fetch {
+        Fetch::Missing => (status != 404).then(|| format!("status {status}, not 404")),
+        _ if !response.status().is_success() => Some(format!("status {status}")),
+        Fetch::Image => {
+            let kind = response.headers().get(reqwest::header::CONTENT_TYPE);
+            match kind.and_then(|kind| kind.to_str().ok()).unwrap_or("no type") {
+                kind if kind.starts_with("image/") => None,
+                kind => Some(format!("{kind}, not an image")),
+            }
+        }
+        Fetch::Link => None,
+    };
+    (Some(status), problem)
+}
+
+/// `work` on each item, FETCHES at a time, the answers in the items' order; a caught signal
+/// leaves the rest unasked, with R's default.
+fn parallel<T: Sync, R: Send + Default>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let worker = || {
+            let mut done = Vec::new();
+            while process::interrupted() == 0 {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(at) else { break };
+                done.push((at, work(item)));
+            }
+            done
+        };
+        let workers: Vec<_> = (0..FETCHES.min(items.len())).map(|_| scope.spawn(worker)).collect();
+        let joined = workers.into_iter().map(|worker| worker.join());
+        joined
+            .flat_map(|done| done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    let mut answers: Vec<R> = (0..items.len()).map(|_| R::default()).collect();
+    for (at, answer) in done {
+        answers[at] = answer;
+    }
+    answers
 }
 
 fn once(list: &mut Vec<String>, item: String) {
