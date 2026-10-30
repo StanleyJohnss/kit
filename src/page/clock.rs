@@ -135,19 +135,102 @@ pub fn config<'de, D: serde::Deserializer<'de>>(
 }
 
 /// The script that installs Playwright's clock once per document, before the page's own
-/// scripts, and fixes it at `clock`, read by the page's native Date in its time zone. The clock
-/// fakes `performance`, whose entries are then empty, so the native one stays for kit's own
-/// scripts under `Symbol.for('kit.performance')` (site.js reads the response status there).
-pub fn script(clock: &Clock, engine: Engine) -> String {
-    let (engine, moment) =
-        (serde_json::Value::from(engine.name()), serde_json::Value::from(clock.0.as_str()));
+/// scripts, and fixes it at `clock`, read by the page's native Date in its time zone; with no
+/// `clock` the page's Date runs on from the real time. Timers run in real time either way. The
+/// clock fakes `performance`, whose entries are then empty, so the native one stays for kit's
+/// own scripts under `Symbol.for('kit.performance')` (site.js reads the response status there).
+pub fn script(clock: Option<&Clock>, engine: Engine) -> String {
+    let engine = serde_json::Value::from(engine.name());
+    let set = match clock {
+        Some(clock) => {
+            let moment = serde_json::Value::from(clock.0.as_str());
+            format!("clock.controller.setFixedTime(new clock.builtins.Date({moment}).getTime());")
+        }
+        None => "clock.controller.install(new clock.builtins.Date().getTime());".to_owned(),
+    };
     format!(
         "(() => {{\nconst module = {{}};\n{SOURCE}\n\
          if (!globalThis.__pwClock) {{\n\
          Object.defineProperty(globalThis, Symbol.for('kit.performance'), {{ value: globalThis.performance }});\n\
          globalThis.__pwClock = (module.exports.inject())(globalThis, {engine});\n}}\n\
-         const clock = globalThis.__pwClock;\n\
-         clock.controller.setFixedTime(new clock.builtins.Date({moment}).getTime());\n}})();"
+         const clock = globalThis.__pwClock;\n{set}\n}})();"
+    )
+}
+
+/// `--freeze-scripts`: the moment of the page's script time, the clock's own count of
+/// milliseconds since the document started, at which kit stops its clock before a capture.
+pub const FROZEN_AT: u32 = 10_000;
+
+/// What `pause()` gives.
+#[derive(Deserialize)]
+pub struct Paused {
+    /// Whether the document has a clock to stop.
+    pub clock: bool,
+    /// The documents already past `FROZEN_AT`, which stopped where they were: null for the page,
+    /// a frame's URL.
+    late: Vec<Option<String>>,
+    /// The exceptions the timers that ran threw.
+    pub errors: Vec<String>,
+}
+
+impl Paused {
+    /// The warning about the documents already past `FROZEN_AT`.
+    pub fn late(&self) -> Option<String> {
+        if self.late.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = (self.late.iter())
+            .map(|url| url.as_ref().map_or("the page".to_owned(), |url| format!("the frame {url}")))
+            .collect();
+        Some(format!(
+            "--freeze-scripts: {} ran past {}s of script time, so {} scripts stopped where they \
+             were and may differ between runs",
+            names.join(" and "),
+            FROZEN_AT / 1000,
+            if names.len() == 1 { "its" } else { "their" }
+        ))
+    }
+}
+
+/// An expression that stops the clock of the current document and of each same-origin frame
+/// inside it: kit pauses it, then moves it on to `FROZEN_AT` as Playwright's `clock.pauseAt`
+/// does, which fires each timer and animation frame due by then once, at that moment. Timers,
+/// intervals and animation frames then stand still, and the frames' timestamps read
+/// `FROZEN_AT`, as `performance.now()` does. Gives a `Paused`.
+pub fn pause() -> String {
+    format!(
+        "(async () => {{
+  const late = [];
+  const errors = [];
+  const pause = async (view) => {{
+    const clock = view.__pwClock;
+    if (!clock) return false;
+    const {{ controller }} = clock;
+    const run = async (time) => {{
+      try {{
+        await controller.pauseAt(time);
+      }} catch (error) {{
+        errors.push(String(error));
+      }}
+    }};
+    await run(controller.now());
+    const left = {FROZEN_AT} - controller.performanceNow();
+    if (left > 0) await run(controller.now() + left);
+    if (left < 0) late.push(view === window ? null : view.location.href);
+    return true;
+  }};
+  const inside = async (view) => {{
+    for (let index = 0; index < view.frames.length; index++) {{
+      const frame = view.frames[index];
+      // A frame of another origin refuses kit's reads.
+      try {{ await pause(frame); }} catch {{}}
+      await inside(frame);
+    }}
+  }};
+  await inside(window);
+  const clock = await pause(window);
+  return {{ clock, late, errors }};
+}})()"
     )
 }
 
@@ -155,7 +238,7 @@ pub fn script(clock: &Clock, engine: Engine) -> String {
 /// inside it through the frame's own `eval`, and gives true. A frame of another origin, or one
 /// whose content security policy refuses `eval`, keeps its clock.
 pub fn now(clock: &Clock, engine: Engine) -> String {
-    let script = script(clock, engine);
+    let script = script(Some(clock), engine);
     let source = serde_json::Value::from(script.as_str());
     format!(
         "{script}\n(() => {{\n\

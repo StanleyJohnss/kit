@@ -73,6 +73,9 @@ pub struct Args {
     /// Wait until an element that matches a CSS selector is visible.
     #[arg(long, value_name = "CSS")]
     wait_for: Option<String>,
+    /// Wait until a JavaScript expression is truthy, such as window.ready; a promise is awaited.
+    #[arg(long, value_name = "EXPR")]
+    wait_js: Option<String>,
     /// Milliseconds to wait once fonts have loaded [default: 400].
     #[arg(long, value_name = "MS")]
     settle: Option<u64>,
@@ -255,6 +258,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let load = Load {
         url: server.as_ref().map_or(target, |server| server.url.clone()),
         wait_for: args.wait_for.clone(),
+        wait_js: args.wait_js.clone(),
         settle: args.settle.map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
         setup,
