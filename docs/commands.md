@@ -849,7 +849,7 @@ box and the picture.
 
 ## kit gallery — options to choose from
 
-`kit gallery FILE|DIR... [--title TEXT] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
+`kit gallery FILE|DIR... [--title TEXT] [--meta FILE] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
 HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
 prints `PATH N options SIZE`. Show it to the owner with `show PATH`. ~40 times in nine projects
 the owner asked for "10 variations… make a site with these variations, I'll look and pick". The
@@ -860,6 +860,32 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   gallery pages. An option is named by its file stem. Where stems repeat, each option is named
   by its path from the folder that holds them all (`kit gallery logos/*/mark.svg` gives
   `L01-thrown-bolt/mark`), with extensions when only those tell them apart.
+- `meta.json` in the folder of the first option, or `--meta FILE`, describes the options. It
+  holds an optional `title` and optional `options` keyed by files relative to it, each with any
+  of `name` (for the card, and in the copied choice with the file:
+  `Вариант B · Round seal (seal.svg)`), `notes` (text under the name, line breaks kept), `rank`
+  (ranked options come first, ascending, then the rest in their order, before the letters are
+  given), `swatches` (`#hex` colours shown as chips with their hex) and `wordmark` (`text`
+  beside the mark, in the font file `font` relative to meta.json, a woff2, woff, ttf or otf
+  that the page embeds). A key names a file by its exact path, case included on Linux; a
+  symlink names its target, and an option given twice gets its meta on both cards. A file left
+  off the page is passed over, so a few of a folder's options can be shown with its meta.json.
+  A found meta.json that is JSON with neither `title` nor `options` is another tool's and is
+  passed over with a warning. A meta.json that cannot be read or is not JSON, an unknown key, a
+  key that names no file, a bad colour, or a font that cannot be read or whose bytes are not of
+  its kind exits 2 naming the key. `--title` wins over meta.json's title; the title used must
+  not be empty.
+
+  ```json
+  {
+    "title": "AppDock marks",
+    "options": {
+      "seal.svg": {"name": "Round seal", "notes": "Works at 16 px.", "rank": 1,
+                   "swatches": ["#1f5fd1", "#14161a"],
+                   "wordmark": {"text": "AppDock", "font": "fonts/Inter-Bold.woff2"}}
+    }
+  }
+  ```
 - An image up to 128 px is an icon: large, and at 16, 24, 32 and 48 px, on light and on dark.
   An SVG draws `currentColor`, and the fill of a mark that sets none, in each background's ink.
   A larger SVG shows on light and on dark, a larger raster image as it is, and an HTML fragment
@@ -872,9 +898,9 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   and images in itself.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
-  choice when it reloads, for the same set of options, and follows the system's light or dark
+  choice when it reloads, for the same set of options and meta.json, and follows the system's light or dark
   theme, with a button to switch.
-- `--title` names the page, the folder of the first option by default. The page goes to
+- `--title` names the page, by default meta.json's title or the folder of the first option. The page goes to
   `gallery/TITLE.html` in kit's output directory, or to `--out`: an `.html` file, or a
   directory for `TITLE.html` (any other name, or one that ends in `/`). A page that would
   replace an option, also through a link, exits 2.
