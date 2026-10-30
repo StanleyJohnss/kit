@@ -1007,6 +1007,9 @@ fn settle(
     if run.value("unlock-failed").is_some() {
         outcome.fail("the host could not let the lock go: run kit deploy unlock".to_owned());
     }
+    if run.value("unlock-not-ours").is_some() {
+        outcome.fail("the lock was no longer this deploy's, so the host left it".to_owned());
+    }
 }
 
 /// The instant `wait` from now, or a year from now when that is later.
@@ -1202,7 +1205,7 @@ impl Remote<'_> {
     /// the host answered that the lock is not `owner`'s: there is none, or another deploy's.
     fn unlock(&self, owner: Option<&str>) -> Result<bool> {
         let (code, _, stdout) = self.call("unlock", &Vec::from_iter(owner), None, 2, Some(CALL))?;
-        if code == Some(1) && stdout.lines().any(|line| line == "run not-ours") {
+        if code == Some(2) && stdout.lines().any(|line| line == "run not-ours") {
             return Ok(false);
         }
         self.check("unlock", code).map(|()| true)
@@ -1974,6 +1977,11 @@ exit "$code"
         assert_eq!(fs::read_to_string(release.join("data/kept")).unwrap(), "kept");
         assert!(!host.join("releases/old.partial").exists());
         assert!(!bench.locked());
+        // A lock that became another deploy's stays, and kit does not say to remove it.
+        let after = "echo another > ../../deploy.lock/owner".into();
+        let error = bench.deploy(&Target { after, ..bench.target(None) }, "3").error.unwrap();
+        assert!(error.contains("no longer this deploy's") && !error.contains("unlock"), "{error}");
+        assert!(bench.locked());
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 }

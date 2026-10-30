@@ -2212,9 +2212,10 @@ removed old release 20261027T110312Z-0c9a7e1
      starts run with SIGINT, SIGQUIT and SIGHUP ignored: the host's shell starts them in the
      background, and no shell (dash, bash, BusyBox) can undo that. So start a server through
      its service manager, such as `systemctl restart app`, rather than with `&` from `after`.
-     The state records the exit code of `after` and the last line of its output that is not
-     blank, found in the output's last 4 KiB; a failed switch records the last line of its
-     error;
+     The state records the exit code of `after` and the last line of its own output that is
+     not blank, found in that output's last 4 KiB, so what a server an earlier `after` started
+     prints stays out of it; that output goes to `runs/ID.out` once `after` ends. A failed
+     switch records the last line of its error;
    - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
      verdict, the file `runs/ID.verdict`;
    - on `ok`, keeps the release and removes the releases older than the newest `keep`, never

@@ -87,13 +87,20 @@ remove() {
     rm -f -- "$dir.previous"
 }
 
-# Removes the lock when $1 holds it, or whoever holds it without $1; else answers `run
-# not-ours`.
+# Removes the lock when $1 holds it, or whoever holds it without $1. Else it answers `run
+# not-ours` and returns 2, but for a lock without an owner yet, which a lock call stopped
+# between its two steps may have left: that one stays, and it returns 1.
 unlock() {
-    if [ $# -gt 0 ] && [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$1" ]; then
-        echo "run not-ours"
-        say "kit: $base/deploy.lock is no longer this deploy's; left as it is" >&2
-        return 1
+    if [ $# -gt 0 ]; then
+        holder=$(cat "$base/deploy.lock/owner" 2>/dev/null) || holder=
+        if [ -d "$base/deploy.lock" ] && [ -z "$holder" ]; then
+            say "kit: $base/deploy.lock has no owner yet; left as it is" >&2
+            return 1
+        elif [ "$holder" != "$1" ]; then
+            echo "run not-ours"
+            say "kit: $base/deploy.lock is no longer this deploy's; left as it is" >&2
+            return 2
+        fi
     fi
     rm -rf -- "$base/deploy.lock"
 }
@@ -106,22 +113,29 @@ lines() {
 }
 
 # Whether the heartbeat of transaction $1 is fresh at the time $2: the switch rewrites
-# ID.beat with the time every 2 seconds, so one 10 seconds old or more means the switch ended.
-# A beat from the future, after the clock went back, counts as fresh.
+# ID.beat with the time every 2 seconds, so one 30 seconds old or more means the switch ended,
+# or the host stalled that long, as when it was suspended. A beat from the future, after the
+# clock went back, counts as fresh.
 beating() {
     beat=
     if [ -f "$runs/$1.beat" ]; then read -r beat <"$runs/$1.beat"; fi
     case $beat in '' | *[!0-9]*) return 1 ;; esac
-    [ $(($2 - beat)) -lt 10 ]
+    [ $(($2 - beat)) -lt 30 ]
+}
+
+# Whether the state of transaction $1 has its last line.
+finished() {
+    if [ ! -f "$runs/$1.state" ]; then return 1; fi
+    while IFS= read -r line; do
+        case $line in done\ *) return 0 ;; esac
+    done <"$runs/$1.state"
+    return 1
 }
 
 # Whether the transaction $1 still runs: its heartbeat is fresh and its state lacks the last
 # line.
 running() {
-    if [ ! -f "$runs/$1.state" ] || ! beating "$1" "$(date +%s)"; then return 1; fi
-    while IFS= read -r line; do
-        case $line in done\ *) return 1 ;; esac
-    done <"$runs/$1.state"
+    [ -f "$runs/$1.state" ] && beating "$1" "$(date +%s)" && ! finished "$1"
 }
 
 # Names the heartbeat of a transaction that still runs, or fails when none does.
@@ -174,19 +188,22 @@ transact() {
         why=$(printf '%s\n' "$why" | lastline)
         return "$code"
     }
-    # The size of the output, 0 when something removed it: an error in $((...)) would end
-    # the transaction.
-    size() { wc -c 2>/dev/null <"$runs/$id.out" || echo 0; }
     # Runs `after` and records `$1 CODE LAST`: its exit code and the last line of its output,
-    # read from the output's last 4 KiB at most, so a long output costs no more. Sets code.
+    # read from the output's last 4 KiB at most, so a long output costs no more. The output
+    # goes to ID.$1 first, so what a server an earlier `after` started prints stays out of
+    # LAST, then into the transaction's output. Sets code.
     step() {
         if [ -n "$command" ]; then say "== kit deploy after $(live)"; fi
-        from=$(($(size)))
-        after "$seconds" "$command"
+        part=$runs/$id.$1
+        after "$seconds" "$command" >"$part" 2>&1
         code=$?
-        size=$(($(size)))
-        if [ $((size - from)) -gt 4096 ]; then from=$((size - 4096)); fi
-        said=$(tail -c "+$((from + 1))" "$runs/$id.out" 2>/dev/null | lastline)
+        cat -- "$part" 2>/dev/null
+        # 0 when something removed it: an error in $((...)) would end the transaction.
+        size=$(($(wc -c 2>/dev/null <"$part" || echo 0)))
+        from=0
+        if [ "$size" -gt 4096 ]; then from=$((size - 4096)); fi
+        said=$(tail -c "+$((from + 1))" "$part" 2>/dev/null | lastline)
+        rm -f -- "$part"
         note "$1 $code${said:+ $said}"
     }
     discard() {
@@ -228,7 +245,13 @@ transact() {
             outcome=failed
         fi
     fi
-    unlock "$owner" || note "unlock-failed"
+    # A lock that is no longer this deploy's is another's, or someone removed it: it stays.
+    unlock "$owner" >/dev/null
+    case $? in
+    0) ;;
+    2) note "unlock-not-ours" ;;
+    *) note "unlock-failed" ;;
+    esac
     note "done $outcome $(live)"
 }
 
@@ -324,20 +347,34 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
     done
     # Without the state `status` answers `run none`: nothing started.
     : >>"$runs/$1.state"
-    # The heartbeat comes first and goes on beside the transaction until it ends.
+    # The heartbeat comes first and goes on beside the transaction until it ends: until the
+    # subshell's `wait` sees the transaction's job end, which no pid that the system reuses can
+    # mislead, or until the state has its last line, should something kill the subshell alone.
     (
         trap '' HUP
         beat() { date +%s >"$runs/$1.beat.next" && mv -f -- "$runs/$1.beat.next" "$runs/$1.beat"; }
         beat "$1"
+        (
+            while [ ! -e "$runs/$1.end" ] && ! finished "$1"; do
+                beat "$1" || :
+                sleep 2
+            done
+        ) &
+        beater=$!
         transact "$@" &
-        switch=$!
-        while sleep 2 && kill -0 "$switch" 2>/dev/null; do beat "$1" || :; done
+        wait "$!" || :
+        : >"$runs/$1.end"
+        wait "$beater" || :
+        # A transaction killed without its last line shows as gone at once.
+        if ! finished "$1"; then echo 0 >"$runs/$1.beat"; fi
     ) </dev/null >"$runs/$1.out" 2>&1 &
     child=$!
     while [ ! -s "$runs/$1.beat" ] && kill -0 "$child" 2>/dev/null; do
         sleep 0.2 2>/dev/null || sleep 1
     done
     if [ ! -s "$runs/$1.beat" ]; then
+        # Without the state `status` answers `run none`, so kit takes it as not started.
+        rm -f -- "$runs/$1.state" "$runs/$1.beat.next"
         say "kit: the switch did not start; see $runs/$1.out" >&2
         exit 1
     fi
