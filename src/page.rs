@@ -1117,16 +1117,15 @@ impl Watch {
         settle(page, &self.load, deadline, &self.warnings).await
     }
 
-    /// Waits until no request of the page has been in flight for 500 ms since now, as network
-    /// idle, for 3 s at most and not past `deadline`, so that an event stream, a long poll or
-    /// a dev server's reload socket costs no more; a network still busy then is a warning.
+    /// Waits until no request that network idle counts has been in flight for 500 ms since
+    /// now, for 3 s at most and not past `deadline`, so that a long poll or a request that
+    /// never ends costs no more; a network still busy then is a warning.
     async fn quiet(&self, deadline: Instant) {
         let start = Instant::now();
         let until = (start + Duration::from_secs(3)).min(deadline.max(start));
         loop {
-            let (busy, changed) = self.net.lock().unwrap().busy();
-            let since = changed.map_or(start, |changed| changed.max(start));
-            if !busy && since.elapsed() >= net::QUIET {
+            let quiet = self.net.lock().unwrap().quiet_since(start);
+            if quiet.is_some_and(|quiet| quiet >= net::QUIET) {
                 return;
             }
             if Instant::now() >= until {

@@ -506,9 +506,9 @@ Each capture:
    page's scripts run: the clock, consent and `storage` in `localStorage`, `init`, `cookies`,
    reduced motion, the time zone, the locale, after the pages and requests of `setup`;
 2. waits for network idle, which kit counts by Playwright's rule: the document now shown has
-   fired its load event, and no request of its frames has been in flight for 500 ms since it
-   came. Favicons, event streams and WebSockets do not count, and the requests of the
-   document it replaced end when it comes;
+   fired its load event, or failed to load, and no request of the page's frames has been in
+   flight for 500 ms since it came; a document that never fires its load event gets 1 s.
+   Favicons, event streams, WebSockets and the requests of workers do not count, and the requests of the document it replaced end when it comes;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
    page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
    again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
