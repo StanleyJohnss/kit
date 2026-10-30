@@ -5,7 +5,6 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobMatcher};
@@ -14,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::dev::age;
 use crate::output::{print_json, usage};
-use crate::slot;
+use crate::slot::{self, now};
 
 /// `[slots]` in kit.toml: the settings of `kit slots`.
 #[derive(Debug, Default, Deserialize)]
@@ -71,6 +70,8 @@ struct Lock {
     /// The live process that holds the lock when `pid` is gone, such as a child that inherited
     /// it; Linux only.
     held_by: Option<Process>,
+    /// When the lease of a port from `kit port` ends, in seconds since the epoch.
+    until: Option<u64>,
 }
 
 /// A process that holds a lock, found in the system.
@@ -90,6 +91,41 @@ enum State {
     Held(Option<i32>),
 }
 
+#[derive(clap::Args)]
+pub struct PortArgs {
+    /// Seconds the lease lasts, 1 to 86400.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    hold: u64,
+    /// End the lease of PORT now instead of taking a port.
+    #[arg(long, value_name = "PORT", conflicts_with = "hold")]
+    release: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct Lease {
+    port: u16,
+    /// When the lease ends, in seconds since the epoch.
+    until: u64,
+}
+
+/// `kit port`: leases a free loopback port and prints it alone, for a script to use.
+pub fn port(ctx: &Ctx, args: PortArgs) -> Result<()> {
+    if let Some(port) = args.release {
+        slot::release(port)?;
+        if ctx.json {
+            return print_json(&serde_json::json!({ "released": port }));
+        }
+        println!("released {port}");
+        return Ok(());
+    }
+    let (port, until) = slot::lease(args.hold)?;
+    if ctx.json {
+        return print_json(&Lease { port, until });
+    }
+    println!("{port}");
+    Ok(())
+}
+
 pub fn run(ctx: &Ctx) -> Result<()> {
     let mut kinds: Vec<Kind> = slot::kinds()?
         .into_iter()
@@ -97,23 +133,33 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         .collect();
     let table = Table::read();
     let mut locks = Vec::new();
+    let now = now();
     for (name, path) in slot_files(&slot::dir()?)? {
-        let State::Held(locker) = table.state(&path)? else { continue };
         let (kind, index) = parse(&name);
+        let locker = match table.state(&path)? {
+            State::Held(locker) => locker,
+            // A lease nobody holds the lock of, since its kit has ended.
+            State::Free if kind == "port" => {
+                let lease = slot::holder(&path)
+                    .filter(|holder| holder.until.is_some_and(|until| until > now));
+                if let Some(holder) = lease {
+                    let kind = kind.to_owned();
+                    locks.push(Lock { name, path, kind, ..recorded(holder) });
+                }
+                continue;
+            }
+            State::Free | State::Missing => continue,
+        };
         if index.is_some()
             && let Some(counted) = kinds.iter_mut().find(|counted| counted.kind == kind)
         {
             counted.held += 1;
         }
         let lock = match slot::holder(&path) {
-            Some(holder) => Lock {
-                pid: Some(holder.pid),
-                running: Some(holds(holder.pid, holder.started, &path)),
-                since: Some(holder.since),
-                command: Some(holder.command),
-                cwd: Some(holder.cwd),
-                ..Lock::default()
-            },
+            Some(holder) => {
+                let running = Some(holds(holder.pid, holder.started, &path));
+                Lock { running, ..recorded(holder) }
+            }
             None => holding(locker, &path),
         };
         let kind = kind.to_owned();
@@ -144,7 +190,6 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         .map(|kind| format!("{} {}/{} held", kind.kind, kind.held, kind.capacity))
         .collect();
     println!("{}", kinds.join(", "));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
     for lock in &report.locks {
         println!("{}", line(lock, now));
     }
@@ -176,6 +221,18 @@ fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
+/// A lock with what its holder record says.
+fn recorded(holder: slot::Holder) -> Lock {
+    Lock {
+        pid: Some(holder.pid),
+        since: Some(holder.since),
+        command: Some(holder.command),
+        cwd: Some(holder.cwd),
+        until: holder.until,
+        ..Lock::default()
+    }
+}
+
 /// A held lock at `path` with its holder, and the process that holds it on when that holder is
 /// gone.
 fn found(path: PathBuf, lock: Lock) -> Lock {
@@ -200,9 +257,15 @@ fn holding(locker: Option<i32>, path: &Path) -> Lock {
 /// One lock: `browser-0 pid 1234 2m kit shot … in /path`; `pid 1234 gone, held by pid 5678 …`
 /// when the holder no longer runs but a process it started holds the lock on, `pid 1234 gone`
 /// when kit finds none; `held` when kit cannot tell who holds it, `free` for a project lock
-/// nobody holds.
+/// nobody holds; `port-41234 leased for 9m more, kit port in /path` for a lease whose kit has
+/// ended.
 fn line(lock: &Lock, now: u64) -> String {
     let mut line = lock.name.clone();
+    if let Some(until) = lock.until.filter(|_| !lock.held) {
+        let details = details(None, &lock.command, &lock.cwd, now);
+        line.push_str(&format!(" leased for {} more,{details}", age(until.saturating_sub(now))));
+        return line;
+    }
     let Some(pid) = lock.pid.filter(|_| lock.held) else {
         line.push_str(if lock.held { " held" } else { " free" });
         return line;
@@ -406,9 +469,8 @@ fn locks_file(_pid: i32, _meta: &fs::Metadata) -> Option<bool> {
 fn process(pid: i32) -> Process {
     let command = crate::process::cmdline(pid)
         .map(|command| crate::output::short(&String::from_utf8_lossy(&command)));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
     let ran = crate::process::running_for(pid);
-    let since = now.zip(ran).map(|(now, ran)| now.saturating_sub(ran).as_secs());
+    let since = ran.map(|ran| now().saturating_sub(ran.as_secs()));
     Process { pid, command, cwd: fs::read_link(format!("/proc/{pid}/cwd")).ok(), since }
 }
 
@@ -547,7 +609,7 @@ fn memory() -> Memory {
 /// A number from sysctl; a 4-byte one fills the low half of the zeroed value on the Mac's
 /// little-endian processors.
 #[cfg(target_os = "macos")]
-fn sysctl(name: &str) -> Option<u64> {
+pub fn sysctl(name: &str) -> Option<u64> {
     let mut value = 0u64;
     sysctl_into(name, &mut value).then_some(value)
 }
