@@ -137,8 +137,9 @@ come from the transcript study described there.
   - `[deploy]`: the host, directory and checks of `kit deploy`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
-    `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
-    whether search engines may index the live site (by default `true`);
+    `dashes`, whether it reports dashes, `widths`, the widths it checks, `indexable`,
+    whether search engines may index the live site (by default `true`), and
+    `[[site.expect]]`, the status and headers paths of the live site must answer;
   - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
     `kit task`;
   - `[test.NAME]`: the stages of `kit test`;
@@ -848,10 +849,32 @@ Flags:
   is not measured, and one note counts it. Each box counts once over all the selectors. A box
   drawn over the text's background without being its ancestor, as a positioned badge over a
   sibling's picture or an SVG shape under SVG text, is not seen.
+- `--ax` prints the accessibility tree Chromium builds for the page, read over CDP, and
+  `--ax-root CSS` (which implies `--ax`) the part of it for the first element that matches,
+  its own shadow roots included. The selector matches as `--wait-for`'s does: a descendant
+  combinator or `>` crosses open shadow roots (`x-form button`), and a selector kit cannot
+  split is searched in the document alone, with a note on its no-match line. One line per
+  node with its role, name and states, indented two spaces per level
+  (`390 ax:   heading "Цены" level=2`). Ignored nodes (hidden, `aria-hidden`, an image with
+  `alt=""`), nameless `generic` and `none` nodes without a state, Chromium's inline text boxes
+  and a text that repeats the name or value of the node above it are left out, and their
+  children move up; a nameless `generic` node that is focusable, focused, disabled, expanded,
+  checked or pressed stays (`generic focusable`, a `div` with a `tabindex`). The states are
+  `focused`, `disabled`, `expanded`, `checked`, `selected`, `pressed`, `required` and
+  `invalid`, then `level=N` and `value="…"`; `expanded`, `checked` and `pressed` print when
+  false or mixed too (`expanded=false`, `checked=mixed`). A name and a value print on one line
+  and cut to 80 characters, the `…` included, and a value of only whitespace is left out. The
+  tree prints after the width's findings, up to 200 nodes and
+  then `ax: N more nodes`; a width whose tree is the same as an earlier one's prints
+  `ax: as at 360`, and a match with no node in the tree, as a hidden element, `ax: no nodes`.
+  kit follows 256 levels below the tree's top, and a tree nested deeper ends with
+  `ax: deeper levels left out`. An iframe is one node, without the tree of its document. The
+  tree leaves the exit code alone.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
-- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`
-  or `--contrast` selector the browser cannot parse and an unknown `--style` property exit 2.
+- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`,
+  `--contrast` or `--ax-root` selector the browser cannot parse and an unknown `--style` property
+  exit 2.
 - `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
   element without a full-page shot to search: the part of the element's box that its
   scrolling and clipping containers show and 24 CSS px around it, inside the page, up to
@@ -925,8 +948,8 @@ Problems make `kit probe` exit 1:
 - contrast: text inside a `--contrast` match under its ratio, with the ratio rounded down
   (`contrast: span.badge "Paid" 2.9:1, needs 4.5:1`). One line per box, the first 10 of all
   the selectors together.
-- a `--select` selector that matches nothing, and a `--contrast` one
-  (`contrast .mock: no element matches`).
+- a `--select` selector that matches nothing, and a `--contrast` or `--ax-root` one
+  (`contrast .mock: no element matches`, `ax-root .menu: no element matches`).
 
 Notes leave the exit code alone:
 
@@ -967,7 +990,10 @@ once, at the first width that has it. The text output shows 10 findings of a kin
 `culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `targets` (`element`, `text`,
 `width`, `height`), `tiny` (`element`, `text`, `size`), `contrast` (one object per selector:
 `selector`, `matched`, the count of elements it matches, `low`, with `element`, `text`,
-`ratio` and `needs`, and `unmeasured`), `selected` and `warnings`. With
+`ratio` and `needs`, and `unmeasured`), `selected`, with `--ax` the whole tree as `ax` (`role`,
+`name` uncut, `depth`, `states` and, when it has one, `value` uncut), `ax_cut: true` when
+levels were left out, or the `--ax-root` selector that matches nothing as `ax_unmatched`, and
+`warnings`. With
 `--crops` the findings the text shows have a `crop` field with the path.
 
 ## kit img — image operations
@@ -1321,7 +1347,9 @@ of the four project renderers stays the default:
   with no audio ffmpeg can decode, such as an HTML page served with 200, an image or a silent
   video, is an error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop
   the downloads and the mix too;
-- film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
+- film.json's `music` sets the cut: `file` (relative to the film's directory, else, in a git
+  repository, to the project root, the nearest `kit.toml` git does not ignore, else to the
+  repository root),
   `trackDrop`, the second of the drop in the audio file, which `kit film music` measures, and
   `drop`, the film's second it lands on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit`
   (0.84) and `leadLowpass` (Hz).
@@ -1733,7 +1761,8 @@ repository, each stage that passed, failed or was cut short by an error in kit (
 head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
 machine, and each stage that `kit test --all` runs, by the kit.toml of those runs, without such
 a result, with the status it last had there (`skipped`, `interrupted` or `not run`, also when
-no run lists it). Runs on the
+no run lists it). A stage of a sub-project is named with its folder (`- web: lint ok …`),
+and a stage name in two sub-projects is two stages. Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
 machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
@@ -2643,7 +2672,9 @@ output. Each problem prints once per page, 20 at most, and a page without proble
 `no problems`. Warnings (a busy network, fonts still loading, a page that stopped answering
 after the checks, so that a reload could not be ruled out) print as `warning:` lines and
 leave the exit code alone. Problems on any page exit 1. `--json` prints an array with one
-object per page: `url`, `status`, `problems`, `warnings` and, when there are any, `notes`; `status` is left out when the page
+object per page: `url`, `status`, `problems`, `warnings`, when there are any `notes`, and
+for a `[[site.expect]]` rule `rule: true` and, other than GET, its `method`; `status` is
+left out when the page
 did not load at its first width or the browser does not know it, as for `file://`. `--timeout`
 bounds the browser slot, each sitemap and each page load.
 
@@ -2682,7 +2713,50 @@ kit: problems on 3 of 5 pages
   alone, must answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
   may say `noindex` or `none`; with `indexable = false` one of them must. Its
   `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
-  once.
+  once;
+- each `[[site.expect]]` rule of `kit.toml`, after the pages, one after another in the
+  file's order, since a POST or a rate limit may change what the next rule meets: its `path` on URL (a query allowed) is asked once with its `method` (`GET`, the
+  default, `HEAD`, `POST` with an empty body, or `OPTIONS`, in any case), through origin
+  mode's pin and headers, and no redirect is followed, so a 301 and its `Location` can be
+  checked too. The answer must have `status`, when the rule gives one; each header of
+  `headers` must be present and hold every token of its value. Tokens are the parts between
+  commas and semicolons, trimmed and in any case, and their order does not matter; several
+  lines of one header, such as two `Set-Cookie`, are joined with `, ` first. So
+  `max-age=31536000` matches `max-age=31536000; includeSubDomains`, `private, no-store`
+  matches `no-store, private` and `text/html` matches `text/html; charset=utf-8`, but
+  `max-age=3` does not match `max-age=31536000`. An empty value asks only that the header be
+  present. Each header of `absent` must be missing. A rule prints and counts as a report of its own, its method first when it is not
+  GET: `/login status 200, expected 401`, `/login header cache-control "public", expected
+  "no-store"`, `/x header x-powered-by present`, `HEAD /app/ header
+  strict-transport-security missing, expected "max-age=31536000"`. When robots.txt does not
+  load, neither the pages nor the rules are asked, and its report has the warning
+  `N pages and M rules not checked (robots.txt did not load)`, counting the pages of
+  `--page` or `[page] pages`; a sitemap's pages are unknown then.
+
+Each rule is checked when `kit.toml` is read, so a mistake exits 2 before any request, with
+`[[site.expect]] PATH:` before the reason: an unknown key or method, a `path` that does not
+start with `/`, holds a `#` or a control character, or names a host (`//host`, `/\host`), a
+`status` outside 100 to 599, a name that is not a header name or a value that is not a
+string, a header both in `headers` and `absent`, and a rule that checks nothing. A
+`status` alone checks a 403, 404 or 405; acme's gated app must refuse a guest uncached,
+vaultly's security.txt must be plain text, and the site must keep HSTS for a year:
+
+```toml
+[[site.expect]]
+path = "/app/"
+status = 401
+headers = { "cache-control" = "no-store" }
+
+[[site.expect]]
+path = "/.well-known/security.txt"
+status = 200
+headers = { "content-type" = "text/plain" }
+absent = ["x-powered-by"]
+
+[[site.expect]]
+path = "/"
+headers = { "strict-transport-security" = "max-age=31536000" }
+```
 
 A certificate that expires within 14 days is a warning, which leaves the exit code alone, on the
 first report of an `https://` URL on its host: the www twin's on its own line, URL's host's on
@@ -2954,7 +3028,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `text`).
 - In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
   by the repository's common git directory, so every worktree on the machine writes to one
-  file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
+  file, under a flock: `time` (UTC), `machine`, `project` (the sub-project's folder below the
+  worktree root, empty at the top), the full `head` SHA, `tree` (`clean`, or
   `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
   `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
@@ -2964,8 +3039,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
   is `interrupted` and one whose slots stayed busy or that did not start before the run ended
   is `not run`, neither of which counts as a result of the code; one an error in kit cut short
-  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. Past 1 MiB the next run drops the file's older half. A failure
-  to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
+  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. A
+  stage belongs to its `project`: `lint` in `web` and `lint` in `api` are two stages, and a
+  merge needs the required stages of every project that ran on the SHA. Past 1 MiB the next
+  run drops the file's older half. A failure to write it is a warning. `kit pr open --checks`,
+  `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
 
