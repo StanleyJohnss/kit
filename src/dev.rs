@@ -230,8 +230,7 @@ pub fn served_project<'a>(ctx: &'a Ctx, name: &str) -> Result<&'a Project> {
 /// The pages of server `name`: its `pages` in `[dev.servers.NAME]`, else `[page] pages`; and
 /// the key they come from, for messages.
 pub fn pages<'a>(project: &'a Project, name: &str) -> (&'a page::Pages, String) {
-    let server = project.config.dev.servers.get(name).filter(|_| name != DEFAULT);
-    match server.and_then(|server| server.pages.as_ref()) {
+    match project.config.dev.servers.get(name).and_then(|server| server.pages.as_ref()) {
         Some(pages) => (pages, format!("[dev.servers.{name}] pages")),
         None => (&project.config.page.pages, "[page] pages".into()),
     }
@@ -596,6 +595,14 @@ fn spec(project: &Project, name: &str) -> Result<(Option<String>, String)> {
     } else {
         let server = dev.servers.get(name);
         let server = server.ok_or_else(|| usage(format!("no [dev.servers.{name}] in kit.toml")))?;
+        // An empty list would quietly take the sitemap in site check.
+        if let Some(page::Pages::List(paths)) = &server.pages
+            && paths.is_empty()
+        {
+            return Err(usage(format!(
+                "[dev.servers.{name}] pages is empty: list paths, or leave it out for [page] pages"
+            )));
+        }
         (Some(server.command.clone()), server.ready.clone())
     };
     if let Some(command) = command.as_ref().filter(|command| !command.contains("{port}")) {

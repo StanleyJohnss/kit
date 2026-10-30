@@ -236,7 +236,11 @@ browser, with the same flags and settings for each. The pages are paths joined t
 query included, all in one directory, so `/?scenario=a` and `/?scenario=b` make
 `index-scenario-a-1440.png` and `index-scenario-b-1440.png`. With `pages = "sitemap"` kit
 reads the site's `/sitemap.xml`, else `/sitemap-index.xml`, as `kit site check` does, and
-shoots every page it lists, moved onto the site; a site without a sitemap exits 1:
+shoots the first `--max-pages N` pages it lists (100 by default), moved onto the site, with
+the same note on stderr when it lists more; `--max-pages` with listed pages is left out with
+a note, and without `--pages` exits 2. A site without a sitemap exits 1. A sitemap page whose
+name an earlier one has, such as `/a` after `/a.html`, gets `-2`, `-3`… after the name, with
+a note on stderr:
 
 ```
 $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
@@ -893,7 +897,8 @@ Flags:
   in a list or a box translated above the page, gets none. Crops of a rotated container, and
   the scrollbar side of a right-to-left page, are approximate. Files go to
   `probe/PAGE-WIDTH-N.png` in the output directory, or to `--out DIR` (one that cannot be
-  created exits 2), and each path ends its line:
+  created exits 2), PAGE being the URL's name as `kit shot` makes it, query included
+  (`/?tab=2` is `index-tab-2`), and each path ends its line:
   `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`. Each width this run
   measures first removes the `PAGE-WIDTH-N.png` files an earlier run left for that width, also
   those of another URL with the same PAGE and the `.png.part` files of a run killed while it
@@ -2270,7 +2275,8 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   default). `[dev.servers.NAME]` adds servers of the same shape, started as `kit dev start
   NAME`; `[dev]` itself is `web`. A server's `pages`, a list of paths or `"sitemap"` as in
   `[page]`, are the pages `kit shot --pages --serve=NAME` and `kit site check --serve=NAME`
-  take in place of `[page] pages`. A command without `{port}` or an unknown key exits with 2.
+  take in place of `[page] pages`; an empty `pages = []` exits 2. A command without `{port}`
+  or an unknown key exits with 2.
   ```toml
   [dev]
   command = "pnpm astro dev --port {port} --ignore-lock"

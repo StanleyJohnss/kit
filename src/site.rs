@@ -73,7 +73,7 @@ const SITEMAP_BYTES: u64 = 50 << 20;
 
 /// The sitemap pages the browser checks by default: each costs a visit per width under one
 /// browser slot.
-const MAX_PAGES: usize = 100;
+pub(crate) const MAX_PAGES: usize = 100;
 
 /// The most sitemaps of an index kit reads.
 const MAX_SITEMAPS: usize = 1000;
@@ -233,8 +233,14 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     if args.max_pages.is_some() && !paths.is_empty() {
         return Err(usage("--max-pages caps a sitemap's pages: these come from --page"));
     }
-    if args.max_pages.is_some() && !(listed.is_empty() && served_listed.is_empty()) {
-        let from = if served_listed.is_empty() { "[page] pages" } else { &served_from };
+    // The lists of the sites checked: the server's with --serve, `[page] pages` on TARGET and
+    // --live.
+    let checked = [
+        (args.serve.is_some(), served_listed, served_from.as_str()),
+        (target.is_some() || live.is_some(), listed, "[page] pages"),
+    ];
+    let lister = checked.iter().find(|(used, pages, _)| *used && !pages.is_empty());
+    if let Some((_, _, from)) = lister.filter(|_| args.max_pages.is_some()) {
         eprintln!("kit: --max-pages left out: {from} lists the pages, all checked");
     }
     let target_pages = target.as_ref().map(|base| pages_on(base, &paths, listed)).transpose()?;
@@ -699,7 +705,7 @@ fn sitemap_text(response: impl Read) -> Result<String> {
 }
 
 /// `url` without a user name and password, which stay out of the output.
-fn bare(url: &Url) -> Url {
+pub(crate) fn bare(url: &Url) -> Url {
     let mut url = url.clone();
     let _ = url.set_username("");
     let _ = url.set_password(None);
