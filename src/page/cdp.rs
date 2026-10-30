@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
@@ -17,8 +18,9 @@ use chromiumoxide::cdp::browser_protocol::network::{
     SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    AddScriptToEvaluateOnNewDocumentParams, EventLifecycleEvent, FontFamilies, GetFrameTreeParams,
-    RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams,
+    AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
+    EventLifecycleEvent, FontFamilies, GetFrameTreeParams, GetLayoutMetricsParams,
+    RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams, Viewport,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
     ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
@@ -28,7 +30,7 @@ use futures::StreamExt;
 use futures::stream::select_all;
 
 use super::net::{Event, Listening, Net};
-use super::{Cookie, Engine, Setup, Shown, Stop};
+use super::{Area, Clip, Cookie, Engine, Grab, Setup, Shown, Stop};
 use crate::browser::{self, View};
 use crate::output::usage;
 use crate::tools;
@@ -134,6 +136,43 @@ impl Tab {
         metrics.screen_orientation = Some(orientation);
         self.page.execute(metrics).await?;
         Ok(())
+    }
+
+    /// Captures `area` as `grab` says. The viewport is the visual one: its scroll position and
+    /// the page's zoom, which scales the view's size in CSS pixels.
+    pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
+        let (clip, beyond) = match area {
+            Area::Page { clip, beyond } => (clip.into(), beyond),
+            Area::Viewport(view) => {
+                let metrics = self.page.execute(GetLayoutMetricsParams::default()).await?.result;
+                let visual = metrics.css_visual_viewport;
+                let (width, height) =
+                    (f64::from(view.width) / visual.scale, f64::from(view.height) / visual.scale);
+                let clip = Viewport {
+                    x: visual.page_x,
+                    y: visual.page_y,
+                    width: width.ceil(),
+                    height: height.ceil(),
+                    scale: visual.scale,
+                };
+                (clip, false)
+            }
+        };
+        let (format, quality) = match grab {
+            Grab::Png => (CaptureScreenshotFormat::Png, None),
+            Grab::Jpeg(quality) => (CaptureScreenshotFormat::Jpeg, Some(i64::from(quality))),
+        };
+        let params = CaptureScreenshotParams {
+            format: Some(format),
+            quality,
+            clip: Some(clip),
+            capture_beyond_viewport: Some(beyond),
+            ..Default::default()
+        };
+        let data = self.page.execute(params).await?.result.data;
+        base64::engine::general_purpose::STANDARD
+            .decode(AsRef::<str>::as_ref(&data))
+            .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))
     }
 
     /// Sets `cookies` for the whole site of each one's URL, before the page loads.
@@ -298,6 +337,13 @@ impl Tab {
             }
         });
         Ok(Listening(vec![task]))
+    }
+}
+
+/// CDP's clip: a rectangle in CSS pixels at the page's own scale.
+impl From<Clip> for Viewport {
+    fn from(Clip { x, y, width, height }: Clip) -> Viewport {
+        Viewport { x, y, width, height, scale: 1.0 }
     }
 }
 

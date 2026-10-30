@@ -8,17 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
-use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, GetLayoutMetricsParams, Viewport,
-};
 use serde::Deserialize;
 
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_files, usage};
-use crate::page::{self, Browser, Load, Page, Stop, evaluate};
+use crate::page::{self, Area, Browser, Clip, Grab, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
 use crate::{css, dev, process, serve, site, slot, tools};
 
@@ -1046,8 +1042,11 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
                 }
                 return Err(Stop::Failed(anyhow!("{selector} has no size")));
             }
-            let clip = enclosing(x, y, width, height);
-            shots.push(grab(page, plan, clip, fits_view(width, height)).await?);
+            let area = Area::Page {
+                clip: enclosing(x, y, width, height),
+                beyond: !fits_view(width, height),
+            };
+            shots.push(grab(page, plan, area).await?);
         }
         if shots.is_empty() {
             let none = if count == 0 { "no element matches" } else { "no match has a size:" };
@@ -1055,7 +1054,7 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
         }
         return Ok(shots);
     }
-    let (clip, fits) = if let Some([x, y, width, height]) = plan.clip {
+    let area = if let Some([x, y, width, height]) = plan.clip {
         let script = format!("[...{FULL_PAGE_SIZE}, scrollX, scrollY]");
         let [page_width, page_height, left, top]: [f64; 4] = evaluate(page, script).await?;
         if x + width > page_width || y + height > page_height {
@@ -1065,25 +1064,15 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
             )));
         }
         let inside = x >= left && y >= top && fits_view(x + width - left, y + height - top);
-        (Viewport { x, y, width, height, scale: 1.0 }, inside)
+        Area::Page { clip: Clip { x, y, width, height }, beyond: !inside }
     } else if plan.full {
         let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
-        (Viewport { x: 0.0, y: 0.0, width, height, scale: 1.0 }, fits_view(width, height))
+        let clip = Clip { x: 0.0, y: 0.0, width, height };
+        Area::Page { clip, beyond: !fits_view(width, height) }
     } else {
-        let metrics = page.cdp()?.execute(GetLayoutMetricsParams::default()).await?.result;
-        let visual = metrics.css_visual_viewport;
-        let (width, height) =
-            (f64::from(view.width) / visual.scale, f64::from(view.height) / visual.scale);
-        let clip = Viewport {
-            x: visual.page_x,
-            y: visual.page_y,
-            width: width.ceil(),
-            height: height.ceil(),
-            scale: visual.scale,
-        };
-        (clip, true)
+        Area::Viewport(view)
     };
-    Ok(vec![grab(page, plan, clip, fits).await?])
+    Ok(vec![grab(page, plan, area).await?])
 }
 
 /// The call of `FREEZE` with `--freeze` and `--at`, or nothing.
@@ -1095,40 +1084,25 @@ fn freeze(plan: &Plan) -> String {
     format!("({FREEZE})({at})")
 }
 
-/// Captures `clip`, beyond the viewport unless it `fits`, after `--freeze` stops the
-/// animations again: a scroll to a match may have started new ones.
-async fn grab(page: &Page, plan: &Plan, clip: Viewport, fits: bool) -> Result<Vec<u8>, Stop> {
+/// Captures `area` after `--freeze` stops the animations again: a scroll to a match may have
+/// started new ones.
+async fn grab(page: &Page, plan: &Plan, area: Area) -> Result<Vec<u8>, Stop> {
     if plan.prepare.freeze {
         let _: bool = evaluate(page, freeze(plan)).await?;
     }
-    let (format, quality) = match sent_format(plan) {
-        Format::Png => (CaptureScreenshotFormat::Png, None),
-        Format::Jpeg(quality) => (CaptureScreenshotFormat::Jpeg, Some(i64::from(quality))),
+    let grab = match sent_format(plan) {
+        Format::Png => Grab::Png,
+        Format::Jpeg(quality) => Grab::Jpeg(quality),
         Format::Png8 | Format::Webp(_) => {
             unreachable!("capture_format and named_format refuse png8 and WebP")
         }
     };
-    let params = CaptureScreenshotParams {
-        format: Some(format),
-        quality,
-        clip: Some(clip),
-        capture_beyond_viewport: Some(!fits),
-        ..Default::default()
-    };
-    let data = page.cdp()?.execute(params).await?.result.data;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(AsRef::<str>::as_ref(&data))
-        .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
-    Ok(bytes)
+    page.capture(area, grab).await
 }
 
 /// The whole-pixel box of the first element that matches `selector`, scrolled into view, and
 /// whether it fits the viewport.
-pub async fn element_clip(
-    page: &Page,
-    selector: &str,
-    view: View,
-) -> Result<(Viewport, bool), Stop> {
+pub async fn element_clip(page: &Page, selector: &str, view: View) -> Result<(Clip, bool), Stop> {
     let script = format!(
         "(() => {{
   const element = document.querySelector({selector});
@@ -1233,8 +1207,8 @@ const FULL_PAGE_SIZE: &str = "(() => {
 })()";
 
 /// The smallest whole-pixel rectangle around a box, as Playwright's `enclosingIntRect`.
-pub fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
+pub fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Clip {
     let (left, top) = ((x + 1e-3).floor(), (y + 1e-3).floor());
     let (right, bottom) = ((x + width - 1e-3).ceil(), (y + height - 1e-3).ceil());
-    Viewport { x: left, y: top, width: right - left, height: bottom - top, scale: 1.0 }
+    Clip { x: left, y: top, width: right - left, height: bottom - top }
 }
