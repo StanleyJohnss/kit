@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::{Plan, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
-use crate::page::{self, Browser, Load, Page, SHOWN, Stop, Watch, evaluate};
+use crate::page::{self, Browser, DEEP, Load, Page, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -206,6 +206,11 @@ pub struct Steps {
 }
 
 impl Steps {
+    /// The URLs the steps open, in their order.
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        self.stages.iter().map(|stage| stage.url.as_str())
+    }
+
     /// The end of a view's run, `--timeout` for each stage. A `--timeout` the clock holds once
     /// may be too long for several stages, which exits with 2; `plan` checks it before the
     /// browser starts.
@@ -1053,7 +1058,7 @@ impl Run<'_> {
             }
             Action::Hover(target) => {
                 let [x, y]: [f64; 2] =
-                    find(page, Some(watch), target, CLICK, deadline, None).await?;
+                    find(page, Some(watch), target, HOVER, deadline, None).await?;
                 now();
                 page.cdp()?.move_mouse(Point::new(x, y)).await?;
             }
@@ -1098,7 +1103,7 @@ impl Run<'_> {
                 }
             }
             Action::Tick(target, checked) => {
-                tick(page, watch, target, *checked, deadline, now).await?
+                tick(page, watch, target, *checked, deadline, step.timeout, now).await?
             }
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
@@ -1264,14 +1269,16 @@ struct Checkable {
 }
 
 /// Checks or unchecks a checkbox or radio, with a click only when its state differs, and fails
-/// when the click did not change it. A click that navigates, as a checkbox whose change submits
-/// its form does, is done.
+/// when the click did not change it within `limit`, the step's timeout, or `CHECK_TIMEOUT`
+/// from the click: a page may set the state after a request. A click that navigates, as a
+/// checkbox whose change submits its form does, is done.
 async fn tick(
     page: &Page,
     watch: &Watch,
     target: &Target,
     checked: bool,
     deadline: Instant,
+    limit: Option<Duration>,
     acting: impl Fn(),
 ) -> Result<(), Stop> {
     let script = format!("{TICKED}\n{}", CHECKABLE.replace("WANT", &checked.to_string()));
@@ -1282,34 +1289,63 @@ async fn tick(
     let Some([x, y]) = seen.point else { return Ok(()) };
     acting();
     page.cdp()?.click(Point::new(x, y)).await?;
-    // The control CHECKABLE kept, which a new document does not have.
+    // The control CHECKABLE kept, which a new document does not have; it stays until the state
+    // is the wanted one or the control left the document. Once it did, the target is found
+    // again.
     let script = format!(
         "(() => {{
 {TICKED}
   const control = window.kitTicked;
   if (!control) return null;
-  delete window.kitTicked;
-  return control.isConnected ? ticked(control) : 'replaced';
+  const checked = control.isConnected ? ticked(control) : 'replaced';
+  if (checked === {checked} || checked === 'replaced') delete window.kitTicked;
+  return checked;
 }})()"
     );
-    let after = match evaluate(page, script).await {
-        Ok(serde_json::Value::Bool(after)) => after,
-        Ok(serde_json::Value::Null) | Err(Stop::Reloaded(None)) => return Ok(()),
-        Ok(_) => {
-            let script = format!("{TICKED}\n{}", CHECKABLE.replace("WANT", "null"));
-            match find::<Checkable>(page, None, target, &script, deadline, None).await {
-                Ok(after) => after.checked,
-                Err(Stop::Reloaded(None)) => return Ok(()),
-                Err(stop) => return Err(stop),
-            }
+    let until = Instant::now() + limit.unwrap_or(CHECK_TIMEOUT);
+    let mut replaced = false;
+    loop {
+        if watch.pending().is_some() {
+            return Ok(());
         }
-        Err(stop) => return Err(stop),
-    };
-    if after != checked {
-        let state = if after { "checked" } else { "unchecked" };
-        return Err(Stop::Failed(anyhow!("the click left it {state}")));
+        let kept = match replaced {
+            true => None,
+            false => match evaluate(page, script.clone()).await {
+                Ok(serde_json::Value::Bool(after)) => Some(after),
+                Ok(serde_json::Value::Null) | Err(Stop::Reloaded(None)) => return Ok(()),
+                Ok(_) => None,
+                Err(stop) => return Err(stop),
+            },
+        };
+        replaced = kept.is_none();
+        // The state, or what the element that replaced the control is instead.
+        let after = match kept {
+            Some(after) => Ok(after),
+            None => {
+                let script = format!("{TICKED}\n{}", CHECKABLE.replace("WANT", "null"));
+                match find::<Checkable>(page, None, target, &script, until, None).await {
+                    Ok(Checkable { error: Some(error), .. }) => Err(error),
+                    Ok(after) => Ok(after.checked),
+                    Err(Stop::Reloaded(None)) => return Ok(()),
+                    Err(stop) => return Err(stop),
+                }
+            }
+        };
+        if after == Ok(checked) {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            // Nothing reads the kept control after a failed step.
+            let _ = evaluate::<bool>(page, "delete window.kitTicked".into()).await;
+            let error = match after {
+                Ok(true) => "the click left it checked".into(),
+                Ok(false) => "the click left it unchecked".into(),
+                Err(error) => error,
+            };
+            return Err(Stop::Failed(anyhow!(error)));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(())
 }
 
 /// Reloads the page or moves in its history, and waits until the navigation starts, or for a
@@ -1365,7 +1401,7 @@ async fn find<T: DeserializeOwned>(
     // Whether the element exists, and the action's value: null while the element is hidden, or
     // while `why` says what else it waits for.
     let script = format!(
-        "(() => {{\n  const target = {json};\n{SHOWN}\n{DESCRIBE}\n{FIND}\n  if (!element) return [false, null, null];\n  \
+        "(() => {{\n  const target = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n{DISABLED}\n{FIND}\n  if (!element) return [false, null, unsearched];\n  \
          let why = null;\n{POINT}\n  const value = (() => {{\n  {action}\n}})();\n  return [true, value, why];\n}})()"
     );
     loop {
@@ -1390,7 +1426,9 @@ async fn find<T: DeserializeOwned>(
                 let why = why.unwrap_or_else(|| "stayed hidden".into());
                 anyhow!("{shown} is there but {why}")
             } else {
-                anyhow!("no element with {shown} showed up")
+                // `why` of a missing element is the note of a selector `deep` could not split.
+                let note = why.map(|note| format!(" ({note})")).unwrap_or_default();
+                anyhow!("no element with {shown} showed up{note}")
             };
             return Err(Stop::Failed(error));
         }
@@ -1427,7 +1465,9 @@ async fn expect(
             serde_json::json!({ "kind": "value", "css": css, "value": value })
         }
     };
-    let script = format!("(() => {{\n  const check = {json};\n{SHOWN}\n{DESCRIBE}\n{CHECK}\n}})()");
+    let script = format!(
+        "(() => {{\n  const check = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n  const seen = (() => {{\n{CHECK}\n}})();\n  if (!seen[0] && unsearched) seen[1] += ` (${{unsearched}})`;\n  return seen;\n}})()"
+    );
     loop {
         if watch.pending().is_some() {
             return Err(Stop::Reloaded(None));
@@ -1440,16 +1480,9 @@ async fn expect(
     }
 }
 
-/// The body of a check: `[holds, what kit saw]`. Selectors reach into open shadow roots, as
-/// Playwright's do, and visible is what `wait` waits for.
-const CHECK: &str = r#"  const all = (css, root = document) => {
-    const found = [...root.querySelectorAll(css)];
-    for (const node of root.querySelectorAll('*')) {
-      if (node.shadowRoot) found.push(...all(css, node.shadowRoot));
-    }
-    return found;
-  };
-  // innerText gives a hidden element's whole text and leaves out shadow roots, so a hidden
+/// The body of a check: `[holds, what kit saw]`. Selectors reach into open shadow roots through
+/// `deep`, as Playwright's do, and visible is what `wait` waits for.
+const CHECK: &str = r#"  // innerText gives a hidden element's whole text and leaves out shadow roots, so a hidden
   // element has none and the visible text of open shadow roots follows the element's own.
   const rendered = (node) =>
     node.getClientRects().length > 0 || getComputedStyle(node).display === 'contents';
@@ -1468,20 +1501,20 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
   const matches = (count) => (count === 1 ? '1 match' : `${count} matches`);
   switch (check.kind) {
     case 'visible': {
-      const found = all(check.css);
+      const found = deep(check.css);
       const visible = found.find(shown);
       if (visible) return [true, describe(visible)];
       if (!found.length) return [false, 'no match'];
       return [false, `${matches(found.length)}, ${found.length === 1 ? 'hidden' : 'all hidden'}`];
     }
     case 'hidden': {
-      const found = all(check.css);
+      const found = deep(check.css);
       const visible = found.find(shown);
       if (visible) return [false, `visible: ${describe(visible)}`];
       return [true, found.length ? `${matches(found.length)}, hidden` : 'no match'];
     }
     case 'text': {
-      const scope = check.in ? all(check.in)[0] : document.body;
+      const scope = check.in ? deep(check.in)[0] : document.body;
       if (!scope) return [false, `no match for ${check.in}`];
       if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
       const wanted = flat(check.text);
@@ -1498,7 +1531,7 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
     case 'url':
       return [new RegExp(check.pattern).test(location.href), location.href];
     case 'count': {
-      const count = all(check.css).length;
+      const count = deep(check.css).length;
       return [count === check.count, matches(count)];
     }
     case 'focus': {
@@ -1519,7 +1552,7 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
     }
     case 'attr':
     case 'value': {
-      const element = all(check.css)[0];
+      const element = deep(check.css)[0];
       if (!element) return [false, 'no match'];
       if (check.kind === 'value') {
         if (!('value' in element)) return [false, `${describe(element)} has no value`];
@@ -1548,21 +1581,67 @@ const DESCRIBE: &str = r#"  const flat = (text) => (text || '').replace(/\s+/g, 
   };"#;
 
 /// Finds `element` for `target`: the first match of a selector, or the innermost visible
-/// element whose text contains the string, ignoring case and runs of spaces.
+/// element whose text contains the string, ignoring case and runs of spaces. Both look into
+/// open shadow roots through `deep`.
 const FIND: &str = "  let element = null;
   if (target.css) {
-    element = document.querySelector(target.css);
+    element = deep(target.css)[0] ?? null;
   } else {
     const text = target.text.toLowerCase();
     const has = (node) =>
       (node.innerText || '').replace(/\\s+/g, ' ').toLowerCase().includes(text);
-    const all = [...document.querySelectorAll('body *')].filter((node) => shown(node) && has(node));
-    element = all.find((node) => !all.some((other) => other !== node && node.contains(other))) || null;
+    const all = deep('body *').filter((node) => shown(node) && has(node));
+    // Innermost in the composed tree, so a shadow root's element beats its host's ancestors.
+    const holds = (outer, node) => {
+      for (let at = up(node); at; at = up(at)) if (at === outer) return true;
+      return false;
+    };
+    element = all.find((node) => !all.some((other) => holds(node, other))) || null;
   }";
 
-/// The middle of a visible element, scrolled to the middle of the viewport, for a mouse click.
-/// Waits, as Playwright does, while another element covers that point or it is off the screen.
+/// `disabled(element)`, whether a click on an element meets a disabled control, as Playwright's
+/// `enabled` state: the element, or the button, checkbox or radio it sits in (a shadow root's
+/// host counts as a parent), is `:disabled`, or one of them is a native control or has a role
+/// of Playwright's `kAriaDisabledRoles` and `aria-disabled=true` is on the element or an
+/// ancestor, where a nearer `aria-disabled=false` ends the search.
+const DISABLED: &str = "  const disabled = (element) => {
+    let control = element;
+    if (!element.matches('input, textarea, select')) {
+      for (let at = element; at; at = up(at)) {
+        if (at.matches('button, [role=button], [role=checkbox], [role=radio]')) {
+          control = at;
+          break;
+        }
+      }
+    }
+    if (element.matches(':disabled') || control.matches(':disabled')) return true;
+    const roles = 'application button composite gridcell group input link menuitem scrollbar ' +
+      'separator tab checkbox columnheader combobox grid listbox menu menubar menuitemcheckbox ' +
+      'menuitemradio option radio radiogroup row rowheader searchbox select slider spinbutton ' +
+      'switch tablist textbox toolbar tree treegrid treeitem';
+    const interactive = ['button, input, select, textarea, option, optgroup, a[href]',
+      ...roles.split(' ').map((role) => `[role=${role}]`)].join(', ');
+    if (!element.matches(interactive) && !control.matches(interactive)) return false;
+    for (let at = element; at; at = up(at)) {
+      const value = at.getAttribute('aria-disabled');
+      if (value === 'true' || value === 'false') return value === 'true';
+    }
+    return false;
+  };";
+
+/// The middle of a visible and enabled element, scrolled to the middle of the viewport, for a
+/// mouse click. Waits, as Playwright does, while another element covers that point or it is off
+/// the screen, and while `disabled(element)`.
 const CLICK: &str = "if (!shown(element)) return null;
+  if (disabled(element)) {
+    why = 'stayed disabled';
+    return null;
+  }
+  return point();";
+
+/// The middle of a visible element for the mouse to move to, as `CLICK` without the wait for an
+/// enabled element.
+const HOVER: &str = "if (!shown(element)) return null;
   return point();";
 
 /// `point()`: where a click on `element` lands in the pixels of the visual viewport, which
@@ -1640,7 +1719,7 @@ const CHECKABLE: &str = "const want = WANT;
   if (!want && (control.type === 'radio' || role === 'radio' || role === 'menuitemradio')) {
     return { error: 'a radio unchecks only when another one of its group is checked' };
   }
-  if (control.matches(':disabled, [aria-disabled=\\'true\\']')) {
+  if (disabled(control)) {
     why = 'stayed disabled';
     return null;
   }

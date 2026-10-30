@@ -117,11 +117,16 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
    is missing; a missing WebKit is optional there, and a command that needs it exits 3.
 9. **The box proxy.** All traffic goes through `HTTPS_PROXY`. Chromium did not pick it up by
    itself (36 scripts set the proxy by hand), so `kit` passes `--proxy-server` from the
-   variable, and Chromium bypasses localhost on its own. The HTTP client (`reqwest`) reads the
-   proxy variables and `NO_PROXY`. Never unset the proxy variables: that is a box rule.
+   variable, and Chromium bypasses localhost on its own. WebKit gets `--proxy` and, on Linux,
+   an `--ignore-host` for each `NO_PROXY` entry and for localhost, 127.0.0.1 and ::1, which it
+   does not bypass by itself. The HTTP client (`reqwest`) reads the proxy variables and
+   `NO_PROXY`. Never unset the proxy variables: that is a box rule.
 10. **Processes.** Each one starts in its own process group, with a pidfile in `kit`'s state
     directory (`$XDG_STATE_HOME/kit` or `~/.local/state/kit`). Stop a process by its group,
-    never with `pkill -f`: it killed the agent's shell ~100 times (exit 143/144).
+    never with `pkill -f`: it killed the agent's shell ~100 times (exit 143/144). WebKit is the
+    exception to the pidfile: it lives only as long as the call that started it, which closes
+    it and then kills its group. A kit killed with SIGKILL closes the inspector pipe, and the
+    pipe's end makes WebKit's whole group exit.
 11. **Ports.** A free port is taken under a file lock, because the standard ports (4321, 4329,
     4173, 3100) collide between worktrees. The model is `free_port()`, `reserve_ports()` and
     the flock slots in `~/dev/acme-dashboard/scripts/verify.py`.

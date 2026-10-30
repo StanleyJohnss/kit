@@ -224,8 +224,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if !styles.is_empty() && args.select.is_empty() {
         return Err(usage("--style needs --select"));
     }
-    // It may exit 2, so before --out is made and the server starts.
+    // A served page is on localhost, as the stand-in is, before the server starts.
+    let path = args.target.as_deref().unwrap_or("/");
+    let target = match &args.serve {
+        Some(name) => {
+            dev::served_project(ctx, name)?;
+            dev::stand_in(path)?
+        }
+        None => page::target_url(args.target.as_deref().unwrap_or_default())?,
+    };
+    // They may exit 2, so before --out is made and the server starts.
     let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    page::check_cookies(&setup, [target.as_str()])?;
     let crops = match (&args.out, args.crops) {
         (Some(out), _) => {
             let out = img::shown(out)?;
@@ -241,13 +251,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let chromium = tools::chromium().map_err(missing)?;
     // Kept to the end of the run, when a server kit started stops.
-    let path = args.target.as_deref().unwrap_or("/");
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
     let load = Load {
-        url: match &server {
-            Some(server) => server.url.clone(),
-            None => page::target_url(args.target.as_deref().unwrap_or_default())?,
-        },
+        url: server.as_ref().map_or(target, |server| server.url.clone()),
         wait_for: args.wait_for.clone(),
         settle: args.settle.map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),

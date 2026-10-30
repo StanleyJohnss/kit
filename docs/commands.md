@@ -8,7 +8,7 @@ come from the transcript study described there.
 
 - `--project DIR` finds the project from DIR instead of the current directory (`kit sessions`
   also takes a project's name, and reads only that project's transcripts); `--json` prints the
-  results as JSON. Both go before or after the command.
+  results as JSON. Both go before or after the command, and for `kit run` before its program.
 - The project root is `git rev-parse --show-toplevel`, so a linked worktree is a project of its
   own; outside git it is the nearest directory with a `kit.toml`. The project name is `name`
   from `kit.toml`, else the directory of the main worktree.
@@ -25,8 +25,12 @@ come from the transcript study described there.
     - `storage`, more `localStorage` items, set after consent at the start of every document,
       so a page that changes them gets kit's values back on its next load;
     - `cookies`, session cookies with the path `/` for the origin of each http or https page
-      kit opens, set before it loads, and Secure on https and loopback origins, so
-      `__Secure-` and `__Host-` names work there;
+      kit opens, set before it loads, and Secure on https and loopback origins. Names that
+      start with `__Secure-`, `__Host-` or `__Http-`, in any case, work only there: on another
+      plain-http origin `kit shot`, `kit probe` and `kit site check` exit 2 before the browser
+      starts (`__Host-sid needs https or a loopback host, not http://example.test`). Names
+      that start with `__Http-` or `__Host-Http-` are HttpOnly, so the page's scripts don't
+      see them;
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
       `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
       `kit render` has no such flag and follows the key, so a template's
@@ -46,8 +50,10 @@ come from the transcript study described there.
       overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
-    a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
-    name or value, or `=` in its name. So does a `clock` that is not such a date or time from
+    a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
+    too) in its name or value, a space at their ends, `=` in its name, more than 4096 bytes of
+    name and value, or an empty name with a value that is empty, holds `=` or starts with one
+    of the prefixes above. So does a `clock` that is not such a date or time from
     1970-01-02 on. A `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
     `/var/db/timezone/zoneinfo`) exits 2 only in the commands that use it, and so does a zone
     Chromium itself refuses, once the first page opens; `kit site check` stops there too:
@@ -101,6 +107,14 @@ come from the transcript study described there.
   then SIGKILL after 5 s), removes the profile, the log, `use.lock` and its pidfile, and exits;
   the empty `launch.lock` stays, since a command may already hold it open. The next command
   starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
+  A command that starts a Chromium also removes the other `<state>/browser/<hash>/`
+  directories unused for 7 days: no keeper runs for them, nobody holds their `launch.lock`
+  or `use.lock`, and neither the directory nor anything directly in it changed in that time.
+  Under its `launch.lock` it renames each to `<hash>.removing-<pid>-<nanos>`, lets go of the
+  lock and removes that; a command that opened that lock meanwhile sees the file gone once
+  it gets the lock and makes the directory again. A leftover `.removing-` directory whose
+  process is gone, or older than 7 days, goes at the next sweep. The sweep runs on a thread
+  beside the start and never fails or delays the command.
 - Commands that use the browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
   Chromium at once; `kit film render --jobs N` takes one per tab. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
@@ -273,8 +287,9 @@ Flags, with what agents used in ~480 scratch scripts:
   animations stop before kit scrolls to the match and measures it. The text caret is always
   hidden, also on pages whose CSP refuses inline styles: kit adds a constructed stylesheet,
   which a CSP does not govern.
-- `--wait-for CSS` waits until an element is visible: a box that is not empty and no
-  `visibility: hidden`.
+- `--wait-for CSS` waits until a match, in the document or an open shadow root as the selectors
+  of steps find it, is visible: a box that is not empty and no `visibility: hidden`, or for an
+  element with `display: contents`, a visible child element or text.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
   and 1500 ms most often).
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
@@ -424,6 +439,12 @@ wait = ".message.sent"
 shot = "sent"
 ```
 
+The selectors of actions, `wait` and checks match in the document and in every open shadow
+root, as Playwright's do, the document's matches first: a space, the descendant combinator,
+and `>` cross from an element at the top of a shadow root to its host, so `x-form button`
+finds a button in the shadow root of `x-form`, while `+` and `~` stay inside one tree.
+`click-text` finds text in open shadow roots too.
+
 The actions:
 
 - `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
@@ -438,11 +459,17 @@ The actions:
   function, and its exception fails the step. A value other than `undefined` prints on a line
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.
-- `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view
-  and neither covered by another element nor off the screen, as Playwright's click waits; a
-  link that wraps onto two lines gets the middle of its first line.
+- `click = "CSS"` clicks the middle of the first match once it is visible, enabled, scrolled
+  into view and neither covered by another element nor off the screen, as Playwright's click
+  waits; a link that wraps onto two lines gets the middle of its first line. Enabled means
+  that neither the element nor the button, checkbox or radio it sits in (across shadow roots)
+  is `:disabled`, and when one of them is a native control or has a role that Playwright lets
+  `aria-disabled` disable (button, link, checkbox, menuitem, option, tab, textbox, row, group
+  and the rest of its list), that neither the element nor an ancestor has
+  `aria-disabled="true"` (a nearer `aria-disabled="false"` ends the search).
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
-  ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way.
+  ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way, and
+  does not wait for an enabled element.
 - `fill = "CSS"` with `text = "..."` focuses the field, selects what it holds and types the
   text over it, so the page gets its input events; an empty text clears the field.
 - `press = "Enter"` presses a key (Enter, Tab, Escape, ArrowDown, a letter…) or a combo of
@@ -454,8 +481,10 @@ The actions:
   the text, with input and change events, once the select is enabled and holds the option
   enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an
   element with its role and `aria-checked`, or the label of such an input) only when its state
-  differs and once it is enabled, and fail when the click did not change it; a click that
-  navigates, as on a checkbox whose change submits its form, is done.
+  differs and once it is enabled as `click` means it, and fail when the click did not change
+  it within the step's `timeout = MS` from the click, 5 seconds by default, so a page that
+  sets `aria-checked` after a request passes; a click that navigates, as on a checkbox whose
+  change submits its form, is done.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
@@ -541,8 +570,10 @@ expect-visible = "#invite-form"
 
 A check waits up to 5 seconds (or its `timeout = MS`) until it holds, then prints one line,
 `OK` or `FAIL`, with the view, the step and what kit saw. A failing check does not stop its
-stage. Selectors of checks reach into open shadow roots, as Playwright's do, and visible means
-what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibility: hidden`.
+stage. Selectors of checks reach into open shadow roots as those of actions do, and visible
+means what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibility:
+hidden`, or for an element with `display: contents`, which has no box, a visible child element
+or text, as Playwright decides.
 
 - `expect-visible = "CSS"`: a match is visible. FAIL says `no match` or `2 matches, all
   hidden`.
@@ -835,7 +866,7 @@ box and the picture.
 
 ## kit gallery — options to choose from
 
-`kit gallery FILE|DIR... [--title TEXT] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
+`kit gallery FILE|DIR... [--title TEXT] [--meta FILE] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
 HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
 prints `PATH N options SIZE`. Show it to the owner with `show PATH`. ~40 times in nine projects
 the owner asked for "10 variations… make a site with these variations, I'll look and pick". The
@@ -846,6 +877,32 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   gallery pages. An option is named by its file stem. Where stems repeat, each option is named
   by its path from the folder that holds them all (`kit gallery logos/*/mark.svg` gives
   `L01-thrown-bolt/mark`), with extensions when only those tell them apart.
+- `meta.json` in the folder of the first option, or `--meta FILE`, describes the options. It
+  holds an optional `title` and optional `options` keyed by files relative to it, each with any
+  of `name` (for the card, and in the copied choice with the file:
+  `Вариант B · Round seal (seal.svg)`), `notes` (text under the name, line breaks kept), `rank`
+  (ranked options come first, ascending, then the rest in their order, before the letters are
+  given), `swatches` (`#hex` colours shown as chips with their hex) and `wordmark` (`text`
+  beside the mark, in the font file `font` relative to meta.json, a woff2, woff, ttf or otf
+  that the page embeds). A key names a file by its exact path, case included on Linux; a
+  symlink names its target, and an option given twice gets its meta on both cards. A file left
+  off the page is passed over, so a few of a folder's options can be shown with its meta.json.
+  A found meta.json that is JSON with neither `title` nor `options` is another tool's and is
+  passed over with a warning. A meta.json that cannot be read or is not JSON, an unknown key, a
+  key that names no file, a bad colour, or a font that cannot be read or whose bytes are not of
+  its kind exits 2 naming the key. `--title` wins over meta.json's title; the title used must
+  not be empty.
+
+  ```json
+  {
+    "title": "AppDock marks",
+    "options": {
+      "seal.svg": {"name": "Round seal", "notes": "Works at 16 px.", "rank": 1,
+                   "swatches": ["#1f5fd1", "#14161a"],
+                   "wordmark": {"text": "AppDock", "font": "fonts/Inter-Bold.woff2"}}
+    }
+  }
+  ```
 - An image up to 128 px is an icon: large, and at 16, 24, 32 and 48 px, on light and on dark.
   An SVG draws `currentColor`, and the fill of a mark that sets none, in each background's ink.
   A larger SVG shows on light and on dark, a larger raster image as it is, and an HTML fragment
@@ -858,9 +915,9 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   and images in itself.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
-  choice when it reloads, for the same set of options, and follows the system's light or dark
+  choice when it reloads, for the same set of options and meta.json, and follows the system's light or dark
   theme, with a button to switch.
-- `--title` names the page, the folder of the first option by default. The page goes to
+- `--title` names the page, by default meta.json's title or the folder of the first option. The page goes to
   `gallery/TITLE.html` in kit's output directory, or to `--out`: an `.html` file, or a
   directory for `TITLE.html` (any other name, or one that ends in `/`). A page that would
   replace an option, also through a link, exits 2.
@@ -1299,8 +1356,11 @@ endpoints are in `~/.codex/docs/gitea.md`. tea keeps the token, and kit never re
 it. Without tea kit exits 3, outside git or without an origin 2. tea exits 0 on HTTP errors,
 so kit reads the status line of `tea api -i` and fails with the status and Gitea's message;
 when tea itself fails, kit prints what tea wrote. A tea call that has not finished after 60
-seconds (a proxy stall) is killed and fails the command. tea stays in kit's process group, so
-a Ctrl-C ends it with kit.
+seconds (a proxy stall) is killed. A GET is then tried once more, with a note on stderr, since a
+plain rerun used to work. A second stall fails the command (`no answer in 60s, twice`), and so
+does a stall of a write, which is never repeated because it may have gone through. A command's
+`--timeout`, such as `kit pr merge`'s, bounds its own waits, not each Gitea call. tea stays in
+kit's process group, so a Ctrl-C ends it with kit.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
 is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
 `kit test` recorded (see `kit test`).
@@ -1618,8 +1678,8 @@ General cleanup stays with `box-hygiene`.
 
 **`kit issue`** lists, shows, edits, opens and files issues; agents wrote `issue_edit.py` 53
 times. Each write prints one line: the number, what it did, the URL and, for `edit`, what
-changed or, for `close --comment`, the comment's URL. With `--json` it prints the same as an
-object whose `detail` holds that last field. A pull request number exits 2: Gitea serves pull
+changed, for `close --comment`, the comment's URL or, for `file`, the missing label's warning.
+With `--json` it prints the same as an object whose `detail` holds that last field. A pull request number exits 2: Gitea serves pull
 requests on the issue endpoints too, and kit would otherwise close or rewrite the PR.
 
 ```
@@ -1657,7 +1717,7 @@ $ kit issue ls --state all
   tells).
 - `new --title T --body-file F` opens an issue.
 
-**`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new]`**
+**`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--timeout 100]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
 issue in 26.
 
@@ -1671,12 +1731,12 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
 
 - `--repo toolkit` takes the owner of origin's slug, so it means `owner/toolkit`, and needs
   an origin; `--repo OWNER/REPO` works outside a project too. Without `--repo` the repository
-  is origin's.
-- Without `--to` or `--new` kit first looks for similar open issues. Gitea matches a query of
-  several words only as a phrase, so kit searches the open issues once for each of the
-  title's six longest words (lowercase, three letters or more, common words such as "the" and
-  "with" left out) and scores each issue found by its title: the shared words over the words
-  of the shorter title. An issue is similar when it shares at least half of them, and at least
+  is origin's. A part made only of dots (`..`) exits 2.
+- Without `--to` or `--new` kit first looks for similar open issues. It lists every open issue
+  (the listing reads Gitea's database, so it sees an issue filed a moment ago, which a search
+  through the indexer may not) and scores each by its title: the shared words (lowercase,
+  three letters or more, common words such as "the" and "with" left out) over the words of
+  the shorter title. An issue is similar when it shares at least half of them, and at least
   two unless the shorter title has one word. With similar issues kit writes nothing, prints
   them (number, creation date, title; with `--json` an array with the URL and the score), most
   similar first, and exits 1; the agent repeats with `--to N` or `--new`. A title with no such
@@ -1685,11 +1745,25 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   `--label L` puts the repository's label of that name (any case) on it by id; when the
   repository has no such label the issue goes in without one and the line ends with a
   warning, which `--json` gives as `detail`.
-- `--to N` adds the text as a comment on N instead and prints `#N commented URL`; it does not
-  take `--label`.
+- The title's white space, newlines included, is collapsed to single spaces for the new issue,
+  the search and the comment of `--to` alike.
+- A run that may open an issue holds the repository's `issue-file-owner--repo` slot (the slug
+  in lower case, `/` as `--`, any other byte outside `a-z`, `0-9`, `.`, `_` and `-` as `%XX`)
+  in the user's state directory (`<state>/slots`) from the listing to the create, waiting up
+  to `--timeout` seconds (100 by default) while another run holds it, so two runs of one user
+  for the same bug cannot both find none similar and both open one. Runs of other users or on
+  other machines are not serialized. When the slot stays busy, kit lists and files nothing and
+  exits 1 with `another kit issue file for OWNER/REPO is still running`. Rerun the same
+  command: with `--new` it would skip the check and could file the other run's bug a second
+  time.
+- `--to N` adds the text as a comment on N instead, under the title in bold (Markdown marks
+  escaped) and a blank line, and prints `#N commented URL`; it takes neither `--label` nor
+  `--timeout`.
 - The issue or comment ends with a footer that says where the bug was found: `Filed with kit
   issue file from OWNER/REPO at SHA.`, with the current project's slug (its name without an
-  origin) and the full SHA of its HEAD, or `outside any project`.
+  origin) and the full SHA of its HEAD; `Filed with kit issue file from NAME.` in a project
+  that is not a git repository or has no commits; or `Filed with kit issue file outside any
+  project.`
 
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
@@ -1725,9 +1799,9 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   `--port {port} --hostname 127.0.0.1` (Next listens on every interface by default), `vite`
   gets `--port {port} --strictPort`. It runs through pnpm, yarn or bun when their lock file is
   there, else `npm run dev --`. A folder with `index.html` gets
-  `python3 -m http.server {port} --bind 127.0.0.1`. A missing package manager or python3 exits
-  with 3. kit guesses only when it has to start the server, so a running one is found even
-  when the guess would fail now.
+  `'<path of kit>' dev serve . --port {port}`, with the path of the running kit. A missing
+  package manager exits with 3. kit guesses only when it has to start the server, so a
+  running one is found even when the guess would fail now.
 - The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` that the
   server inherits and holds as long as it runs, so two worktrees starting at once never pick
   the same one, even when the start that picked it is cut off. Each start removes the port
@@ -1763,6 +1837,33 @@ the flock that starts take, and leaves the pidfile of a server a start is busy w
 signals a process. `--json` prints the results of all three commands as structured data; for
 `start` it adds `started` (whether this call started the server) and `ready_after` (the
 seconds it took to answer, null when it was already running).
+
+**`kit dev serve DIR --port P`** serves the folder DIR the way static hosting does, in the
+foreground until a signal. It is meant for `[dev] command` (`kit dev serve dist --port {port}`)
+and the guess above, so start it through `kit dev start`, which picks the port, logs and stops
+it. Projects kept their own servers for this (appdock's `serve.mjs`, folio's `serve-out.mjs`,
+Sundial's `serve.py`, written because `http.server`'s listen backlog of 5 dropped connections).
+
+- It listens on 127.0.0.1:P and on [::1]:P where the machine has IPv6, with a backlog of 128,
+  and prints `serving DIR at http://localhost:P/` once, then one line per request
+  (`GET /a/ 200 3 KB`), which `kit dev start` sends to the log. It does not read kit.toml.
+- HTTP/1.1 GET and HEAD with keep-alive, each connection on a thread of its own; any other
+  method gets 405. A connection silent for 5 seconds is closed. A request head over 16 KiB
+  gets 431 and a malformed one 400. After an error or a request with a body, the server
+  answers, stops sending and reads what the client still sends for up to a second before it
+  closes, so the client gets the answer.
+- Paths are percent-decoded; a NUL or a `..` segment gets 400. A path that resolves, through
+  symlinks too, outside DIR gets 404. A directory without the trailing slash gets a 301 to
+  `path/` with the query kept, and `path/` serves `path/index.html`. An unknown path gets
+  `DIR/404.html` with status 404, or a plain `Not found`.
+- Every answer has `Cache-Control: no-store` and a Content-Length. Content-Type comes from the
+  extension (HTML, CSS, JS, JSON, CSV, source maps, SVG, PNG, JPEG, WebP, AVIF, GIF, icons,
+  fonts, MP4, WebM, MOV, MP3, M4A, Ogg, WAV, WebAssembly, PDF; `application/octet-stream`
+  otherwise). A single `Range: bytes=A-B` gets 206 with that part, so videos seek; a range
+  that starts past the end gets 416, and several ranges, another unit or bad syntax get the
+  whole file.
+- A DIR that is not a folder exits with 2, a port that cannot be bound on 127.0.0.1 or on
+  [::1] with 1.
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
 and 296 times with an `until grep` loop over a log. In two weeks of October 2026 they wrote 947
@@ -1821,11 +1922,15 @@ so does a `--timeout` too large for the clock.
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--clock ISO]
-[--timezone TZ] [--timeout 30]` opens every page of a site at each width and checks it the way
-`~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
-1440, 390 and 360; a width outside 1 to 10000 and an empty `widths` exit 2. A phone-only site,
-such as box's Mini App, takes its own width:
+`kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--width W,...]
+[--reduced-motion] [--clock ISO] [--timezone TZ] [--timeout 30]` opens every page of a site at
+each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts`
+do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
+each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
+does `--width` without TARGET or `--serve`. A width under 600 emulates a phone: isMobile and
+touch at device pixel ratio 2. A page without `<meta name="viewport">` then lays out 980 pixels
+wide, as on a phone, and gets the problem `viewport: no <meta name="viewport">, …`. A phone-only
+site, such as box's Mini App, takes its own width:
 
 ```toml
 [site]
@@ -1833,9 +1938,17 @@ widths = [393]
 dashes = false
 ```
 
-TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
-site over HTTP as well, or alone without TARGET. The pages are, in order:
+TARGET is a site such as `localhost:4321` or `https://example.com`. `--serve[=NAME]` checks the
+project's dev server NAME of `[dev.servers]` (`web`, the `[dev]` command, by default) in its
+place, as in `kit shot`: the one this worktree runs, or one kit starts and stops after the
+results have printed. `--live` checks a production site over HTTP as well, or alone. The pages
+are, in order:
 
+- `--page PATH`, repeated for more pages, on TARGET, the dev server and `--live` alike, each
+  page once: a path such as `/account/?state=trial`, a relative one such as `pricing` or `?x=1`
+  that resolves against the site's URL, or a URL on the origin of TARGET or `--live`, whose
+  path goes onto each site checked. A URL on another host, and with `--serve` a path without a
+  leading slash, exit 2 before a server starts or a page loads;
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
   with their production host replaced by TARGET's; a gzipped sitemap is read unpacked, and a
@@ -1873,14 +1986,19 @@ kit: problems on 4 of 22 pages
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
   renamed;
-- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at the first width, one line
-  per rule: the first element, how many more there are, and what is wrong with the first.
+- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at each width, one line per
+  rule: the first element, how many more there are, and what is wrong with the first, as the
+  first width that found the rule saw them. A rule every width that ran axe found prints as it
+  is; one only some found names them after the rule, as `axe target-size (390,360): …`.
   axe-core 4.13.0 is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
   sandboxed frames, where axe cannot run and would hold the audit up. A page that is not HTML,
   such as a feed, is not audited;
-- `axe failed`: the audit itself failed, such as when the page's own axe-core is running; the
-  width's other checks stand;
+- `viewport`: an HTML page without `<meta name="viewport">`, checked once at the first width
+  under 600 where it answered 2xx or with a status the browser does not know;
+- `axe failed`: the audit itself failed, such as when the page's own axe-core is running, one
+  line per message with the widths it failed at, as `axe failed (390): …`; the width's other
+  checks stand;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
   `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
@@ -1925,8 +2043,8 @@ kit: problems on 3 of 5 pages
   that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
   sitemaps are checked in its report. Without a `Sitemap:` line, a usual path that does not
   load at all is reported with its error;
-- every page, from `[page] pages`, else the sitemap, else URL alone, must answer 200 without a
-  redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
+- every page, from `--page`, else `[page] pages`, else the sitemap, else URL alone, must
+  answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
   may say `noindex` or `none`; with `indexable = false` one of them must. Its
   `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
   once.
@@ -1944,6 +2062,64 @@ image CDN or a redirect's target off the site, get no warning:
 
 When `/robots.txt` does not load at all, the live check stops there. Pages are fetched 8 at a
 time and print in sitemap order: the 344 pages of astro.build take about 15 seconds.
+
+## kit run — builds and tests with their whole output
+
+**`run [--out F] [--timeout 540] [--lines 80] -- PROGRAM [ARGS...]`** runs a program, such as
+a build, a linter or a test suite, saves its whole output and prints its first and last lines.
+It replaces `cargo build 2>&1 | tail -40`, whose cut drops the errors in the middle and sends
+the agent to run the build again.
+
+- PROGRAM runs directly, without a shell, with kit's environment unchanged and stdin from
+  `/dev/null`. A name without `/` is looked up on PATH, a path is taken from the directory the
+  program runs in, and kit starts the file it found, with PROGRAM as given for its name. The
+  directory is the current one, or DIR with `--project DIR`, for sessions that refuse `cd`,
+  the same DIR kit finds the project and its `kit.toml` from; a DIR that is gone by the start
+  exits 2.
+  Pipes, `&&` and redirections need `-- sh -c '...'`. Everything after `--` goes to the
+  program, its options too.
+- stdout and stderr go, in the order the program wrote them, to one file: `--out F`, which
+  replaces an existing file, else `run/PROGRAM-YYYYMMDD-HHMMSS[-N].log` in kit's output
+  directory, named the way `ssh run` names its logs (`./target/debug/kit` gives `kit-…`). An
+  `--out` that is a directory or a symbolic link, or that is the program's file or a file an
+  argument names (`-- sh build.sh`), exits 2 before kit creates or empties it. kit prints all
+  the lines when there are at most `--lines`, else the first half and the last half around a
+  line naming the file, each line cut to 200 characters, then a summary line:
+
+```
+$ kit run --lines 10 -- cargo clippy --all-targets -- -D warnings
+   Compiling unicode-ident v1.0.27
+    Checking cfg-if v1.0.5
+    Checking memchr v2.8.3
+    Checking once_cell v1.21.4
+    Checking stable_deref_trait v1.2.1
+[202 lines cut, all of them in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-20261030-164412.log]
+    Checking tower-http v0.6.11
+    Checking reqwest v0.13.5
+    Checking chromiumoxide v0.9.1
+    Checking kit v0.1.0 (/Users/me/dev/toolkit)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 55.70s
+cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-20261030-164412.log
+```
+
+- The program runs in a process group of its own, with a pidfile in kit's state directory.
+  After `--timeout` seconds, or on Ctrl-C, SIGTERM or SIGHUP, kit sends the group SIGINT, as
+  a Ctrl-C would send, SIGTERM at 3 s and SIGKILL to what is left at 5 s. When the program
+  exits by itself, background processes it left keep running, such as the sccache server a
+  `cargo build` starts. The `--timeout` clock starts with the program. A timeout prints `cargo stopped after 540s`
+  in the summary and exits 1; a signal exits 128 + the signal. The default of 540 seconds
+  fits builds and test suites and stays within the 10 minutes Claude Code gives a foreground
+  command. On Linux the program itself dies with kit, but only the program: a kit killed with
+  SIGKILL leaves what it started running, also on Linux, and so does a setuid program, which
+  drops that link. The next `kit run` stops such a group. One it cannot stop, such as a sudo
+  child's, and a pidfile it cannot read, it reports once and forgets, and runs the program
+  anyway.
+- The exit code is 0 when the program exits 0, else 1 with `kit: cargo exited with 101` (or
+  `killed by signal 9`) on stderr. A program that is not found, or whose `#!` line names an
+  interpreter that is missing, exits 3; one that cannot start for another reason, such as a
+  file without execute permission, exits 1. `--json` prints `program`, `args`, `cwd`, `exit`,
+  `signal` (the one that killed the program), `timed_out`, `seconds`, `output`, `lines`,
+  `bytes` and the `shown` lines.
 
 ## kit test — test selection
 
@@ -2362,7 +2538,8 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   `python3 -` for a `python` or `python3` shebang (`#!/usr/bin/env python3`) or a `.py` file
   without a shebang. The shebang decides over the extension: a `bash` or `sh` shebang runs with
   bash, also in a `.py` file, and so does a script with neither. Any other shebang, `python2`
-  and `node` among them, and a script that cannot be read, exit 2.
+  and `node` among them, and a script that cannot be read, exit 2. A shell script, also
+  one with a `#!/bin/sh` shebang, needs bash on the host, which Alpine lacks unless installed.
   The shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs
   `bash -O extglob -e -s`, `#!/usr/bin/env -S bash -euo pipefail` runs
   `bash -O extglob -euo pipefail -s`, `#!/usr/bin/python3 -u` runs `python3 -u -`; an option
@@ -2440,14 +2617,17 @@ quoting of its own:
   path, or one starting with `~/`, is in the ssh user's home directory.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
-  `2026-02-30` or `24:00`, a date before 1970, and either with `--file`, exit 2. `-i` matches `--grep` regardless
+  `2026-02-30` or `24:00`, a date before 1970-01-02 (on a host east of UTC an earlier date can
+  fall before the epoch), and either with `--file`, exit 2. `-i` matches `--grep` regardless
   of case. A filter that matches nothing exits 0; a missing container or file fails with the
-  host's message and its exit code (grep's 2 for a missing file with `--grep`).
+  host's message and its exit code (grep's 2 for a missing file with `--grep`). With `--grep`
+  the exit code is grep's error, else that of a failing `docker logs`, else that of `tail`.
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
 `--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
 before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
-`bash -s` reading kit's own command, which only reads, so auto mode can take `ssh read` for a
+`sh -s` reading kit's own command in POSIX sh, so a host without bash, such as Alpine's
+BusyBox, runs it too. The command only reads, so auto mode can take `ssh read` for a
 read; what it reads stays in kit's log on box, so logs that hold user data on the owner's
 servers still need the owner's go-ahead.
 
