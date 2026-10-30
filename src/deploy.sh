@@ -89,13 +89,13 @@ remove() {
 
 # Removes the lock when $1 holds it, or whoever holds it without $1. Else it answers `run
 # not-ours` and returns 2, but for a lock without an owner yet, which a lock call stopped
-# between its two steps may have left: that one stays, and it returns 1.
+# between its two steps may have left: that one stays, and it returns 3.
 unlock() {
     if [ $# -gt 0 ]; then
         holder=$(cat "$base/deploy.lock/owner" 2>/dev/null) || holder=
         if [ -d "$base/deploy.lock" ] && [ -z "$holder" ]; then
             say "kit: $base/deploy.lock has no owner yet; left as it is" >&2
-            return 1
+            return 3
         elif [ "$holder" != "$1" ]; then
             echo "run not-ours"
             say "kit: $base/deploy.lock is no longer this deploy's; left as it is" >&2
@@ -256,7 +256,7 @@ transact() {
     unlock "$owner" >/dev/null
     case $? in
     0) ;;
-    2) note "unlock-not-ours" ;;
+    2 | 3) note "unlock-not-ours" ;;
     *) note "unlock-failed" ;;
     esac
     note "done $outcome $(live)"

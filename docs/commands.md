@@ -2238,7 +2238,8 @@ removed old release 20261027T110312Z-0c9a7e1
      leaves `current` alone and removes the release;
    - in every case lets the lock go and writes the final line, `done`, with the outcome and the
      release live at the end. A lock that is no longer this deploy's, another deploy's after
-     someone ran `deploy unlock`, stays, and kit says so without naming `deploy unlock`.
+     someone ran `deploy unlock`, or one without an owner yet that another deploy is taking,
+     stays, and kit says so without naming `deploy unlock`.
 5. kit follows the state with short calls, each waiting on the host up to 10 seconds for a new
    line, and prints the switch, quoting the last line the host recorded for a failed `after`.
    A stale heartbeat does not end the following: kit asks until the final line or its
