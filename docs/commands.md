@@ -244,9 +244,13 @@ server fails to start there, kit stops what it left running first; when that sto
 stay with it and kit says so. This worktree's files and checkout stay as they were. A run
 killed with SIGKILL leaves its worktree, `worktrees/HASH-PID` in kit's state directory, and the
 server there. Each run holds a lock on `worktrees/HASH-PID.lock` while its worktree lives, and
-the next `--compare` run, before it adds its own, sweeps each folder whose pid does not run and
-whose lock it takes at once (so a run in another PID namespace keeps its own): it stops the
-servers that run there, removes their logs and locks, and removes the worktree from the
+the next `--compare` run, before it adds its own, sweeps each folder whose pid does not run, or
+runs a process started after the run's files were written, and whose lock it takes at once (so
+a run in another PID namespace keeps its own): it stops the bootstrap group the run recorded in
+`worktrees/HASH-PID.group`, in case its leader is gone too, as kit ends it (SIGINT, SIGTERM at
+3 s, SIGKILL at 5 s; a group kit may not signal, as with a sudo child, is left with a warning,
+and one still there 2 s after SIGKILL keeps its record and its worktree for a later sweep),
+stops the servers that run there, removes their logs and locks, and removes the worktree from the
 repository its `.git` file names, or the folder when git cannot; a folder without a `.git` file
 goes, with this repository's entry for it. `--compare` without `--pages` and `--serve`, with
 `--sheet`, `--look` or `--slice`, whose images would be compared as pages, outside git, with a
