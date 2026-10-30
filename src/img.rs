@@ -37,7 +37,7 @@ pub enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Cut a box out of an image.
+    /// Cut a box out of images, and with --sheet lay the crops out under their names.
     Crop(CropArgs),
     /// Scale images: nearest-neighbour to enlarge icons up to 64 px, smooth otherwise.
     Zoom(ZoomArgs),
@@ -53,7 +53,8 @@ pub enum Command {
 
 #[derive(clap::Args)]
 pub struct CropArgs {
-    file: PathBuf,
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
     /// The box in pixels.
     #[arg(long = "box", value_name = "X,Y,W,H", value_parser = four::<u32>)]
     #[arg(required_unless_present = "frac", conflicts_with = "frac")]
@@ -61,6 +62,9 @@ pub struct CropArgs {
     /// The box in fractions of the image, from 0 to 1.
     #[arg(long, value_name = "X,Y,W,H", value_parser = four::<f64>)]
     frac: Option<[f64; 4]>,
+    /// Also lay the crops out on crop-sheet.png, each under its file's name.
+    #[arg(long)]
+    sheet: bool,
     /// The output file or directory [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -302,9 +306,110 @@ fn info(ctx: &Ctx, files: &[PathBuf]) -> Result<()> {
     print_files(ctx.json, &results)
 }
 
+/// The widest a crop is laid out on `crop --sheet`, as on the sheet of `diff DIR_A DIR_B`.
+const CROP_SHEET_WIDTH: u32 = 720;
+
 fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
-    let jobs = plan(ctx, std::slice::from_ref(&args.file), args.out.as_deref(), "-crop", None)?;
-    let (width, height, format) = (jobs[0].input.width, jobs[0].input.height, jobs[0].format);
+    let out = args.out.as_deref();
+    let (mut jobs, exact) = name_results(ctx, &args.files, out, "-crop", None, None)?;
+    let names = distinct_names(&args.files)?;
+    if jobs.len() > 1 {
+        for (job, name) in jobs.iter_mut().zip(&names) {
+            let file = format!("{}-crop.{}", name.replace('/', "-"), job.format.extension());
+            job.path = parent(&job.path).join(file);
+        }
+    }
+    check_paths(&jobs, &[], exact)?;
+    // Every box and the sheet are checked and sized before anything is written.
+    let boxes = jobs.iter().map(|job| crop_box(&args, job, jobs.len() > 1));
+    let boxes = boxes.collect::<Result<Vec<_>>>()?;
+    let sheet = parent(&jobs[0].path).join("crop-sheet.png");
+    let key = |path: &Path| {
+        let name = path.to_string_lossy();
+        if cfg!(target_os = "macos") { name.to_lowercase() } else { name.into_owned() }
+    };
+    let replaced = |path: &&PathBuf| key(path) == key(&sheet) || same_file(path, &sheet);
+    let paths = jobs.iter().flat_map(|job| [&job.input.path, &job.path]);
+    if let Some(path) = paths.filter(|_| args.sheet).find(replaced) {
+        let path = path.display();
+        return Err(usage(format!("{path}: the sheet would replace it; pass another --out")));
+    }
+    let layout = args.sheet.then(|| crop_layout(&boxes, &sheet)).flatten();
+    let mut next = boxes.iter();
+    let (mut files, mut failure) = write_all(&jobs, None, |_, image| {
+        let &[x, y, w, h] = next.next().expect("write_all makes each job once, in order");
+        Some(image.crop_imm(x, y, w, h))
+    });
+    if let Some((sizes, layout)) = layout.filter(|_| failure.is_none()) {
+        let inputs = files.iter().map(|file| Input::open(&file.path)).collect::<Result<_>>();
+        let drawn = inputs.and_then(|inputs| {
+            sheet::draw(inputs, &names, &sizes, None, &layout, false, &sheet, Format::Png)
+        });
+        match drawn {
+            Ok(file) => files.push(file),
+            Err(error) => failure = Some(error),
+        }
+    }
+    finish(ctx, (files, failure))
+}
+
+/// The sizes of the crops of `boxes` on the sheet at `path` and its layout: crops wider than
+/// `CROP_SHEET_WIDTH` scaled down to it, and all narrower until the sheet fits the pixel limit,
+/// as on the sheet of `diff DIR_A DIR_B`. `None`, with a warning, when it fits at no width.
+fn crop_layout(boxes: &[[u32; 4]], path: &Path) -> Option<(Vec<(u32, u32)>, sheet::Layout)> {
+    let mut widest = CROP_SHEET_WIDTH;
+    loop {
+        let size = |&[_, _, w, h]: &[u32; 4]| match w > widest {
+            true => (widest, scale_side(f64::from(h), f64::from(widest) / f64::from(w))),
+            false => (w, h),
+        };
+        let sizes: Vec<_> = boxes.iter().map(size).collect();
+        let layout = sheet::Layout::new(&sizes, 4);
+        if !too_many_pixels(layout.width, layout.height) || widest <= 16 {
+            if let Err(error) = check_size(layout.width, layout.height, Format::Png) {
+                eprintln!("kit: {} is not written: {error}", path.display());
+                return None;
+            }
+            return Some((sizes, layout));
+        }
+        widest = widest * 3 / 4;
+    }
+}
+
+/// Names that tell `files` apart: the file name without its extension, or, when another file
+/// has the same, with as many of its folders as it takes, as `before/home`.
+fn distinct_names(files: &[PathBuf]) -> Result<Vec<String>> {
+    let mut parts = Vec::new();
+    for file in files {
+        let path = shown(file)?;
+        let folders = path.parent().into_iter().flat_map(Path::components);
+        let mut own: Vec<String> = folders
+            .filter_map(|part| match part {
+                Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        own.push(stem(&path));
+        parts.push(own);
+    }
+    let tail = |own: &[String], count: usize| {
+        let name = own[own.len().saturating_sub(count)..].join("/");
+        if cfg!(target_os = "macos") { name.to_lowercase() } else { name }
+    };
+    let name = |own: &Vec<String>| {
+        let unique = |&count: &usize| {
+            parts.iter().filter(|other| tail(other, count) == tail(own, count)).count() == 1
+        };
+        let count = (1..=own.len()).find(unique).unwrap_or(1);
+        own[own.len() - count..].join("/")
+    };
+    Ok(parts.iter().map(name).collect())
+}
+
+/// The box `args` asks for in the input of `job`, refused when it is not inside it. With
+/// `several` inputs the error names the input.
+fn crop_box(args: &CropArgs, job: &Job, several: bool) -> Result<[u32; 4]> {
+    let (width, height, format) = (job.input.width, job.input.height, job.format);
     let [x, y, w, h] = match (args.area, args.frac) {
         (Some(area), _) => area,
         (None, Some(frac)) => {
@@ -323,12 +428,13 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     let inside = u64::from(x) + u64::from(w) <= u64::from(width)
         && u64::from(y) + u64::from(h) <= u64::from(height);
     if w == 0 || h == 0 || !inside {
+        let input = if several { format!("{}: ", job.input.path.display()) } else { String::new() };
         return Err(usage(format!(
-            "the box {x},{y} {w}x{h} is not inside the {width}x{height} image"
+            "{input}the box {x},{y} {w}x{h} is not inside the {width}x{height} image"
         )));
     }
     check_size(w, h, format)?;
-    finish(ctx, write_all(&jobs, None, |_, image| Some(image.crop_imm(x, y, w, h))))
+    Ok([x, y, w, h])
 }
 
 fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
@@ -998,20 +1104,6 @@ impl Job {
         let to = (input.width, input.height);
         Job { input, path, format, rows: None, to, fresh: false, warnings: Vec::new() }
     }
-}
-
-/// Names and checks every result before anything is written: `name_results`, then
-/// `check_paths`.
-fn plan(
-    ctx: &Ctx,
-    files: &[PathBuf],
-    out: Option<&Path>,
-    suffix: &str,
-    asked: Option<Format>,
-) -> Result<Vec<Job>> {
-    let (jobs, exact) = name_results(ctx, files, out, suffix, asked, None)?;
-    check_paths(&jobs, &[], exact)?;
-    Ok(jobs)
 }
 
 /// Names the result of every input. A `--out` with an image extension is the file for a single
