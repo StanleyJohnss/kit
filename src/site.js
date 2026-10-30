@@ -1,10 +1,13 @@
 // kit site check's checks of the page as it is now, a function of the forbidden words and
 // whether dashes are problems, and of sronly.js's test. It returns the response status (0 when
-// the browser does not know it, as for file://), the URL the page ended at after redirects, without its fragment, and one
-// line per problem. The text checks read visible text only: hidden and screen-reader text,
-// [role=img] mockups, [inert] and aria-hidden boxes are left out.
+// the browser does not know it, as for file://), the URL the page ended at after redirects,
+// without its fragment, and one line per problem. The text checks read visible text only:
+// hidden and screen-reader text, [role=img] mockups, [inert] and aria-hidden boxes are left out.
 (({ forbidden, dashes }, sronly) => {
-  const status = performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0;
+  // Playwright's clock (--clock) fakes performance, whose entries are then empty; kit's clock
+  // script keeps the native one under this symbol.
+  const timing = globalThis[Symbol.for('kit.performance')] ?? performance;
+  const status = timing.getEntriesByType('navigation')[0]?.responseStatus ?? 0;
   const problems = [];
 
   // An element as tag#id.class, with up to three classes, as kit probe names it.

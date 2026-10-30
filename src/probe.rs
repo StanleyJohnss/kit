@@ -62,6 +62,8 @@ pub struct Args {
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
     reduced_motion: Option<bool>,
+    #[command(flatten)]
+    time: page::clock::Time,
     /// Measure the elements that match a CSS selector; repeat it for more selectors.
     #[arg(long, value_name = "CSS")]
     select: Vec<String>,
@@ -222,6 +224,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if !styles.is_empty() && args.select.is_empty() {
         return Err(usage("--style needs --select"));
     }
+    // It may exit 2, so before --out is made and the server starts.
+    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
     let crops = match (&args.out, args.crops) {
         (Some(out), _) => {
             let out = img::shown(out)?;
@@ -247,7 +251,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         wait_for: args.wait_for.clone(),
         settle: args.settle.map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        setup: page::setup(ctx.project.as_ref(), args.reduced_motion),
+        setup,
     };
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let options = serde_json::json!({ "selects": args.select, "styles": styles, "crops": shown });
