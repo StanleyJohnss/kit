@@ -135,7 +135,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let dir = match targets.as_slice() {
                 [] => project.root.clone(),
                 [name] => {
-                    let home = Task::new(&project.root, &project.config.task, name)?.home;
+                    let task = Task::new(&project.root, &project.config.task, name)?;
+                    let home = task.home().to_owned();
                     let mut linked = worktrees(&project.root)?.into_iter().skip(1);
                     if !home.is_dir() || !linked.any(|worktree| worktree.at(&home)) {
                         return Err(usage(format!("{}: no worktree of {name}", home.display())));
@@ -294,8 +295,18 @@ fn branch_prefix(file: &Path) -> Result<String> {
     let invalid = |error: String| usage(format!("{}: {error}", file.display()));
     let text = fs::read_to_string(file).map_err(|error| invalid(error.to_string()))?;
     let table: toml::Table = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
-    let prefix = table.get("task").and_then(|task| task.get("branch_prefix"));
-    Ok(prefix.and_then(toml::Value::as_str).unwrap_or_default().to_owned())
+    // A wrong type is no prefix to fall back from: land could then take another task's branch.
+    let task = match table.get("task") {
+        None => return Ok(String::new()),
+        Some(task) => task.as_table().ok_or_else(|| invalid("task is not a table".into()))?,
+    };
+    match task.get("branch_prefix") {
+        None => Ok(String::new()),
+        Some(prefix) => prefix
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| invalid("task.branch_prefix is not a string".into())),
+    }
 }
 
 /// `[task]` of the kit.toml on `remote`, origin's default branch: a checkout without kit.toml
@@ -323,7 +334,7 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
     let task = Task::new(&project.root, &project.config.task, name)?;
     let root = &task.root.clone();
     // The worktree's path comes from the local kit.toml only, so it is checked before origin.
-    let path = &task.home.clone();
+    let path = &task.home().to_owned();
     // A worktree inside the main checkout would show there as untracked files.
     if let Ok(relative) = resolved(path).strip_prefix(resolved(root))
         && git(root, &["check-ignore", "-q", &relative.to_string_lossy()]).is_err()
@@ -1399,6 +1410,9 @@ mod tests {
         let toml = "[task]\nbranch_prefix = \"ag/\"\nworktrees = 5\n[other]\nx = 1\n";
         fs::write(worktree.join("kit.toml"), toml).unwrap();
         assert_eq!(task(true).unwrap().branch, "ag/t1");
+        // A prefix of the wrong type refuses rather than falling back to t1.
+        fs::write(worktree.join("kit.toml"), "[task]\nbranch_prefix = 5\n").unwrap();
+        assert!(task(true).is_err());
         // Without the worktree, a checkout without kit.toml takes origin's prefix, as start did,
         // and not its worktrees directory.
         run(root, &["worktree", "remove", "--force", worktree.to_str().unwrap()]);
