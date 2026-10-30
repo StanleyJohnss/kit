@@ -270,8 +270,9 @@ Flags, with what agents used in ~480 scratch scripts:
   animations stop before kit scrolls to the match and measures it. The text caret is always
   hidden, also on pages whose CSP refuses inline styles: kit adds a constructed stylesheet,
   which a CSP does not govern.
-- `--wait-for CSS` waits until an element is visible: a box that is not empty and no
-  `visibility: hidden`.
+- `--wait-for CSS` waits until a match, in the document or an open shadow root as the selectors
+  of steps find it, is visible: a box that is not empty and no `visibility: hidden`, or for an
+  element with `display: contents`, a visible child element or text.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
   and 1500 ms most often).
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
@@ -421,6 +422,11 @@ wait = ".message.sent"
 shot = "sent"
 ```
 
+The selectors of actions, `wait` and checks match in the document and in every open shadow
+root, as Playwright's do: a space, the descendant combinator, crosses into a shadow root, so
+`x-form button` finds a button in the shadow root of `x-form`, while `>`, `+` and `~` stay
+inside one tree. `click-text` finds text in open shadow roots too.
+
 The actions:
 
 - `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
@@ -435,11 +441,14 @@ The actions:
   function, and its exception fails the step. A value other than `undefined` prints on a line
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.
-- `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view
-  and neither covered by another element nor off the screen, as Playwright's click waits; a
-  link that wraps onto two lines gets the middle of its first line.
+- `click = "CSS"` clicks the middle of the first match once it is visible, enabled, scrolled
+  into view and neither covered by another element nor off the screen, as Playwright's click
+  waits; a link that wraps onto two lines gets the middle of its first line. Enabled means
+  that neither the element nor the button it sits in is `:disabled` and that neither it nor
+  an ancestor has `aria-disabled="true"` (a nearer `aria-disabled="false"` ends the search).
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
-  ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way.
+  ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way, and
+  does not wait for an enabled element.
 - `fill = "CSS"` with `text = "..."` focuses the field, selects what it holds and types the
   text over it, so the page gets its input events; an empty text clears the field.
 - `press = "Enter"` presses a key (Enter, Tab, Escape, ArrowDown, a letter…) or a combo of
@@ -451,8 +460,9 @@ The actions:
   the text, with input and change events, once the select is enabled and holds the option
   enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an
   element with its role and `aria-checked`, or the label of such an input) only when its state
-  differs and once it is enabled, and fail when the click did not change it; a click that
-  navigates, as on a checkbox whose change submits its form, is done.
+  differs and once it is enabled, and fail when the click did not change it within 5 seconds,
+  so a page that sets `aria-checked` after a request passes; a click that navigates, as on a
+  checkbox whose change submits its form, is done.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
@@ -538,8 +548,10 @@ expect-visible = "#invite-form"
 
 A check waits up to 5 seconds (or its `timeout = MS`) until it holds, then prints one line,
 `OK` or `FAIL`, with the view, the step and what kit saw. A failing check does not stop its
-stage. Selectors of checks reach into open shadow roots, as Playwright's do, and visible means
-what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibility: hidden`.
+stage. Selectors of checks reach into open shadow roots as those of actions do, and visible
+means what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibility:
+hidden`, or for an element with `display: contents`, which has no box, a visible child element
+or text, as Playwright decides.
 
 - `expect-visible = "CSS"`: a match is visible. FAIL says `no match` or `2 matches, all
   hidden`.

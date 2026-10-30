@@ -833,14 +833,94 @@ async fn ready(
 }
 
 /// `shown(node)`: whether an element is visible, as Playwright's `visible` state: a box that is
-/// not empty and no `visibility: hidden`.
+/// not empty and no `visibility: hidden`. An element with `display: contents` has no box, and
+/// is visible when a child element is or a child text has a box.
 pub const SHOWN: &str = "  const shown = (node) => {
+    const style = getComputedStyle(node);
+    if (style.display === 'contents') {
+      return [...node.childNodes].some((child) => {
+        if (child.nodeType === Node.ELEMENT_NODE) return shown(child);
+        if (child.nodeType !== Node.TEXT_NODE) return false;
+        const range = node.ownerDocument.createRange();
+        range.selectNode(child);
+        const box = range.getBoundingClientRect();
+        return box.width > 0 && box.height > 0;
+      });
+    }
     const box = node.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+    return box.width > 0 && box.height > 0 && style.visibility !== 'hidden';
   };";
 
-/// Waits until an element that matches `selector` is visible, as `SHOWN` says. With `watch` it
-/// stops once a navigation starts, so that it does not wait on a page kit has not followed yet.
+/// `deep(css)`: the elements that match a selector list in the document and every open shadow
+/// root, as Playwright's CSS engine finds them. A descendant combinator crosses into a shadow
+/// root (`x-form button`), while `>`, `+` and `~` stay inside one tree: each complex selector
+/// splits at its top-level spaces, the element matches the last part, and its ancestors, a
+/// shadow root's host included, match the earlier parts in order.
+pub const DEEP: &str = r#"  const deep = (css) => {
+    const lists = [];
+    let parts = [];
+    let part = '';
+    let depth = 0;
+    let quote = null;
+    const end = () => {
+      if (part.trim()) parts.push(part.trim());
+      part = '';
+    };
+    for (let at = 0; at < css.length; at++) {
+      const char = css[at];
+      if (char === '\\') {
+        part += char + (css[++at] ?? '');
+        continue;
+      }
+      if (quote) {
+        if (char === quote) quote = null;
+      } else if (char === '"' || char === "'") {
+        quote = char;
+      } else if (char === '[' || char === '(') {
+        depth++;
+      } else if (char === ']' || char === ')') {
+        depth--;
+      } else if (!depth && char === ',') {
+        end();
+        lists.push(parts);
+        parts = [];
+        continue;
+      } else if (!depth && /\s/.test(char)) {
+        while (/\s/.test(css[at + 1] ?? '')) at++;
+        const next = css[at + 1] ?? ',';
+        if (part && !'>+~'.includes(part[part.length - 1]) && !'>+~,'.includes(next)) end();
+        else if (part) part += ' ';
+        continue;
+      }
+      part += char;
+    }
+    end();
+    lists.push(parts);
+    const up = (node) => node.parentElement ?? node.parentNode?.host ?? null;
+    const fits = (node, parts) => {
+      if (!node.matches(parts[parts.length - 1])) return false;
+      let at = node;
+      for (let index = parts.length - 2; index >= 0; index--) {
+        do at = up(at);
+        while (at && !at.matches(parts[index]));
+        if (!at) return false;
+      }
+      return true;
+    };
+    const found = [];
+    const walk = (root) => {
+      for (const node of root.querySelectorAll('*')) {
+        if (lists.some((parts) => parts.length && fits(node, parts))) found.push(node);
+        if (node.shadowRoot) walk(node.shadowRoot);
+      }
+    };
+    walk(document);
+    return found;
+  };"#;
+
+/// Waits until an element that matches `selector`, in the document or an open shadow root, is
+/// visible, as `SHOWN` says. With `watch` it stops once a navigation starts, so that it does not
+/// wait on a page kit has not followed yet.
 pub async fn wait_visible(
     page: &Page,
     watch: Option<&Watch>,
@@ -851,8 +931,8 @@ pub async fn wait_visible(
     let script = format!(
         "(() => {{
 {SHOWN}
-  const element = document.querySelector({quoted});
-  return !!element && shown(element);
+{DEEP}
+  return deep({quoted}).some(shown);
 }})()"
     );
     loop {

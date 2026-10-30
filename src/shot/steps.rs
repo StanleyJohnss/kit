@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::{Plan, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
-use crate::page::{self, Browser, Load, Page, SHOWN, Stop, Watch, evaluate};
+use crate::page::{self, Browser, DEEP, Load, Page, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -1053,7 +1053,7 @@ impl Run<'_> {
             }
             Action::Hover(target) => {
                 let [x, y]: [f64; 2] =
-                    find(page, Some(watch), target, CLICK, deadline, None).await?;
+                    find(page, Some(watch), target, HOVER, deadline, None).await?;
                 now();
                 page.cdp()?.move_mouse(Point::new(x, y)).await?;
             }
@@ -1264,8 +1264,8 @@ struct Checkable {
 }
 
 /// Checks or unchecks a checkbox or radio, with a click only when its state differs, and fails
-/// when the click did not change it. A click that navigates, as a checkbox whose change submits
-/// its form does, is done.
+/// when the click did not change it within `CHECK_TIMEOUT`: a page may set the state after a
+/// request. A click that navigates, as a checkbox whose change submits its form does, is done.
 async fn tick(
     page: &Page,
     watch: &Watch,
@@ -1282,34 +1282,46 @@ async fn tick(
     let Some([x, y]) = seen.point else { return Ok(()) };
     acting();
     page.cdp()?.click(Point::new(x, y)).await?;
-    // The control CHECKABLE kept, which a new document does not have.
+    // The control CHECKABLE kept, which a new document does not have; it stays until the state
+    // is the wanted one.
     let script = format!(
         "(() => {{
 {TICKED}
   const control = window.kitTicked;
   if (!control) return null;
-  delete window.kitTicked;
-  return control.isConnected ? ticked(control) : 'replaced';
+  if (!control.isConnected) return 'replaced';
+  const checked = ticked(control);
+  if (checked === {checked}) delete window.kitTicked;
+  return checked;
 }})()"
     );
-    let after = match evaluate(page, script).await {
-        Ok(serde_json::Value::Bool(after)) => after,
-        Ok(serde_json::Value::Null) | Err(Stop::Reloaded(None)) => return Ok(()),
-        Ok(_) => {
-            let script = format!("{TICKED}\n{}", CHECKABLE.replace("WANT", "null"));
-            match find::<Checkable>(page, None, target, &script, deadline, None).await {
-                Ok(after) => after.checked,
-                Err(Stop::Reloaded(None)) => return Ok(()),
-                Err(stop) => return Err(stop),
-            }
+    let until = Instant::now() + CHECK_TIMEOUT;
+    loop {
+        if watch.pending().is_some() {
+            return Ok(());
         }
-        Err(stop) => return Err(stop),
-    };
-    if after != checked {
-        let state = if after { "checked" } else { "unchecked" };
-        return Err(Stop::Failed(anyhow!("the click left it {state}")));
+        let after = match evaluate(page, script.clone()).await {
+            Ok(serde_json::Value::Bool(after)) => after,
+            Ok(serde_json::Value::Null) | Err(Stop::Reloaded(None)) => return Ok(()),
+            Ok(_) => {
+                let script = format!("{TICKED}\n{}", CHECKABLE.replace("WANT", "null"));
+                match find::<Checkable>(page, None, target, &script, until, None).await {
+                    Ok(after) => after.checked,
+                    Err(Stop::Reloaded(None)) => return Ok(()),
+                    Err(stop) => return Err(stop),
+                }
+            }
+            Err(stop) => return Err(stop),
+        };
+        if after == checked {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            let state = if after { "checked" } else { "unchecked" };
+            return Err(Stop::Failed(anyhow!("the click left it {state}")));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(())
 }
 
 /// Reloads the page or moves in its history, and waits until the navigation starts, or for a
@@ -1365,7 +1377,7 @@ async fn find<T: DeserializeOwned>(
     // Whether the element exists, and the action's value: null while the element is hidden, or
     // while `why` says what else it waits for.
     let script = format!(
-        "(() => {{\n  const target = {json};\n{SHOWN}\n{DESCRIBE}\n{FIND}\n  if (!element) return [false, null, null];\n  \
+        "(() => {{\n  const target = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n{FIND}\n  if (!element) return [false, null, null];\n  \
          let why = null;\n{POINT}\n  const value = (() => {{\n  {action}\n}})();\n  return [true, value, why];\n}})()"
     );
     loop {
@@ -1427,7 +1439,8 @@ async fn expect(
             serde_json::json!({ "kind": "value", "css": css, "value": value })
         }
     };
-    let script = format!("(() => {{\n  const check = {json};\n{SHOWN}\n{DESCRIBE}\n{CHECK}\n}})()");
+    let script =
+        format!("(() => {{\n  const check = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n{CHECK}\n}})()");
     loop {
         if watch.pending().is_some() {
             return Err(Stop::Reloaded(None));
@@ -1440,16 +1453,9 @@ async fn expect(
     }
 }
 
-/// The body of a check: `[holds, what kit saw]`. Selectors reach into open shadow roots, as
-/// Playwright's do, and visible is what `wait` waits for.
-const CHECK: &str = r#"  const all = (css, root = document) => {
-    const found = [...root.querySelectorAll(css)];
-    for (const node of root.querySelectorAll('*')) {
-      if (node.shadowRoot) found.push(...all(css, node.shadowRoot));
-    }
-    return found;
-  };
-  // innerText gives a hidden element's whole text and leaves out shadow roots, so a hidden
+/// The body of a check: `[holds, what kit saw]`. Selectors reach into open shadow roots through
+/// `deep`, as Playwright's do, and visible is what `wait` waits for.
+const CHECK: &str = r#"  // innerText gives a hidden element's whole text and leaves out shadow roots, so a hidden
   // element has none and the visible text of open shadow roots follows the element's own.
   const rendered = (node) =>
     node.getClientRects().length > 0 || getComputedStyle(node).display === 'contents';
@@ -1468,20 +1474,20 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
   const matches = (count) => (count === 1 ? '1 match' : `${count} matches`);
   switch (check.kind) {
     case 'visible': {
-      const found = all(check.css);
+      const found = deep(check.css);
       const visible = found.find(shown);
       if (visible) return [true, describe(visible)];
       if (!found.length) return [false, 'no match'];
       return [false, `${matches(found.length)}, ${found.length === 1 ? 'hidden' : 'all hidden'}`];
     }
     case 'hidden': {
-      const found = all(check.css);
+      const found = deep(check.css);
       const visible = found.find(shown);
       if (visible) return [false, `visible: ${describe(visible)}`];
       return [true, found.length ? `${matches(found.length)}, hidden` : 'no match'];
     }
     case 'text': {
-      const scope = check.in ? all(check.in)[0] : document.body;
+      const scope = check.in ? deep(check.in)[0] : document.body;
       if (!scope) return [false, `no match for ${check.in}`];
       if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
       const wanted = flat(check.text);
@@ -1498,7 +1504,7 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
     case 'url':
       return [new RegExp(check.pattern).test(location.href), location.href];
     case 'count': {
-      const count = all(check.css).length;
+      const count = deep(check.css).length;
       return [count === check.count, matches(count)];
     }
     case 'focus': {
@@ -1519,7 +1525,7 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
     }
     case 'attr':
     case 'value': {
-      const element = all(check.css)[0];
+      const element = deep(check.css)[0];
       if (!element) return [false, 'no match'];
       if (check.kind === 'value') {
         if (!('value' in element)) return [false, `${describe(element)} has no value`];
@@ -1548,21 +1554,41 @@ const DESCRIBE: &str = r#"  const flat = (text) => (text || '').replace(/\s+/g, 
   };"#;
 
 /// Finds `element` for `target`: the first match of a selector, or the innermost visible
-/// element whose text contains the string, ignoring case and runs of spaces.
+/// element whose text contains the string, ignoring case and runs of spaces. Both look into
+/// open shadow roots through `deep`.
 const FIND: &str = "  let element = null;
   if (target.css) {
-    element = document.querySelector(target.css);
+    element = deep(target.css)[0] ?? null;
   } else {
     const text = target.text.toLowerCase();
     const has = (node) =>
       (node.innerText || '').replace(/\\s+/g, ' ').toLowerCase().includes(text);
-    const all = [...document.querySelectorAll('body *')].filter((node) => shown(node) && has(node));
+    const all = deep('body *').filter((node) => shown(node) && has(node));
     element = all.find((node) => !all.some((other) => other !== node && node.contains(other))) || null;
   }";
 
-/// The middle of a visible element, scrolled to the middle of the viewport, for a mouse click.
-/// Waits, as Playwright does, while another element covers that point or it is off the screen.
+/// The middle of a visible and enabled element, scrolled to the middle of the viewport, for a
+/// mouse click. Waits, as Playwright does, while another element covers that point or it is off
+/// the screen, and while the element or the button it sits in is `:disabled`, or it or an
+/// ancestor, a shadow root's host included, has `aria-disabled=true` (a nearer `false` ends the
+/// search).
 const CLICK: &str = "if (!shown(element)) return null;
+  const aria = (node) => {
+    for (; node; node = node.parentElement ?? node.parentNode?.host ?? null) {
+      const value = node.getAttribute('aria-disabled');
+      if (value === 'true' || value === 'false') return value === 'true';
+    }
+    return false;
+  };
+  if (element.matches(':disabled') || element.closest('button:disabled') || aria(element)) {
+    why = 'stayed disabled';
+    return null;
+  }
+  return point();";
+
+/// The middle of a visible element for the mouse to move to, as `CLICK` without the wait for an
+/// enabled element.
+const HOVER: &str = "if (!shown(element)) return null;
   return point();";
 
 /// `point()`: where a click on `element` lands in the pixels of the visual viewport, which
