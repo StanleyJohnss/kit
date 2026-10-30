@@ -123,6 +123,13 @@ beating() {
     [ $(($2 - beat)) -lt 30 ]
 }
 
+# Whether the parent of transaction $1 saw it end without its last line: the beat is 0.
+dead() {
+    beat=
+    if [ -f "$runs/$1.beat" ]; then read -r beat <"$runs/$1.beat"; fi
+    [ "$beat" = 0 ]
+}
+
 # Whether the state of transaction $1 has its last line.
 finished() {
     if [ ! -f "$runs/$1.state" ]; then return 1; fi
@@ -178,7 +185,8 @@ await() {
 transact() {
     set +e
     id=$1 mode=$2 release=$3 owner=$4 seconds=$5 wait=$6 keep=$7 command=$8
-    note() { printf '%s\n' "$*" >>"$runs/$id.state"; }
+    # Never makes the state again once something removed it: kit takes that as the end.
+    note() { if [ -f "$runs/$id.state" ]; then printf '%s\n' "$*" >>"$runs/$id.state"; fi; }
     verdict() { cat "$runs/$id.verdict" 2>/dev/null; }
     # Switches to release $1; its errors go to the output, and the last of them into `why`.
     switched() {
@@ -347,26 +355,24 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
     done
     # Without the state `status` answers `run none`: nothing started.
     : >>"$runs/$1.state"
-    # The heartbeat comes first and goes on beside the transaction until it ends: until the
-    # subshell's `wait` sees the transaction's job end, which no pid that the system reuses can
-    # mislead, or until the state has its last line, should something kill the subshell alone.
+    # The heartbeat comes first; then this subshell, the transaction's parent, rewrites it every
+    # 2 seconds while the transaction lives and its state is there, so the beat stops when
+    # either dies. A transaction that ended without its last line leaves the beat 0, which
+    # `status` answers as `run ended`.
     (
         trap '' HUP
-        beat() { date +%s >"$runs/$1.beat.next" && mv -f -- "$runs/$1.beat.next" "$runs/$1.beat"; }
+        beat() {
+            if [ -n "${2-}" ]; then echo "$2"; else date +%s; fi >"$runs/$1.beat.next" &&
+                mv -f -- "$runs/$1.beat.next" "$runs/$1.beat"
+        }
         beat "$1"
-        (
-            while [ ! -e "$runs/$1.end" ] && ! finished "$1"; do
-                beat "$1" || :
-                sleep 2
-            done
-        ) &
-        beater=$!
         transact "$@" &
-        wait "$!" || :
-        : >"$runs/$1.end"
-        wait "$beater" || :
-        # A transaction killed without its last line shows as gone at once.
-        if ! finished "$1"; then echo 0 >"$runs/$1.beat"; fi
+        switch=$!
+        while sleep 2 && [ -f "$runs/$1.state" ] && kill -0 "$switch" 2>/dev/null; do
+            beat "$1" || :
+        done
+        wait "$switch" || :
+        if [ -f "$runs/$1.state" ] && ! finished "$1"; then beat "$1" 0 || :; fi
     ) </dev/null >"$runs/$1.out" 2>&1 &
     child=$!
     while [ ! -s "$runs/$1.beat" ] && kill -0 "$child" 2>/dev/null; do
@@ -392,7 +398,7 @@ status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after 
     fi
     # Also while the beat is stale: a host that stalled may go on, and kit keeps asking.
     end=$(($(date +%s) + $2))
-    while [ "$(date +%s)" -lt "$end" ] && [ "$(lines "$state")" -le "$3" ]; do
+    while [ "$(date +%s)" -lt "$end" ] && [ "$(lines "$state")" -le "$3" ] && ! dead "$1"; do
         sleep 0.2 2>/dev/null || sleep 1
     done
     # Asked before the state is read, so a transaction that ended has written all of it.
@@ -405,6 +411,8 @@ status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after 
     done <"$state"
     if [ -n "$finished" ] || [ -n "$running" ]; then
         :
+    elif dead "$1"; then
+        echo "run ended"
     elif [ -f "$runs/$1.beat" ]; then
         echo "run gone"
     else

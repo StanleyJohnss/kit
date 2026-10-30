@@ -2181,15 +2181,19 @@ removed old release 20261027T110312Z-0c9a7e1
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores
    SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
-   ID is kit's start time and pid. Each step goes into `runs/ID.state`; a new transaction
+   ID is kit's start time, pid and a count. Each step goes into `runs/ID.state`; a new transaction
    removes the files of earlier ones, but for the newest, whose kit may still read them, and
    those of one that still runs. Its heartbeat, `runs/ID.beat`, holds the host's time: it is
    written before the switch, and the call that starts the transaction returns only once it is
-   there, then a loop beside the transaction rewrites it every 2 seconds until the transaction
-   ends; when the first beat cannot be written, the start fails and leaves no state. A
-   transaction runs while its state has no final line and its heartbeat is less than 30
-   seconds old; one whose heartbeat went stale without the final line ended without a result,
-   killed or with the host rebooted. The transaction holds the lock until it ends: while it
+   there; when the first beat cannot be written, the start fails and leaves no state. Then the
+   transaction's parent rewrites it every 2 seconds while the transaction lives and its state
+   is there, so the beat stops when either dies; one the parent saw end without the final line
+   gets the beat 0, which kit takes as ended at once. The parent checks the transaction with
+   `kill -0` on its pid, so in theory a process that the system gives that pid within 2 seconds
+   of the transaction's death keeps the beat fresh while it lives. A transaction runs while
+   its state has no final line and its heartbeat is less than 30 seconds old; one whose
+   heartbeat went stale without the final line ended without a result, killed or with the
+   host rebooted. The transaction holds the lock until it ends: while it
    runs, a deploy or rollback stops with the heartbeat's path and `deploy unlock` refuses. A
    state without a heartbeat, which a start call stopped before the first beat leaves, stops
    neither. A host that stalls for 30 seconds or more, suspended or starved under load, makes
@@ -2238,8 +2242,10 @@ removed old release 20261027T110312Z-0c9a7e1
    line, and prints the switch, quoting the last line the host recorded for a failed `after`.
    A stale heartbeat does not end the following: kit asks until the final line or its
    deadline, writes its verdict when the host gets ready, and reports a transaction that ended
-   without a result only when its heartbeat is still stale at the end. Once the transaction has
-   ended, kit appends `runs/ID.out` to its log byte for byte, with one call; when that call
+   without a result only when its heartbeat is still stale at the end. kit stops at once when
+   the host knows the transaction ended (beat 0) or its state is gone. Once the transaction has
+   ended, kit appends `runs/ID.out` and then each `after`'s output to its log byte for byte,
+   with one call; when that call
    fails, kit warns that the output stays in `runs/ID.out` on the host until the next deploy,
    on stderr and in the log, and when kit stops following without it, its message names that
    file. Once the host is
@@ -2294,7 +2300,8 @@ state whether it started, and takes it as not started only when the host has no 
 it; when it cannot tell, a state without a heartbeat among the causes, kit says so, leaves the
 release and names `deploy list` and `deploy unlock`. When the transaction's heartbeat goes
 stale without its final line, killed or with the host rebooted, kit says so once its wait for
-the final line runs out, and names `deploy list` and `deploy unlock`. `rollback` without RELEASE picks the
+the final line runs out, or at once when the host knows it ended, and names `deploy list`
+and `deploy unlock`. `rollback` without RELEASE picks the
 release that was live before the live one was deployed, or, when that one is gone, the newest
 release older than the live one. It runs the same transaction with that release: a failed
 `after` or health check, or a signal, switches back to the release that was live and keeps the

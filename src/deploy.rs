@@ -12,6 +12,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command as Process, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -161,6 +162,8 @@ struct Run {
     lines: Vec<String>,
     /// The transaction ended without its last line, or kit cannot tell that it runs.
     gone: bool,
+    /// The host knows that it ended without its last line.
+    over: bool,
 }
 
 impl Run {
@@ -187,6 +190,11 @@ impl Run {
 
     fn ended(&self) -> bool {
         self.gone || self.done().is_some()
+    }
+
+    /// Whether kit stops following: the last line came, or the host knows the end.
+    fn finished(&self) -> bool {
+        self.over || self.done().is_some()
     }
 }
 
@@ -847,12 +855,12 @@ fn transaction(
     let mut unwritten = None;
     // `after` runs on the host under `timeout`, or with no bound where the host lacks it.
     let ready_by = later(timeout + AFTER_GRACE + CALL);
-    let ready = |run: &Run| run.done().is_some() || run.value("ready").is_some();
+    let ready = |run: &Run| run.finished() || run.value("ready").is_some();
     let polled = remote.poll(id, &mut run, ready_by, 1, &ready, &show);
     // The host waits for the verdict from `ready`, which came no later than kit saw it.
     let ready_seen = Instant::now();
     let verdict = match polled {
-        Polled::Reached if run.done().is_some() => None,
+        Polled::Reached if run.finished() => None,
         Polled::Reached => Some(match &target.health {
             None => "ok",
             Some((url, check)) => match remote.health(check, timeout) {
@@ -910,14 +918,13 @@ fn transaction(
             }
         }
     }
-    // A run that looks gone may only have stalled, so kit asks until the last line or the
-    // deadline.
-    if run.done().is_none() && !remote.hurried() {
+    // A run that looks gone may only have stalled, so kit asks until the last line, the host's
+    // word that it ended, or the deadline.
+    if !run.finished() && !remote.hurried() {
         // The host may wait for a verdict that never came, then run `after` again.
         let wait = timeout + remote.margin;
         let done_by = later(wait + timeout + AFTER_GRACE + CALL);
-        let done = |run: &Run| run.done().is_some();
-        let polled = remote.poll(id, &mut run, done_by, 2, &done, &show);
+        let polled = remote.poll(id, &mut run, done_by, 2, &Run::finished, &show);
         if let Polled::TimedOut(Some(error)) = polled {
             outcome.fail(format!("asking the host failed: {error}"));
         }
@@ -1025,9 +1032,12 @@ fn later(wait: Duration) -> Instant {
     now.checked_add(wait.min(Duration::from_secs(365 * 86400))).unwrap_or(now)
 }
 
-/// A name for a transaction's files on the host: the time and kit's pid.
+/// A name for a transaction's files on the host: the time, kit's pid and a count, so two runs
+/// of one kit in one second, as in the tests, cannot share files, and names sort by start.
 fn run_id() -> String {
-    format!("{}-{}", stamp(true), std::process::id())
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let count = RUNS.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{count:04}", stamp(true), std::process::id())
 }
 
 /// Whether the transaction started on the host.
@@ -1338,15 +1348,14 @@ impl Remote<'_> {
             if lines.len() > run.lines.len() {
                 run.lines = lines;
             }
-            // `run none`: the state is gone, which only another run removes. `run unknown`: it
-            // has no heartbeat, which only a removal takes once the transaction started. Each
-            // answer replaces the last: a stale heartbeat may come from a host that stalled, as
-            // when it was suspended, and beats again. `run none` comes at once, so kit waits.
-            let ended = ["run gone", "run none", "run unknown"];
-            run.gone = stdout.lines().any(|line| ended.contains(&line));
-            if run.gone {
-                self.pause(kill_at);
-            }
+            // `run ended`: the transaction ended without its last line, as its parent saw.
+            // `run none`: the state is gone, which only another run removes, and cannot come
+            // back. Both end the following. `run gone`, a stale heartbeat, and `run unknown`, a
+            // heartbeat removed, may come from a host that stalled, as when it was suspended,
+            // and beats again: each answer replaces the last.
+            let said = |word: &str| stdout.lines().any(|line| line == word);
+            run.over = said("run ended") || said("run none");
+            run.gone = run.over || said("run gone") || said("run unknown");
         }
     }
 
@@ -1953,7 +1962,8 @@ exit "$code"
         );
         assert!(rolled.settled && rolled.failure.is_none());
         assert_eq!(bench.live(), (format!("releases/{}", first.release), "1".into()));
-        assert!(bench.state().ends_with(&format!("verdict ok\ndone kept {}\n", first.release)));
+        let kept = format!("verdict ok\ndone kept {}\n", first.release);
+        assert!(bench.state().ends_with(&kept), "{}", bench.state());
         assert!(bench.rollback(&target).is_err());
         // The release rolled back from is newer, but the one live before the deploy wins.
         let third = bench.deploy(&target, "3");
@@ -1966,7 +1976,8 @@ exit "$code"
         let remote = bench.remote(&failing, &calm);
         let wanted = Some(third.release.as_str());
         let failed = rollback(&remote, wanted, Duration::from_secs(1), &|_| {}).unwrap();
-        assert!(failed.failure.as_deref().unwrap().contains("no 2xx answer"));
+        let failure = failed.failure.as_deref().unwrap();
+        assert!(failure.contains("no 2xx answer"), "{failure}: {}", bench.state());
         assert!(failed.rolled_back && failed.settled);
         assert_eq!(bench.live().1, "4");
         assert!(bench.releases().contains(&third.release));
