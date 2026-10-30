@@ -174,14 +174,18 @@ impl Ctx {
             return Ok(Ctx { json: cli.json, project: None });
         }
         let project = Project::find(&start);
-        // Doctor reports a broken kit.toml itself, and kit sessions does not read it; every
-        // other command stops on it.
-        let reads = !matches!(cli.command, Command::Doctor | Command::Sessions(_));
+        // Doctor reports a broken kit.toml itself, and kit sessions, pr and issue do not read it,
+        // so a stray kit.toml in a folder does not stop them; every other command stops on it.
         if let Some((path, error)) = project.as_ref().and_then(|project| {
             Some((project.config_path.as_ref()?, project.config_error.as_ref()?))
-        }) && reads
-        {
-            return Err(output::usage(format!("{}: {error}", path.display())));
+        }) {
+            match cli.command {
+                Command::Doctor | Command::Sessions(_) => {}
+                Command::Pr(_) | Command::Issue(_) => {
+                    eprintln!("kit: warning: {}: {error}; not read here", path.display());
+                }
+                _ => return Err(output::usage(format!("{}: {error}", path.display()))),
+            }
         }
         Ok(Ctx { json: cli.json, project })
     }
