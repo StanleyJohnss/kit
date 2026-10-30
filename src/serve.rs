@@ -68,17 +68,30 @@ pub fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// The stylesheets `kit shot --css` has spliced into each HTML page served in this process.
-static STYLE: OnceLock<String> = OnceLock::new();
+/// How a server inside one of kit's commands serves its folder.
+pub struct Options {
+    /// Stylesheets spliced into each HTML page as it is requested: `kit shot --css`.
+    pub css: Option<String>,
+    /// Paths with a part that starts with `.`, such as `.env` and `.git`, answer 404.
+    pub hide_dotfiles: bool,
+    /// Nothing is logged on stdout.
+    pub quiet: bool,
+    /// The page kit opens, by its path from the root: it and the other files of its folder are
+    /// served even when that path has a part that starts with `.`.
+    pub page: Option<PathBuf>,
+}
 
-/// `kit shot --css`: serves `root` on 127.0.0.1 on a free port, on threads of this process that
-/// end with it, without logging, and splices `css` into each HTML page when it is requested.
-/// Returns the port.
-pub fn styled(root: &Path, css: String) -> Result<u16> {
+/// The options of the server `styled` started in this process. Its HTML pages are read whole
+/// and get a UTF-8 charset only when they are valid UTF-8.
+static EMBEDDED: OnceLock<Options> = OnceLock::new();
+
+/// `kit shot --css` and `kit render`: serves `root` on 127.0.0.1 on a free port, on threads of
+/// this process that end with it, as `options` say. Returns the port.
+pub fn styled(root: &Path, options: Options) -> Result<u16> {
     let root = fs::canonicalize(root).with_context(|| format!("serving {}", root.display()))?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("listening on 127.0.0.1")?;
     let port = listener.local_addr()?.port();
-    let _ = STYLE.set(css);
+    let _ = EMBEDDED.set(options);
     let root = Arc::new(root);
     thread::spawn(move || accept(&listener, &root));
     Ok(port)
@@ -108,7 +121,7 @@ fn accept(listener: &TcpListener, root: &Arc<PathBuf>) {
 
 /// One line on stdout, which `kit dev start` sends to the server's log.
 fn log(line: &str) {
-    if STYLE.get().is_some() {
+    if EMBEDDED.get().is_some_and(|options| options.quiet) {
         return;
     }
     let _ = writeln!(io::stdout().lock(), "{line}");
@@ -300,10 +313,8 @@ fn respond(root: &Path, request: &Request) -> Response {
     if decoded.contains(&0) || decoded.split(|&byte| byte == b'/').any(|part| part == b"..") {
         return Response::plain(400);
     }
-    // A project's `.env`, `.git` and other dotfiles stay out of `kit shot --css`'s pages.
-    if STYLE.get().is_some()
-        && decoded.split(|&byte| byte == b'/').any(|part| part.starts_with(b"."))
-    {
+    // A project's `.env`, `.git` and other dotfiles stay out of `kit shot --css` and `kit render`.
+    if EMBEDDED.get().is_some_and(|options| options.hide_dotfiles && dotted(options, &decoded)) {
         return Response::plain(404);
     }
     let relative =
@@ -332,6 +343,23 @@ fn respond(root: &Path, request: &Request) -> Response {
     }
 }
 
+/// Whether the decoded request path has a part that starts with `.`, besides the parts of the
+/// page's own path that its folder's files share with it.
+fn dotted(options: &Options, decoded: &[u8]) -> bool {
+    let mut rest = decoded;
+    if let Some(page) = &options.page {
+        let page = [b"/", page.as_os_str().as_bytes()].concat();
+        if decoded == page.as_slice() {
+            return false;
+        }
+        let folder = &page[..page.iter().rposition(|&byte| byte == b'/').unwrap_or(0)];
+        if let Some(after) = decoded.strip_prefix(folder).filter(|after| after.starts_with(b"/")) {
+            rest = after;
+        }
+    }
+    rest.split(|&byte| byte == b'/').any(|part| part.starts_with(b"."))
+}
+
 /// The canonical path when it exists and lies in the served folder. Canonical paths resolve
 /// symlinks, so a link out of the folder is not served.
 fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -355,10 +383,13 @@ fn file(path: &Path, status: u16, range: Option<&str>) -> Option<Response> {
     // A page read as it is now, whole, with the stylesheets in it. A page in another encoding
     // gets no charset, so its own `<meta charset>` or byte order mark decides; a UTF-8 page
     // without one would otherwise be read as windows-1252, where file:// guessed right.
-    if let Some(css) = STYLE.get().filter(|_| crate::css::html(path)) {
+    if let Some(options) = EMBEDDED.get().filter(|_| crate::css::html(path)) {
         let page = fs::read(path).ok()?;
         let utf8 = std::str::from_utf8(&page).is_ok();
-        let body = Body::Bytes(crate::css::splice_bytes(&page, css));
+        let body = match &options.css {
+            Some(css) => Body::Bytes(crate::css::splice_bytes(&page, css)),
+            None => Body::Bytes(page),
+        };
         let kind = if utf8 { "text/html; charset=utf-8" } else { "text/html" };
         let headers = vec![("Content-Type", kind.into())];
         return Some(Response { status, headers, body, close: false });
