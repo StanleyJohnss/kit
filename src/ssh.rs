@@ -5,7 +5,9 @@
 //! or lists a directory, the disks and the memory, units' states, the processes or the docker
 //! containers, with a remote command kit builds and quotes itself.
 //! `kit ssh put`: copies local files to a host, each replaced in one rename.
+//! `kit ssh diff`: compares files on a host with the working tree or a commit by their hashes.
 
+mod diff;
 mod put;
 
 use std::fs;
@@ -40,6 +42,9 @@ pub enum Command {
     Read(ReadArgs),
     /// Copy local files to a host, each replaced whole in one rename; a write.
     Put(put::PutArgs),
+    /// Compare a file or directory on a host with the working tree or a commit, by SHA-256;
+    /// a read.
+    Diff(diff::DiffArgs),
 }
 
 #[derive(clap::Args)]
@@ -246,6 +251,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Run(args) => run_script(ctx, args),
         Command::Read(args) => read(ctx, args),
         Command::Put(args) => put::run(ctx, args),
+        Command::Diff(args) => diff::run(ctx, args),
     }
 }
 

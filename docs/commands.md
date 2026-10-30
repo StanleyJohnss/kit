@@ -3237,7 +3237,7 @@ run, kit writes nothing and exits 1. Right before each rename kit checks the siz
 more; a change found then stops the run, and kit lists the files it wrote before it. A write
 that lands between that last check and the rename is lost.
 
-## kit ssh run, kit ssh read, kit ssh put, kit deploy
+## kit ssh run, kit ssh read, kit ssh put, kit ssh diff, kit deploy
 
 **`ssh run ALIAS SCRIPT [--write] [--sudo] [--out F] [--timeout 60] [--lines 80]`** runs a local script
 on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
@@ -3509,6 +3509,45 @@ web:/etc/nginx/nginx.conf: written, 4 KB (was 3 KB)
 web:/etc/nginx/verifio.conf: new, 1 KB
 $ kit ssh put web nginx.conf /etc/nginx/ --sudo
 web:/etc/nginx/nginx.conf: unchanged
+```
+
+**`ssh diff ALIAS REMOTE [REF:]LOCAL [--lines 80] [--timeout 60]`** compares a file or
+directory on a host with the working tree or a commit, file by file, by SHA-256. It only reads
+on the host, so auto mode can take it for a read.
+
+- LOCAL is a file or directory of the working tree; in a directory kit takes the regular files
+  below it, leaving out `.git` and links. A LOCAL that does not exist but has a `:` is
+  `REF:PATH`, a path of the commit or tree REF relative to the project root, `HEAD:` for the
+  whole tree: kit lists its blobs with `git ls-tree -r -z --full-tree`, leaving out links and
+  submodules, and hashes their content from one `git cat-file --batch`. A REF git does not
+  know, a PATH not in it and a LOCAL that is missing exit 2.
+- REMOTE is a path on the host; a relative path, or one starting with `~/`, is in the ssh
+  user's home directory. kit runs a POSIX sh script through `ssh -o BatchMode=yes -T`, so a
+  host without bash runs it too: for a directory `cd REMOTE && find . -type f -exec sha256sum
+  {} +`, which also leaves links out, for a file `sha256sum < REMOTE`. A REMOTE that is
+  missing makes every local file `missing on host`; one that is neither a file nor a
+  directory, and a file against a directory either way, exit 1.
+- kit prints the files that are not the same, sorted by path, as `differs PATH`,
+  `missing on host PATH`, `only on host PATH` and `unreadable on host PATH`, the first
+  `--lines` of them, then `(M more; the first N shown)`, then a summary line. A file or
+  directory the ssh user may not read is `unreadable on host` (find's and sha256sum's
+  `Permission denied` in English, GNU's and BusyBox's), and so are the local files below an
+  unreadable directory. A name with a newline or another control character is printed
+  quoted.
+- The exit code is 0 when every file is the same, else 1. `--json` prints `host`, `remote`,
+  `local`, the counts `same`, `differ`, `missing`, `only_on_host` and `unreadable`, `seconds`
+  and `files`, every file with its `path` and `status` (`same`, `differs`, `missing`,
+  `only-on-host`, `unreadable`). `--timeout` bounds the ssh call; a timeout or a signal kills
+  ssh's process group as `ssh run` does. When ssh exits 255, kit prints ssh's error lines
+  before `no connection or login`.
+
+```
+$ kit ssh diff web /srv/app/current/server HEAD:server
+differs index.js
+missing on host lib/mail.js
+only on host public/robots.txt
+web:/srv/app/current/server vs HEAD:server: 40 same, 1 differ, 1 missing, 1 only on host
+kit: web:/srv/app/current/server: 3 of 43 files not the same as HEAD:server
 ```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new

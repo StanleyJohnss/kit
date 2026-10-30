@@ -400,7 +400,7 @@ impl Target<'_> {
 }
 
 /// The SHA-256 of the rest of `file` in hex, and its bytes.
-fn sha256(file: &mut File) -> std::io::Result<(String, u64)> {
+pub(super) fn sha256(file: &mut impl Read) -> std::io::Result<(String, u64)> {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0; 1 << 16];
     let mut bytes = 0;
