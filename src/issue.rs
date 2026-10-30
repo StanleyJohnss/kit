@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -95,8 +95,13 @@ pub struct FileArgs {
     /// Open the issue even when similar ones are open.
     #[arg(long)]
     new: bool,
-    /// Seconds to wait while another kit issue file on this machine runs.
-    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+    /// Seconds to wait while another kit issue file for the same repository runs.
+    #[arg(
+        long,
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(1..),
+        conflicts_with = "to"
+    )]
     timeout: u64,
 }
 
@@ -378,10 +383,22 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     let body = format!("{}\n\n---\n{}\n", text.trim_end(), footer(ctx));
     if let Some(number) = args.to {
         read(repo, number)?;
-        let body = format!("**{}**\n\n{body}", args.title.trim());
+        let body = format!("**{}**\n\n{body}", escape(args.title.trim()));
         return comment(repo, number, &body)?.print(ctx.json);
     }
-    let _lock = slot::issue_file(Duration::from_secs(args.timeout))?;
+    let _lock =
+        slot::issue_file(&repo.slug, Duration::from_secs(args.timeout)).map_err(|error| {
+            if error.is::<slot::Busy>() {
+                anyhow!(
+                    "another kit issue file for {} is still running after {}s; nothing was filed: \
+                 rerun the same command, not with --new",
+                    repo.slug,
+                    args.timeout
+                )
+            } else {
+                error
+            }
+        })?;
     if !args.new {
         let similar = similar(repo, &args.title)?;
         if !similar.is_empty() {
@@ -424,6 +441,18 @@ fn footer(ctx: &Ctx) -> String {
         Some(head) => format!("Filed with kit issue file from {place} at {head}."),
         None => format!("Filed with kit issue file from {place}."),
     }
+}
+
+/// `text` with Markdown's inline marks escaped, so a title shows as typed inside `**`.
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '|' | '&') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 /// The lowercase words of a title, without short and common ones.

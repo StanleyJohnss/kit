@@ -1231,9 +1231,10 @@ it. Without tea kit exits 3, outside git or without an origin 2. tea exits 0 on 
 so kit reads the status line of `tea api -i` and fails with the status and Gitea's message;
 when tea itself fails, kit prints what tea wrote. A tea call that has not finished after 60
 seconds (a proxy stall) is killed. A GET is then tried once more, with a note on stderr, since a
-plain rerun used to work; a second stall, or a stall of a write, fails the command, and a write
-is never repeated because it may have gone through. tea stays in kit's process group, so a
-Ctrl-C ends it with kit.
+plain rerun used to work, for at most what is left of the command's `--timeout` (`kit pr
+merge`) and not at all past it. A second stall fails the command (`no answer in 60s, twice`),
+and so does a stall of a write, which is never repeated because it may have gone through. tea
+stays in kit's process group, so a Ctrl-C ends it with kit.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
 is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
 `kit test` recorded (see `kit test`).
@@ -1558,7 +1559,7 @@ $ kit issue ls --state all
   tells).
 - `new --title T --body-file F` opens an issue.
 
-**`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--timeout 60]`**
+**`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--timeout 300]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
 issue in 26.
 
@@ -1586,12 +1587,16 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   `--label L` puts the repository's label of that name (any case) on it by id; when the
   repository has no such label the issue goes in without one and the line ends with a
   warning, which `--json` gives as `detail`.
-- A run that may open an issue holds the machine's `issue-file` slot from the listing to the
-  create, waiting up to `--timeout` seconds while another run holds it, so two runs on one
-  machine for the same bug cannot both find none similar and both open one. Runs on two
-  machines are not serialized.
-- `--to N` adds the text as a comment on N instead, under the title in bold and a blank line,
-  and prints `#N commented URL`; it does not take `--label`.
+- A run that may open an issue holds the repository's `issue-file-OWNER-REPO` slot in the
+  user's state directory (`<state>/slots`) from the listing to the create, waiting up to
+  `--timeout` seconds while another run holds it, so two runs of one user for the same bug
+  cannot both find none similar and both open one. Runs of other users or on other machines
+  are not serialized. When the slot stays busy, kit lists and files nothing and exits 1 with
+  `another kit issue file for OWNER/REPO is still running`. Rerun the same command: with
+  `--new` it would skip the check and could file the other run's bug a second time.
+- `--to N` adds the text as a comment on N instead, under the title in bold (Markdown marks in
+  it escaped) and a blank line, and prints `#N commented URL`; it takes neither `--label` nor
+  `--timeout`.
 - The issue or comment ends with a footer that says where the bug was found: `Filed with kit
   issue file from OWNER/REPO at SHA.`, with the current project's slug (its name without an
   origin) and the full SHA of its HEAD; `Filed with kit issue file from NAME.` in a project
