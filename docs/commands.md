@@ -1770,11 +1770,11 @@ Sundial's `serve.py`, written because `http.server`'s listen backlog of 5 droppe
 - It listens on 127.0.0.1:P and on [::1]:P where the machine has IPv6, with a backlog of 128,
   and prints `serving DIR at http://localhost:P/` once, then one line per request
   (`GET /a/ 200 3 KB`), which `kit dev start` sends to the log. It does not read kit.toml.
-- HTTP/1.1 GET and HEAD with keep-alive; any other method gets 405. A connection silent for 30
-  seconds is closed. At most 64 connections are served at once; the next ones wait in the
-  listen backlog until one ends. A request head over 16 KiB gets 431 and a malformed one 400.
-  After an error or a request with a body, the server answers, stops sending and reads what
-  the client still sends for up to 2 seconds before it closes, so the client gets the answer.
+- HTTP/1.1 GET and HEAD with keep-alive, each connection on a thread of its own; any other
+  method gets 405. A connection silent for 5 seconds is closed. A request head over 16 KiB
+  gets 431 and a malformed one 400. After an error or a request with a body, the server
+  answers, stops sending and reads what the client still sends for up to a second before it
+  closes, so the client gets the answer.
 - Paths are percent-decoded; a NUL or a `..` segment gets 400. A path that resolves, through
   symlinks too, outside DIR gets 404. A directory without the trailing slash gets a 301 to
   `path/` with the query kept, and `path/` serves `path/index.html`. An unknown path gets

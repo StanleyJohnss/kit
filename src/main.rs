@@ -142,9 +142,8 @@ fn main() -> ExitCode {
 
 impl Ctx {
     fn new(cli: &Cli) -> anyhow::Result<Ctx> {
-        // The keeper and the static server need no project, and a broken kit.toml around their
-        // directory must not stop them.
-        if matches!(cli.command, Command::BrowserKeeper(_) | Command::Dev(dev::Command::Serve(_))) {
+        // The keeper needs no project, and a broken kit.toml around its directory must not stop it.
+        if matches!(cli.command, Command::BrowserKeeper(_)) {
             return Ok(Ctx { json: cli.json, project: None });
         }
         let cwd = std::env::current_dir().context("reading the current directory")?;
@@ -157,6 +156,10 @@ impl Ctx {
             Some(dir) => absolute(&cwd.join(dir)),
             None => cwd,
         };
+        // The static server needs no project either, and a broken kit.toml must not stop it.
+        if matches!(cli.command, Command::Dev(dev::Command::Serve(_))) {
+            return Ok(Ctx { json: cli.json, project: None });
+        }
         let project = Project::find(&start);
         // Doctor reports a broken kit.toml itself, and kit sessions does not read it; every
         // other command stops on it.

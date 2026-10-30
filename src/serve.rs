@@ -12,7 +12,7 @@ use std::net::Shutdown;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,10 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
 use crate::output::{size, usage};
 
 /// How long a connection may stay silent, also between keep-alive requests.
-const IDLE: Duration = Duration::from_secs(30);
+const IDLE: Duration = Duration::from_secs(5);
 
-/// Connections served at once; the next ones are closed until one ends.
-const MAX_CONNECTIONS: usize = 64;
+/// How long one write to a slow client may take.
+const WRITE: Duration = Duration::from_secs(30);
 
 /// The largest request line plus headers.
 const MAX_HEAD: u64 = 16 * 1024;
@@ -60,12 +60,11 @@ pub fn run(args: Args) -> Result<()> {
     };
     log(&format!("serving {} at http://localhost:{port}/", root.display()));
     let root = Arc::new(root);
-    let slots = Arc::new(Slots::default());
     if let Some(v6) = v6 {
-        let (root, slots) = (root.clone(), slots.clone());
-        thread::spawn(move || accept(&v6, &root, &slots));
+        let root = root.clone();
+        thread::spawn(move || accept(&v6, &root));
     }
-    accept(&v4, &root, &slots);
+    accept(&v4, &root);
     Ok(())
 }
 
@@ -74,63 +73,20 @@ fn no_ipv6(error: &io::Error) -> bool {
         || matches!(error.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT))
 }
 
-/// Accepts a connection only while fewer than MAX_CONNECTIONS are served, so the others wait
-/// in the kernel's backlog instead of being dropped.
-fn accept(listener: &TcpListener, root: &Arc<PathBuf>, slots: &Arc<Slots>) {
+/// Serves each connection on a thread of its own, as Python's http.server does; an idle
+/// keep-alive connection ends after IDLE, so idle ones never hold up a new client.
+fn accept(listener: &TcpListener, root: &Arc<PathBuf>) {
     loop {
-        let slot = Slots::take(slots);
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(_) => {
-                // Out of file descriptors, say: let connections end before the next try.
-                drop(slot);
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
+        let Ok((stream, _)) = listener.accept() else {
+            // Out of file descriptors, say: let connections end before the next try.
+            thread::sleep(Duration::from_millis(10));
+            continue;
         };
-        let spare = stream.try_clone().ok();
         let root = root.clone();
-        let spawned = thread::Builder::new().spawn(move || {
-            let _slot = slot;
-            connection(stream, &root);
-        });
+        let spawned = thread::Builder::new().spawn(move || connection(stream, &root));
         if let Err(error) = spawned {
             log(&format!("kit: starting a connection thread: {error}"));
-            if let Some(mut stream) = spare {
-                let busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\
-                            Connection: close\r\n\r\n";
-                let _ = stream.write_all(busy.as_bytes());
-            }
         }
-    }
-}
-
-/// The connections being served, shared by both listeners.
-#[derive(Default)]
-struct Slots {
-    count: Mutex<usize>,
-    freed: Condvar,
-}
-
-impl Slots {
-    fn take(slots: &Arc<Slots>) -> Slot {
-        let mut count = slots.count.lock().unwrap_or_else(PoisonError::into_inner);
-        while *count >= MAX_CONNECTIONS {
-            count = slots.freed.wait(count).unwrap_or_else(PoisonError::into_inner);
-        }
-        *count += 1;
-        Slot(slots.clone())
-    }
-}
-
-/// One connection's place, given back when its thread ends, even by a panic.
-struct Slot(Arc<Slots>);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut count = self.0.count.lock().unwrap_or_else(PoisonError::into_inner);
-        *count -= 1;
-        self.0.freed.notify_one();
     }
 }
 
@@ -152,7 +108,7 @@ struct Request {
 
 fn connection(stream: TcpStream, root: &Path) {
     let _ = stream.set_read_timeout(Some(IDLE));
-    let _ = stream.set_write_timeout(Some(IDLE));
+    let _ = stream.set_write_timeout(Some(WRITE));
     let Ok(read) = stream.try_clone() else { return };
     let mut reader = BufReader::new(read);
     let mut writer = stream;
@@ -185,15 +141,19 @@ fn connection(stream: TcpStream, root: &Path) {
     }
 }
 
-/// Ends the sending side and reads what the client still sends for up to 2 seconds before
+/// Ends the sending side and reads what the client still sends for up to a second before
 /// the socket closes: closing with unread input makes the kernel send a reset, which can
 /// destroy the response before the client reads it.
 fn linger(writer: &TcpStream, reader: &mut BufReader<TcpStream>) {
     let _ = writer.shutdown(Shutdown::Write);
-    let _ = writer.set_read_timeout(Some(Duration::from_millis(500)));
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(1);
     let mut buffer = [0; 8192];
-    while Instant::now() < deadline {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let _ = writer.set_read_timeout(Some(left.min(Duration::from_millis(200))));
         if !matches!(reader.read(&mut buffer), Ok(1..)) {
             break;
         }
@@ -400,7 +360,12 @@ enum Range {
 fn byte_range(range: &str, total: u64) -> Range {
     let Some(spec) = range.strip_prefix("bytes=") else { return Range::Whole };
     let Some((first, last)) = spec.trim().split_once('-') else { return Range::Whole };
-    let number = |text: &str| text.trim().parse::<u64>().ok();
+    // Digits only: u64's parser would also take a leading `+`.
+    let number = |text: &str| {
+        let text = text.trim();
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| text.parse::<u64>().ok()).flatten()
+    };
     match (first.trim(), last.trim()) {
         ("", suffix) => match number(suffix) {
             None => Range::Whole,
