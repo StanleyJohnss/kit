@@ -69,6 +69,8 @@ pub struct Args {
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
     reduced_motion: Option<bool>,
+    #[command(flatten)]
+    time: page::clock::Time,
     /// Capture the whole page instead of the viewport. --full=false turns off kit.toml's full.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
@@ -360,6 +362,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             views.push(View::new(width, height, dpr, mobile, scheme == Scheme::Dark));
         }
     }
+    let distinct: HashSet<_> = views.iter().map(|view| (view.width, view.dark)).collect();
+    if distinct.len() < views.len() {
+        return Err(usage("the same width or scheme is listed twice"));
+    }
     // clap counts the --pages flag as given when it is off, so --base cannot require it.
     if args.base.is_some() && !args.pages {
         return Err(usage("--base goes with --pages"));
@@ -415,6 +421,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Ok((steps, paths, pages))
     };
     let (mut steps, paths, mut pages) = resolve(&url)?;
+    if let Some(steps) = &steps {
+        steps.view_deadline(Duration::from_secs(args.timeout))?;
+    }
     // REF's pages, named as the current ones in their own folder.
     let other_pages = |url: &str| match &compare {
         Some(compare) => {
@@ -424,6 +433,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         None => Ok(Vec::new()),
     };
     let mut others = other_pages(&url)?;
+    // It may exit 2, so before the captures are cleared and the servers start.
+    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
     let chromium = tools::chromium().map_err(missing)?.path;
     if let Some(compare) = &compare {
         compare.clear()?;
@@ -454,7 +465,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         wait_for: args.wait_for,
         settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        setup: page::setup(ctx.project.as_ref(), args.reduced_motion),
+        setup,
     };
     Ok(Plan {
         chromium,
@@ -563,11 +574,7 @@ fn output_paths(
         let scheme = scheme.map_or(String::new(), |name| format!("-{name}"));
         dir.join(format!("{stem}-{}{scheme}.{extension}", view.width))
     });
-    let paths: Vec<PathBuf> = paths.collect();
-    if paths.iter().collect::<HashSet<_>>().len() < paths.len() {
-        return Err(usage("the same width or scheme is listed twice"));
-    }
-    Ok(paths)
+    Ok(paths.collect())
 }
 
 /// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, and a local file
@@ -600,9 +607,9 @@ async fn capture(
     files: &mut Vec<FileResult>,
 ) -> Result<()> {
     let visit = page::visit(browser, load, view, async |page| {
-        let _: bool = evaluate(page, HIDE_CARET.into()).await?;
+        let _: bool = evaluate(page, hide_caret()).await?;
         let options = serde_json::to_string(&plan.prepare).unwrap_or_default();
-        let script = format!("({PREPARE})({options}, {FULL_PAGE_SIZE})");
+        let script = format!("({PREPARE})({options}, {FULL_PAGE_SIZE}, {OPEN_ROOTS})");
         if let Some(selector) = evaluate::<Option<String>>(page, script).await? {
             let error = format!("--hide or [page] hide {selector}: not a CSS selector");
             return Err(Stop::Failed(usage(error)));
@@ -720,25 +727,43 @@ fn sent_format(plan: &Plan) -> Format {
     if plan.slice.is_some() || plan.look { Format::Png } else { plan.format }
 }
 
-/// What Playwright does before a screenshot: a style without the text caret in the document,
-/// its shadow roots and the frames kit can reach.
-const HIDE_CARET: &str = "(() => {
-  const hide = (root) => {
-    const document = root.ownerDocument || root;
-    const style = document.createElement('style');
-    style.textContent = '*:not(#kit-caret.kit-caret) { caret-color: transparent !important; }';
-    (root.head || root.documentElement || root).appendChild(style);
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (node.shadowRoot) hide(node.shadowRoot);
-      try {
-        if (node.contentDocument) hide(node.contentDocument);
-      } catch {}
+/// The script that hides the text caret before a capture, as Playwright does, in the document,
+/// its open shadow roots and the same-origin frames kit can reach.
+fn hide_caret() -> String {
+    format!("({HIDE_CARET})({OPEN_ROOTS})")
+}
+
+/// The caret rule is a constructed sheet: a page CSP without 'unsafe-inline' refuses a
+/// `<style>` element and logs the refusal as a console error, and a CSP does not govern a
+/// constructed sheet. A sheet cannot be adopted by another document, so each frame's document
+/// gets its own, made by its own window.
+const HIDE_CARET: &str = "(openRoots) => {
+  const hide = (document) => {
+    const sheet = new document.defaultView.CSSStyleSheet();
+    sheet.replaceSync('*:not(#kit-caret.kit-caret) { caret-color: transparent !important; }');
+    for (const root of openRoots(document)) {
+      root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+      for (const frame of root.querySelectorAll('iframe, frame, object')) {
+        try {
+          if (frame.contentDocument) hide(frame.contentDocument);
+        } catch {}
+      }
     }
   };
   hide(document);
   return true;
-})()";
+}";
+
+/// A document and its open shadow roots, nested ones included.
+const OPEN_ROOTS: &str = "(document) => {
+  const roots = [document];
+  for (let index = 0; index < roots.length; index++) {
+    for (const element of roots[index].querySelectorAll('*')) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+    }
+  }
+  return roots;
+}";
 
 /// The captures of one view: the matches of `--selector`, the `--clip` box, the whole page or
 /// the viewport.
@@ -882,9 +907,9 @@ pub async fn element_clip(
 }
 
 /// `--hide`, the `[page]` hide list and `--unstick`, given the page's size, in the document and
-/// its open shadow roots; it returns the first selector the browser does not parse, or null. A
-/// hidden element keeps its space (`visibility: hidden`). Sticky elements become static. Fixed
-/// ones in the viewport become absolute with their size, without transitions, as far from the
+/// its open shadow roots (`OPEN_ROOTS`); it returns the first selector the browser does not
+/// parse, or null. A hidden element keeps its space (`visibility: hidden`). Sticky elements
+/// become static. Fixed ones in the viewport become absolute with their size, without transitions, as far from the
 /// left of the page as from the left of the viewport and at the same distance from the top of
 /// the page as from the top of the viewport, or from the bottom when their middle is below the
 /// middle of the viewport: a full-height sidebar stays at the top. A fixed element with a size
@@ -892,13 +917,8 @@ pub async fn element_clip(
 /// it would enlarge the page, and left fixed it would be painted under the first viewport of a
 /// capture beyond it. A fixed element with no size, such as a wrapper of toasts, is moved like
 /// the others.
-const PREPARE: &str = "(options, [, pageHeight]) => {
-  const roots = [document];
-  for (let index = 0; index < roots.length; index++) {
-    for (const element of roots[index].querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-    }
-  }
+const PREPARE: &str = "(options, [, pageHeight], openRoots) => {
+  const roots = openRoots(document);
   if (options.hide.length) {
     const sheet = new CSSStyleSheet();
     for (const selector of options.hide) {
