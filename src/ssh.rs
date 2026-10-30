@@ -150,11 +150,17 @@ fn parse_time(text: &str) -> Result<Time, String> {
         Some(_) => None,
     };
     // A month or day out of range, such as 2026-13-01 or 2026-02-30, which the host would
-    // refuse, and a date before 1970, which no log holds.
-    let real = date_ok && crate::sessions::seconds(&format!("{date}T00:00:00")).is_some();
+    // refuse, and a date before 1970-01-02, which no log holds: the time is on the host's
+    // clock, so `1970-01-01 01:00` at UTC+3 is before the epoch, and a day later stays after it
+    // at any offset up to 14 hours.
+    let real = date_ok
+        && crate::sessions::seconds(&format!("{date}T00:00:00")).is_some_and(|s| s >= 86_400);
     match time {
         Some(time) if real => Ok(Time::At(date.to_string(), time)),
-        _ => Err("expected 15m, 2h, 1d, or a date from 1970 on, YYYY-MM-DD[ HH:MM[:SS]]".into()),
+        _ => {
+            Err("expected 15m, 2h, 1d, or a date from 1970-01-02 on, YYYY-MM-DD[ HH:MM[:SS]]"
+                .into())
+        }
     }
 }
 
@@ -238,7 +244,7 @@ fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
         script: None,
         input: [b"{ ", command.as_bytes(), b"\n}\n"].concat(),
         command: Some(command),
-        interpreter: "bash -s".to_string(),
+        interpreter: "sh -s".to_string(),
         write: false,
         timeout: args.timeout,
         // Room for a journal's boot lines and the errors the host prints besides the N lines.
@@ -247,81 +253,110 @@ fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
     execute(ctx, job, out.as_deref())
 }
 
-/// The bash commands that print the last lines: every value from the arguments is one quoted
-/// word, so the host's shell reads it back as it was given. A filter that matches nothing exits
-/// 0; an error, such as a missing file or container or a bad pattern, keeps its code.
+/// The POSIX sh commands that print the last lines, so a host without bash, such as Alpine's
+/// BusyBox, runs them too: every value from the arguments is one quoted word, so the host's
+/// shell reads it back as it was given. A filter that matches nothing exits 0; an error, such
+/// as a missing file or container or a bad pattern, keeps its code.
 fn remote_command(args: &ReadArgs) -> String {
-    let lines = args.lines;
-    let grep = args.grep.as_deref().map(|pattern| {
-        let case = if args.ignore_case { " -i" } else { "" };
-        format!("{{ grep -E{case} -e {} ", quote(pattern))
-    });
-    // grep exits 1 when no line matched, 2 on an error; the group is a pipeline's own subshell.
-    let matched = "|| { s=$?; [ $s = 1 ] || exit $s; }; }";
-    let times = |form: fn(&Time) -> String| {
-        let mut flags = String::new();
-        for (flag, time) in [("--since", &args.since), ("--until", &args.until)] {
-            if let Some(time) = time {
-                flags.push_str(&format!(" {flag}={}", quote(&form(time))));
-            }
-        }
-        flags
-    };
     if let Some(unit) = &args.unit {
-        let user = if args.user { " --user" } else { "" };
-        let since = times(Time::journal);
-        let journal =
-            format!("journalctl --no-pager -o short-iso{user} --unit={}{since}", quote(unit));
-        let Some(pattern) = &args.grep else {
-            return format!("{journal} -n {lines}");
-        };
-        // -n with -g stops at the N newest matching entries, where tail would wait for the
-        // whole journal. journalctl 255 prints them newest first even without -r, so kit asks
-        // for that order and awk turns the entries around, keeping each entry's indented
-        // continuation lines under it. It drops the `-- Boot ID --` lines, which name the boot
-        // on the wrong side once the entries are turned around. -g exits 1 both when nothing
-        // matched, printing `-- No entries --` on stdout, and on a bad pattern, with the error
-        // on stderr.
-        let case = if args.ignore_case { "no" } else { "yes" };
-        return format!(
-            "out=$({journal} --grep={} --case-sensitive={case} -r -n {lines})\n\
-             status=$?\n\
-             if [ $status = 0 ]; then\n\
-             printf '%s\\n' \"$out\" | awk '/^-- (Boot [0-9a-f]+|Reboot) --$/ {{ next }} \
-             /^[[:space:]]/ && n {{ e[n] = e[n] \"\\n\" $0; next }} \
-             {{ e[++n] = $0 }} END {{ while (n) print e[n--] }}'\n\
-             else\n\
-             [ -n \"$out\" ] && printf '%s\\n' \"$out\"\n\
-             [ $status = 1 ] && [ \"$out\" = '-- No entries --' ] && status=0\n\
-             fi\n\
-             exit $status",
-            quote(pattern)
-        );
+        return journal(args, unit);
     }
-    if let Some(container) = &args.container {
-        let container = quote(container);
-        let since = times(Time::docker);
-        let Some(grep) = grep else {
-            return format!("docker logs --timestamps --tail {lines}{since} -- {container} 2>&1");
-        };
-        // grep would filter out docker's own error for a missing container.
-        return format!(
-            "set -o pipefail\n\
-             docker inspect --type container --format . -- {container} >/dev/null || exit\n\
-             docker logs --timestamps{since} -- {container} 2>&1 | {grep}{matched} | tail -n {lines}"
-        );
+    if let Some(name) = &args.container {
+        return container(args, name);
     }
-    let path = args.file.as_deref().unwrap_or_default();
+    file(args, args.file.as_deref().unwrap_or_default())
+}
+
+/// `grep -E [-i] -e REGEX` for `--grep`.
+fn grep(args: &ReadArgs) -> Option<String> {
+    let case = if args.ignore_case { " -i" } else { "" };
+    let pattern = args.grep.as_deref()?;
+    Some(format!("grep -E{case} -e {}", quote(pattern)))
+}
+
+/// ` --since=T --until=T` in the form the reading command takes.
+fn times(args: &ReadArgs, form: fn(&Time) -> String) -> String {
+    let mut flags = String::new();
+    for (flag, time) in [("--since", &args.since), ("--until", &args.until)] {
+        if let Some(time) = time {
+            flags.push_str(&format!(" {flag}={}", quote(&form(time))));
+        }
+    }
+    flags
+}
+
+/// Keeps the last lines of `filter`, a command that ends in grep, and exits with grep's code,
+/// 0 when no line matched (grep's 1). POSIX sh has no `pipefail`, so the code leaves the
+/// pipeline through fd 3, which `$( )` reads, while tail writes to the output through fd 4.
+fn last_matches(filter: &str, lines: u64) -> String {
+    format!(
+        "exec 4>&1\n\
+         s=$( {{ {{ {filter}; echo $? >&3; }} | tail -n {lines} >&4; }} 3>&1 )\n\
+         [ \"$s\" = 1 ] && s=0\n\
+         exit $s"
+    )
+}
+
+/// `--unit`: the unit's journal through journalctl.
+fn journal(args: &ReadArgs, unit: &str) -> String {
+    let lines = args.lines;
+    let user = if args.user { " --user" } else { "" };
+    let since = times(args, Time::journal);
+    let journal = format!("journalctl --no-pager -o short-iso{user} --unit={}{since}", quote(unit));
+    let Some(pattern) = &args.grep else {
+        return format!("{journal} -n {lines}");
+    };
+    // -n with -g stops at the N newest matching entries, where tail would wait for the
+    // whole journal. journalctl 255 prints them newest first even without -r, so kit asks
+    // for that order and awk turns the entries around, keeping each entry's indented
+    // continuation lines under it. It drops the `-- Boot ID --` lines, which name the boot
+    // on the wrong side once the entries are turned around. -g exits 1 both when nothing
+    // matched, printing `-- No entries --` on stdout, and on a bad pattern, with the error
+    // on stderr.
+    let case = if args.ignore_case { "no" } else { "yes" };
+    format!(
+        "out=$({journal} --grep={} --case-sensitive={case} -r -n {lines})\n\
+         status=$?\n\
+         if [ $status = 0 ]; then\n\
+         printf '%s\\n' \"$out\" | awk '/^-- (Boot [0-9a-f]+|Reboot) --$/ {{ next }} \
+         /^[[:space:]]/ && n {{ e[n] = e[n] \"\\n\" $0; next }} \
+         {{ e[++n] = $0 }} END {{ while (n) print e[n--] }}'\n\
+         else\n\
+         [ -n \"$out\" ] && printf '%s\\n' \"$out\"\n\
+         [ $status = 1 ] && [ \"$out\" = '-- No entries --' ] && status=0\n\
+         fi\n\
+         exit $status",
+        quote(pattern)
+    )
+}
+
+/// `--container`: the container's log, stdout and stderr, through docker logs.
+fn container(args: &ReadArgs, name: &str) -> String {
+    let lines = args.lines;
+    let name = quote(name);
+    let since = times(args, Time::docker);
+    let Some(grep) = grep(args) else {
+        return format!("docker logs --timestamps --tail {lines}{since} -- {name} 2>&1");
+    };
+    // grep would filter out docker's own error for a missing container.
+    let filter = format!("docker logs --timestamps{since} -- {name} 2>&1 | {grep}");
+    format!(
+        "docker inspect --type container --format . -- {name} >/dev/null || exit\n{}",
+        last_matches(&filter, lines)
+    )
+}
+
+/// `--file`: the file's last lines through tail.
+fn file(args: &ReadArgs, path: &str) -> String {
+    let lines = args.lines;
     // The local shell expands an unquoted ~ to the local home; a quoted one is the host's.
     let path = match path.strip_prefix('~') {
         Some("") => "\"$HOME\"".to_string(),
         Some(rest) if rest.starts_with('/') => format!("\"$HOME\"{}", quote(rest)),
         _ => quote(path),
     };
-    match grep {
-        Some(grep) => {
-            format!("set -o pipefail\n{grep}-- {path} {matched} | tail -n {lines}")
-        }
+    match grep(args) {
+        Some(grep) => last_matches(&format!("{grep} -- {path}"), lines),
         None => format!("tail -n {lines} -- {path}"),
     }
 }
