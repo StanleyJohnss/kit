@@ -1818,9 +1818,10 @@ results have printed. `--live` checks a production site over HTTP as well, or al
 are, in order:
 
 - `--page PATH`, repeated for more pages, on TARGET, the dev server and `--live` alike, each
-  page once: a path such as `/account/?state=trial`, or a URL on the origin of TARGET or `--live`,
-  whose path goes onto each site checked. A URL on another host exits 2 before a server starts
-  or a page loads;
+  page once: a path such as `/account/?state=trial`, a relative one such as `pricing` or `?x=1`
+  that resolves against the site's URL, or a URL on the origin of TARGET or `--live`, whose
+  path goes onto each site checked. A URL on another host, and with `--serve` a path without a
+  leading slash, exit 2 before a server starts or a page loads;
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
   with their production host replaced by TARGET's; a gzipped sitemap is read unpacked, and a
@@ -1866,8 +1867,8 @@ kit: problems on 4 of 22 pages
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
   sandboxed frames, where axe cannot run and would hold the audit up. A page that is not HTML,
   such as a feed, is not audited;
-- `viewport`: an HTML page that answered 2xx without `<meta name="viewport">`, checked once,
-  at the first width under 600;
+- `viewport`: an HTML page without `<meta name="viewport">`, checked once at the first width
+  under 600 where it answered 2xx or with a status the browser does not know;
 - `axe failed`: the audit itself failed, such as when the page's own axe-core is running, one
   line per message with the widths it failed at, as `axe failed (390): …`; the width's other
   checks stand;

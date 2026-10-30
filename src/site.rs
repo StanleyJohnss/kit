@@ -169,6 +169,11 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let live_pages = live.as_ref().map(|live| pages_on(live, &paths, listed)).transpose()?;
     if let Some(name) = &args.serve {
         dev::served_project(ctx, name)?;
+        // The server's paths start with a slash, as `--serve`'s targets do elsewhere.
+        for (page, path) in args.page.iter().zip(&paths) {
+            dev::stand_in(path)
+                .map_err(|_| usage(format!("--page {page}: with --serve a path such as /a/")))?;
+        }
         pages_on(&Url::parse(&dev::stand_in("/")?)?, &paths, listed)?;
     }
     let timeout = Duration::from_secs(args.timeout);
@@ -224,11 +229,14 @@ fn distinct(mut widths: Vec<u32>) -> Vec<u32> {
 /// The `--page` values as paths: a URL on the origin of one of `sites` gives its path, query
 /// and fragment, which go onto every site checked, as a sitemap's URLs do.
 fn page_paths(given: &[String], sites: &[&Url]) -> Result<Vec<String>> {
+    // A path stays on every site or on none, so any base checks it; a relative one, such as
+    // `pricing` or `?x=1`, resolves against each site's URL later.
+    let stand_in = Url::parse(&dev::stand_in("/")?)?;
     let path = |page: &String| {
         let url = Url::parse(page).ok();
         let url = url.filter(|url| sites.iter().any(|site| site.origin() == url.origin()));
         let path = url.as_ref().map_or(page.as_str(), |url| &url[url::Position::BeforePath..]);
-        dev::stand_in(path).map(|_| path.to_owned()).map_err(|_| {
+        page::on_site(&stand_in, path).map(|_| path.to_owned()).ok_or_else(|| {
             let sites: Vec<String> =
                 sites.iter().map(|site| site.origin().ascii_serialization()).collect();
             match sites.is_empty() {
@@ -357,9 +365,11 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>) -> Result<Vec<Report
                 for warning in visit.warnings {
                     once(&mut report.warnings, warning);
                 }
-                viewport_asked |= ask_viewport;
-                // A missing or failing page, such as a bare 404, needs no viewport tag.
-                if no_viewport && (200..300).contains(&checked.status) {
+                // A missing or failing page, such as a bare 404, needs no viewport tag, and a
+                // later phone width asks again; status 0 is unknown, as for file://.
+                let usable = checked.status == 0 || (200..300).contains(&checked.status);
+                viewport_asked |= ask_viewport && usable;
+                if no_viewport && usable {
                     once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
                 }
                 if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
