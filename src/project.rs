@@ -238,6 +238,12 @@ fn temp_base() -> PathBuf {
     env::temp_dir().join(format!("kit-{}", uid()))
 }
 
+/// The directory for `command`'s results without `--out`, not created: a command that still
+/// has checks to run names its files first and calls `default_out` once they pass.
+pub fn out_dir(project: Option<&Project>, command: &str) -> PathBuf {
+    out_base(project).0.join(command)
+}
+
 /// The directory for `command`'s results without `--out`, created if missing.
 pub fn default_out(project: Option<&Project>, command: &str) -> Result<PathBuf> {
     let (base, kind) = out_base(project);
