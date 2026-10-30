@@ -37,7 +37,7 @@ use crate::soundtrack::{Mix, MusicArgs, Temp};
 use crate::{doctor, process, slot, soundtrack, tools};
 
 mod music;
-mod video;
+pub(crate) mod video;
 
 #[derive(clap::Subcommand)]
 pub enum Command {

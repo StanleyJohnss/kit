@@ -6,7 +6,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command as Process;
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,9 +19,9 @@ use image::imageops::{self, FilterType};
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Rgb, RgbImage, Rgba};
 use serde::Serialize;
 
-use crate::Ctx;
-use crate::output::{FileResult, print_files, print_json, size, usage};
+use crate::output::{FileResult, missing, print_files, print_json, size, usage};
 use crate::project::{default_out, uid};
+use crate::{Ctx, doctor, film, tools};
 
 mod dirs;
 mod sheet;
@@ -71,12 +73,15 @@ pub struct ZoomArgs {
     /// The scale factor, such as 8 or 0.5.
     #[arg(long, required_unless_present = "width", conflicts_with = "width")]
     scale: Option<f64>,
-    /// The width to scale to, keeping the aspect ratio.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    width: Option<u32>,
+    /// The widths to scale to, comma-separated, keeping the aspect ratio.
+    #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u32).range(1..))]
+    width: Vec<u32>,
     /// nearest or smooth (Lanczos) [default: nearest to enlarge an image up to 64 px].
     #[arg(long)]
     filter: Option<Filter>,
+    /// Flatten onto this colour: #rgb, #rrggbb, #rrggbbaa, white or black.
+    #[arg(long, value_parser = color)]
+    bg: Option<Rgba<u8>>,
     /// The output file or directory [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -127,10 +132,20 @@ pub struct DiffArgs {
 pub struct ConvertArgs {
     #[arg(required = true)]
     files: Vec<PathBuf>,
-    /// png, png8 (256 colours), jpeg with an optional quality such as jpeg:70, or webp
-    /// (lossless).
+    /// png, png8 (256 colours), jpeg with an optional quality such as jpeg:70, webp
+    /// (lossless) or webp:QUALITY (lossy, through ffmpeg).
     #[arg(long)]
     format: Format,
+    /// Widths to scale to, comma-separated; each result is NAME-WIDTH, and a width above an
+    /// image's own is skipped.
+    #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u32).range(1..))]
+    width: Vec<u32>,
+    /// Flatten onto this colour: #rgb, #rrggbb, #rrggbbaa, white or black.
+    #[arg(long, value_parser = color)]
+    bg: Option<Rgba<u8>>,
+    /// Keep a result that is not older than its input.
+    #[arg(long)]
+    fresh: bool,
     /// The output file or directory [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -143,7 +158,7 @@ pub enum Format {
     /// PNG with a palette of 256 colours, dithered.
     Png8,
     Jpeg(u8),
-    /// WebP, lossless without a quality. Only Chromium encodes the lossy one, for `kit render`.
+    /// WebP, lossless without a quality; ffmpeg's libwebp encodes the lossy one.
     Webp(Option<u8>),
 }
 
@@ -240,6 +255,29 @@ pub fn four<T: FromStr>(text: &str) -> Result<[T; 4], String> {
     parts.try_into().map_err(|_| wrong())
 }
 
+/// Parses a colour: `#rgb`, `#rrggbb`, `#rrggbbaa`, `white` or `black`.
+pub fn color(text: &str) -> Result<Rgba<u8>, String> {
+    let wrong = || format!("{text}: use #rgb, #rrggbb, #rrggbbaa, white or black");
+    match text.to_ascii_lowercase().as_str() {
+        "white" => return Ok(Rgba([255, 255, 255, 255])),
+        "black" => return Ok(Rgba([0, 0, 0, 255])),
+        _ => {}
+    }
+    let hex = text.strip_prefix('#').ok_or_else(wrong)?;
+    let digits: Vec<u8> = hex
+        .chars()
+        .map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect::<Option<_>>()
+        .ok_or_else(wrong)?;
+    let mut channels: Vec<u8> = match digits.len() {
+        3 => digits.iter().map(|digit| digit * 17).collect(),
+        6 | 8 => digits.chunks(2).map(|pair| pair[0] * 16 + pair[1]).collect(),
+        _ => return Err(wrong()),
+    };
+    channels.resize(4, u8::MAX);
+    Ok(Rgba(channels.try_into().expect("four channels")))
+}
+
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Info { files } => info(ctx, &files),
@@ -292,33 +330,102 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
 }
 
 fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
-    let suffix = match (args.scale, args.width) {
-        (Some(scale), _) if scale > 0.0 => format!("-x{scale}"),
-        (Some(_), _) => return Err(usage("--scale must be above 0")),
-        (None, Some(width)) => format!("-w{width}"),
-        (None, None) => unreachable!("clap requires --scale or --width"),
+    let sizes: Vec<_> = match args.scale {
+        Some(scale) if scale > 0.0 => vec![(format!("-x{scale}"), Some(Resize::Scale(scale)))],
+        Some(_) => return Err(usage("--scale must be above 0")),
+        None => args.width.iter().map(|&w| (format!("-w{w}"), Some(Resize::Width(w)))).collect(),
     };
-    let size = |input: &Input| match (args.scale, args.width) {
-        (Some(scale), _) => input.scaled(scale),
-        (None, to_width) => input.at_width(to_width.unwrap_or(input.width)),
-    };
-    let mut jobs = plan(ctx, &args.files, args.out.as_deref(), &suffix, None)?;
-    for job in &mut jobs {
-        let (to_width, to_height) = size(&job.input);
-        check_size(to_width, to_height, job.format)?;
-        job.input.draw_at((to_width, to_height));
+    let (jobs, exact) = sized_jobs(ctx, &args.files, args.out.as_deref(), None, &sizes)?;
+    check_paths(&jobs, &[], exact)?;
+    let (filter, bg) = (args.filter, args.bg);
+    finish(ctx, write_all(&jobs, None, |job, image| remake(job, image, filter, bg)))
+}
+
+/// How a result is scaled.
+#[derive(Clone, Copy)]
+enum Resize {
+    Scale(f64),
+    Width(u32),
+}
+
+/// The jobs of every input at every size of `sizes`, each with the suffix of its name, input by
+/// input, so that `write_all` decodes a picture once for all its sizes. Each job's size is
+/// checked, and an SVG is drawn at it. Returns them, and whether `--out` named the file.
+fn sized_jobs(
+    ctx: &Ctx,
+    files: &[PathBuf],
+    out: Option<&Path>,
+    asked: Option<Format>,
+    sizes: &[(String, Option<Resize>)],
+) -> Result<(Vec<Job>, bool)> {
+    let mut each = Vec::new();
+    let mut exact = false;
+    for (suffix, resize) in sizes {
+        let (mut jobs, named) = name_results(ctx, files, out, suffix, asked, None)?;
+        if named && sizes.len() > 1 {
+            return Err(usage("with several widths, --out must be a directory"));
+        }
+        for job in &mut jobs {
+            let to = match resize {
+                Some(Resize::Scale(scale)) => job.input.scaled(*scale),
+                Some(Resize::Width(width)) => job.input.at_width(*width),
+                None => (job.input.width, job.input.height),
+            };
+            check_size(to.0, to.1, job.format)?;
+            job.input.draw_at(to);
+            job.to = to;
+        }
+        exact = named;
+        each.push(jobs.into_iter());
     }
-    finish(
-        ctx,
-        write_all(&jobs, None, |job, image| {
-            let (to_width, to_height) = size(&job.input);
-            if image.dimensions() == (to_width, to_height) {
-                return None;
-            }
-            let filter = filter_for(image.dimensions(), to_width, args.filter);
-            Some(resize(image, to_width, to_height, filter))
-        }),
-    )
+    let mut jobs = Vec::new();
+    for _ in files {
+        jobs.extend(each.iter_mut().filter_map(Iterator::next));
+    }
+    Ok((jobs, exact))
+}
+
+/// The result of a job of `zoom` or `convert`: the image at the job's size, flattened onto `bg`,
+/// or `None` for the image as it is.
+fn remake(
+    job: &Job,
+    image: &DynamicImage,
+    filter: Option<Filter>,
+    bg: Option<Rgba<u8>>,
+) -> Option<DynamicImage> {
+    let (to_width, to_height) = job.to;
+    let resized = (image.dimensions() != job.to).then(|| {
+        let filter = filter_for(image.dimensions(), to_width, filter);
+        resize(image, to_width, to_height, filter)
+    });
+    match bg {
+        Some(bg) => Some(flatten(resized.as_ref().unwrap_or(image), bg)),
+        None => resized,
+    }
+}
+
+/// `image` over a background of `bg`: opaque, unless `bg` is not.
+fn flatten(image: &DynamicImage, bg: Rgba<u8>) -> DynamicImage {
+    let mut rgba = image.to_rgba8();
+    let [r, g, b, back] = bg.0.map(u32::from);
+    for pixel in rgba.pixels_mut() {
+        let front = u32::from(pixel[3]);
+        // Alpha in 255ths of 255ths: the front's own and what the background adds below it.
+        let (own, below) = (front * 255, back * (255 - front));
+        let alpha = own + below;
+        if alpha == 0 {
+            continue;
+        }
+        for (channel, under) in pixel.0[..3].iter_mut().zip([r, g, b]) {
+            *channel = ((u32::from(*channel) * own + under * below + alpha / 2) / alpha) as u8;
+        }
+        pixel[3] = ((alpha + 127) / 255) as u8;
+    }
+    if back == 255 {
+        DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba).to_rgb8())
+    } else {
+        DynamicImage::ImageRgba8(rgba)
+    }
 }
 
 /// Nearest-neighbour to enlarge an image of up to 64 px, such as an icon, and Lanczos otherwise,
@@ -333,14 +440,62 @@ pub fn filter_for((width, height): (u32, u32), to_width: u32, asked: Option<Filt
 }
 
 fn convert(ctx: &Ctx, args: ConvertArgs) -> Result<()> {
+    let sizes: Vec<_> = match args.width.as_slice() {
+        [] => vec![(String::new(), None)],
+        widths => widths.iter().map(|&w| (format!("-{w}"), Some(Resize::Width(w)))).collect(),
+    };
+    let out = args.out.as_deref();
+    let (jobs, exact) = sized_jobs(ctx, &args.files, out, Some(args.format), &sizes)?;
+    check_paths(&jobs, &[], exact)?;
     if let Format::Webp(Some(_)) = args.format {
-        return Err(usage("kit writes lossy WebP only from an HTML template: use kit render"));
+        webp_ffmpeg()?;
     }
-    let jobs = plan(ctx, &args.files, args.out.as_deref(), "", Some(args.format))?;
-    for job in &jobs {
-        check_size(job.input.width, job.input.height, job.format)?;
+    let mut kept = Vec::new();
+    for mut job in jobs {
+        // As folio's optimize-images.mjs, a picture is never enlarged; an SVG is drawn anew.
+        if job.input.svg.is_none() && job.to.0 > job.input.width {
+            let (path, to, width) = (job.input.path.display(), job.to.0, job.input.width);
+            eprintln!("kit: warning: {path}: {to} px is wider than the image, {width} px; skipped");
+            continue;
+        }
+        job.fresh = args.fresh;
+        kept.push(job);
     }
-    finish(ctx, write_all(&jobs, None, |_, _| None))
+    finish(ctx, write_all(&kept, None, |job, image| remake(job, image, None, args.bg)))
+}
+
+/// ffmpeg with the libwebp encoder, which writes lossy WebP; looked up once.
+fn webp_ffmpeg() -> Result<PathBuf> {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(ffmpeg) = FOUND.get() {
+        return Ok(ffmpeg.clone());
+    }
+    let hint = doctor::install_hint("ffmpeg");
+    let ffmpeg = tools::on_path("ffmpeg")
+        .ok_or_else(|| missing(format!("no ffmpeg, which encodes lossy WebP: {hint}")))?;
+    let encoders = Process::new(&ffmpeg).args(["-hide_banner", "-encoders"]).output()?;
+    let listed = String::from_utf8_lossy(&encoders.stdout);
+    if !listed.lines().any(|line| line.split_whitespace().nth(1) == Some("libwebp")) {
+        return Err(missing(format!(
+            "{} has no libwebp encoder for lossy WebP: {hint}, or use webp for lossless",
+            ffmpeg.display()
+        )));
+    }
+    Ok(FOUND.get_or_init(|| ffmpeg).clone())
+}
+
+/// Writes `image` to `path` as lossy WebP at `quality` through ffmpeg's libwebp, with the effort
+/// folio's sharp uses, keeping transparency. Returns the size written.
+fn lossy_webp(image: &DynamicImage, path: &Path, quality: u8) -> Result<u64> {
+    let ffmpeg = webp_ffmpeg()?;
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    film::video::write_with(&ffmpeg, path, Some(rgba.into_raw()), |command| {
+        let size = format!("{width}x{height}");
+        command.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-i", "pipe:0"]);
+        command.args(["-frames:v", "1", "-c:v", "libwebp", "-quality", &quality.to_string()]);
+        command.args(["-compression_level", "6", "-f", "webp"]);
+    })
 }
 
 fn slice(ctx: &Ctx, args: SliceArgs) -> Result<()> {
@@ -433,7 +588,7 @@ fn cut_capture(
 ) -> Result<()> {
     let (width, total) = image.dimensions();
     let input = Input { path: path.to_path_buf(), format, width, height: total, svg: None };
-    let base = Job { input, path: path.to_path_buf(), format, rows: None, warnings: Vec::new() };
+    let base = Job::new(input, path.to_path_buf(), format);
     let jobs = strip_jobs(vec![base], height, 0, None)?;
     check_paths(&jobs, &[], false)?;
     let (strips, failure) = write_all(&jobs, Some(image), |job, image| cut_strip(job, image, None));
@@ -450,13 +605,9 @@ fn strip_jobs(bases: Vec<Job>, height: u32, overlap: u32, scale: Option<f64>) ->
         for (index, (top, rows)) in rows.into_iter().enumerate() {
             let (width, strip_height) = scaled_size(base.input.width, rows, scale);
             check_size(width, strip_height, base.format)?;
-            jobs.push(Job {
-                input: base.input.clone(),
-                path: part_path(&base.path, index + 1, base.format),
-                format: base.format,
-                rows: Some((top, rows)),
-                warnings: Vec::new(),
-            });
+            let path = part_path(&base.path, index + 1, base.format);
+            let job = Job::new(base.input.clone(), path, base.format);
+            jobs.push(Job { rows: Some((top, rows)), ..job });
         }
         if let Some(warning) = stale_parts(&base.path, count, base.format) {
             jobs.last_mut().expect("an image has a strip").warnings.push(warning);
@@ -790,8 +941,19 @@ struct Job {
     format: Format,
     /// For a strip: its top row and height in the input.
     rows: Option<(u32, u32)>,
+    /// The size of the result of `zoom` and `convert`.
+    to: (u32, u32),
+    /// Whether a result that is not older than the input is kept.
+    fresh: bool,
     /// Warnings for the result's line.
     warnings: Vec<String>,
+}
+
+impl Job {
+    fn new(input: Input, path: PathBuf, format: Format) -> Job {
+        let to = (input.width, input.height);
+        Job { input, path, format, rows: None, to, fresh: false, warnings: Vec::new() }
+    }
 }
 
 /// Names and checks every result before anything is written: `name_results`, then
@@ -844,7 +1006,7 @@ fn name_results(
             (Some(file), Some(_)) => shown(file)?,
             _ => shown(&dir.join(format!("{}{suffix}.{}", stem(file), format.extension())))?,
         };
-        jobs.push(Job { input, path, format, rows: None, warnings: Vec::new() });
+        jobs.push(Job::new(input, path, format));
     }
     Ok((jobs, named.is_some()))
 }
@@ -929,7 +1091,7 @@ fn write_all(
 ) -> (Vec<FileResult>, Option<anyhow::Error>) {
     let mut results = Vec::new();
     let mut written = HashSet::new();
-    let mut decoded = jobs.first().zip(taken).map(|(job, image)| (job.input.path.as_path(), image));
+    let mut decoded = jobs.first().zip(taken).map(|(job, image)| (&job.input, image));
     for job in jobs {
         match write_job(job, &written, &mut decoded, &mut make) {
             Ok(mut result) => {
@@ -944,11 +1106,11 @@ fn write_all(
 }
 
 /// Writes the image of one job. The strips of an input come one after another, so `decoded`
-/// keeps the input of the job before.
+/// keeps the input of the job before, unless it is an SVG drawn at another size.
 fn write_job<'a>(
     job: &'a Job,
     written: &HashSet<(u64, u64)>,
-    decoded: &mut Option<(&'a Path, DynamicImage)>,
+    decoded: &mut Option<(&'a Input, DynamicImage)>,
     make: &mut impl FnMut(&Job, &DynamicImage) -> Option<DynamicImage>,
 ) -> Result<FileResult> {
     // Names that did not exist can turn out to be one file, as APFS ignores Unicode
@@ -957,13 +1119,31 @@ fn write_job<'a>(
         let path = job.path.display();
         return Err(usage(format!("{path}: another result has just been written there")));
     }
-    if decoded.as_ref().is_none_or(|(path, _)| *path != job.input.path) {
+    if job.fresh
+        && let Some(kept) = fresh(job)
+    {
+        return Ok(kept);
+    }
+    let drawn = |input: &Input| (input.path.clone(), input.svg.map(|svg| svg.drawn));
+    if decoded.as_ref().is_none_or(|(input, _)| drawn(input) != drawn(&job.input)) {
         *decoded = None;
-        *decoded = Some((&job.input.path, job.input.load()?));
+        *decoded = Some((&job.input, job.input.load()?));
     }
     let image = &decoded.as_ref().expect("decoded above").1;
     let made = make(job, image);
     save(made.as_ref().unwrap_or(image), &job.path, job.format)
+}
+
+/// The result of `job` as it is, when it is an image not older than the input: `convert --fresh`
+/// keeps it, as folio's optimize-images.mjs does.
+fn fresh(job: &Job) -> Option<FileResult> {
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    if modified(&job.path)? < modified(&job.input.path)? {
+        return None;
+    }
+    let (width, height) = reader(&job.path).ok()?.into_dimensions().ok()?;
+    let (path, bytes) = (job.path.clone(), fs::metadata(&job.path).ok()?.len());
+    Some(FileResult { path, width, height, bytes, warnings: vec!["fresh, kept".into()] })
 }
 
 /// Prints the files a run wrote, the ones before a failure too, then returns its error.
@@ -1007,7 +1187,10 @@ fn see_through(image: &DynamicImage) -> bool {
 
 /// Writes `image` as `format` to `path` through `write_file`.
 pub fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileResult> {
-    let bytes = write_file(path, |file| encode(image, file, format))?;
+    let bytes = match format {
+        Format::Webp(Some(quality)) => lossy_webp(image, path, quality)?,
+        _ => write_file(path, |file| encode(image, file, format))?,
+    };
     let (width, height) = image.dimensions();
     Ok(FileResult { path: path.to_path_buf(), width, height, bytes, warnings: Vec::new() })
 }
@@ -1167,7 +1350,7 @@ fn encode(image: &DynamicImage, file: File, format: Format) -> Result<()> {
         Format::Webp(None) => {
             image.to_rgba8().write_with_encoder(WebPEncoder::new_lossless(&mut writer))?;
         }
-        Format::Webp(Some(_)) => bail!("kit encodes lossy WebP only through Chromium"),
+        Format::Webp(Some(_)) => unreachable!("save encodes lossy WebP through ffmpeg"),
         Format::Jpeg(quality) => {
             let rgb = if see_through(image) { on_white(image) } else { image.to_rgb8() };
             rgb.write_with_encoder(JpegEncoder::new_with_quality(&mut writer, quality))?;
