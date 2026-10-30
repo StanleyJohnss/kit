@@ -32,8 +32,8 @@ pub struct Args {
     /// The page title [default: meta.json's title, or the folder of the first option].
     #[arg(long)]
     title: Option<String>,
-    /// The options' names, notes, ranks, swatches and wordmarks [default: meta.json in the
-    /// folder of the first option, when it has one].
+    /// The options' names, notes, ranks, swatches and wordmarks [default: kit's meta.json in the
+    /// options' common folder or the first option's].
     #[arg(long, value_name = "FILE")]
     meta: Option<PathBuf>,
     /// The output .html file, or a directory for it [default: kit's output directory].
@@ -41,8 +41,16 @@ pub struct Args {
     out: Option<PathBuf>,
 }
 
+/// kit's meta.json: a title and the options by file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetaFile {
+    title: Option<String>,
+    options: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What meta.json says of one option.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Meta {
     name: Option<String>,
@@ -51,10 +59,13 @@ struct Meta {
     #[serde(default)]
     swatches: Vec<String>,
     wordmark: Option<Wordmark>,
+    /// The option's key in meta.json, which the copied choice keeps beside `name`.
+    #[serde(skip)]
+    key: String,
 }
 
 /// Text set beside the mark, in a font file relative to meta.json.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wordmark {
     text: String,
@@ -72,7 +83,7 @@ struct Metas {
     options: Vec<Meta>,
     /// The file, for the page key.
     bytes: Vec<u8>,
-    /// The `@font-face` rules of the wordmarks' fonts.
+    /// The `@font-face` rules of the wordmarks' fonts, which carry the fonts' bytes.
     fonts: String,
 }
 
@@ -100,7 +111,8 @@ struct Page {
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let files = options(&args.files)?;
     let folder = first_folder(&args.files)?;
-    let mut metas = read_meta(args.meta.as_deref(), &folder, &files)?.unwrap_or_default();
+    let mut metas =
+        read_meta(args.meta.as_deref(), &[common_folder(&files), folder.clone()], &files)?;
     let title = args.title.clone().or(metas.title.take());
     let title = title.unwrap_or_else(|| folder_name(&folder));
     let stem = Some(words(&title)).filter(|stem| !stem.is_empty());
@@ -143,9 +155,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let names = names(&files);
     // Ranked options come first, by rank, then the rest in their order.
     let mut order: Vec<usize> = (0..files.len()).collect();
-    let rank = |index: usize| metas.options.get(index).and_then(|meta| meta.rank);
+    let rank = |index: usize| metas.options[index].rank;
     order.sort_by_key(|&index| (rank(index).is_none(), rank(index)));
-    let none = Meta::default();
     let mut cards = String::new();
     for (index, &option) in order.iter().enumerate() {
         let (file, name) = (&files[option], &names[option]);
@@ -153,11 +164,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             std::fs::read(file).map_err(|error| usage(format!("{}: {error}", file.display())))?;
         hash(name.as_bytes());
         hash(&bytes);
-        let meta = metas.options.get(option).unwrap_or(&none);
+        let meta = &metas.options[option];
         cards.push_str(&card(&label(index), name, &body(file, &bytes)?, meta));
     }
     if !metas.bytes.is_empty() {
         hash(&metas.bytes);
+        hash(metas.fonts.as_bytes());
     }
     let page = format!(
         "<!doctype html>\n<html lang=\"ru\" data-key=\"{key:016x}\">\n<meta charset=\"utf-8\">\n\
@@ -228,6 +240,13 @@ fn kind(path: &Path) -> Option<Kind> {
     }
 }
 
+/// The folder that holds every option.
+fn common_folder(files: &[PathBuf]) -> PathBuf {
+    let mut common = files[0].parent().unwrap_or(Path::new("/")).to_path_buf();
+    while !files.iter().all(|file| file.starts_with(&common)) && common.pop() {}
+    common
+}
+
 /// The first option's folder, or the folder given first.
 fn first_folder(inputs: &[PathBuf]) -> Result<PathBuf> {
     let first = img::shown(&inputs[0])?;
@@ -245,40 +264,68 @@ fn folder_name(folder: &Path) -> String {
     name.unwrap_or_else(|| "gallery".into())
 }
 
-/// The options' meta.json: `--meta`, or the one in the first option's folder. Its keys are a
-/// `title` and option files relative to it; a key that names no file, an unknown field, a bad
-/// colour or a font that cannot be read exits 2 naming the key.
-fn read_meta(given: Option<&Path>, folder: &Path, files: &[PathBuf]) -> Result<Option<Metas>> {
-    let path = match given {
-        Some(path) => img::shown(path)?,
-        None if folder.join("meta.json").is_file() => folder.join("meta.json"),
-        None => return Ok(None),
+/// The options' meta.json: `--meta`, or else the first `meta.json` in `folders` that is kit's,
+/// one with an `options` object; another tool's is passed over with a warning. Its `options`
+/// are keyed by files relative to it: a file left off this page is passed over, and a key that
+/// names no file, an unknown field, a bad colour, an empty title or a font that cannot be read
+/// exits 2 naming the key.
+fn read_meta(given: Option<&Path>, folders: &[PathBuf], files: &[PathBuf]) -> Result<Metas> {
+    let mut metas = Metas { options: vec![Meta::default(); files.len()], ..Metas::default() };
+    let (path, bytes) = match given {
+        Some(path) => {
+            let path = img::shown(path)?;
+            let bytes = std::fs::read(&path)
+                .map_err(|error| usage(format!("{}: {error}", path.display())))?;
+            (path, bytes)
+        }
+        None => {
+            let mut found = None;
+            let mut seen: Vec<PathBuf> = Vec::new();
+            for path in folders.iter().map(|folder| folder.join("meta.json")) {
+                if !path.is_file() || seen.contains(&path) {
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+                if value.is_some_and(|value| value.get("options").is_some_and(|o| o.is_object())) {
+                    found = Some((path, bytes));
+                    break;
+                }
+                let shown = path.display();
+                eprintln!(
+                    "kit: warning: {shown}: no \"options\" object, so not kit's; passed over"
+                );
+                seen.push(path);
+            }
+            let Some(found) = found else {
+                return Ok(metas);
+            };
+            found
+        }
     };
     let shown = path.display();
-    let bytes = std::fs::read(&path).map_err(|error| usage(format!("{shown}: {error}")))?;
-    let entries: serde_json::Map<String, serde_json::Value> =
+    let file: MetaFile =
         serde_json::from_slice(&bytes).map_err(|error| usage(format!("{shown}: {error}")))?;
+    if file.title.as_ref().is_some_and(|title| title.trim().is_empty()) {
+        return Err(usage(format!("{shown}: title: empty")));
+    }
     let base = path.parent().unwrap_or(Path::new("/"));
-    let mut options: Vec<Option<Meta>> = files.iter().map(|_| None).collect();
-    let (mut title, mut fonts) = (None, String::new());
+    let mut named = vec![false; files.len()];
     // Each font file once, by its family on the page.
     let mut families: Vec<(PathBuf, String)> = Vec::new();
-    for (key, value) in entries {
+    for (key, value) in file.options {
         let wrong = |what: &dyn std::fmt::Display| usage(format!("{shown}: {key}: {what}"));
-        if key == "title" {
-            title = Some(serde_json::from_value(value).map_err(|error| wrong(&error))?);
-            continue;
-        }
-        let file = img::shown(&base.join(&key)).ok();
-        // A file left out of this page, as when some of a folder's options are given, is
-        // passed over; a name of no file is a mistake.
-        let Some(index) = files.iter().position(|option| Some(option) == file.as_ref()) else {
-            if file.is_some_and(|file| file.is_file()) {
+        let target = base.join(&key);
+        // The options that are this file, through a symlink or a name in another case too.
+        let indices: Vec<usize> =
+            (0..files.len()).filter(|&index| img::same_file(&files[index], &target)).collect();
+        if indices.is_empty() {
+            if target.is_file() {
                 continue;
             }
             return Err(wrong(&"no such option file"));
-        };
-        if options[index].is_some() {
+        }
+        if indices.iter().any(|&index| named[index]) {
             return Err(wrong(&"names an option named before"));
         }
         let mut meta: Meta = serde_json::from_value(value).map_err(|error| wrong(&error))?;
@@ -286,23 +333,24 @@ fn read_meta(given: Option<&Path>, folder: &Path, files: &[PathBuf]) -> Result<O
             return Err(wrong(&format!("swatches: {swatch}: not a hex colour such as #1f5fd1")));
         }
         if let Some(Wordmark { font: Some(font), family, .. }) = &mut meta.wordmark {
-            let font = img::shown(&base.join(&*font))
-                .map_err(|error| wrong(&format!("wordmark.font: {error}")))?;
-            if let Some((_, known)) = families.iter().find(|(path, _)| *path == font) {
+            let font = base.join(&*font);
+            let bad = |what: &dyn std::fmt::Display| {
+                wrong(&format!("wordmark.font: {}: {what}", font.display()))
+            };
+            if let Some((_, known)) = families.iter().find(|(path, _)| img::same_file(path, &font))
+            {
                 *family = Some(known.clone());
             } else {
-                let Some((mime, format)) = font_type(&font) else {
-                    let shown = font.display();
-                    return Err(wrong(&format!(
-                        "wordmark.font: {shown}: not a woff2, woff, ttf or otf"
-                    )));
+                let Some((mime, format, magic)) = font_type(&font) else {
+                    return Err(bad(&"not a woff2, woff, ttf or otf"));
                 };
-                let data = std::fs::read(&font).map_err(|error| {
-                    wrong(&format!("wordmark.font: {}: {error}", font.display()))
-                })?;
+                let data = std::fs::read(&font).map_err(|error| bad(&error))?;
+                if !magic.iter().any(|magic| data.starts_with(magic)) {
+                    return Err(bad(&format!("not a {format} font inside")));
+                }
                 let name = format!("kit-wordmark-{}", families.len() + 1);
                 let data = base64::engine::general_purpose::STANDARD.encode(data);
-                fonts.push_str(&format!(
+                metas.fonts.push_str(&format!(
                     "@font-face {{ font-family: \"{name}\"; \
                      src: url(\"data:{mime};base64,{data}\") format(\"{format}\"); }}\n"
                 ));
@@ -310,10 +358,15 @@ fn read_meta(given: Option<&Path>, folder: &Path, files: &[PathBuf]) -> Result<O
                 families.push((font, name));
             }
         }
-        options[index] = Some(meta);
+        meta.key = key.clone();
+        for index in indices {
+            named[index] = true;
+            metas.options[index] = meta.clone();
+        }
     }
-    let options = options.into_iter().map(Option::unwrap_or_default).collect();
-    Ok(Some(Metas { title, options, bytes, fonts }))
+    metas.title = file.title;
+    metas.bytes = bytes;
+    Ok(metas)
 }
 
 /// A swatch: `#` and 3, 4, 6 or 8 hex digits.
@@ -323,14 +376,15 @@ fn colour(text: &str) -> bool {
     })
 }
 
-/// A font file's MIME type and CSS format, by its extension.
-fn font_type(path: &Path) -> Option<(&'static str, &'static str)> {
+/// A font file's MIME type, CSS format and the first bytes such a file starts with, by its
+/// extension.
+fn font_type(path: &Path) -> Option<(&'static str, &'static str, &'static [&'static [u8]])> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
-        "woff2" => Some(("font/woff2", "woff2")),
-        "woff" => Some(("font/woff", "woff")),
-        "ttf" => Some(("font/ttf", "truetype")),
-        "otf" => Some(("font/otf", "opentype")),
+        "woff2" => Some(("font/woff2", "woff2", &[b"wOF2"])),
+        "woff" => Some(("font/woff", "woff", &[b"wOFF"])),
+        "ttf" => Some(("font/ttf", "truetype", &[b"\0\x01\0\0", b"true"])),
+        "otf" => Some(("font/otf", "opentype", &[b"OTTO", b"\0\x01\0\0"])),
         _ => None,
     }
 }
@@ -393,8 +447,7 @@ fn names(files: &[PathBuf]) -> Vec<String> {
     if unique(&stems) {
         return stems;
     }
-    let mut common = files[0].parent().unwrap_or(Path::new("/")).to_path_buf();
-    while !files.iter().all(|file| file.starts_with(&common)) && common.pop() {}
+    let common = common_folder(files);
     let paths = |extension: bool| -> Vec<String> {
         let path = |file: &PathBuf| {
             let path = file.strip_prefix(&common).unwrap_or(file);
@@ -498,12 +551,19 @@ fn label(index: usize) -> String {
 }
 
 fn card(label: &str, name: &str, body: &Body, meta: &Meta) -> String {
-    let name = escape(meta.name.as_deref().unwrap_or(name));
+    // A name from meta.json keeps the file beside it in the copied choice, so the files can be
+    // told apart: `Вариант B · Round seal (seal.svg)`.
+    let (name, choice) = match &meta.name {
+        Some(given) => (escape(given), escape(&format!("{given} ({})", meta.key))),
+        None => (escape(name), escape(name)),
+    };
     // The wordmark stands beside an icon or a larger SVG in each pane, and on a line of its own
-    // above a picture or a fragment.
+    // above a picture or a fragment; a generic family stands in when its font cannot show.
     let wordmark = meta.wordmark.as_ref().map(|wordmark| {
-        let style =
-            wordmark.family.as_ref().map(|family| format!(" style=\"font-family: {family}\""));
+        let style = wordmark
+            .family
+            .as_ref()
+            .map(|family| format!(" style=\"font-family: {family}, ui-sans-serif, sans-serif\""));
         let text = escape(&wordmark.text);
         format!("<span class=\"wordmark\"{}>{text}</span>", style.unwrap_or_default())
     });
@@ -565,7 +625,7 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta) -> String {
         format!("<ul class=\"swatches\">{swatches}</ul>")
     };
     format!(
-        "\n<article class=\"card\" data-label=\"{label}\" data-name=\"{name}\"><header>\
+        "\n<article class=\"card\" data-label=\"{label}\" data-name=\"{choice}\"><header>\
          <span class=\"label\">{label}</span><div class=\"name\"><h2>{name}</h2>{}</div>\
          <button type=\"button\" class=\"btn pick\" data-off=\"Выбрать\" data-on=\"Выбрано\" \
          aria-pressed=\"false\">Выбрать</button></header>{view}{swatches}</article>",

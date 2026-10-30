@@ -846,23 +846,29 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   gallery pages. An option is named by its file stem. Where stems repeat, each option is named
   by its path from the folder that holds them all (`kit gallery logos/*/mark.svg` gives
   `L01-thrown-bolt/mark`), with extensions when only those tell them apart.
-- `meta.json` in the folder of the first option, or `--meta FILE`, describes the options. Its
-  keys are an optional `title` and option files relative to it, each with any of `name` (for
-  the card and the copied choice), `notes` (text under the name, line breaks kept), `rank`
-  (ranked options come first, ascending, then the rest in their order, before the letters are
-  given), `swatches` (`#hex` colours shown as chips with their hex) and `wordmark` (`text`
-  beside the mark, in the font file `font` relative to meta.json, a woff2, woff, ttf or otf
-  that the page embeds). A file left off the page is passed over, so a few of a folder's
-  options can be shown with its meta.json. An unknown key, a key that names no file, a bad
-  colour or a font that cannot be read exits 2 naming the key. `--title` wins over
-  meta.json's title.
+- `--meta FILE`, or else a `meta.json` in the folder that holds every option or in the folder
+  of the first option, describes the options. kit reads a found `meta.json` only when it has
+  an `options` object, and passes over another tool's with a warning. It holds an optional
+  `title` and `options` keyed by files relative to it, each with any of `name` (for the card,
+  and in the copied choice with the file: `Вариант B · Round seal (seal.svg)`), `notes` (text
+  under the name, line breaks kept), `rank` (ranked options come first, ascending, then the
+  rest in their order, before the letters are given), `swatches` (`#hex` colours shown as
+  chips with their hex) and `wordmark` (`text` beside the mark, in the font file `font`
+  relative to meta.json, a woff2, woff, ttf or otf that the page embeds). A key is matched to
+  the option files through symlinks and case too, and an option given twice gets its meta on
+  both cards. A file left off the page is passed over, so a few of a folder's options can be
+  shown with its meta.json. An unknown key, a key that names no file, an empty title, a bad
+  colour, or a font that cannot be read or whose bytes are not of its extension exits 2 naming
+  the key. `--title` wins over meta.json's title.
 
   ```json
   {
     "title": "AppDock marks",
-    "seal.svg": {"name": "Round seal", "notes": "Works at 16 px.", "rank": 1,
-                 "swatches": ["#1f5fd1", "#14161a"],
-                 "wordmark": {"text": "AppDock", "font": "fonts/Inter-Bold.woff2"}}
+    "options": {
+      "seal.svg": {"name": "Round seal", "notes": "Works at 16 px.", "rank": 1,
+                   "swatches": ["#1f5fd1", "#14161a"],
+                   "wordmark": {"text": "AppDock", "font": "fonts/Inter-Bold.woff2"}}
+    }
   }
   ```
 - An image up to 128 px is an icon: large, and at 16, 24, 32 and 48 px, on light and on dark.
