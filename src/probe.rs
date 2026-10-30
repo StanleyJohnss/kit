@@ -648,7 +648,7 @@ impl Report {
         if unmeasured > 0 {
             let texts = if unmeasured == 1 { "text" } else { "texts" };
             lines.push(format!(
-                "contrast: {unmeasured} {texts} not measured (background image, gradient or transparent text)"
+                "contrast: {unmeasured} {texts} not measured (background image, gradient, transparent or non-plain fill)"
             ));
         }
         for selected in &self.selected {

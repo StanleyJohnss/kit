@@ -403,23 +403,30 @@
   const tiny = [];
   const small = new Set();
   const scales = new Map();
+  // The horizontal and vertical scale of an element's drawing. An inline box, which is not
+  // replaced, takes no transform.
   const scaleOf = (element) => {
-    if (!element) return 1;
+    if (!element) return [1, 1];
     if (!scales.has(element)) {
       const style = getComputedStyle(element);
-      let own = 1;
-      if (style.transform !== 'none') {
-        const matrix = new DOMMatrixReadOnly(style.transform);
-        own = Math.hypot(matrix.a, matrix.b);
+      let [x, y] = scaleOf(up(element));
+      if (!['inline', 'contents'].includes(style.display)) {
+        if (style.transform !== 'none') {
+          const matrix = new DOMMatrixReadOnly(style.transform);
+          [x, y] = [x * Math.hypot(matrix.a, matrix.b), y * Math.hypot(matrix.c, matrix.d)];
+        }
+        if (style.scale !== 'none') {
+          const [sx, sy = sx] = style.scale.split(' ').map(parseFloat);
+          [x, y] = [x * sx, y * sy];
+        }
       }
-      if (style.scale !== 'none') own *= parseFloat(style.scale);
-      scales.set(element, own * scaleOf(up(element)));
+      scales.set(element, [x, y]);
     }
     return scales.get(element);
   };
   const noteTiny = (node, parent) => {
     if (!phone || !parent || small.has(parent) || parent instanceof SVGElement) return;
-    const size = parseFloat(getComputedStyle(parent).fontSize) * scaleOf(parent);
+    const size = parseFloat(getComputedStyle(parent).fontSize) * Math.min(...scaleOf(parent));
     if (!(size < 12) || !rectsOf(node).length || !shown(parent)) return;
     if (pictured(parent) || unread(node)) return;
     small.add(parent);
@@ -533,14 +540,17 @@
     '[role=link], [role=checkbox], [role=tab], [role=menuitem]';
   const target = (element) =>
     element.matches(interactive) || parseInt(element.getAttribute('tabindex'), 10) >= 0;
-  // The rects of the words in a block outside any target, once per block.
+  // The rects of the words on a block's own lines outside any target, once per block: text in
+  // an inline block or a block inside it has lines of its own.
   const words = new Map();
   const wordsOf = (block) => {
     if (!words.has(block)) {
       const rects = [];
       for (const node of texts(block)) {
         let inside = false;
-        for (let at = up(node); at && at !== block && !inside; at = up(at)) inside = target(at);
+        for (let at = up(node); at && at !== block && !inside; at = up(at)) {
+          inside = target(at) || !['inline', 'contents'].includes(getComputedStyle(at).display);
+        }
         if (inside) continue;
         for (const match of node.data.matchAll(/[\p{L}\p{N}]+/gu)) {
           rects.push(...rectsOf(node, match.index, match.index + match[0].length));
@@ -555,23 +565,30 @@
     const [middleA, middleB] = [(a.top + a.bottom) / 2, (b.top + b.bottom) / 2];
     return (middleA > b.top && middleA < b.bottom) || (middleB > a.top && middleB < a.bottom);
   };
+  // A target in a run of text: words outside any target sit on its lines, or on the line just
+  // before or after it, closer than a line's height, as when only punctuation follows a link
+  // that wraps.
   const inRun = (element) => {
     if (getComputedStyle(element).display !== 'inline') return false;
-    const lines = [...element.getClientRects()];
-    return wordsOf(blockOf(element)).some((word) => lines.some((line) => level(word, line)));
+    const lines = [...element.getClientRects()].filter((rect) => rect.height > 0);
+    if (!lines.length) return false;
+    const [first, last] = [lines[0], lines[lines.length - 1]];
+    return wordsOf(blockOf(element)).some(
+      (word) =>
+        lines.some((line) => level(word, line)) ||
+        (word.bottom <= first.top + 0.5 && first.top - word.bottom < first.height) ||
+        (word.top >= last.bottom - 0.5 && word.top - last.bottom < last.height),
+    );
   };
-  // The box a target takes: a checkbox's or radio button's with its shown labels'.
+  // The box a target takes: the largest of a checkbox's or radio button's and its shown labels'.
   const reach = (element) => {
-    const box = element.getBoundingClientRect();
+    let box = element.getBoundingClientRect();
     if (!['checkbox', 'radio'].includes(element.type) || !element.labels) return box;
-    let [left, top, right, bottom] = [box.left, box.top, box.right, box.bottom];
     for (const label of element.labels) {
       const rect = label.getBoundingClientRect();
-      if (!shown(label) || rect.width === 0 || rect.height === 0) continue;
-      [left, top] = [Math.min(left, rect.left), Math.min(top, rect.top)];
-      [right, bottom] = [Math.max(right, rect.right), Math.max(bottom, rect.bottom)];
+      if (shown(label) && rect.width * rect.height > box.width * box.height) box = rect;
     }
-    return new DOMRect(left, top, right - left, bottom - top);
+    return box;
   };
   if (phone) {
     for (const element of all(`${interactive}, [tabindex]`)) {

@@ -894,17 +894,19 @@ Notes leave the exit code alone:
   minimum, with its text or `aria-label` and its size: `a[href]`, `button`, `input` but a
   hidden one, `select`, `textarea`, `summary`, `[role=button]`, `[role=link]`,
   `[role=checkbox]`, `[role=tab]`, `[role=menuitem]` and any element with a `tabindex` of 0 or
-  more. A checkbox or radio button takes in the boxes of its labels, the `<label>` around it
-  and those whose `for` names it. An inline target inside a run of text is left out, as
-  WCAG's exception has it: a link in a sentence, whose own lines hold words outside any
-  target. A row of links with only `·` or `|` between them is not such a run, nor is a link
-  on a line of its own after a `<br>`. The spacing exception (a small target with 24 px free
-  around it) is not checked.
+  more. A checkbox or radio button takes the largest of its box and its shown labels' boxes,
+  the `<label>` around it and those whose `for` names it. An inline target inside a run of
+  text is left out, as WCAG's exception has it: a link in a sentence, with words outside any
+  target on its own lines or on the line just before or after it in its block, as a link
+  that wraps with only a full stop after it. Words in an inline block or a block inside the
+  target's block do not count. A row of links with only `·` or `|` between them is not such a
+  run. The spacing exception (a small target with 24 px free around it) is not checked.
 - tiny text, at widths under 600: shown text drawn under 12 px, one line per box: the
-  computed `font-size` times the `transform` and `scale` of the box and the boxes around it.
-  Text inside an `<svg>`, which its `viewBox` scales, is left out.
-- contrast: how many texts inside the `--contrast` matches were not measured
-  (`contrast: 1 text not measured (background image, gradient or transparent text)`).
+  computed `font-size` times the smaller of the horizontal and vertical `transform` and
+  `scale` of the box and the boxes around it (an inline box takes none). Text inside an
+  `<svg>`, which its `viewBox` scales, is left out.
+- contrast: how many texts inside the `--contrast` matches were not measured (`contrast: 1
+  text not measured (background image, gradient, transparent or non-plain fill)`).
 
 The checks follow the page as drawn, open shadow roots and slots included. The text checks,
 the tap targets among them, leave out what is inside `[role=img]` (mockups drawn in HTML) and
