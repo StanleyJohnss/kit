@@ -98,7 +98,7 @@ pub struct Args {
     #[arg(long, value_name = "MS")]
     at: Option<u64>,
     /// Stop the page's timers, intervals and requestAnimationFrame before the capture, at 10 s
-    /// of its performance.now(); implies --freeze.
+    /// of its script time; implies --freeze.
     #[arg(long)]
     freeze_scripts: bool,
     /// Wait until an element that matches a CSS selector is visible.
@@ -693,17 +693,6 @@ async fn capture(
     files: &mut Vec<FileResult>,
 ) -> Result<()> {
     let visit = page::visit(browser, load, view, async |page| {
-        // --freeze-scripts: the page's scripts stop before kit changes it for the capture.
-        let late = if load.setup.freeze_scripts {
-            match evaluate::<Option<bool>>(page, page::clock::pause()).await? {
-                Some(on_time) => !on_time,
-                None => {
-                    return Err(Stop::Failed(anyhow!("--freeze-scripts: the page has no clock")));
-                }
-            }
-        } else {
-            false
-        };
         let _: bool = evaluate(page, hide_caret()).await?;
         let options = serde_json::to_string(&plan.prepare).unwrap_or_default();
         let script = format!("({PREPARE})({options}, {FULL_PAGE_SIZE}, {OPEN_ROOTS})");
@@ -717,19 +706,12 @@ async fn capture(
             "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
         )
         .await?;
-        Ok((shots, overflow, late))
+        Ok((shots, overflow))
     })
     .await?;
-    let ((shots, overflow, late), mut warnings) = (visit.value, visit.warnings);
+    let ((shots, overflow), mut warnings) = (visit.value, visit.warnings);
     if overflow > 0 {
         warnings.push(format!("horizontal overflow {overflow}px"));
-    }
-    if late {
-        let at = page::clock::FROZEN_AT / 1000;
-        warnings.push(format!(
-            "--freeze-scripts: the page ran past {at}s of script time, so its scripts stopped \
-             where they were and may differ between runs"
-        ));
     }
     warnings.extend(visit.errors);
     if !plan.all {

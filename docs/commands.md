@@ -327,26 +327,34 @@ Flags, with what agents used in ~480 scratch scripts:
   which a CSP does not govern.
 - `--freeze-scripts` also stops animation driven by scripts, such as a canvas drawn in
   `requestAnimationFrame` or a spinner on `setInterval` (box's running-session spinner and
-  folio's scenes differed between captures). It installs Playwright's clock, as `--clock`
-  does, with timers running in real time, and implies `--freeze`. Once the page is ready, and
-  before kit hides, unsticks or scrolls anything, kit pauses the clock and moves it on to 10 s
-  of the page's script time, as Playwright's `clock.pauseAt` does: each timer, interval and
-  animation frame due by then runs once, at that moment, and none runs after. A frame drawn
-  from `performance.now()` or the `requestAnimationFrame` timestamp, which both read 10000,
-  is then the same in every run, and so is one drawn from `Date` with `--clock`; a frame that
-  counts its callbacks still depends on how long the page took to load. A page whose load
-  and waits took longer than 10 s stops where it is, with the warning `--freeze-scripts: the
-  page ran past 10s of script time…`. The document and its same-origin frames stop; workers
-  and frames of other origins run on. It does not go with `--steps`.
+  folio's scenes differed between captures). It implies `--freeze`, and installs Playwright's
+  clock for the timers (`setTimeout`, `setInterval`, `requestAnimationFrame`,
+  `requestIdleCallback`), which run in real time; `Date`, `performance` and `Event.timeStamp`
+  stay the browser's unless `--clock` is given, which hands them to the clock too. Once the
+  page is ready, kit pauses the clock and moves it on to 10 s of the page's script time, as
+  Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
+  once, at that moment, and none runs after. An exception one of them throws is a
+  `page error:` warning. Since those timers may start requests, kit then waits again for
+  network idle, fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame
+  drawn from the `requestAnimationFrame` timestamp, which reads 10000, is then the same in
+  every run; with `--clock`, so is one drawn from `performance.now()` or `Date`. A frame that
+  counts its callbacks still depends on how long the page took to load. A page or same-origin
+  frame whose load and waits took longer than 10 s stops where it is, with the warning
+  `--freeze-scripts: the page ran past 10s of script time…` (or `the frame URL`). A page that
+  the timers navigate is followed and captured with its scripts running, with the warning
+  `--freeze-scripts: the page navigated when its clock moved on to 10s…`. The document and its
+  same-origin frames stop; workers and frames of other origins run on. It does not go with
+  `--steps`.
 - `--wait-for CSS` waits until a match, in the document or an open shadow root as the selectors
   of steps find it, is visible: a box that is not empty and no `visibility: hidden`, or for an
   element with `display: contents`, a visible child element or text.
 - `--wait-js EXPR` waits, after `--wait-for`, until a JavaScript expression is truthy, checking
   every 100 ms and awaiting a promise it gives: `--wait-js window.ready` for a canvas or WebGL
-  page (terryim's PixiJS game) that sets the flag once it has drawn. An expression that throws
-  is an error at once, `--wait-js EXPR: script failed: …`; one still false at the timeout is
-  the error `--wait-js EXPR stayed false`. Steps files wait for it on each `open` as for
-  `--wait-for`.
+  page (terryim's PixiJS game) that sets the flag once it has drawn. A function, such as
+  `window.ready = async () => drawn`, is called and its result awaited; a trailing `;` is
+  dropped. An expression that throws is an error at once, `--wait-js EXPR: script failed: …`;
+  one still false at the timeout, or a promise still pending then, is the error
+  `--wait-js EXPR stayed false`. Steps files wait for it on each `open` as for `--wait-for`.
 - WebGL: kit starts Chromium with `--enable-unsafe-swiftshader`, as Playwright does, so the
   headless shell on box, which has no GPU, renders WebGL in software, and the Mac may render it
   on its GPU, so a WebGL capture can differ between the machines.
@@ -413,9 +421,9 @@ Each capture:
    motion, the time zone;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
-   page's scripts with `--freeze-scripts`, hides the text caret and the `--hide` elements,
-   unsticks with `--unstick`, then for each screenshot scrolls to the match with
-   `--selector`, freezes the animations with `--freeze` and takes it;
+   page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
+   again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
+   each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it;
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
