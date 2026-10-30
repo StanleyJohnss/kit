@@ -312,7 +312,7 @@ fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()>
         shell.args(["-c", command]).current_dir(path).stdin(Stdio::null());
         shell.stdout(std::io::stderr());
         if let Some(pgid) = group {
-            process::dies_with_kit(shell.process_group(pgid));
+            shell.process_group(pgid);
         }
         let mut child = shell.spawn().with_context(|| format!("starting {command}"))?;
         let waiting = || format!("waiting for bootstrap `{command}`");
@@ -340,17 +340,18 @@ fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()>
     Ok(())
 }
 
-/// The leader of the process group the temporary worktree's bootstrap commands run in: a `cat`
-/// on a pipe kit holds, so it ends with kit. Unreaped until kit ends the group, it keeps the
-/// group's id from passing to another process.
+/// The leader of the process group the temporary worktree's bootstrap commands run in: a shell
+/// reading a pipe kit holds, which kills its whole group once the pipe closes, so the group
+/// ends with kit also when kit is killed with SIGKILL. Unreaped until kit ends the group, it
+/// keeps the group's id from passing to another process.
 static GROUP: Mutex<Option<Child>> = Mutex::new(None);
 
 /// Starts the bootstrap's process group and returns its id.
 fn start_group() -> Result<i32> {
-    let mut cat = Process::new("cat");
-    cat.stdin(Stdio::piped()).stdout(Stdio::null());
-    let leader =
-        process::own_group(&mut cat).spawn().context("starting the bootstrap's process group")?;
+    let mut sentinel = Process::new("sh");
+    sentinel.args(["-c", "cat >/dev/null; kill -9 0"]);
+    sentinel.stdin(Stdio::piped()).stdout(Stdio::null()).process_group(0);
+    let leader = sentinel.spawn().context("starting the bootstrap's process group")?;
     let pgid = i32::try_from(leader.id())?;
     *GROUP.lock().unwrap_or_else(PoisonError::into_inner) = Some(leader);
     Ok(pgid)
