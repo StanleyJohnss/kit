@@ -17,10 +17,9 @@ impl Tab {
         let navigate = json!({ "url": url, "pageProxyId": self.proxy()? });
         let navigated = self.pipe.call("Playwright.navigate", navigate, deadline).await?;
         let Some(loader) = navigated["loaderId"].as_str() else { return Ok(()) };
-        // The target that shows the page, the navigation's newest provisional target, and the
-        // new document's target and main frame: a cross-site one loads in a new target.
-        let mut current = self.current();
-        let mut provisional = None;
+        // The navigation's newest provisional target, and the new document's target and main
+        // frame: a cross-site one loads in a new target.
+        let mut provisional: Option<String> = None;
         let mut frame = None;
         loop {
             let event = match tokio::time::timeout_at(deadline.into(), events.recv()).await {
@@ -29,7 +28,14 @@ impl Tab {
                 Ok(Some(event)) => event,
             };
             let params = &event.params;
-            let target = params["targetId"].as_str().map(str::to_owned);
+            // A target the page shows or is about to show; one a later one replaced does not
+            // matter any more.
+            let target = params["targetId"].as_str();
+            let ours = |provisional: &Option<String>| {
+                target.is_some()
+                    && (target == provisional.as_deref()
+                        || target == self.state.lock().current.as_deref())
+            };
             match event.method.as_str() {
                 "Target.targetCreated" => {
                     let info = &params["targetInfo"];
@@ -37,16 +43,10 @@ impl Tab {
                         provisional = info["targetId"].as_str().map(str::to_owned);
                     }
                 }
-                "Target.didCommitProvisionalTarget" => {
-                    current = params["newTargetId"].as_str().map(str::to_owned);
-                }
-                // A target a later one replaced does not matter any more.
-                UNSET if target.is_some() && target == provisional => {
+                UNSET if ours(&provisional) => {
                     bail!("{url}: {}", params["error"].as_str().unwrap_or_default())
                 }
-                "Target.targetDestroyed"
-                    if params["crashed"] == true || (target.is_some() && target == current) =>
-                {
+                "Target.targetDestroyed" if ours(&provisional) => {
                     bail!("{url}: the page's web process ended")
                 }
                 // A failure that names another navigation's loader is not this one's.
