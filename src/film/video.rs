@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Output, Stdio};
+use std::process::{ChildStdout, Command as Process, ExitStatus, Output, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -486,6 +486,30 @@ pub(crate) fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> 
 
 /// `run` with `input` written to the program's stdin on a thread of its own.
 fn run_fed(command: &mut Process, temp: Option<&Path>, input: Option<Vec<u8>>) -> Result<Output> {
+    let read_all = |mut pipe: ChildStdout| {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    };
+    let (status, stdout, stderr) = run_with(command, temp, input, read_all)?;
+    Ok(Output { status, stdout, stderr })
+}
+
+/// `run` with stdout handed to `read` on a thread of its own as it comes, so a long output need
+/// not be held as bytes; the call returns what `read` gives.
+pub(crate) fn run_read<T: Default + Send + 'static>(
+    command: &mut Process,
+    read: impl FnOnce(ChildStdout) -> T + Send + 'static,
+) -> Result<T> {
+    Ok(run_with(command, None, None, read)?.1)
+}
+
+fn run_with<T: Default + Send + 'static>(
+    command: &mut Process,
+    temp: Option<&Path>,
+    input: Option<Vec<u8>>,
+    read: impl FnOnce(ChildStdout) -> T + Send + 'static,
+) -> Result<(ExitStatus, T, Vec<u8>)> {
     let signals = process::Signals::catch();
     let name = command.get_program().to_string_lossy().into_owned();
     let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
@@ -496,7 +520,8 @@ fn run_fed(command: &mut Process, temp: Option<&Path>, input: Option<Vec<u8>>) -
         // A program that fails before it reads everything closes the pipe; its log tells why.
         thread::spawn(move || drop(pipe.write_all(&input)));
     }
-    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let stdout = child.stdout.take().map(|pipe| thread::spawn(move || read(pipe)));
+    let stderr = drain(child.stderr.take());
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -517,17 +542,14 @@ fn run_fed(command: &mut Process, temp: Option<&Path>, input: Option<Vec<u8>>) -
     if signal != 0 {
         interrupted(temp, signal);
     }
-    let output = Output {
-        status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-    };
-    if !output.status.success() {
-        let log = String::from_utf8_lossy(&output.stderr);
-        let message = format!("{name} failed ({}): {}", output.status, last_line(&log));
-        return Err(Failed { status: output.status, message, log: log.into_owned() }.into());
+    let stdout = stdout.and_then(|thread| thread.join().ok()).unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if !status.success() {
+        let log = String::from_utf8_lossy(&stderr);
+        let message = format!("{name} failed ({status}): {}", last_line(&log));
+        return Err(Failed { status, message, log: log.into_owned() }.into());
     }
-    Ok(output)
+    Ok((status, stdout, stderr))
 }
 
 /// A program `run` started that ended with an error or a signal.

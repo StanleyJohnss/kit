@@ -8,13 +8,14 @@
 //! log spectrum in 24 bands, 2.9 ms steps) whose peaks are the hits.
 
 use std::f64::consts::PI;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{ChildStdout, Command as Process};
 
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use super::video::{Failed, program, run};
+use super::video::{Failed, program, run_read};
 use crate::output::{Fail, print_json, usage};
 use crate::{Ctx, tools};
 
@@ -50,6 +51,10 @@ const OTHERS: usize = 3;
 /// The lowest onset peak that counts as a hit for the tempo: drums after a drop peak in the
 /// tens, the flicker of a steady tone near 0.1.
 const HIT: f32 = 1.0;
+/// A hit lies at most this many dB under the mix's median over the beats: drums land on the
+/// music's level, while the onset peaks of a pad beating between two tones lie in its nulls,
+/// 16 dB and more under it.
+const DIP: f64 = 10.0;
 
 /// One file's measurement.
 #[derive(Serialize)]
@@ -91,7 +96,7 @@ pub fn measure(ctx: &Ctx, args: Args) -> Result<()> {
     let mut failures = Vec::new();
     for path in &args.audio {
         let report = decode(&ffmpeg, path).and_then(|samples| {
-            let track = Track::new(&samples);
+            let track = Track::new(samples);
             track.report(path, args.near)
         });
         match report {
@@ -171,16 +176,23 @@ fn decode(ffmpeg: &Path, path: &Path) -> Result<Vec<f32>> {
         .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
         .arg(tools::ffmpeg_url(path));
     command.args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "-"]);
-    let bytes = match run(&mut command, None) {
-        Ok(output) => output.stdout,
+    // The samples are made as ffmpeg writes them: a long track is never held twice, as bytes too.
+    let read = |pipe: ChildStdout| {
+        let mut pipe = BufReader::with_capacity(1 << 16, pipe);
+        let (mut samples, mut sample) = (Vec::new(), [0; 4]);
+        while pipe.read_exact(&mut sample).is_ok() {
+            samples.push(f32::from_le_bytes(sample));
+        }
+        samples
+    };
+    let samples = match run_read(&mut command, read) {
+        Ok(samples) => samples,
         Err(error) => {
             let exited = error.downcast_ref::<Failed>().is_some_and(Failed::bad_input);
             let error = format!("{}: {error:#}", path.display());
             return Err(if exited { usage(error) } else { anyhow!(error) });
         }
     };
-    let samples: Vec<f32> =
-        bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
     if samples.len() < 8 * SR {
         return Err(usage(format!("{}: under 8 s of audio", path.display())));
     }
@@ -200,12 +212,16 @@ struct Track {
 }
 
 impl Track {
-    fn new(samples: &[f32]) -> Track {
-        let low_band = low_pass(samples, 150.0);
-        let low: Vec<f64> = power(&low_band).into_iter().map(db).collect();
-        let mix: Vec<f64> = power(samples).into_iter().map(db).collect();
+    /// The samples become the low band once the mix's curves are taken: no curve keeps a
+    /// full-length copy of the track.
+    fn new(mut samples: Vec<f32>) -> Track {
+        let duration = samples.len() as f64 / SR as f64;
+        let mix: Vec<f64> = power(&samples).into_iter().map(db).collect();
         let loud = percentile(&mix, 95.0);
-        let onsets = flux(samples);
+        let onsets = flux(&samples);
+        low_pass(&mut samples, 150.0);
+        let low: Vec<f64> = power(&samples).into_iter().map(db).collect();
+        drop(samples);
         let onsets_max = (0..onsets.len())
             .map(|i| {
                 let window = &onsets[i.saturating_sub(2)..(i + 3).min(onsets.len())];
@@ -213,7 +229,6 @@ impl Track {
             })
             .collect();
         let peaks = peaks(&onsets);
-        let duration = samples.len() as f64 / SR as f64;
         Track { duration, low, mix, loud, onsets_max, peaks }
     }
 
@@ -373,15 +388,12 @@ impl Track {
         let (phase, _) = self.phases(slam, searched, span, 0.001);
         let mut first = slam + phase;
         let mut beat = 60.0 / searched;
-        // A line over `span` s counts when within 0.3 BPM of the searched tempo over 40 s or
-        // more, 0.3 × 40 / span over a shorter span, where the search is coarser: over 5 s it
-        // was 0.3 BPM off a 120 track.
-        let close = |line: Line, span: f64| {
-            let near = (60.0 / line.beat - searched).abs() <= 0.3 * (40.0 / span).max(1.0);
-            near.then_some(line)
-        };
-        let line = self.line(first, beat, span_long, 0.03, true);
-        if let Some(line) = line.and_then(|line| close(line, span_long)) {
+        // A line counts when within 0.3 BPM of the searched tempo, 0.3 × 40 / span when the
+        // search spans under 40 s and is coarser: over 5 s it was 0.3 BPM off a 120 track. Both
+        // lines below take this tolerance, so they are judged alike.
+        let tolerance = 0.3 * (40.0 / span_long).max(1.0);
+        let close = |line: &Line| (60.0 / line.beat - searched).abs() <= tolerance;
+        if let Some(line) = self.line(first, beat, span_long, 0.03, true).filter(close) {
             (first, beat) = (line.first, line.beat);
         }
         // A tempo needs hits on several beats, 8 or half the beats of a short span: a steady
@@ -394,7 +406,7 @@ impl Track {
         // must count as the line above does, or the tempo differs from the grid of the drop and
         // the offset.
         let span_x = (self.duration - first - 1.0).min(120.0);
-        let tempo = self.line(first, beat, span_x, 0.03, true).and_then(|line| close(line, span_x));
+        let tempo = self.line(first, beat, span_x, 0.03, true).filter(close);
         let tempo = tempo.map_or(beat, |line| line.beat);
         let mut bpm = round(60.0 / tempo, 2);
         if (bpm - bpm.round()).abs() <= 0.03 {
@@ -444,16 +456,22 @@ impl Track {
             .map(|best| best.0)
     }
 
-    /// How many of `beats` beats from `first` have an onset peak within 30 ms at least a tenth
-    /// as high as the beats' 75th percentile, which a slam far above the drums does not move,
-    /// and at least `HIT` high.
+    /// How many of `beats` beats from `first` have a hit: an onset peak within 30 ms, at least
+    /// `HIT` high and a tenth of the 75th percentile of the onset peaks over the beats, which a
+    /// slam far above the drums does not move, where the mix is at most `DIP` under its median
+    /// over the beats.
     fn hit_beats(&self, first: f64, beat: f64, beats: usize) -> usize {
-        let heights: Vec<f64> = (0..beats)
-            .map(|n| first + n as f64 * beat)
-            .map(|g| self.strongest(g - 0.03, g + 0.03).map_or(0.0, |peak| f64::from(peak.1)))
-            .collect();
+        let last = first + (beats - 1) as f64 * beat;
+        let heights: Vec<f64> =
+            self.peaks_in(first - 0.03, last + 0.03).iter().map(|peak| f64::from(peak.1)).collect();
         let floor = (0.1 * percentile(&heights, 75.0)).max(f64::from(HIT));
-        heights.iter().filter(|&&height| height >= floor).count()
+        let at = |t: f64| ((t * FPS).max(0.0) as usize).min(self.mix.len() - 1);
+        let level = median(&self.mix[at(first)..=at(last)]) - DIP;
+        (0..beats)
+            .map(|n| first + n as f64 * beat)
+            .filter_map(|g| self.strongest(g - 0.03, g + 0.03))
+            .filter(|peak| f64::from(peak.1) >= floor && self.mix[at(peak.0)] >= level)
+            .count()
     }
 
     /// The best phase (seconds from `t0`, within half a beat) of a `bpm` grid and its mean
@@ -560,45 +578,39 @@ struct Line {
     beat: f64,
 }
 
-/// A 4th-order Butterworth low-pass run forwards and backwards, so it shifts nothing in time.
-fn low_pass(samples: &[f32], cutoff: f64) -> Vec<f32> {
+/// A 4th-order Butterworth low-pass run forwards and backwards, so it shifts nothing in time,
+/// in place: the filter computes in f64 and stores each pass in the samples.
+fn low_pass(samples: &mut [f32], cutoff: f64) {
     let w0 = 2.0 * PI * cutoff / SR as f64;
-    let mut out: Vec<f64> = samples.iter().map(|&x| f64::from(x)).collect();
     for q in [0.541_196_100_146_197, 1.306_562_964_876_376_7] {
         let alpha = w0.sin() / (2.0 * q);
         let cos = w0.cos();
         let a0 = 1.0 + alpha;
         let b = [(1.0 - cos) / 2.0 / a0, (1.0 - cos) / a0, (1.0 - cos) / 2.0 / a0];
         let a = [-2.0 * cos / a0, (1.0 - alpha) / a0];
-        let pass = |out: &mut dyn Iterator<Item = &mut f64>| {
+        let pass = |out: &mut dyn Iterator<Item = &mut f32>| {
             let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
             for x in out {
-                let y = b[0] * *x + b[1] * x1 + b[2] * x2 - a[0] * y1 - a[1] * y2;
-                (x2, x1, y2, y1) = (x1, *x, y1, y);
-                *x = y;
+                let x0 = f64::from(*x);
+                let y = b[0] * x0 + b[1] * x1 + b[2] * x2 - a[0] * y1 - a[1] * y2;
+                (x2, x1, y2, y1) = (x1, x0, y1, y);
+                *x = y as f32;
             }
         };
-        pass(&mut out.iter_mut());
-        pass(&mut out.iter_mut().rev());
+        pass(&mut samples.iter_mut());
+        pass(&mut samples.iter_mut().rev());
     }
-    out.into_iter().map(|x| x as f32).collect()
 }
 
 /// Mean power over 20 ms around every `HOP`th sample.
 fn power(samples: &[f32]) -> Vec<f64> {
-    let mut sums = Vec::with_capacity(samples.len() + 1);
-    let mut total = 0.0;
-    sums.push(0.0);
-    for &x in samples {
-        total += f64::from(x) * f64::from(x);
-        sums.push(total);
-    }
     let half = SR / 100;
     (0..samples.len() / HOP)
         .map(|k| {
             let center = k * HOP;
-            let (i, j) = (center.saturating_sub(half), (center + half + 1).min(samples.len()));
-            (sums[j] - sums[i]) / (j - i) as f64
+            let window =
+                &samples[center.saturating_sub(half)..(center + half + 1).min(samples.len())];
+            window.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / window.len() as f64
         })
         .collect()
 }
@@ -743,4 +755,18 @@ fn percentile(values: &[f64], p: f64) -> f64 {
     let (i, frac) = (rank.floor() as usize, rank.fract());
     let next = sorted[(i + 1).min(sorted.len() - 1)];
     sorted[i] + frac * (next - sorted[i])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two steady tones 1 Hz apart swell and fade once a second, and their onset peaks in the
+    /// nulls read 120 BPM until a hit had to lie near the mix's level.
+    #[test]
+    fn steady_pad_has_no_tempo() {
+        let tone = |hz: f64, i: usize| (2.0 * PI * hz * i as f64 / SR as f64).sin();
+        let pad = (0..20 * SR).map(|i| (0.25 * (tone(110.0, i) + tone(111.0, i))) as f32);
+        assert!(Track::new(pad.collect()).grid(1.0).is_none());
+    }
 }
