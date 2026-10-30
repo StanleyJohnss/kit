@@ -138,6 +138,24 @@ pub fn project(key: &str, timeout: Duration) -> Result<Slot> {
     })
 }
 
+/// One of the machine's video slots, for an x264 encode or a full decoding pass:
+/// `KIT_VIDEO_SLOTS`, by default an eighth of the cores and at least 1. A command that also
+/// draws in the browser takes it before its browser slots, so no two commands each hold a slot
+/// the other waits for.
+pub fn video(timeout: Duration) -> Result<Slot> {
+    acquire("video", video_capacity()?, 1, timeout)
+}
+
+/// The threads an ffmpeg in a video slot may use (`-threads`): the cores shared among the
+/// video slots and at least 1, so the slots together do not take more than the machine.
+pub fn video_threads() -> usize {
+    (cores() / video_capacity().unwrap_or(1)).max(1)
+}
+
+fn video_capacity() -> Result<usize> {
+    capacity_or("KIT_VIDEO_SLOTS", (cores() / 8).max(1))
+}
+
 /// The one `kit replace` slot of this user, held from reading the files to renaming over them.
 pub fn replace(timeout: Duration) -> Result<Slot> {
     acquire("replace", 1, 1, timeout)
@@ -166,15 +184,23 @@ fn lock_name(slug: &str) -> String {
 
 /// The number of slots in `variable`, by default half the cores and at least 2.
 fn capacity(variable: &str) -> Result<usize> {
-    let cores = thread::available_parallelism().map_or(2, |cores| cores.get());
+    capacity_or(variable, (cores() / 2).max(2))
+}
+
+/// The number of slots in `variable`, else `default`.
+fn capacity_or(variable: &str, default: usize) -> Result<usize> {
     match std::env::var(variable) {
         Ok(value) => value
             .parse()
             .ok()
             .filter(|&slots: &usize| slots > 0)
             .ok_or_else(|| usage(format!("{variable}={value} is not a positive number"))),
-        Err(_) => Ok((cores / 2).max(2)),
+        Err(_) => Ok(default),
     }
+}
+
+fn cores() -> usize {
+    thread::available_parallelism().map_or(2, |cores| cores.get())
 }
 
 fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Result<Slot> {

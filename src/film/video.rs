@@ -21,7 +21,7 @@ use crate::img::{self, Format, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, size, usage};
 use crate::project::default_out;
 use crate::tools::ffmpeg_url as url;
-use crate::{doctor, process, tools};
+use crate::{doctor, process, slot, tools};
 
 #[derive(clap::Args)]
 pub struct LookArgs {
@@ -63,6 +63,9 @@ pub struct ProbeArgs {
     /// file among them changed after the video.
     #[arg(long, value_delimiter = ',')]
     sources: Vec<PathBuf>,
+    /// Seconds to wait for a video slot for the decoding pass.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
 }
 
 #[derive(clap::Args)]
@@ -80,6 +83,9 @@ pub struct WebArgs {
     /// The MP4 [default: kit's output directory, film/NAME-PROFILE.mp4].
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Seconds to wait for a video slot.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -237,9 +243,10 @@ pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
     let media = media(&args.video, None)?;
     let sources =
         (!args.sources.is_empty()).then(|| sources(&args.video, &args.sources)).transpose()?;
+    let threads = slot::video_threads().to_string();
     let mut command = Process::new(&ffmpeg);
-    command.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-i"]);
-    command.arg(url(&args.video));
+    command.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info"]);
+    command.args(["-threads", &threads, "-i"]).arg(url(&args.video));
     // A black frame is one with 98% of its pixels under 10% brightness; a freeze lasts a second.
     // One white frame after the last ends a black or frozen span that runs to the end, at the
     // end of the last frame: at the end of the stream blackdetect ends a span at its start.
@@ -247,7 +254,9 @@ pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
     if media.audio.is_some() {
         command.args(["-af", "ebur128=peak=true:framelog=quiet"]);
     }
+    let video = slot::video(Duration::from_secs(args.timeout))?;
     let log = run(command.args(["-f", "null", "-"]), None)?.stderr;
+    drop(video);
     let log = String::from_utf8_lossy(&log);
     let black = spans(&log, "black_start:", "black_end:", media.duration);
     let frozen = spans(&log, "freeze_start:", "freeze_end:", media.duration);
@@ -346,9 +355,14 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     };
     let flags: &[&str] = if wide { &[] } else { &BT709 };
     let crf = args.crf.unwrap_or(crf).to_string();
+    let threads = slot::video_threads().to_string();
+    // Held through the poster too, a frame next to the encode.
+    let _video = slot::video(Duration::from_secs(args.timeout))?;
     let bytes = write_with(&ffmpeg, &out, None, |command| {
-        command.arg("-i").arg(url(&args.video)).args(["-vf", &video_scale]).args(flags);
+        command.args(["-threads", &threads, "-i"]).arg(url(&args.video));
+        command.args(["-vf", &video_scale]).args(flags);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
+        command.args(["-threads", &threads]);
         command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
     })?;
     let mut warnings = Vec::new();

@@ -72,7 +72,8 @@ pub struct SceneArgs {
     /// Set FILM.captions to false.
     #[arg(long)]
     no_captions: bool,
-    /// Seconds to wait for a browser slot and for the scene to load.
+    /// Seconds to wait for each slot (render's video slot, a browser slot) and for the scene to
+    /// load.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 }
@@ -429,6 +430,9 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
         None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.mp4", scene.name)),
     };
     let out = img::shown(&out)?;
+    // The video slot before the browser's, held until the soundtrack is in: ffmpeg encodes on
+    // after the last frame.
+    let _video = slot::video(scene.timeout)?;
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let total = (scene.duration * f64::from(fps)).round().max(1.0) as usize;
     let jobs = usize::from(args.jobs).min(total);
@@ -678,6 +682,7 @@ impl Encoder {
         };
         command.args(["-vf", &scale]).args(BT709);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string()]);
+        command.args(["-threads", &slot::video_threads().to_string()]);
         command.args(["-pix_fmt", "yuv420p", "-profile:v", "high", "-fps_mode", "cfr"]);
         command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(tools::ffmpeg_url(temp));
         command.stdin(Stdio::piped()).stdout(Stdio::null());
