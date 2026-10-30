@@ -5,7 +5,9 @@
 //! or lists a directory, the disks and the memory, units' states, the processes or the docker
 //! containers, with a remote command kit builds and quotes itself.
 //! `kit ssh put`: copies local files to a host, each replaced in one rename.
+//! `kit ssh diff`: compares files on a host with the working tree or a commit by their hashes.
 
+mod diff;
 mod put;
 
 use std::fs::{self, File};
@@ -41,6 +43,9 @@ pub enum Command {
     Read(ReadArgs),
     /// Copy local files to a host, each replaced whole in one rename; a write.
     Put(put::PutArgs),
+    /// Compare a file or directory on a host with the working tree or a commit, by SHA-256;
+    /// a read.
+    Diff(diff::DiffArgs),
 }
 
 #[derive(clap::Args)]
@@ -247,6 +252,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Run(args) => run_script(ctx, args),
         Command::Read(args) => read(ctx, args),
         Command::Put(args) => put::run(ctx, args),
+        Command::Diff(args) => diff::run(ctx, args),
     }
 }
 
@@ -605,6 +611,11 @@ pub fn remote_path(path: &str) -> String {
     }
 }
 
+/// The start of a remote sh script whose messages must be English: `LC_MESSAGES=C`, while an
+/// `LC_ALL` moves to LC_CTYPE, so `grep -i` still folds the case of the host's letters.
+const LOCALE: &str = "if [ -n \"${LC_ALL-}\" ]; then export LC_CTYPE=\"$LC_ALL\"; unset LC_ALL; fi\n\
+                      export LC_MESSAGES=C LANGUAGE=\n";
+
 /// The errors of an entry below PATH that a walk meets: one a user other than root may not
 /// read, which any system directory holds, or one removed while the walk ran.
 const UNREADABLE: [&str; 3] =
@@ -655,9 +666,7 @@ fn unreadable(
     // Last filter first: a filter that fails kills the one before it with SIGPIPE.
     let codes: String = filters.iter().rev().map(|(name, _)| format!(" \"${name}\"")).collect();
     format!(
-        "if [ -n \"${{LC_ALL-}}\" ]; then export LC_CTYPE=\"$LC_ALL\"; unset LC_ALL; fi\n\
-         export LC_MESSAGES=C LANGUAGE=\n\
-         {check}n=0 other=\n\
+        "{LOCALE}{check}n=0 other=\n\
          {}\
          {gone}{adjust}\n\
          [ $n = 0 ] || echo \"($n entries unreadable)\"\n\
@@ -919,36 +928,15 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let start = Instant::now();
     let deadline = deadline(timeout)?;
     let errors = file.try_clone()?;
-    // BatchMode fails at once where ssh would ask for a password or a new host key. The
-    // process group lets kit stop ssh together with a ProxyCommand it started.
     let mut command = Process::new(ssh);
     command
         .args(["-o", "BatchMode=yes", "-T", "--", &job.host, &job.interpreter])
         .stdin(Stdio::piped())
         .stdout(file)
         .stderr(errors);
-    // On Linux ssh dies with kit, and its ProxyCommand loses its connection.
-    process::own_group(&mut command);
-    let mut child = command.spawn().context("starting ssh")?;
     // ssh started: what it writes stays, also when its pidfile cannot be written.
-    unstarted.keep();
-    // A pidfile for a read, so the next kit ssh call stops an ssh this kit left: on the Mac ssh
-    // outlives a kit killed with SIGKILL. A --write ssh gets none, so no later call stops it.
-    // With ssh's pid, so a later kit that gets this kit's pid writes another pidfile.
+    let (mut child, key) = spawn_ssh(&mut command, !job.write, &path, || unstarted.keep())?;
     let pid = child.id() as libc::pid_t;
-    let key = (!job.write).then(|| format!("{PREFIX}{}-{pid}", std::process::id()));
-    if let Some(key) = &key {
-        let all: Vec<String> = std::iter::once(command.get_program())
-            .chain(command.get_args())
-            .map(|word| word.to_string_lossy().into_owned())
-            .collect();
-        let cwd = std::env::current_dir().unwrap_or_default();
-        if let Err(error) = process::register(key, pid, &all, &cwd, &path, None) {
-            // register killed the group.
-            let _ = child.wait();
-            return Err(error);
-        }
-    }
     let mut stdin = child.stdin.take().context("ssh without stdin")?;
     // A script larger than the pipe would block until the host reads it.
     let input = job.input;
@@ -1017,6 +1005,128 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
         }
         (Some(status), None) => bail!("{}: ssh {}", outcome.host, signalled(status)),
     }
+}
+
+/// Starts `command`, an ssh, in a process group of its own, and runs `spawned` once it has
+/// started. BatchMode fails at once where ssh would ask for a password or a new host key; the
+/// group lets kit stop ssh together with a ProxyCommand it started, and on Linux ssh dies with
+/// kit. A `read` gets a pidfile `ssh-<kit pid>-<ssh pid>` naming `log`, so the next kit ssh
+/// call stops an ssh this kit left: on the Mac ssh outlives a kit killed with SIGKILL. A write
+/// gets none, so no later call stops it. Returns ssh and its pidfile's name.
+fn spawn_ssh(
+    command: &mut Process,
+    read: bool,
+    log: &Path,
+    spawned: impl FnOnce(),
+) -> Result<(std::process::Child, Option<String>)> {
+    process::own_group(command);
+    let mut child = command.spawn().context("starting ssh")?;
+    spawned();
+    // With ssh's pid, so a later kit that gets this kit's pid writes another pidfile.
+    let pid = child.id() as libc::pid_t;
+    let key = read.then(|| format!("{PREFIX}{}-{pid}", std::process::id()));
+    if let Some(key) = &key {
+        let all: Vec<String> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        if let Err(error) = process::register(key, pid, &all, &cwd, log, None) {
+            // register killed the group.
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
+    Ok((child, key))
+}
+
+/// What `call` got back from ssh.
+struct Answer {
+    /// ssh's exit code: the remote command's, or 255 when ssh could not connect or log in.
+    code: i32,
+    /// With stderr when merged, then the last MiB.
+    stdout: Vec<u8>,
+    /// Empty when stderr went with stdout; the first MiB.
+    stderr: Vec<u8>,
+    seconds: f64,
+}
+
+/// Runs `command` on `host` over ssh with `input` on its stdin, and returns what it printed.
+/// stdout and stderr go to unlinked files, or one file when `merge`, rather than pipes: a
+/// ControlMaster that ssh starts keeps its stderr open. A `read` stops the ssh that a killed
+/// kit left first and gets a pidfile (see `spawn_ssh`). A timeout or a signal kills ssh's group;
+/// a timeout's error is `AT: ssh stopped after Ns` followed by `note`.
+#[allow(clippy::too_many_arguments, reason = "the options of one ssh call")]
+fn call(
+    ssh: &Path,
+    host: &str,
+    at: &str,
+    command: &str,
+    input: Stdio,
+    merge: bool,
+    read: bool,
+    timeout: u64,
+    note: &str,
+) -> Result<Answer> {
+    use std::io::Read;
+    let dir = std::env::temp_dir();
+    let mut streams = Vec::new();
+    for _ in 0..if merge { 1 } else { 2 } {
+        let (path, file) = crate::img::temp_file(&dir)?;
+        let reader = fs::File::open(&path);
+        fs::remove_file(&path)?;
+        streams.push((reader.with_context(|| format!("reading {}", path.display()))?, file, path));
+    }
+    let signals = process::Signals::catch();
+    if read {
+        process::stop_orphan_leaders(PREFIX)?;
+    }
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
+    let begin = Instant::now();
+    let deadline = deadline(Duration::from_secs(timeout))?;
+    let errors = match streams.get(1) {
+        Some((_, file, _)) => file.try_clone()?,
+        None => streams[0].1.try_clone()?,
+    };
+    let mut ssh = Process::new(ssh);
+    ssh.args(["-o", "BatchMode=yes", "-T", "--", host, command])
+        .stdin(input)
+        .stdout(streams[0].1.try_clone()?)
+        .stderr(errors);
+    let (mut child, key) = spawn_ssh(&mut ssh, read, &streams[0].2, || {})?;
+    let pid = child.id() as libc::pid_t;
+    let finished = process::finish(&mut child, begin, deadline, Stop::Kill);
+    let forgotten = key.map_or(Ok(()), |key| process::forget(&key, pid));
+    drop(signals);
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
+    let (end, status, seconds) = finished?;
+    forgotten?;
+    if matches!(end, process::End::TimedOut) {
+        bail!("{at}: ssh stopped after {timeout}s{note}");
+    }
+    // Merged output, as put's, is a few lines unless the host floods it: its last MiB, which
+    // holds the result line and the last error.
+    if merge {
+        let length = streams[0].0.metadata()?.len();
+        std::io::Seek::seek(
+            &mut streams[0].0,
+            std::io::SeekFrom::Start(length.saturating_sub(1 << 20)),
+        )?;
+    }
+    let mut stdout = Vec::new();
+    streams[0].0.read_to_end(&mut stdout)?;
+    let mut stderr = Vec::new();
+    if let Some((reader, ..)) = streams.get_mut(1) {
+        reader.take(1 << 20).read_to_end(&mut stderr)?;
+    }
+    let Some(code) = status.code() else {
+        bail!("{at}: ssh {}", signalled(status));
+    };
+    Ok(Answer { code, stdout, stderr, seconds })
 }
 
 /// The remote command that reads the script from stdin: `python3 -` for a python or python3

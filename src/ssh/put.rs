@@ -7,12 +7,13 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::{SUDO, capture, host_name, remote_path, sudo_refused};
+use super::{SUDO, host_name, remote_path, sudo_refused};
 use crate::Ctx;
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::shell::quote;
@@ -358,23 +359,24 @@ impl Target<'_> {
     /// Runs `command` on the host over ssh with `input` on its stdin, and returns ssh's exit
     /// code, its stdout and stderr together, and the seconds it took.
     fn call(&self, at: &str, command: &str, input: File) -> Result<(i32, String, f64)> {
-        let timeout = Duration::from_secs(self.timeout);
-        let (status, output, seconds) = capture(self.ssh, self.host, &[], command, input, timeout)?;
-        let Some(status) = status else {
-            bail!(
-                "{at}: ssh stopped after {}s; the file is replaced only if the host got it whole",
-                self.timeout
-            );
-        };
-        let Some(code) = status.code() else {
-            bail!("{at}: ssh {}", crate::capture::signalled(status));
-        };
-        Ok((code, output, seconds))
+        let note = "; the file is replaced only if the host got it whole";
+        let answer = super::call(
+            self.ssh,
+            self.host,
+            at,
+            command,
+            Stdio::from(input),
+            true,
+            false,
+            self.timeout,
+            note,
+        )?;
+        Ok((answer.code, String::from_utf8_lossy(&answer.stdout).into_owned(), answer.seconds))
     }
 }
 
 /// The SHA-256 of the rest of `file` in hex, and its bytes.
-fn sha256(file: &mut File) -> std::io::Result<(String, u64)> {
+pub(super) fn sha256(file: &mut impl Read) -> std::io::Result<(String, u64)> {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0; 1 << 16];
     let mut bytes = 0;
@@ -392,7 +394,7 @@ fn sha256(file: &mut File) -> std::io::Result<(String, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{Command as Process, Stdio};
+    use std::process::Command as Process;
 
     use super::*;
 

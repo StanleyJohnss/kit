@@ -412,7 +412,7 @@ impl Target {
             return Ok(Target::Ref(GitRef { name, branch, root, ssh, seen: Mutex::default() }));
         }
         if let Some(url) = args.url {
-            return Target::url(url, Some(args.status.unwrap_or(200)));
+            return Target::url(url, Some(args.status.unwrap_or(200)), vec![]);
         }
         if let Some(port) = args.port {
             return Ok(Target::Port(port));
@@ -439,8 +439,13 @@ impl Target {
     }
 
     /// A check that `url` answers with `status`, or with any 2xx status for None. A redirect
-    /// status is the first answer, so kit follows no redirects for it.
-    pub fn url(url: String, status: Option<u16>) -> Result<Target> {
+    /// status is the first answer, so kit follows no redirects for it. `roots` are trusted
+    /// beside the platform's, such as an origin's CA.
+    pub fn url(
+        url: String,
+        status: Option<u16>,
+        roots: Vec<reqwest::Certificate>,
+    ) -> Result<Target> {
         if !http_url(&url) {
             return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
         }
@@ -451,6 +456,9 @@ impl Target {
         let mut client = reqwest::blocking::Client::builder().connect_timeout(ATTEMPT);
         if status.is_some_and(|status| (300..400).contains(&status)) {
             client = client.redirect(reqwest::redirect::Policy::none());
+        }
+        if !roots.is_empty() {
+            client = client.tls_certs_merge(roots);
         }
         let client = client.build()?;
         Ok(Target::Url { url, status, client })

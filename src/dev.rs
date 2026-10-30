@@ -19,13 +19,13 @@ use crate::Ctx;
 use crate::output::{deadline, missing, print_json, usage};
 use crate::process::{self, Record};
 use crate::project::{Project, root_hash, state_dir};
-use crate::{page, serve, shell, slot, tools, wait};
+use crate::{listen, page, serve, shell, slot, tools, wait};
 
 /// The name of the server `[dev]` describes, or kit guesses.
 pub const DEFAULT: &str = "web";
 
 /// Pidfiles of dev servers are `dev-<root hash>-<name>`, the hash of the project root.
-const PREFIX: &str = "dev-";
+pub const PREFIX: &str = "dev-";
 
 /// Seconds `kit dev start` and `--serve` wait for a server to answer.
 const START_TIMEOUT: u64 = 120;
@@ -49,6 +49,9 @@ pub struct DevConfig {
 struct ServerConfig {
     command: String,
     ready: Option<String>,
+    /// The pages `--pages --serve=NAME` and `kit site check --serve=NAME` take in place of
+    /// `[page] pages`.
+    pages: Option<page::Pages>,
 }
 
 #[derive(clap::Subcommand)]
@@ -61,7 +64,12 @@ pub enum Command {
         name: Option<String>,
     },
     /// List the dev servers of every worktree.
-    Ls,
+    Ls {
+        /// Also list every TCP listener reachable on loopback, with its pid, worktree and
+        /// whether kit started it; changes nothing.
+        #[arg(long)]
+        all: bool,
+    },
     /// Serve a folder as static hosting does, in the foreground; meant for [dev] command.
     Serve(serve::Args),
 }
@@ -93,7 +101,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Start(args) => start(ctx, args),
         Command::Stop { name } => stop(ctx, name.as_deref()),
-        Command::Ls => ls(ctx),
+        Command::Ls { all } => ls(ctx, all),
         Command::Serve(args) => serve::run(args),
     }
 }
@@ -222,6 +230,17 @@ pub fn served_project<'a>(ctx: &'a Ctx, name: &str) -> Result<&'a Project> {
         .ok_or_else(|| usage("--serve runs in a git worktree or a directory with kit.toml"))?;
     spec(project, name)?;
     Ok(project)
+}
+
+/// The pages of server `name`: its `pages` in `[dev.servers.NAME]`, else `[page] pages`; and
+/// the key they come from, for messages.
+pub fn pages<'a>(project: &'a Project, name: &str) -> (&'a page::Pages, String) {
+    // `web` is `[dev]`, so a `[dev.servers.web]`, which `--serve` refuses, gives no pages.
+    let server = project.config.dev.servers.get(name).filter(|_| name != DEFAULT);
+    match server.and_then(|server| server.pages.as_ref()) {
+        Some(pages) => (pages, format!("[dev.servers.{name}] pages")),
+        None => (&project.config.page.pages, "[page] pages".into()),
+    }
 }
 
 /// Starts the project's server `name`, or takes the one the worktree runs, for a command that
@@ -378,7 +397,7 @@ fn ready_or_stop(
 /// Waits until `url` answers 200, while the server runs. A request may take all the time left,
 /// since a page compiled on its first request can take longer than kit wait's 5 seconds.
 fn until_ready(record: &Record, url: &str, deadline: Instant, timeout: u64) -> Result<()> {
-    let target = Arc::new(wait::Target::url(url.to_owned(), Some(200))?);
+    let target = Arc::new(wait::Target::url(url.to_owned(), Some(200), vec![])?);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let checked = check(&target, left);
@@ -470,12 +489,18 @@ fn stop(ctx: &Ctx, name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Lists the servers of every worktree and removes the pidfiles of those that ended.
-fn ls(ctx: &Ctx) -> Result<()> {
+/// Lists the servers of every worktree and removes the pidfiles of those that ended; with
+/// `all` it lists the loopback listeners too and removes nothing.
+fn ls(ctx: &Ctx, all: bool) -> Result<()> {
     let mut servers = Vec::new();
+    // The process groups of the running servers, to tell the listeners kit started.
+    let mut groups = BTreeMap::new();
     for key in process::list(PREFIX)? {
         let Some(record) = process::read(&key)? else { continue };
         if !record.running() {
+            if all {
+                continue;
+            }
             // Only under the lock that starts hold, and only the record seen to have ended, so
             // a start that replaces it meanwhile keeps its server and its pidfile.
             if let Some(_lock) = try_lock(&key)? {
@@ -485,10 +510,18 @@ fn ls(ctx: &Ctx) -> Result<()> {
         }
         // The root hash is 16 hex digits and a dash.
         let name = key.get(PREFIX.len() + 17..).unwrap_or(&key);
+        groups.insert(record.pgid, name.to_owned());
         servers.push(server(name, &record));
     }
+    let listeners = if all { Some(listen::listeners(&groups)?) } else { None };
     if ctx.json {
-        return print_json(&servers);
+        return match listeners {
+            Some(listeners) => print_json(&serde_json::json!({
+                "servers": servers,
+                "listeners": listeners,
+            })),
+            None => print_json(&servers),
+        };
     }
     if servers.is_empty() {
         println!("no dev servers");
@@ -503,6 +536,13 @@ fn ls(ctx: &Ctx) -> Result<()> {
             server.pid,
             server.log.display()
         );
+    }
+    match listeners {
+        Some(listeners) if listeners.is_empty() => println!("no listeners on loopback"),
+        Some(listeners) => {
+            listeners.iter().for_each(|listener| println!("{}", listen::line(listener)))
+        }
+        None => {}
     }
     Ok(())
 }
@@ -583,6 +623,14 @@ fn spec(project: &Project, name: &str) -> Result<(Option<String>, String)> {
     } else {
         let server = dev.servers.get(name);
         let server = server.ok_or_else(|| usage(format!("no [dev.servers.{name}] in kit.toml")))?;
+        // An empty list would quietly take the sitemap in site check.
+        if let Some(page::Pages::List(paths)) = &server.pages
+            && paths.is_empty()
+        {
+            return Err(usage(format!(
+                "[dev.servers.{name}] pages is empty: list paths, or leave it out for [page] pages"
+            )));
+        }
         (Some(server.command.clone()), server.ready.clone())
     };
     if let Some(command) = command.as_ref().filter(|command| !command.contains("{port}")) {
@@ -648,7 +696,7 @@ fn guess(root: &Path) -> Result<String> {
     ))
 }
 
-fn need(program: &str) -> Result<()> {
+pub fn need(program: &str) -> Result<()> {
     match tools::on_path(program) {
         Some(_) => Ok(()),
         None => Err(missing(format!("{program} is not on PATH"))),
