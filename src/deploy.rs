@@ -24,6 +24,7 @@ use crate::Ctx;
 use crate::gitea::git;
 use crate::output::{Fail, missing, print_json, short, size, usage};
 use crate::project::{default_out, new_log, stamp, words};
+use crate::shell::quote;
 use crate::ssh::host_name;
 use crate::{process, tools, wait};
 
@@ -1609,11 +1610,6 @@ fn release_name(name: &str) -> bool {
 fn answer(stdout: &str, prefix: &str) -> Option<String> {
     let name = stdout.lines().find_map(|line| line.strip_prefix(prefix));
     name.map(str::trim).filter(|name| release_name(name)).map(str::to_owned)
-}
-
-/// A word the host's shell reads back as `text`.
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// Who holds the host's lock: this machine, kit's pid and the time, for the error another

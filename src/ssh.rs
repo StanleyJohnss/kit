@@ -4,12 +4,10 @@
 //! `kit ssh read`: reads a unit's journal, a container's log or a file on a host the same way,
 //! with a remote command kit builds and quotes itself.
 
-use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, ExitStatus, Stdio};
+use std::process::{Command as Process, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,11 +15,12 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::output::{missing, print_json, short, size, usage};
-use crate::project::{default_out, new_log, stamp, words};
-use crate::{img, process, tools};
-
-const POLL: Duration = Duration::from_millis(50);
+use crate::capture::{interrupted, open_out, read_capped, signalled};
+use crate::output::{missing, print_json, size, usage};
+use crate::process::{End, Stop};
+use crate::project::{stamp, words};
+use crate::shell::quote;
+use crate::{process, tools};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -327,11 +326,6 @@ fn remote_command(args: &ReadArgs) -> String {
     }
 }
 
-/// A word the host's shell reads back as `text`.
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
 /// What kit runs on a host: the input it feeds to `interpreter` through stdin.
 struct Job {
     host: String,
@@ -355,7 +349,11 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
         .checked_add(Duration::from_secs(job.timeout))
         .ok_or_else(|| usage(format!("--timeout {}: too long", job.timeout)))?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
-    let (path, file) = open_out(ctx, &job, out)?;
+    // Without --out, a new log named by the host and the local time.
+    let suffix = if job.write { "-write" } else { "" };
+    let stem = format!("{}-{}{suffix}", words(&job.host), stamp(false));
+    let guard = job.script.as_deref().map(|script| (script, "script"));
+    let (path, file) = open_out(ctx.project.as_ref(), out, "ssh", &stem, guard)?;
     let errors = file.try_clone()?;
     // ssh runs in a group of its own, so kit catches the signals and stops ssh's group itself.
     let signals = process::Signals::catch();
@@ -376,32 +374,25 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let writer = thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        let signal = process::interrupted();
-        if signal != 0 || Instant::now() >= deadline {
-            // End the whole group before reaping the leader: until then its pid, which is the
-            // group id, cannot be reused by an unrelated process.
-            process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
-            child.wait()?;
-            if signal != 0 {
-                interrupted(&path, signal);
-            }
-            break None;
-        }
-        thread::sleep(POLL);
-    };
+    // On a timeout or signal finish kills ssh's whole group at once, a ProxyCommand with it,
+    // before it reaps ssh, whose pid names the group until then. An ssh that exits by itself
+    // leaves its group alone: a ControlMaster it started still uses the ProxyCommand.
+    let finished = process::finish(&mut child, start, deadline, Stop::Kill);
     // From here a signal stops kit at once, also while it reads a long log; one that came
-    // before still counts.
+    // before still counts, also when finish failed.
     drop(signals);
     let signal = process::interrupted();
     if signal != 0 {
         interrupted(&path, signal);
     }
+    let (end, exit, seconds) = finished?;
+    let status = match end {
+        End::Exited => Some(exit),
+        End::TimedOut => None,
+        // The signal check above has exited already.
+        End::Interrupted => interrupted(&path, process::interrupted()),
+    };
     let _ = writer.join();
-    let seconds = start.elapsed().as_secs_f64();
     let (lines, shown) = read_capped(&path, job.lines)?;
     let outcome = Outcome {
         host: job.host,
@@ -495,108 +486,4 @@ fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
         )));
     }
     Ok([program].into_iter().chain(options).chain([last]).collect::<Vec<_>>().join(" "))
-}
-
-/// The output file: `--out`, replaced if it exists and is not a symbolic link, or a new file
-/// named by the host and the local time in kit's output directory.
-fn open_out(ctx: &Ctx, job: &Job, out: Option<&Path>) -> Result<(PathBuf, File)> {
-    if let Some(path) = out {
-        if path.is_dir() {
-            return Err(usage(format!("--out {}: a directory, not a file", path.display())));
-        }
-        if job.script.as_ref().is_some_and(|script| img::same_file(path, script)) {
-            return Err(usage(format!(
-                "--out {}: the output would replace the script",
-                path.display()
-            )));
-        }
-        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        // O_NOFOLLOW: through a link kit would empty the file it points to, wherever that is.
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|error| match error.raw_os_error() {
-                Some(libc::ELOOP) => usage(format!("--out {}: a symbolic link", path.display())),
-                _ => anyhow::Error::new(error).context(format!("writing {}", path.display())),
-            })?;
-        return Ok((path.to_path_buf(), file));
-    }
-    let dir = default_out(ctx.project.as_ref(), "ssh")?;
-    let mode = if job.write { "-write" } else { "" };
-    new_log(&dir, &format!("{}-{}{mode}", words(&job.host), stamp(false)))
-}
-
-/// The number of lines in the file and the ones to print: all of them when there are at most
-/// `keep`, else the first half and the last half around a line that says how many were cut.
-fn read_capped(path: &Path, keep: u64) -> Result<(u64, Vec<String>)> {
-    let mut reader =
-        BufReader::new(File::open(path).with_context(|| format!("reading {}", path.display()))?);
-    let half = keep / 2;
-    let (mut head, mut tail) = (Vec::new(), VecDeque::new());
-    let mut lines = 0;
-    let mut bytes = Vec::new();
-    while read_line(&mut reader, &mut bytes)? {
-        let line = short(String::from_utf8_lossy(&bytes).trim_end_matches(['\n', '\r']));
-        lines += 1;
-        if lines <= half {
-            head.push(line);
-        } else {
-            tail.push_back(line);
-            if tail.len() as u64 > keep - half {
-                tail.pop_front();
-            }
-        }
-    }
-    if lines > keep {
-        head.push(format!("[{} lines cut, all of them in {}]", lines - keep, path.display()));
-    }
-    head.extend(tail);
-    Ok((lines, head))
-}
-
-/// More bytes than 200 characters of up to 4 bytes each take: as much of a line as `short`
-/// prints.
-const LINE_BYTES: usize = 1024;
-
-/// Reads the next line into `line`, keeping its first `LINE_BYTES`, so output without newlines
-/// is never held whole; false at the end of the file.
-fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
-    line.clear();
-    let mut read = false;
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok(read);
-        }
-        read = true;
-        let newline = buffer.iter().position(|&byte| byte == b'\n');
-        let end = newline.map_or(buffer.len(), |at| at + 1);
-        let room = LINE_BYTES.saturating_sub(line.len());
-        line.extend_from_slice(&buffer[..end.min(room)]);
-        reader.consume(end);
-        if newline.is_some() {
-            return Ok(true);
-        }
-    }
-}
-
-/// Prints that a signal stopped the run and exits with 128 + the signal.
-fn interrupted(path: &Path, signal: i32) -> ! {
-    // After SIGHUP the terminal may be gone, and eprintln! would panic.
-    let _ = writeln!(std::io::stderr(), "kit: interrupted: {}", path.display());
-    std::process::exit(128 + signal);
-}
-
-/// "killed by signal 9" for an ssh that exited without a code.
-fn signalled(status: ExitStatus) -> String {
-    use std::os::unix::process::ExitStatusExt;
-    match status.signal() {
-        Some(signal) => format!("killed by signal {signal}"),
-        None => status.to_string(),
-    }
 }
