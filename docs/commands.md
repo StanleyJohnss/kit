@@ -110,10 +110,11 @@ come from the transcript study described there.
   A command that starts a Chromium also removes the other `<state>/browser/<hash>/`
   directories unused for 7 days: no keeper runs for them, nobody holds their `launch.lock`
   or `use.lock`, and neither the directory nor anything directly in it changed in that time.
-  Under its `launch.lock` it renames each to `<hash>.removing-<pid>` and then removes that;
-  a command that opened that lock meanwhile sees the file gone once it gets the lock and
-  makes the directory again. A leftover `.removing-` directory whose process is gone goes
-  at the next sweep. The sweep runs beside the start and never fails the command.
+  Under its `launch.lock` it renames each to `<hash>.removing-<pid>-<nanos>`, lets go of the
+  lock and removes that; a command that opened that lock meanwhile sees the file gone once
+  it gets the lock and makes the directory again. A leftover `.removing-` directory whose
+  process is gone, or older than 7 days, goes at the next sweep. The sweep runs on a thread
+  beside the start and never fails or delays the command.
 - Commands that use the browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
   Chromium at once; `kit film render --jobs N` takes one per tab. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at

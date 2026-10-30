@@ -375,7 +375,11 @@ fn endpoint(profile: &Path) -> Option<String> {
 
 /// Takes `lock`, shared or exclusive, within `limit`. It polls, so a signal still stops kit.
 async fn take(lock: &File, shared: bool, limit: Duration) -> Result<()> {
-    let deadline = Instant::now() + limit;
+    take_by(lock, shared, Instant::now() + limit, limit).await
+}
+
+/// Takes `lock` by `deadline`; a lock still held then is reported as held for `limit`.
+async fn take_by(lock: &File, shared: bool, deadline: Instant, limit: Duration) -> Result<()> {
     loop {
         match if shared { lock.try_lock_shared() } else { lock.try_lock() } {
             Ok(()) => return Ok(()),
@@ -452,14 +456,9 @@ impl Shared {
                 .with_context(|| format!("creating {}", self.dir.display()))?;
             match self.lock("launch") {
                 Ok(lock) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    match take(&lock, false, left).await {
-                        Ok(()) if current(&lock, &path) => return Ok(lock),
-                        Ok(()) => {}
-                        Err(_) if Instant::now() >= deadline => {
-                            bail!("the shared browser stayed locked for {}s", limit.as_secs())
-                        }
-                        Err(error) => return Err(error),
+                    take_by(&lock, false, deadline, limit).await?;
+                    if current(&lock, &path) {
+                        return Ok(lock);
                     }
                 }
                 Err(_) if !self.dir.exists() => {}
@@ -479,7 +478,8 @@ impl Shared {
     /// fails the command.
     async fn start(&self, command: &[String], idle: u64) -> Result<String> {
         let own = self.dir.clone();
-        drop(tokio::task::spawn_blocking(move || sweep(&own)));
+        // A plain thread nobody joins: the runtime would wait for a blocking task at exit.
+        drop(thread::spawn(move || sweep(&own)));
         self.stop().await?;
         let _ = fs::remove_file(self.exited());
         let log = self.log();
@@ -563,9 +563,12 @@ fn sweep(own: &Path) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        match name.split_once(".removing-") {
-            Some((_, pid)) => {
-                if pid.parse().is_ok_and(|pid| !process::alive(pid)) {
+        match name.split_once(".removing-").and_then(|(_, tail)| tail.split_once('-')) {
+            Some((pid, nanos)) => {
+                let since =
+                    nanos.parse().map(|nanos| SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos));
+                let old = since.is_ok_and(|since| since.elapsed().is_ok_and(|age| age > STALE));
+                if old || pid.parse().is_ok_and(|pid| !process::alive(pid)) {
                     let _ = fs::remove_dir_all(&path);
                 }
             }
@@ -578,9 +581,9 @@ fn sweep(own: &Path) {
 
 /// Removes `dir` when no keeper runs for it by its pidfile, which `keeper` reads, no call holds
 /// its locks and nothing in it changed for `STALE`. Under the directory's launch lock it renames
-/// the directory to `<hash>.removing-<pid>` first, so a call that starts that browser meanwhile
-/// finds its lock file gone once it gets the lock and makes a new directory, which the removal
-/// never touches.
+/// the directory to `<hash>.removing-<pid>-<nanos>` first, so a call that starts that browser
+/// meanwhile finds its lock file gone once it gets the lock and makes a new directory, which the
+/// removal never touches.
 fn remove_stale(
     dir: &Path,
     keeper: impl FnOnce(&str) -> Result<Option<process::Record>>,
@@ -593,7 +596,8 @@ fn remove_stale(
     if !current(&launch, &path) {
         return None;
     }
-    let keeper = keeper(&name).ok()?;
+    // A pidfile kit cannot read names no keeper it could reach.
+    let keeper = keeper(&name).unwrap_or(None);
     if keeper.as_ref().is_some_and(process::Record::leader_running) {
         return None;
     }
@@ -605,10 +609,13 @@ fn remove_stale(
     }
     // While the lock still names this directory, no new keeper can have written the pidfile.
     if let Some(keeper) = keeper {
-        process::forget(&name, keeper.pid).ok()?;
+        let _ = process::forget(&name, keeper.pid);
     }
-    let tomb = dir.with_file_name(format!("{hash}.removing-{}", std::process::id()));
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+    let tomb = dir.with_file_name(format!("{hash}.removing-{}-{nanos}", std::process::id()));
     fs::rename(dir, &tomb).ok()?;
+    // A launcher waiting on the lock need not wait for the deletion too.
+    drop(launch);
     fs::remove_dir_all(&tomb).ok()
 }
 
@@ -888,8 +895,15 @@ mod tests {
 
     #[test]
     fn remove_stale_removes_only_unused_directories() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let base = std::env::temp_dir().join(format!("kit-browser-sweep-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
+        let _cleanup = Cleanup(base.clone());
         let old = STALE + Duration::from_secs(3600);
         let none = |_: &str| Ok(None);
 
@@ -926,7 +940,5 @@ mod tests {
         let fresh = browser_dir(&base, "fresh", Duration::from_secs(3600));
         assert!(remove_stale(&fresh, none).is_none());
         assert!(fresh.exists());
-
-        fs::remove_dir_all(&base).unwrap();
     }
 }
