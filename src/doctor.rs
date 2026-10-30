@@ -135,7 +135,7 @@ pub fn install_hint(name: &str) -> String {
         "tea" if tools::MAC => {
             "brew install tea, then set up the selfhost login (~/.codex/docs/gitea.md)".into()
         }
-        "psql" if tools::MAC => "brew install libpq".into(),
+        "psql" if tools::MAC => "brew install libpq && brew link --force libpq".into(),
         "psql" => "sudo box-admin apt-install postgresql-client".into(),
         _ => format!("install {name}"),
     }
@@ -162,7 +162,7 @@ fn tool(
         Ok((path, source)) => Tool {
             name,
             version: match version {
-                Version::Arg(arg) => tools::version(&path, &[arg]),
+                Version::Arg(arg) => tools::version(&path, arg),
                 Version::WebkitBuild => tools::webkit_build(&path),
             },
             path: Some(path),

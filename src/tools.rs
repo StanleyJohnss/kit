@@ -148,11 +148,11 @@ pub fn is_executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// The version number a program prints for `args`, such as `--version`. A program still running
+/// The version number a program prints for `arg`, such as `--version`. A program still running
 /// after 5 seconds is killed, with anything it started, and gives None.
-pub fn version(path: &Path, args: &[&str]) -> Option<String> {
+pub fn version(path: &Path, arg: &str) -> Option<String> {
     let mut command = Command::new(path);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command.arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = crate::process::own_group(&mut command).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (send, receive) = mpsc::channel();
