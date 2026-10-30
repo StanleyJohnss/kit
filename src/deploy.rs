@@ -400,15 +400,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 limit,
                 upload: limit,
             };
-            let (live, _, releases) = remote.list()?;
+            let listing = remote.list()?;
             if ctx.json {
-                return print_json(&serde_json::json!({ "live": live, "releases": releases }));
+                return print_json(&listing.json());
             }
-            for release in &releases {
-                let mark = if live.as_ref() == Some(release) { " live" } else { "" };
-                println!("{release}{mark}");
+            for line in listing.lines() {
+                println!("{line}");
             }
-            if releases.is_empty() {
+            if listing.releases.is_empty() {
                 println!("{}:{}: no releases", target.host, target.base);
             }
             Ok(())
@@ -870,9 +869,9 @@ fn ship(
     Ok(true)
 }
 
-/// Points `current` at `wanted`, or at the release that was live before the live one was
-/// deployed, or else at the newest release older than it, in the same transaction as a deploy:
-/// a failed `after` or health check switches back to the release that was live.
+/// Points `current` at `wanted`, or at the release a bare rollback goes back to
+/// (`Listing::rollback`), in the same transaction as a deploy: a failed `after` or health check
+/// switches back to the release that was live.
 fn rollback(
     remote: &Remote,
     wanted: Option<&str>,
@@ -894,22 +893,31 @@ fn rollback(
         lock_failed(&mut outcome, asked, &error, remote);
         return Ok(outcome);
     }
-    let picked = remote.list().and_then(|(live, before, releases)| {
+    let picked = remote.list().and_then(|listing| {
         let release = match wanted {
-            Some(name) if releases.iter().any(|release| release == name) => name.to_owned(),
+            Some(name) if listing.releases.iter().any(|release| release == name) => name.to_owned(),
             Some(name) => {
                 return Err(usage(format!("{name}: no such release on {}", target.host)));
             }
-            None => before
-                .filter(|before| releases.contains(before) && live.as_ref() != Some(before))
-                .or_else(|| {
-                    let older =
-                        |release: &&String| live.as_ref().is_some_and(|live| *release < live);
-                    releases.iter().rev().find(older).cloned()
-                })
-                .with_context(|| format!("{}: no release older than the live one", target.host))?,
+            // Never by name: the newest older release may be the one rolled back from.
+            None => listing.rollback().cloned().with_context(|| {
+                let host = &target.host;
+                let current = &listing.current;
+                match &listing.live {
+                    Some(live) if listing.releases.contains(live) => format!(
+                        "{host}: no record of the release before {live}: name one (kit deploy list)"
+                    ),
+                    _ if current.is_empty() => {
+                        format!("{host}: nothing is live: name a release (kit deploy list)")
+                    }
+                    _ => format!(
+                        "{host}: current points at {current:?}, not at a release kit lists: \
+                         name one (kit deploy list)"
+                    ),
+                }
+            })?,
         };
-        Ok((release, live))
+        Ok((release, listing.live))
     });
     let (release, live) = match picked {
         Ok(picked) => picked,
@@ -1161,6 +1169,12 @@ fn settle(
     let stuck: Vec<&str> = run.values("prune-failed").collect();
     if !stuck.is_empty() {
         outcome.fail(format!("removing old releases failed: {}", stuck.join(", ")));
+    }
+    if run.value("history-failed").is_some() {
+        outcome.fail(format!(
+            "the host could not write {}/history, which a bare rollback reads",
+            remote.target.base
+        ));
     }
     if run.value("unlock-failed").is_some() {
         outcome.fail("the host could not let the lock go: run kit deploy unlock".to_owned());
@@ -1711,17 +1725,72 @@ impl Remote<'_> {
         said(&String::from_utf8_lossy(&last))
     }
 
-    /// The live release, the one live before it was deployed, and every release, oldest first.
-    fn list(&self) -> Result<(Option<String>, Option<String>, Vec<String>)> {
+    /// What the host lists: the live release, its history and every release.
+    fn list(&self) -> Result<Listing> {
         let (code, _, stdout) = self.call("list", &[], None, 1, Some(self.limit))?;
         self.check("list", code)?;
-        let (live, before) = (answer(&stdout, "live "), answer(&stdout, "before "));
-        let names = stdout.lines().filter_map(|line| line.strip_prefix("release "));
-        let mut releases: Vec<String> =
-            names.filter(|name| release_name(name)).map(str::to_owned).collect();
+        let names = |prefix: &'static str| {
+            let names = stdout.lines().filter_map(move |line| line.strip_prefix(prefix));
+            names.filter(|name| release_name(name)).map(str::to_owned)
+        };
+        let mut releases: Vec<String> = names("release ").collect();
         // Names start with the UTC time of the deploy.
         releases.sort();
-        Ok((live, before, releases))
+        let history = names("history ").filter(|name| releases.contains(name)).collect();
+        let (live, before) = (answer(&stdout, "live "), answer(&stdout, "before "));
+        let current = stdout.lines().find_map(|line| line.strip_prefix("live "));
+        let current = current.unwrap_or_default().trim().to_owned();
+        Ok(Listing { current, live, before, history, releases })
+    }
+}
+
+/// What `list` answers about the host.
+struct Listing {
+    /// What `current` points at, as the host answered it: empty when nothing is live.
+    current: String,
+    live: Option<String>,
+    /// The release live before the live one was deployed, from `releases/LIVE.previous`.
+    before: Option<String>,
+    /// The releases that went live and were not rolled back from, oldest first, from
+    /// `BASE/history`, without those that are gone.
+    history: Vec<String>,
+    /// Every release kit named, oldest first.
+    releases: Vec<String>,
+}
+
+impl Listing {
+    /// The release a bare rollback goes back to: the line before the live release in the
+    /// history, when its last line is the live one. A host without a history, or with one out
+    /// of step, starts it again from the chain of `releases/NAME.previous` (`chronicle` in
+    /// deploy.sh), whose line before the live one is the one live before it was deployed. None
+    /// when that names no release that exists.
+    fn rollback(&self) -> Option<&String> {
+        let live = self.live.as_ref()?;
+        match self.history.split_last() {
+            Some((last, earlier)) if last == live => earlier.last(),
+            _ => self.before.as_ref().filter(|before| self.releases.contains(before)),
+        }
+        .filter(|name| *name != live)
+    }
+
+    /// The lines `deploy list` prints: the releases, oldest first, with ` live` after the live
+    /// one and ` rollback` after the one a bare rollback picks.
+    fn lines(&self) -> Vec<String> {
+        let back = self.rollback();
+        let mark = |release: &String| match () {
+            () if self.live.as_ref() == Some(release) => " live",
+            () if back == Some(release) => " rollback",
+            () => "",
+        };
+        self.releases.iter().map(|release| format!("{release}{}", mark(release))).collect()
+    }
+
+    /// What `deploy list --json` prints.
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "live": self.live, "rollback": self.rollback(), "history": self.history,
+            "releases": self.releases,
+        })
     }
 }
 
@@ -1996,6 +2065,17 @@ exit "$code"
         fn locked(&self) -> bool {
             self.dir.join("host/deploy.lock").exists()
         }
+
+        /// The host's history of switches, oldest first.
+        fn history(&self) -> Vec<String> {
+            let history = fs::read_to_string(self.dir.join("host/history")).unwrap_or_default();
+            history.lines().map(str::to_owned).collect()
+        }
+    }
+
+    /// The names of `outcomes`' releases.
+    fn names(outcomes: &[&Outcome]) -> Vec<String> {
+        outcomes.iter().map(|outcome| outcome.name()).collect()
     }
 
     /// A health URL that answers 200 to every request.
@@ -2056,24 +2136,42 @@ exit "$code"
     #[test]
     fn prune_keeps_the_release_before() {
         let bench = Bench::new("prune");
-        let target = bench.target(None);
+        let target = Target { keep: 3, ..bench.target(None) };
         let first = bench.deploy(&target, "1");
         // Directories kit did not name neither count nor go.
         let others =
             ["0-old", "backup copy"].map(|name| bench.dir.join("host/releases").join(name));
         others.iter().for_each(|dir| fs::create_dir(dir).unwrap());
-        bench.deploy(&target, "2");
-        bench.rollback(&target).unwrap();
-        // Three releases with keep = 2, but the first is the one a rollback goes back to.
+        let second = bench.deploy(&target, "2");
         let third = bench.deploy(&target, "3");
-        assert_eq!(third.previous.as_deref(), Some(first.name().as_str()));
-        assert!(third.removed.is_empty());
+        assert_eq!(bench.rollback(&target).unwrap().name(), second.name());
+        // Four releases with keep = 3: the third, rolled back from, goes, though it is newer
+        // than the first, which the history keeps.
+        let fourth = bench.deploy(&target, "4");
+        assert_eq!(fourth.removed, vec![third.name()]);
+        let mut listed = vec!["0-old".to_owned()];
+        listed.extend(names(&[&first, &second, &fourth]));
+        listed.push("backup copy".into());
+        assert_eq!(bench.releases(), listed);
+        assert_eq!(bench.history(), names(&[&first, &second, &fourth]));
         assert!(others.iter().all(|dir| dir.is_dir()));
+        // A rollback by name to the release rolled back from keeps the one that was live: a
+        // bare rollback returns to it, and the next deploy's prune keeps it.
+        assert_eq!(bench.rollback(&target).unwrap().name(), second.name());
+        let remote = bench.remote(&target, &calm);
+        rollback(&remote, Some(&fourth.name()), Duration::from_secs(1), &|_| {}).unwrap();
+        assert_eq!(bench.history(), names(&[&first, &second, &fourth]));
+        assert_eq!(bench.rollback(&target).unwrap().name(), second.name());
+        let fifth = bench.deploy(&target, "5");
+        assert_eq!(fifth.removed, vec![fourth.name()]);
+        assert_eq!(bench.history(), names(&[&first, &second, &fifth]));
+        assert_eq!(bench.rollback(&target).unwrap().name(), second.name());
         assert_eq!(bench.rollback(&target).unwrap().name(), first.name());
         // The first release has none before it: `0-old` is no release to go back to. The
         // outcome names the live release, and nothing was picked.
         let none = bench.rollback(&target).unwrap();
-        assert!(none.failure.as_deref().unwrap().contains("no release older than the live one"));
+        let record = format!("no record of the release before {}: name one", first.name());
+        assert!(none.failure.as_deref().unwrap().contains(&record), "{:?}", none.failure);
         assert!(none.settled && !none.switched && none.release.is_none());
         assert_eq!(none.live.as_deref(), Some(first.name().as_str()));
         assert!(!bench.locked());
@@ -2097,6 +2195,8 @@ exit "$code"
         assert!(fs::read(&bench.log).unwrap().windows(8).any(|bytes| bytes == b"\xff\nbroken"));
         assert!(failed.settled && failed.rolled_back && failed.error.is_none());
         assert_eq!(failed.live.as_deref(), Some(first.name().as_str()));
+        // A switch back leaves the history as it was.
+        assert_eq!(bench.history(), names(&[&first]));
         assert_eq!(failed.removed, vec![failed.name()]);
         assert_eq!(bench.live(), (format!("releases/{}", first.name()), "1".into()));
         assert_eq!(bench.after(), "1");
@@ -2225,34 +2325,83 @@ exit "$code"
     #[test]
     fn rollback_on_request_and_its_failure() {
         let bench = Bench::new("rollback");
-        // Keeps the first release through the third deploy below.
-        let target = Target { keep: 3, ..bench.target(None) };
+        // Keeps the releases kit rolls back to below.
+        let target = Target { keep: 4, ..bench.target(None) };
         let first = bench.deploy(&target, "1");
         let second = bench.deploy(&target, "2");
-        let rolled = bench.rollback(&target).unwrap();
-        assert_eq!((rolled.previous.clone(), rolled.name()), (Some(second.name()), first.name()));
-        assert!(rolled.settled && rolled.failure.is_none());
-        assert_eq!(bench.live(), (format!("releases/{}", first.name()), "1".into()));
-        let kept = format!("verdict ok\ndone kept {}\n", first.name());
-        assert!(bench.state().ends_with(&kept), "{}", bench.state());
-        assert!(bench.rollback(&target).unwrap().failure.is_some());
-        // The release rolled back from is newer, but the one live before the deploy wins.
         let third = bench.deploy(&target, "3");
+        assert_eq!(bench.history(), names(&[&first, &second, &third]));
+        // A bare rollback walks the history back, one release a time.
+        let rolled = bench.rollback(&target).unwrap();
+        assert_eq!((rolled.previous.clone(), rolled.name()), (Some(third.name()), second.name()));
+        assert!(rolled.settled && rolled.failure.is_none());
+        let kept = format!("verdict ok\ndone kept {}\n", second.name());
+        assert!(bench.state().ends_with(&kept), "{}", bench.state());
+        assert_eq!(bench.history(), names(&[&first, &second]));
+        // A rollback by name to a release in the history cuts the lines after it.
+        let remote = bench.remote(&target, &calm);
+        rollback(&remote, Some(&first.name()), Duration::from_secs(1), &|_| {}).unwrap();
+        assert_eq!(bench.live(), (format!("releases/{}", first.name()), "1".into()));
+        assert_eq!(bench.history(), names(&[&first]));
+        // Without a history, the release live before the deploy: here the first.
+        let fourth = bench.deploy(&target, "4");
+        assert_eq!(bench.history(), names(&[&first, &fourth]));
+        fs::remove_file(bench.dir.join("host/history")).unwrap();
         assert_eq!(bench.rollback(&target).unwrap().name(), first.name());
-        // A rollback whose health check fails goes back to the release that was live, and
-        // keeps the one it tried.
-        bench.deploy(&target, "4");
+        assert_eq!(bench.history(), names(&[&first]));
+        // Without either, kit refuses and leaves the pick to the owner.
+        let fifth = bench.deploy(&target, "5");
+        let before = format!("host/releases/{}.previous", fifth.name());
+        fs::remove_file(bench.dir.join("host/history")).unwrap();
+        fs::remove_file(bench.dir.join(before)).unwrap();
+        let none = bench.rollback(&target).unwrap();
+        let record = format!(
+            "stub: no record of the release before {}: name one (kit deploy list)",
+            fifth.name()
+        );
+        assert_eq!(none.failure.as_deref(), Some(record.as_str()));
+        assert_eq!(bench.live().1, "5");
+        // A rollback by name to a release outside the history appends it after the live one.
+        let wanted = third.name();
+        let remote = bench.remote(&target, &calm);
+        rollback(&remote, Some(&wanted), Duration::from_secs(1), &|_| {}).unwrap();
+        assert_eq!(bench.history(), names(&[&fifth, &third]));
+        // A rollback whose health check fails goes back to the release that was live, keeps
+        // the one it tried, and leaves the history.
         let failing =
             Target { health: bench.target(Some(unhealthy())).health, ..bench.target(None) };
         let remote = bench.remote(&failing, &calm);
-        let wanted = third.name();
+        let wanted = fifth.name();
         let failed = rollback(&remote, Some(&wanted), Duration::from_secs(1), &|_| {}).unwrap();
         let failure = failed.failure.as_deref().unwrap();
         assert!(failure.contains("no 2xx answer"), "{failure}: {}", bench.state());
         assert!(failed.rolled_back && failed.settled);
-        assert_eq!(bench.live().1, "4");
-        assert!(bench.releases().contains(&third.name()));
+        assert_eq!(bench.live().1, "3");
+        assert!(bench.releases().contains(&fifth.name()));
+        assert_eq!(bench.history(), names(&[&fifth, &third]));
         assert!(!bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn rollback_without_history_walks_the_previous_chain() {
+        let bench = Bench::new("chain");
+        let target = Target { keep: 5, ..bench.target(None) };
+        let deployed = ["1", "2", "3", "4"].map(|version| bench.deploy(&target, version));
+        let [first, second, third, _] = &deployed;
+        // A history the host cannot read counts as none, as on a host an older kit deployed
+        // to: list still answers, and each bare rollback goes one release further back.
+        let history = bench.dir.join("host/history");
+        fs::set_permissions(&history, fs::Permissions::from_mode(0o000)).unwrap();
+        let listing = bench.remote(&target, &calm).list().unwrap();
+        assert_eq!(listing.rollback(), Some(&third.name()));
+        for (back, kept) in [(third, 3), (second, 2), (first, 1)] {
+            assert_eq!(bench.rollback(&target).unwrap().name(), back.name());
+            assert_eq!(bench.history(), names(&deployed.iter().take(kept).collect::<Vec<_>>()));
+        }
+        let none = bench.rollback(&target).unwrap();
+        assert!(none.failure.as_deref().unwrap().contains("no record of the release before"));
+        assert_eq!(bench.live().1, "1");
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
