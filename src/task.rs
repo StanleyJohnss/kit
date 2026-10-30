@@ -6,8 +6,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -459,7 +457,8 @@ fn sparse_checkout(path: &Path, target: &str, patterns: &[String]) -> Result<()>
 /// Runs the `[task] bootstrap` commands in the worktree at `path`, their output on stderr so
 /// stdout keeps kit's lines. With `group`, the process group of a temporary worktree, each runs
 /// in it, where what it leaves running stays until kit ends the group with the worktree, also
-/// on a signal, as a Ctrl-C reaches only kit then.
+/// on a signal, as a Ctrl-C reaches only kit then; a signal between two commands starts no
+/// further one.
 fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()> {
     let interrupted = || group.is_some() && process::interrupted() != 0;
     for command in commands {
@@ -475,20 +474,18 @@ fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()>
         }
         let mut child = shell.spawn().with_context(|| format!("starting {command}"))?;
         let waiting = || format!("waiting for bootstrap `{command}`");
-        let status = match group {
-            None => child.wait().with_context(waiting)?,
-            Some(_) => loop {
-                if let Some(status) = child.try_wait().with_context(waiting)? {
-                    break status;
-                }
-                if interrupted() {
-                    end_group();
-                    let _ = child.wait();
-                    bail!("bootstrap `{command}`: interrupted");
-                }
-                thread::sleep(Duration::from_millis(50));
-            },
-        };
+        if group.is_some() {
+            let pid = i32::try_from(child.id()).map_err(anyhow::Error::from);
+            let end = pid.and_then(|pid| process::wait(pid, None));
+            // On a signal, or when kit cannot wait, the group ends before the error.
+            if !matches!(end, Ok(process::End::Exited)) {
+                end_group();
+                let _ = child.wait();
+                end.with_context(waiting)?;
+                bail!("bootstrap `{command}`: interrupted");
+            }
+        }
+        let status = child.wait().with_context(waiting)?;
         if interrupted() {
             bail!("bootstrap `{command}`: interrupted");
         }
@@ -502,32 +499,98 @@ fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()>
 /// The leader of the process group the temporary worktree's bootstrap commands run in: a shell
 /// reading a pipe kit holds, which kills its whole group once the pipe closes, so the group
 /// ends with kit also when kit is killed with SIGKILL. Unreaped until kit ends the group, it
-/// keeps the group's id from passing to another process.
-static GROUP: Mutex<Option<Child>> = Mutex::new(None);
+/// keeps the group's id from passing to another process. With it, the group's record.
+static GROUP: Mutex<Option<(Child, PathBuf)>> = Mutex::new(None);
 
-/// Starts the bootstrap's process group and returns its id.
-fn start_group() -> Result<i32> {
+/// Where the bootstrap group of the temporary worktree at `path` is recorded: `HASH-PID.group`
+/// beside it, so the sweep that removes a killed run's worktree stops that group first, for
+/// when its leader is gone too.
+fn group_record(path: &Path) -> PathBuf {
+    path.with_extension("group")
+}
+
+/// Starts the bootstrap's process group for the temporary worktree at `path`, records it and
+/// returns its id.
+fn start_group(path: &Path) -> Result<i32> {
+    let script = "cat >/dev/null; kill -9 0";
     let mut sentinel = Process::new("sh");
-    sentinel.args(["-c", "cat >/dev/null; kill -9 0"]);
+    sentinel.args(["-c", script]);
     sentinel.stdin(Stdio::piped()).stdout(Stdio::null()).process_group(0);
-    let leader = sentinel.spawn().context("starting the bootstrap's process group")?;
+    let mut leader = sentinel.spawn().context("starting the bootstrap's process group")?;
     let pgid = i32::try_from(leader.id())?;
-    *GROUP.lock().unwrap_or_else(PoisonError::into_inner) = Some(leader);
+    let command = ["sh", "-c", script].map(str::to_owned);
+    let record = group_record(path);
+    // On an error the group is killed already; reaping its leader is left.
+    let null = Path::new("/dev/null");
+    if let Err(error) = process::register_at(Ok(record.clone()), pgid, &command, path, null, None) {
+        let _ = leader.wait();
+        return Err(error);
+    }
+    *GROUP.lock().unwrap_or_else(PoisonError::into_inner) = Some((leader, record));
     Ok(pgid)
 }
 
 /// Ends the bootstrap's process group, every command's leftovers with it: SIGINT, SIGTERM at 3 s,
-/// then SIGKILL to what is left at 5 s.
+/// then SIGKILL to what is left at 5 s. Its record goes once the group has ended.
 fn end_group() {
-    let leader = GROUP.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(mut leader) = leader
-        && let Err(error) = process::stop_group(&mut leader)
-    {
-        let _ = writeln!(
-            std::io::stderr(),
-            "kit: warning: ending the bootstrap's processes: {error:#}"
-        );
+    let group = GROUP.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let Some((mut leader, record)) = group else { return };
+    match process::stop_group(&mut leader) {
+        Ok(_) => drop(fs::remove_file(record)),
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "kit: warning: ending the bootstrap's processes: {error:#}"
+            );
+        }
     }
+}
+
+/// Stops the bootstrap group a killed run recorded at `record`, as `end_group` would have, and
+/// removes the record; a record kit cannot read and a group kit may not signal are a warning.
+/// A group that outlives SIGKILL keeps its record, and the sweep its folder (`Left::Stays`); a
+/// signal kit caught stops the sweep (`Left::Interrupted`), the record kept for a later one.
+fn stop_left_group(record: &Path) -> Left {
+    let warn = |problem: String| {
+        let _ = writeln!(std::io::stderr(), "kit: warning: {}: {problem}", record.display());
+    };
+    let left = match process::read_at(record) {
+        Ok(None) => return Left::Gone,
+        Ok(Some(group)) => match process::stop_record(&group) {
+            Ok(process::Stopped::Ended) => Left::Gone,
+            Ok(process::Stopped::Signalled) => {
+                let (pgid, mut stderr) = (group.pgid, std::io::stderr());
+                let _ =
+                    writeln!(stderr, "kit: stopped bootstrap group {pgid}, left by a killed run");
+                Left::Gone
+            }
+            Ok(process::Stopped::Forbidden) => {
+                warn(format!("kit may not signal process group {}", group.pgid));
+                Left::Gone
+            }
+            Err(_) if process::interrupted() != 0 => return Left::Interrupted,
+            Err(error) => {
+                warn(format!("{error:#}"));
+                return Left::Stays;
+            }
+        },
+        Err(error) => {
+            warn(format!("{error:#}"));
+            Left::Gone
+        }
+    };
+    let _ = fs::remove_file(record);
+    left
+}
+
+/// What `stop_left_group` left of a killed run's bootstrap group.
+enum Left {
+    /// The group has ended or kit cannot end it: the sweep goes on.
+    Gone,
+    /// The group still runs: its folder stays.
+    Stays,
+    /// kit caught a signal: the sweep stops.
+    Interrupted,
 }
 
 /// The path of the temporary worktree kit has not removed yet, and the worktree it was added
@@ -547,11 +610,18 @@ pub struct Temporary {
 /// directory lies inside `root`. The run holds a lock on `HASH-PID.lock` beside the folder
 /// while the worktree lives, so a sweep by another kit leaves it alone.
 pub fn temporary(root: &Path, commit: &str, config: &TaskConfig) -> Result<Temporary> {
+    // A run has one: a second would share the first's lock file and leave its group to nobody.
+    if let Some((held, _)) = temporary_lock().as_ref() {
+        bail!("this run has a temporary worktree already, {}", held.display());
+    }
     let path = temporary_path(root)?;
     let dir = path.parent().context("a worktree without a folder")?.to_owned();
     let dir = dir.as_path();
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     sweep_temporary(dir, root, crate::dev::stop_in);
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
     let lock_path = path.with_extension("lock");
     // A sweep may remove the lock file between its opening and its lock: then it takes another.
     let lock = loop {
@@ -596,29 +666,51 @@ fn temporary_pid(name: &str) -> Option<i32> {
 
 /// Removes the temporary worktrees in `dir` that a killed kit left: a folder whose pid does not
 /// run and whose lock kit takes at once, so a run in another PID namespace keeps its own. First
-/// `stop_in` stops the dev servers that run there, then the worktree goes from the repository
+/// the bootstrap group the run recorded stops and `stop_in` stops the dev servers that run
+/// there, then the worktree goes from the repository
 /// its `.git` file names; a folder without one goes, with `root`'s entry for it.
 fn sweep_temporary(dir: &Path, root: &Path, stop_in: impl Fn(&Path)) {
     let Ok(entries) = fs::read_dir(dir) else { return };
-    // A folder and its lock file count once; a run killed before git added the folder leaves
-    // the lock file alone.
-    let names: std::collections::BTreeSet<String> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            Some(name.strip_suffix(".lock").unwrap_or(&name).to_owned())
-        })
-        .collect();
+    let files: Vec<String> =
+        entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
+    // A folder, its lock file, its group's record and the record's temporary file count once; a
+    // run killed before git added the folder leaves the lock file alone, one whose folder kit
+    // removed may leave the record.
+    let names: std::collections::BTreeSet<&str> =
+        files.iter().filter_map(|file| file.split('.').next()).collect();
     for name in names {
-        if temporary_pid(&name).is_none_or(process::alive) {
+        if process::interrupted() != 0 {
+            return;
+        }
+        let Some(pid) = temporary_pid(name) else { continue };
+        let path = dir.join(name);
+        let lock_path = path.with_extension("lock");
+        // A process that started after the run wrote its first file only reuses the killed
+        // run's pid; a lock file a sweep made later does not count.
+        let files_of_run = [&lock_path, &path, &group_record(&path)];
+        let written = files_of_run
+            .into_iter()
+            .filter_map(|file| fs::symlink_metadata(file).ok()?.modified().ok())
+            .min();
+        if process::writer_alive_since(pid, written) {
             continue;
         }
-        let path = dir.join(&name);
-        let lock_path = path.with_extension("lock");
         let Ok(Some(lock)) = crate::slot::try_lock(&lock_path) else { continue };
         // A lock file another sweep removed meanwhile is not this folder's lock.
         if !crate::slot::still_at(&lock, &lock_path) {
             continue;
+        }
+        // What the run's bootstrap left running stops before its folder goes.
+        match stop_left_group(&group_record(&path)) {
+            Left::Gone => {}
+            Left::Stays => continue,
+            Left::Interrupted => return,
+        }
+        // A record's temporary file that a kill left behind.
+        for file in files.iter().filter(|file| file.starts_with(&format!("{name}."))) {
+            if file.ends_with(".tmp") {
+                let _ = fs::remove_file(dir.join(file));
+            }
         }
         if fs::symlink_metadata(&path).is_ok() {
             stop_in(&path);
@@ -688,7 +780,7 @@ fn add_temporary(
         bail!("interrupted");
     }
     if !config.bootstrap.is_empty() {
-        bootstrap(&worktree.path, &config.bootstrap, Some(start_group()?))?;
+        bootstrap(&worktree.path, &config.bootstrap, Some(start_group(&worktree.path)?))?;
     }
     Ok(worktree)
 }
@@ -1839,6 +1931,7 @@ mod tests {
         let root = &fixture.task.root;
         let worktree = add_temporary(root, path.clone(), &fixture.head, &config).unwrap();
         assert!(path.join("work").exists() && path.join("made").exists());
+        assert!(group_record(&path).exists());
         // Another worktree whose folder is gone, as on an unmounted volume, stays registered;
         // a lock, as an interrupted add leaves, does not keep kit's own.
         // kit's own entry of a run that is gone, its folder removed, goes.
@@ -1849,7 +1942,7 @@ mod tests {
         }
         run(root, &["worktree", "lock", path.to_str().unwrap()]);
         drop(worktree);
-        assert!(!path.exists());
+        assert!(!path.exists() && !group_record(&path).exists());
         let list = run(root, &["worktree", "list"]);
         assert!(!list.contains("detached-run") && list.contains("gone"));
         assert!(!list.contains("0badf00d"));
@@ -1868,7 +1961,20 @@ mod tests {
             run(root, &["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
         }
         let lock = crate::slot::try_lock(&locked.with_extension("lock")).unwrap();
+        // The dead run's bootstrap group, with its leader still running, and the temporary file
+        // of a record write it was killed in.
+        let mut sleep = Process::new("sleep");
+        let sleep = sleep.arg("30").process_group(0).spawn().unwrap();
+        let pid = i32::try_from(sleep.id()).unwrap();
+        let (record, null) = (group_record(&dead), Path::new("/dev/null"));
+        process::register_at(Ok(record.clone()), pid, &[], &dead, null, None).unwrap();
+        let temp = dir.join("0badf00d-2147483646.json.2147483646.tmp");
+        fs::write(&temp, "{").unwrap();
+        let reaper = std::thread::spawn(move || ({ sleep }).wait());
         sweep_temporary(&dir, root, |_| {});
+        let status = reaper.join().unwrap().unwrap();
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGINT));
+        assert!(!record.exists() && !temp.exists());
         assert!(!dead.exists() && live.exists() && locked.exists());
         assert!(!dead.with_extension("lock").exists());
         let list = run(root, &["worktree", "list"]);

@@ -20,7 +20,7 @@ use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_files, usage};
 use crate::page::{self, Browser, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
-use crate::{dev, process, slot, tools};
+use crate::{css, dev, process, serve, slot, tools};
 
 mod compare;
 mod steps;
@@ -88,6 +88,10 @@ pub struct Args {
     /// Hide the elements that match a CSS selector and keep their space; repeatable.
     #[arg(long, value_name = "CSS")]
     hide: Vec<String>,
+    /// With a local HTML target, a stylesheet put before the page's own styles; repeatable, in
+    /// order.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["pages", "serve"])]
+    css: Vec<PathBuf>,
     /// Make sticky elements static and fixed ones absolute, once at the page's top or bottom.
     #[arg(long)]
     unstick: bool,
@@ -460,6 +464,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?,
         (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
+    // With --css kit opens the target on its own server; the files are named after the target.
+    let open = if args.css.is_empty() { url.clone() } else { styled_url(ctx, &url, &args.css)? };
     let out = match &compare {
         Some(compare) => Some((compare.current.as_path(), false)),
         None => args.out.as_deref().map(|out| (out, named.is_some())),
@@ -467,8 +473,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let several_schemes = schemes.len() > 1;
     // With several views every file name ends in the view's suffix, after the strips'.
     let slice = (args.slice.is_some() || args.look) && views.len() == 1;
-    let resolve = |url: &str| -> Result<_> {
-        let steps = args.steps.as_deref().map(|path| steps::read(path, url, slice)).transpose()?;
+    // The files are named after `url`, and the steps start on `open`.
+    let resolve = |url: &str, open: &str| -> Result<_> {
+        let steps = args.steps.as_deref().map(|path| steps::read(path, open, slice)).transpose()?;
         // Steps that take no capture need no output directory.
         let (paths, pages) = if args.pages {
             (Vec::new(), page_files(ctx, url, out, &views, several_schemes, format)?)
@@ -479,7 +486,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         };
         Ok((steps, paths, pages))
     };
-    let (mut steps, paths, mut pages) = resolve(&url)?;
+    let (mut steps, paths, mut pages) = resolve(&url, &open)?;
     if let Some(steps) = &steps {
         steps.view_deadline(Duration::from_secs(args.timeout))?;
     }
@@ -504,7 +511,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         }
         setup.clock = Some(clock);
     }
-    let opened: Vec<&str> = steps.as_ref().map_or(vec![&url], |steps| steps.urls().collect());
+    let opened: Vec<&str> = steps.as_ref().map_or(vec![&open], |steps| steps.urls().collect());
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
     page::check_cookies(&setup, opened.into_iter().chain(listed))?;
     let chromium = tools::chromium().map_err(missing)?.path;
@@ -525,10 +532,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     // The files' names come from the path alone, so only the URLs change.
     let url = match &server {
         Some(server) => {
-            (steps, _, pages) = resolve(&server.url)?;
+            (steps, _, pages) = resolve(&server.url, &server.url)?;
             server.url.clone()
         }
-        None => url,
+        None => open,
     };
     let other = match (&compare, &args.serve) {
         (Some(compare), Some(name)) => Some(compare.start(ctx, name)?),
@@ -572,6 +579,37 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         compare,
         other,
     })
+}
+
+/// `--css`: the URL of a local HTML target on kit's server in this process, which serves the
+/// project's root when the target lies in it, so links to `../` still resolve, or else the
+/// target's folder, and splices the stylesheets into every page as it is requested.
+fn styled_url(ctx: &Ctx, target: &str, paths: &[PathBuf]) -> Result<String> {
+    let parsed = url::Url::parse(target).ok().filter(|url| url.scheme() == "file");
+    let file = parsed.as_ref().and_then(|url| url.to_file_path().ok()).filter(|it| css::html(it));
+    let (Some(parsed), Some(file)) = (parsed, file) else {
+        return Err(usage("--css goes with a local .html or .htm file as the target"));
+    };
+    let css = css::stylesheets(paths)?;
+    // A target the server could not read would be captured as its 404 page.
+    let unread = |error: std::io::Error| usage(format!("{target}: {error}"));
+    std::fs::read(&file).map_err(unread)?;
+    let file = file.canonicalize().map_err(unread)?;
+    let project = ctx.project.as_ref().and_then(|project| project.root.canonicalize().ok());
+    let folder = file.parent().unwrap_or(Path::new("/")).to_path_buf();
+    // The server leaves out paths through dot folders, so a target in one gets its folder.
+    let dotted = |root: &PathBuf| {
+        let inner = file.strip_prefix(root).map(|path| path.parent().unwrap_or(path));
+        inner.is_ok_and(|inner| inner.iter().any(|part| part.as_encoded_bytes().starts_with(b".")))
+    };
+    let root = project.filter(|root| file.starts_with(root) && !dotted(root)).unwrap_or(folder);
+    let port = serve::styled(&root, css)?;
+    let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/"))?;
+    let parts = file.strip_prefix(&root).unwrap_or(&file).iter().map(|it| it.to_string_lossy());
+    url.path_segments_mut().map_err(|()| anyhow!("{target}: no path"))?.clear().extend(parts);
+    url.set_query(parsed.query());
+    url.set_fragment(parsed.fragment());
+    Ok(url.into())
 }
 
 /// `--pages`: the URL and files of each page of `[page] pages` on `base`, named as the files of

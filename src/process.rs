@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,18 @@ pub fn register(
     log: &Path,
     url: Option<&str>,
 ) -> Result<Record> {
+    register_at(pidfile(name), pid, command, cwd, log, url)
+}
+
+/// As `register`, with the pidfile at `path`, or kit's error finding one.
+pub fn register_at(
+    path: Result<PathBuf>,
+    pid: i32,
+    command: &[String],
+    cwd: &Path,
+    log: &Path,
+    url: Option<&str>,
+) -> Result<Record> {
     let record = Record {
         pid,
         pgid: pid,
@@ -104,7 +116,7 @@ pub fn register(
         url: url.map(str::to_owned),
         ready: false,
     };
-    if let Err(error) = save(name, &record) {
+    if let Err(error) = path.and_then(|path| save_at(&path, &record)) {
         signal_group(pid, libc::SIGKILL);
         return Err(error);
     }
@@ -113,8 +125,12 @@ pub fn register(
 
 /// The pidfile written under `name`, whether or not its process still runs.
 pub fn read(name: &str) -> Result<Option<Record>> {
-    let path = pidfile(name)?;
-    let text = match fs::read_to_string(&path) {
+    read_at(&pidfile(name)?)
+}
+
+/// The pidfile at `path`, whether or not its process still runs.
+pub fn read_at(path: &Path) -> Result<Option<Record>> {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
@@ -390,16 +406,23 @@ pub fn stop_orphans(prefix: &str) -> Result<()> {
 /// Whether the kit `pid` that wrote the pidfile `name` still runs: a process with that pid that
 /// started after the pidfile was written only reuses the pid of a kit that is gone.
 fn writer_alive(pid: i32, name: &str) -> bool {
-    pidfile(name).is_ok_and(|path| wrote(pid, &path))
+    let written = pidfile(name).ok().and_then(|path| fs::metadata(path).ok()?.modified().ok());
+    writer_alive_since(pid, written)
 }
 
 /// Whether process `pid`, which wrote `file`, still runs: a process with that pid that started
 /// after the file was last written only reuses the pid of a writer that is gone.
 pub fn wrote(pid: i32, file: &Path) -> bool {
+    let written = fs::metadata(file).ok().and_then(|meta| meta.modified().ok());
+    writer_alive_since(pid, written)
+}
+
+/// Whether the kit `pid` that wrote a file at `written` still runs, as `writer_alive` tells;
+/// without a time, whether the pid runs.
+pub fn writer_alive_since(pid: i32, written: Option<SystemTime>) -> bool {
     if !alive(pid) {
         return false;
     }
-    let written = fs::metadata(file).ok().and_then(|meta| meta.modified().ok());
     let age = written.and_then(|time| time.elapsed().ok());
     let uptime = info(pid).and_then(|info| since_start(info.started));
     match (age, uptime) {
@@ -446,7 +469,7 @@ pub fn finish(
     stop: Stop,
 ) -> Result<(End, ExitStatus, f64)> {
     let pid = child.id() as libc::pid_t;
-    let end = wait(pid, deadline);
+    let end = wait(pid, Some(deadline));
     let seconds = started.elapsed().as_secs_f64();
     let exited = matches!(end, Ok(End::Exited));
     let status = match (stop, exited) {
@@ -477,33 +500,15 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
     let pid = child.id() as libc::pid_t;
     let mut status = None;
-    'stop: for (signal, grace) in [(libc::SIGINT, INT_GRACE), (libc::SIGTERM, TERM_GRACE)] {
-        signal_group(pid, signal);
-        let grace = Instant::now() + grace;
-        loop {
-            // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
-            if status.is_none() {
-                match exited(pid) {
-                    // Reaped, the leader leaves its group, and no new process takes the group's
-                    // id while the group has members, so -pid still names only this group.
-                    Ok(true) => match child.wait() {
-                        Ok(exit) => status = Some(exit),
-                        Err(_) => break 'stop,
-                    },
-                    Ok(false) => {}
-                    Err(_) => break 'stop,
-                }
-            }
-            if status.is_some() && !group_signalled(pid) {
-                break 'stop;
-            }
-            // Checked last, so the next signal follows a check that the group is still there.
-            if Instant::now() >= grace {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
+    // An error leaves the ladder with the leader unreaped, so the group gets SIGKILL below.
+    let _ = ladder(pid, || {
+        // Reaped, the leader leaves its group, and no new process takes the group's id while
+        // the group has members, so -pid still names only this group.
+        if status.is_none() && exited(pid)? {
+            status = Some(child.wait()?);
         }
-    }
+        Ok(status.is_some() && !group_signalled(pid))
+    });
     // Unless it is reaped above, the leader still names its group.
     if status.is_none() || group_signalled(pid) {
         signal_group(pid, libc::SIGKILL);
@@ -514,8 +519,74 @@ pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
     }
 }
 
-/// Waits until the process exits, `deadline` passes or kit gets a signal.
-fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
+/// Ends the recorded process group of a kit that is gone with `stop_group`'s steps: SIGINT,
+/// SIGTERM at 3 s and SIGKILL to what is left at 5 s. A group that no longer runs, or whose
+/// leader's pid now names a process started later, is left alone, and so is one kit may not
+/// signal, as with a sudo child. A signal kit caught before or meanwhile, and a group that
+/// outlives SIGKILL by 2 s, are errors.
+pub fn stop_record(record: &Record) -> Result<Stopped> {
+    let pgid = record.pgid;
+    if !record.running() {
+        return Ok(Stopped::Ended);
+    }
+    if interrupted() != 0 {
+        bail!("interrupted");
+    }
+    // SAFETY: signal 0 only checks that the group exists and may be signalled.
+    if unsafe { libc::kill(-pgid, 0) } != 0 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => Ok(Stopped::Forbidden),
+            _ => Ok(Stopped::Ended),
+        };
+    }
+    let ended = ladder(pgid, || {
+        if interrupted() != 0 {
+            bail!("interrupted");
+        }
+        Ok(!group_signalled(pgid))
+    })?;
+    if !ended {
+        signal_group(pgid, libc::SIGKILL);
+        if !record.gone_within(Duration::from_secs(2)) {
+            bail!("process group {pgid} survived SIGKILL");
+        }
+    }
+    Ok(Stopped::Signalled)
+}
+
+/// What `stop_record` found.
+pub enum Stopped {
+    /// The group had ended.
+    Ended,
+    /// kit's signals ended the group.
+    Signalled,
+    /// kit may not signal the group, as with a sudo child.
+    Forbidden,
+}
+
+/// Sends the group `pgid` SIGINT, then SIGTERM after 3 s, checking `ended` every 50 ms until
+/// it says the group ended (true) or 5 s pass (false). An error from `ended` ends the ladder.
+fn ladder(pgid: i32, mut ended: impl FnMut() -> Result<bool>) -> Result<bool> {
+    for (signal, grace) in [(libc::SIGINT, INT_GRACE), (libc::SIGTERM, TERM_GRACE)] {
+        signal_group(pgid, signal);
+        let grace = Instant::now() + grace;
+        loop {
+            if ended()? {
+                return Ok(true);
+            }
+            // Checked last, so the next signal follows a check that the group is still there.
+            if Instant::now() >= grace {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(false)
+}
+
+/// Waits until the process, kit's child, exits, `deadline` passes or kit gets a signal, without
+/// reaping it. Without a deadline only an exit or a signal ends the wait.
+pub(crate) fn wait(pid: libc::pid_t, deadline: Option<Instant>) -> Result<End> {
     loop {
         if exited(pid)? {
             return Ok(End::Exited);
@@ -523,7 +594,7 @@ fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
         if interrupted() != 0 {
             return Ok(End::Interrupted);
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(End::TimedOut);
         }
         thread::sleep(Duration::from_millis(50));
@@ -558,13 +629,17 @@ fn pidfile(name: &str) -> Result<PathBuf> {
 /// Writes the pidfile through a temporary file of this process, so a reader never sees half of
 /// it and two saves never write into the same temporary file.
 pub fn save(name: &str, record: &Record) -> Result<()> {
-    let path = pidfile(name)?;
+    save_at(&pidfile(name)?, record)
+}
+
+/// As `save`, at `path`.
+fn save_at(path: &Path, record: &Record) -> Result<()> {
     let dir = path.parent().context("a pidfile without a directory")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&temp, serde_json::to_string_pretty(record)?)
         .with_context(|| format!("writing {}", temp.display()))?;
-    fs::rename(&temp, &path).with_context(|| format!("writing {}", path.display()))
+    fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))
 }
 
 /// A process of the user: its pid and its command line with the arguments joined by spaces,
