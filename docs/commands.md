@@ -86,7 +86,8 @@ come from the transcript study described there.
   - `[dev]`: the dev server of `kit dev`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
-    text, `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
+    text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
+    `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
     whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
     `kit task`;
@@ -2347,9 +2348,17 @@ kit: problems on 4 of 22 pages
 - `dash`: an em or en dash in visible text, unless `dashes = false` in `[site]`, for sites that
   use them on purpose, in ranges such as 50–199 and in Russian punctuation;
 - `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
-  case, such as `forbidden = ["бета", "демо", "макет"]`; an empty word exits 2;
+  case, such as `forbidden = ["бета", "демо", "макет"]`. An entry written `/…/` is a
+  JavaScript regular expression with the flags `iu`, as `"/beta\\d+/"`. A match that lies
+  inside a phrase of `allow` in the same text node is fine: with `allow = ["Request a demo"]`,
+  "demo" is reported in "Book a demo" only. `allow` phrases match whole and in any case, a
+  space matching any white space. An empty word or phrase exits 2, and so does an invalid
+  regular expression, when the first page loads;
 - `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
   page shows more than once;
+- the `dash`, `forbidden` and `duplicate` checks leave out the text inside the CSS selectors of
+  `exclude` in `[site]`, such as `exclude = ["[data-scene]", "pre", "code"]` for mockups and
+  code samples; an invalid selector exits 2 when the first page loads;
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
   renamed;

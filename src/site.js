@@ -1,9 +1,33 @@
-// kit site check's checks of the page as it is now, a function of the forbidden words and
-// whether dashes are problems, and of sronly.js's test. It returns the response status (0 when
-// the browser does not know it, as for file://), the URL the page ended at after redirects,
-// without its fragment, and one line per problem. The text checks read visible text only:
-// hidden and screen-reader text, [role=img] mockups, [inert] and aria-hidden boxes are left out.
-(({ forbidden, dashes }, sronly) => {
+// kit site check's checks of the page as it is now, a function of the forbidden words (a `/…/`
+// entry is a regular expression), the allowed phrases, the excluded selectors and whether dashes
+// are problems, and of sronly.js's test. It returns the response status (0 when the browser
+// does not know it, as for file://), the URL the page ended at after redirects, without its
+// fragment, and one line per problem, or `{invalid}` for a setting the page cannot use. The text
+// checks read visible text only: hidden and screen-reader text, [role=img] mockups, [inert] and
+// aria-hidden boxes and the excluded selectors are left out.
+(({ forbidden, allow, exclude, dashes }, sronly) => {
+  for (const selector of exclude) {
+    try {
+      document.querySelector(selector);
+    } catch {
+      return { invalid: `[site] exclude ${selector}: not a valid CSS selector` };
+    }
+  }
+  // A word or phrase matched whole and in any case; a space in a phrase matches any white space.
+  const whole = (word) => {
+    const escaped = word.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
+  };
+  const words = [];
+  for (const word of forbidden) {
+    const regex = word.length > 2 && word.startsWith('/') && word.endsWith('/');
+    try {
+      words.push([word, regex ? new RegExp(word.slice(1, -1), 'giu') : whole(word)]);
+    } catch (error) {
+      return { invalid: `[site] forbidden ${word}: ${error.message}` };
+    }
+  }
+  const allowed = allow.map(whole);
   // Playwright's clock (--clock) fakes performance, whose entries are then empty; kit's clock
   // script keeps the native one under this symbol.
   const timing = globalThis[Symbol.for('kit.performance')] ?? performance;
@@ -25,7 +49,10 @@
     return (start > 0 ? '…' : '') + cut + (start + 40 < text.length ? '…' : '');
   };
   const quoted = (text) => JSON.stringify(text);
-  const silent = 'script, style, noscript, template, [role=img], [inert], [aria-hidden=true]';
+  const silent = [
+    'script, style, noscript, template, [role=img], [inert], [aria-hidden=true]',
+    ...exclude,
+  ].join(', ');
   // Whether an element or a box around it is sr-only (sronly.js), kept per element.
   const spoken = new Map();
   const spokenOnly = (element) => {
@@ -43,11 +70,8 @@
     );
   };
 
-  // Dashes and forbidden words in the text nodes, each finding once.
-  const words = forbidden.map((word) => [
-    word,
-    new RegExp(`(?<![\\p{L}\\p{N}_])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'iu'),
-  ]);
+  // Dashes and forbidden words in the text nodes, each finding once. A forbidden match inside
+  // an allowed phrase of the same text node is fine.
   const seen = new Set();
   const add = (found) => {
     if (!seen.has(found)) problems.push(found);
@@ -60,8 +84,15 @@
     if (!text || !element || !visible(element)) continue;
     const dash = text.search(/[–—]/);
     if (dashes && dash >= 0) add(`dash: ${name(element)} ${quoted(around(text, dash))}`);
+    const spans = allowed.flatMap((phrase) =>
+      [...text.matchAll(phrase)].map((found) => [found.index, found.index + found[0].length]),
+    );
+    const inside = (found) => {
+      const end = found.index + found[0].length;
+      return spans.some(([from, to]) => from <= found.index && end <= to);
+    };
     for (const [word, pattern] of words) {
-      const match = pattern.exec(text);
+      const match = [...text.matchAll(pattern)].find((found) => found[0] && !inside(found));
       if (match) add(`forbidden ${quoted(word)}: ${name(element)} ${quoted(around(text, match.index))}`);
     }
   }
