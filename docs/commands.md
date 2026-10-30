@@ -169,7 +169,7 @@ and full-page sizing of Playwright 1.64, so with the same settings its captures 
 script's.
 
 The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file, opened as
-`file://` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
+`file://`, or over loopback with `--css` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
 proxy).
 
 `kit shot --pages --base URL` takes no target: it shoots every page of `pages` in `[page]` of
@@ -244,9 +244,13 @@ server fails to start there, kit stops what it left running first; when that sto
 stay with it and kit says so. This worktree's files and checkout stay as they were. A run
 killed with SIGKILL leaves its worktree, `worktrees/HASH-PID` in kit's state directory, and the
 server there. Each run holds a lock on `worktrees/HASH-PID.lock` while its worktree lives, and
-the next `--compare` run, before it adds its own, sweeps each folder whose pid does not run and
-whose lock it takes at once (so a run in another PID namespace keeps its own): it stops the
-servers that run there, removes their logs and locks, and removes the worktree from the
+the next `--compare` run, before it adds its own, sweeps each folder whose pid does not run, or
+runs a process started after the run's files were written, and whose lock it takes at once (so
+a run in another PID namespace keeps its own): it stops the bootstrap group the run recorded in
+`worktrees/HASH-PID.group`, in case its leader is gone too, as kit ends it (SIGINT, SIGTERM at
+3 s, SIGKILL at 5 s; a group kit may not signal, as with a sudo child, is left with a warning,
+and one still there 2 s after SIGKILL keeps its record and its worktree for a later sweep),
+stops the servers that run there, removes their logs and locks, and removes the worktree from the
 repository its `.git` file names, or the folder when git cannot; a folder without a `.git` file
 goes, with this repository's entry for it. `--compare` without `--pages` and `--serve`, with
 `--sheet`, `--look` or `--slice`, whose images would be compared as pages, outside git, with a
@@ -307,6 +311,32 @@ Flags, with what agents used in ~480 scratch scripts:
   keep their space, so the layout does not move. A selector the browser does not parse exits
   with 2 once the page has loaded. Both `--hide` and `--unstick` reach the document and its open
   shadow roots, not the documents of frames.
+- `--css FILE`, repeatable, styles a local `.html` or `.htm` target with shared stylesheets,
+  as folio's design/brand fragments need `base.css`.
+  - **Serving:** kit serves the project's root over loopback with its static server, inside
+    the run, or the target's folder when the target is outside the project or under a folder
+    whose name starts with `.`. A link to `../` therefore resolves as it does on disk. It
+    opens the target there, so `location` is `http://127.0.0.1:PORT/PATH`; an `expect-url`
+    pattern by file name, such as `**/card.html`, still matches. A path with a part that
+    starts with `.`, such as `/.env` or `/.git/HEAD`, gets 404. Nothing is written beside the
+    target, and the server ends with the run. A UTF-8 page is sent as UTF-8, and a page in
+    another encoding without a charset, so its own `<meta charset>` decides.
+  - **Splicing:** each HTML page the server sends, the target and pages it links to or steps
+    open, is read when it is requested. It gets the files, in the order given, in one
+    `<style>`. The `<style>` goes after leading comments and the doctype, or without a doctype
+    right after `<head>` or `<html>`, so the page keeps its mode. The stylesheets apply before
+    the page's scripts run. They come first in source order, so the page's own rules win only
+    where specificity and cascade layer are equal.
+  - **Reading:** files are read as UTF-8, with other bytes replaced. Each relative
+    `url(...)`, and each string right inside `image-set()` or `-webkit-image-set()` (not one in
+    `type(…)`), is resolved from the
+    file's folder, with percent-encoding and CSS escapes decoded. It becomes a data: URI of a
+    woff2, woff, ttf, otf, SVG, PNG, JPEG, WebP or GIF file, so the stylesheet works wherever
+    it lands. A relative file kit cannot embed becomes its absolute `file://` URL, with a
+    warning. Other URLs, `/…` and `#…` stay as written. A `url(` or `/*` inside another CSS
+    string or a comment is left alone. `@import` is not followed and gets a warning.
+  - **Errors:** these exit with 2: a URL or another kind of file as the target, `--pages` or
+    `--serve`, or a target or `--css` file that cannot be read.
 - `--unstick` keeps sticky and fixed elements from covering content when the page is captured
   beyond the viewport or scrolled to a `--selector` match. Sticky elements become static and
   stay where they are in the flow. Fixed elements in the viewport become absolute with their
@@ -928,7 +958,7 @@ box and the picture.
 
 ## kit gallery — options to choose from
 
-`kit gallery FILE|DIR... [--title TEXT] [--meta FILE] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
+`kit gallery FILE|DIR... [--title TEXT] [--meta FILE] [--css FILE]... [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
 HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
 prints `PATH N options SIZE`. Show it to the owner with `show PATH`. ~40 times in nine projects
 the owner asked for "10 variations… make a site with these variations, I'll look and pick". The
@@ -974,10 +1004,15 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   once its fonts load and when the page's width changes. In between it grows with its content
   and takes the 720 px frame when a fixed box shows, as a dialog that opens; content that
   outgrows its fit by more than 720 px keeps the 720 px frame. A fragment carries its styles
-  and images in itself.
+  and images in itself, or takes a shared stylesheet from `--css FILE`, repeatable: each HTML
+  option gets the files, in the order given, in a `<style>` right after its doctype. Its own
+  rules come later in source order and win where specificity and layer are equal. Relative
+  `url(...)` files are embedded as `kit shot --css` embeds them, and each option carries its
+  own copy of the fonts. Images are unchanged, and `--css` without
+  HTML options warns. A file that cannot be read exits 2.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
-  choice when it reloads, for the same set of options and meta.json, and follows the system's light or dark
+  choice when it reloads, for the same set of options, meta.json and `--css`, and follows the system's light or dark
   theme, with a button to switch.
 - `--title` names the page, by default meta.json's title or the folder of the first option. The page goes to
   `gallery/TITLE.html` in kit's output directory, or to `--out`: an `.html` file, or a
@@ -1558,7 +1593,8 @@ date. A conflict (Gitea's 409) exits 1 with the hint to merge in the task's work
 **`kit pr close N [--comment F]`** closes a PR without merging it, as `kit issue close` closes
 an issue: the comment first, then a state change without `content_version`; when the close
 fails after the comment, the error names the comment's URL. It prints `#N closed URL`, with the
-comment's URL after it. A PR that is merged or closed exits 1, an issue number exits 2. Agents
+comment's URL after it. A PR that is merged or closed exits 1, an issue number exits 2.
+`--body-file F` is another name for `--comment F`. Agents
 sent `PATCH pulls/N` 184 times on the Mac and 310 on box, closes among them.
 
 **`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
@@ -1605,10 +1641,17 @@ $ kit pr show 128
 #128 open not mergeable: conflicts in src/page/clock.rs, src/probe.rs  head scratch-task-gitea-06-conflict f165f8af89236c56ba662d84c30f3583e1a93621  base main 03da8e501a6543b1ba1a702edc94f919d4f79349  +2 -1 in 2 files  http://gitea.example.com:3030/owner/toolkit/pulls/128
 ```
 
-**`kit pr comment N --file F`** adds a comment with the file's text and prints `#N commented
-URL`. Agents read and posted PR comments through `issues/N/comments` ~100 times on the Mac and
-~480 on box; `kit issue comment` refuses a PR number. Every `kit pr` command given an issue
-number exits 2.
+**`kit pr comment N --body-file F [--edit ID]`** adds a comment with the file's text and prints
+`#N commented URL`. `--body-file` is the name `kit pr open` and `kit issue new` take too, and
+`--file F`, the older name, still works. With `--edit ID` it replaces the text of comment ID,
+the number after `#issuecomment-` in the comment's URL, and prints `#N edited URL`. kit reads
+the comment first and exits 2 when it is missing, is not on #N, is not a plain comment (Gitea
+answers a review comment with no body), or was posted by someone other than the token's user:
+Gitea lets anyone with write access edit any comment, so kit edits only your own and names the
+poster. It exits 2 too when it cannot read that user (`GET user`, which a token without the
+`read:user` scope is refused). Agents read and posted PR comments through `issues/N/comments`
+~100 times on the Mac and ~480 on box, and sent `PATCH issues/comments/ID` 22 times;
+`kit issue comment` refuses a PR number. Every `kit pr` command given an issue number exits 2.
 
 **`kit pr merge N --head FULLSHA [--update] [--wait] [--timeout 120]`**
 
@@ -1869,12 +1912,17 @@ requests on the issue endpoints too, and kit would otherwise close or rewrite th
 #14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
 ```
 
-- `ls [--state open|closed|all] [--label L]` lists the issues on every page, newest first, one
-  line each: the number, the title, the labels in brackets, the last update in the server's
-  time zone and, when it is not open, the state. Pull requests are left out. Open is the
-  default. Gitea ignores a label it does not have and lists every issue, so kit looks the
-  label up first (ignoring case) and exits 2 without it. `--json` prints the list with
-  Gitea's field names. Agents ran `tea issues list` and `api issues?state` ~100 times.
+- `ls [--state open|closed|all] [--label L] [--query TEXT]` lists the issues on every page,
+  newest first, one line each: the number, the title, the labels in brackets, the last update
+  in the server's time zone and, when it is not open, the state. Pull requests are left out.
+  Open is the default. Gitea ignores a label it does not have and lists every issue, so kit
+  looks the label up first (ignoring case) and exits 2 without it. `--query` keeps the issues
+  whose title, body or comments hold TEXT, together with `--state` and `--label`; an empty
+  TEXT exits 2. Gitea's indexer matches several words as one phrase, in that order and next to
+  each other, ignoring case and punctuation; it splits a camelCase word, so `ZebraFinch` does
+  not find `zebrafinch`. The index lags a moment behind new issues and comments. `--json`
+  prints the list with Gitea's field names. Agents ran `tea issues list` and `api issues?state`
+  ~100 times, and `api issues?q` ~40.
 
 ```
 $ kit issue ls --state all
@@ -1883,8 +1931,9 @@ $ kit issue ls --state all
 ```
 
 - `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
-  each comment under a line with its author, time and URL.
-- `comment N --file F` adds a comment with the file's text.
+  each comment under a line with its author, time and URL; `--json` gives each comment's `id`.
+- `comment N --body-file F [--edit ID]` adds a comment with the file's text, or with `--edit`
+  replaces the text of your comment ID on #N, as `kit pr comment` does. `--file F` still works.
 - `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
   `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
   `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
@@ -1897,7 +1946,7 @@ $ kit issue ls --state all
   409 after an edit made since the read, with the comment already posted. When the close fails
   after the comment, the error names the comment's URL: the comment stays, and the issue may
   still be open or, after a timeout or an unreadable answer, already closed (`kit issue show N`
-  tells).
+  tells). `--body-file F` is another name for `--comment F`.
 - `new --title T --body-file F` opens an issue.
 
 **`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--timeout 100]`**

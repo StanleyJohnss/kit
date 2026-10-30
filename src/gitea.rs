@@ -226,6 +226,7 @@ fn said(stderr: &str) -> String {
 /// A comment on an issue or a pull request: Gitea keeps both under `issues/N/comments`.
 #[derive(Deserialize, Serialize)]
 pub struct Comment {
+    id: u64,
     html_url: String,
     #[serde(default)]
     body: String,
@@ -260,6 +261,70 @@ pub fn comment(repo: &Repo, number: u64, text: &str) -> Result<Done> {
     let comment = repo.send("POST", &comments_path(number), &json!({ "body": text }))?;
     let url = comment["html_url"].as_str().context("reading the new comment")?;
     Ok(Done { number, action: "commented", url: url.to_owned(), detail: None })
+}
+
+/// The arguments of `kit issue comment` and `kit pr comment`.
+#[derive(clap::Args)]
+pub struct CommentArgs {
+    number: u64,
+    #[arg(long, value_name = "FILE", visible_alias = "file")]
+    body_file: PathBuf,
+    /// Your comment to edit: the number after #issuecomment- in its URL.
+    #[arg(long, value_name = "ID")]
+    edit: Option<u64>,
+}
+
+/// `kit issue comment` or `kit pr comment`, after `check` confirms that `number` is of the
+/// command's kind. With `--edit` the comment must be on `number` and posted by the token's
+/// user: Gitea lets anyone with write access edit any comment, so a mistyped ID would
+/// otherwise overwrite someone else's. kit edits only your own comments.
+pub fn comment_command(
+    repo: &Repo,
+    args: CommentArgs,
+    check: impl FnOnce(&Repo, u64) -> Result<()>,
+) -> Result<Done> {
+    let CommentArgs { number, body_file, edit } = args;
+    let text = read_text(&body_file)?;
+    match check(repo, number) {
+        Err(error) if error.to_string().contains(": 404 ") => {
+            return Err(usage(format!("#{number} not found in {}", repo.slug)));
+        }
+        checked => checked?,
+    }
+    let Some(id) = edit else { return comment(repo, number, &text) };
+    let endpoint = format!("repos/{{owner}}/{{repo}}/issues/comments/{id}");
+    let comment = match repo.get(&endpoint) {
+        Err(error) if error.to_string().contains(": 404 ") => {
+            return Err(usage(format!("comment {id} is not in {}: {error:#}", repo.slug)));
+        }
+        comment => comment?,
+    };
+    // Gitea answers 204 with no body for a review comment and the other kinds it keeps apart.
+    if comment.is_null() {
+        return Err(usage(format!("comment {id} is not a plain comment kit can edit")));
+    }
+    // Gitea fills issue_url for an issue and pull_request_url for a PR, each ending in the number.
+    let on = ["issue_url", "pull_request_url"]
+        .iter()
+        .filter_map(|key| comment[key].as_str())
+        .find(|url| !url.is_empty())
+        .and_then(|url| url.rsplit('/').next()?.parse::<u64>().ok());
+    if on != Some(number) {
+        let url = comment["html_url"].as_str().unwrap_or("Gitea gave no URL");
+        return Err(usage(format!("comment {id} is not on #{number}: {url}")));
+    }
+    // Without the read:user scope GET user fails with 403; kit then refuses rather than guess.
+    let me = repo
+        .get("user")
+        .and_then(|user| user["login"].as_str().map(str::to_owned).context("no login in it"))
+        .map_err(|error| usage(format!("can't confirm who posted comment {id}: {error:#}")))?;
+    let poster = comment["user"]["login"].as_str().unwrap_or("an unknown user");
+    if poster != me {
+        return Err(usage(format!("comment {id} is by {poster}, not by {me}")));
+    }
+    let comment = repo.send("PATCH", &endpoint, &json!({ "body": text }))?;
+    let url = comment["html_url"].as_str().context("reading the edited comment")?;
+    Ok(Done { number, action: "edited", url: url.to_owned(), detail: None })
 }
 
 /// What a write did: one line, or one object with `--json`.
