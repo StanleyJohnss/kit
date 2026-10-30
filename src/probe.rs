@@ -1,9 +1,9 @@
 //! `kit probe`: layout measurements of a page at several widths. Problems are horizontal
 //! overflow with the elements that cause it, clipped text, buttons whose label wraps and, with
-//! `--contrast`, text of low contrast; notes are text cut with an ellipsis, headings that end
-//! with one word and, at a phone's width, small tap targets and tiny text. `--select` adds the
-//! boxes and computed styles of the elements it names, `--ax` the accessibility tree.
-//! `--crops` saves a picture of each finding.
+//! `--contrast`, text of low contrast and, with `--cls`, layout shifts over 0.1; notes are text
+//! cut with an ellipsis, headings that end with one word and, at a phone's width, small tap
+//! targets and tiny text. `--select` adds the boxes and computed styles of the elements it
+//! names, `--ax` the accessibility tree. `--crops` saves a picture of each finding.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -22,14 +22,19 @@ use crate::shot::url_stem;
 use crate::{dev, img, slot, tools};
 
 mod ax;
+mod cls;
 
-/// The measurements: a function of `{selects, styles, contrasts, phone, crops}` and `SRONLY`
-/// that returns a `Report`.
+/// The measurements: a function of `{selects, styles, contrasts, phone, crops}`, `SRONLY` and
+/// `NAME` that returns a `Report`.
 const PROBE: &str = include_str!("probe.js");
 
 /// Whether an element is the box of screen-reader text, a function that probe.js and site.js
 /// take.
 pub const SRONLY: &str = include_str!("sronly.js");
+
+/// An element's name as the findings give it, `tag#id.class`, a function that probe.js and
+/// cls.js take.
+const NAME: &str = include_str!("name.js");
 
 /// The findings of one kind a width prints; `--json` has all of them.
 const SHOWN: usize = 10;
@@ -83,6 +88,10 @@ pub struct Args {
     /// shadow roots too; implies --ax.
     #[arg(long, value_name = "CSS")]
     ax_root: Option<String>,
+    /// Measure the layout shifts at load and on a scroll to the bottom and back, and their
+    /// cumulative layout shift; above 0.1 is a problem.
+    #[arg(long)]
+    cls: bool,
     /// Wait until an element that matches a CSS selector is visible.
     #[arg(long, value_name = "CSS")]
     wait_for: Option<String>,
@@ -135,6 +144,9 @@ struct Report {
     /// Why that selector was searched in the document alone, as `page::DEEP` says.
     #[serde(skip)]
     ax_unsearched: Option<String>,
+    /// The `--cls` shifts and score.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    cls: Option<cls::Cls>,
     /// The page's width and height and its scroll, x and y.
     #[serde(skip_serializing)]
     frame: [f64; 4],
@@ -319,7 +331,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         None => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
     // They may exit 2, so before --out is made and the server starts.
-    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    let mut setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    if args.cls {
+        setup.scripts.push(cls::observe());
+    }
     page::check_cookies(&setup, [target.as_str()])?;
     let crops = match (&args.out, args.crops) {
         (Some(out), _) => {
@@ -360,7 +375,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 "phone": width < browser::PHONE,
                 "crops": shown,
             });
-            let script = format!("({PROBE})({options}, {SRONLY})");
+            let script = format!("({PROBE})({options}, {SRONLY}, {NAME})");
             // The visit's own deadline, which its work does not see. page::visit shares one
             // deadline over all its attempts by design (page::retry), so the crops of an attempt
             // after a reload get what the earlier attempts left, as the page load does.
@@ -382,9 +397,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     }
                 }
                 let mut failed = Vec::new();
+                // The shifts at load are read before the crops, whose relayouts are not the
+                // page's, and the scroll comes after them, as it moves what they show. The
+                // page's own shifts while the crops are taken are left out with them.
+                let mut early = None;
                 if let Some(dir) = &crops {
+                    if args.cls {
+                        early = Some(cls::load(page, deadline).await?);
+                    }
                     let stem = dir.join(format!("{stem}-{width}"));
                     failed = take_crops(page, &mut report, view, &stem, deadline).await?;
+                }
+                if args.cls {
+                    let (cls, warnings) = cls::measure(page, deadline, early).await?;
+                    report.cls = cls;
+                    failed.extend(warnings);
                 }
                 Ok((report, failed))
             });
@@ -563,7 +590,7 @@ fn span(start: f64, size: f64, focus: Option<f64>, page: f64, most: f64) -> Opti
 /// The overflow line `kit probe` prints for the page as it is now; None without overflow.
 pub async fn overflow(page: &Page) -> Result<Option<String>, Stop> {
     let options = serde_json::json!({ "selects": [], "styles": [] });
-    match evaluate(page, format!("({PROBE})({options}, {SRONLY})")).await? {
+    match evaluate(page, format!("({PROBE})({options}, {SRONLY}, {NAME})")).await? {
         Answer::Report(report) => Ok(report.overflow()),
         Answer::Invalid { invalid } => Err(Stop::Failed(anyhow!(invalid))),
     }
@@ -571,7 +598,7 @@ pub async fn overflow(page: &Page) -> Result<Option<String>, Stop> {
 
 impl Report {
     /// Overflow or content cut off at the edge, clipped text, wrapping buttons, text of low
-    /// contrast and selectors that match nothing.
+    /// contrast, a cumulative layout shift over 0.1 and selectors that match nothing.
     fn problems(&self) -> usize {
         usize::from(self.overflow > 0 || !self.culprits.is_empty())
             + self.clipped.len()
@@ -580,6 +607,12 @@ impl Report {
             + self.selected.iter().filter(|selected| selected.elements.is_empty()).count()
             + self.contrast.iter().filter(|check| check.matched == 0).count()
             + usize::from(self.ax_unmatched.is_some())
+            + usize::from(self.shifted())
+    }
+
+    /// Whether the `--cls` score, as printed, is over Google's limit.
+    fn shifted(&self) -> bool {
+        self.cls.as_ref().is_some_and(cls::Cls::over)
     }
 
     /// The overflow line: how far the page scrolls sideways, or that overflow-x on html and
@@ -629,6 +662,10 @@ impl Report {
             })
             .collect();
         capped(&mut lines, "contrast", low.into_iter());
+        let cls = self.cls.as_ref().map(|cls| cls.line(SHOWN));
+        if self.shifted() {
+            lines.extend(cls.clone());
+        }
         for selected in self.selected.iter().filter(|selected| selected.elements.is_empty()) {
             lines.push(format!("{}: no element matches", selected.selector));
         }
@@ -667,6 +704,9 @@ impl Report {
             with_crop(line, tiny.crop.as_ref())
         };
         capped(&mut lines, "tiny text", self.tiny.iter().map(tiny));
+        if !self.shifted() {
+            lines.extend(cls);
+        }
         let unmeasured: usize = self.contrast.iter().map(|check| check.unmeasured).sum();
         if unmeasured > 0 {
             let texts = if unmeasured == 1 { "text" } else { "texts" };
