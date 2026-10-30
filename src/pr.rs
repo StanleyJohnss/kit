@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::gitea::{
-    self, Done, Repo, User, comment, comments, fetch, git, minute, print_comments, read_text,
-    replace_once,
+    self, Done, Repo, User, comment, comments, fetch, git, git_raw, minute, print_comments,
+    read_text, replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -31,6 +31,9 @@ pub enum Command {
         /// Put the kit test results on HEAD into the body's "## Checks" section.
         #[arg(long)]
         checks: bool,
+        /// Fill Gitea's PR template at origin/BASE with the body file's "## " sections.
+        #[arg(long)]
+        template: bool,
     },
     /// Change a PR's title, body or base, guarded by the content_version kit reads first.
     Update(UpdateArgs),
@@ -76,6 +79,9 @@ pub struct UpdateArgs {
     /// Replace the body with this file's text.
     #[arg(long, value_name = "FILE", group = "change", conflicts_with = "replace")]
     body_file: Option<PathBuf>,
+    /// Fill Gitea's PR template at origin/BASE with the body file's "## " sections.
+    #[arg(long, requires = "body_file")]
+    template: bool,
     /// Replace the one occurrence of OLD in the body with NEW.
     #[arg(long, num_args = 2, value_names = ["OLD", "NEW"], group = "change")]
     #[arg(action = clap::ArgAction::Set, allow_hyphen_values = true)]
@@ -191,8 +197,8 @@ struct Row<'a> {
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     let repo = Repo::find(ctx)?;
     match command {
-        Command::Open { body_file, base, title, checks } => {
-            open(ctx, &repo, &body_file, &base, title, checks)
+        Command::Open { body_file, base, title, checks, template } => {
+            open(ctx, &repo, &body_file, &base, title, checks, template)
         }
         Command::Update(args) => update(ctx, &repo, args),
         Command::Ls { state } => list(ctx, &repo, state),
@@ -384,6 +390,7 @@ fn open(
     base: &str,
     title: Option<String>,
     with_checks_section: bool,
+    with_template: bool,
 ) -> Result<()> {
     let mut body = read_text(body_file)?;
     let root = &repo.root;
@@ -407,6 +414,18 @@ fn open(
     let new_title = title.clone();
     let title = title.unwrap_or_else(|| first.to_owned());
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
+    if with_template {
+        body = fill_template(root, &remote_base, base, body_file, &body, with_checks_section)?;
+    } else if let Some((path, template)) = find_template(root, &remote_base) {
+        let (wanted, given) = (checks::titles(&template), checks::titles(&body));
+        let shared = |title: &&str| given.iter().any(|own| own.eq_ignore_ascii_case(title));
+        if !wanted.is_empty() && !wanted.iter().any(shared) {
+            let file = body_file.display();
+            eprintln!(
+                "kit: warning: {file} has none of the sections of {path}: --template fills it"
+            );
+        }
+    }
     // Before the push, so records kit cannot read stop it before anything changes.
     if with_checks_section {
         body = with_checks(&checks::load(root)?, &body, &head_sha);
@@ -432,6 +451,50 @@ fn open(
     }
     println!("#{} {action} {} {}", opened.number, opened.url, opened.head_sha);
     Ok(())
+}
+
+/// The paths of Gitea's PR template, in the order kit looks for one.
+const TEMPLATES: &[&str] = &[
+    ".gitea/PULL_REQUEST_TEMPLATE.md",
+    ".gitea/pull_request_template.md",
+    "PULL_REQUEST_TEMPLATE.md",
+    "pull_request_template.md",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/pull_request_template.md",
+    "docs/PULL_REQUEST_TEMPLATE.md",
+    "docs/pull_request_template.md",
+];
+
+/// The path and text of the first PR template in `remote_base`, a fetched branch.
+fn find_template(root: &Path, remote_base: &str) -> Option<(&'static str, String)> {
+    TEMPLATES.iter().find_map(|&path| {
+        Some((path, git_raw(root, &["show", &format!("{remote_base}:{path}")]).ok()?))
+    })
+}
+
+/// Gitea's PR template at `remote_base`, origin's fetched `base`, filled with `body`'s sections,
+/// with a warning for each template section `body` lacks, but Checks with `--checks`; exit 2
+/// when there is no template.
+fn fill_template(
+    root: &Path,
+    remote_base: &str,
+    base: &str,
+    file: &Path,
+    body: &str,
+    with_checks_section: bool,
+) -> Result<String> {
+    let Some((_, template)) = find_template(root, remote_base) else {
+        let names = TEMPLATES.join(", ");
+        return Err(usage(format!("origin/{base} has no PR template: kit looks for {names}")));
+    };
+    let (filled, missing) = checks::fill(&template, body);
+    for title in missing {
+        if !(with_checks_section && title.eq_ignore_ascii_case("checks")) {
+            let file = file.display();
+            eprintln!("kit: warning: no \"## {title}\" section in {file}: the template's stays");
+        }
+    }
+    Ok(filled)
 }
 
 /// The open PR from `branch` of this repository into `base`.
@@ -543,7 +606,13 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
         change["title"] = title.as_str().into();
     }
     if let Some(file) = &args.body_file {
-        change["body"] = read_text(file)?.into();
+        let mut body = read_text(file)?;
+        if args.template {
+            let base = args.base.as_deref().unwrap_or(&pr.base.name);
+            let remote_base = fetch(&repo.root, base)?;
+            body = fill_template(&repo.root, &remote_base, base, file, &body, args.checks)?;
+        }
+        change["body"] = body.into();
     }
     if let Some([old, new]) = args.replace.as_deref() {
         let body = pr.body.as_deref().unwrap_or_default();

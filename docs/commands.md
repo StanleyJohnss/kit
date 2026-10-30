@@ -1279,7 +1279,8 @@ Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stay
 is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
 `kit test` recorded (see `kit test`).
 
-**`kit pr open --body-file F [--base main] [--title T] [--checks]`** opens the current branch's PR:
+**`kit pr open --body-file F [--base main] [--title T] [--checks] [--template]`** opens the
+current branch's PR:
 
 - fetches the base and takes the title from the subject of the branch's first commit after
   `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
@@ -1287,12 +1288,28 @@ is no CI, so the evidence of checks goes into the PR body: `--checks` builds it 
 - pushes the branch with `git push -u origin BRANCH`;
 - looks through every page of open PRs for one from this repository with the same head and
   base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
+- with `--template`, fills Gitea's PR template with the body file (below), and without it warns
+  when a template exists and the file has none of its `##` headings;
 - with `--checks`, puts into the body a `## Checks` section for the local HEAD (below);
 - prints the number, what it did, the URL and the local head SHA:
 
 ```
 #12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
 ```
+
+`--template` reads the template at `origin/BASE` with `git show`, the first of
+`.gitea/PULL_REQUEST_TEMPLATE.md`, `.gitea/pull_request_template.md`, `PULL_REQUEST_TEMPLATE.md`,
+`pull_request_template.md`, and the same two names in `.github/` and `docs/`; without one it
+exits 2. Both are cut into sections at the `#` and `##` headings outside code fences, as the
+Checks section is (below). Each `##` section of the template becomes the file's first section
+of the same title in any case, heading included, and the file's text before its first heading,
+when not blank, takes the place of the template's. The file's other sections follow at the end,
+after a blank line. Each template section the file lacks stays as it is, with
+`kit: warning: no "## X" section in F: the template's stays`, except Checks with `--checks`,
+which fills it next. Text from the file loses its trailing blank lines and takes the line ending
+of the heading it replaces, or else of the template's last line; the template's other bytes stay.
+`kit pr update N --body-file F --template` does the same with the template at the PR's base,
+or the one `--base` names.
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
@@ -1321,8 +1338,8 @@ line.
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks |
---from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
+**`kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B |
+--checks | --from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
 overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
 exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
 `--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
