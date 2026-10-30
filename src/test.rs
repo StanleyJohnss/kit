@@ -326,7 +326,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let state = state_dir()?.join("test").join(format!("{hash}.json"));
     // Before the stage selection, so a run that has nothing to do also cleans up.
     let pids = format!("test-{hash}-");
-    process::stop_orphans(&pids, process::GRACE)?;
+    process::stop_orphans(&pids)?;
     let nothing = |message: String| {
         if ctx.json {
             print_json(&Report { run: None, stages: Vec::new() })

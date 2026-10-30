@@ -332,17 +332,16 @@ pub fn signal_group(pgid: i32, signal: i32) {
     }
 }
 
-/// How long a group `stop_group` ends gets between SIGTERM and SIGKILL.
-pub const GRACE: Duration = Duration::from_secs(5);
+/// How long a group `stop_group` or `stop_orphans` ends gets between SIGTERM and SIGKILL.
+const GRACE: Duration = Duration::from_secs(5);
 
 /// Stops the groups that a run kit was killed in left behind without a chance to end them:
-/// their pidfiles, `<prefix><kit pid>-<name>`, name a kit that is gone. Each gets `grace`
-/// between SIGTERM and SIGKILL.
-pub fn stop_orphans(prefix: &str, grace: Duration) -> Result<()> {
+/// their pidfiles, `<prefix><kit pid>-<name>`, name a kit that is gone.
+pub fn stop_orphans(prefix: &str) -> Result<()> {
     for name in list(prefix)? {
         let kit = name[prefix.len()..].split('-').next().and_then(|pid| pid.parse().ok());
         if kit.is_some_and(|pid| !alive(pid))
-            && let Some(record) = stop(&name, grace)?
+            && let Some(record) = stop(&name, GRACE)?
         {
             let _ = writeln!(io::stderr(), "kit: stopped {name}, pid {}", record.pid);
         }
@@ -350,9 +349,13 @@ pub fn stop_orphans(prefix: &str, grace: Duration) -> Result<()> {
     Ok(())
 }
 
+/// How `finish` stopped waiting for a group's leader.
 pub enum End {
+    /// The leader exited.
     Exited,
+    /// The deadline passed.
     TimedOut,
+    /// kit caught a signal.
     Interrupted,
 }
 
@@ -370,9 +373,8 @@ pub fn finish(
     let status = match end {
         Ok(End::Exited) => {
             // Not reaped yet, the leader still names its group: end what it left behind.
-            // SAFETY: kill takes plain integers and touches no memory of ours.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-            child.wait().context("waiting for the stage")?
+            signal_group(pid, libc::SIGKILL);
+            child.wait().with_context(|| format!("waiting for pid {pid}"))?
         }
         _ => stop_group(child)?,
     };
@@ -383,8 +385,7 @@ pub fn finish(
 /// is left. Returns the leader's status.
 pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
     let pid = child.id() as libc::pid_t;
-    // SAFETY: kill takes plain integers and touches no memory of ours.
-    unsafe { libc::kill(-pid, libc::SIGTERM) };
+    signal_group(pid, libc::SIGTERM);
     let grace = Instant::now() + GRACE;
     let mut status = None;
     while Instant::now() < grace {
@@ -401,15 +402,14 @@ pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
                 Err(_) => break,
             }
         }
-        if status.is_some() && !group_alive(pid) {
+        if status.is_some() && !group_exists(pid) {
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
     // Unless it is reaped above, the leader still names its group.
-    if status.is_none() || group_alive(pid) {
-        // SAFETY: as above.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    if status.is_none() || group_exists(pid) {
+        signal_group(pid, libc::SIGKILL);
     }
     match status {
         Some(status) => Ok(status),
@@ -418,7 +418,7 @@ pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
 }
 
 /// Waits until the process exits, `deadline` passes or kit gets a signal.
-pub fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
+fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
     loop {
         if exited(pid)? {
             return Ok(End::Exited);
@@ -444,16 +444,10 @@ fn exited(pid: libc::pid_t) -> Result<bool> {
         if error.kind() == ErrorKind::Interrupted {
             return Ok(false);
         }
-        return Err(anyhow!(error).context("waiting for the stage"));
+        return Err(anyhow!(error).context(format!("waiting for pid {pid}")));
     }
     // SAFETY: waitid filled in the pid of an exited child, or left it zero.
     Ok(unsafe { info.si_pid() } != 0)
-}
-
-/// Whether a process is left in the group `pgid`.
-fn group_alive(pgid: libc::pid_t) -> bool {
-    // SAFETY: kill with signal 0 only checks that the group exists.
-    unsafe { libc::kill(-pgid, 0) == 0 }
 }
 
 /// The pidfile of `name`, which must stay a plain file name inside the pids directory.

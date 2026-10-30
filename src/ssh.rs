@@ -17,11 +17,10 @@ use serde::Serialize;
 use crate::Ctx;
 use crate::capture::{interrupted, open_out, read_capped, signalled};
 use crate::output::{missing, print_json, size, usage};
+use crate::process::End;
 use crate::project::{stamp, words};
 use crate::shell::quote;
 use crate::{process, tools};
-
-const POLL: Duration = Duration::from_millis(50);
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -375,22 +374,13 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let writer = thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        let signal = process::interrupted();
-        if signal != 0 || Instant::now() >= deadline {
-            // End the whole group before reaping the leader: until then its pid, which is the
-            // group id, cannot be reused by an unrelated process.
-            process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
-            child.wait()?;
-            if signal != 0 {
-                interrupted(&path, signal);
-            }
-            break None;
-        }
-        thread::sleep(POLL);
+    // finish ends ssh's whole group, a ProxyCommand left behind too, also when ssh exits by
+    // itself or the wait fails, and before it reaps ssh, whose pid names the group until then.
+    let (end, exit, _) = process::finish(&mut child, start, deadline)?;
+    let status = match end {
+        End::Exited => Some(exit),
+        End::TimedOut => None,
+        End::Interrupted => interrupted(&path, process::interrupted()),
     };
     // From here a signal stops kit at once, also while it reads a long log; one that came
     // before still counts.
