@@ -108,30 +108,30 @@ pub enum Profile {
 
 impl Profile {
     /// The name, the size and the crf, within the 24 to 28 of the Sundial and polyshop sites.
-    fn spec(self) -> (String, u32, u32, u8) {
-        let (name, width, height, crf) = match self {
+    fn spec(self) -> (&'static str, u32, u32, u8) {
+        match self {
             Profile::Wide => ("16x9", 1920, 1080, 26),
             Profile::Tall => ("9x16", 1080, 1920, 24),
             Profile::Clip => ("clip", 720, 1280, 26),
-        };
-        (name.into(), width, height, crf)
+        }
     }
 }
 
 /// `--size WxH`: libx264's yuv420p needs even sides, and 4096 bounds a site's video.
 fn web_size(value: &str) -> Result<(u32, u32), String> {
     // Plain digits only: u32's parser also takes "+1280" and "01280".
-    let side = |side: &str| {
-        let plain = side.bytes().all(|b| b.is_ascii_digit()) && !side.starts_with('0');
-        plain.then(|| side.parse().ok()).flatten()
+    let digits = |side: &str| {
+        !side.is_empty()
+            && side.bytes().all(|b| b.is_ascii_digit())
+            && (side == "0" || !side.starts_with('0'))
     };
-    let size = value.split_once('x').and_then(|(w, h)| Some((side(w)?, side(h)?)));
-    match size {
-        Some((w, h)) if [w, h].iter().all(|&side: &u32| side <= 4096 && side % 2 == 0) => {
-            Ok((w, h))
-        }
-        Some(_) => Err("each side must be even and from 2 to 4096".into()),
-        None => Err("expected WxH, such as 1280x720".into()),
+    let Some((w, h)) = value.split_once('x').filter(|(w, h)| digits(w) && digits(h)) else {
+        return Err("expected WxH, such as 1280x720".into());
+    };
+    let side = |side: &str| side.parse().ok().filter(|&side: &u32| (2..=4096).contains(&side));
+    match (side(w), side(h)) {
+        (Some(w), Some(h)) if w % 2 == 0 && h % 2 == 0 => Ok((w, h)),
+        _ => Err("each side must be even and from 2 to 4096".into()),
     }
 }
 
@@ -348,7 +348,11 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let media = media(&args.video, None)?;
     let (name, width, height, crf) = match (args.size, args.profile) {
         (Some((width, height)), _) => (format!("{width}x{height}"), width, height, 26),
-        (None, profile) => profile.expect("clap requires --profile or --size").spec(),
+        (None, profile) => {
+            let (name, width, height, crf) =
+                profile.expect("clap requires --profile or --size").spec();
+            (name.to_string(), width, height, crf)
+        }
     };
     if u64::from(media.width) * u64::from(height) != u64::from(media.height) * u64::from(width) {
         let (w, h) = (media.width, media.height);
@@ -392,9 +396,14 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     };
     let flags: &[&str] = if wide { &[] } else { &BT709 };
     let crf = args.crf.unwrap_or(crf).to_string();
+    // Both files are staged before the encode, so a poster that cannot be written fails first,
+    // and committed after both are written, so the poster reads the input even when the MP4
+    // replaces it.
+    let staged_out = stage(&out)?;
+    let staged_poster = poster.as_deref().map(stage).transpose()?;
     // Held through the poster too, a frame next to the encode.
     let (threads, _video) = slot::video(Duration::from_secs(args.timeout))?;
-    let bytes = write_with(&ffmpeg, &out, None, |command| {
+    write_staged(&ffmpeg, &staged_out, &out, None, |command| {
         limit_threads(command, threads).arg("-i").arg(url(&args.video));
         command.args(["-vf", &video_scale]).args(flags);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
@@ -409,54 +418,45 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     if media.width < width {
         warnings.push(format!("upscaled from {}x{}", media.width, media.height));
     }
-    let mut files = vec![FileResult { path: out.clone(), width, height, bytes, warnings }];
-    if let (Some(t), Some(path)) = (args.poster, poster) {
-        let bytes = write_with(&ffmpeg, &path, None, |command| {
+    if let (Some(t), Some(staged), Some(path)) = (args.poster, &staged_poster, &poster) {
+        write_staged(&ffmpeg, staged, path, None, |command| {
             limit_threads(command, threads).args(["-ss", &media.seek(t), "-i"]);
             command.arg(url(&args.video));
             command.args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-f", "mjpeg"]);
         })?;
+    }
+    let bytes = staged_out.commit()?;
+    let mut files = vec![FileResult { path: out, width, height, bytes, warnings }];
+    if let (Some(staged), Some(path)) = (staged_poster, poster) {
+        let bytes = staged.commit()?;
         files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
     }
     print_files(ctx.json, &files)
 }
 
-/// Refuses, before a slow encode, an MP4 or poster that would land on the input, a poster that
-/// would land on the MP4, and a poster that cannot be written. A file is the same through a
+/// Refuses, before a slow encode, an output path that is a directory, which a rename cannot
+/// replace, and a poster that would land on the input or the MP4. The MP4 may replace the
+/// input, as it is renamed over it once the poster is written. A file is the same through a
 /// symlink or a hard link; one not written yet is compared by where a write would land.
 fn check_outputs(input: &Path, out: &Path, poster: Option<&Path>) -> Result<()> {
+    let outputs = [Some(("the MP4", out)), poster.map(|poster| ("the poster", poster))];
+    for (what, path) in outputs.into_iter().flatten() {
+        if img::link_target(path)?.is_dir() {
+            return Err(usage(format!("{}: {what} path is a directory", path.display())));
+        }
+    }
+    let Some(poster) = poster else { return Ok(()) };
     let place = |path: &Path| -> Option<PathBuf> {
         let target = img::link_target(path).ok()?;
-        let dir = target.parent().filter(|dir| !dir.as_os_str().is_empty());
-        Some(fs::canonicalize(dir.unwrap_or(Path::new("."))).ok()?.join(target.file_name()?))
+        Some(fs::canonicalize(img::parent(&target)).ok()?.join(target.file_name()?))
     };
     let same = |a: &Path, b: &Path| {
         img::same_file(a, b) || place(a).is_some_and(|place_a| place(b) == Some(place_a))
     };
-    let mut outputs = vec![("the MP4", out)];
-    outputs.extend(poster.map(|poster| ("the poster", poster)));
-    for (what, path) in outputs {
-        if same(path, input) {
-            return Err(usage(format!("{}: {what} would overwrite the input", path.display())));
+    for (what, path) in [("the input", input), ("the MP4", out)] {
+        if same(poster, path) {
+            return Err(usage(format!("{}: the poster would overwrite {what}", poster.display())));
         }
-    }
-    let Some(poster) = poster else { return Ok(()) };
-    if same(poster, out) {
-        return Err(usage(format!("{}: the poster would overwrite the MP4", poster.display())));
-    }
-    let target = img::link_target(poster)?;
-    if target.is_dir() {
-        return Err(usage(format!("{}: the poster path is a directory", poster.display())));
-    }
-    // The poster is written after the encode: make sure now that its directory takes a file.
-    let dir = target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let writable = fs::create_dir_all(dir).is_ok()
-        && img::temp_file(dir).is_ok_and(|(temp, _)| {
-            let _ = fs::remove_file(temp);
-            true
-        });
-    if !writable {
-        return Err(usage(format!("{}: cannot write the poster there", poster.display())));
     }
     Ok(())
 }
@@ -677,8 +677,25 @@ pub(crate) fn write_with(
     input: Option<Vec<u8>>,
     args: impl FnOnce(&mut Process),
 ) -> Result<u64> {
-    // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
-    let staged = img::stage(out, |_| Ok(()))?;
+    let staged = stage(out)?;
+    write_staged(ffmpeg, &staged, out, input, args)?;
+    staged.commit()
+}
+
+/// The new file of kit's own `write_with` writes, so ffmpeg's -y cannot follow a symlink
+/// planted at the name.
+fn stage(out: &Path) -> Result<img::Staged> {
+    img::stage(out, |_| Ok(()))
+}
+
+/// The ffmpeg half of `write_with`, into a file staged for `out` and left to commit.
+fn write_staged(
+    ffmpeg: &Path,
+    staged: &img::Staged,
+    out: &Path,
+    input: Option<Vec<u8>>,
+    args: impl FnOnce(&mut Process),
+) -> Result<()> {
     let mut command = Process::new(ffmpeg);
     command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
     args(&mut command);
@@ -686,8 +703,7 @@ pub(crate) fn write_with(
     if fs::metadata(staged.temp())?.len() == 0 {
         bail!("ffmpeg wrote nothing for {}", out.display());
     }
-    staged.keep_mode()?;
-    staged.commit()
+    staged.keep_mode()
 }
 
 /// The first video stream, the length and the first audio stream, from ffprobe. A file that is
