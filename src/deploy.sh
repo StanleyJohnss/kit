@@ -72,10 +72,60 @@ after() (
     wait "$pid"
 )
 
+# Whether process $1 still unpacks into $2, NAME.partial: its working directory is releases/ or
+# $2. Only /proc shows that, so without it, as on macOS, no process counts, and a pid the system
+# gave out again is never taken for the unpack.
+unpacking() {
+    [ "/proc/$1/cwd" -ef "${2%/*}" ] || [ "/proc/$1/cwd" -ef "$2" ]
+}
+
+# The shell and the tar that `unpack` recorded in $1.pid, which still unpack into $1, with every
+# process below them, such as the tar and gzip that GNU tar starts: one line, from /proc.
+unpackers() {
+    partial=$1
+    found=
+    for pid in $(cat "$partial.pid" 2>/dev/null); do
+        case $pid in '' | *[!0-9]*) continue ;; esac
+        if unpacking "$pid" "$partial"; then found="$found $pid"; fi
+    done
+    seen=
+    while [ "$found" != "$seen" ]; do
+        seen=$found
+        for stat in /proc/[0-9]*/stat; do
+            line=
+            read -r line 2>/dev/null <"$stat" || continue
+            pid=${stat#/proc/}
+            pid=${pid%/stat}
+            # The parent's pid is the second field after the name in parentheses.
+            set -- ${line##*) }
+            parent=${2-}
+            case $parent in '' | *[!0-9]*) continue ;; esac
+            case " $found " in *" $pid "*) ;; *" $parent "*) found="$found $pid" ;; esac
+        done
+    done
+    say $found
+}
+
+# Stops the unpack that fills $1, NAME.partial, with SIGKILL to its processes: ssh may leave it
+# running after kit stopped a stalled upload, and it would rename $1 to NAME after a removal.
+# Waits up to a second for them to go.
+stop_unpack() {
+    if [ ! -f "$1.pid" ]; then return 0; fi
+    for _ in 1 2 3 4 5 6; do
+        tree=$(unpackers "$1")
+        if [ -z "$tree" ]; then break; fi
+        kill -KILL $tree 2>/dev/null || :
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    rm -f -- "$1.pid"
+}
+
 # Removes release $1, out of the list first, so a delete that fails partway leaves no half
-# release. A NAME.partial alone is an upload a signal stopped.
+# release. A NAME.partial alone is an upload a signal stopped or one that stalled, whose
+# unpack may still run.
 remove() {
     dir=$base/releases/$1
+    stop_unpack "$dir.partial"
     rm -rf -- "$dir.partial" || return 1
     if [ -e "$dir" ]; then
         mv -- "$dir" "$dir.partial" || return 1
@@ -305,8 +355,15 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
     fi
     rm -rf -- "$name.partial"
     mkdir -- "$name.partial"
-    if ! tar -xzf - -C "$name.partial"; then
-        rm -rf -- "$name.partial"
+    # tar runs in the background, so its pid and this shell's go to NAME.partial.pid, for
+    # `stop_unpack`. A background job reads /dev/null unless it gets stdin anew.
+    exec 3<&0
+    tar -xzf - -C "$name.partial" <&3 &
+    unpacking=$!
+    exec 3<&-
+    say "$$ $unpacking" >"$name.partial.pid"
+    if ! wait "$unpacking"; then
+        rm -rf -- "$name.partial" "$name.partial.pid"
         exit 1
     fi
     for path; do
@@ -323,6 +380,7 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
         ln -s -- "$base/shared/$path" "$name.partial/$path"
     done
     mv -- "$name.partial" "$name"
+    rm -f -- "$name.partial.pid"
     # The release live before this one, which a rollback goes back to.
     live >"$name.previous"
     ;;
@@ -331,11 +389,6 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
     # `run started` once its first heartbeat is there.
     if [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$4" ]; then
         say "kit: $base/deploy.lock is not this deploy's" >&2
-        exit 1
-    fi
-    # Before the state, so `status` answers `run none` and kit removes the release.
-    if [ -n "$8" ] && ! command -v setsid >/dev/null 2>&1 && ! command -v perl >/dev/null 2>&1; then
-        say "kit: after needs setsid or perl on the host to stop it past --timeout" >&2
         exit 1
     fi
     mkdir -p "$runs"
@@ -440,10 +493,17 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     printf '%s\n' "$2" >"$runs/$1.verdict.next"
     mv -f -- "$runs/$1.verdict.next" "$runs/$1.verdict"
     ;;
-lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time changes the host,
-    # and removes the .partial directories that an interrupted upload or removal left. Answers
-    # `live NAME`, under the lock when it takes it, and also when it refuses it, when whoever
-    # holds the lock may still change it.
+lock) # OWNER [after]: takes BASE/deploy.lock, so one deploy or rollback at a time changes the
+    # host, and removes the .partial directories that an interrupted upload or removal left.
+    # Answers `live NAME`, under the lock when it takes it, and also when it refuses it, when
+    # whoever holds the lock may still change it. With `after`, a host that cannot stop `after`
+    # past --timeout refuses with 3 before it takes the lock.
+    if [ "${2-}" = after ] && ! command -v setsid >/dev/null 2>&1 &&
+        ! command -v perl >/dev/null 2>&1; then
+        say "live $(live)"
+        say "kit: after needs setsid or perl on the host to stop it past --timeout" >&2
+        exit 3
+    fi
     mkdir -p "$base/releases"
     if ! error=$(mkdir -- "$base/deploy.lock" 2>&1); then
         say "live $(live)"
@@ -466,6 +526,9 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
     say "live $(live)"
     # A leftover that cannot go, such as files the app wrote as another user, must not stop
     # every deploy and rollback: `list` skips it.
+    for dir in "$base"/releases/*.partial; do
+        if [ -e "$dir" ]; then stop_unpack "$dir"; fi
+    done
     rm -rf -- "$base"/releases/*.partial || say "kit: a releases/*.partial stays; remove it on the host" >&2
     ;;
 unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock go itself.
