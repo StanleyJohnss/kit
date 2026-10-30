@@ -187,6 +187,9 @@ pub struct Setup {
     /// The page's locale instead of the browser's: `navigator.language`, `Intl` and the
     /// Accept-Language header.
     pub locale: Option<Locale>,
+    /// `--freeze-scripts`: the clock is installed even with no moment, so that kit can stop the
+    /// page's timers and animation frames before a capture.
+    pub freeze_scripts: bool,
 }
 
 /// The page's locale, a BCP 47 tag, and where it was set, for messages.
@@ -269,13 +272,15 @@ pub fn setup(
         clock,
         timezone,
         locale,
+        freeze_scripts: false,
     })
 }
 
 /// The scripts a page of `engine` runs before its own, in order: the clock first, so the
 /// others see it too, then the setup's.
 pub fn scripts(setup: &Setup, engine: Engine) -> Vec<String> {
-    let clock = setup.clock.as_ref().map(|clock| clock::script(clock, engine));
+    let installed = setup.clock.is_some() || setup.freeze_scripts;
+    let clock = installed.then(|| clock::script(setup.clock.as_ref(), engine));
     clock.into_iter().chain(setup.scripts.iter().cloned()).collect()
 }
 
@@ -317,6 +322,8 @@ pub struct Load {
     pub url: String,
     /// A CSS selector of an element to wait for.
     pub wait_for: Option<String>,
+    /// A JavaScript expression to wait for until it is truthy, after `wait_for`.
+    pub wait_js: Option<String>,
     /// The pause once fonts have loaded.
     pub settle: Duration,
     /// The bound on the load and network idle.
@@ -970,6 +977,10 @@ async fn ready(
         let until = deadline.max(Instant::now() + Duration::from_secs(5));
         wait_visible(page, None, selector, until).await?;
     }
+    if let Some(expression) = &load.wait_js {
+        let until = deadline.max(Instant::now() + Duration::from_secs(5));
+        wait_true(page, expression, until).await?;
+    }
     // A font request that never ends holds fonts.ready; the work goes on with a warning.
     let fonts = evaluate(page, "document.fonts.ready.then(() => true)".into());
     let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
@@ -1134,6 +1145,25 @@ pub async fn wait_visible(
         if Instant::now() >= deadline {
             let note = unsearched.map(|note| format!(" ({note})")).unwrap_or_default();
             return Err(Stop::Failed(anyhow!("{selector} did not become visible{note}")));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `--wait-js`: evaluates `expression` every 100 ms, awaiting a promise it gives, until its
+/// value is truthy. An exception it throws fails the wait at once.
+async fn wait_true(page: &Page, expression: &str, deadline: Instant) -> Result<(), Stop> {
+    let script = format!("(async () => !!(await ({expression}\n)))()");
+    loop {
+        let truthy = evaluate::<bool>(page, script.clone()).await.map_err(|stop| match stop {
+            Stop::Failed(error) => Stop::Failed(error.context(format!("--wait-js {expression}"))),
+            stop => stop,
+        })?;
+        if truthy {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Stop::Failed(anyhow!("--wait-js {expression} stayed false")));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
