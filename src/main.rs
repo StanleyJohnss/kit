@@ -30,6 +30,7 @@ mod test;
 mod tools;
 mod transcripts;
 mod wait;
+mod webkit;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -100,6 +101,9 @@ enum Command {
     /// Run the shared Chromium until it stands idle; the browser commands start it.
     #[command(name = "browser-keeper", hide = true)]
     BrowserKeeper(browser::KeeperArgs),
+    /// Open a page in WebKit and print its title, to try the WebKit transport.
+    #[command(name = "webkit-check", hide = true)]
+    WebkitCheck(webkit::check::Args),
     /// Replace text, a regular expression or a Markdown section in files, all or nothing.
     Replace(replace::Args),
     /// Search and count the transcripts of Claude Code and Codex.
@@ -133,6 +137,7 @@ fn main() -> ExitCode {
         Command::Test(args) => test::run(&ctx, args),
         Command::Deploy(args) => deploy::run(&ctx, args),
         Command::BrowserKeeper(args) => browser::keep(args),
+        Command::WebkitCheck(args) => webkit::check::run(&ctx, args),
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
     });

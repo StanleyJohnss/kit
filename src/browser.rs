@@ -193,7 +193,7 @@ pub fn run<T>(
 /// Leaves kit after a signal, once its browser contexts are disposed, and stops the dev servers
 /// `--serve` started and removes the temporary worktree of `--compare`, since exiting skips
 /// their drops.
-fn interrupted(code: i32) -> ! {
+pub(crate) fn interrupted(code: i32) -> ! {
     dev::stop_served();
     task::remove_temporary();
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
@@ -295,7 +295,7 @@ fn command(executable: &Path, switches: &[&str]) -> Result<Vec<String>> {
         VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
     // Chromium ignores the proxy variables; it bypasses loopback by itself.
     if let Some((proxy, variable)) = tools::proxy() {
-        values.push(("proxy-server", chromium_proxy(&proxy, variable)?));
+        values.push(("proxy-server", proxy_server(&proxy, variable, "Chromium")?));
         if let Some(bypass) = tools::no_proxy() {
             values.push(("proxy-bypass-list", bypass_list(&bypass)));
         }
@@ -621,11 +621,12 @@ fn terminate(chromium: &mut Child) {
     }
 }
 
-/// The signals that stop kit, caught so that it disposes its browser contexts first.
-struct Signals(Vec<(Signal, i32)>);
+/// The signals that stop kit, caught so that it disposes its browser contexts, or closes its
+/// WebKit, first.
+pub(crate) struct Signals(Vec<(Signal, i32)>);
 
 impl Signals {
-    fn catch() -> Signals {
+    pub(crate) fn catch() -> Signals {
         let kinds = [
             (SignalKind::interrupt(), 130),
             (SignalKind::terminate(), 143),
@@ -637,7 +638,7 @@ impl Signals {
     }
 
     /// The exit code for the first signal that arrives.
-    async fn next(&mut self) -> i32 {
+    pub(crate) async fn next(&mut self) -> i32 {
         if self.0.is_empty() {
             return std::future::pending().await;
         }
@@ -714,14 +715,15 @@ async fn briefly(cleanup: impl Future) {
     let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
 }
 
-/// The proxy as `--proxy-server` takes it, without the user name and password. Chromium does
-/// not know `socks5h` and `socks4a`: `socks5h` becomes `socks5`, through which Chromium
-/// resolves names on the proxy anyway, and `socks4a` becomes `socks4`.
-fn chromium_proxy(value: &str, variable: &str) -> Result<String> {
+/// The proxy as Chromium's `--proxy-server` and WebKit's `--proxy` take it, without the user
+/// name and password, which `engine` cannot log in with. Chromium does not know `socks5h` and
+/// `socks4a`: `socks5h` becomes `socks5`, through which Chromium resolves names on the proxy
+/// anyway, and `socks4a` becomes `socks4`; WebKit gets the same URL.
+pub(crate) fn proxy_server(value: &str, variable: &str, engine: &str) -> Result<String> {
     let proxy = tools::proxy_url(value)
         .ok_or_else(|| usage(format!("{variable} is not a proxy URL kit can parse")))?;
     if proxy.login {
-        eprintln!("kit: Chromium cannot log in to the proxy, so its password is left out");
+        eprintln!("kit: {engine} cannot log in to the proxy, so its password is left out");
     }
     let scheme = match proxy.scheme.as_str() {
         "socks5h" => "socks5",
