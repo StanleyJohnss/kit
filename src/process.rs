@@ -657,11 +657,21 @@ fn ladder(pgid: i32, mut ended: impl FnMut() -> Result<bool>) -> Result<bool> {
 /// Waits until the process, kit's child, exits, `deadline` passes or kit gets a signal, without
 /// reaping it. Without a deadline only an exit or a signal ends the wait.
 pub(crate) fn wait(pid: libc::pid_t, deadline: Option<Instant>) -> Result<End> {
+    wait_with(pid, deadline, true)
+}
+
+/// As `wait`; unless `interruptible`, a signal kit caught does not end the wait, as for a
+/// process that cleans up after one.
+pub(crate) fn wait_with(
+    pid: libc::pid_t,
+    deadline: Option<Instant>,
+    interruptible: bool,
+) -> Result<End> {
     loop {
         if exited(pid)? {
             return Ok(End::Exited);
         }
-        if interrupted() != 0 {
+        if interruptible && interrupted() != 0 {
             return Ok(End::Interrupted);
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
