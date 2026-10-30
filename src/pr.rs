@@ -259,9 +259,10 @@ struct Opened {
     head_sha: String,
 }
 
-/// `body` with a new "## Checks" section from this repository's kit test runs on `sha`.
+/// `body` with a new "## Checks" section from this repository's kit test runs on `sha`, or
+/// as it is when they hold none and its section is another machine's for `sha`.
 fn with_checks(root: &Path, body: &str, sha: &str) -> Result<String> {
-    Ok(checks::put_section(body, &checks::section(&checks::load(root)?, sha)))
+    Ok(checks::put_checks(body, &checks::load(root)?, sha))
 }
 
 fn open(

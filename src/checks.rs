@@ -220,7 +220,7 @@ pub fn section(runs: &[Run], sha: &str) -> String {
     let Newest { results, missing, .. } = newest(runs, sha);
     let mut text = String::from("## Checks\n\n");
     if on_sha.is_empty() {
-        text.push_str(&format!("No `kit test` run on {sha}.\n"));
+        text.push_str(&format!("No `kit test` run on {sha} on {}.\n", machine()));
     } else if results.is_empty() && missing.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha} with a clean tree.\n"));
     } else {
@@ -250,10 +250,70 @@ fn time(stamp: &str) -> String {
     }
 }
 
-/// `body` with its `## Checks` section replaced by `section`, or with `section` added at the
-/// end. The section runs to the next heading of level 1 or 2 outside a code fence; the bytes
-/// around it stay as they are.
+/// `body` with the Checks section of this machine's `runs` on `sha`. When they hold no run on
+/// `sha` and the body's section already names it, another machine's runs wrote that section,
+/// and the body stays as it is.
+pub fn put_checks(body: &str, runs: &[Run], sha: &str) -> String {
+    if !runs.iter().any(|run| run.head == sha)
+        && find_section(body).is_some_and(|(from, to)| body[from..to].contains(sha))
+    {
+        return body.to_owned();
+    }
+    put_section(body, &section(runs, sha))
+}
+
+/// `body` with its Checks section replaced by `section`, or with `section` added at the end
+/// after a blank line, in the body's line ending. The bytes around the section stay as they
+/// are.
 pub fn put_section(body: &str, section: &str) -> String {
+    let eol = line_ending(body);
+    let section = section.replace("\r\n", "\n").replace('\n', eol);
+    if let Some((from, to)) = find_section(body) {
+        let gap = if to < body.len() { eol } else { "" };
+        return format!("{}{section}{gap}{}", &body[..from], &body[to..]);
+    }
+    let mut out = body.to_owned();
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(eol);
+    }
+    out.push_str(&section);
+    out
+}
+
+/// The line ending of `body`: CRLF when it has one, LF otherwise.
+fn line_ending(body: &str) -> &'static str {
+    if body.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// Whether `text`, a line without its indent and trailing spaces, is the Checks heading:
+/// level 2, the title `Checks` in any case.
+fn is_checks_heading(text: &str) -> bool {
+    heading(text).is_some_and(|(level, title)| level == 2 && title.eq_ignore_ascii_case("checks"))
+}
+
+/// The level and title of `text`, a line without its indent and trailing spaces, when it is
+/// an ATX heading: one to six `#`s, then a space or tab before the title, whose closing `#`s
+/// are left out.
+fn heading(text: &str) -> Option<(usize, &str)> {
+    let level = text.bytes().take_while(|&byte| byte == b'#').count();
+    let rest = &text[level..];
+    if !(1..=6).contains(&level) || !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    let title = rest.trim_matches([' ', '\t']);
+    let open = title.trim_end_matches('#');
+    if open.is_empty() || open.ends_with([' ', '\t']) {
+        return Some((level, open.trim_end_matches([' ', '\t'])));
+    }
+    Some((level, title))
+}
+
+/// The bytes of `body`'s Checks section: from its heading, outside a code fence, to the next
+/// heading of level 1 or 2 outside one, or to the end.
+fn find_section(body: &str) -> Option<(usize, usize)> {
     // The marker and length of the open code fence, which only a fence as long closes.
     let mut fence: Option<(u8, usize)> = None;
     let mut start = None;
@@ -271,31 +331,18 @@ pub fn put_section(body: &str, section: &str) -> String {
                 let (len, info) = fence_run(text, mark)?;
                 (mark == b'~' || !info.contains('`')).then_some((mark, len))
             });
-            let heading =
-                ["#", "##"].contains(&text) || text.starts_with("# ") || text.starts_with("## ");
             match start {
                 _ if opens.is_some() => fence = opens,
-                None if text == "## Checks" => start = Some(offset),
-                Some(from) if heading => {
-                    return format!("{}{section}\n{}", &body[..from], &body[offset..]);
+                None if is_checks_heading(text) => start = Some(offset),
+                Some(from) if heading(text).is_some_and(|(level, _)| level <= 2) => {
+                    return Some((from, offset));
                 }
                 _ => {}
             }
         }
         offset += line.len();
     }
-    if let Some(from) = start {
-        return format!("{}{section}", &body[..from]);
-    }
-    let mut out = body.to_owned();
-    if !out.is_empty() {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push('\n');
-    }
-    out.push_str(section);
-    out
+    start.map(|from| (from, body.len()))
 }
 
 /// `line` without the up to three spaces a heading or a fence may start with; None when it has
@@ -378,6 +425,8 @@ mod tests {
         // The section shows what the rule sees.
         let text = section(&[subset(&[("fmt", "ok")])], A);
         assert!(text.contains("- fmt ok") && text.contains("- test not run"));
+        let text = section(&[run(A, CLEAN, &[("fmt", "failed"), ("test", "skipped")])], A);
+        assert!(text.contains("- fmt FAILED") && text.contains("- test skipped"));
     }
 
     #[test]
@@ -398,7 +447,7 @@ mod tests {
         let want = "# What\n\ntext\n\n## Checks\n\nnew\n\n## Next\n\nend";
         assert_eq!(put_section(body, new), want);
         // At the end it runs to the end; without one it goes after a blank line.
-        assert_eq!(put_section("a\n\n## Checks  \r\nold\n", new), "a\n\n## Checks\n\nnew\n");
+        assert_eq!(put_section("a\n\n## Checks  \nold\n", new), "a\n\n## Checks\n\nnew\n");
         assert_eq!(put_section("a", new), "a\n\n## Checks\n\nnew\n");
         assert_eq!(put_section("a\n", new), "a\n\n## Checks\n\nnew\n");
         assert_eq!(put_section("", new), new);
@@ -409,5 +458,25 @@ mod tests {
         let nested = "~~~~\n```\n## Checks\n~~~\n~~~~\n```x```\n## Checks\nold\n## Next\n";
         let want = "~~~~\n```\n## Checks\n~~~\n~~~~\n```x```\n## Checks\n\nnew\n\n## Next\n";
         assert_eq!(put_section(nested, new), want);
+        // A CRLF body gets CRLF lines, the blank line kit adds included.
+        assert_eq!(put_section("a\r\n", new), "a\r\n\r\n## Checks\r\n\r\nnew\r\n");
+        let crlf = "## Checks\r\nold\r\n## Next\r\n";
+        assert_eq!(put_section(crlf, new), "## Checks\r\n\r\nnew\r\n\r\n## Next\r\n");
+        // Any case, spaces or tabs after the marks, and closing marks.
+        for heading in ["## checks", "##  Checks ##", "##\tCHECKS\t#"] {
+            let body = format!("{heading}\nold\n# Next\n");
+            assert_eq!(put_section(&body, new), "## Checks\n\nnew\n\n# Next\n");
+        }
+        assert_eq!(put_section("##Checks\n", new), "##Checks\n\n## Checks\n\nnew\n");
+    }
+
+    #[test]
+    fn checks_section_of_another_machine_stays_without_a_run_here() {
+        let theirs = format!("a\n\n## Checks\n\n`kit test` on {A}, clean tree:\n");
+        assert_eq!(put_checks(&theirs, &[], A), theirs);
+        // A run here on the SHA, or a section for another SHA, is replaced.
+        let ours = put_checks(&theirs, &[run(A, CLEAN, &[("fmt", "ok")])], A);
+        assert!(ours.contains("- fmt ok"));
+        assert!(put_checks(&theirs, &[], B).contains(&format!("No `kit test` run on {B} on ")));
     }
 }
