@@ -173,10 +173,12 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64) -> Result<Up> {
     // the server binds its port does not free the port for another worktree.
     let spawned = process::spawn(&key, &shell, root, &log, Some(&url), Some(port_slot.file()));
     let mut record = spawned?;
-    port_slot.claim(record.pid, &format!("{name} dev server"), root);
     let begun = Instant::now();
     let ready = format!("http://localhost:{port}{ready}");
     ready_or_stop(&key, &record, &ready, deadline, timeout)?;
+    // Only a server that answered keeps the record: on an error the slot drops unclaimed and
+    // empties it.
+    port_slot.claim(record.pid, &format!("{name} dev server"), root);
     mark_ready(&key, &mut record)?;
     Ok(Up { key, record, started: Some(begun.elapsed()), lock })
 }

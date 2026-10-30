@@ -55,8 +55,9 @@ impl Slot {
     /// Slots kit took, with a holder record of this kit in each lock file.
     fn taken(locks: Vec<File>) -> Slot {
         // `kit` for the path it ran from, so the record shows the subcommand and its arguments.
-        let command: Vec<String> =
-            ["kit".to_owned()].into_iter().chain(std::env::args().skip(1)).collect();
+        // A lossy copy, since an argument need not be UTF-8.
+        let arguments = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+        let command: Vec<String> = ["kit".to_owned()].into_iter().chain(arguments).collect();
         let cwd = std::env::current_dir().unwrap_or_default();
         let slot = Slot { locks, claimed: false };
         slot.record(&Holder::new(std::process::id() as i32, &command.join(" "), cwd));

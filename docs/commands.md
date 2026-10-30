@@ -99,7 +99,8 @@ come from the transcript study described there.
     `kit task`;
   - `[test.NAME]`: the stages of `kit test`;
   - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
-    relative to the project root; a glob such as `runtime/locks/*.lock` matches files.
+    relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
+    skips `.git`, `node_modules` and `target` directories its wildcards would enter.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a
@@ -2304,8 +2305,8 @@ from a hang. It only reads and exits with 0:
 
 - the first line: the load averages, the cores, the memory available and the swap free
   (`load 3.2 2.9 2.1 on 8 cores, memory 5.1 GB available of 16.0 GB, swap 1.0 GB free of 2.0
-  GB`), from `/proc/meminfo` on Linux and from sysctl on the Mac, where the free and
-  speculative pages count as available;
+  GB`), from `/proc/meminfo` on Linux and on the Mac from the host's page counts, where the
+  free, speculative, inactive and purgeable pages count as available;
 - the browser, test and video slots held of their capacity (`browser 1/4 held, test 0/4 held,
   video 0/1 held`);
 - a line per held lock in `<state>/slots/`: `browser-0 pid 1234 2m kit shot … in /path`, a
@@ -2313,16 +2314,22 @@ from a hang. It only reads and exits with 0:
   lock of test stages, the `kit replace` and `kit issue file` locks and a `-turn` lock, which
   a command holds while it takes its slots, the same way. A command that takes slots writes
   this record, one JSON line, into their lock files and empties them when it lets go; `kit dev
-  start` writes the server's pid instead of its own. A holder that no longer runs shows as
-  `pid 1234 gone`; a lock without a record shows its holder from `/proc/locks` on Linux and
-  `held` on the Mac;
+  start` writes the server's pid instead of its own once the server answers. A lock without a
+  record shows its holder from `/proc/locks` on Linux and `held` on the Mac. A holder that no
+  longer runs shows as `pid 1234 gone`; on Linux, when a process it started still holds the
+  lock through an inherited descriptor, as a dev server or a test stage does after its kit was
+  killed, as `pid 1234 gone, held by pid 5678 3h … in /path`;
 - a line per lock of `[slots] locks` in kit.toml, by its path from the project root: its
-  holder from `/proc/locks` as above, `held`, or `free`.
+  holder as above, `held`, or `free`.
 
-kit tells a held lock by taking it without waiting, and lets go at once when it gets it.
-`--json` prints `load`, `cores`, `memory` (`total`, `available`, `swap_total` and `swap_free`
-in bytes), `kinds` (`kind`, `held`, `capacity`) and `locks` (`path`, `kind`, `held`, `pid`,
-`running`, `command`, `cwd` and `since`, in seconds since the epoch), with the free project
+On Linux kit tells a held lock from `/proc/locks` (flock, POSIX and open file description
+locks), matched by the file's device and inode, without touching the lock. The Mac lists no
+locks, so there kit takes a lock without waiting for a moment and lets go at once when it gets
+it; a command that tries the same lock in that moment finds it busy. `--json` prints `load`,
+`cores`, `memory` (`total`, `available`, `swap_total` and `swap_free` in bytes), `kinds`
+(`kind`, `held`, `capacity`) and `locks` (`path`, `kind`, `held`, `pid`, `running`,
+`command`, `cwd`, `since`, in seconds since the epoch, and `held_by`, the process that holds
+the lock for a gone holder, with `pid`, `command`, `cwd` and `since`), with the free project
 locks among them.
 
 ## kit site check — site checks

@@ -1,8 +1,8 @@
 //! `kit slots`: the machine's load and memory, and who holds kit's slot locks and the locks of
-//! the project's own scripts. It only reads: it takes a lock nobody holds for a moment to tell,
-//! and lets go of it at once.
+//! the project's own scripts. It only reads: on Linux it tells a held lock from `/proc/locks`,
+//! on the Mac it takes a lock nobody holds for a moment and lets go of it at once.
 
-use std::fs::{self, File, TryLockError};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -68,6 +68,26 @@ struct Lock {
     /// When the holder took the slot, or for a holder kit found in the system when it started,
     /// in seconds since the epoch.
     since: Option<u64>,
+    /// The live process that holds the lock when `pid` is gone, such as a child that inherited
+    /// it; Linux only.
+    held_by: Option<Process>,
+}
+
+/// A process that holds a lock, found in the system.
+#[derive(Default, Serialize)]
+struct Process {
+    pid: i32,
+    command: Option<String>,
+    cwd: Option<PathBuf>,
+    /// When it started, in seconds since the epoch.
+    since: Option<u64>,
+}
+
+/// A lock file: missing, free, or held by a process the system names, if it does.
+enum State {
+    Missing,
+    Free,
+    Held(Option<i32>),
 }
 
 pub fn run(ctx: &Ctx) -> Result<()> {
@@ -75,18 +95,17 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         .into_iter()
         .map(|(kind, capacity)| Kind { kind, held: 0, capacity })
         .collect();
+    let table = Table::read()?;
     let mut locks = Vec::new();
     for (name, path) in slot_files(&slot::dir()?)? {
-        if held(&path)? != Some(true) {
-            continue;
-        }
+        let State::Held(locker) = table.state(&path)? else { continue };
         let (kind, index) = parse(&name);
         if index.is_some()
             && let Some(counted) = kinds.iter_mut().find(|counted| counted.kind == kind)
         {
             counted.held += 1;
         }
-        let mut lock = match slot::holder(&path) {
+        let lock = match slot::holder(&path) {
             Some(holder) => Lock {
                 pid: Some(holder.pid),
                 running: Some(holder.running()),
@@ -95,18 +114,20 @@ pub fn run(ctx: &Ctx) -> Result<()> {
                 cwd: Some(holder.cwd),
                 ..Lock::default()
             },
-            None => system_holder(&path),
+            None => holding(locker),
         };
-        lock.kind = kind.to_owned();
-        locks.push(Lock { name, path, held: true, ..lock });
+        let kind = kind.to_owned();
+        locks.push(Lock { name, kind, ..found(path, lock) });
     }
     if let Some(project) = &ctx.project {
         for relative in project_locks(&project.root, &project.config.slots.locks)? {
             let path = project.root.join(&relative);
-            let held = held(&path)? == Some(true);
-            let lock = if held { system_holder(&path) } else { Lock::default() };
+            let lock = match table.state(&path)? {
+                State::Held(locker) => found(path, holding(locker)),
+                State::Free | State::Missing => Lock { path, ..Lock::default() },
+            };
             let name = relative.display().to_string();
-            locks.push(Lock { name, path, kind: "project".into(), held, ..lock });
+            locks.push(Lock { name, kind: "project".into(), ..lock });
         }
     }
     let report = Report { load: load(), cores: slot::cores(), memory: memory(), kinds, locks };
@@ -152,27 +173,76 @@ fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-/// One lock: `browser-0 pid 1234 2m kit shot … in /path`, `pid 1234 gone` for a holder that no
-/// longer runs, `held` when kit cannot tell who holds it, `free` for a project lock nobody holds.
+/// A held lock at `path` with its holder, and the process that holds it on when that holder is
+/// gone.
+fn found(path: PathBuf, lock: Lock) -> Lock {
+    let held_by = if lock.running == Some(false) { inheritor(&path) } else { None };
+    Lock { path, held: true, held_by, ..lock }
+}
+
+/// The holder the system names, if it does.
+fn holding(locker: Option<i32>) -> Lock {
+    let Some(pid) = locker else { return Lock::default() };
+    let process = process(pid);
+    Lock {
+        pid: Some(pid),
+        running: Some(crate::process::alive(pid)),
+        command: process.command,
+        cwd: process.cwd,
+        since: process.since,
+        ..Lock::default()
+    }
+}
+
+/// One lock: `browser-0 pid 1234 2m kit shot … in /path`; `pid 1234 gone, held by pid 5678 …`
+/// when the holder no longer runs but a process it started holds the lock on, `pid 1234 gone`
+/// when kit finds none; `held` when kit cannot tell who holds it, `free` for a project lock
+/// nobody holds.
 fn line(lock: &Lock, now: u64) -> String {
     let mut line = lock.name.clone();
     let Some(pid) = lock.pid.filter(|_| lock.held) else {
         line.push_str(if lock.held { " held" } else { " free" });
         return line;
     };
-    line.push_str(&format!(" pid {pid}"));
-    match (lock.running, lock.since) {
-        (Some(false), _) => line.push_str(" gone"),
-        (_, Some(since)) => line.push_str(&format!(" {}", age(now.saturating_sub(since)))),
-        _ => {}
-    }
-    if let Some(command) = &lock.command {
-        line.push_str(&format!(" {command}"));
-    }
-    if let Some(cwd) = &lock.cwd {
-        line.push_str(&format!(" in {}", cwd.display()));
+    match (&lock.held_by, lock.running) {
+        (Some(by), _) => {
+            let details = details(by.since, &by.command, &by.cwd, now);
+            line.push_str(&format!(" pid {pid} gone, held by pid {}{details}", by.pid));
+        }
+        (None, Some(false)) => {
+            line.push_str(&format!(
+                " pid {pid} gone{}",
+                details(None, &lock.command, &lock.cwd, now)
+            ));
+        }
+        (None, _) => {
+            line.push_str(&format!(
+                " pid {pid}{}",
+                details(lock.since, &lock.command, &lock.cwd, now)
+            ));
+        }
     }
     line
+}
+
+/// ` 2m kit shot … in /path`: how long ago, the command and the directory, as far as kit knows.
+fn details(
+    since: Option<u64>,
+    command: &Option<String>,
+    cwd: &Option<PathBuf>,
+    now: u64,
+) -> String {
+    let mut text = String::new();
+    if let Some(since) = since {
+        text.push_str(&format!(" {}", age(now.saturating_sub(since))));
+    }
+    if let Some(command) = command {
+        text.push_str(&format!(" {command}"));
+    }
+    if let Some(cwd) = cwd {
+        text.push_str(&format!(" in {}", cwd.display()));
+    }
+    text
 }
 
 /// The lock files in the slot directory, as names without `.lock` and paths, by kind and then
@@ -209,70 +279,131 @@ fn parse(name: &str) -> (&str, Option<u64>) {
     }
 }
 
-/// Whether another process holds the flock on `path`; None when there is no such file. A lock
-/// nobody holds is taken for a moment and let go at once.
-fn held(path: &Path) -> Result<Option<bool>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(false)),
-        Err(TryLockError::WouldBlock) => Ok(Some(true)),
-        Err(TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("checking the lock on {}", path.display()))
+/// The locks of `/proc/locks`, read once per run: the device, the inode and the pid that took
+/// each flock, POSIX or open file description lock, which has the pid -1. A waiter's line, with
+/// `->` after its number, holds nothing.
+#[cfg(target_os = "linux")]
+struct Table(Vec<(u32, u32, u64, i32)>);
+
+#[cfg(target_os = "linux")]
+impl Table {
+    fn read() -> Result<Table> {
+        let text = fs::read_to_string("/proc/locks").context("reading /proc/locks")?;
+        // `1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF`, the device numbers in hex.
+        let locks = text
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if !matches!(fields.get(1), Some(&("FLOCK" | "POSIX" | "OFDLCK"))) {
+                    return None;
+                }
+                let mut id = fields.get(5)?.split(':');
+                let major = u32::from_str_radix(id.next()?, 16).ok()?;
+                let minor = u32::from_str_radix(id.next()?, 16).ok()?;
+                Some((major, minor, id.next()?.parse().ok()?, fields.get(4)?.parse().ok()?))
+            })
+            .collect();
+        Ok(Table(locks))
+    }
+
+    /// Whether a lock on `path` is held, from the table alone, so kit never takes it.
+    fn state(&self, path: &Path) -> Result<State> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(State::Missing),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        let id = (libc::major(meta.dev()), libc::minor(meta.dev()), meta.ino());
+        let mut pids =
+            self.0.iter().filter(|lock| (lock.0, lock.1, lock.2) == id).map(|lock| lock.3);
+        Ok(match pids.next() {
+            None => State::Free,
+            Some(first) => State::Held(std::iter::once(first).chain(pids).find(|&pid| pid > 0)),
+        })
+    }
+}
+
+/// The Mac lists no lock holders, so kit takes a lock nobody holds for a moment to tell.
+#[cfg(not(target_os = "linux"))]
+struct Table;
+
+#[cfg(not(target_os = "linux"))]
+impl Table {
+    fn read() -> Result<Table> {
+        Ok(Table)
+    }
+
+    /// Whether a lock on `path` is held: kit tries to take it without waiting, and lets go at
+    /// once when it gets it.
+    fn state(&self, path: &Path) -> Result<State> {
+        use std::fs::{File, TryLockError};
+
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(State::Missing),
+            Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(State::Free),
+            Err(TryLockError::WouldBlock) => Ok(State::Held(None)),
+            Err(TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("checking the lock on {}", path.display()))
+            }
         }
     }
 }
 
-/// The holder of the flock on `path` from `/proc/locks`, with its command line, directory and
-/// start.
+/// Process `pid` with its command line, directory and start.
 #[cfg(target_os = "linux")]
-fn system_holder(path: &Path) -> Lock {
+fn process(pid: i32) -> Process {
+    let command = crate::process::cmdline(pid)
+        .map(|command| crate::output::short(&String::from_utf8_lossy(&command)));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+    let ran = crate::process::running_for(pid);
+    let since = now.zip(ran).map(|(now, ran)| now.saturating_sub(ran).as_secs());
+    Process { pid, command, cwd: fs::read_link(format!("/proc/{pid}/cwd")).ok(), since }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process(pid: i32) -> Process {
+    Process { pid, ..Process::default() }
+}
+
+/// A live process that holds a lock on `path` through a descriptor it inherited: `/proc/locks`
+/// and the holder record name the process that took the lock, which may be gone while a child
+/// it started holds the lock on. The fdinfo of a descriptor lists the locks it holds, so one
+/// that only has the file open, as a command waiting for its slot, does not count.
+#[cfg(target_os = "linux")]
+fn inheritor(path: &Path) -> Option<Process> {
     use std::os::unix::fs::MetadataExt;
 
-    let Ok(meta) = fs::metadata(path) else { return Lock::default() };
-    let device = format!("{:02x}:{:02x}:", libc::major(meta.dev()), libc::minor(meta.dev()));
-    let inode = format!(":{}", meta.ino());
-    let locks = fs::read_to_string("/proc/locks").unwrap_or_default();
-    // `1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF`; a waiter has `->` after its number.
-    // The device is the file system's, which some file systems number apart from the file's,
-    // so a match on the inode alone counts when none matches both.
-    let lockers: Vec<(bool, i32)> = locks
-        .lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let id = fields.get(5).filter(|_| fields.get(1) != Some(&"->"))?;
-            let pid = fields[4].parse().ok().filter(|&pid| pid > 0)?;
-            id.ends_with(&inode).then(|| (id.starts_with(&device), pid))
-        })
-        .collect();
-    let found = lockers.iter().find(|(exact, _)| *exact).or(lockers.first());
-    let Some(&(_, pid)) = found else { return Lock::default() };
-    let command = fs::read(format!("/proc/{pid}/cmdline")).ok().map(|mut command| {
-        while command.last() == Some(&0) {
-            command.pop();
+    let meta = fs::metadata(path).ok()?;
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        // Other users' descriptors cannot be read, and are skipped.
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else { continue };
+        for fd in fds.flatten() {
+            let same = fs::metadata(fd.path())
+                .is_ok_and(|open| open.dev() == meta.dev() && open.ino() == meta.ino());
+            let info = entry.path().join("fdinfo").join(fd.file_name());
+            if same
+                && fs::read_to_string(info).is_ok_and(|info| info.contains("\nlock:"))
+                && crate::process::alive(pid)
+            {
+                return Some(process(pid));
+            }
         }
-        command.iter_mut().filter(|byte| **byte == 0).for_each(|byte| *byte = b' ');
-        crate::output::short(&String::from_utf8_lossy(&command))
-    });
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
-    let since = now.zip(crate::process::running_for(pid)).map(|(now, ran)| (now - ran).as_secs());
-    Lock {
-        pid: Some(pid),
-        running: Some(crate::process::alive(pid)),
-        command,
-        cwd: fs::read_link(format!("/proc/{pid}/cwd")).ok(),
-        since,
-        ..Lock::default()
     }
+    None
 }
 
-/// The Mac tells no flock holder, so the lock only shows as held.
 #[cfg(not(target_os = "linux"))]
-fn system_holder(_path: &Path) -> Lock {
-    Lock::default()
+fn inheritor(_path: &Path) -> Option<Process> {
+    None
 }
 
 /// The parts of a pattern with a wildcard in them.
@@ -302,7 +433,12 @@ fn project_locks(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Directories the glob walk does not enter: they hold no project locks, and can be huge.
+const SKIPPED: [&str; 3] = [".git", "node_modules", "target"];
+
 /// The files under `root/dir`, down to `depth` levels, whose path from `root` matches `glob`.
+/// A directory of `SKIPPED` is entered only when the pattern names it before its first
+/// wildcard.
 fn walk(root: &Path, dir: &Path, depth: usize, glob: &GlobMatcher, found: &mut Vec<PathBuf>) {
     if depth == 0 {
         return;
@@ -311,6 +447,9 @@ fn walk(root: &Path, dir: &Path, depth: usize, glob: &GlobMatcher, found: &mut V
     for entry in entries.flatten() {
         let path = dir.join(entry.file_name());
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if SKIPPED.iter().any(|skipped| entry.file_name() == *skipped) {
+                continue;
+            }
             walk(root, &path, depth - 1, glob, found);
         } else if glob.is_match(&path) {
             found.push(path);
@@ -345,18 +484,34 @@ fn memory() -> Memory {
     }
 }
 
-/// Memory on the Mac: the free and speculative pages count as available, as `vm_stat` shows.
+/// Memory on the Mac: the free, speculative, inactive and purgeable pages of `vm_stat` count as
+/// available, since the system hands them out without swapping.
 #[cfg(target_os = "macos")]
 fn memory() -> Memory {
-    let page = sysctl("hw.pagesize");
-    let free = sysctl("vm.page_free_count");
-    let speculative = sysctl("vm.page_speculative_count").unwrap_or(0);
+    // SAFETY: vm_statistics64 is plain data, so all zeros is a valid value.
+    let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: the buffer is a vm_statistics64 of `count` integers, the count the call expects.
+    #[allow(deprecated, reason = "libc points to the mach2 crate, which kit does not use")]
+    let done = unsafe {
+        libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            (&raw mut stats).cast(),
+            &mut count,
+        )
+    } == 0;
+    // The host's free count already holds the speculative pages, which `vm_stat` prints apart
+    // as "Pages free" = free - speculative.
+    let pages = u64::from(stats.free_count)
+        + u64::from(stats.inactive_count)
+        + u64::from(stats.purgeable_count);
     // SAFETY: xsw_usage is plain data, so all zeros is a valid value.
     let mut swap: libc::xsw_usage = unsafe { std::mem::zeroed() };
     let swapped = sysctl_into("vm.swapusage", &mut swap);
     Memory {
         total: sysctl("hw.memsize"),
-        available: page.zip(free).map(|(page, free)| (free + speculative) * page),
+        available: sysctl("hw.pagesize").filter(|_| done).map(|page| pages * page),
         swap_total: swapped.then_some(swap.xsu_total),
         swap_free: swapped.then_some(swap.xsu_avail),
     }
