@@ -417,9 +417,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     browser::check_sizes(&widths, height)?;
     // --look takes a capture at the size the page is laid out, and refuses --dpr.
     let dpr = if args.look { Some(1.0) } else { args.dpr.or(pick!(dpr)) };
-    if dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
-        return Err(usage("the device pixel ratio must be 0.25 to 8"));
-    }
+    browser::check_dpr(dpr)?;
     let mobile = args.mobile.or(pick!(mobile)).unwrap_or(false);
     let schemes = Some(args.scheme).filter(|schemes| !schemes.is_empty()).or(pick!(scheme));
     let schemes = schemes.unwrap_or_else(|| vec![Scheme::Light]);

@@ -214,9 +214,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     let preset = defaults(args.preset);
     let dpr = args.dpr.unwrap_or(preset.dpr);
-    if !(0.25..=8.0).contains(&dpr) {
-        return Err(usage("the device pixel ratio must be 0.25 to 8"));
-    }
+    browser::check_dpr(Some(dpr))?;
     let named = args.out.as_deref().map(Format::of_path).transpose()?.flatten();
     // render takes lossy WebP only from Chromium, so the card preset draws an SVG as lossless.
     let fallback = match preset.format {

@@ -152,12 +152,12 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
     let name = match project {
         Some(_) if all => return Err(usage("--all and --project exclude each other")),
         Some(value) if value.is_dir() => Some(match &ctx.project {
-            Some(found) => named(&found.root)?,
+            Some(found) => named(found.repo_root())?,
             None => named(&absolute(&env::current_dir()?.join(value)))?,
         }),
         Some(value) => Some(value.to_string_lossy().into_owned()),
         None if all => None,
-        None => ctx.project.as_ref().map(|found| named(&found.root)).transpose()?,
+        None => ctx.project.as_ref().map(|found| named(found.repo_root())).transpose()?,
     };
     let scope = Scope(name.map(|project| Only { project, found: AtomicBool::new(false) }));
     match command {
