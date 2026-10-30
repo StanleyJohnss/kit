@@ -486,30 +486,27 @@ pub(crate) fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> 
 
 /// `run` with `input` written to the program's stdin on a thread of its own.
 fn run_fed(command: &mut Process, temp: Option<&Path>, input: Option<Vec<u8>>) -> Result<Output> {
-    let read_all = |mut pipe: ChildStdout| {
-        let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        bytes
-    };
-    let (status, stdout, stderr) = run_with(command, temp, input, read_all)?;
-    Ok(Output { status, stdout, stderr })
+    let (stdout, stderr) = run_with(command, temp, input, read_all)?;
+    // run_with returns only after a successful exit.
+    Ok(Output { status: ExitStatus::from_raw(0), stdout, stderr })
 }
 
 /// `run` with stdout handed to `read` on a thread of its own as it comes, so a long output need
 /// not be held as bytes; the call returns what `read` gives.
-pub(crate) fn run_read<T: Default + Send + 'static>(
+pub(crate) fn run_read<T: Send + 'static>(
     command: &mut Process,
     read: impl FnOnce(ChildStdout) -> T + Send + 'static,
 ) -> Result<T> {
-    Ok(run_with(command, None, None, read)?.1)
+    Ok(run_with(command, None, None, read)?.0)
 }
 
-fn run_with<T: Default + Send + 'static>(
+/// Runs the program as `run_fed` describes; returns what `read` made of stdout, and stderr.
+fn run_with<T: Send + 'static>(
     command: &mut Process,
     temp: Option<&Path>,
     input: Option<Vec<u8>>,
     read: impl FnOnce(ChildStdout) -> T + Send + 'static,
-) -> Result<(ExitStatus, T, Vec<u8>)> {
+) -> Result<(T, Vec<u8>)> {
     let signals = process::Signals::catch();
     let name = command.get_program().to_string_lossy().into_owned();
     let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
@@ -542,14 +539,18 @@ fn run_with<T: Default + Send + 'static>(
     if signal != 0 {
         interrupted(temp, signal);
     }
-    let stdout = stdout.and_then(|thread| thread.join().ok()).unwrap_or_default();
+    let stdout = stdout.map(JoinHandle::join);
     let stderr = stderr.join().unwrap_or_default();
     if !status.success() {
         let log = String::from_utf8_lossy(&stderr);
         let message = format!("{name} failed ({status}): {}", last_line(&log));
         return Err(Failed { status, message, log: log.into_owned() }.into());
     }
-    Ok((status, stdout, stderr))
+    // stdout is always piped; a reader that panicked lost the output.
+    match stdout {
+        Some(Ok(stdout)) => Ok((stdout, stderr)),
+        _ => Err(anyhow!("{name}: reading its output failed")),
+    }
 }
 
 /// A program `run` started that ended with an error or a signal.
@@ -680,13 +681,13 @@ fn interrupted(temp: Option<&Path>, signal: libc::c_int) -> ! {
 
 /// Reads a child's pipe to its end on a thread of its own, so a full pipe cannot stall it.
 fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    })
+    thread::spawn(move || pipe.map(read_all).unwrap_or_default())
+}
+
+fn read_all(mut pipe: impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    bytes
 }
 
 /// Runs ffmpeg with its output in a new temporary file, staged as `img::write_file` stages

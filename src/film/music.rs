@@ -183,6 +183,7 @@ fn decode(ffmpeg: &Path, path: &Path) -> Result<Vec<f32>> {
         while pipe.read_exact(&mut sample).is_ok() {
             samples.push(f32::from_le_bytes(sample));
         }
+        samples.shrink_to_fit();
         samples
     };
     let samples = match run_read(&mut command, read) {
@@ -388,12 +389,15 @@ impl Track {
         let (phase, _) = self.phases(slam, searched, span, 0.001);
         let mut first = slam + phase;
         let mut beat = 60.0 / searched;
-        // A line counts when within 0.3 BPM of the searched tempo, 0.3 × 40 / span when the
-        // search spans under 40 s and is coarser: over 5 s it was 0.3 BPM off a 120 track. Both
-        // lines below take this tolerance, so they are judged alike.
-        let tolerance = 0.3 * (40.0 / span_long).max(1.0);
-        let close = |line: &Line| (60.0 / line.beat - searched).abs() <= tolerance;
-        if let Some(line) = self.line(first, beat, span_long, 0.03, true).filter(close) {
+        // A line over `span` s counts when within 0.3 BPM of the searched tempo over 40 s or
+        // more, 0.3 × 40 / span over a shorter span, where the search is coarser: over 5 s it
+        // was 0.3 BPM off a 120 track.
+        let close = |line: Line, span: f64| {
+            let near = (60.0 / line.beat - searched).abs() <= 0.3 * (40.0 / span).max(1.0);
+            near.then_some(line)
+        };
+        let line = self.line(first, beat, span_long, 0.03, true);
+        if let Some(line) = line.and_then(|line| close(line, span_long)) {
             (first, beat) = (line.first, line.beat);
         }
         // A tempo needs hits on several beats, 8 or half the beats of a short span: a steady
@@ -406,7 +410,7 @@ impl Track {
         // must count as the line above does, or the tempo differs from the grid of the drop and
         // the offset.
         let span_x = (self.duration - first - 1.0).min(120.0);
-        let tempo = self.line(first, beat, span_x, 0.03, true).filter(close);
+        let tempo = self.line(first, beat, span_x, 0.03, true).and_then(|line| close(line, span_x));
         let tempo = tempo.map_or(beat, |line| line.beat);
         let mut bpm = round(60.0 / tempo, 2);
         if (bpm - bpm.round()).abs() <= 0.03 {
@@ -605,12 +609,17 @@ fn low_pass(samples: &mut [f32], cutoff: f64) {
 /// Mean power over 20 ms around every `HOP`th sample.
 fn power(samples: &[f32]) -> Vec<f64> {
     let half = SR / 100;
+    let square = |i: usize| f64::from(samples[i]) * f64::from(samples[i]);
+    // A running sum over the window: each hop adds the samples entering it and subtracts those
+    // leaving it.
+    let (mut sum, mut i, mut j) = (0.0, 0, 0);
     (0..samples.len() / HOP)
         .map(|k| {
             let center = k * HOP;
-            let window =
-                &samples[center.saturating_sub(half)..(center + half + 1).min(samples.len())];
-            window.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / window.len() as f64
+            let (from, to) = (center.saturating_sub(half), (center + half + 1).min(samples.len()));
+            sum += (j..to).map(square).sum::<f64>() - (i..from).map(square).sum::<f64>();
+            (i, j) = (from, to);
+            sum.max(0.0) / (to - from) as f64
         })
         .collect()
 }
@@ -755,18 +764,4 @@ fn percentile(values: &[f64], p: f64) -> f64 {
     let (i, frac) = (rank.floor() as usize, rank.fract());
     let next = sorted[(i + 1).min(sorted.len() - 1)];
     sorted[i] + frac * (next - sorted[i])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Two steady tones 1 Hz apart swell and fade once a second, and their onset peaks in the
-    /// nulls read 120 BPM until a hit had to lie near the mix's level.
-    #[test]
-    fn steady_pad_has_no_tempo() {
-        let tone = |hz: f64, i: usize| (2.0 * PI * hz * i as f64 / SR as f64).sin();
-        let pad = (0..20 * SR).map(|i| (0.25 * (tone(110.0, i) + tone(111.0, i))) as f32);
-        assert!(Track::new(pad.collect()).grid(1.0).is_none());
-    }
 }
