@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use image::{RgbImage, Rgba};
+use image::Rgba;
 use serde::Serialize;
 
 use super::{Input, THRESHOLD, color, numbers};
@@ -168,20 +168,9 @@ fn measure(input: &Input, args: &StatsArgs) -> Result<Stats> {
     })
 }
 
-/// The mean luma of an image, 0 to 255, as ffmpeg's `format=gray,signalstats` YAVG.
-pub(super) fn yavg(image: &RgbImage) -> f64 {
-    let mut sums = [0u64; 3];
-    for pixel in image.pixels() {
-        for (sum, &channel) in sums.iter_mut().zip(&pixel.0) {
-            *sum += u64::from(channel);
-        }
-    }
-    let (width, height) = image.dimensions();
-    mean_luma(sums, (u64::from(width) * u64::from(height)).max(1) as f64)
-}
-
-/// The mean luma of `pixels` whose red, green and blue add up to `sums`.
-fn mean_luma(sums: [u64; 3], pixels: f64) -> f64 {
+/// The mean luma, 0 to 255, of `pixels` whose red, green and blue add up to `sums`: ffmpeg's
+/// `format=gray,signalstats` YAVG.
+pub(super) fn mean_luma(sums: [u64; 3], pixels: f64) -> f64 {
     let [r, g, b] = sums.map(|sum| sum as f64);
     (0.299 * r + 0.587 * g + 0.114 * b) / pixels
 }

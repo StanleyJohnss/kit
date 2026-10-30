@@ -4,11 +4,11 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use image::imageops::{self, FilterType};
-use image::{DynamicImage, GenericImageView, Rgb, RgbImage, Rgba};
+use image::imageops::FilterType;
+use image::{ColorType, DynamicImage, GenericImageView, Rgba};
 use serde::Serialize;
 
-use super::{check_paths, check_size, color, name_results, resize, stats, write_all};
+use super::{check_paths, check_size, color, name_results, resize, scale_side, stats, write_all};
 use crate::Ctx;
 use crate::output::{FileResult, file_line, print_json, usage};
 
@@ -16,7 +16,8 @@ use crate::output::{FileResult, file_line, print_json, usage};
 pub struct LevelArgs {
     #[arg(required = true)]
     files: Vec<PathBuf>,
-    /// The mean luma to reach, 0 to 255: ffmpeg's YAVG of the image scaled to 400 px wide.
+    /// The mean luma to reach, 0 to 255: the YAVG of the visible pixels of the image scaled to
+    /// 400 px wide.
     #[arg(long, value_name = "L")]
     mean_luma: f64,
     /// The opaque colour a darker image is blended toward: #rgb, #rrggbb, white or black.
@@ -30,14 +31,23 @@ pub struct LevelArgs {
     out: Option<PathBuf>,
 }
 
-/// How an image was brought to the mean luma.
-#[derive(Clone, Copy, Serialize)]
+/// How an image is brought to the mean luma.
+#[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
     /// Blended toward `--toward`; the amount is the opacity of the image, 0 to 1.
     Lift,
     /// Darkened with a gamma, the amount, from 0.5 to 1.
     Darken,
+}
+
+/// What is done to an image, found on its copy 400 px wide before anything is written.
+struct Plan {
+    before: f64,
+    mode: Mode,
+    amount: f64,
+    /// Whether even a gamma of 0.5 leaves the image lighter than the mean luma.
+    short: bool,
 }
 
 /// What `level_image` did to an image.
@@ -47,10 +57,6 @@ struct Level {
     yavg_after: f64,
     mode: Mode,
     amount: f64,
-    /// Whether the mean luma lies beyond what the mode reaches: darker than a gamma of 0.5
-    /// makes the image, or so close to `--toward` that the image all but vanishes.
-    #[serde(skip)]
-    short: bool,
 }
 
 #[derive(Serialize)]
@@ -61,27 +67,22 @@ struct Leveled {
     level: Level,
 }
 
-/// The bisection steps, as in `normalize.sh`.
-const STEPS: usize = 7;
+/// The bisection steps for the gamma: they leave it within 0.5 / 4096.
+const STEPS: usize = 12;
 /// The width YAVG is measured at, as in `normalize.sh`.
 const MEASURE_WIDTH: u32 = 400;
 
 pub fn level(ctx: &Ctx, args: LevelArgs) -> Result<()> {
-    let target = args.mean_luma;
+    let (target, toward) = (args.mean_luma, args.toward);
     if !(0.0..=255.0).contains(&target) {
         return Err(usage("--mean-luma takes 0 to 255"));
     }
-    if args.toward[3] < u8::MAX {
+    if toward[3] < u8::MAX {
         return Err(usage("--toward takes an opaque colour"));
     }
     // A blend toward the colour brings an image no lighter than the colour's own luma.
-    let [r, g, b, _] = args.toward.0;
-    let ceiling = stats::yavg(&RgbImage::from_pixel(1, 1, Rgb([r, g, b])));
-    if target > ceiling {
-        let problem =
-            format!("lies above the luma of --toward, {ceiling:.1}, the most a lift reaches");
-        return Err(usage(format!("--mean-luma {target} {problem}")));
-    }
+    let [r, g, b, _] = toward.0.map(u64::from);
+    let ceiling = stats::mean_luma([r, g, b], 1.0);
     let (mut jobs, exact) =
         name_results(ctx, &args.files, args.out.as_deref(), "-level", None, None)?;
     for job in &mut jobs {
@@ -91,18 +92,40 @@ pub fn level(ctx: &Ctx, args: LevelArgs) -> Result<()> {
         check_size(job.to.0, job.to.1, job.format)?;
     }
     check_paths(&jobs, &[], exact)?;
+    // Every image is planned before anything is written, so one the blend cannot lift stops the
+    // run with no result. The first image is decoded once.
+    let (mut plans, mut first) = (Vec::new(), None);
+    for job in &jobs {
+        let image = job.input.load()?;
+        let small = shrink(&image);
+        let before = visible_yavg(&small);
+        if before < target && target > ceiling {
+            let (path, problem) = (job.input.path.display(), "the most a blend toward it reaches");
+            return Err(usage(format!(
+                "{path}: --mean-luma {target} lies above the luma of --toward, {ceiling:.1}, \
+                 {problem}"
+            )));
+        }
+        plans.push(plan(&small, before, target, ceiling, toward));
+        first.get_or_insert(image);
+    }
+    let mut planned = plans.iter();
     let mut levels = Vec::new();
-    let (results, failure) = write_all(&jobs, None, |job, image| {
-        let (made, level) = level_image(image, job.to, target, args.toward);
-        levels.push(level);
+    let (results, failure) = write_all(&jobs, first, |job, image| {
+        let plan = planned.next().expect("a plan for every job");
+        let (made, level) = level_image(image, job.to, plan, toward);
+        levels.push((level, plan.short, eight_bit_rgb(image)));
         Some(made)
     });
     let leveled: Vec<Leveled> = results
         .into_iter()
         .zip(levels)
-        .map(|(mut file, level)| {
-            if level.short {
+        .map(|(mut file, (level, short, kept))| {
+            if short {
                 file.warnings.push(format!("mean luma {target} is out of reach"));
+            }
+            if !kept {
+                file.warnings.push("written as 8-bit RGB".into());
             }
             Leveled { file, level }
         })
@@ -111,7 +134,7 @@ pub fn level(ctx: &Ctx, args: LevelArgs) -> Result<()> {
         print_json(&leveled)?;
     } else {
         for Leveled { mut file, level } in leveled {
-            let Level { yavg_before, yavg_after, mode, amount, .. } = level;
+            let Level { yavg_before, yavg_after, mode, amount } = level;
             let mode = match mode {
                 Mode::Lift => "lift",
                 Mode::Darken => "darken",
@@ -124,61 +147,83 @@ pub fn level(ctx: &Ctx, args: LevelArgs) -> Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
-/// `image` brought to the mean luma `target`, then scaled to `to`, and what was done. A darker
-/// image is blended toward `toward`, a lighter one darkened with a gamma below 1; seven steps of
-/// bisection find the amount, as in `normalize.sh`.
+/// The mode and amount for an image whose copy 400 px wide is `small`, with a mean luma of
+/// `before`. A lift is solved: the luma is affine in the opacity, `before` at 1 and `ceiling`, the
+/// luma of `toward`, at 0. A gamma is found by bisection on `small`.
+fn plan(small: &DynamicImage, before: f64, target: f64, ceiling: f64, toward: Rgba<u8>) -> Plan {
+    if before < target {
+        let amount = (ceiling - target) / (ceiling - before);
+        return Plan { before, mode: Mode::Lift, amount, short: false };
+    }
+    let (mut low, mut high) = (0.5, 1.0);
+    for _ in 0..STEPS {
+        let gamma = (low + high) / 2.0;
+        // A smaller gamma is darker.
+        if visible_yavg(&apply(small.clone(), Mode::Darken, gamma, toward)) > target {
+            high = gamma;
+        } else {
+            low = gamma;
+        }
+    }
+    Plan { before, mode: Mode::Darken, amount: (low + high) / 2.0, short: low == 0.5 }
+}
+
+/// `image` changed as `plan` says, then scaled to `to`, and what was done.
 fn level_image(
     image: &DynamicImage,
     to: (u32, u32),
-    target: f64,
+    plan: &Plan,
     toward: Rgba<u8>,
 ) -> (DynamicImage, Level) {
-    let base = match image.color().has_alpha() {
-        true => DynamicImage::ImageRgba8(image.to_rgba8()),
-        false => DynamicImage::ImageRgb8(image.to_rgb8()),
-    };
-    let before = measure(&base);
-    let (mode, start, mut high) =
-        if before < target { (Mode::Lift, 0.0, 1.0) } else { (Mode::Darken, 0.5, 1.0) };
-    let mut low = start;
-    let (mut amount, mut made) = (high, base.clone());
-    for _ in 0..STEPS {
-        amount = (low + high) / 2.0;
-        made = apply(&base, mode, amount, toward);
-        // A larger opacity of the image is darker; so is a smaller gamma.
-        let lighter = measure(&made) > target;
-        match (mode, lighter) {
-            (Mode::Lift, true) | (Mode::Darken, false) => low = amount,
-            _ => high = amount,
-        }
-    }
+    let mut made = apply(eight_bit(image), plan.mode, plan.amount, toward);
     if made.dimensions() != to {
         made = resize(&made, to.0, to.1, FilterType::Lanczos3);
     }
-    let after = measure(&made);
-    // Every step fell short of the target, and the result misses it by more than a step.
-    let short = low == start && (after - target).abs() > 1.0;
-    (made, Level { yavg_before: before, yavg_after: after, mode, amount, short })
+    let yavg_after = visible_yavg(&shrink(&made));
+    let level =
+        Level { yavg_before: plan.before, yavg_after, mode: plan.mode, amount: plan.amount };
+    (made, level)
 }
 
-/// The YAVG of `image` scaled to 400 px wide, as `normalize.sh` measures it.
-fn measure(image: &DynamicImage) -> f64 {
+/// Whether `image` is 8-bit RGB or RGBA, which `level` writes as it is; others become that.
+fn eight_bit_rgb(image: &DynamicImage) -> bool {
+    matches!(image.color(), ColorType::Rgb8 | ColorType::Rgba8)
+}
+
+/// `image` as 8-bit RGBA when it has transparency, else as 8-bit RGB.
+fn eight_bit(image: &DynamicImage) -> DynamicImage {
+    match image.color().has_alpha() {
+        true => DynamicImage::ImageRgba8(image.to_rgba8()),
+        false => DynamicImage::ImageRgb8(image.to_rgb8()),
+    }
+}
+
+/// `image` scaled to 400 px wide, as `normalize.sh` measures it, in 8 bits.
+fn shrink(image: &DynamicImage) -> DynamicImage {
     let (width, height) = image.dimensions();
-    let to_height = (f64::from(height) * f64::from(MEASURE_WIDTH) / f64::from(width)).round();
-    let small = imageops::resize(
-        &image.to_rgb8(),
-        MEASURE_WIDTH,
-        (to_height as u32).max(1),
-        FilterType::CatmullRom,
-    );
-    stats::yavg(&small)
+    let scale = f64::from(MEASURE_WIDTH) / f64::from(width);
+    let height = scale_side(f64::from(height), scale);
+    eight_bit(&resize(image, MEASURE_WIDTH, height, FilterType::CatmullRom))
 }
 
-/// `base` (8 bits, RGB or RGBA) lifted or darkened by `amount`. A lift is ffmpeg's `blend` of
-/// the image at opacity `amount` over `toward`. A darkening is ffmpeg's `eq=gamma=amount`: the
-/// gamma bends the limited-range luma of BT.601 and keeps the chroma, so the hue stays.
-fn apply(base: &DynamicImage, mode: Mode, amount: f64, toward: Rgba<u8>) -> DynamicImage {
-    let mut made = base.clone();
+/// The mean luma of what shows of `image`: each pixel weighed by its alpha, so the hidden
+/// colour of transparent pixels counts for nothing. An opaque image gets ffmpeg's YAVG.
+fn visible_yavg(image: &DynamicImage) -> f64 {
+    let (mut sums, mut weight) = ([0u64; 3], 0u64);
+    for (_, _, Rgba([r, g, b, alpha])) in image.pixels() {
+        let alpha = u64::from(alpha);
+        for (sum, channel) in sums.iter_mut().zip([r, g, b]) {
+            *sum += u64::from(channel) * alpha;
+        }
+        weight += alpha;
+    }
+    stats::mean_luma(sums, weight.max(1) as f64)
+}
+
+/// `made` (8 bits, RGB or RGBA) lifted or darkened by `amount`, its alpha kept. A lift is
+/// ffmpeg's `blend` of the image at opacity `amount` over `toward`. A darkening is ffmpeg's
+/// `eq=gamma=amount`: the gamma bends the limited-range luma of BT.601 and keeps the chroma.
+fn apply(mut made: DynamicImage, mode: Mode, amount: f64, toward: Rgba<u8>) -> DynamicImage {
     let (bytes, channels): (&mut [u8], usize) = match &mut made {
         DynamicImage::ImageRgba8(image) => (image, 4),
         DynamicImage::ImageRgb8(image) => (image, 3),
