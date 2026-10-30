@@ -10,13 +10,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, EventLoadingFailed, EventRequestWillBeSent, ResourceType, SetCookiesParams,
+    EventLoadingFailed, EventRequestWillBeSent, ResourceType,
 };
-use chromiumoxide::cdp::browser_protocol::page::{
-    EventLifecycleEvent, FrameId, FrameTree, GetFrameTreeParams,
-};
+use chromiumoxide::cdp::browser_protocol::page::{EventLifecycleEvent, FrameId};
 use chromiumoxide::cdp::js_protocol::runtime::{
-    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
+    ConsoleApiCalledType, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
 };
 use chromiumoxide::error::CdpError;
 use futures::StreamExt;
@@ -24,10 +22,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
-use crate::browser::{self, Tab, View};
+use crate::browser::{self, View};
 use crate::output::usage;
 use crate::project::{Project, absolute};
 
+pub mod cdp;
 pub mod clock;
 pub mod glob;
 
@@ -397,7 +396,14 @@ pub struct Page {
 }
 
 enum Driver {
-    Chromium(Tab),
+    Chromium(cdp::Tab),
+}
+
+/// The document a page's main frame shows: its URL with the #fragment, and the loader that
+/// loaded it.
+pub struct Shown {
+    pub url: String,
+    pub document: String,
 }
 
 impl Page {
@@ -419,6 +425,37 @@ impl Page {
     pub async fn close(self, browser: Browser<'_>) {
         match (self.driver, browser) {
             (Driver::Chromium(tab), Browser::Chromium(browser)) => tab.close(browser).await,
+        }
+    }
+
+    /// Evaluates an expression in the current document and returns its value, or an error with
+    /// whether the script may have run (`evaluate_reached`).
+    pub async fn evaluate(&self, expression: String) -> Result<serde_json::Value, (Stop, bool)> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.evaluate(expression).await,
+        }
+    }
+
+    /// Sets `cookies` for the whole site of each one's URL, before the page loads.
+    pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.set_cookies(cookies).await,
+        }
+    }
+
+    /// Opens `url`, and gives up waiting for its load at `deadline` without an error: the
+    /// network-idle wait after it decides.
+    pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.goto(url, deadline).await,
+        }
+    }
+
+    /// The main frame's document, or None when the page stopped answering: by `deadline`, or
+    /// within 10 s once the deadline has passed.
+    pub async fn shown(&self, deadline: Instant) -> Option<Result<Shown, Stop>> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.shown(deadline).await,
         }
     }
 }
@@ -579,17 +616,17 @@ pub async fn open<T>(
         }
     }));
     let errors = collect_errors(cdp, &mut listeners).await?;
-    set_cookies(cdp, load).await?;
+    let cookies = cookies_for(&load.setup, &load.url).map_err(Stop::Failed)?;
+    page.set_cookies(&cookies).await.map_err(Stop::Failed)?;
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
     let asked = Instant::now();
-    let Some(shown) = frame_tree(cdp, deadline).await else {
+    let Some(shown) = page.shown(deadline).await else {
         let (url, seconds) = (load.bare_url(), asked.elapsed().as_secs());
         return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
     };
-    let shown = shown?.frame;
-    let shown_url = format!("{}{}", shown.url, shown.url_fragment.as_deref().unwrap_or_default());
-    let same_document = same_document(&shown_url, &load.url);
+    let shown = shown?;
+    let same_document = same_document(&shown.url, &load.url);
     if same_document {
         // chromiumoxide's goto, and any Page.navigate sent through it, waits for a load that a
         // fragment never brings, so the page moves itself, and the hashchange handlers run.
@@ -604,14 +641,10 @@ pub async fn open<T>(
         );
         let _: bool = evaluate(page, script).await?;
     } else {
-        // goto waits for the load event, and chromiumoxide stops waiting for any navigation
-        // after 30 s while Chromium goes on loading. Either way the network-idle wait below
-        // decides: it fails when no document arrived and goes on with a busy page and a warning.
-        let left = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(left, cdp.goto(load.url.as_str())).await {
-            Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
-            Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.bare_url()))?,
-        };
+        // The network-idle wait below decides whether the page came: it fails when no document
+        // arrived and goes on with a busy page and a warning.
+        let opened = page.goto(&load.url, deadline).await;
+        opened.map_err(|error| anyhow!("opening {}: {error}", load.bare_url()))?;
     }
     let watch = Watch {
         load: load.clone(),
@@ -621,7 +654,7 @@ pub async fn open<T>(
         warnings: Mutex::new(Vec::new()),
     };
     let document = if same_document {
-        Some(shown.loader_id.inner().clone())
+        Some(shown.document)
     } else {
         watch.idle(None, deadline, &load.bare_url()).await?
     };
@@ -632,13 +665,13 @@ pub async fn open<T>(
     };
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
-    let reloaded = match frame_tree(cdp, deadline).await {
-        Some(Ok(tree)) => {
+    let reloaded = match page.shown(deadline).await {
+        Some(Ok(shown)) => {
             let document = watch.document.lock().unwrap().0.clone();
-            document.as_ref() != Some(tree.frame.loader_id.inner())
+            document != Some(shown.document)
         }
         // A step that failed says more than this.
-        Some(Err(error)) => return Err(value.err().unwrap_or_else(|| error.into())),
+        Some(Err(stop)) => return Err(value.err().unwrap_or(stop)),
         // A renderer that hangs after the work keeps what the work measured, unless the
         // events already showed another document.
         None => {
@@ -664,22 +697,6 @@ pub async fn open<T>(
     tokio::task::yield_now().await;
     let errors = errors.lock().unwrap().clone();
     Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
-}
-
-/// The page's frame tree, or None when the page does not answer by `deadline`, or in 10 s when
-/// the work ran past it, as crops, steps and film frames may: a busy renderer answers in that
-/// time. A hung one would otherwise hold the request for chromiumoxide's request timeout,
-/// `--timeout` but at least 30 s, plus 5 s (`browser::attach`).
-async fn frame_tree(
-    page: &chromiumoxide::Page,
-    deadline: Instant,
-) -> Option<Result<FrameTree, CdpError>> {
-    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(10));
-    match tokio::time::timeout(left, page.execute(GetFrameTreeParams::default())).await {
-        Ok(Ok(reply)) => Some(Ok(reply.result.frame_tree)),
-        Ok(Err(CdpError::Timeout)) | Err(_) => None,
-        Ok(Err(error)) => Some(Err(error)),
-    }
 }
 
 /// The main frame's documents while a visit's work runs, so that a step that navigates can wait
@@ -783,6 +800,8 @@ impl Watch {
 
 /// A cookie of the setup as the page at one URL gets it.
 pub struct Cookie {
+    /// The page's URL, whose site the cookie is set for.
+    pub url: String,
     pub name: String,
     pub value: String,
     /// Set on the origins a browser trusts, https and loopback.
@@ -794,6 +813,7 @@ pub struct Cookie {
 /// The setup's cookies for the page at `url`, none unless it is http or https. A name with a
 /// Secure prefix on another origin exits 2, since Chromium refuses it there.
 pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
+    let page = url;
     let Ok(url) = url::Url::parse(url) else { return Ok(Vec::new()) };
     if !matches!(url.scheme(), "http" | "https") {
         return Ok(Vec::new());
@@ -813,7 +833,8 @@ pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
             return Err(usage(error));
         }
         let http_only = prefixed(name, &HTTP_ONLY_PREFIXES);
-        Ok(Cookie { name: name.clone(), value: value.clone(), secure, http_only })
+        let (url, name, value) = (page.to_owned(), name.clone(), value.clone());
+        Ok(Cookie { url, name, value, secure, http_only })
     };
     setup.cookies.iter().map(cookie).collect()
 }
@@ -829,25 +850,6 @@ pub fn check_cookies<'a>(setup: &Setup, urls: impl IntoIterator<Item = &'a str>)
             cookies_for(setup, url)?;
         }
     }
-    Ok(())
-}
-
-/// Sets the cookies of the setup for the origin of an http or https `load.url`, for the whole
-/// site, before the page loads.
-async fn set_cookies(page: &chromiumoxide::Page, load: &Load) -> Result<(), Stop> {
-    let cookies = cookies_for(&load.setup, &load.url).map_err(Stop::Failed)?;
-    if cookies.is_empty() {
-        return Ok(());
-    }
-    let cookies = cookies.iter().map(|Cookie { name, value, secure, http_only }| {
-        let cookie = CookieParam::builder().name(name).value(value).url(&load.url).path("/");
-        let cookie = cookie.secure(*secure).http_only(*http_only);
-        cookie.build().map_err(|error| Stop::Failed(anyhow!("[page] cookies: {name}: {error}")))
-    });
-    let cookies = cookies.collect::<Result<Vec<_>, Stop>>()?;
-    page.execute(SetCookiesParams::new(cookies))
-        .await
-        .map_err(|error| Stop::Failed(anyhow!("[page] cookies: {error}")))?;
     Ok(())
 }
 
@@ -1069,34 +1071,7 @@ pub async fn evaluate_reached<T: DeserializeOwned>(
     page: &Page,
     expression: String,
 ) -> Result<T, (Stop, bool)> {
-    let params = EvaluateParams::builder()
-        .expression(expression)
-        .await_promise(true)
-        .return_by_value(true)
-        .build()
-        .map_err(|error| (Stop::Failed(anyhow!(error)), false))?;
-    let cdp = page.cdp().map_err(|stop| (stop, false))?;
-    let reply = match cdp.execute(params).await {
-        Ok(reply) => reply.result,
-        Err(error) => {
-            let unsent = match &error {
-                CdpError::ChannelSendError(_) => true,
-                CdpError::Chrome(error) => {
-                    ["Cannot find context", "Cannot find default execution context"]
-                        .iter()
-                        .any(|sign| error.message.contains(sign))
-                }
-                _ => false,
-            };
-            return Err((error.into(), !unsent));
-        }
-    };
-    // The page's own exception, whatever its text; a reload shows in the document instead.
-    if let Some(exception) = reply.exception_details {
-        let text = exception_text(&exception.exception, &exception.text);
-        return Err((Stop::Failed(anyhow!("script failed: {text}")), true));
-    }
-    let value = reply.result.value.unwrap_or(serde_json::Value::Null);
+    let value = page.evaluate(expression).await?;
     serde_json::from_value(value)
         .map_err(|error| (Stop::Failed(anyhow!("unexpected script result: {error}")), true))
 }
