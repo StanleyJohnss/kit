@@ -29,7 +29,7 @@ use crate::Ctx;
 use crate::browser::{self, Browser, View};
 use crate::img::{self, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, short, size, usage};
-use crate::page::{self, Load, Page, Setup, Stop, evaluate};
+use crate::page::{self, Clip, Load, Page, Setup, Stop, evaluate};
 use crate::project::{self, default_out};
 use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
@@ -355,7 +355,7 @@ impl Scene {
     /// for the whole run.
     fn open<T>(
         &self,
-        work: impl AsyncFn(&Page, &Scene, Viewport) -> Result<T, Stop>,
+        work: impl AsyncFn(&Page, &Scene, Clip) -> Result<T, Stop>,
     ) -> Result<Visit<T>> {
         self.open_tabs(1, async |_, _, page, scene, stage| work(page, scene, stage).await)
     }
@@ -365,7 +365,7 @@ impl Scene {
     fn open_tabs<T>(
         &self,
         jobs: usize,
-        work: impl AsyncFn(&Browser, usize, &Page, &Scene, Viewport) -> Result<T, Stop>,
+        work: impl AsyncFn(&Browser, usize, &Page, &Scene, Clip) -> Result<T, Stop>,
     ) -> Result<Visit<T>> {
         let chromium = tools::chromium().map_err(missing)?;
         let (jobs, _slots) = slot::browsers(jobs, self.timeout)?;
@@ -386,7 +386,7 @@ impl Scene {
     async fn visit<T>(
         &self,
         browser: &Browser,
-        work: impl AsyncFn(&Page, &Scene, Viewport) -> Result<T, Stop>,
+        work: impl AsyncFn(&Page, &Scene, Clip) -> Result<T, Stop>,
     ) -> Result<page::Visit<T>> {
         let film = serde_json::to_string(&self.film)?;
         let load = Load {
@@ -566,7 +566,7 @@ fn set(film: &mut Map<String, Value>, key: &str, value: Value) -> Result<()> {
 async fn frame(
     page: &Page,
     scene: &Scene,
-    stage: &Viewport,
+    stage: &Clip,
     t: f64,
     format: CaptureScreenshotFormat,
 ) -> Result<Vec<u8>, Stop> {
@@ -587,7 +587,7 @@ async fn frame(
     let params = CaptureScreenshotParams {
         format: Some(format),
         quality,
-        clip: Some(stage.clone()),
+        clip: Some(Viewport::from(*stage)),
         ..Default::default()
     };
     let data = page.cdp()?.execute(params).await?.result.data;
@@ -707,7 +707,7 @@ impl Tabs<'_> {
     async fn draw(
         &self,
         page: &Page,
-        stage: &Viewport,
+        stage: &Clip,
         encoder: &mut Encoder,
     ) -> Result<Vec<String>, Stop> {
         let (total, fps, started) = (self.total, f64::from(self.fps), Instant::now());
@@ -728,7 +728,7 @@ impl Tabs<'_> {
                 notified.await;
             }
         };
-        let draw = async |page: &Page, stage: &Viewport, sender: &Sender| -> Result<(), Stop> {
+        let draw = async |page: &Page, stage: &Clip, sender: &Sender| -> Result<(), Stop> {
             loop {
                 let index = match dropped.borrow_mut().pop() {
                     Some(index) => index,
@@ -756,7 +756,7 @@ impl Tabs<'_> {
                 }
             }
         };
-        let tab = async |page: &Page, stage: &Viewport, sender: &Sender| -> Result<(), Stop> {
+        let tab = async |page: &Page, stage: &Clip, sender: &Sender| -> Result<(), Stop> {
             let (draw, halted) = (pin!(draw(page, stage, sender)), pin!(halted()));
             match futures::future::select(draw, halted).await {
                 Either::Left((result, _)) => result,

@@ -422,17 +422,17 @@ Flags, with what agents used in ~480 scratch scripts:
   Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
   once, at that moment, and none runs after. An exception one of them throws is a
   `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
-  for network idle (a page with an event stream, a long poll or a dev server's reload socket
-  never gets there, and has a warning), then for fonts and `--settle`, before it hides,
-  unsticks or scrolls anything. A frame drawn from the `requestAnimationFrame` timestamp or
-  `performance.now()`, which read 10000, is then the same in every run, and with `--clock` so
-  is one drawn from `Date`. A frame that counts its callbacks still depends on how long the
-  page took to load. A page or same-origin frame whose load and waits took longer than 10 s
-  stops where it is, with the warning `--freeze-scripts: the page ran past 10s of script
-  time…` (or `the frame URL`). A page that the timers navigate is followed and captured with
-  its scripts running, with the warning `--freeze-scripts: the page navigated when its clock
-  moved on to 10s…`. The document and its same-origin frames stop; workers and frames of
-  other origins run on. It does not go with `--steps`.
+  for network idle (a page with a long poll never gets there, and has a warning), then for
+  fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
+  `requestAnimationFrame` timestamp or `performance.now()`, which read 10000, is then the same
+  in every run, and with `--clock` so is one drawn from `Date`. A frame that counts its
+  callbacks still depends on how long the page took to load. A page or same-origin frame
+  whose load and waits took longer than 10 s stops where it is, with the warning
+  `--freeze-scripts: the page ran past 10s of script time…` (or `the frame URL`). A page that
+  the timers navigate is followed and captured with its scripts running, with the warning
+  `--freeze-scripts: the page navigated when its clock moved on to 10s…`. The document and
+  its same-origin frames stop; workers and frames of other origins run on. It does not go
+  with `--steps`.
 - `--wait-for CSS` waits until a match, in the document or an open shadow root as the selectors
   of steps find it, is visible: a box that is not empty and no `visibility: hidden`, or for an
   element with `display: contents`, a visible child element or text.
@@ -508,7 +508,11 @@ Each capture:
 1. opens the target in a fresh browser context with the `[page]` setup in place before the
    page's scripts run: the clock, consent and `storage` in `localStorage`, `init`, `cookies`,
    reduced motion, the time zone, the locale, after the pages and requests of `setup`;
-2. waits for network idle: no requests for 500 ms in the document now shown;
+2. waits for network idle, which kit counts by Playwright's rule: the document now shown has
+   fired its load event, or failed to load, and no request of the page's frames or their
+   CORS preflights has been in flight for 500 ms since it came. Favicons, event streams,
+   WebSockets and the requests of workers do not count, and the requests of the documents
+   it replaced end when it comes;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
    page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
    again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
@@ -1917,6 +1921,7 @@ branch_prefix = "agent/"        # default: none
 sparse = ["/src/", "/*.toml"]   # git sparse-checkout set --no-cone; default: everything
 bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 worktrees = "~/.codex/worktrees/{name}/app"   # default: ".claude/worktrees"
+base = "trunk"                  # without an origin; default: main, else master
 ```
 
 `worktrees` is relative to the main checkout, absolute or under `~/`; `{name}` in it stands for
@@ -1944,6 +1949,28 @@ other failures do, and `kit shot --compare` exits 2 (`... or compare another REF
 its temporary worktree. start and candidate print the sub-project's folder in the new
 worktree, where its task commands run, on a line `project: FOLDER`, and as `project` in
 `--json`.
+
+In a repository without an origin (`git remote get-url origin` fails) the task commands work
+locally, at the top and in a sub-project alike. The base is the local branch `[task] base`
+names, else `main`, else `master`, whatever the main checkout has checked out. A `[task] base`
+that does not exist exits 2; when none of them exists, the commands that need the base (start
+without `--from`, sync, `sync --check` and candidate without `--onto`, land) exit 2 asking for
+`[task] base`. start branches from it without a fetch, takes `[task]` from the checkout, and
+records the commit it started from in git's config as `branch.BRANCH.kitStart` (with an origin
+too; a failure to record it removes the new worktree and branch). sync merges the base (git's
+message `Merge branch 'main' into feat/x`) and moves `kitStart` along when the branch had no
+commits of its own; `sync --check` and candidate default `--onto` to it. land needs no Gitea
+and no PR: the task merged when its branch's tip, or without a branch its worktree's HEAD, is
+in the base and differs from `kitStart` (a branch kit did not start has none). A task with no
+commits of its own exits 1 with `t1 has no commits of its own; use --drop to remove it`, an
+unmerged one deletes nothing and exits 1. land prints `skipped origin/BRANCH: no origin`,
+removes the worktree when its HEAD is in the base and deletes the local branch, by the rules
+below; with neither a branch nor a worktree it still removes `runtime/NAME/` and the
+candidate and prints what it skipped, and without `runtime/NAME/` either it exits 1 with
+`BRANCH has no branch or worktree to land`. `--drop` skips the PR and the remote branch with
+`no origin`, and keeps a detached worktree only when its HEAD is outside the local branch;
+when no base exists it drops only a branch kit started. An `origin/X` for `--from` or `--onto`
+exits 2. `kit pr` and `kit issue` still exit 2 without an origin.
 
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
