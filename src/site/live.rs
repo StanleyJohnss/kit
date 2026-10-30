@@ -19,7 +19,10 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use url::Url;
 
-use super::{Report, SITEMAPS, locs, moved};
+use super::{
+    MAX_SITEMAPS, Report, SITEMAPS, bare, body, capped, locs, moved, read, sitemap_text,
+    sitemaps_cut,
+};
 use crate::process;
 
 /// Redirects from http:// or the www twin to the site; a longer chain is a problem.
@@ -32,6 +35,15 @@ const EXPIRING_DAYS: u64 = 14;
 /// Pages fetched at once.
 const PARALLEL: usize = 8;
 
+/// The sitemap pages checked by default.
+pub const MAX_PAGES: usize = 1000;
+
+/// The part of robots.txt read: Google leaves out what follows the first 500 KiB.
+const ROBOTS_BYTES: u64 = 500 << 10;
+
+/// The most a page may hold, Googlebot's limit on HTML.
+const PAGE_BYTES: u64 = 15 << 20;
+
 /// Each redirect's status and the URL that gave it.
 type Hops = Vec<(u16, Url)>;
 
@@ -43,14 +55,26 @@ struct Live {
     client: Client,
     site: Url,
     timeout: Duration,
+    /// The most sitemap pages to check.
+    most: usize,
 }
 
-/// The reports, in order: http:// and the www twin, robots.txt, the sitemaps, the pages. A
-/// certificate that expires soon is a warning on the first report of an https:// URL on its
-/// host.
+/// The pages of the sitemaps read, each once, moved onto the site; `early` when an index's
+/// sitemaps were read only until `most` were in.
+#[derive(Default)]
+struct Gathered {
+    urls: Vec<Url>,
+    seen: HashSet<Url>,
+    early: bool,
+}
+
+/// The reports, in order: http:// and the www twin, robots.txt, the sitemaps, the pages, the
+/// first `most` of a sitemap's. A certificate that expires soon is a warning on the first
+/// report of an https:// URL on its host.
 pub fn check(
     site: &Url,
     listed: &[Url],
+    most: usize,
     indexable: bool,
     timeout: Duration,
     locale: Option<&crate::page::Locale>,
@@ -69,7 +93,7 @@ pub fn check(
         .with_custom_certificate_verifier(certificates.clone())
         .with_no_client_auth();
     let client = builder.tls_backend_preconfigured(tls).build()?;
-    let live = Live { client, site: site.clone(), timeout };
+    let live = Live { client, site: site.clone(), timeout, most };
     let mut reports = reports(&live, site, listed, indexable)?;
     if process::interrupted() != 0 {
         anyhow::bail!("interrupted");
@@ -104,19 +128,17 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
     if !reached {
         return Ok(reports);
     }
-    let (mut pages, mut reported) = (Vec::new(), false);
+    let (mut gathered, mut reported) = (Gathered::default(), false);
     let candidates = match named.is_empty() {
         true => SITEMAPS.iter().map(|path| site.join(path)).collect::<Result<_, _>>()?,
         false => named.clone(),
     };
     for url in candidates {
         let mut report = Report::new(url.as_str());
-        let listed = live.sitemap(&url, &mut report, true);
+        let found = live.sitemap(&url, &mut report, true, &mut gathered);
         // Without a Sitemap line kit looks at the usual paths and reports the one it finds, or
         // one that did not load at all.
-        let found = listed.is_some();
         if !named.is_empty() || found || report.status.is_none() {
-            pages.extend(listed.unwrap_or_default());
             reports.push(report);
             reported = true;
             if named.is_empty() && found {
@@ -129,17 +151,27 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
         report.problems.push(format!("no sitemap, here or at {}", SITEMAPS[1]));
         reports.push(report);
     }
-    let mut urls = match listed.is_empty() {
-        // A loc that is not a URL is reported with the sitemap as off the site.
-        true => pages.iter().filter_map(|loc| moved(site, loc).ok()).collect(),
-        false => listed.to_vec(),
+    let (mut urls, cut) = match listed.is_empty() {
+        true => {
+            let early = gathered.early;
+            let mut urls = gathered.urls;
+            let cut = capped(&mut urls, live.most, early, &bare(site));
+            (urls, cut)
+        }
+        false => (listed.to_vec(), None),
     };
     if urls.is_empty() {
         urls.push(site.clone());
     }
-    let mut seen = HashSet::new();
-    urls.retain(|url| seen.insert(url.clone()));
+    if let Some(cut) = &cut {
+        eprintln!("kit: {cut}");
+    }
+    // The warning goes on the first page's report, as in the browser check.
+    let first = reports.len();
     reports.extend(live.pages(&urls, indexable));
+    if let Some((cut, report)) = cut.zip(reports.get_mut(first)) {
+        report.warnings.push(cut);
+    }
     Ok(reports)
 }
 
@@ -281,7 +313,21 @@ impl Live {
             }
             return (report, vec![]);
         }
-        let text = response.text().unwrap_or_default();
+        let (text, over) = match read(response, ROBOTS_BYTES) {
+            Ok(read) => read,
+            Err(error) => {
+                report.problems.push(format!("reading the body: {error}"));
+                return (report, vec![]);
+            }
+        };
+        let mut text = String::from_utf8_lossy(&text).into_owned();
+        if over {
+            // The line the limit cuts is left out as well.
+            text.truncate(text.rfind(['\n', '\r']).map_or(0, |at| at + 1));
+            report
+                .warnings
+                .push("over 500 KiB: what follows is left out, as Google leaves it out".to_owned());
+        }
         let (mut agents, mut rules, mut blocked, mut sitemaps) = (vec![], false, false, vec![]);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or_default();
@@ -317,28 +363,41 @@ impl Live {
         (report, sitemaps)
     }
 
-    /// The page URLs of a sitemap and of the sitemaps an index lists, or None when there is no
-    /// sitemap at `url`. Its problems go to `report`.
-    fn sitemap(&self, url: &Url, report: &mut Report, index: bool) -> Option<Vec<String>> {
+    /// Gathers the pages of a sitemap, or of the sitemaps an index lists until `most` are in,
+    /// and returns whether there is a sitemap at `url`. Its problems go to `report`.
+    fn sitemap(
+        &self,
+        url: &Url,
+        report: &mut Report,
+        index: bool,
+        gathered: &mut Gathered,
+    ) -> bool {
         let response = match self.follow(url) {
             Ok((_, response, _)) => response,
             Err(problem) => {
                 report.problems.push(problem);
-                return None;
+                return false;
             }
         };
         let status = response.status().as_u16();
         report.status.get_or_insert(status);
-        let xml = response.text().unwrap_or_default();
         // A nested sitemap's problems name it.
         let at = if index { String::new() } else { format!("{url}: ") };
         if status != 200 {
             report.problems.push(format!("{at}status {status}"));
-            return None;
+            return false;
         }
-        if !xml.contains("<urlset") && !xml.contains("<sitemapindex") {
+        let xml = match sitemap_text(response) {
+            Ok(xml) => xml,
+            Err(error) => {
+                report.problems.push(format!("{at}{error:#}"));
+                return false;
+            }
+        };
+        // An index lists sitemaps, not other indexes.
+        if !xml.contains("<urlset") && !(index && xml.contains("<sitemapindex")) {
             report.problems.push(format!("{at}not a sitemap"));
-            return None;
+            return false;
         }
         let locs = locs(&xml);
         let off: Vec<&String> = locs.iter().filter(|loc| !self.on_site(loc)).collect();
@@ -351,16 +410,33 @@ impl Live {
             report.problems.push(format!("{at}lists no pages"));
         }
         if !(index && xml.contains("<sitemapindex")) {
-            return Some(locs);
+            // A loc that is not a URL is reported above as off the site.
+            for url in locs.iter().filter_map(|loc| moved(&self.site, loc).ok()) {
+                if gathered.seen.insert(url.clone()) {
+                    gathered.urls.push(url);
+                }
+            }
+            return true;
         }
-        let mut pages = Vec::new();
-        for loc in &locs {
-            let nested = Url::parse(loc).ok().filter(|_| self.on_site(loc));
-            pages.extend(
-                nested.and_then(|nested| self.sitemap(&nested, report, false)).unwrap_or_default(),
-            );
+        if let Some(cut) = sitemaps_cut(&bare(url), locs.len()) {
+            eprintln!("kit: {cut}");
+            report.warnings.push(cut);
         }
-        Some(pages)
+        let read = locs.len().min(MAX_SITEMAPS);
+        for (at, loc) in locs.iter().take(read).enumerate() {
+            if gathered.seen.len() >= self.most {
+                gathered.early = true;
+                let left = read - at;
+                report.warnings.push(format!(
+                    "{left} sitemaps were not read after --max-pages pages, so they are unchecked"
+                ));
+                break;
+            }
+            if let Some(nested) = Url::parse(loc).ok().filter(|_| self.on_site(loc)) {
+                self.sitemap(&nested, report, false, gathered);
+            }
+        }
+        true
     }
 
     fn on_site(&self, loc: &str) -> bool {
@@ -392,7 +468,13 @@ impl Live {
         let header = response.headers().get_all("x-robots-tag").iter();
         let header: Vec<&str> = header.filter_map(|value| value.to_str().ok()).collect();
         let header = (!header.is_empty()).then(|| header.join(", "));
-        let html = response.text().unwrap_or_default();
+        let html = match body(response, PAGE_BYTES) {
+            Ok(html) => String::from_utf8_lossy(&html).into_owned(),
+            Err(error) => {
+                report.problems.push(format!("{error:#}"));
+                return report;
+            }
+        };
         let robots = [("X-Robots-Tag", header), ("meta robots", meta(&html, "name", "robots"))];
         let noindex = robots.iter().find_map(|(source, value)| {
             let value = value.as_deref()?;
