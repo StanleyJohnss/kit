@@ -189,7 +189,7 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
 /// The program's file: a name without a `/` is looked up on PATH, as the start of the program
 /// would; a path, and a relative directory on PATH, are taken from `cwd`, where the program
 /// starts.
-fn found(program: &OsStr, cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn found(program: &OsStr, cwd: &Path) -> Option<PathBuf> {
     if program.as_encoded_bytes().contains(&b'/') {
         let file = cwd.join(program);
         return file.is_file().then_some(file);

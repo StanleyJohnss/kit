@@ -1,7 +1,8 @@
 //! `kit wait`: waits until a URL answers, a port accepts connections, a file appears, falls
-//! quiet or changes, a process exits or a git ref moves, so agents need no `sleep` or `until`
-//! loop. Each check repeats every 200 ms until `--timeout`. A wait for markers in a file reads
-//! only what the file gained since the last check.
+//! quiet, fills or changes, a process exits, no process matches, a git ref moves or a program
+//! succeeds, so agents need no `sleep` or `until` loop. Each check repeats every 200 ms until
+//! `--timeout`. A wait for markers in a file reads only what the file gained since the last
+//! check.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -10,20 +11,24 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::ArgGroup;
 use memchr::memmem;
 use regex::bytes::Regex;
 use serde::Serialize;
 
+use crate::capture::signalled;
 use crate::output::{deadline, missing, print_json, short, size, usage};
-use crate::{Ctx, dev, process, tools};
+use crate::process::{End, Stop};
+use crate::project::{default_out, new_log, stamp, words};
+use crate::{Ctx, dev, process, run, tools};
 
 pub const POLL: Duration = Duration::from_millis(200);
 
@@ -59,9 +64,17 @@ const GRACE: Duration = Duration::from_millis(200);
 /// The most names of changed entries the line of `--changed` lists.
 const NAMES: usize = 5;
 
+/// How often `--until` starts its program, at most.
+const EVERY: Duration = Duration::from_secs(1);
+
+/// The pidfiles of `--until` runs: `wait-<kit pid>-<program pid>`.
+const PREFIX: &str = "wait-";
+
 #[derive(clap::Args)]
 #[command(group(
-    ArgGroup::new("target").required(true).args(["url", "port", "file", "pid", "changed", "git_ref"])
+    ArgGroup::new("target")
+        .required(true)
+        .args(["url", "port", "file", "pid", "changed", "git_ref", "gone", "until"])
 ))]
 pub struct Args {
     /// Wait until a URL answers with --status, following redirects unless it is a 3xx.
@@ -87,6 +100,12 @@ pub struct Args {
     /// comes first.
     #[arg(long, value_name = "S", value_parser = clap::value_parser!(u64).range(1..))]
     quiet: Option<u64>,
+    /// With --file: the file must hold a byte, a directory an entry.
+    #[arg(long)]
+    nonempty: bool,
+    /// With --file: print the file's last N lines after the result.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=200))]
+    tail: Option<u64>,
     /// Wait until a process exits.
     #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
     pid: Option<i32>,
@@ -96,6 +115,16 @@ pub struct Args {
     /// Wait until a git ref points at another commit than at the start; origin/NAME asks origin.
     #[arg(long = "ref", value_name = "REF")]
     git_ref: Option<String>,
+    /// Wait until no process of this user has a command line matching REGEX, as `pgrep -f`
+    /// matches; kit and its parents never count.
+    #[arg(long, value_name = "REGEX")]
+    gone: Option<String>,
+    /// Run the PROGRAM given after `--` every second, without a shell, until it exits with 0.
+    #[arg(long, requires = "command")]
+    until: bool,
+    /// The program --until runs, and its arguments.
+    #[arg(last = true, requires = "until", value_name = "PROGRAM")]
+    command: Vec<OsString>,
     /// Seconds to wait before giving up.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -114,8 +143,11 @@ pub enum Target {
         markers: Vec<Marker>,
         scan: Mutex<Scan>,
         quiet: Option<Quiet>,
+        nonempty: bool,
     },
     Pid(i32),
+    Gone(Regex),
+    Until(Until),
     Changed {
         path: PathBuf,
         before: State,
@@ -153,6 +185,25 @@ pub struct GitRef {
     /// GIT_SSH_COMMAND for `ls-remote`, unless the user set one.
     ssh: Option<&'static str>,
     seen: Mutex<RefSeen>,
+}
+
+/// `--until`: the program's file, the command as given, where it runs, the log each run writes
+/// its output to, and what the runs saw.
+pub struct Until {
+    file: PathBuf,
+    command: Vec<OsString>,
+    cwd: PathBuf,
+    log: PathBuf,
+    seen: Mutex<UntilSeen>,
+}
+
+/// The runs so far, when the next may start, what the last one ended with and its exit code.
+#[derive(Default)]
+struct UntilSeen {
+    runs: u32,
+    next: Option<Instant>,
+    last: String,
+    exit: Option<i32>,
 }
 
 /// The commit at the start and the one the wait ended on, None for a missing ref; when origin
@@ -211,13 +262,29 @@ struct Outcome {
     /// The full SHAs of `--ref` at the start and at the end, null for a missing ref.
     from: Option<String>,
     to: Option<String>,
+    /// The exit code of `--until`'s last run, null without one.
+    exit: Option<i32>,
+    /// The last lines of the file with `--tail`.
+    tail: Vec<String>,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let timeout = Duration::from_secs(args.timeout);
+    let tail = args.tail.map(|lines| lines as usize);
     let target = Target::new(ctx, args)?;
+    // The program of --until runs in a group of its own, so kit catches the signals and stops
+    // the group itself.
+    let signals = matches!(target, Target::Until(_)).then(process::Signals::catch);
     let start = Instant::now();
-    let (ready, last) = match target.until(deadline(timeout)?) {
+    let waited = deadline(timeout).map(|deadline| target.until(deadline));
+    drop(signals);
+    if let Target::Until(until) = &target {
+        let _ = fs::remove_file(&until.log);
+    }
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
+    let (ready, last) = match waited? {
         Ok(ready) => (true, ready),
         Err(last) => (false, last),
     };
@@ -244,11 +311,25 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         changes,
         from,
         to,
+        exit: match &target {
+            Target::Until(until) => lock(&until.seen).exit,
+            _ => None,
+        },
+        tail: match (&target, tail) {
+            (Target::File { path, .. }, Some(lines)) => last_lines(path, lines),
+            _ => Vec::new(),
+        },
     };
     if ctx.json {
         print_json(&outcome)?;
-    } else if ready {
-        println!("{} {} after {:.1}s", outcome.target, outcome.last, outcome.seconds);
+    } else {
+        if ready {
+            println!("{} {} after {:.1}s", outcome.target, outcome.last, outcome.seconds);
+        }
+        // Before kit's line on stderr when it gave up.
+        for line in &outcome.tail {
+            println!("{line}");
+        }
     }
     if !ready {
         bail!("{}: gave up after {}s: {}", outcome.target, timeout.as_secs(), outcome.last);
@@ -264,8 +345,20 @@ impl Target {
         if args.file.is_none() && !(args.contains.is_empty() && args.matches.is_empty()) {
             return Err(usage("--contains and --match go with --file"));
         }
-        if args.quiet.is_some() && args.file.is_none() {
-            return Err(usage("--quiet goes with --file"));
+        for (given, flag) in [
+            (args.quiet.is_some(), "--quiet"),
+            (args.nonempty, "--nonempty"),
+            (args.tail.is_some(), "--tail"),
+        ] {
+            if given && args.file.is_none() {
+                return Err(usage(format!("{flag} goes with --file")));
+            }
+        }
+        if let Some(pattern) = args.gone {
+            return Ok(Target::Gone(regex("--gone", &pattern)?));
+        }
+        if args.until {
+            return Ok(Target::Until(Until::new(ctx, args.command)?));
         }
         if let Some(path) = args.changed {
             let (before, _) = State::read(&path, None)
@@ -300,20 +393,15 @@ impl Target {
                 markers.push(Marker::Text(text));
             }
             for pattern in args.matches {
-                // regex draws a diagram above the error; its last line says what is wrong.
-                let regex = Regex::new(&pattern).map_err(|error| {
-                    let error = error.to_string();
-                    let what = error.lines().rfind(|line| !line.trim().is_empty());
-                    usage(format!("--match {pattern}: {}", what.unwrap_or_default().trim()))
-                })?;
-                markers.push(Marker::Regex(regex));
+                markers.push(Marker::Regex(regex("--match", &pattern)?));
             }
             let quiet = args
                 .quiet
                 .map(|secs| Quiet { after: Duration::from_secs(secs), seen: Mutex::default() });
-            return Ok(Target::File { path, markers, scan: Mutex::default(), quiet });
+            let nonempty = args.nonempty;
+            return Ok(Target::File { path, markers, scan: Mutex::default(), quiet, nonempty });
         }
-        // Clap requires one of the six.
+        // Clap requires one of the eight.
         Ok(Target::Pid(args.pid.unwrap_or_default()))
     }
 
@@ -343,6 +431,11 @@ impl Target {
             Target::Pid(pid) => format!("pid {pid}"),
             Target::Changed { path, .. } => path.display().to_string(),
             Target::Ref(git_ref) => git_ref.name.clone(),
+            Target::Gone(regex) => format!("/{regex}/"),
+            Target::Until(until) => {
+                let words: Vec<String> = until.command.iter().map(lossy).collect();
+                short(&words.join(" "))
+            }
         }
     }
 
@@ -364,6 +457,10 @@ impl Target {
         let mut before = None;
         let mut skipped = false;
         loop {
+            // Only `--until` catches signals; the program's group is stopped already.
+            if process::interrupted() != 0 {
+                return Err("interrupted".into());
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             let (result, more) = self.probe(left);
             match result {
@@ -392,7 +489,7 @@ impl Target {
     /// `check`, and whether it read a file only in part. `limit` is the time left.
     fn probe(&self, limit: Duration) -> (Result<String, String>, bool) {
         match self {
-            Target::File { path, markers, scan, quiet }
+            Target::File { path, markers, scan, quiet, nonempty }
                 if !markers.is_empty() || quiet.is_some() =>
             {
                 let mut wanted = None;
@@ -408,13 +505,21 @@ impl Target {
                 // Markers go first: the file falls quiet only once they have read it all.
                 let Some(quiet) = quiet else { return (Err(wanted.unwrap_or_default()), false) };
                 let last = scan.as_ref().map(|scan| scan.last.as_str());
-                match (quiet.check(path, last), wanted) {
+                // A marker found shows the file holds something; quiet alone does not.
+                let quiet = quiet.check(path, last).and_then(|ready| {
+                    if *nonempty {
+                        filled(path)?;
+                    }
+                    Ok(ready)
+                });
+                match (quiet, wanted) {
                     (Ok(ready), _) => (Ok(ready), false),
                     (Err(seen), Some(wanted)) => (Err(format!("{wanted}; {seen}")), false),
                     (Err(seen), None) => (Err(seen), false),
                 }
             }
             Target::Ref(git_ref) => (git_ref.check(limit.min(GIT)), false),
+            Target::Until(until) => (until.check(limit), false),
             _ => (self.check(limit.min(ATTEMPT)), false),
         }
     }
@@ -445,7 +550,10 @@ impl Target {
                 Err(refused.join(", "))
             }
             // Only a wait for markers reads the file; a directory exists as well.
-            Target::File { path, markers, quiet: None, .. } if markers.is_empty() => {
+            Target::File { path, markers, quiet: None, nonempty, .. } if markers.is_empty() => {
+                if *nonempty {
+                    return filled(path);
+                }
                 fs::metadata(path).map(|_| "exists".into()).map_err(seen)
             }
             Target::File { .. } => self.probe(limit).0,
@@ -477,7 +585,174 @@ impl Target {
                 Ok(text)
             }
             Target::Ref(git_ref) => git_ref.check(limit),
+            Target::Gone(regex) => {
+                let all = process::listing().map_err(|error| format!("{error:#}"))?;
+                let skip = process::lineage(&all);
+                let user = process::user();
+                let mut found = all.iter().filter(|listed| {
+                    listed.uid == user
+                        && !skip.contains(&listed.pid)
+                        && !listed.command.is_empty()
+                        && regex.is_match(&listed.command)
+                });
+                match found.next() {
+                    Some(listed) => Err(format!(
+                        "pid {} still runs: {}",
+                        listed.pid,
+                        short(&String::from_utf8_lossy(&listed.command))
+                    )),
+                    None => Ok(format!("no process matches /{regex}/")),
+                }
+            }
+            Target::Until(until) => until.check(limit),
         }
+    }
+}
+
+/// Whether `path` holds something: a file a byte, a directory an entry.
+fn filled(path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(seen)?;
+    let holds = if meta.is_dir() {
+        fs::read_dir(path).map_err(seen)?.next().is_some()
+    } else {
+        meta.len() > 0
+    };
+    match (holds, meta.is_dir()) {
+        (false, _) => Err("empty".into()),
+        (true, true) => Ok("not empty".into()),
+        (true, false) => Ok(format!("not empty: {}", size(meta.len()))),
+    }
+}
+
+/// The last `count` lines of `path`, from at most its last LINE bytes per line, each as one line
+/// of output; none for a file kit cannot read or a directory.
+fn last_lines(path: &Path, count: usize) -> Vec<String> {
+    let read = || -> io::Result<(Vec<u8>, bool)> {
+        let mut file = File::open(path)?;
+        let cap = (LINE * count) as u64;
+        let from = file.metadata()?.len().saturating_sub(cap);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.take(cap).read_to_end(&mut bytes)?;
+        Ok((bytes, from > 0))
+    };
+    let Ok((bytes, cut)) = read() else { return Vec::new() };
+    let mut lines: Vec<&[u8]> = bytes.split(|&byte| byte == b'\n').collect();
+    if bytes.ends_with(b"\n") {
+        lines.pop();
+    }
+    // The first line read from the middle of the file lost its start.
+    let cut = cut && lines.len() <= count;
+    if bytes.is_empty() {
+        lines.clear();
+    }
+    let skip = lines.len().saturating_sub(count);
+    lines[skip..]
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let line = short(&String::from_utf8_lossy(line));
+            if cut && index == 0 { format!("…{line}") } else { line }
+        })
+        .collect()
+}
+
+/// A regular expression a flag gives; one that does not parse exits with 2.
+fn regex(flag: &str, pattern: &str) -> Result<Regex> {
+    // regex draws a diagram above the error; its last line says what is wrong.
+    Regex::new(pattern).map_err(|error| {
+        let error = error.to_string();
+        let what = error.lines().rfind(|line| !line.trim().is_empty());
+        usage(format!("{flag} {pattern}: {}", what.unwrap_or_default().trim()))
+    })
+}
+
+fn lossy(word: &OsString) -> String {
+    word.to_string_lossy().into_owned()
+}
+
+impl Until {
+    /// Finds the program, which must exist (exit 3), stops the runs a killed kit left, and
+    /// makes the log the runs write to.
+    fn new(ctx: &Ctx, command: Vec<OsString>) -> Result<Until> {
+        let cwd = std::env::current_dir().context("reading the current directory")?;
+        let program = command[0].as_os_str();
+        let file = run::found(program, &cwd)
+            .ok_or_else(|| missing(format!("{}: no such program", program.display())))?;
+        process::stop_orphans(PREFIX)?;
+        let name = Path::new(program).file_name().unwrap_or(program).to_string_lossy();
+        let stem = format!("until-{}-{}", words(&name), stamp(false));
+        let (log, _) = new_log(&default_out(ctx.project.as_ref(), "wait")?, &stem)?;
+        Ok(Until { file, command, cwd, log, seen: Mutex::default() })
+    }
+
+    /// Runs the program once EVERY at most, each run bounded by `limit`, the time left, and
+    /// ready when it exits with 0. Between runs it gives what the last run ended with.
+    fn check(&self, limit: Duration) -> Result<String, String> {
+        let mut seen = lock(&self.seen);
+        if seen.next.is_some_and(|next| Instant::now() < next) {
+            return Err(seen.last.clone());
+        }
+        seen.next = Some(Instant::now() + EVERY);
+        seen.runs += 1;
+        let run = seen.runs;
+        let (ended, exit) = match self.start(limit) {
+            Ok((End::Exited, status, _)) => match status.code() {
+                Some(code) => (format!("exit {code} on run {run}"), Some(code)),
+                None => (format!("{} on run {run}", signalled(status)), None),
+            },
+            Ok((End::TimedOut, _, seconds)) => {
+                (format!("run {run} stopped at the deadline after {seconds:.1}s"), None)
+            }
+            Ok((End::Interrupted, ..)) => return Err("interrupted".into()),
+            Err(error) => (format!("{error:#}"), None),
+        };
+        let mut text = ended;
+        if let Some(line) = last_line(&self.log) {
+            text += &format!(", last line: {line}");
+        }
+        // A run the deadline cut short says less than the run before it.
+        if exit.is_none() && run > 1 && text.starts_with(&format!("run {run} stopped")) {
+            text = format!("{}; {text}", seen.last);
+        } else {
+            seen.exit = exit;
+        }
+        seen.last = text.clone();
+        if exit == Some(0) { Ok(text) } else { Err(text) }
+    }
+
+    /// Starts the program in a group of its own with its output in the log, records it in a
+    /// pidfile and waits up to `limit`; the group is killed at the bound, on a signal, and after
+    /// the program exits, so nothing it started outlives the run.
+    fn start(&self, limit: Duration) -> Result<(End, ExitStatus, f64)> {
+        let log =
+            File::create(&self.log).with_context(|| format!("writing {}", self.log.display()))?;
+        let mut command = Command::new(&self.file);
+        command
+            .arg0(&self.command[0])
+            .args(&self.command[1..])
+            .current_dir(&self.cwd)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        process::own_group(&mut command);
+        let started = Instant::now();
+        let mut child =
+            command.spawn().with_context(|| format!("starting {}", self.command[0].display()))?;
+        let pid = child.id() as i32;
+        let key = format!("{PREFIX}{}-{pid}", std::process::id());
+        let words: Vec<String> = self.command.iter().map(lossy).collect();
+        if let Err(error) = process::register(&key, pid, &words, &self.cwd, &self.log, None) {
+            // register killed the group.
+            let _ = child.wait();
+            return Err(error);
+        }
+        let finished = process::finish(&mut child, started, started + limit, Stop::Sweep);
+        let forgotten = process::forget(&key, pid);
+        let finished = finished?;
+        forgotten?;
+        Ok(finished)
     }
 }
 
