@@ -2425,21 +2425,25 @@ parser's error, such as `error: unclosed group`), a `--contains` with a line bre
 `--changed` PATH kit cannot read exit with 2, and so does a `--timeout` too large for the
 clock.
 
-**`kit port [--hold S]`** leases a free loopback port to a server kit does not start, such as
-one a script or a test harness runs, and prints the port alone (`41234`), so a script can
-take it from the output. It picks the port at random below the system's ephemeral range (from
-20000 up to the range's start, `/proc/sys/net/ipv4/ip_local_port_range` on Linux and
-`net.inet.ip.portrange.first` on the Mac; from 1024 when the range starts at 21000 or lower),
-takes one that nothing listens on at 127.0.0.1 or ::1 under the same lock as `kit dev start`,
-and writes a record with the lease's end, now plus `--hold S` seconds (600 by default, 1 to
-86400), into `<state>/slots/port-N.lock`. The lease outlives kit: until it ends, `kit dev
-start`, test stages that use `{port}` and other `kit port` calls skip the port, though no
-process holds its lock, and the system hands out ports of its ephemeral range only. A program
-that picks a port number itself can still take a leased port. The next call that takes a port
-removes the files of ended leases. `kit port --release PORT` ends a lease early and prints
-`released PORT`; a port with no lease, or whose lock a process holds, exits with 1. `--json`
-prints `port` and `until`, in seconds since the epoch, or `released`. A `--hold` out of range
-exits with 2.
+**`kit port [--hold S] | kit port --release PORT`** leases a free loopback port to a server kit
+does not start, such as one a script or a test harness runs, and prints the port alone
+(`41234`), so a script can take it from the output. When the system's ephemeral range
+(`/proc/sys/net/ipv4/ip_local_port_range` on Linux, `net.inet.ip.portrange.first` on the Mac)
+starts at 21000 or above, kit picks the port at random from 20000 up to the range's start;
+otherwise the port is one the system gives to a bind to port 0, so it lies in the ephemeral
+range. kit takes a port that nothing listens on at 127.0.0.1, ::1, 0.0.0.0 or `::`, under the
+same lock as `kit dev start`, and writes a record with the lease's end, now plus `--hold S`
+seconds (600 by default, 1 to 86400), into `<state>/slots/port-N.lock`. The lease outlives
+kit: until it ends, `kit dev start`, test stages that use `{port}` and other `kit port` calls
+skip the port, though no process holds its lock, and below the ephemeral range the system does
+not hand it out either. A program that picks a port number itself can still take a leased
+port, and so can the system in the ephemeral range. The next call that takes a port removes
+the files of ended leases. `--release PORT` ends a lease early and prints `released PORT`. It
+waits up to 2 seconds for the lock, which a call taking a port holds for a moment, and exits
+with 1 for a port with no lease (`port 41234 has no lease`) or one whose lock stays held
+(`port 41234 is in use by pid 5555`, or `port 41234 is in use: its lock is held` when the
+record names no running process). `--json` prints `port` and `until`, in seconds since the
+epoch, or `released`. A `--hold` out of range exits with 2.
 
 **`kit slots`** shows what the machine is busy with, so an agent can tell a wait for a slot
 from a hang. It only reads and exits with 0:

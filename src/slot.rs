@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Socket, Type};
 
 use crate::output::{deadline, short, usage};
 use crate::process;
@@ -197,42 +198,61 @@ pub fn port() -> Result<(u16, Slot)> {
 
 /// A free loopback port leased for `hold` seconds to a server kit does not start: its lock file
 /// keeps a record with the lease's end, so `port` hands it to nobody else until then, though
-/// kit lets go of the lock when it ends. The port lies below the ephemeral range, which the
-/// system hands to any program that binds port 0 or connects, so only a program that picks
-/// the port itself can take it meanwhile. Gives the port and the end in seconds since the
-/// epoch.
+/// kit lets go of the lock when it ends. The port lies below the ephemeral range when that
+/// starts at 21000 or above, since the system hands ports of the range to any program that
+/// binds port 0 or connects; otherwise it is one the system gives to port 0, as `port` takes.
+/// Gives the port and the end in seconds since the epoch.
 pub fn lease(hold: u64) -> Result<(u16, u64)> {
     let until = now() + hold;
     take_port(Some(until)).map(|(port, _)| (port, until))
 }
 
-/// Ends the lease of `port` early. A port whose lock a process holds, or with no lease that has
-/// not ended, is an error.
+/// Ends the lease of `port` early. A port with no lease that has not ended, or whose lock a
+/// process holds, is an error.
 pub fn release(port: u16) -> Result<()> {
     let path = dir()?.join(format!("port-{port}.lock"));
-    // Read first, so a port with no file gets none.
-    if leased(&path)
-        && let Some(lock) = try_lock(&path)?
-        && still_at(&lock, &path)
-        && leased(&path)
-    {
-        return fs::remove_file(&path).with_context(|| format!("removing {}", path.display()));
+    // The file as it is, so a port without one gets none.
+    let file = match File::options().append(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => bail!("port {port} has no lease"),
+        Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
+    };
+    // A sweep or a call taking a port holds the lock only for a moment.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(TryLockError::WouldBlock) => match holder(&path) {
+                Some(holder) if process::alive(holder.pid) => {
+                    bail!("port {port} is in use by pid {}", holder.pid)
+                }
+                _ => bail!("port {port} is in use: its lock is held"),
+            },
+            Err(TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("locking {}", path.display()));
+            }
+        }
     }
-    bail!("port {port} has no lease")
+    if !(still_at(&file, &path) && leased(&path)) {
+        bail!("port {port} has no lease");
+    }
+    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
 }
 
 /// A port taken as `port` does, leased until `until` when it is set: from below the ephemeral
-/// range then, with a record of the lease that outlives the slot.
+/// range then where it can, with a record of the lease that outlives the slot.
 fn take_port(until: Option<u64>) -> Result<(u16, Slot)> {
     let dir = state_dir()?.join("slots");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     sweep_ports(&dir)?;
-    let below = until.map(|_| below_ephemeral());
+    let below = until.and_then(|_| below_ephemeral());
+    let random = RandomState::new();
     for attempt in 0..100u64 {
         let port = match below {
-            Some((low, high)) => {
-                low + (RandomState::new().hash_one(attempt) % u64::from(high - low)) as u16
-            }
+            Some((low, high)) => low + (random.hash_one(attempt) % u64::from(high - low)) as u16,
             None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port(),
         };
         let path = dir.join(format!("port-{port}.lock"));
@@ -240,14 +260,12 @@ fn take_port(until: Option<u64>) -> Result<(u16, Slot)> {
             // A sweep may have removed the file between the open and the lock, and a leased port
             // stays out until its lease ends, though nobody holds its lock.
             Some(lock) if still_at(&lock, &path) && !leased(&path) && free(port) => {
-                let holder = Holder { until, ..this_kit() };
-                if until.is_none() {
-                    let _ = write_record(&lock, &holder);
-                    return Ok((port, Slot { locks: vec![lock], claimed: false }));
+                let written = write_record(&lock, &Holder { until, ..this_kit() });
+                // Without its record a lease would be free to the next call at once.
+                if until.is_some() {
+                    written.context("writing the lease of the port")?;
                 }
-                // Without the record the port would be free to the next call at once.
-                write_record(&lock, &holder).context("writing the lease of the port")?;
-                return Ok((port, Slot { locks: vec![lock], claimed: true }));
+                return Ok((port, Slot { locks: vec![lock], claimed: until.is_some() }));
             }
             _ => {}
         }
@@ -255,21 +273,17 @@ fn take_port(until: Option<u64>) -> Result<(u16, Slot)> {
     bail!("found no free port in 100 tries")
 }
 
-/// The ports a lease draws from: from 20000, or 1024 when the system's ephemeral range starts
-/// lower, up to the start of that range.
-fn below_ephemeral() -> (u16, u16) {
+/// The ports a lease draws from: from 20000 up to the start of the system's ephemeral range,
+/// when that starts at 21000 or above.
+fn below_ephemeral() -> Option<(u16, u16)> {
     #[cfg(target_os = "linux")]
-    let first = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+    let first: Option<u16> = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
         .ok()
-        .and_then(|range| range.split_whitespace().next()?.parse().ok())
-        .unwrap_or(32_768);
+        .and_then(|range| range.split_whitespace().next()?.parse().ok());
     #[cfg(target_os = "macos")]
     let first = crate::slots::sysctl("net.inet.ip.portrange.first")
-        .and_then(|first| u16::try_from(first).ok())
-        .unwrap_or(49_152);
-    let first: u16 = first.max(2048);
-    let low = if first > 21_000 { 20_000 } else { 1024 };
-    (low, first)
+        .and_then(|first| u16::try_from(first).ok());
+    first.filter(|&first| first >= 21_000).map(|first| (20_000, first))
 }
 
 /// Whether the lock file at `path` holds a lease that has not ended.
@@ -307,12 +321,25 @@ pub fn still_at(file: &File, path: &Path) -> bool {
     }
 }
 
-/// Whether nothing listens on `port` at 127.0.0.1 or ::1: a server on `localhost` may take
-/// either. A machine without IPv6 leaves ::1 free.
+/// Whether nothing listens on `port` at 127.0.0.1, ::1, 0.0.0.0 or ::: a server on `localhost`
+/// may take either loopback address, and a wildcard listener takes them all. The binds go
+/// without SO_REUSEADDR, which std sets and which on the Mac lets a loopback bind share the
+/// port of a wildcard listener. A machine without IPv6 leaves its addresses free.
 fn free(port: u16) -> bool {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-        && TcpListener::bind((Ipv6Addr::LOCALHOST, port))
-            .map_or_else(|error| error.kind() != ErrorKind::AddrInUse, |_| true)
+    let bind = |address: SocketAddr| {
+        let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
+        if address.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        socket.bind(&address.into())
+    };
+    [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED]
+        .into_iter()
+        .all(|ip| bind(SocketAddr::from((ip, port))).is_ok())
+        && [Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED].into_iter().all(|ip| {
+            bind(SocketAddr::from((ip, port)))
+                .map_or_else(|error| error.kind() != ErrorKind::AddrInUse, |()| true)
+        })
 }
 
 /// `count` of the machine's test slots: `KIT_TEST_SLOTS`, by default half the cores. A stage
