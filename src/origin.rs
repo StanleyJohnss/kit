@@ -11,7 +11,7 @@
 //! the Host header stay the host's, and every other host goes through the proxy as before.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -25,6 +25,31 @@ use rustls_platform_verifier::Verifier;
 use url::Url;
 
 use crate::output::usage;
+
+/// The flags of origin mode, which `kit site check --live` and `kit site status` share.
+#[derive(clap::Args)]
+#[group(id = "origin")]
+pub struct Args {
+    /// Reach the host directly at IP, the origin behind its CDN, such as
+    /// example.com:203.0.113.7, example.com:[2001:db8::7] or the bare IP; SNI, the certificate
+    /// and Host stay the host's. IP must be loopback or one NO_PROXY covers.
+    #[arg(long, value_name = "HOST:IP")]
+    pub resolve: Option<String>,
+    /// A PEM file of CA certificates trusted beside the platform's, such as a Cloudflare
+    /// Origin CA.
+    #[arg(long, value_name = "FILE")]
+    pub cacert: Option<PathBuf>,
+    /// A header sent to the host only, over https, as 'Name: value'; repeat it for more.
+    #[arg(long, value_name = "HEADER")]
+    pub header: Vec<String>,
+}
+
+impl Args {
+    /// The origin of `url` from these flags.
+    pub fn origin(&self, url: &Url) -> Result<Origin> {
+        Origin::parse(url, self.resolve.as_deref(), self.cacert.as_deref(), &self.header)
+    }
+}
 
 pub struct Origin {
     /// The URL's host.
