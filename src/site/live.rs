@@ -23,6 +23,7 @@ use super::{
     MAX_SITEMAPS, Report, SITEMAPS, bare, body, capped, locs, moved, read, sitemap_text,
     sitemaps_cut,
 };
+use crate::origin::Origin;
 use crate::process;
 
 /// Redirects from http:// or the www twin to the site; a longer chain is a problem.
@@ -51,12 +52,14 @@ type Hops = Vec<(u16, Url)>;
 type Images = Mutex<HashMap<Url, Arc<OnceLock<Option<String>>>>>;
 
 /// The client, which follows no redirects so each hop is seen, the site and `--timeout`.
-struct Live {
+struct Live<'a> {
     client: Client,
     site: Url,
     timeout: Duration,
     /// The most sitemap pages to check.
     most: usize,
+    /// The headers for the site's host.
+    origin: &'a Origin,
 }
 
 /// The pages of the sitemaps read, each once, moved onto the site; `early` when an index's
@@ -73,6 +76,7 @@ struct Gathered {
 /// report of an https:// URL on its host.
 pub fn check(
     site: &Url,
+    origin: &Origin,
     listed: &[Url],
     most: usize,
     indexable: bool,
@@ -80,11 +84,13 @@ pub fn check(
     locale: Option<&crate::page::Locale>,
 ) -> Result<Vec<Report>> {
     let builder = super::http(timeout, locale)?.redirect(Policy::none());
-    // The platform's verifier, as reqwest's own: a certificate that is expired or for another
-    // host fails the request.
+    // Kept until the checks end: the pinned host's requests go through it.
+    let (builder, _tunnel) = origin.client(builder)?;
+    // The platform's verifier, as reqwest's own, with --cacert's roots: a certificate that is
+    // expired or for another host fails the request.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let certificates = Arc::new(Certificates {
-        platform: rustls_platform_verifier::Verifier::new(provider.clone())?,
+        platform: origin.verifier(provider.clone())?,
         expiry: Mutex::default(),
     });
     let tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -93,10 +99,13 @@ pub fn check(
         .with_custom_certificate_verifier(certificates.clone())
         .with_no_client_auth();
     let client = builder.tls_backend_preconfigured(tls).build()?;
-    let live = Live { client, site: site.clone(), timeout, most };
+    let live = Live { client, site: site.clone(), timeout, most, origin };
     let mut reports = reports(&live, site, listed, indexable)?;
     if process::interrupted() != 0 {
         anyhow::bail!("interrupted");
+    }
+    if let Some((ip, first)) = origin.ip().zip(reports.first_mut()) {
+        first.notes.push(format!("origin {} at {ip}", origin.host()));
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let expiry = certificates.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -175,7 +184,7 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
     Ok(reports)
 }
 
-impl Live {
+impl Live<'_> {
     /// The pages' reports, in order, PARALLEL pages at a time.
     fn pages(&self, urls: &[Url], indexable: bool) -> Vec<Report> {
         let (images, next) = (Images::default(), AtomicUsize::new(0));
@@ -202,7 +211,11 @@ impl Live {
     }
 
     fn get(&self, url: &Url) -> Result<Response, String> {
-        let response = self.client.get(url.clone()).send();
+        let mut request = self.client.get(url.clone());
+        if let Some(headers) = self.origin.headers(url) {
+            request = request.headers(headers.clone());
+        }
+        let response = request.send();
         response.map_err(|error| format!("did not load: {:#}", anyhow::Error::from(error)))
     }
 

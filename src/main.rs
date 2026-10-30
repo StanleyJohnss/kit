@@ -12,6 +12,7 @@ mod img;
 mod issue;
 mod markdown;
 mod merge;
+mod origin;
 mod output;
 mod page;
 mod pr;
