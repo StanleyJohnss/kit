@@ -144,3 +144,20 @@ pub fn script(clock: &Clock, engine: Engine) -> String {
          clock.controller.setFixedTime(new clock.builtins.Date({moment}).getTime());\n}})();"
     )
 }
+
+/// An expression that runs `script` now in the current document, and in each same-origin frame
+/// inside it through the frame's own `eval`, and gives true. A frame of another origin, or one
+/// whose content security policy refuses `eval`, keeps its clock.
+pub fn now(clock: &Clock, engine: Engine) -> String {
+    let script = script(clock, engine);
+    let source = serde_json::Value::from(script.as_str());
+    format!(
+        "{script}\n(() => {{\n\
+         const install = (view) => {{\n\
+         for (let index = 0; index < view.frames.length; index++) {{\n\
+         const frame = view.frames[index];\n\
+         try {{ frame.eval({source}); }} catch {{}}\n\
+         install(frame);\n}}\n}};\n\
+         install(window);\nreturn true;\n}})()"
+    )
+}

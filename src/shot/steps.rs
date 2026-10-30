@@ -74,6 +74,7 @@ struct Fields {
     attr: Option<String>,
     expect_value: Option<String>,
     value: Option<String>,
+    clock: Option<String>,
     timeout: Option<u64>,
 }
 
@@ -113,6 +114,8 @@ enum Action {
     ScrollTo(Target),
     Shot(String),
     Check(Check),
+    /// Fixes the page's Date from here on: in the current document and in later ones.
+    Clock(page::clock::Clock),
 }
 
 impl Action {
@@ -198,6 +201,9 @@ struct Stage {
 
 pub struct Steps {
     on_open: Option<String>,
+    /// The `clock` steps at the start of the file, which run in the fresh tab before the first
+    /// page loads.
+    prelude: Vec<Step>,
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
@@ -233,6 +239,7 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
     let base = url::Url::parse(target).map_err(|error| usage(format!("{target}: {error}")))?;
     let first = Stage { label: "the target".into(), url: target.into(), steps: Vec::new() };
     let mut stages = vec![first];
+    let mut prelude = Vec::new();
     // Names in lower case, since the Mac's file system ignores case, and their steps.
     let mut names: Vec<(String, usize)> = Vec::new();
     let mut selectors = Vec::new();
@@ -255,11 +262,16 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
             | Action::Shot(_)
             | Action::Navigate(_)
             | Action::Viewport(..)
+            | Action::Clock(_)
                 if timeout.is_some() =>
             {
                 return Err(fail(format!(
                     "timeout goes with checks and steps that wait for an element, not {key}"
                 )));
+            }
+            // Before any other step the tab has no page yet, and the first one sees the clock.
+            Action::Clock(clock) if stages.len() == 1 && stages[0].steps.is_empty() => {
+                prelude.push(step(Action::Clock(clock)));
             }
             Action::Press(_, None) if timeout.is_some() => {
                 return Err(fail("timeout goes with press only with on".into()));
@@ -303,11 +315,13 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
             action => stages.last_mut().unwrap().steps.push(step(action)),
         }
     }
-    // A file that opens its first page itself needs no load of the target.
+    // A file that opens its first page itself, after its leading clock steps if any, needs no
+    // load of the target.
     if stages.len() > 1 && stages[0].steps.is_empty() {
         stages.remove(0);
     }
-    Ok(Steps { on_open: file.on_open, stages, shoots: !names.is_empty(), selectors })
+    let shoots = !names.is_empty();
+    Ok(Steps { on_open: file.on_open, prelude, stages, shoots, selectors })
 }
 
 /// The step's key, its value for messages and its action.
@@ -347,6 +361,7 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         attr,
         expect_value,
         value,
+        clock,
         timeout: _,
     } = fields;
     let pairs = [
@@ -458,6 +473,10 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
     if let Some(name) = shot {
         actions.push(("shot", quoted(&name), Action::Shot(name)));
     }
+    if let Some(moment) = clock {
+        let parsed = page::clock::parse(&moment).map_err(|error| format!("clock {error}"))?;
+        actions.push(("clock", quoted(&moment), Action::Clock(parsed)));
+    }
     let mut check = |key, value: String, check| actions.push((key, value, Action::Check(check)));
     if let Some(css) = expect_visible {
         check("expect-visible", quoted(&css), Check::Visible(css));
@@ -504,7 +523,7 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         1 => Ok(actions.pop().unwrap()),
         0 => Err("no action: use open, wait, js, click, click-text, hover, fill, press, \
                   dispatch, select, check, uncheck, reload, back, forward, viewport, scroll, \
-                  shot or an expect- check"
+                  shot, clock or an expect- check"
             .into()),
         _ => {
             let keys: Vec<&str> = actions.iter().map(|(key, ..)| *key).collect();
@@ -611,6 +630,8 @@ struct Run<'a> {
     /// The last navigation kit followed in the stage, `the page navigated to URL during step N
     /// (...)`, which the failures after it name.
     navigated: RefCell<Option<String>>,
+    /// The id of the script of the last `clock` step in the tab, which the next one replaces.
+    clock: RefCell<Option<String>>,
 }
 
 /// How many navigations in a row kit follows during one step or wait before it gives up.
@@ -672,6 +693,7 @@ pub async fn run(
             captures: RefCell::new(Vec::new()),
             acted: Cell::new(false),
             navigated: RefCell::new(None),
+            clock: RefCell::new(None),
         };
         let errors = match run_view(browser, &run, index == 0).await {
             Ok(errors) => errors,
@@ -740,6 +762,22 @@ async fn run_view(
         run.forget(start);
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
+        // The fresh tab has none of the clock steps' scripts yet; the leading ones go in before
+        // the first page loads.
+        run.clock.take();
+        for step in &run.steps.prelude {
+            let Action::Clock(clock) = &step.action else {
+                unreachable!("read puts only clock steps in the prelude")
+            };
+            match run.set_clock(tab, clock).await {
+                Ok(()) => {}
+                Err(Stop::Failed(error)) => {
+                    failures.borrow_mut().push(error.context(step.label.clone()));
+                    return Ok(());
+                }
+                Err(stop) => return Err(stop),
+            }
+        }
         for stage in &run.steps.stages {
             let load = Load {
                 url: stage.url.clone(),
@@ -1121,6 +1159,7 @@ impl Run<'_> {
                 let _: bool = find(page, Some(watch), target, script, deadline, None).await?;
             }
             Action::Shot(name) => self.shot(page, name).await?,
+            Action::Clock(clock) => self.set_clock(page, clock).await?,
             Action::Check(check) => {
                 let (holds, mut seen) = match expect(page, watch, check, deadline).await {
                     Err(Stop::Failed(error)) => (false, format!("{error:#}")),
@@ -1150,6 +1189,19 @@ impl Run<'_> {
 }})"
         );
         page::evaluate_reached(page, script).await
+    }
+
+    /// Fixes the page's Date at `clock` in the current document and its same-origin frames, and
+    /// in the tab's later documents in place of the last clock step's.
+    async fn set_clock(&self, page: &Page, clock: &page::clock::Clock) -> Result<(), Stop> {
+        let engine = page.engine();
+        if let Some(id) = self.clock.take() {
+            page.remove_script(&id).await?;
+        }
+        let id = page.add_script(page::clock::script(clock, engine)).await?;
+        self.clock.replace(Some(id));
+        let _: bool = evaluate(page, page::clock::now(clock, engine)).await?;
+        Ok(())
     }
 
     /// Takes a capture the way kit shot does and lists it, followed by its strips.
@@ -1762,7 +1814,8 @@ mod tests {
         let timeout = Duration::from_secs(u64::MAX / 4);
         let stage = || Stage { label: String::new(), url: String::new(), steps: Vec::new() };
         let stages = vec![stage(), stage()];
-        let steps = Steps { on_open: None, stages, shoots: false, selectors: Vec::new() };
+        let (prelude, selectors) = (Vec::new(), Vec::new());
+        let steps = Steps { on_open: None, prelude, stages, shoots: false, selectors };
         let error = steps.view_deadline(timeout).unwrap_err();
         assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
     }

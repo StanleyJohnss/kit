@@ -465,6 +465,28 @@ impl Page {
             Driver::Chromium(tab) => tab.resize(view).await,
         }
     }
+
+    /// The engine the page runs in.
+    pub fn engine(&self) -> Engine {
+        match &self.driver {
+            Driver::Chromium(_) => Engine::Chromium,
+        }
+    }
+
+    /// Adds a script that runs before the page's own in every later document, after the
+    /// setup's, and returns its id for `remove_script`.
+    pub async fn add_script(&self, source: String) -> Result<String> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.add_script(source).await,
+        }
+    }
+
+    /// Removes a script `add_script` added.
+    pub async fn remove_script(&self, id: &str) -> Result<()> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.remove_script(id).await,
+        }
+    }
 }
 
 /// Opens the page in a fresh tab emulated as `view` and runs `work` on it once it is ready.

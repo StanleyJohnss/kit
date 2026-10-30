@@ -460,7 +460,7 @@ The actions:
   `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same document: the
   page's `hashchange` handlers run, and there is no load or network wait. Then `on-open` runs.
   The steps before the first `open` run on the target, opened the same way; a file that starts
-  with `open` does not load the target.
+  with `open`, after its leading `clock` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
@@ -507,14 +507,22 @@ The actions:
   go with `--steps`) and saves `NAME.png` in the `--out` directory. Several widths add
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
+- `clock = "ISO"` fixes the page's `Date` from this step on, as `--clock` does and with its
+  formats: at once in the current document and its same-origin frames (a frame whose content
+  security policy refuses `eval` keeps its clock), and before the scripts of every later
+  document of the tab, over `--clock` and over the moment of an earlier `clock` step. The
+  `clock` steps at the start of the file run before the first page loads, so its first
+  document already sees the moment. A fresh tab, when kit starts the view over, has only
+  `--clock` until the steps run again.
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
 `timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
 sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
 step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
-`expect-text`, a `timeout` on `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`,
-`viewport`, `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one
+`expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
+`js`, `shot`, `reload`, `back`, `forward`, `viewport`, `clock`, `scroll = "top"`/`"bottom"`
+or a `press` without `on`, two captures that write one
 file, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
 URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
 step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
