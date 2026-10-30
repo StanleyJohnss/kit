@@ -11,7 +11,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use reqwest::header::{ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -74,6 +74,9 @@ const SITEMAP_BYTES: u64 = 50 << 20;
 /// browser slot.
 const MAX_PAGES: usize = 100;
 
+/// The most sitemaps of an index kit reads.
+const MAX_SITEMAPS: usize = 1000;
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Check every page of a site: the response, errors, sideways overflow, the text and
@@ -100,7 +103,7 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     page: Vec<String>,
     /// The most pages of a sitemap to check, the first in its order [default: 100 in the
-    /// browser, 1000 with --live]; --page and [page] pages are checked whole.
+    /// browser, 1000 with --live]; not with --page or [page] pages, which are checked whole.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     max_pages: Option<u64>,
     /// Emulate prefers-reduced-motion: reduce in the browser. --reduced-motion=false turns off
@@ -180,6 +183,10 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let locale = page::locale(ctx.project.as_ref(), &args.time)?;
     let sites: Vec<&Url> = target.iter().chain(&live).collect();
     let paths = page_paths(&args.page, &sites)?;
+    if args.max_pages.is_some() && !(paths.is_empty() && listed.is_empty()) {
+        let from = if paths.is_empty() { "[page] pages" } else { "--page" };
+        return Err(usage(format!("--max-pages caps a sitemap's pages: these come from {from}")));
+    }
     let target_pages = target.as_ref().map(|base| pages_on(base, &paths, listed)).transpose()?;
     let live_pages = live.as_ref().map(|live| pages_on(live, &paths, listed)).transpose()?;
     if let Some(name) = &args.serve {
@@ -326,7 +333,7 @@ impl Browsing {
 /// Every page of the site at `base` in the browser, at each width.
 fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Result<Vec<Report>> {
     let Browsing { widths, chromium, setup, script, timeout } = browsing;
-    let (urls, cut) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
+    let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
     let slot = slot::browser(timeout)?;
     let mut reports = page::run(&chromium.path, timeout, async |browser| {
         let mut reports = Vec::new();
@@ -423,8 +430,8 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
         anyhow::Ok(reports)
     })??;
     drop(slot);
-    if let Some((cut, first)) = cut.zip(reports.first_mut()) {
-        first.warnings.push(cut);
+    if let Some(first) = reports.first_mut() {
+        first.warnings.extend(notes);
     }
     Ok(reports)
 }
@@ -461,16 +468,17 @@ fn once(list: &mut Vec<String>, item: String) {
 }
 
 /// The pages to check: `[page] pages`, else the first `most` of the sitemap's pages moved onto
-/// `base`, else `base` alone; and the warning when the sitemap lists more.
+/// `base`, else `base` alone; and the warnings of what the caps left out, printed on stderr
+/// too.
 fn pages(
     base: &Url,
     listed: Vec<Url>,
     most: usize,
     timeout: Duration,
     locale: Option<&page::Locale>,
-) -> Result<(Vec<Url>, Option<String>)> {
+) -> Result<(Vec<Url>, Vec<String>)> {
     if !listed.is_empty() {
-        return Ok((listed, None));
+        return Ok((listed, vec![]));
     }
     let client = http(timeout, locale)?.build()?;
     let fetch = |url: &Url| -> Result<Option<String>> {
@@ -489,60 +497,87 @@ fn pages(
         if !xml.contains("<urlset") && !xml.contains("<sitemapindex") {
             continue;
         }
-        let mut found = locs(&xml);
-        // An index lists sitemaps, which list the pages.
+        let (mut urls, mut seen, mut notes, mut early) = (vec![], HashSet::new(), vec![], false);
+        let mut add = |locs: Vec<String>| -> Result<usize> {
+            for loc in locs {
+                let url = moved(base, &loc)?;
+                if seen.insert(url.clone()) {
+                    urls.push(url);
+                }
+            }
+            Ok(seen.len())
+        };
+        // An index lists sitemaps, which list the pages; reading stops once `most` are in.
         if xml.contains("<sitemapindex") {
-            let mut pages = Vec::new();
-            for loc in found {
+            let found = locs(&xml);
+            notes.extend(sitemaps_cut(&bare(&sitemap), found.len()));
+            let (mut found, mut gathered) = (found.into_iter().take(MAX_SITEMAPS), 0);
+            for loc in found.by_ref() {
                 let url = moved(base, &loc)?;
                 let xml =
                     fetch(&url)?.ok_or_else(|| anyhow!("{}: no sitemap there", bare(&url)))?;
                 if !xml.contains("<urlset") {
                     bail!("{}: not a sitemap", bare(&url));
                 }
-                pages.extend(locs(&xml));
+                gathered = add(locs(&xml))?;
+                if gathered >= most {
+                    break;
+                }
             }
-            found = pages;
-        }
-        let (mut urls, mut seen) = (Vec::new(), HashSet::new());
-        for loc in found {
-            let url = moved(base, &loc)?;
-            if seen.insert(url.clone()) {
-                urls.push(url);
-            }
+            early = gathered >= most && found.next().is_some();
+        } else {
+            add(locs(&xml))?;
         }
         if urls.is_empty() {
             bail!("{} lists no pages", bare(&sitemap));
         }
-        let cut = capped(&mut urls, most);
-        return Ok((urls, cut));
+        notes.extend(capped(&mut urls, most, early, &bare(base)));
+        for note in &notes {
+            eprintln!("kit: {note}");
+        }
+        return Ok((urls, notes));
     }
     let sitemap = bare(&base.join(SITEMAPS[0])?);
     eprintln!("kit: no sitemap at {sitemap}: checking {} alone", bare(base));
-    Ok((vec![base.clone()], None))
+    Ok((vec![base.clone()], vec![]))
 }
 
-/// Keeps the first `most` of a sitemap's pages. When it lists more, a note goes to stderr and
-/// the warning returned goes onto the first report, so `--json` shows it too.
-fn capped(urls: &mut Vec<Url>, most: usize) -> Option<String> {
-    if urls.len() <= most {
+/// The warning when an index lists more sitemaps than kit reads.
+fn sitemaps_cut(index: &Url, listed: usize) -> Option<String> {
+    (listed > MAX_SITEMAPS)
+        .then(|| format!("{index} lists {listed} sitemaps: reading the first {MAX_SITEMAPS}"))
+}
+
+/// Keeps the first `most` of the pages of the sitemap of `site`, and returns the warning when it
+/// lists more, or `early`, when its index was read only until `most` were in, at least as many.
+fn capped(urls: &mut Vec<Url>, most: usize, early: bool, site: &Url) -> Option<String> {
+    if urls.len() <= most && !early {
         return None;
     }
+    let least = if early { "at least " } else { "" };
     let warning = format!(
-        "the sitemap lists {} pages: checking the first {most}; --max-pages raises it",
+        "the sitemap of {site} lists {least}{} pages: checking the first {most}; --max-pages \
+         raises it",
         urls.len()
     );
-    eprintln!("kit: {warning}");
     urls.truncate(most);
     Some(warning)
+}
+
+/// Up to `limit` bytes of `reader`, and whether it holds more, which is left unread.
+fn read(reader: impl Read, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut body)?;
+    let over = body.len() as u64 > limit;
+    body.truncate(limit as usize);
+    Ok((body, over))
 }
 
 /// The body of a response, `limit` bytes at most: a larger one fails `over N MB` without being
 /// read further.
 fn body(response: impl Read, limit: u64) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    response.take(limit + 1).read_to_end(&mut body).context("reading the body")?;
-    if body.len() as u64 > limit {
+    let (body, over) = read(response, limit).context("reading the body")?;
+    if over {
         bail!("over {} MB", limit >> 20);
     }
     Ok(body)
@@ -553,7 +588,12 @@ fn body(response: impl Read, limit: u64) -> Result<Vec<u8>> {
 fn sitemap_text(response: impl Read) -> Result<String> {
     let mut body = body(response, SITEMAP_BYTES)?;
     if body.starts_with(&[0x1f, 0x8b]) {
-        body = self::body(GzDecoder::new(&body[..]), SITEMAP_BYTES)?;
+        let unpacked = read(MultiGzDecoder::new(&body[..]), SITEMAP_BYTES);
+        let (unpacked, over) = unpacked.map_err(|error| anyhow!("not valid gzip: {error}"))?;
+        if over {
+            bail!("over {} MB unpacked", SITEMAP_BYTES >> 20);
+        }
+        body = unpacked;
     }
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
