@@ -1721,10 +1721,14 @@ seconds (30 by default):
   file has no lines. The first check reads the whole file, a later one only what it gained,
   and the whole file again when it shrank, another file took its name or the first or last 64
   bytes the checks read changed, as when a log is cut and written again past its old end; a
-  rewrite that keeps both goes unseen. A line still unfinished at a check is kept for the next
-  one up to its last 64 KiB, so a regular expression may miss a match that spans more of a
-  longer line, and `^` does not match where the kept part starts. A marker that was already
-  there before the wait ends it at once;
+  rewrite that keeps both goes unseen. A header rewritten in place has the whole file read
+  again once per change, so a log that rewrites its header on every write is read whole at
+  every check. A check reads for at most 5 seconds, in 1 MiB chunks, and the next one goes on
+  where it stopped without the 200 ms pause, though never twice in a row, so a huge log takes
+  several checks. A line still unfinished at a check is kept for the next one up to its last
+  64 KiB, so a regular expression may miss a match that spans more of a longer line, and `^`
+  does not match where the kept part starts; such a line prints with `…` in front. A marker
+  that was already there before the wait ends it at once;
 - `--pid N`: the process has exited; a zombie counts as exited.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
@@ -1741,12 +1745,15 @@ The line names the marker found, with its line number and text; kit exits with 0
 marker, so the agent reads which one it was. On timeout it exits with 1 and names the last thing
 it saw: the status that came back, the connection error, a missing file, a process still
 running, or for markers all of them with the bytes read and the last line that was not blank
-(`no "ready in" or /(?i)\berror\b/ in 114 B, last line: compiling module 6`). When the
-deadline cuts the last request short and it times out, kit names what the attempt before it
-saw. `--json` prints
-`target`, `ready`, `seconds` and `last` in both cases. `--status` without `--url` and
-`--contains` or `--match` without `--file`, a `--match` that does not parse and a `--contains`
-with a line break exit with 2, and so does a `--timeout` too large for the clock.
+(`no "ready in" or /(?i)\berror\b/ in 114 B, last line: compiling module 6`), with `so far`
+after the size when part of the file was left unread. When the deadline cuts the last
+request short and it times out, kit names what the attempt before it saw. `--json` prints
+`target`, `ready`, `seconds` and `last` in both cases, and `marker`, `kind` and `line`: the
+marker found (the text as given, or `/REGEX/`), `text` or `regex`, and its line number, all
+null when no marker ended the wait. `--status` without `--url` and `--contains` or `--match`
+without `--file`, a `--match` that does not parse (kit prints the last line of the parser's
+error, such as `error: unclosed group`) and a `--contains` with a line break exit with 2, and
+so does a `--timeout` too large for the clock.
 
 ## kit site check — site checks
 
@@ -2396,8 +2403,9 @@ removed old release 20261027T110312Z-0c9a7e1
 ```
 
 1. kit takes the host's lock: it makes the directory `deploy.lock` and writes into it which
-   machine, pid and time hold it. A lock that exists stops the deploy, or a rollback, with that
-   line, and only `deploy list` runs past it. Under the lock kit removes the
+   machine, pid and time hold it. The host answers which release is live, read under the lock
+   it took, or when it refuses the lock. A lock that exists stops the deploy, or a rollback,
+   with that line, and only `deploy list` runs past it. Under the lock kit removes the
    `releases/*.partial` directories that an interrupted upload or a failed removal left; one
    it cannot remove stays, with a warning in the log, and the deploy goes on. Until the switch
    starts (step 4), kit lets the lock go when the deploy ends, also after a failure or a
@@ -2542,9 +2550,29 @@ removed 20261029T181147Z-891cc13
 kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runtime/kit/deploy/web-20261029-201147-deploy.log
 ```
 
-When switching back, `after` for the release switched back to, a removal or the unlock fails
-on the host, kit still prints the outcome, and the error says which release is live. When the
-call that starts the transaction fails, ssh dropping among the causes, kit asks the host's
+Every failure after kit reached the host ends with the outcome, also in `--json`, and a last
+line that says which release is live. One before the switch, under the lock, a failed build,
+upload or start, or a `rollback` that finds no release older than the live one, is the
+`failure`; `current` is unchanged, `previous` and `live` name the release the host answered was
+live when kit took the lock, and the last line is the failure and that release:
+
+```
+$ kit deploy        # exit 1
+kit: build exited with 3: broken; 20261029T141616Z-442bf4d is live; log in runtime/kit/deploy/web-20261029-201147-deploy.log
+```
+
+It says `current is unchanged` instead when nothing is live. A lock call that fails, refused
+because another deploy, rollback or switch holds the lock, or with no answer, as when ssh
+cannot reach the host, gives `"settled": false` and `"live": null`, since whoever holds the
+lock may change what is live: `previous` and the last line name the release the host answered
+was live (`NAME was live when kit asked`), or the line says `kit cannot tell what is live`.
+A signal that came meanwhile puts `interrupted by SIGNAL` before the failure, and kit exits
+with 128 + the signal. Bad
+settings exit 2 and a missing program 3, without the outcome; so does `rollback RELEASE` with
+a RELEASE the host lacks. When switching back, `after` for the release switched back to, a
+removal or the unlock fails on the host, kit still prints the outcome, and the error says
+which release is live. When the call that starts the transaction fails after ssh started,
+ssh dropping among the causes, kit asks the host's
 state whether it started, and takes it as not started only when the host has no state for
 it; when it cannot tell, a state without a heartbeat among the causes, kit says so, leaves the
 release and names `deploy list` and `deploy unlock`. When the transaction's heartbeat goes
@@ -2575,12 +2603,14 @@ limit besides ssh's keepalives, a poll of the state ends after 70 seconds, and e
 call after 60. The build's output, the host's stderr, the transaction's output with `after`'s
 among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
-second run in the same second, and an error quotes its last line. `--json` prints `release`,
-`bytes`, `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
-`rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`,
-`interrupted` (the signal's name, or null), `settled` (false when kit left the transaction to
-the host) and `log`; for `rollback`, `release`, `previous`, `health`, `failure`, `live`,
-`rolled_back`, `error`, `interrupted`, `settled` and `log`; for `list`, `live` and `releases`;
-for `unlock`, `unlocked`. Settings missing or wrong exit 2.
+second run in the same second, and an error quotes its last line. `--json` prints, also when
+the deploy fails before the switch, `release` (null before kit named one), `bytes`,
+`uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell, or nothing
+is live), `rolled_back`, `removed` (the old releases, or the failed one after a switch back),
+`error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
+transaction to the host, or the lock call failed) and `log`; for `rollback`, `release`
+(null when it picked none), `previous`, `health`, `failure`, `live`, `rolled_back`, `error`,
+`interrupted`, `settled` and `log`; for `list`, `live` and `releases`; for `unlock`,
+`unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
