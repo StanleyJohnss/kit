@@ -15,11 +15,12 @@ use url::Url;
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::output::{missing, print_json, short, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::output::{Fail, missing, print_json, short, usage};
+use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::{dev, probe, slot, tools};
 
-/// The checks of one width: a function of `{forbidden, dashes}` that returns `Checked`.
+/// The checks of one width: a function of `{forbidden, dashes}` and `probe::SRONLY` that returns
+/// `Checked`.
 const CHECKS: &str = include_str!("site.js");
 
 /// axe-core, run as an init script so it reaches the page's same-origin frames as well.
@@ -48,8 +49,14 @@ const AUDIT: &str = r#"(async () => {
 /// Desktop and the two phone widths the projects' tests use.
 const WIDTHS: [u32; 3] = [1440, 390, 360];
 
-/// Widths under this emulate a phone, isMobile and touch, as the projects' phone runs do.
-const PHONE: u32 = 600;
+/// Whether an HTML page lacks `<meta name="viewport">`, so that a phone lays it out 980 pixels
+/// wide and a page broken on phones looks fine.
+const NO_VIEWPORT: &str = r#"['text/html', 'application/xhtml+xml'].includes(document.contentType)
+  && !document.querySelector('meta[name="viewport" i]')"#;
+
+/// The problem of a page without a viewport meta tag at phone widths.
+const NO_VIEWPORT_LINE: &str =
+    "viewport: no <meta name=\"viewport\">, so phones lay the page out 980 pixels wide";
 
 /// The problems a page prints; `--json` has all of them.
 const SHOWN: usize = 20;
@@ -87,6 +94,8 @@ pub struct Args {
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
     reduced_motion: Option<bool>,
+    #[command(flatten)]
+    time: page::clock::Time,
     /// Viewport widths, comma-separated, a phone under 600 [default: [site] widths, else
     /// 1440,390,360].
     #[arg(long, value_delimiter = ',')]
@@ -147,39 +156,35 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         url.ok_or_else(|| usage(format!("--live {live}: not an https:// URL")))
     });
     let live = live.transpose()?;
-    if !args.width.is_empty() && target.is_none() && args.serve.is_none() {
+    let browsed = target.is_some() || args.serve.is_some();
+    if !args.width.is_empty() && !browsed {
         return Err(usage("--width goes with TARGET or --serve"));
     }
     let config = ctx.project.as_ref().map(|project| &project.config);
     let listed = config.map_or(&[][..], |config| &config.page.pages);
-    let widths = Some(args.width).filter(|widths| !widths.is_empty());
-    let widths = widths.or_else(|| config.and_then(|config| config.site.widths.clone()));
-    let widths = distinct(widths.unwrap_or_else(|| WIDTHS.to_vec()));
-    browser::check_sizes(&widths, 900)?;
-    // Every page is checked before a server starts or a page loads.
-    let target_pages = target.as_ref().map(|base| pages_on(base, &args.page, listed));
-    let target_pages = target_pages.transpose()?;
-    let live_pages = live.as_ref().map(|live| pages_on(live, &args.page, listed)).transpose()?;
+    // Everything is checked before a server starts or a page loads.
+    let sites: Vec<&Url> = target.iter().chain(&live).collect();
+    let paths = page_paths(&args.page, &sites)?;
+    let target_pages = target.as_ref().map(|base| pages_on(base, &paths, listed)).transpose()?;
+    let live_pages = live.as_ref().map(|live| pages_on(live, &paths, listed)).transpose()?;
     if args.serve.is_some() {
-        for page in &args.page {
-            dev::stand_in(page)
-                .map_err(|_| usage(format!("--page {page}: with --serve a path such as /a/")))?;
-        }
+        pages_on(&Url::parse("http://localhost/")?, &paths, listed)?;
     }
     let timeout = Duration::from_secs(args.timeout);
+    let browsing = browsed.then(|| Browsing::new(ctx, &args, timeout)).transpose()?;
     // Kept until the results have printed, when a server kit started stops.
     let served = args.serve.as_deref().map(|name| dev::serve(ctx, name, "/")).transpose()?;
     let base = match &served {
         Some(served) => {
             let base = Url::parse(&served.url)?;
-            let pages = pages_on(&base, &args.page, listed)?;
+            let pages = pages_on(&base, &paths, listed)?;
             Some((base, pages))
         }
         None => target.zip(target_pages),
     };
     let mut groups = Vec::new();
-    if let Some((base, listed)) = base {
-        let reports = browse(ctx, &base, listed, &widths, timeout, args.reduced_motion)?;
+    if let Some(((base, listed), browsing)) = base.zip(browsing) {
+        let reports = browse(browsing, &base, listed)?;
         groups.push((base, reports));
     }
     if let Some((live, listed)) = live.zip(live_pages) {
@@ -211,45 +216,79 @@ fn distinct(mut widths: Vec<u32>) -> Vec<u32> {
     widths
 }
 
-/// The pages `--page` names on `base`, else `[page] pages` there; none leaves the sitemap.
-/// A `--page` is a path on the site, or a URL on its origin whose path is joined to `base`, so
-/// that a user name and password in `base` stay.
-fn pages_on(base: &Url, given: &[String], listed: &[String]) -> Result<Vec<Url>> {
-    if given.is_empty() {
-        return joined(base, listed);
-    }
-    let on = |page: &String| {
-        let url = Url::parse(page).ok().filter(|url| url.origin() == base.origin());
+/// The `--page` values as paths: a URL on the origin of one of `sites` gives its path, query
+/// and fragment, which go onto every site checked, as a sitemap's URLs do.
+fn page_paths(given: &[String], sites: &[&Url]) -> Result<Vec<String>> {
+    let stand_in = Url::parse("http://localhost/")?;
+    let path = |page: &String| {
+        let url = Url::parse(page).ok();
+        let url = url.filter(|url| sites.iter().any(|site| site.origin() == url.origin()));
         let path = url.as_ref().map_or(page.as_str(), |url| &url[url::Position::BeforePath..]);
-        page::on_site(base, path).ok_or_else(|| {
-            let site = base.origin().ascii_serialization();
-            usage(format!("--page {page}: not a path or a URL on {site}"))
+        page::on_site(&stand_in, path).map(|_| path.to_owned()).ok_or_else(|| {
+            let sites: Vec<String> =
+                sites.iter().map(|site| site.origin().ascii_serialization()).collect();
+            match sites.is_empty() {
+                true => usage(format!("--page {page}: not a path such as /pricing/")),
+                false => {
+                    usage(format!("--page {page}: not a path or a URL on {}", sites.join(" or ")))
+                }
+            }
         })
     };
-    given.iter().map(on).collect()
+    given.iter().map(path).collect()
+}
+
+/// The pages of `paths` on `base`, each once, else `[page] pages` there; none leaves the
+/// sitemap. The paths join to `base`, so a user name and password in it stay.
+fn pages_on(base: &Url, paths: &[String], listed: &[String]) -> Result<Vec<Url>> {
+    let mut urls = match paths.is_empty() {
+        true => joined(base, listed)?,
+        false => {
+            let on = |path: &String| page::on_site(base, path);
+            let urls = paths.iter().map(on).collect::<Option<Vec<_>>>();
+            urls.ok_or_else(|| usage(format!("--page: not a path on {}", bare(base))))?
+        }
+    };
+    let mut seen = HashSet::new();
+    urls.retain(|url| seen.insert(url.clone()));
+    Ok(urls)
+}
+
+/// What the browser checks need, made before a dev server starts: the widths, Chromium, the
+/// page setup and the check script.
+struct Browsing {
+    widths: Vec<u32>,
+    chromium: tools::Found,
+    setup: Setup,
+    script: String,
+    timeout: Duration,
+}
+
+impl Browsing {
+    fn new(ctx: &Ctx, args: &Args, timeout: Duration) -> Result<Browsing> {
+        let config = ctx.project.as_ref().map(|project| &project.config);
+        let widths = Some(args.width.clone()).filter(|widths| !widths.is_empty());
+        let widths = widths.or_else(|| config.and_then(|config| config.site.widths.clone()));
+        let widths = distinct(widths.unwrap_or_else(|| WIDTHS.to_vec()));
+        browser::check_sizes(&widths, 900)?;
+        let forbidden = config.map_or(&[][..], |config| &config.site.forbidden);
+        // An empty word would match beside every punctuation mark.
+        if forbidden.iter().any(|word| word.trim().is_empty()) {
+            return Err(usage("[site] forbidden: an empty word"));
+        }
+        let dashes = config.and_then(|config| config.site.dashes).unwrap_or(true);
+        let options = serde_json::json!({ "forbidden": forbidden, "dashes": dashes });
+        let script = format!("({CHECKS})({options}, {})", probe::SRONLY);
+        let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+        let chromium = tools::chromium().map_err(missing)?;
+        Ok(Browsing { widths, chromium, setup, script, timeout })
+    }
 }
 
 /// Every page of the site at `base` in the browser, at each width.
-fn browse(
-    ctx: &Ctx,
-    base: &Url,
-    listed: Vec<Url>,
-    widths: &[u32],
-    timeout: Duration,
-    reduced_motion: Option<bool>,
-) -> Result<Vec<Report>> {
-    let config = ctx.project.as_ref().map(|project| &project.config);
-    let forbidden = config.map_or(&[][..], |config| &config.site.forbidden);
-    // An empty word would match beside every punctuation mark.
-    if forbidden.iter().any(|word| word.trim().is_empty()) {
-        return Err(usage("[site] forbidden: an empty word"));
-    }
+fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>) -> Result<Vec<Report>> {
+    let Browsing { widths, chromium, setup, script, timeout } = browsing;
     let urls = pages(base, listed, timeout)?;
-    let dashes = config.and_then(|config| config.site.dashes).unwrap_or(true);
-    let options = serde_json::json!({ "forbidden": forbidden, "dashes": dashes });
-    let script = format!("({CHECKS})({options})");
-    let setup = page::setup(ctx.project.as_ref(), reduced_motion);
-    let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
     let reports = page::run(&chromium.path, timeout, async |browser| {
         let mut reports = Vec::new();
@@ -265,27 +304,35 @@ fn browse(
             let mut report = Report::new(bare(url).as_str());
             // Each axe line with the widths that found it, and the widths audited.
             let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
-            for &width in widths {
-                let view = View::new(width, 900, None, width < PHONE, false);
+            for &width in &widths {
+                let phone = width < browser::PHONE;
+                let view = View::new(width, 900, None, phone, false);
                 let visit = page::visit(browser, &load, view, async |page| {
                     let checked: Checked = evaluate(page, script.clone()).await?;
                     let overflow = probe::overflow(page).await?;
+                    let no_viewport =
+                        phone && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
                     // A failed audit, such as the page's own axe-core already running, is one
                     // problem and keeps what the width found.
                     let axe: Vec<String> = match evaluate(page, AUDIT.to_owned()).await {
                         Err(Stop::Failed(error)) => vec![format!("axe failed: {error:#}")],
                         axe => axe?,
                     };
-                    Ok((checked, overflow, axe))
+                    Ok((checked, overflow, no_viewport, axe))
                 });
                 let visit = match visit.await {
                     Ok(visit) => visit,
+                    // A setting Chromium refused, such as the time zone, is no problem of the
+                    // page: it stops the check with exit 2.
+                    Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
+                        return Err(error);
+                    }
                     Err(error) => {
                         report.problems.push(format!("{width} {error:#}"));
                         break;
                     }
                 };
-                let (checked, overflow, axe) = visit.value;
+                let (checked, overflow, no_viewport, axe) = visit.value;
                 if report.status.is_none() && checked.status != 0 {
                     report.status = Some(checked.status);
                     if checked.status != 200 {
@@ -306,9 +353,14 @@ fn browse(
                 for warning in visit.warnings {
                     once(&mut report.warnings, warning);
                 }
+                if no_viewport {
+                    once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
+                }
                 audited.push(width);
+                // One line per rule, with the first width's elements: the count of elements
+                // and the first of them often differ between widths.
                 for line in axe {
-                    match found_axe.iter_mut().find(|(found, _)| *found == line) {
+                    match found_axe.iter_mut().find(|(found, _)| rule(found) == rule(&line)) {
                         Some((_, at)) if at.last() != Some(&width) => at.push(width),
                         Some(_) => {}
                         None => found_axe.push((line, vec![width])),
@@ -320,14 +372,19 @@ fn browse(
             }
             reports.push(report);
         }
-        reports
-    })?;
+        anyhow::Ok(reports)
+    })??;
     drop(slot);
     Ok(reports)
 }
 
-/// An axe line as it is when every audited width found it, else with the widths that did after
-/// its rule: `axe target-size (390,360): …`.
+/// The rule of an axe line, `axe RULE` or `axe failed`.
+fn rule(line: &str) -> &str {
+    line.split_once(": ").map_or(line, |(rule, _)| rule)
+}
+
+/// An axe line as it is when every audited width found its rule, else with the widths that did
+/// after the rule: `axe target-size (390,360): …`.
 fn at_widths(line: String, at: &[u32], audited: &[u32]) -> String {
     if at == audited {
         return line;

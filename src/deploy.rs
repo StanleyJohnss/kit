@@ -24,6 +24,7 @@ use crate::Ctx;
 use crate::gitea::git;
 use crate::output::{missing, print_json, short, size, usage};
 use crate::project::{default_out, new_log, stamp, words};
+use crate::shell::quote;
 use crate::ssh::host_name;
 use crate::{process, tools, wait};
 
@@ -1552,11 +1553,6 @@ fn release_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-}
-
-/// A word the host's shell reads back as `text`.
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// Who holds the host's lock: this machine, kit's pid and the time, for the error another
