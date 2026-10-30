@@ -513,9 +513,9 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
 - `expect-text = "..."`, with `in = "CSS"` for the first match instead of the page: the visible
   text contains the string, ignoring case and runs of spaces as `click-text` does; with
   `exact = true` the whole visible text, runs of spaces as one and case kept, equals it. The
-  text of an open shadow root stands where its host is and slotted text where its slot is, as
-  the page shows them, and a hidden `in` element has none.
-  FAIL prints the first 120 characters of the text searched.
+  text of open shadow roots follows the element's own in both forms, not where its host
+  stands (`Total due 12 €` for `Total <x-price> due` with `12 €` in its shadow root), and a
+  hidden `in` element has none. FAIL prints the first 120 characters of the text searched.
 - `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
   `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
   a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the

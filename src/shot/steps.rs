@@ -1475,39 +1475,21 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
     }
     return found;
   };
+  // innerText gives a hidden element's whole text and leaves out shadow roots, so a hidden
+  // element has none and the visible text of open shadow roots follows the element's own.
   const rendered = (node) =>
     node.getClientRects().length > 0 || getComputedStyle(node).display === 'contents';
-  // The visible text of an element, spaces flattened, in the order the page shows it: an open
-  // shadow root's text where its host is and slotted nodes where their slot is, so a hidden
-  // element has none. innerText gives the text of a subtree with no shadow host or slot in it;
-  // a block or a <br> stands for a space, as innerText's line breaks do once flattened.
-  const visibleText = (scope) => {
-    // The elements innerText cannot read: shadow hosts, slots and their composed ancestors.
-    const composed = new Set();
-    const inside = scope.shadowRoot ? all('*', scope.shadowRoot) : [];
-    for (let node of [scope, ...all('*', scope), ...inside]) {
-      if (!node.shadowRoot && node.localName !== 'slot') continue;
-      while (node && !composed.has(node)) {
-        composed.add(node);
-        node = node.parentNode instanceof ShadowRoot ? node.parentNode.host : node.parentNode;
+  const shadowText = (root) => {
+    const parts = [];
+    for (const node of [root, ...root.querySelectorAll('*')]) {
+      if (!node.shadowRoot || !rendered(node)) continue;
+      for (const child of node.shadowRoot.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) parts.push(child.data);
+        else if (child instanceof HTMLElement && rendered(child)) parts.push(child.innerText);
       }
+      parts.push(shadowText(node.shadowRoot));
     }
-    // The nodes the page shows in place of an element's children.
-    const showing = (node) => {
-      const assigned = node.localName === 'slot' ? node.assignedNodes({ flatten: true }) : [];
-      return assigned.length ? assigned : [...(node.shadowRoot ?? node).childNodes];
-    };
-    const text = (node) => {
-      if (node.nodeType === Node.TEXT_NODE) return node.data;
-      if (!(node instanceof Element) || !rendered(node)) return '';
-      if (node.localName === 'br') return ' ';
-      const inner = composed.has(node)
-        ? showing(node).map(text).join('')
-        : (node.innerText ?? node.textContent);
-      const display = getComputedStyle(node).display;
-      return display.startsWith('inline') || display === 'contents' ? inner : ` ${inner} `;
-    };
-    return flat(text(scope));
+    return parts.join(' ');
   };
   const matches = (count) => (count === 1 ? '1 match' : `${count} matches`);
   switch (check.kind) {
@@ -1529,7 +1511,7 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
       if (!scope) return [false, `no match for ${check.in}`];
       if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
       const wanted = flat(check.text);
-      const text = visibleText(scope);
+      const text = flat(`${scope.innerText} ${shadowText(scope)}`);
       if (check.exact) {
         const seen = `"${cut(text, 120)}"`;
         return text === wanted ? [true, seen] : [false, `the text is ${seen}`];
