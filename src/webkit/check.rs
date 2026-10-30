@@ -63,9 +63,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         url::Url::parse(url).map_err(|error| usage(format!("{url}: {error}")))?;
     }
     browser::check_sizes(&[args.width], args.height)?;
-    if args.dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
-        return Err(usage("the device pixel ratio must be 0.25 to 8"));
-    }
+    browser::check_dpr(args.dpr)?;
     let view = View::new(args.width, args.height, args.dpr, args.mobile, args.dark);
     let setup = page::setup(None, Some(args.reduced_motion), &args.time)?;
     let found = tools::webkit().map_err(output::missing)?;

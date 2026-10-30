@@ -3,7 +3,7 @@
 //! only once it has the tab's emulation and bootstrap script. One task reads WebKit's events and
 //! hands each to its tab.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -134,7 +134,12 @@ impl Browser {
             view,
             reduced_motion: setup.reduced_motion,
             timezone: setup.timezone.clone(),
-            bootstrap: bootstrap.join(";\n"),
+            // One throwing script, or one that ends in a `//` comment, leaves the next whole.
+            bootstrap: bootstrap
+                .iter()
+                .map(|script| format!("try {{\n{script}\n}} catch {{}}"))
+                .collect::<Vec<_>>()
+                .join("\n;\n"),
             inner: Mutex::new(Inner { ready: Some(ready), ..Inner::default() }),
         });
         lock(&self.tabs).open.push(state.clone());
@@ -230,7 +235,7 @@ pub(super) struct State {
     view: View,
     reduced_motion: bool,
     timezone: Option<Zone>,
-    /// Playwright's prelude and the page scripts, as one source.
+    /// Playwright's prelude and the page scripts, each in a block of its own, as one source.
     bootstrap: String,
     inner: Mutex<Inner>,
 }
@@ -240,6 +245,8 @@ pub(super) struct Inner {
     /// The target that shows the page, once the first one is set up; None once that target
     /// ended with no other committed in its place.
     pub current: Option<String>,
+    /// The tab's page targets that exist: created and not yet destroyed.
+    targets: HashSet<String>,
     /// The main frame's document in each target.
     pub documents: HashMap<String, Document>,
     /// Tells `Browser::page` how the first target's setup went.
@@ -291,6 +298,7 @@ impl State {
             "Target.targetCreated" if params["targetInfo"]["type"] == "page" => {
                 let info = &params["targetInfo"];
                 if let Some(target) = info["targetId"].as_str() {
+                    inner.targets.insert(target.to_owned());
                     let (paused, provisional) =
                         (info["isPaused"] == true, info["isProvisional"] == true);
                     let (pipe, state, target) = (pipe.clone(), self.clone(), target.to_owned());
@@ -308,6 +316,7 @@ impl State {
                     if inner.current.as_deref() == Some(target) {
                         inner.current = None;
                     }
+                    inner.targets.remove(target);
                     inner.documents.remove(target);
                     inner.gone(target);
                 }
@@ -350,6 +359,8 @@ impl State {
         deadline: Instant,
     ) -> Result<Document> {
         let View { width, height, dpr, mobile, dark } = self.view;
+        // The main frame comes in getResourceTree's answer, sent right after Page.enable.
+        const TREE: usize = 1;
         let mut calls = vec![
             ("Page.enable", json!({})),
             ("Page.getResourceTree", json!({})),
@@ -396,13 +407,14 @@ impl State {
         let (replies, _) = try_join(try_join_all(calls), try_join_all(proxy_calls))
             .await
             .map_err(|error| self.refused(error))?;
-        Document::of(&replies[1]["frameTree"]["frame"]).context("WebKit gave no main frame")
+        Document::of(&replies[TREE]["frameTree"]["frame"]).context("WebKit gave no main frame")
     }
 
-    /// A time zone WebKit does not know as a usage error that names where it was set.
+    /// A time zone WebKit calls invalid as a usage error that names where it was set; any other
+    /// failure, such as a missing method, keeps WebKit's message.
     fn refused(&self, error: anyhow::Error) -> anyhow::Error {
         match &self.timezone {
-            Some(zone) if format!("{error:#}").contains("Page.setTimeZone:") => {
+            Some(zone) if format!("{error:#}").contains("Page.setTimeZone: Invalid time zone") => {
                 usage(format!("{}: {}: WebKit does not know it", zone.from, zone.name))
             }
             _ => error,
@@ -427,6 +439,10 @@ async fn start(
         let document = state.set_up(&pipe, proxy, &target, !provisional, deadline).await?;
         {
             let mut inner = state.lock();
+            // A target destroyed while it was set up is gone, as a call to it would say.
+            if !inner.targets.contains(&target) {
+                bail!("WebKit: {MISSING}");
+            }
             inner.documents.entry(target.clone()).or_insert(document);
             if !provisional {
                 inner.current = Some(target.clone());

@@ -2,7 +2,7 @@
 //! evaluate scripts. The methods match `page::Page`'s.
 
 use std::pin::pin;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use futures::future::{Either, select};
@@ -105,11 +105,38 @@ impl Tab {
             }
         };
         // Dropping the losing call gives up its place among the pipe's pending calls.
-        match select(pin!(self.run(proxy, &target, expression)), pin!(went)).await {
+        let outcome = match select(pin!(self.run(proxy, &target, expression)), pin!(went)).await {
             Either::Left((value, _)) => value,
-            // The current target ending with no commit is a crash, which a retry cannot mend.
-            Either::Right(_) if self.current().is_none() => Err((ended(), true)),
             Either::Right(_) => Err((Stop::Reloaded(None), true)),
+        };
+        match outcome {
+            // The current target ending with no commit is a crash, which a retry cannot mend.
+            Err((Stop::Reloaded(_), reached)) if self.crashed(&target).await => {
+                Err((ended(), reached))
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Whether `target` ended with no target committed in its place. A call to it may fail
+    /// before the router has handled its end, so this waits up to 100 ms for the current
+    /// target to move off it.
+    async fn crashed(&self, target: &str) -> bool {
+        let until = Instant::now() + Duration::from_millis(100);
+        loop {
+            let current = self.current();
+            if current.as_deref() != Some(target) || Instant::now() >= until {
+                return current.is_none();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Lets WebKit drop the object a result names, without waiting for its answer.
+    fn release(&self, proxy: &str, target: &str, result: &Value) {
+        if let Some(object) = result["objectId"].as_str() {
+            let release = json!({ "objectId": object });
+            self.pipe.notify_target(proxy, target, "Runtime.releaseObject", release);
         }
     }
 
@@ -133,6 +160,7 @@ impl Tab {
             (stop(error), reached)
         })?;
         if ran["wasThrown"] == true {
+            self.release(proxy, target, &ran["result"]);
             return Err((thrown(&ran["result"]), true));
         }
         let result = &ran["result"];
@@ -143,14 +171,10 @@ impl Tab {
         let this = "function () { return this; }";
         let settle = json!({ "objectId": object, "functionDeclaration": this, "awaitPromise": true, "returnByValue": true });
         let settled = call("Runtime.callFunctionOn", settle).await;
-        self.pipe.notify_target(
-            proxy,
-            target,
-            "Runtime.releaseObject",
-            json!({ "objectId": object }),
-        );
+        self.release(proxy, target, result);
         let settled = settled.map_err(|error| (stop(error), true))?;
         if settled["wasThrown"] == true {
+            self.release(proxy, target, &settled["result"]);
             return Err((thrown(&settled["result"]), true));
         }
         Ok(settled["result"].get("value").cloned().unwrap_or(Value::Null))
