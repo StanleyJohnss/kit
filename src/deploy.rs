@@ -1770,14 +1770,16 @@ exit "$code"
     fn after_failure_switches_back() {
         let bench = Bench::new("after");
         let first = bench.deploy(&bench.target(None), "1");
-        // Output that is no UTF-8 reaches the log as it is.
-        let after =
-            "cat version > ../../after; printf '\\377\\n'; echo broken; [ \"$(cat version)\" = 1 ]";
+        // Output that is no UTF-8 reaches the log as it is, and backslashes stay in the line
+        // kit quotes, which dash's echo would read as escapes.
+        let after = "cat version > ../../after; printf '\\377\\nbroken C:\\\\cache\\n'; \
+                     [ \"$(cat version)\" = 1 ]";
         let target = Target { after: after.into(), ..bench.target(None) };
         let failed = bench.deploy(&target, "2");
-        assert_eq!(failed.failure.as_deref(), Some("stub: after exited with 1: broken"));
-        assert!(bench.state().contains("\nafter 1 broken\n"));
-        assert!(fs::read(&bench.log).unwrap().windows(9).any(|bytes| bytes == b"\xff\nbroken\n"));
+        let quoted = Some("stub: after exited with 1: broken C:\\cache");
+        assert_eq!(failed.failure.as_deref(), quoted);
+        assert!(bench.state().contains("\nafter 1 broken C:\\cache\n"));
+        assert!(fs::read(&bench.log).unwrap().windows(8).any(|bytes| bytes == b"\xff\nbroken"));
         assert!(failed.settled && failed.rolled_back && failed.error.is_none());
         assert_eq!(failed.live.as_deref(), Some(first.release.as_str()));
         assert_eq!(failed.removed, vec![failed.release.clone()]);

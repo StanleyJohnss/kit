@@ -9,6 +9,10 @@ base=$2
 shift 2
 runs=$base/runs
 
+# Prints its arguments and a newline as they are: dash's echo reads backslashes, and lines
+# carry paths and the output of `after`.
+say() { printf '%s\n' "$*"; }
+
 # The release `current` links to, or nothing.
 live() {
     target=$(readlink "$base/current" 2>/dev/null) || target=
@@ -18,11 +22,11 @@ live() {
 # Points current at release $1 in one rename.
 switch() {
     if [ ! -d "$base/releases/$1" ]; then
-        echo "kit: no release $1 in $base/releases" >&2
+        say "kit: no release $1 in $base/releases" >&2
         return 1
     fi
     if [ -e "$base/current" ] && [ ! -L "$base/current" ]; then
-        echo "kit: $base/current is not a link; move it away first" >&2
+        say "kit: $base/current is not a link; move it away first" >&2
         return 1
     fi
     rm -f "$base/current.next" || return 1
@@ -88,7 +92,7 @@ remove() {
 unlock() {
     if [ $# -gt 0 ] && [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$1" ]; then
         echo "run not-ours"
-        echo "kit: $base/deploy.lock is no longer this deploy's; left as it is" >&2
+        say "kit: $base/deploy.lock is no longer this deploy's; left as it is" >&2
         return 1
     fi
     rm -rf -- "$base/deploy.lock"
@@ -98,7 +102,7 @@ unlock() {
 lines() {
     count=0
     while IFS= read -r _; do count=$((count + 1)); done <"$1"
-    echo "$count"
+    say "$count"
 }
 
 # Whether the heartbeat of transaction $1 is fresh at the time $2: the switch rewrites
@@ -126,7 +130,7 @@ switching() {
         name=${file##*/}
         name=${name%.state}
         if [ -f "$file" ] && running "$name"; then
-            echo "$runs/$name.beat"
+            say "$runs/$name.beat"
             return 0
         fi
     done
@@ -176,7 +180,7 @@ transact() {
     # Runs `after` and records `$1 CODE LAST`: its exit code and the last line of its output,
     # read from the output's last 4 KiB at most, so a long output costs no more. Sets code.
     step() {
-        if [ -n "$command" ]; then echo "== kit deploy after $(live)"; fi
+        if [ -n "$command" ]; then say "== kit deploy after $(live)"; fi
         from=$(($(size)))
         after "$seconds" "$command"
         code=$?
@@ -263,14 +267,14 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
     shift
     for path; do
         if [ ! -e "$base/shared/$path" ]; then
-            echo "kit: $base/shared/$path is missing; create it on the host first" >&2
+            say "kit: $base/shared/$path is missing; create it on the host first" >&2
             exit 1
         fi
     done
     mkdir -p "$base/releases"
     cd "$base/releases"
     if [ -e "$name" ]; then
-        echo "kit: $base/releases/$name exists" >&2
+        say "kit: $base/releases/$name exists" >&2
         exit 1
     fi
     rm -rf -- "$name.partial"
@@ -284,7 +288,7 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
         dir=$name.partial/$path
         while dir=$(dirname -- "$dir") && [ "$dir" != "$name.partial" ]; do
             if [ -L "$dir" ]; then
-                echo "kit: $base/releases/$name/${dir#*/} is a link; shared $path cannot go in it" >&2
+                say "kit: $base/releases/$name/${dir#*/} is a link; shared $path cannot go in it" >&2
                 exit 1
             fi
         done
@@ -300,7 +304,7 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
     # connection: HUP ignored, as nohup does, stdin from /dev/null and output to ID.out; then
     # `run started` once its first heartbeat is there.
     if [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$4" ]; then
-        echo "kit: $base/deploy.lock is not this deploy's" >&2
+        say "kit: $base/deploy.lock is not this deploy's" >&2
         exit 1
     fi
     mkdir -p "$runs"
@@ -334,7 +338,7 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
         sleep 0.2 2>/dev/null || sleep 1
     done
     if [ ! -s "$runs/$1.beat" ]; then
-        echo "kit: the switch did not start; see $runs/$1.out" >&2
+        say "kit: the switch did not start; see $runs/$1.out" >&2
         exit 1
     fi
     echo "run started"
@@ -359,7 +363,7 @@ status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after 
     beating "$1" "$(date +%s)" || running=
     finished=
     while IFS= read -r line; do
-        echo "state $line"
+        say "state $line"
         case $line in done\ *) finished=1 ;; esac
     done <"$state"
     if [ -n "$finished" ] || [ -n "$running" ]; then
@@ -384,12 +388,12 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
         if [ -d "$base/deploy.lock" ]; then
             owner=$(cat "$base/deploy.lock/owner" 2>/dev/null) || owner=
             if beat=$(switching); then
-                echo "kit: $base is locked by the switch ${owner:-a deploy} started, which still runs and lets the lock go when it ends; if no switch runs, as when the clock went back, remove $beat and run kit deploy unlock" >&2
+                say "kit: $base is locked by the switch ${owner:-a deploy} started, which still runs and lets the lock go when it ends; if no switch runs, as when the clock went back, remove $beat and run kit deploy unlock" >&2
             else
-                echo "kit: $base is locked by ${owner:-a deploy that is starting}; if it is gone, run kit deploy unlock" >&2
+                say "kit: $base is locked by ${owner:-a deploy that is starting}; if it is gone, run kit deploy unlock" >&2
             fi
         else
-            echo "kit: $error" >&2
+            say "kit: $error" >&2
         fi
         exit 1
     fi
@@ -399,11 +403,11 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
     fi
     # A leftover that cannot go, such as files the app wrote as another user, must not stop
     # every deploy and rollback: `list` skips it.
-    rm -rf -- "$base"/releases/*.partial || echo "kit: a releases/*.partial stays; remove it on the host" >&2
+    rm -rf -- "$base"/releases/*.partial || say "kit: a releases/*.partial stays; remove it on the host" >&2
     ;;
 unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock go itself.
     if [ $# -eq 0 ] && beat=$(switching); then
-        echo "kit: a switch still runs, its heartbeat $beat is fresh, and lets the lock go when it ends; left as it is. If no switch runs, as when the clock went back, remove that file and run kit deploy unlock again" >&2
+        say "kit: a switch still runs, its heartbeat $beat is fresh, and lets the lock go when it ends; left as it is. If no switch runs, as when the clock went back, remove that file and run kit deploy unlock again" >&2
         exit 1
     fi
     unlock "$@"
@@ -411,31 +415,31 @@ unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock 
 list) # The live release and every release kit named, one per line with a prefix, since a
     # login script on the host may print lines of its own.
     current=$(live)
-    echo "live $current"
+    say "live $current"
     if [ -n "$current" ] && [ -f "$base/releases/$current.previous" ]; then
-        echo "before $(cat "$base/releases/$current.previous")"
+        say "before $(cat "$base/releases/$current.previous")"
     fi
     for dir in "$base"/releases/*; do
-        if named "$dir"; then echo "release ${dir##*/}"; fi
+        if named "$dir"; then say "release ${dir##*/}"; fi
     done
     ;;
 remove) # NAME...: never the live one.
     current=$(live)
     for name; do
         case $name in '' | .* | */*)
-            echo "kit: $name is not a release name" >&2
+            say "kit: $name is not a release name" >&2
             exit 2
             ;;
         esac
         if [ "$name" = "$current" ]; then
-            echo "kit: $name is live; not removed" >&2
+            say "kit: $name is live; not removed" >&2
             exit 1
         fi
         remove "$name"
     done
     ;;
 *)
-    echo "kit: unknown action $action" >&2
+    say "kit: unknown action $action" >&2
     exit 2
     ;;
 esac
