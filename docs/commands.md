@@ -100,6 +100,11 @@ come from the transcript study described there.
   then SIGKILL after 5 s), removes the profile, the log, `use.lock` and its pidfile, and exits;
   the empty `launch.lock` stays, since a command may already hold it open. The next command
   starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
+  A command that starts a Chromium also removes the other `<state>/browser/<hash>/`
+  directories unused for 7 days: no keeper runs for them, nobody holds their `launch.lock`
+  or `use.lock`, and neither the directory nor anything directly in it changed in that time.
+  It removes each under its `launch.lock`; a command that opened that lock meanwhile sees
+  the file gone once it gets the lock and makes the directory again.
 - Commands that use the browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
   Chromium at once; `kit film render --jobs N` takes one per tab. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
