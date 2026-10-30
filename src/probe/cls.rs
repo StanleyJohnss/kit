@@ -14,14 +14,16 @@ const OBSERVE: &str = include_str!("cls.js");
 /// The pause after each step of the scroll, for lazy content to come in.
 const STEP: Duration = Duration::from_millis(100);
 
-/// The time the read at load gets when `--timeout` has run out before it.
-const GRACE: Duration = Duration::from_secs(2);
+/// The least time a read of the scroll needs; a step with less left before the deadline is not
+/// taken.
+const LEAST: Duration = Duration::from_millis(250);
+
+/// The time the read at load, and the last read of a scroll the deadline stops, get past
+/// `--timeout` at most.
+const GRACE: Duration = Duration::from_millis(500);
 
 /// Google's limit of a good cumulative layout shift; a score over it, as printed, is a problem.
 const LIMIT: f64 = 0.1;
-
-const MISSING: &str = "--cls: the page has no layout-shift entries";
-const LATE: &str = "--cls: the page did not answer within --timeout";
 
 /// The script that installs the observer, for the page's setup.
 pub fn observe() -> String {
@@ -35,14 +37,22 @@ pub struct Cls {
     pub shifts: Vec<Shift>,
 }
 
-/// A layout shift: its value, its time in ms since the navigation started, its phase (`load`,
-/// `scroll`, or `back` after the scroll back to the top), the scroll it was read at (none at
-/// load) and the elements that moved, largest first.
+/// Where a shift came: at load, on the scroll, or back at the top after it.
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Load,
+    Scroll,
+    Back,
+}
+
+/// A layout shift: its value, its time in ms since the navigation started, its phase, the
+/// scroll it was read at (none at load) and the elements that moved, largest first.
 #[derive(Deserialize, Serialize)]
 pub struct Shift {
     value: f64,
     at: f64,
-    phase: String,
+    phase: Phase,
     scroll: Option<f64>,
     sources: Vec<String>,
 }
@@ -56,44 +66,39 @@ struct Read {
     moved: bool,
 }
 
-/// What a step gives: a read, or no reader in the page, or no answer in time.
-enum Step {
-    Read(Read),
-    Missing,
-    Late,
-}
-
 /// The shifts at load, or the warning why there are none: what `measure` takes from a read
 /// before the crops.
 pub type Early = Result<Vec<Shift>, String>;
 
-/// Calls the page's reader for `step`, bounded by what is left to `deadline`, or `least`.
-async fn read(page: &Page, step: &str, deadline: Instant, least: Duration) -> Result<Step, Stop> {
+/// Calls the page's reader for `step`, bounded by what is left to `deadline`, or `least`. The
+/// inner error is the warning of a page without a reader or one that did not answer in time.
+async fn read(
+    page: &Page,
+    step: &str,
+    deadline: Instant,
+    least: Duration,
+) -> Result<Result<Read, String>, Stop> {
     let left = deadline.saturating_duration_since(Instant::now()).max(least);
     let call = format!("globalThis[Symbol.for('kit.cls')]?.({}) ?? null", serde_json::json!(step));
     match tokio::time::timeout(left, evaluate::<Option<Read>>(page, call)).await {
-        Ok(Ok(Some(read))) => Ok(Step::Read(read)),
-        Ok(Ok(None)) => Ok(Step::Missing),
+        Ok(Ok(Some(read))) => Ok(Ok(read)),
+        Ok(Ok(None)) => Ok(Err("--cls: the page has no layout-shift entries".to_owned())),
         Ok(Err(stop)) => Err(stop),
-        Err(_) => Ok(Step::Late),
+        Err(_) => Ok(Err("--cls: the page did not answer within --timeout".to_owned())),
     }
 }
 
 /// The shifts since the page started, read before the crops, whose relayouts are no shifts of
 /// the page's.
 pub async fn load(page: &Page, deadline: Instant) -> Result<Early, Stop> {
-    Ok(match read(page, "load", deadline, GRACE).await? {
-        Step::Read(read) => Ok(read.shifts),
-        Step::Missing => Err(MISSING.to_owned()),
-        Step::Late => Err(LATE.to_owned()),
-    })
+    Ok(read(page, "load", deadline, GRACE).await?.map(|read| read.shifts))
 }
 
 /// Reads the shifts since the page started, unless `early` holds them, then scrolls the page
 /// to the top, to the bottom one viewport at a time and back, and reads the shifts of each
-/// step. With `early` the shifts read at the top are the crops' and left out. Gives None with
-/// a warning when the page has no reader, and the shifts so far with one when `deadline` or a
-/// page that does not answer stops the scroll.
+/// step. With `early` the shifts read at the top are those since the crops began, which are
+/// left out. Gives None with a warning when the page has no reader, and the shifts so far with
+/// one when `deadline` or a page that does not answer stops the scroll.
 pub async fn measure(
     page: &Page,
     deadline: Instant,
@@ -120,24 +125,14 @@ async fn scroll(
     keep: bool,
     shifts: &mut Vec<Shift>,
 ) -> Result<Option<String>, Stop> {
-    let ran_out = |read: &Read| {
-        let (y, height) = (read.y, read.height);
-        format!("--cls: --timeout ran out at {y}px of {height}px")
-    };
-    if Instant::now() >= deadline {
-        return Ok(Some(
-            "--cls: --timeout ran out before the scroll, so only the shifts at load count"
-                .to_owned(),
-        ));
+    if Instant::now() + LEAST >= deadline {
+        let warning =
+            "--cls: --timeout ran out before the scroll, so only the shifts at load count";
+        return Ok(Some(warning.to_owned()));
     }
-    let late = |step: Step| match step {
-        Step::Read(_) => None,
-        Step::Missing => Some(MISSING.to_owned()),
-        Step::Late => Some(LATE.to_owned()),
-    };
-    let mut last = match read(page, "start", deadline, Duration::ZERO).await? {
-        Step::Read(start) => start,
-        other => return Ok(late(other)),
+    let mut last = match read(page, "start", deadline, LEAST).await? {
+        Ok(start) => start,
+        Err(warning) => return Ok(Some(warning)),
     };
     if keep {
         shifts.append(&mut last.shifts);
@@ -145,13 +140,28 @@ async fn scroll(
     // From the top down one viewport per step, until the page moves no further, then back up.
     for step in ["down", "top", "back"] {
         loop {
-            if Instant::now() + STEP >= deadline {
-                return Ok(Some(ran_out(&last)));
+            if Instant::now() + STEP + LEAST >= deadline {
+                // The shifts of the last step, read without a scroll; after the scroll back
+                // they came at the top.
+                let rest = if step == "back" { "back" } else { "stay" };
+                if let Ok(mut read) = read(page, rest, deadline, GRACE).await? {
+                    shifts.append(&mut read.shifts);
+                }
+                let (y, height) = (last.y, last.height);
+                return Ok(Some(match step {
+                    "down" => format!("--cls: --timeout ran out at {y}px of {height}px"),
+                    "top" => "--cls: --timeout ran out at the bottom of the page, so the scroll \
+                              back to the top was skipped"
+                        .to_owned(),
+                    _ => "--cls: --timeout ran out as the page got back to the top, so the read \
+                          there did not wait 100 ms"
+                        .to_owned(),
+                }));
             }
             tokio::time::sleep(STEP).await;
-            last = match read(page, step, deadline, Duration::ZERO).await? {
-                Step::Read(read) => read,
-                other => return Ok(late(other)),
+            last = match read(page, step, deadline, LEAST).await? {
+                Ok(read) => read,
+                Err(warning) => return Ok(Some(warning)),
             };
             shifts.append(&mut last.shifts);
             if step != "down" || !last.moved {
@@ -181,14 +191,14 @@ fn score(shifts: &[Shift]) -> f64 {
 impl Cls {
     /// Whether the score, rounded to two decimals as the line prints it, is over 0.1.
     pub fn over(&self) -> bool {
-        (self.score * 100.0).round() / 100.0 > LIMIT
+        rounded(self.score) > LIMIT
     }
 
     /// `cls 0.14 (load 0.09, scroll 0.05): div.hero 0.09 at load, img.banner 0.05 at 1800px`:
-    /// the shifts summed by their largest source and the scroll, largest first.
+    /// the shifts summed by their largest source and where they came, largest first.
     pub fn line(&self, shown: usize) -> String {
         let total = |load: bool| -> f64 {
-            let shifts = self.shifts.iter().filter(|shift| (shift.phase == "load") == load);
+            let shifts = self.shifts.iter().filter(|shift| (shift.phase == Phase::Load) == load);
             shifts.map(|shift| shift.value).sum()
         };
         let mut line = format!("cls {}", value(self.score));
@@ -209,8 +219,8 @@ impl Cls {
         }
         sources.sort_by(|a, b| b.2.total_cmp(&a.2));
         let named: Vec<String> = (sources.iter().take(shown))
-            .map(|(name, shift, sum)| match (shift.phase.as_str(), shift.scroll) {
-                ("back", _) => format!("{name} {} back at the top", value(*sum)),
+            .map(|(name, shift, sum)| match (shift.phase, shift.scroll) {
+                (Phase::Back, _) => format!("{name} {} back at the top", value(*sum)),
                 (_, Some(y)) => format!("{name} {} at {y}px", value(*sum)),
                 (_, None) => format!("{name} {} at load", value(*sum)),
             })
@@ -223,12 +233,18 @@ impl Cls {
     }
 }
 
+/// A value rounded to two decimals, as the lines print it and the problem check takes it.
+fn rounded(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
 /// A shift's value with two decimals, or three, or `<0.001`, so a small one does not read 0.
 fn value(value: f64) -> String {
+    let two = rounded(value);
     if value <= 0.0 {
         "0".to_owned()
-    } else if value >= 0.01 {
-        format!("{value:.2}")
+    } else if two >= 0.01 {
+        format!("{two:.2}")
     } else if value >= 0.001 {
         format!("{value:.3}")
     } else {

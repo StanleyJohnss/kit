@@ -20,8 +20,8 @@
     return element ? name(element) : '(removed)';
   };
   // `step` names the phase of the shifts read and the scroll after the read: `start` (load) and
-  // `top` scroll to the top, `down` one viewport down, `load` and `back` (after the scroll back
-  // to the top) do not scroll. Shifts after recent input are left out.
+  // `top` scroll to the top, `down` one viewport down, `load`, `stay` (scroll) and `back` (after
+  // the scroll back to the top) do not scroll. Shifts after recent input are left out.
   const read = (step) => {
     entries.push(...observer.takeRecords());
     const y = Math.round(scrollY);

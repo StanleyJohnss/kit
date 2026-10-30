@@ -880,8 +880,9 @@ Flags:
   opened scrolled to a `#fragment`, down one viewport at a time, 100 ms per step, until it
   moves no further, and back to the top, reading the new entries after each step and 100 ms
   after the return. With `--crops` the shifts at load are read before the crops and the
-  scroll comes after them; the relayouts the crops cause until the scroll starts are left
-  out. Shifts after input (`hadRecentInput`) are left out. The score is the cumulative layout
+  scroll comes after them; the shifts from the load read until the scroll starts are left
+  out, the relayouts the crops cause and the page's own shifts during the crops alike. Shifts
+  after input (`hadRecentInput`) are left out. The score is the cumulative layout
   shift as web-vitals counts it: the largest session window of shifts less than 1 s apart and
   within 5 s of the window's first. The line gives the score, the sums of the shifts at load
   and on the scroll, then each shift's largest moved element with where it came, summed per
@@ -891,10 +892,12 @@ Flags:
   prints `cls 0`. Values print with two decimals (three, or `<0.001`, under 0.01), and the
   problem check takes the score as printed, so `cls 0.10` is a note and `cls 0.11` a problem.
   Entry times come from the performance timeline, so a fake `--clock` does not change them.
-  Each read gets what is left of `--timeout` (the read at load at least 2 s), and kit sends
-  no scroll step after it: a scroll that it stops, as an endless feed's, ends with a warning
-  (`--cls: --timeout ran out at 27000px of 28832px`), and the score counts the shifts read
-  until then. A page whose browser has no `layout-shift` entries gets the warning
+  Each read gets what is left of `--timeout`, and kit takes no scroll step with less than
+  350 ms left (the 100 ms pause and 250 ms for the read). A scroll that `--timeout` stops, as
+  an endless feed's, ends with one more read without a scroll, so the last step's shifts
+  count, and a warning (`--cls: --timeout ran out at 27000px of 28832px`, or that the scroll
+  back to the top was skipped). The read at load, and that last read, get up to 0.5 s more
+  when `--timeout` has run out, so `--cls` may end that much past it. A page whose browser has no `layout-shift` entries gets the warning
   `--cls: the page has no layout-shift entries` and no `cls` line. Frame pacing is not
   measured: headless Chromium has no display vsync, so its frame times say nothing about a
   device.

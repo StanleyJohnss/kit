@@ -398,7 +398,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 }
                 let mut failed = Vec::new();
                 // The shifts at load are read before the crops, whose relayouts are not the
-                // page's, and the scroll comes after them, as it moves what they show.
+                // page's, and the scroll comes after them, as it moves what they show. The
+                // page's own shifts while the crops are taken are left out with them.
                 let mut early = None;
                 if let Some(dir) = &crops {
                     if args.cls {
