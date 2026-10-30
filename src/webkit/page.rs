@@ -22,10 +22,9 @@ impl Tab {
         let navigate = json!({ "url": url, "pageProxyId": self.proxy()? });
         let navigated = self.pipe.call("Playwright.navigate", navigate, deadline).await?;
         let Some(loader) = navigated["loaderId"].as_str() else { return Ok(()) };
-        // The target that shows the page, the navigation's newest provisional target, and the
-        // new document's target and main frame: a cross-site one loads in a new target.
-        let mut current = self.current();
-        let mut provisional = None;
+        // The navigation's newest provisional target, and the new document's target and main
+        // frame: a cross-site one loads in a new target.
+        let mut provisional: Option<String> = None;
         let mut frame = None;
         loop {
             let event = match tokio::time::timeout_at(deadline.into(), events.recv()).await {
@@ -34,7 +33,14 @@ impl Tab {
                 Ok(Some(event)) => event,
             };
             let params = &event.params;
-            let target = params["targetId"].as_str().map(str::to_owned);
+            // A target the page shows or is about to show; one a later one replaced does not
+            // matter any more.
+            let target = params["targetId"].as_str();
+            let ours = |provisional: &Option<String>| {
+                target.is_some()
+                    && (target == provisional.as_deref()
+                        || target == self.state.lock().current.as_deref())
+            };
             match event.method.as_str() {
                 "Target.targetCreated" => {
                     let info = &params["targetInfo"];
@@ -42,16 +48,10 @@ impl Tab {
                         provisional = info["targetId"].as_str().map(str::to_owned);
                     }
                 }
-                "Target.didCommitProvisionalTarget" => {
-                    current = params["newTargetId"].as_str().map(str::to_owned);
-                }
-                // A target a later one replaced does not matter any more.
-                UNSET if target.is_some() && target == provisional => {
+                UNSET if ours(&provisional) => {
                     bail!("{url}: {}", params["error"].as_str().unwrap_or_default())
                 }
-                "Target.targetDestroyed"
-                    if params["crashed"] == true || (target.is_some() && target == current) =>
-                {
+                "Target.targetDestroyed" if ours(&provisional) => {
                     bail!("{url}: the page's web process ended")
                 }
                 // A failure that names another navigation's loader is not this one's.
@@ -92,7 +92,11 @@ impl Tab {
     pub async fn evaluate(&self, expression: String) -> Result<Value, (Stop, bool)> {
         let (proxy, target, went) = {
             let mut inner = self.state.lock();
-            let Some(target) = inner.current.clone() else { return Err((ended(), false)) };
+            let target = inner.current.clone();
+            // The current target ending with no commit is a crash.
+            let Some(target) = target.filter(|target| inner.targets.contains(target)) else {
+                return Err((ended(), false));
+            };
             let (gone, went) = oneshot::channel();
             inner.waiting.retain(|(_, gone)| !gone.is_closed());
             inner.waiting.push((target.clone(), gone));
@@ -118,15 +122,18 @@ impl Tab {
         }
     }
 
-    /// Whether `target` ended with no target committed in its place. A call to it may fail
-    /// before the router has handled its end, so this waits up to 100 ms for the current
-    /// target to move off it.
+    /// Whether `target` is still the current target and was destroyed: no target was committed
+    /// in its place. A call to it may fail before the router has handled its end, so this waits
+    /// up to 100 ms for either.
     async fn crashed(&self, target: &str) -> bool {
         let until = Instant::now() + Duration::from_millis(100);
         loop {
-            let current = self.current();
-            if current.as_deref() != Some(target) || Instant::now() >= until {
-                return current.is_none();
+            let (current, exists) = {
+                let inner = self.state.lock();
+                (inner.current.as_deref() == Some(target), inner.targets.contains(target))
+            };
+            if !current || !exists || Instant::now() >= until {
+                return current && !exists;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -149,7 +156,7 @@ impl Tab {
         target: &str,
         expression: String,
     ) -> Result<Value, (Stop, bool)> {
-        let deadline = self.deadline();
+        let deadline = self.deadline;
         let call = |method, params| self.pipe.call_target(proxy, target, method, params, deadline);
         let ran = call("Runtime.evaluate", json!({ "expression": expression })).await;
         let ran = ran.map_err(|error| {

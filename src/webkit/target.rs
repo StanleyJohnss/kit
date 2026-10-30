@@ -46,15 +46,11 @@ pub(super) const MISSING: &str = "Missing target for given targetId";
 /// The event kit hands a tab's listeners when a target after the first could not be set up:
 /// `{"targetId", "error"}`. Such a target never runs.
 pub(super) const UNSET: &str = "kit.targetNotSetUp";
-/// The time a page or a target created at or after the command's deadline still gets, as a
-/// step's navigation may need.
-const LATE: Duration = Duration::from_secs(10);
 
-/// The command's deadline, the open tabs, and the events of page proxies no tab knows yet:
-/// WebKit may announce a page's first target before createPage's answer names its proxy.
+/// The open tabs, and the events of page proxies no tab knows yet: WebKit may announce a page's
+/// first target before createPage's answer names its proxy.
+#[derive(Default)]
 struct Tabs {
-    /// The end of the command's time, which bounds each call kit makes on its own.
-    deadline: Instant,
     open: Vec<Arc<State>>,
     early: HashMap<String, Vec<Event>>,
 }
@@ -62,13 +58,14 @@ struct Tabs {
 type Shared = Arc<Mutex<Tabs>>;
 
 impl Tabs {
-    /// Gives `state` its page proxy and hands it the events that came before.
-    fn adopt(&mut self, pipe: &Arc<Pipe>, state: &Arc<State>, proxy: &str) {
+    /// Gives `state` its page proxy and hands it the events that came before; `deadline`
+    /// bounds the setup of the targets they announce.
+    fn adopt(&mut self, pipe: &Arc<Pipe>, state: &Arc<State>, proxy: &str, deadline: Instant) {
         if state.proxy.set(proxy.to_owned()).is_err() {
             return;
         }
         for event in self.early.remove(proxy).unwrap_or_default() {
-            state.handle(pipe, self.deadline, event);
+            state.handle(pipe, deadline, event);
         }
         self.prune();
     }
@@ -81,16 +78,13 @@ impl Tabs {
     }
 }
 
-/// The bound of setting up a page or a target: the command's deadline, or 10 s from now when
-/// less is left.
-fn late(deadline: Instant) -> Instant {
-    deadline.max(Instant::now() + LATE)
-}
-
 /// A running WebKit: its pipe, its open tabs and the task that hands them their events.
 pub struct Browser {
     pipe: Arc<Pipe>,
     tabs: Shared,
+    /// The end of the command's time, which bounds each call kit makes on its own, such as a
+    /// target's setup.
+    deadline: Instant,
     router: JoinHandle<()>,
 }
 
@@ -98,16 +92,14 @@ impl Browser {
     /// Starts reading `pipe`'s events.
     pub(super) fn launch(pipe: Pipe, deadline: Instant) -> Browser {
         let pipe = Arc::new(pipe);
-        let tabs = Tabs { deadline, open: Vec::new(), early: HashMap::new() };
-        let tabs = Arc::new(Mutex::new(tabs));
-        let router = tokio::spawn(route(pipe.clone(), tabs.clone()));
-        Browser { pipe, tabs, router }
+        let tabs = Shared::default();
+        let router = tokio::spawn(route(pipe.clone(), tabs.clone(), deadline));
+        Browser { pipe, tabs, deadline, router }
     }
 
     /// Enables Playwright's domain, which kit drives WebKit through.
     pub(super) async fn enable(&self) -> Result<()> {
-        let deadline = lock(&self.tabs).deadline;
-        self.pipe.call("Playwright.enable", json!({}), deadline).await?;
+        self.pipe.call("Playwright.enable", json!({}), self.deadline).await?;
         Ok(())
     }
 
@@ -118,7 +110,7 @@ impl Browser {
 
     /// A blank page in a fresh context, emulated as `view` and `setup` in each of its targets.
     pub async fn page(&self, view: View, setup: &Setup) -> Result<Tab> {
-        let deadline = late(lock(&self.tabs).deadline);
+        let deadline = self.deadline;
         let context = self.pipe.call("Playwright.createContext", json!({}), deadline).await?;
         let context = text(&context, "browserContextId")?;
         let (ready, readied) = oneshot::channel();
@@ -143,7 +135,7 @@ impl Browser {
             inner: Mutex::new(Inner { ready: Some(ready), ..Inner::default() }),
         });
         lock(&self.tabs).open.push(state.clone());
-        let tab = Tab { pipe: self.pipe.clone(), state, tabs: self.tabs.clone() };
+        let tab = Tab { pipe: self.pipe.clone(), state, tabs: self.tabs.clone(), deadline };
         match tab.open(setup, readied, deadline).await {
             Ok(()) => Ok(tab),
             Err(error) => {
@@ -160,6 +152,8 @@ pub struct Tab {
     pub(super) pipe: Arc<Pipe>,
     pub(super) state: Arc<State>,
     tabs: Shared,
+    /// The browser's deadline, which bounds the scripts kit runs in the page.
+    pub(super) deadline: Instant,
 }
 
 impl Tab {
@@ -179,7 +173,7 @@ impl Tab {
         let page = json!({ "browserContextId": context });
         let page = self.pipe.call("Playwright.createPage", page, deadline).await?;
         let proxy = text(&page, "pageProxyId")?;
-        lock(&self.tabs).adopt(&self.pipe, &self.state, &proxy);
+        lock(&self.tabs).adopt(&self.pipe, &self.state, &proxy, deadline);
         match tokio::time::timeout_at(deadline.into(), readied).await {
             Ok(Ok(set)) => set,
             Ok(Err(_)) => Err(self.pipe.exited()),
@@ -192,16 +186,6 @@ impl Tab {
         self.state.proxy.get().map(String::as_str).context("WebKit has not created the page")
     }
 
-    /// The target that shows the page; None once its web process ended.
-    pub(super) fn current(&self) -> Option<String> {
-        self.state.lock().current.clone()
-    }
-
-    /// The end of the command's time, which bounds the scripts kit runs in the page.
-    pub(super) fn deadline(&self) -> Instant {
-        lock(&self.tabs).deadline
-    }
-
     /// The tab's events from now on, until WebKit exits.
     pub(super) fn events(&self) -> mpsc::UnboundedReceiver<Event> {
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -209,8 +193,7 @@ impl Tab {
         receiver
     }
 
-    /// Closes the page with its context, waiting 1 second at most for each, and drops the
-    /// events kept for it.
+    /// Closes the page with its context, waiting 1 second at most for each.
     pub async fn close(self) {
         let second = || Instant::now() + Duration::from_secs(1);
         if let Ok(proxy) = self.proxy() {
@@ -221,9 +204,6 @@ impl Tab {
         let _ = self.pipe.call("Playwright.deleteContext", context, second()).await;
         let mut tabs = lock(&self.tabs);
         tabs.open.retain(|state| !Arc::ptr_eq(state, &self.state));
-        if let Some(proxy) = self.state.proxy.get() {
-            tabs.early.remove(proxy);
-        }
         tabs.prune();
     }
 }
@@ -242,11 +222,12 @@ pub(super) struct State {
 
 #[derive(Default)]
 pub(super) struct Inner {
-    /// The target that shows the page, once the first one is set up; None once that target
-    /// ended with no other committed in its place.
+    /// The target that shows the page, once the first one is set up. A commit names the new
+    /// target before the old one is destroyed, so the current one is destroyed only when its
+    /// web process ends.
     pub current: Option<String>,
     /// The tab's page targets that exist: created and not yet destroyed.
-    targets: HashSet<String>,
+    pub targets: HashSet<String>,
     /// The main frame's document in each target.
     pub documents: HashMap<String, Document>,
     /// Tells `Browser::page` how the first target's setup went.
@@ -302,7 +283,6 @@ impl State {
                     let (paused, provisional) =
                         (info["isPaused"] == true, info["isProvisional"] == true);
                     let (pipe, state, target) = (pipe.clone(), self.clone(), target.to_owned());
-                    let deadline = late(deadline);
                     tokio::spawn(start(pipe, state, target, deadline, paused, provisional));
                 }
             }
@@ -311,11 +291,6 @@ impl State {
             }
             "Target.targetDestroyed" => {
                 if let Some(target) = params["targetId"].as_str() {
-                    // A commit names the new target first, so the current one ends only on a
-                    // crash.
-                    if inner.current.as_deref() == Some(target) {
-                        inner.current = None;
-                    }
                     inner.targets.remove(target);
                     inner.documents.remove(target);
                     inner.gone(target);
@@ -471,25 +446,25 @@ async fn start(
 }
 
 /// Hands every event to the tab it names until WebKit exits, then drops what waits on a tab, so
-/// that it hears of the exit.
-async fn route(pipe: Arc<Pipe>, tabs: Shared) {
+/// that it hears of the exit. `deadline` bounds the setup of the targets the events announce.
+async fn route(pipe: Arc<Pipe>, tabs: Shared, deadline: Instant) {
     while let Ok(event) = pipe.event().await {
         let params = &event.params;
         // Playwright's own events carry the page proxy among their parameters.
         let proxy = event.page_proxy.as_deref().or(params["pageProxyId"].as_str());
         let Some(proxy) = proxy.map(str::to_owned) else { continue };
-        let (state, deadline) = {
+        let state = {
             let mut tabs = lock(&tabs);
             if event.method == "Playwright.pageProxyCreated" {
                 let context = params["browserContextId"].as_str();
                 let state = tabs.open.iter().find(|state| Some(state.context.as_str()) == context);
                 if let Some(state) = state.cloned() {
-                    tabs.adopt(&pipe, &state, &proxy);
+                    tabs.adopt(&pipe, &state, &proxy, deadline);
                 }
             }
             let known = tabs.open.iter().find(|state| state.proxy.get() == Some(&proxy));
             match known.cloned() {
-                Some(state) => (state, tabs.deadline),
+                Some(state) => state,
                 None => {
                     if tabs.open.iter().any(|state| state.proxy.get().is_none()) {
                         tabs.early.entry(proxy).or_default().push(event);
