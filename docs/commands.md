@@ -33,18 +33,37 @@ come from the transcript study described there.
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
       `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
       `kit render` has no such flag and follows the key, so a template's
-      `prefers-reduced-motion` rules apply under it.
+      `prefers-reduced-motion` rules apply under it;
+    - `clock`, the moment the page's `Date` stands at, as Playwright's `clock.setFixedTime`
+      fixes it: `2026-09-14`, `2026-09-14T12:00`, `2026-09-14T12:00:30.5` or the same with `Z`
+      or an offset such as `+03:00`. A time without an offset, and a date alone at midnight,
+      are local to the page's time zone. `Date.now()`, `new Date()` and `Intl.DateTimeFormat`
+      without a date return that moment for good, while timers, `requestAnimationFrame` and
+      `performance.now()` run on. The clock is Playwright 1.63's own script
+      (`vendor/playwright-clock/`), installed in every document before its scripts. Workers
+      and cross-site iframes keep the real clock. `kit site check` still reads the real
+      response status. `--clock ISO` of `kit shot`, `kit probe` and `kit site check` overrides
+      the key, `--clock=false` turns it off;
+    - `timezone`, the page's time zone instead of the machine's, a name of the tz database
+      such as `Europe/Moscow` or `UTC`, as Playwright's `timezoneId` sets it; `--timezone TZ`
+      overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
-    too) in its name or value, a space at their ends, `=` in its name, more than 4096 bytes of name and value, or an
-    empty name with a value that is empty, holds `=` or starts with one of the prefixes above:
+    too) in its name or value, a space at their ends, `=` in its name, more than 4096 bytes of
+    name and value, or an empty name with a value that is empty, holds `=` or starts with one
+    of the prefixes above. So does a `clock` that is not such a date or time from
+    1970-01-02 on. A `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
+    `/var/db/timezone/zoneinfo`) exits 2 only in the commands that use it, and so does a zone
+    Chromium itself refuses, once the first page opens; `kit site check` stops there too:
 
     ```toml
     [page]
     storage = { "acme.locale" = "en", "verifio:lang" = "en" }
     cookies = { site_consent = "all" }
     reduced_motion = true
+    clock = "2026-09-14T12:00Z"
+    timezone = "Europe/Moscow"
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
@@ -95,13 +114,21 @@ come from the transcript study described there.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
   cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
+- Chromium is `KIT_CHROMIUM`, else the newest Playwright build (the headless shell first),
+  else the system Chrome. WebKit is `KIT_WEBKIT`, a build's `pw_run.sh`, else the newest
+  complete `webkit-<build>` in the Playwright cache: `PLAYWRIGHT_BROWSERS_PATH`, else
+  `~/.cache/ms-playwright` on Linux and `~/Library/Caches/ms-playwright` on the Mac. A
+  `KIT_CHROMIUM` or `KIT_WEBKIT` that is not an executable file counts as missing.
 
 ## kit doctor
 
-One line per program (Chromium, ffmpeg, ffprobe, tea, git): version, path and, for Chromium,
-where the path came from. Then the project (name, root, Gitea slug, `kit.toml`), the output
-directory and why it was chosen, the state directory and the proxy. A missing program gets a
-line with what to install, and the command exits with 3.
+One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git): version, path and, for
+Chromium and WebKit, where the path came from. WebKit's version is the build number from its
+directory's name, because running `pw_run.sh` starts a browser. Then the project (name, root,
+Gitea slug, `kit.toml`), the output directory and why it was chosen, the state directory and
+the proxy. A missing program gets a line with what to install, and the command exits with 3.
+WebKit is optional: a missing WebKit gets `missing (optional)` and `"optional": true` in
+`--json` but no exit 3; a command that needs it exits 3 itself.
 
 ## kit shot — screenshots
 
@@ -212,6 +239,12 @@ Flags, with what agents used in ~480 scratch scripts:
   A width or scheme listed twice exits with 2, from the flags or from `kit.toml`.
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
+- `--clock ISO` fixes the page's `Date` at a moment, such as `2026-09-14T12:00Z`, and
+  `--timezone TZ` sets its time zone, such as `Europe/Moscow`, as `clock` and `timezone` of
+  `[page]` do, in every mode (`--pages`, `--serve`, `--compare` and `--steps` included);
+  `--clock=false` and `--timezone=false` turn the keys off. Agents shot pages at a fixed date ~114 times
+  with scratch scripts (`clockshot.mjs`): acme's member Studio at `2026-09-14T12:00Z` shows
+  «14 сент.» where today's date shows «Сегодня».
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
@@ -240,7 +273,8 @@ Flags, with what agents used in ~480 scratch scripts:
   every animation to MS milliseconds from its start, so two captures with the same `--at` are
   identical; a scroll-driven animation keeps its scroll position. With `--selector` the
   animations stop before kit scrolls to the match and measures it. The text caret is always
-  hidden.
+  hidden, also on pages whose CSP refuses inline styles: kit adds a constructed stylesheet,
+  which a CSP does not govern.
 - `--wait-for CSS` waits until an element is visible: a box that is not empty and no
   `visibility: hidden`.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
@@ -300,7 +334,8 @@ Flags, with what agents used in ~480 scratch scripts:
 Each capture:
 
 1. opens the target in a fresh browser context with the `[page]` setup in place before the
-   page's scripts run: consent and `storage` in `localStorage`, `cookies`, reduced motion;
+   page's scripts run: the clock, consent and `storage` in `localStorage`, `cookies`, reduced
+   motion, the time zone;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and the
    `--hide` elements, unsticks with `--unstick`, then for each screenshot scrolls to the match
@@ -521,10 +556,24 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
   text of open shadow roots follows the element's own in both forms, not where its host
   stands (`Total due 12 €` for `Total <x-price> due` with `12 €` in its shadow root), and a
   hidden `in` element has none. FAIL prints the first 120 characters of the text searched.
-- `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
-  `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
-  a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the
-  whole URL as it is (`**/checkout?step=*`). FAIL prints the URL.
+- `expect-url = "GLOB"`: the page's whole URL matches GLOB as Playwright's `page.route` and
+  `waitForURL` read it. `*` matches within a path segment, `**` across `/`, `**/` any number
+  of whole segments and `{a,b}` either word; `\` escapes the next character, and `?` and the
+  rest are literal. A GLOB that starts with `*` or names an about:, data:, chrome:, edge: or
+  file: scheme stays as it is (`**/checkout?step=*`); any other is resolved against the target
+  with its glob characters kept and its literal text, inside `{a b,c}` and `\ ` too,
+  percent-encoded as the browser does, so `expect-url = "#/settings"` checks a hash route,
+  `./*/edit` a page under the target's folder and `/search?q=hello world` the encoded URL. An
+  escaped `\?` still starts the query. Only GLOB's own text is a glob: braces or backslashes in
+  the target's URL match themselves. These exit 2:
+  - a nested or unmatched brace;
+  - a GLOB the target cannot resolve, such as any relative GLOB on `about:blank`, where
+    Playwright would match the text as it is;
+  - a `{…}` group or escape that reaches from the host into the path, or holds `?` or `#` in
+    the path or `#` in the query;
+  - non-ASCII text in a host with glob characters (write it in punycode).
+
+  FAIL prints the URL.
 - `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included, as in
   Playwright's `toHaveCount`. FAIL prints the count.
 - `expect-focus = "CSS"`: the focused element matches, looking through open shadow roots and
@@ -578,7 +627,8 @@ Flags:
 
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
   and 1440 with 390 26 times). `--height` is 900, `--mobile` emulates a phone, and the device
-  pixel ratio is 2 under 600 px, as in `kit shot`. `--reduced-motion` works as in `kit shot`.
+  pixel ratio is 2 under 600 px, as in `kit shot`. `--reduced-motion`, `--clock` and
+  `--timezone` work as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
@@ -816,7 +866,8 @@ public/og/blog/first-post.png 1200x630 179 KB
   `window.ready` that rejects or does not settle, for a headline longer than the card holds,
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
-  light,dark` renders each scheme once, the dark one as `NAME-dark`.
+  light,dark` renders each scheme once, the dark one as `NAME-dark`. The template gets the
+  `[page]` setup of `kit.toml`, `clock` and `timezone` included, with no flags of its own.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
   XML; values are not searched for placeholders again, and a `{{K}}` left without a value
@@ -1310,6 +1361,52 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 ```
 
+**`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
+worktree `.claude/worktrees/NAME` or by default the current one. On box agents merged origin/main
+into task branches by hand 354 times and worked through conflicts in 368 commands; marker greps,
+`resolve.py` and `git merge-tree` ran ~530 times. It
+
+- refuses with exit 2 on a detached HEAD, on origin's default branch, when a merge is already
+  in progress, or when NAME has no worktree; with tracked changes (`git diff HEAD`) it exits 1
+  listing them, and never stashes;
+- reads origin's default branch from `git ls-remote --symref origin HEAD`, as `start` does,
+  fetches it and merges the fetched commit with `git merge --no-edit` and git's usual message (`Merge remote-tracking branch 'origin/main' into feat/x`); a branch
+  without commits of its own fast-forwards. It never rebases, since the branch is published,
+  and never pushes;
+- prints `up to date` when the branch has every commit already, or one line with the count of
+  commits merged and of files the merge changed;
+- on conflicts leaves the merge in progress to resolve, prints one line per unmerged file with
+  the line ranges of its conflict markers (as long as the file's `conflict-marker-size`
+  attribute, 7 by default), or the kind of conflict where it has none
+  (`deleted by them`, `added by us`, a binary file's `both modified`), and exits 1;
+- `--json` prints `branch`, `onto`, the full `sha`, `commits`, `files` and `conflicts` (`path`,
+  `kind`, `lines` as `[start, end]` pairs).
+
+```
+merged origin/main 3f2a9c1 into feat/x: 12 commits, 30 files
+conflict src/app.rs: 40-52, 300-310
+conflict docs/old.md: deleted by them
+```
+
+**`kit task sync --check [BRANCH...] [--onto REF]`** predicts the same merge without making it:
+for the current branch, or each BRANCH, `git merge-tree --write-tree` (git 2.38+) merges it with
+origin's default branch, fetched, or REF. BRANCH is a branch, any commit, or a task NAME: a
+BRANCH that names no commit stands for `branch_prefix` + NAME, the prefix taken as `start`
+takes it (the `kit.toml` around the current directory, else origin's). `origin/X` as REF is fetched
+first, and `origin/HEAD` is origin's default branch; a branch origin lacks exits 2, a fetch that
+fails otherwise (network, access) exits 1 with git's error. It writes only objects, so the
+worktree, the index, HEAD and the branches stay as they were. It prints one line per branch:
+the conflicted files, `clean` with how many commits it is behind, or `error:` with git's one-line
+reason for a branch git refuses to merge (unrelated histories), and goes on with the others.
+It exits 1 when any branch conflicts or fails; an unknown BRANCH or REF exits 2, a git older
+than 2.38 exits 1 once, naming the version it needs. `--json` prints an array of
+`branch`, `onto`, `behind`, `conflicts` and `error`.
+
+```
+feat/x clean, 3 behind origin/main
+feat/y conflicts with origin/main: src/app.rs, docs/old.md
+```
+
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
 checked out in `.claude/worktrees/NAME`, or on a detached HEAD the `branch_prefix` of that
 worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current
@@ -1554,9 +1651,9 @@ with a line break exit with 2, and so does a `--timeout` too large for the clock
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--timeout 30]` opens
-every page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
-`tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
+`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--clock ISO]
+[--timezone TZ] [--timeout 30]` opens every page of a site at each width and checks it the way
+`~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
 1440, 390 and 360; a width outside 1 to 10000 and an empty `widths` exit 2. A phone-only site,
 such as box's Mini App, takes its own width:
 
@@ -1576,8 +1673,8 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
-`--reduced-motion`, network idle, fonts, a fresh start when the dev server reloads the page). The
-problems, one line each, after the page's path:
+`--reduced-motion`, `--clock` and `--timezone`, network idle, fonts, a fresh start when the dev
+server reloads the page). The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"

@@ -14,8 +14,8 @@ use url::Url;
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::output::{missing, print_json, short, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::output::{Fail, missing, print_json, short, usage};
+use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::{probe, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, dashes}` that returns `Checked`.
@@ -75,6 +75,8 @@ pub struct Args {
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
     reduced_motion: Option<bool>,
+    #[command(flatten)]
+    time: page::clock::Time,
     /// Viewport widths, comma-separated, axe at the first [default: [site] widths, else
     /// 1440,390,360].
     #[arg(long, value_delimiter = ',')]
@@ -144,7 +146,8 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         let widths = widths.or_else(|| config.and_then(|config| config.site.widths.clone()));
         let widths = widths.unwrap_or_else(|| WIDTHS.to_vec());
         browser::check_sizes(&widths, 900)?;
-        let reports = browse(ctx, &base, listed, &widths, timeout, args.reduced_motion)?;
+        let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+        let reports = browse(ctx, &base, listed, &widths, timeout, setup)?;
         groups.push((base, reports));
     }
     if let Some(live) = live {
@@ -175,7 +178,7 @@ fn browse(
     listed: &[String],
     widths: &[u32],
     timeout: Duration,
-    reduced_motion: Option<bool>,
+    setup: Setup,
 ) -> Result<Vec<Report>> {
     let config = ctx.project.as_ref().map(|project| &project.config);
     let forbidden = config.map_or(&[][..], |config| &config.site.forbidden);
@@ -186,7 +189,6 @@ fn browse(
     // A sitemap's pages are moved onto `base`'s origin, `[page] pages` are joined to it. A
     // visit's error becomes a page's problem, so a cookie Chromium refuses on them exits 2
     // before the sitemap is fetched.
-    let setup = page::setup(ctx.project.as_ref(), reduced_motion);
     let joined = listed.iter().filter_map(|path| base.join(path).ok().map(String::from));
     let joined: Vec<String> = joined.collect();
     page::check_cookies(
@@ -233,6 +235,11 @@ fn browse(
                 });
                 let visit = match visit.await {
                     Ok(visit) => visit,
+                    // A setting Chromium refused, such as the time zone, is no problem of the
+                    // page: it stops the check with exit 2.
+                    Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
+                        return Err(error);
+                    }
                     Err(error) => {
                         report.problems.push(format!("{width} {error:#}"));
                         break;
@@ -262,8 +269,8 @@ fn browse(
             }
             reports.push(report);
         }
-        reports
-    })?;
+        anyhow::Ok(reports)
+    })??;
     drop(slot);
     Ok(reports)
 }
