@@ -2118,14 +2118,17 @@ seconds (30 by default):
   the current directory, at most once a second, until it exits with 0. Each run starts in a
   process group of its own with a pidfile, `wait-<kit pid>-<pid>`, in kit's state directory,
   its stdout and stderr go to a log, `wait/until-<kit pid>-…` in the output directory, which
-  kit removes at the end, and it may take the time left; no run starts with less than 100 ms
-  left. At `--timeout`, on Ctrl-C, SIGTERM or SIGHUP (kit then exits with 128 + the signal)
+  kit removes at the end, and it may take the time left; the first run always starts, a later
+  one not with less than 100 ms left. At `--timeout`, on Ctrl-C, SIGTERM or SIGHUP (kit then exits with 128 + the signal)
   and right after the program exits, kit kills its group with SIGKILL, so nothing it started
   outlives the run. The next `--until` stops what a kit killed with SIGKILL left and removes
   its log. The line names the run and its last output line (`exit 0 on run 3, last line: call
   3`); a run the deadline cut short follows the run before it (`exit 1 on run 4, …; run 5
-  stopped at the deadline after 0.4s`). A program that is not found, whose `#!` interpreter is
-  missing or that kit may not run (no execute permission) exits with 3 at once;
+  stopped at the deadline after 0.4s`). A program that is not found exits with 3 before the
+  first run. When the first run cannot start, for any reason (a missing `#!` interpreter, no
+  execute permission), kit exits with 3 at once, after the `--json`
+  object with `ready` false and the error as `last`; a later run that cannot start, as while
+  its binary is relinked, is a failed run and kit goes on;
 - `--changed PATH`: the file or directory changed since the wait started. kit keeps a file's
   size, mtime, inode and, for a regular file up to 1 MiB, a hash of its content, or a
   directory's own entries (not their contents) with their type, size, mtime and inode. A

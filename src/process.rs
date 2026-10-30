@@ -390,10 +390,16 @@ pub fn stop_orphans(prefix: &str) -> Result<()> {
 /// Whether the kit `pid` that wrote the pidfile `name` still runs: a process with that pid that
 /// started after the pidfile was written only reuses the pid of a kit that is gone.
 fn writer_alive(pid: i32, name: &str) -> bool {
+    pidfile(name).is_ok_and(|path| wrote(pid, &path))
+}
+
+/// Whether process `pid`, which wrote `file`, still runs: a process with that pid that started
+/// after the file was last written only reuses the pid of a writer that is gone.
+pub fn wrote(pid: i32, file: &Path) -> bool {
     if !alive(pid) {
         return false;
     }
-    let written = pidfile(name).ok().and_then(|path| fs::metadata(path).ok()?.modified().ok());
+    let written = fs::metadata(file).ok().and_then(|meta| meta.modified().ok());
     let age = written.and_then(|time| time.elapsed().ok());
     let uptime = info(pid).and_then(|info| since_start(info.started));
     match (age, uptime) {

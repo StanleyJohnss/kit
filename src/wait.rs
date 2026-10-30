@@ -285,14 +285,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let start = Instant::now();
     let waited = deadline(timeout).map(|deadline| target.until(deadline));
     drop(signals);
+    // A program that cannot start ends the wait with its own error, after the JSON.
+    let mut fatal = None;
     if let Target::Until(until) = &target {
         let _ = fs::remove_file(&until.log);
         if process::interrupted() != 0 {
             bail!("interrupted");
         }
-        if let Some(error) = lock(&until.seen).fatal.take() {
-            return Err(error);
-        }
+        fatal = lock(&until.seen).fatal.take();
     }
     let (ready, last) = match waited? {
         Ok(ready) => (true, ready),
@@ -340,6 +340,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         for line in &outcome.tail {
             println!("{line}");
         }
+    }
+    if let Some(error) = fatal {
+        return Err(error);
     }
     if !ready {
         bail!("{}: gave up after {}s: {}", outcome.target, timeout.as_secs(), outcome.last);
@@ -738,12 +741,15 @@ impl Until {
             Ok(child) => child,
             Err(error) => {
                 seen.last = format!("{error:#}");
-                // A file that cannot run now will not run later either.
-                let io = error.downcast_ref::<io::Error>().map(io::Error::kind);
-                if error.downcast_ref::<Fail>().is_some() {
-                    seen.fatal = Some(error);
-                } else if matches!(io, Some(ErrorKind::NotFound | ErrorKind::PermissionDenied)) {
-                    seen.fatal = Some(missing(seen.last.clone()));
+                // A program that cannot start on the first run is not one to wait for; later,
+                // as while its binary is relinked, a failed start is a failed run.
+                if run == 1 {
+                    let fatal = if error.downcast_ref::<Fail>().is_some() {
+                        error
+                    } else {
+                        missing(seen.last.clone())
+                    };
+                    seen.fatal = Some(fatal);
                 }
                 return Err(seen.last.clone());
             }
@@ -782,14 +788,15 @@ impl Until {
 }
 
 /// Removes the logs `until-<pid>-…` in `dir` of `--until` runs whose kit no longer runs, as
-/// one killed with SIGKILL leaves them.
+/// one killed with SIGKILL leaves them; a process that only reuses the pid, this kit included,
+/// started after the log was last written. It runs before this kit makes its own log.
 fn sweep_logs(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let pid = name.to_str().and_then(|name| name.strip_prefix("until-")?.split('-').next());
         let Some(pid) = pid.and_then(|pid| pid.parse::<i32>().ok()) else { continue };
-        if pid != std::process::id() as i32 && !process::alive(pid) {
+        if !process::wrote(pid, &entry.path()) {
             let _ = fs::remove_file(entry.path());
         }
     }
