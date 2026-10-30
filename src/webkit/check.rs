@@ -63,6 +63,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         url::Url::parse(url).map_err(|error| usage(format!("{url}: {error}")))?;
     }
     browser::check_sizes(&[args.width], args.height)?;
+    if args.dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
+        return Err(usage("the device pixel ratio must be 0.25 to 8"));
+    }
     let view = View::new(args.width, args.height, args.dpr, args.mobile, args.dark);
     let setup = page::setup(None, Some(args.reduced_motion), &args.time)?;
     let found = tools::webkit().map_err(output::missing)?;
@@ -70,13 +73,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let deadline = output::deadline(timeout)?;
     let _slot = slot::browser(timeout)?;
     let started = Instant::now();
-    let left = deadline.saturating_duration_since(started);
-    let (answered, pages) = super::run(&found, left, async |browser| {
+    // The tab stays open: WebKit closes with it.
+    let (answered, pages) = super::run(&found, deadline, async |browser| {
         let answered = started.elapsed();
         let tab = browser.page(view, &setup).await?;
-        let pages = open(&tab, &args, deadline).await;
-        tab.close().await;
-        anyhow::Ok((answered, pages?))
+        anyhow::Ok((answered, open(&tab, &args, deadline).await?))
     })??;
     let checked = Checked {
         webkit: tools::webkit_build(&found.path).unwrap_or(found.source),
