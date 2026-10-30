@@ -192,8 +192,10 @@ earlier temporary worktrees whose folders are gone and whose kit no longer runs,
 worktrees' entries stay), also after an error, Ctrl-C, SIGTERM or SIGHUP. The bootstrap
 commands run in one process group of their own, so what they leave running in the background
 lives as long as the run: before it removes the worktree, and at once on a signal during the
-bootstrap, kit sends that group SIGINT, as a Ctrl-C would send, SIGTERM 3 s later and SIGKILL
-2 s after that, so a cleanup has to fit in those 3 s or handle SIGTERM too. A kit that dies
+bootstrap, kit sends that group SIGINT, as a Ctrl-C would send, SIGTERM at 3 s and SIGKILL at
+5 s, so a cleanup has to fit in those 3 s or handle SIGTERM too; in that window bash, the
+Mac's sh, may run the rest of a bootstrap command when a child ends after cleaning up on
+SIGINT. A kit that dies
 otherwise, as by SIGKILL, closes a pipe the group's leader reads, and the leader then kills
 the group with SIGKILL. A signal between two commands starts no further one. The server's log
 and start lock in kit's state directory go with the worktree. When the server fails to start there, kit stops what it left
@@ -1667,8 +1669,8 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
 - `kit shot --serve` and `kit probe --serve` start `web`, and `--serve=NAME` the server NAME,
   the same way and stop it when they end, unless it was already running.
 
-**`kit dev stop [NAME]`** sends SIGINT to the server's process group, as a Ctrl-C would,
-SIGTERM 3 s later and SIGKILL 2 s after that, and removes its pidfile. It never matches processes by name.
+**`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
+and removes its pidfile. It never matches processes by name.
 
 **`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended, under
@@ -1969,13 +1971,13 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   exits 2.
 - `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and
   then its run. A stage that runs out of time fails: its group gets SIGINT, as a Ctrl-C would
-  send, SIGTERM 3 s later and SIGKILL 2 s after that, so a cleanup has to fit in those 3 s or
-  handle SIGTERM too. bash, the Mac's sh, goes on to the stage's next command when a child ends
-  after cleaning up on SIGINT, until SIGTERM ends it. On Ctrl-C, SIGTERM or SIGHUP kit ends
-  every running stage's group the same way and exits with 128 + the signal; a signal during
-  that grace, between stages or while a stage waits for its slots ends the run too, and no
-  further stage starts, and a second one sends SIGKILL at once. A timeout too large for the
-  clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
+  send, SIGTERM at 3 s and SIGKILL at 5 s, so a cleanup has to fit in those 3 s or handle
+  SIGTERM too. In that window bash, the Mac's sh, may start the stage's next command when a
+  child ends after cleaning up on SIGINT. On Ctrl-C, SIGTERM or SIGHUP kit ends every running
+  stage's group the same way and exits with 128 + the signal; a signal during that grace,
+  between stages or while a stage waits for its slots ends the run too, and no further stage
+  starts. A timeout too large for the clock exits with 2 before anything starts, as it does in
+  `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.
 - In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed

@@ -30,7 +30,7 @@ const PREFIX: &str = "dev-";
 /// Seconds `kit dev start` and `--serve` wait for a server to answer.
 const START_TIMEOUT: u64 = 120;
 
-/// How long a server may take to end after SIGINT and SIGTERM before it gets SIGKILL.
+/// How long a server may take to end after SIGTERM before it gets SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 
 /// `[dev]` in kit.toml: the command, with `{port}` where the port goes, and the path that
