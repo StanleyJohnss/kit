@@ -17,6 +17,14 @@ agent turns. And it gives better results: a script written on the spot misses th
 maintained tool has already met and fixed. Judge each feature by these three: fewer agent
 commands and tokens, less time and machine load, fewer wrong results.
 
+`kit` stays flexible. When an agent needs a little more than a command does, it fills the gap
+inside `kit` through a hatch the command already has: a `js` step or a JavaScript expression in a
+page, a command in a `kit test` stage, a program under `kit run`. It doesn't leave for a scratch
+script that redoes the waits, output and cleanup `kit` already does. Give a new command such a
+hatch where agents' needs vary (a hook for a script, an expression, a command), and keep it one
+binary with no plugin system: what a hatch had to cover goes to
+`kit issue file --repo toolkit`, so the next version covers it.
+
 ## Owner's decisions
 
 - Development tooling only, no shared product code.
