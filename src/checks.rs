@@ -191,20 +191,18 @@ fn newest<'a>(runs: &'a [Run], sha: &str) -> Newest<'a> {
     let mut last: BTreeMap<(&str, &str), &str> = BTreeMap::new();
     let mut required: Vec<(&str, &str)> = Vec::new();
     for run in runs.iter().filter(|run| run.head == sha && run.tree == CLEAN) {
-        let project = run.project.as_str();
         for name in &run.required {
-            if !required.contains(&(project, name.as_str())) {
-                required.push((project, name));
+            if !required.contains(&key(run, name)) {
+                required.push(key(run, name));
             }
         }
         for stage in &run.stages {
-            last.insert((project, &stage.name), &stage.status);
+            last.insert(key(run, &stage.name), &stage.status);
             if !["ok", "failed", "error"].contains(&&*stage.status) {
                 continue;
             }
-            let same = |(seen, by): &&mut (&StageRun, &Run)| {
-                seen.name == stage.name && by.project == project
-            };
+            let same =
+                |(seen, by): &&mut (&StageRun, &Run)| key(by, &seen.name) == key(run, &stage.name);
             match results.iter_mut().find(same) {
                 Some(entry) => *entry = (stage, run),
                 None => results.push((stage, run)),
@@ -212,13 +210,16 @@ fn newest<'a>(runs: &'a [Run], sha: &str) -> Newest<'a> {
         }
     }
     let any = !required.is_empty();
-    required.retain(|&(project, name)| {
-        !results.iter().any(|(stage, run)| stage.name == name && run.project == project)
-    });
+    required.retain(|&want| !results.iter().any(|(stage, run)| key(run, &stage.name) == want));
     let missing = required
         .into_iter()
-        .map(|key| (key.0, key.1, last.get(&key).copied().unwrap_or("not run")));
+        .map(|want| (want.0, want.1, last.get(&want).copied().unwrap_or("not run")));
     Newest { results, missing: missing.collect(), required: any }
+}
+
+/// A stage's identity across runs: its project's folder and its name.
+fn key<'a>(run: &'a Run, name: &'a str) -> (&'a str, &'a str) {
+    (&run.project, name)
 }
 
 /// A stage as the Checks section names it: `sub/x: name` in a sub-project.

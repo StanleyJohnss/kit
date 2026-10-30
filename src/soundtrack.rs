@@ -86,8 +86,6 @@ pub struct Mix {
     /// The file, the second it starts at and its gain.
     effects: Vec<(PathBuf, f64, f64)>,
     dir: PathBuf,
-    /// The film's git worktree root, the top of the walk for sfx.json; None outside git.
-    top: Option<PathBuf>,
     pub warnings: Vec<String>,
 }
 
@@ -118,8 +116,6 @@ impl Mix {
             return Err(usage("film.json music: limit must be 0.0625 to 1"));
         }
         let mut warnings = Vec::new();
-        let project = Project::find(dir).filter(|project| project.git);
-        let top = project.as_ref().map(|project| project.repo_root().to_path_buf());
         let music = match (&args.music, &cut.file) {
             _ if args.no_music => None,
             (Some(file), _) if file.is_file() => Some(file.clone()),
@@ -131,9 +127,13 @@ impl Mix {
             // root, as landings/sundial in acme-dashboard), else to its repository: the
             // renderers ran from one of them.
             (None, Some(file)) => {
-                let project = project.as_ref().map(|project| project.root.as_path());
-                let bases = [Some(dir), project, top.as_deref()].into_iter().flatten();
-                let found = bases.map(|base| base.join(file)).find(|path| path.is_file());
+                let found = Some(dir.join(file)).filter(|path| path.is_file()).or_else(|| {
+                    let project = Project::find(dir).filter(|project| project.git)?;
+                    [project.root.as_path(), project.repo_root()]
+                        .map(|base| base.join(file))
+                        .into_iter()
+                        .find(|path| path.is_file())
+                });
                 if found.is_none() {
                     warnings.push(format!("music {} not found: effects only", file.display()));
                 }
@@ -153,7 +153,7 @@ impl Mix {
             }
         }
         let dir = dir.to_path_buf();
-        Ok(Mix { duration, cut, music, effects: Vec::new(), dir, top, warnings })
+        Ok(Mix { duration, cut, music, effects: Vec::new(), dir, warnings })
     }
 
     /// Adds the scene's `window.CUES`, fetching the effects sfx.json names into kit's cache.
@@ -170,7 +170,7 @@ impl Mix {
             return Err(usage("window.CUES: t and gain cannot be negative"));
         }
         // Next to the film or above it, up to its repository: the projects keep one for all films.
-        let top = self.top.as_deref().or(self.dir.parent()).unwrap_or(&self.dir);
+        let top = root(&self.dir).or(self.dir.parent()).unwrap_or(&self.dir);
         let json = self
             .dir
             .ancestors()
@@ -365,6 +365,11 @@ fn checked(output: std::io::Result<Output>, ffmpeg: &Path, what: &str) -> Result
         bail!("ffmpeg failed {what} ({}): {last}", output.status);
     }
     Ok(log)
+}
+
+/// The top of the film's repository.
+fn root(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|dir| dir.join(".git").exists())
 }
 
 /// The largest effect kit downloads: Mixkit's are well under a megabyte.
