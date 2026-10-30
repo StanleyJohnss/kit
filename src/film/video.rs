@@ -70,18 +70,25 @@ pub struct ProbeArgs {
 }
 
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("shape").required(true).args(["profile", "size"])))]
 pub struct WebArgs {
     video: PathBuf,
     /// 16x9 (1920x1080, crf 26), 9x16 (1080x1920, crf 24) or clip (720x1280, crf 26).
     #[arg(long)]
-    profile: Profile,
-    /// x264 quality from 0 to 51, lower is better [default: the profile's].
+    profile: Option<Profile>,
+    /// Any size instead of a profile, such as 1280x720, with even sides up to 4096 and crf 26.
+    #[arg(long, value_name = "WxH", value_parser = web_size)]
+    size: Option<(u32, u32)>,
+    /// x264 quality from 0 to 51, lower is better [default: the profile's, 26 with --size].
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=51))]
     crf: Option<u8>,
     /// Also save the frame at this many seconds as a JPEG poster next to the MP4.
     #[arg(long, value_name = "SECONDS")]
     poster: Option<f64>,
-    /// The MP4 [default: kit's output directory, film/NAME-PROFILE.mp4].
+    /// The poster's path, a .jpg or .jpeg [default: the MP4's with the extension .jpg].
+    #[arg(long, value_name = "F", requires = "poster")]
+    poster_out: Option<PathBuf>,
+    /// The MP4 [default: kit's output directory, film/NAME-PROFILE.mp4 or NAME-WxH.mp4].
     #[arg(long)]
     out: Option<PathBuf>,
     /// Seconds to wait for a video slot.
@@ -107,6 +114,20 @@ impl Profile {
             Profile::Tall => ("9x16", 1080, 1920, 24),
             Profile::Clip => ("clip", 720, 1280, 26),
         }
+    }
+}
+
+/// `--size WxH`: libx264's yuv420p needs even sides, and 4096 bounds a site's video.
+fn web_size(value: &str) -> Result<(u32, u32), String> {
+    let size = value.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    match size {
+        Some((w, h))
+            if [w, h].iter().all(|&side: &u32| side > 0 && side <= 4096 && side % 2 == 0) =>
+        {
+            Ok((w, h))
+        }
+        Some(_) => Err("each side must be even and from 2 to 4096".into()),
+        None => Err("expected WxH, such as 1280x720".into()),
     }
 }
 
@@ -321,15 +342,37 @@ fn print_report(report: &Report) {
 pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let ffmpeg = program("ffmpeg")?;
     let media = media(&args.video, None)?;
-    let (name, width, height, crf) = args.profile.spec();
+    let (name, shape, width, height, crf) = match (args.profile, args.size) {
+        (Some(profile), _) => {
+            let (name, width, height, crf) = profile.spec();
+            (name.to_string(), format!("the {name} profile"), width, height, crf)
+        }
+        (None, Some((width, height))) => {
+            let name = format!("{width}x{height}");
+            (name.clone(), format!("--size {name}"), width, height, 26)
+        }
+        (None, None) => unreachable!("clap requires --profile or --size"),
+    };
     if u64::from(media.width) * u64::from(height) != u64::from(media.height) * u64::from(width) {
         let (w, h) = (media.width, media.height);
-        return Err(usage(format!("a {w}x{h} video: the {name} profile takes {width}:{height}")));
+        return Err(usage(format!("a {w}x{h} video: {shape} takes {width}:{height}")));
     }
     if let Some(t) = args.poster
         && !(t >= 0.0 && t < media.duration)
     {
         return Err(usage(format!("--poster {t}: the video lasts {:.2}s", media.duration)));
+    }
+    if let Some(poster) = &args.poster_out {
+        let jpeg = poster.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+        if !matches!(jpeg.as_deref(), Some("jpg" | "jpeg")) {
+            return Err(usage(format!("--poster-out {}: the poster is a .jpg", poster.display())));
+        }
+        // The MP4 ends in .mp4, so only the input can be the same file; a URL never resolves.
+        let real = |path: &Path| fs::canonicalize(path).ok();
+        if real(poster).is_some_and(|poster| real(&args.video) == Some(poster)) {
+            let poster = poster.display();
+            return Err(usage(format!("--poster-out {poster}: that is the input video")));
+        }
     }
     let out = match args.out {
         Some(out) if out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) => out,
@@ -375,7 +418,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     }
     let mut files = vec![FileResult { path: out.clone(), width, height, bytes, warnings }];
     if let Some(t) = args.poster {
-        let path = out.with_extension("jpg");
+        let path = args.poster_out.clone().unwrap_or_else(|| out.with_extension("jpg"));
         let bytes = write_with(&ffmpeg, &path, None, |command| {
             limit_threads(command, threads).args(["-ss", &media.seek(t), "-i"]);
             command.arg(url(&args.video));
