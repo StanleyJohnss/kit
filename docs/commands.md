@@ -1258,25 +1258,19 @@ newest result, with the seconds, the UTC time and the machine, and each stage th
 `kit test --all` runs, by the kit.toml of those runs, without such a result, with the status
 it last had there (`skipped`, `interrupted`, or `not run`, also when no run lists it). Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
-says so and names the machine (``No `kit test` run on SHA on box.``). A Checks heading already
-in the body, outside a code fence, is replaced up to the next `#` heading of level 1 or 2; the
-rest of the body stays byte for byte. A heading underlined with `=` or `-` does not end the
-section, so put a `#` heading after it. kit takes as the Checks heading `##`, a space or tab,
-then `Checks` in any case, with closing `#`s or not (`## checks`, `##  Checks ##`). Without
-one the section goes at the end, after a blank line. The section and that blank line take the
-line ending of the heading they replace, or else of the body's last line.
-
-Above results the section has a hidden marker line, `<!-- kit-checks sha=SHA machine=NAME -->`.
-The records stay on the machine that ran the tests, so unless this machine has a run on the SHA
-with a clean tree, a section whose marker names the SHA and another machine stays: the one in
-the new body, or, when the new body has no Checks section, the one in the PR's body on the
-server. An update on the Mac keeps the section box wrote. Only the marker decides: lines added
-by hand to such a section stay with it, and a section without the marker is replaced.
+says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
+machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
+Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence,
+is replaced up to the next `#` heading of level 1 or 2; a heading underlined with `=` or `-`
+does not end it. The rest of the body stays byte for byte. kit takes as the Checks heading
+`##`, a space or tab, then `Checks` in any case, with closing `#`s or not (`## checks`,
+`##  Checks ##`). Without one the section goes at the end, after a blank line. The section and
+that blank line take the line ending of the heading they replace, or else of the body's last
+line.
 
 ```
 ## Checks
 
-<!-- kit-checks sha=81d9636f54c662e699a92c315b4cbb2621fa6984 machine=box -->
 `kit test` on 81d9636f54c662e699a92c315b4cbb2621fa6984, clean tree:
 
 - fmt ok 0.4s, 2026-10-29 20:13 UTC on box

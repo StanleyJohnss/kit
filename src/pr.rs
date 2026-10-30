@@ -305,11 +305,9 @@ struct Opened {
     head_sha: String,
 }
 
-/// `body` with the "## Checks" section for `sha`: from this repository's kit test runs, or
-/// another machine's from `body` or `current`, the PR's body on the server, as
-/// `checks::put_checks` picks.
-fn with_checks(root: &Path, body: &str, current: Option<&str>, sha: &str) -> Result<String> {
-    Ok(checks::put_checks(body, current, &checks::load(root)?, sha))
+/// `body` with a new "## Checks" section from `runs`, this machine's kit test runs, on `sha`.
+fn with_checks(runs: &[checks::Run], body: &str, sha: &str) -> String {
+    checks::put_section(body, &checks::section(runs, sha))
 }
 
 fn open(
@@ -342,15 +340,12 @@ fn open(
     let new_title = title.clone();
     let title = title.unwrap_or_else(|| first.to_owned());
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
-    // Read before the push, so records kit cannot read stop it before anything changes.
-    let runs = if with_checks_section { Some(checks::load(root)?) } else { None };
-    git(root, &["push", "-q", "-u", "origin", &branch])?;
-    let existing = find_open(repo, &branch, base)?;
-    if let Some(runs) = &runs {
-        let current = existing.as_ref().and_then(|pr| pr.body.as_deref());
-        body = checks::put_checks(&body, current, runs, &head_sha);
+    // Before the push, so records kit cannot read stop it before anything changes.
+    if with_checks_section {
+        body = with_checks(&checks::load(root)?, &body, &head_sha);
     }
-    let (pr, action) = match existing {
+    git(root, &["push", "-q", "-u", "origin", &branch])?;
+    let (pr, action) = match find_open(repo, &branch, base)? {
         Some(pr) => {
             let mut change = json!({ "body": body });
             if let Some(title) = new_title {
@@ -489,7 +484,7 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     }
     if args.checks {
         let body = change["body"].as_str().or(pr.body.as_deref()).unwrap_or_default();
-        change["body"] = with_checks(&repo.root, body, pr.body.as_deref(), &pr.head.sha)?.into();
+        change["body"] = with_checks(&checks::load(&repo.root)?, body, &pr.head.sha).into();
     }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();

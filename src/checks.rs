@@ -229,10 +229,7 @@ pub fn section(runs: &[Run], sha: &str) -> String {
     } else if results.is_empty() && missing.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha} with a clean tree.\n"));
     } else {
-        text.push_str(&format!(
-            "{}\n`kit test` on {sha}, clean tree:\n\n",
-            marker(sha, &machine())
-        ));
+        text.push_str(&format!("`kit test` on {sha}, clean tree:\n\n"));
         for (stage, run) in &results {
             let status = if stage.status == "ok" { "ok" } else { "FAILED" };
             let (name, seconds, when) = (&stage.name, stage.seconds, time(&run.time));
@@ -256,48 +253,6 @@ fn time(stamp: &str) -> String {
         (Some(y), Some(m), Some(d), Some(h), Some(min)) => format!("{y}-{m}-{d} {h}:{min} UTC"),
         _ => stamp.to_owned(),
     }
-}
-
-/// `body` with the Checks section for `sha`. Unless this machine's `runs` hold a run on `sha`
-/// with a clean tree, a section that kit's marker names as another machine's results on `sha`
-/// stays: the one in `body`, or, when `body` has no Checks section, the one in `current`, the
-/// PR's body on the server. Otherwise the section comes from `runs`.
-pub fn put_checks(body: &str, current: Option<&str>, runs: &[Run], sha: &str) -> String {
-    if !runs.iter().any(|run| run.head == sha && run.tree == CLEAN) {
-        let here = machine();
-        if find_section(body).is_some() {
-            if their_section(body, sha, &here).is_some() {
-                return body.to_owned();
-            }
-        } else if let Some(section) = current.and_then(|text| their_section(text, sha, &here)) {
-            return put_section(body, &format!("{}\n", section.trim_end()));
-        }
-    }
-    put_section(body, &section(runs, sha))
-}
-
-/// The Checks section of `text` when its marker names results on `sha` of a machine other
-/// than `here`.
-fn their_section<'a>(text: &'a str, sha: &str, here: &str) -> Option<&'a str> {
-    let (from, to) = find_section(text)?;
-    let section = &text[from..to];
-    marked_machine(section, sha).is_some_and(|name| name != here).then_some(section)
-}
-
-/// The line `section` puts above results: hidden in the rendered body, it names the commit and
-/// the machine whose runs they are.
-fn marker(sha: &str, machine: &str) -> String {
-    format!("<!-- kit-checks sha={sha} machine={machine} -->")
-}
-
-/// The machine the marker in `section`, a Checks section, names for `sha`. Only the marker
-/// decides: lines added around it by hand count as kit's.
-fn marked_machine<'a>(section: &'a str, sha: &str) -> Option<&'a str> {
-    section.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("<!-- kit-checks sha=")?.strip_suffix(" -->")?;
-        let (marked, name) = rest.split_once(" machine=")?;
-        (marked == sha && !name.is_empty()).then_some(name)
-    })
 }
 
 /// `body` with its Checks section replaced by `section`, or with `section` added at the end
@@ -354,9 +309,7 @@ fn heading(text: &str) -> Option<(usize, &str)> {
 }
 
 /// The bytes of `body`'s Checks section: from its heading, outside a code fence, to the next
-/// `#` heading of level 1 or 2 outside one, or to the end. A setext heading (a line underlined
-/// with `=` or `-`) does not end it: telling one from a list's lazy line over a thematic break
-/// takes a full Markdown parser.
+/// `#` heading of level 1 or 2 outside one, or to the end.
 fn find_section(body: &str) -> Option<(usize, usize)> {
     // The marker and length of the open code fence, which only a fence as long closes.
     let mut fence: Option<(u8, usize)> = None;
@@ -515,29 +468,5 @@ mod tests {
         // The ending is the replaced heading's, or the last line's when added.
         assert_eq!(put_section("a\r\n## Checks\nold\n", new), "a\r\n## Checks\n\nnew\n");
         assert_eq!(put_section("a\r\nb\n", new), "a\r\nb\n\n## Checks\n\nnew\n");
-    }
-
-    #[test]
-    fn checks_section_of_another_machine_stays_without_a_clean_run_here() {
-        // Its marker decides, also over stages without a result.
-        let intro = format!("`kit test` on {A}, clean tree:\n\n- test not run\n");
-        let theirs = format!("a\n\n## Checks\n\n{}\n{intro}", marker(A, "other-test-host"));
-        assert_eq!(put_checks(&theirs, None, &[], A), theirs);
-        // A dirty run here does not replace it, a clean one does.
-        let dirty = run(A, "dirty 0123456789ab", &[("fmt", "ok")]);
-        assert_eq!(put_checks(&theirs, None, &[dirty], A), theirs);
-        let clean = put_checks(&theirs, None, &[run(A, CLEAN, &[("fmt", "ok")])], A);
-        assert!(clean.contains("- fmt ok") && !clean.contains("other-test-host"));
-        // It comes from the PR's body on the server only when the new body has no section.
-        assert_eq!(put_checks("a\n", Some(&theirs), &[], A), theirs);
-        let no_run = format!("No `kit test` run on {A} on ");
-        let own = put_checks("a\n\n## Checks\n\nmine\n", Some(&theirs), &[], A);
-        assert!(own.contains(&no_run) && !own.contains("other-test-host"));
-        // A section marked for another SHA or this machine, or without a marker, is replaced.
-        let mine = theirs.replace("other-test-host", &machine());
-        let hand = format!("a\n\n## Checks\n\n{intro}");
-        for other in [theirs.replace(A, B), mine, hand] {
-            assert!(put_checks(&other, Some(&other), &[], A).contains(&no_run));
-        }
     }
 }
