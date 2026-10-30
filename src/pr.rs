@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::gitea::{
-    self, Done, Repo, User, comment, comments, fetch, fetch_within, git, minute, print_comments,
-    read_text, replace_once,
+    self, Done, Repo, User, comment, comments, fetch, git, minute, print_comments, read_text,
+    replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -215,7 +215,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 }
             };
             let comments = if with_comments { comments(&repo, pr.number)? } else { Vec::new() };
-            let blocked = !pr.merged && pr.state == "open" && !pr.mergeable && !pr.draft;
+            let blocked = !pr.merged && pr.state == "open" && !pr.mergeable;
             let conflicts = if blocked { conflicts(&repo, &pr) } else { None };
             if ctx.json {
                 let mut value = serde_json::to_value(&pr)?;
@@ -234,8 +234,13 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 Some(sha) if pr.merged => format!("merged {sha}"),
                 _ if pr.merged => "merged".into(),
                 _ if pr.state != "open" => pr.state.clone(),
+                // Gitea reports a draft (a WIP title) not mergeable, conflicts or not.
+                _ if pr.draft => match conflicts.as_deref() {
+                    Some([]) => "open draft: no conflict here".into(),
+                    Some(files) => format!("open draft: conflicts in {}", files.join(", ")),
+                    None => "open draft".into(),
+                },
                 _ if pr.mergeable => "open mergeable".into(),
-                _ if pr.draft => "open not mergeable: draft".into(),
                 _ => match conflicts.as_deref() {
                     Some([]) => {
                         "open not mergeable: no conflict here, Gitea may still be checking".into()
@@ -306,48 +311,27 @@ pub fn close_open(repo: &Repo, branch: &str) -> Result<Option<Done>> {
     }
 }
 
-/// The files that conflict when the PR's head merges into its base, predicted with
-/// `git merge-tree` on the SHAs Gitea reports, or on origin's when either is missing here;
-/// none, after a warning, when kit cannot tell. The fetch, bounded, writes only FETCH_HEAD and
-/// origin's remote-tracking branch of the base.
+/// The files that conflict when the head Gitea reports merges into its base, predicted with
+/// `git merge-tree` when both commits are here; kit fetches nothing, so `pr show` stays a read.
+/// None, after a warning, when kit cannot tell.
 fn conflicts(repo: &Repo, pr: &Pull) -> Option<Vec<String>> {
-    let (root, number) = (&repo.root, pr.number);
+    let (root, head, base) = (&repo.root, &pr.head.sha, &pr.base.sha);
     let present = |sha: &str| git(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok();
-    let predicted = (|| {
-        let (mut head, mut base) = (pr.head.sha.clone(), pr.base.sha.clone());
-        if !present(&head) || !present(&base) {
-            // A push since Gitea's read moves the head: predict what was fetched.
-            let pull = format!("refs/pull/{number}/head");
-            let remote = fetch_within(root, &pr.base.name, &[&pull])?;
-            head = fetched(root, &pull)?;
-            base = git(root, &["rev-parse", &remote])?;
-            if head != pr.head.sha {
-                eprintln!("kit: warning: #{number}: conflicts of the head on origin, {head}");
-            }
+    if !present(head) || !present(base) {
+        eprintln!("kit: warning: run `git fetch origin` to see which files conflict");
+        return None;
+    }
+    match merge::predict(root, base, head) {
+        Ok(Ok(prediction)) => Some(prediction.conflicts),
+        Ok(Err(error)) => {
+            eprintln!("kit: warning: cannot predict the merge of #{}: {error}", pr.number);
+            None
         }
-        merge::predict(root, &base, &head)?.map_err(|error| anyhow!(error))
-    })();
-    match predicted {
-        Ok(prediction) => Some(prediction.conflicts),
         Err(error) => {
             eprintln!("kit: warning: cannot predict the merge of #{}: {error:#}", pr.number);
             None
         }
     }
-}
-
-/// The commit FETCH_HEAD holds for `name`, a ref the last fetch named.
-fn fetched(root: &Path, name: &str) -> Result<String> {
-    let file = root.join(git(root, &["rev-parse", "--git-path", "FETCH_HEAD"])?);
-    let text = std::fs::read_to_string(&file).context("reading FETCH_HEAD")?;
-    let quoted = format!("'{name}'");
-    let line = text.lines().find(|line| {
-        line.split('\t')
-            .nth(2)
-            .is_some_and(|ref_| ref_.split_whitespace().next() == Some(quoted.as_str()))
-    });
-    let sha = line.and_then(|line| line.split('\t').next());
-    sha.map(str::to_owned).ok_or_else(|| anyhow!("FETCH_HEAD holds no {name}"))
 }
 
 fn path(number: u64) -> String {

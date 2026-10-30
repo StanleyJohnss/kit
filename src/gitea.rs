@@ -12,8 +12,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::Ctx;
 use crate::output::{missing, print_json, usage};
-use crate::{Ctx, process, tools};
+use crate::tools;
 
 /// The Gitea repository of the project's origin.
 pub struct Repo {
@@ -262,8 +263,8 @@ pub fn minute(time: &str) -> String {
     time.get(..16).unwrap_or(time).replacen('T', " ", 1)
 }
 
-/// The longest one tea call or `fetch_within` may take: a proxy stall would otherwise block kit
-/// for good, past `kit pr merge --timeout`, which bounds only the waits between calls.
+/// The longest one tea call may take: a proxy stall would otherwise block kit for good, past
+/// `kit pr merge --timeout`, which bounds only the waits between calls.
 const TEA_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The trimmed output of a git command in `dir`, or an error with what git said.
@@ -285,44 +286,6 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
 pub fn fetch(dir: &Path, branch: &str) -> Result<String> {
     let remote = format!("refs/remotes/origin/{branch}");
     git(dir, &["fetch", "-q", "origin", &format!("+refs/heads/{branch}:{remote}")])?;
-    Ok(remote)
-}
-
-/// `fetch` of `branch`, plus `extra` refs that land in FETCH_HEAD only, ended after
-/// TEA_TIMEOUT: git and its ssh run in a process group of their own, stopped at the limit.
-pub fn fetch_within(dir: &Path, branch: &str, extra: &[&str]) -> Result<String> {
-    let remote = format!("refs/remotes/origin/{branch}");
-    let tracking = format!("+refs/heads/{branch}:{remote}");
-    let mut args = vec!["fetch", "-q", "origin", &tracking];
-    args.extend(extra);
-    let mut command = Command::new("git");
-    command.args(&args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null());
-    command.stderr(Stdio::piped());
-    let mut child =
-        process::own_group(&mut command).spawn().map_err(|_| missing("git is not on PATH"))?;
-    let mut pipe = child.stderr.take();
-    let stderr = thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(pipe) = pipe.as_mut() {
-            let _ = pipe.read_to_string(&mut text);
-        }
-        text
-    });
-    let deadline = Instant::now() + TEA_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait().context("running git fetch")? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = process::stop_group(&mut child);
-            bail!("git {}: no answer in {}s", args.join(" "), TEA_TIMEOUT.as_secs());
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    if !status.success() {
-        let stderr = stderr.join().unwrap_or_default();
-        bail!("git {}: {}", args.join(" "), stderr.trim());
-    }
     Ok(remote)
 }
 

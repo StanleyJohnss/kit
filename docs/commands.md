@@ -1338,17 +1338,16 @@ With `--json` it prints those fields with Gitea's names, and the title, `draft`,
 recently updated one in any state. A detached HEAD and a branch with no PR exit 2. About 1,100
 `GET pulls/N` calls ended in jq to read these fields or the body.
 
-An open PR that is not mergeable gets the reason after the state: `open not mergeable: draft`
-for a draft or WIP PR, which Gitea always reports not mergeable; otherwise `open not
-mergeable: conflicts in a.rs, b.rs`, or `open not mergeable: no conflict here, Gitea may still
-be checking` (Gitea reports not mergeable while it checks). kit predicts the merge of the head
-and base SHAs Gitea reports with `git merge-tree`, as `kit task sync --check` does, which writes
-only objects. `pr show` stays a read: only for such a PR, and only when either commit is
-missing locally, it fetches the PR's head and base refs, `refs/pull/N/head` into FETCH_HEAD and
-the base into `origin/BASE`, bounded by 60 s, and predicts the commits it fetched; a head that
-moved since Gitea's read gets a warning on stderr. `--json` adds the files as `conflicts`. When
-kit cannot predict the merge (the fetch fails or times out, git is older than 2.38) it prints a
-warning on stderr and the plain state.
+An open PR that is not mergeable gets the reason after the state: `open not mergeable:
+conflicts in a.rs, b.rs`, or `open not mergeable: no conflict here, Gitea may still be
+checking` (Gitea reports not mergeable while it checks). A draft or WIP PR, which Gitea reports
+not mergeable either way, shows `open draft`, with `: conflicts in …` or `: no conflict here`.
+kit predicts the merge of the head and base SHAs Gitea reports with `git merge-tree`, as `kit
+task sync --check` does, which writes only objects; `--json` adds the files as `conflicts`.
+`pr show` fetches nothing: when either commit is not in the local repository it prints the
+plain state and, on stderr, ``kit: warning: run `git fetch origin` to see which files
+conflict``. When git cannot predict the merge (git older than 2.38) it prints a warning on
+stderr and the plain state.
 
 `--body` prints the PR's description under the line after a blank line, as `kit issue show`
 does, and `--json` adds it as `body`. `--comments` prints each comment under a line with its
