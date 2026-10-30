@@ -149,6 +149,10 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64) -> Result<Up> {
                 } else {
                     // A start cut off before the server answered leaves it running unchecked.
                     ready_or_stop(&key, &record, &url, deadline, timeout)?;
+                    // The server holds the port lock that start took, under the start's record.
+                    if let Some(port) = url::Url::parse(&url).ok().and_then(|url| url.port()) {
+                        slot::claim_port(port, record.pid, &format!("{name} dev server"), root);
+                    }
                     mark_ready(&key, &mut record)?;
                 }
             }
@@ -161,7 +165,7 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64) -> Result<Up> {
         Some(command) => command,
         None => guess(root)?,
     };
-    let (port, port_slot) = slot::port()?;
+    let (port, mut port_slot) = slot::port()?;
     let url = format!("http://localhost:{port}/");
     let log = state_dir()?.join("logs").join(format!("{key}.log"));
     let dir = log.parent().context("a log without a directory")?;
@@ -176,6 +180,9 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64) -> Result<Up> {
     let begun = Instant::now();
     let ready = format!("http://localhost:{port}{ready}");
     ready_or_stop(&key, &record, &ready, deadline, timeout)?;
+    // Only a server that answered keeps the record: on an error the slot drops unclaimed and
+    // empties it.
+    port_slot.claim(record.pid, &format!("{name} dev server"), root);
     mark_ready(&key, &mut record)?;
     Ok(Up { key, record, started: Some(begun.elapsed()), lock })
 }
@@ -661,7 +668,7 @@ fn tail(log: &Path) -> String {
 }
 
 /// A duration in its largest whole unit: 45s, 12m, 3h, 2d.
-fn age(seconds: u64) -> String {
+pub fn age(seconds: u64) -> String {
     match seconds {
         0..60 => format!("{seconds}s"),
         60..3600 => format!("{}m", seconds / 60),

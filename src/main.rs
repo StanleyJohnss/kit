@@ -27,6 +27,7 @@ mod shell;
 mod shot;
 mod site;
 mod slot;
+mod slots;
 mod soundtrack;
 mod ssh;
 mod task;
@@ -79,6 +80,8 @@ enum Command {
     Dev(dev::Command),
     /// Wait until a URL answers, a port accepts connections, a file appears or a process exits.
     Wait(wait::Args),
+    /// Show the machine's load and memory, and who holds kit's slots and the project's locks.
+    Slots,
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
@@ -136,6 +139,7 @@ fn main() -> ExitCode {
         Command::Render(args) => render::run(&ctx, args),
         Command::Dev(command) => dev::run(&ctx, command),
         Command::Wait(args) => wait::run(&ctx, args),
+        Command::Slots => slots::run(&ctx),
         Command::Pr(command) => pr::run(&ctx, command),
         Command::Film(command) => film::run(&ctx, command),
         Command::Task(command) => task::run(&ctx, command),

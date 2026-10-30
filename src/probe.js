@@ -1,23 +1,33 @@
 // kit probe's measurements of the page as it is now, a function of the --select selectors, the
-// --style properties and how many findings of a kind get a --crops picture (none by default),
-// and of sronly.js's test. The checks follow the page as drawn, open shadow roots and slots
-// included. The text checks skip text inside [role=img] and [inert], which is a picture or out
-// of use, hidden text, and text in an sr-only box, which is for screen readers.
-(({ selects, styles, crops = 0 }, sronly) => {
+// --style properties, the --contrast selectors, whether the width is a phone's (for the tap
+// target and tiny text notes) and how many findings of a kind get a --crops picture (none by
+// default), and of sronly.js's test. The checks follow the page as drawn, open shadow roots and
+// slots included. The text checks skip text inside [role=img] and [inert], which is a picture or
+// out of use, hidden text, and text in an sr-only box, which is for screen readers; --contrast
+// measures the text inside [role=img] too.
+(({ selects, styles, contrasts = [], phone = false, crops = 0 }, sronly) => {
   // Flags the page cannot use fail before any measuring.
   for (const property of styles) {
     if (!property.startsWith('--') && !CSS.supports(property, 'inherit')) {
       return { invalid: `--style ${property}: not a CSS property` };
     }
   }
-  const matches = [];
-  for (const selector of selects) {
-    try {
-      matches.push([selector, [...document.querySelectorAll(selector)]]);
-    } catch {
-      return { invalid: `--select ${selector}: not a valid CSS selector` };
+  const query = (flag, selectors) => {
+    const found = [];
+    for (const selector of selectors) {
+      try {
+        found.push([selector, [...document.querySelectorAll(selector)]]);
+      } catch {
+        return { invalid: `${flag} ${selector}: not a valid CSS selector` };
+      }
     }
-  }
+    return found;
+  };
+  const matches = query('--select', selects);
+  if (matches.invalid) return matches;
+  // The --contrast selectors match in open shadow roots too, once all() can look there.
+  const parsed = query('--contrast', contrasts);
+  if (parsed.invalid) return parsed;
 
   const root = document.documentElement;
   const body = document.body;
@@ -386,9 +396,52 @@
     }
     return false;
   };
+  // Tiny text, at a phone's width: shown text drawn under 12 px, one finding per box, taken in
+  // the clipped text pass. The drawn size is the computed font-size scaled by the transforms and
+  // scale of the box and the boxes around it. Text inside an <svg>, which its viewBox scales,
+  // is left out.
+  const tiny = [];
+  const small = new Set();
+  const scales = new Map();
+  // The horizontal and vertical scale of an element's drawing. An inline box, which is not
+  // replaced, takes no transform.
+  const scaleOf = (element) => {
+    if (!element) return [1, 1];
+    if (!scales.has(element)) {
+      const style = getComputedStyle(element);
+      let [x, y] = scaleOf(up(element));
+      if (!['inline', 'contents'].includes(style.display)) {
+        if (style.transform !== 'none') {
+          const matrix = new DOMMatrixReadOnly(style.transform);
+          [x, y] = [x * Math.hypot(matrix.a, matrix.b), y * Math.hypot(matrix.c, matrix.d)];
+        }
+        if (style.scale !== 'none') {
+          const [sx, sy = sx] = style.scale.split(' ').map(parseFloat);
+          [x, y] = [x * sx, y * sy];
+        }
+      }
+      scales.set(element, [x, y]);
+    }
+    return scales.get(element);
+  };
+  const noteTiny = (node, parent) => {
+    if (!phone || !parent || small.has(parent) || parent instanceof SVGElement) return;
+    const size = parseFloat(getComputedStyle(parent).fontSize) * Math.min(...scaleOf(parent));
+    if (!(size < 12) || !rectsOf(node).length || !shown(parent)) return;
+    if (pictured(parent) || unread(node)) return;
+    small.add(parent);
+    tiny.push({
+      element: name(parent),
+      text: snippet(node.data),
+      size: round(size),
+      spot: () => area(parent, parent.getBoundingClientRect()),
+    });
+  };
+
   const reported = new Set();
   for (const node of texts(body || root)) {
     const parent = boxOf(node);
+    noteTiny(node, parent);
     const box = parent && clipper(parent);
     if (!box || reported.has(box)) continue;
     const style = getComputedStyle(box);
@@ -478,6 +531,185 @@
     }
   }
 
+  // Tap targets under 24×24 CSS px (WCAG 2.5.8), at a phone's width: shown interactive
+  // elements, except an inline one inside a run of text, whose lines hold words outside any
+  // target. A checkbox or radio button takes in the boxes of its labels.
+  const targets = [];
+  const interactive =
+    'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], ' +
+    '[role=link], [role=checkbox], [role=tab], [role=menuitem]';
+  const target = (element) =>
+    element.matches(interactive) || parseInt(element.getAttribute('tabindex'), 10) >= 0;
+  // The rects of the words on a block's own lines outside any target, once per block: text in
+  // an inline block or a block inside it has lines of its own.
+  const words = new Map();
+  const wordsOf = (block) => {
+    if (!words.has(block)) {
+      const rects = [];
+      for (const node of texts(block)) {
+        let inside = false;
+        for (let at = up(node); at && at !== block && !inside; at = up(at)) {
+          inside = target(at) || !['inline', 'contents'].includes(getComputedStyle(at).display);
+        }
+        if (inside) continue;
+        for (const match of node.data.matchAll(/[\p{L}\p{N}]+/gu)) {
+          rects.push(...rectsOf(node, match.index, match.index + match[0].length));
+        }
+      }
+      words.set(block, rects);
+    }
+    return words.get(block);
+  };
+  // Whether two rects sit on one line: the middle of each is within the other's height.
+  const level = (a, b) => {
+    const [middleA, middleB] = [(a.top + a.bottom) / 2, (b.top + b.bottom) / 2];
+    return (middleA > b.top && middleA < b.bottom) || (middleB > a.top && middleB < a.bottom);
+  };
+  // A target in a run of text: words outside any target sit on its lines, or on the line just
+  // before or after it, closer than a line's height, as when only punctuation follows a link
+  // that wraps.
+  const inRun = (element) => {
+    if (getComputedStyle(element).display !== 'inline') return false;
+    const lines = [...element.getClientRects()].filter((rect) => rect.height > 0);
+    if (!lines.length) return false;
+    const [first, last] = [lines[0], lines[lines.length - 1]];
+    return wordsOf(blockOf(element)).some(
+      (word) =>
+        lines.some((line) => level(word, line)) ||
+        (word.bottom <= first.top + 0.5 && first.top - word.bottom < first.height) ||
+        (word.top >= last.bottom - 0.5 && word.top - last.bottom < last.height),
+    );
+  };
+  // The box a target takes: the largest of a checkbox's or radio button's and its shown labels'.
+  const reach = (element) => {
+    let box = element.getBoundingClientRect();
+    if (!['checkbox', 'radio'].includes(element.type) || !element.labels) return box;
+    for (const label of element.labels) {
+      const rect = label.getBoundingClientRect();
+      if (shown(label) && rect.width * rect.height > box.width * box.height) box = rect;
+    }
+    return box;
+  };
+  if (phone) {
+    for (const element of all(`${interactive}, [tabindex]`)) {
+      if (!target(element) || !shown(element) || pictured(element)) continue;
+      if (sronly(element) || unread(element)) continue;
+      const box = reach(element);
+      if (box.width === 0 || box.height === 0 || (box.width >= 24 && box.height >= 24)) continue;
+      if (inRun(element)) continue;
+      targets.push({
+        element: name(element),
+        text: snippet(readable(element) || element.getAttribute('aria-label') || ''),
+        width: round(box.width),
+        height: round(box.height),
+        spot: () => area(element, box),
+      });
+    }
+  }
+
+  // --contrast: the shown text inside the matches, [role=img] included, one finding per box
+  // over all the selectors. The text's colour (an SVG text's fill) and the background colours of
+  // its box and the boxes around it are painted over the canvas colour, each box's opacity
+  // fading what it holds, and so is the background alone. Text over a background image or
+  // gradient, drawn with a transparent colour (a gradient clipped to the text) or with what is
+  // not a plain colour (an SVG fill of a gradient) is counted, not measured. Colours go through
+  // a canvas, which reads any colour space as sRGB bytes; null is one it rejects.
+  const paint = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const colors = new Map();
+  const rgba = (color) => {
+    if (!colors.has(color)) {
+      paint.fillStyle = '#000';
+      paint.fillStyle = color;
+      const first = paint.fillStyle;
+      paint.fillStyle = '#fff';
+      paint.fillStyle = color;
+      let value = null;
+      if (paint.fillStyle === first) {
+        paint.clearRect(0, 0, 1, 1);
+        paint.fillRect(0, 0, 1, 1);
+        const [r, g, b, a] = paint.getImageData(0, 0, 1, 1).data;
+        value = [r, g, b, a / 255];
+      }
+      colors.set(color, value);
+    }
+    return colors.get(color);
+  };
+  const over = ([r, g, b, a], under) => [r, g, b].map((value, index) => value * a + under[index] * (1 - a));
+  // The canvas colour: white, or dark under color-scheme: dark, from the Canvas system colour.
+  let canvas = [255, 255, 255];
+  if (contrasts.length) {
+    const probe = document.createElement('div');
+    probe.style.cssText = 'display: none; background-color: Canvas';
+    root.append(probe);
+    canvas = rgba(getComputedStyle(probe).backgroundColor) ?? canvas;
+    probe.remove();
+  }
+  // The background layers of a box and the boxes around it, outermost first; null over a
+  // background image, or a colour the canvas rejects, below which no layer is opaque.
+  const layersOf = (element) => {
+    const layers = [];
+    let opaque = false;
+    for (let node = element; node; node = up(node)) {
+      const style = getComputedStyle(node);
+      if (style.display === 'contents') continue;
+      if (style.backgroundImage !== 'none' && !opaque) return null;
+      const color = rgba(style.backgroundColor);
+      if (!color && !opaque) return null;
+      layers.unshift({ color: color ?? [0, 0, 0, 0], opacity: parseFloat(style.opacity) });
+      opaque ||= color?.[3] === 1;
+    }
+    return layers;
+  };
+  // The colour of the text, `ink`, or of the background alone without it, as drawn.
+  const composite = (layers, ink, under = canvas, index = 0) => {
+    if (index === layers.length) return ink ? over(ink, under) : under;
+    const { color, opacity } = layers[index];
+    const inside = composite(layers, ink, over(color, under), index + 1);
+    return inside.map((value, channel) => under[channel] + (value - under[channel]) * opacity);
+  };
+  const luminance = (rgb) => {
+    const [r, g, b] = rgb.map((value) => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const seen = new Set();
+  const contrast = contrasts.map((selector) => {
+    const elements = all(selector);
+    const low = [];
+    let unmeasured = 0;
+    for (const node of elements.flatMap(texts)) {
+      const parent = boxOf(node);
+      if (!parent || seen.has(parent) || !rectsOf(node).length || !shown(parent)) continue;
+      if (unread(node) || within(parent, '[inert]')) continue;
+      seen.add(parent);
+      const style = getComputedStyle(parent);
+      const svg = parent instanceof SVGElement;
+      let ink = rgba(svg ? style.fill : style.webkitTextFillColor || style.color);
+      if (ink && svg) ink = [...ink.slice(0, 3), ink[3] * parseFloat(style.fillOpacity)];
+      const layers = layersOf(parent);
+      if (!layers || !ink || ink[3] === 0) {
+        unmeasured++;
+        continue;
+      }
+      const [text, back] = [luminance(composite(layers, ink)), luminance(composite(layers, null))];
+      const ratio = (Math.max(text, back) + 0.05) / (Math.min(text, back) + 0.05);
+      const size = parseFloat(style.fontSize);
+      const needs = size >= 24 || (size >= 18.66 && parseInt(style.fontWeight, 10) >= 700) ? 3 : 4.5;
+      if (ratio < needs) {
+        low.push({
+          element: name(parent),
+          text: snippet(node.data),
+          ratio: Math.floor(ratio * 10) / 10,
+          needs,
+          spot: () => area(parent, parent.getBoundingClientRect()),
+        });
+      }
+    }
+    return { selector, matched: elements.length, low, unmeasured };
+  });
+
   // The elements --select names: their boxes in the page and the --style properties.
   const selected = matches.map(([selector, elements]) => ({
     selector,
@@ -507,8 +739,10 @@
       delete item.spot;
     });
   };
-  for (const found of [clipped, ellipsis, wraps, orphans]) place(found, crops);
+  for (const found of [clipped, ellipsis, wraps, orphans, targets, tiny]) place(found, crops);
   for (const { elements } of selected) place(elements, crops);
+  // The low contrast findings of all the selectors are one kind.
+  place(contrast.flatMap(({ low }) => low), crops);
   const inPage = (start, size, end) => start < end && start + size > 0;
   let tries = crops;
   for (const item of culprits) {
@@ -518,5 +752,5 @@
       [item.area, tries] = [spot, 0];
     }
   }
-  return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected, frame };
+  return { overflow, culprits, clipped, ellipsis, wraps, orphans, targets, tiny, contrast, selected, frame };
 })

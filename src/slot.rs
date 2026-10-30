@@ -3,29 +3,124 @@
 
 use std::fmt;
 use std::fs::{self, File, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
-use crate::output::{deadline, usage};
+use crate::output::{deadline, short, usage};
 use crate::process;
 use crate::project::state_dir;
 
 /// Held slots. Dropping them, or the process ending, frees them.
 pub struct Slot {
     locks: Vec<File>,
+    /// Whether another process holds the slot now, so dropping it keeps the holder record.
+    claimed: bool,
+}
+
+/// Who holds a slot: the one JSON line in its lock file while it is held, for `kit slots`.
+#[derive(Serialize, Deserialize)]
+pub struct Holder {
+    pub pid: i32,
+    /// The process's start time from `process::start_time`, to tell a reused pid apart; 0 when
+    /// kit could not read it.
+    pub started: u64,
+    /// When the slot was taken, in seconds since the epoch.
+    pub since: u64,
+    pub cwd: PathBuf,
+    pub command: String,
+}
+
+impl Holder {
+    fn new(pid: i32, command: &str, cwd: PathBuf) -> Holder {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        let started = process::start_time(pid).unwrap_or(0);
+        Holder { pid, started, since, cwd, command: short(command) }
+    }
+}
+
+/// Records `pid` as the holder of the lock on `port`, for a server that inherited the lock from
+/// a start that was cut off: nobody else can take the lock while it runs, so the record goes in
+/// without it.
+pub fn claim_port(port: u16, pid: i32, command: &str, cwd: &Path) {
+    let path = state_dir().map(|dir| dir.join("slots").join(format!("port-{port}.lock")));
+    if let Ok(file) = path.and_then(|path| Ok(File::options().append(true).open(path)?)) {
+        write_record(&file, &Holder::new(pid, command, cwd.to_owned()));
+    }
+}
+
+/// Replaces the record in the lock file. The record only informs, so a failed write leaves the
+/// slot held all the same.
+fn write_record(mut file: &File, holder: &Holder) {
+    let Ok(mut line) = serde_json::to_string(holder) else { return };
+    line.push('\n');
+    // The files are opened to append, so once emptied the write lands at the start.
+    let _ = file.set_len(0).and_then(|()| file.write_all(line.as_bytes()));
 }
 
 impl Slot {
+    /// Slots kit took, with a holder record of this kit in each lock file.
+    fn taken(locks: Vec<File>) -> Slot {
+        // `kit` for the path it ran from, so the record shows the subcommand and its arguments.
+        // A lossy copy, since an argument need not be UTF-8.
+        let arguments = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+        let command: Vec<String> = ["kit".to_owned()].into_iter().chain(arguments).collect();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let slot = Slot { locks, claimed: false };
+        slot.record(&Holder::new(std::process::id() as i32, &command.join(" "), cwd));
+        slot
+    }
+
     /// The first locked file, for a process that should hold the slot after kit ends.
     pub fn file(&self) -> &File {
         &self.locks[0]
     }
+
+    /// Records `pid`, which inherited the locks and holds them after kit ends, as the holder.
+    pub fn claim(&mut self, pid: i32, command: &str, cwd: &Path) {
+        self.record(&Holder::new(pid, command, cwd.to_owned()));
+        self.claimed = true;
+    }
+
+    /// Replaces the record in each lock file.
+    fn record(&self, holder: &Holder) {
+        for lock in &self.locks {
+            write_record(lock, holder);
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if !self.claimed {
+            for lock in &self.locks {
+                let _ = lock.set_len(0);
+            }
+        }
+    }
+}
+
+/// The holder record in the lock file at `path`, when it has one.
+pub fn holder(path: &Path) -> Option<Holder> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(text.lines().next()?).ok()
+}
+
+/// The directory of the slot lock files.
+pub fn dir() -> Result<PathBuf> {
+    Ok(state_dir()?.join("slots"))
+}
+
+/// The kinds of slots with a capacity of their own, and those capacities.
+pub fn kinds() -> Result<[(&'static str, usize); 3]> {
+    let browser = capacity("KIT_BROWSER_SLOTS")?;
+    Ok([("browser", browser), ("test", capacity("KIT_TEST_SLOTS")?), ("video", video_capacity()?)])
 }
 
 /// The slots stayed busy until the timeout: the one error a test stage reports as its failure.
@@ -75,7 +170,7 @@ pub fn browsers_now(count: usize) -> Result<Option<Slot>> {
         }
         locks.extend(try_lock(&dir.join(format!("browser-{index}.lock")))?);
     }
-    Ok((locks.len() == count).then_some(Slot { locks }))
+    Ok((locks.len() == count).then(|| Slot::taken(locks)))
 }
 
 /// A free loopback port, locked against other kit calls on this machine while the slot is
@@ -91,7 +186,7 @@ pub fn port() -> Result<(u16, Slot)> {
         match try_lock(&path)? {
             // A sweep may have removed the file between the open and the lock.
             Some(lock) if still_at(&lock, &path) && free(port) => {
-                return Ok((port, Slot { locks: vec![lock] }));
+                return Ok((port, Slot::taken(vec![lock])));
             }
             _ => {}
         }
@@ -165,9 +260,14 @@ pub fn project(key: &str, timeout: Duration) -> Result<Slot> {
 /// the other waits for. Gives the threads the ffmpeg in the slot may use: the cores shared among
 /// the video slots and at least 1, so the slots together do not take more than the machine.
 pub fn video(timeout: Duration) -> Result<(usize, Slot)> {
-    let capacity = capacity_or("KIT_VIDEO_SLOTS", (cores() / 8).max(1))?;
+    let capacity = video_capacity()?;
     let threads = (cores() / capacity).max(1);
     Ok((threads, acquire("video", capacity, 1, timeout)?))
+}
+
+/// The number of video slots: `KIT_VIDEO_SLOTS`, by default an eighth of the cores and at least 1.
+fn video_capacity() -> Result<usize> {
+    capacity_or("KIT_VIDEO_SLOTS", (cores() / 8).max(1))
 }
 
 /// The one `kit replace` slot of this user, held from reading the files to renaming over them.
@@ -213,7 +313,7 @@ fn capacity_or(variable: &str, default: usize) -> Result<usize> {
     }
 }
 
-fn cores() -> usize {
+pub fn cores() -> usize {
     thread::available_parallelism().map_or(2, |cores| cores.get())
 }
 
@@ -242,7 +342,7 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
                 locks.extend(try_lock(&dir.join(format!("{kind}-{index}.lock")))?);
             }
             if locks.len() == count {
-                return Ok(Slot { locks });
+                return Ok(Slot::taken(locks));
             }
         }
         if Instant::now() >= deadline {
