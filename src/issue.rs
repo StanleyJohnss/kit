@@ -1,8 +1,9 @@
 //! `kit issue`: list, show, comment on, edit, close, open and file Gitea issues.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -14,6 +15,7 @@ use crate::gitea::{
     Done, Repo, User, comment, comments, git, minute, print_comments, read_text, replace_once,
 };
 use crate::output::{print_json, usage};
+use crate::slot;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -93,6 +95,9 @@ pub struct FileArgs {
     /// Open the issue even when similar ones are open.
     #[arg(long)]
     new: bool,
+    /// Seconds to wait while another kit issue file on this machine runs.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
 }
 
 #[derive(clap::Args)]
@@ -345,10 +350,6 @@ fn checkbox(line: &str) -> Option<usize> {
     (spaces > 0 && boxed && after).then(|| line.len() - rest.len())
 }
 
-/// The most title words kit searches for, longest first: one search each, since Gitea matches
-/// a query of several words only as a phrase.
-const SEARCH_WORDS: usize = 6;
-
 /// Words too common to tell two titles apart.
 const STOP_WORDS: &[&str] = &[
     "and", "are", "but", "can", "does", "doesn", "for", "from", "has", "have", "into", "its",
@@ -365,6 +366,8 @@ struct Candidate {
     /// The shared words over the words of the shorter title.
     #[serde(default)]
     overlap: f64,
+    #[serde(default, skip_serializing)]
+    pull_request: Option<Value>,
 }
 
 fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
@@ -375,8 +378,10 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     let body = format!("{}\n\n---\n{}\n", text.trim_end(), footer(ctx));
     if let Some(number) = args.to {
         read(repo, number)?;
+        let body = format!("**{}**\n\n{body}", args.title.trim());
         return comment(repo, number, &body)?.print(ctx.json);
     }
+    let _lock = slot::issue_file(Duration::from_secs(args.timeout))?;
     if !args.new {
         let similar = similar(repo, &args.title)?;
         if !similar.is_empty() {
@@ -430,26 +435,16 @@ fn title_words(title: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Open issues found by the title's words whose titles are similar, most similar first. Two
-/// titles are similar when they share at least half the words of the shorter one, and at least
-/// two words unless it has one.
+/// The open issues whose titles are similar, most similar first. Every open issue is listed:
+/// the listing reads the database, while a search would miss issues the indexer has not taken
+/// yet. Two titles are similar when they share at least half the words of the shorter one, and
+/// at least two words unless it has one.
 fn similar(repo: &Repo, title: &str) -> Result<Vec<Candidate>> {
     let words = title_words(title);
-    let mut longest: Vec<&String> = words.iter().collect();
-    longest.sort_by_key(|word| Reverse(word.chars().count()));
-    let mut found = BTreeMap::new();
-    for word in longest.into_iter().take(SEARCH_WORDS) {
-        let query = utf8_percent_encode(word, NON_ALPHANUMERIC);
-        let endpoint =
-            format!("repos/{{owner}}/{{repo}}/issues?state=open&type=issues&q={query}&limit=50");
-        let list: Vec<Candidate> =
-            serde_json::from_value(repo.get(&endpoint)?).context("reading the search results")?;
-        for issue in list {
-            found.entry(issue.number).or_insert(issue);
-        }
-    }
-    let mut similar: Vec<Candidate> = found
-        .into_values()
+    let open: Vec<Candidate> = repo.pages("repos/{owner}/{repo}/issues?state=open&type=issues")?;
+    let mut similar: Vec<Candidate> = open
+        .into_iter()
+        .filter(|issue| issue.pull_request.is_none())
         .filter_map(|mut issue| {
             let theirs = title_words(&issue.title);
             let shared = words.intersection(&theirs).count();

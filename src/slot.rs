@@ -123,6 +123,12 @@ pub fn replace(timeout: Duration) -> Result<Slot> {
     acquire("replace", 1, 1, timeout)
 }
 
+/// The one `kit issue file` slot of this user, held from listing the open issues to creating
+/// the new one, so two runs cannot both find none similar and both create.
+pub fn issue_file(timeout: Duration) -> Result<Slot> {
+    acquire("issue-file", 1, 1, timeout)
+}
+
 /// The number of slots in `variable`, by default half the cores and at least 2.
 fn capacity(variable: &str) -> Result<usize> {
     let cores = thread::available_parallelism().map_or(2, |cores| cores.get());

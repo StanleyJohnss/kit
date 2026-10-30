@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,23 +37,8 @@ impl Repo {
     /// without `--repo` the project's. Works outside a project when it needs no origin.
     pub fn named(ctx: &Ctx, name: Option<&str>) -> Result<Repo> {
         let Some(name) = name else { return Repo::find(ctx) };
-        let part = |part: &str| {
-            !part.is_empty()
-                && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        };
-        let slug = match name.split_once('/') {
-            Some((owner, repo)) if part(owner) && part(repo) => name.to_owned(),
-            None if part(name) => {
-                let origin = ctx.project.as_ref().and_then(|project| project.slug.as_deref());
-                let owner = origin.and_then(|slug| slug.split_once('/')).ok_or_else(|| {
-                    usage(format!(
-                        "--repo {name}: no origin to take the owner from; give OWNER/REPO"
-                    ))
-                })?;
-                format!("{}/{name}", owner.0)
-            }
-            _ => return Err(usage(format!("--repo {name:?}: expected NAME or OWNER/REPO"))),
-        };
+        let origin = ctx.project.as_ref().and_then(|project| project.slug.as_deref());
+        let slug = slug(name, origin)?;
         let root = match &ctx.project {
             Some(project) => project.root.clone(),
             None => std::env::current_dir().context("reading the current directory")?,
@@ -92,10 +77,52 @@ impl Repo {
         Ok(all)
     }
 
-    /// One request, `{owner}/{repo}` filled in by tea. The body goes as JSON on stdin, so text
-    /// keeps its type and newlines. tea exits 0 on HTTP errors, so the status comes from the
-    /// response line `-i` writes to stderr.
+    /// One request, `{owner}/{repo}` filled in by tea. tea exits 0 on HTTP errors, so the status
+    /// comes from the response line `-i` writes to stderr. A GET that stalls is tried once more;
+    /// a write never is, since it may have gone through.
     fn call(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Value> {
+        let stalled =
+            || anyhow!("{method} {endpoint}: tea gave no answer in {}s", TEA_TIMEOUT.as_secs());
+        let answer = match self.tea(method, endpoint, body)? {
+            Some(answer) => answer,
+            None if method == "GET" => {
+                eprintln!("kit: {}; trying once more", stalled());
+                self.tea(method, endpoint, body)?.ok_or_else(stalled)?
+            }
+            None => return Err(stalled()),
+        };
+        let Answer { exit, stdout, stderr, written } = answer;
+        let status = stderr.lines().find_map(|line| {
+            let mut words = line.strip_prefix("HTTP/")?.split_whitespace().skip(1);
+            Some((words.next()?.parse::<u16>().ok()?, words.collect::<Vec<_>>().join(" ")))
+        });
+        let text = String::from_utf8_lossy(&stdout);
+        let value = serde_json::from_str::<Value>(&text);
+        match status {
+            Some((code, reason)) if code >= 400 => {
+                let value = value.unwrap_or_default();
+                match value["message"].as_str().filter(|message| !message.is_empty()) {
+                    Some(message) => bail!("{method} {endpoint}: {code} {reason}: {message}"),
+                    None => bail!("{method} {endpoint}: {code} {reason}"),
+                }
+            }
+            Some(_) if exit.success() => {
+                if let Some(error) = written {
+                    bail!("{method} {endpoint}: writing the body to tea: {error}");
+                }
+                match value {
+                    _ if text.trim().is_empty() => Ok(Value::Null),
+                    value => value.with_context(|| format!("{method} {endpoint}: not JSON")),
+                }
+            }
+            // tea failed after a good status line, or without one: what it said is the cause.
+            _ => bail!("tea api {method} {endpoint}: {exit}: {}", said(&stderr)),
+        }
+    }
+
+    /// One run of `tea api`, or None when it gave no answer in `TEA_TIMEOUT` and was killed. The
+    /// body goes as JSON on stdin, so text keeps its type and newlines.
+    fn tea(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Option<Answer>> {
         let mut command = Command::new(&self.tea);
         command.args(["api", "--login", "selfhost", "--repo", &self.slug, "-i", "-X", method]);
         if body.is_some() {
@@ -142,38 +169,38 @@ impl Repo {
             }
             thread::sleep(Duration::from_millis(20));
         };
-        let written = writer.map(|writer| writer.join());
+        let written = writer.and_then(|writer| writer.join().ok()).and_then(Result::err);
         let stdout = stdout.join().unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
-        let Some(exit) = exit else {
-            bail!("{method} {endpoint}: tea gave no answer in {}s", TEA_TIMEOUT.as_secs());
-        };
-        let status = stderr.lines().find_map(|line| {
-            let mut words = line.strip_prefix("HTTP/")?.split_whitespace().skip(1);
-            Some((words.next()?.parse::<u16>().ok()?, words.collect::<Vec<_>>().join(" ")))
-        });
-        let text = String::from_utf8_lossy(&stdout);
-        let value = serde_json::from_str::<Value>(&text);
-        match status {
-            Some((code, reason)) if code >= 400 => {
-                let value = value.unwrap_or_default();
-                match value["message"].as_str().filter(|message| !message.is_empty()) {
-                    Some(message) => bail!("{method} {endpoint}: {code} {reason}: {message}"),
-                    None => bail!("{method} {endpoint}: {code} {reason}"),
-                }
-            }
-            Some(_) if exit.success() => {
-                if let Some(Ok(Err(error))) = written {
-                    bail!("{method} {endpoint}: writing the body to tea: {error}");
-                }
-                match value {
-                    _ if text.trim().is_empty() => Ok(Value::Null),
-                    value => value.with_context(|| format!("{method} {endpoint}: not JSON")),
-                }
-            }
-            // tea failed after a good status line, or without one: what it said is the cause.
-            _ => bail!("tea api {method} {endpoint}: {exit}: {}", said(&stderr)),
+        Ok(exit.map(|exit| Answer { exit, stdout, stderr, written }))
+    }
+}
+
+/// What one run of tea gave: its exit, output, and an error writing the body.
+struct Answer {
+    exit: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: String,
+    written: Option<std::io::Error>,
+}
+
+/// The slug `--repo NAME` names: `OWNER/REPO`, or `REPO` under the owner of `origin`. Each part
+/// is ASCII letters, digits, `-`, `_` and `.`, and not dots alone: `..` would put a path
+/// segment into the endpoint.
+fn slug(name: &str, origin: Option<&str>) -> Result<String> {
+    let part = |part: &str| {
+        part.chars().any(|c| c != '.')
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    match name.split_once('/') {
+        Some((owner, repo)) if part(owner) && part(repo) => Ok(name.to_owned()),
+        None if part(name) => {
+            let owner = origin.and_then(|slug| slug.split_once('/')).ok_or_else(|| {
+                usage(format!("--repo {name}: no origin to take the owner from; give OWNER/REPO"))
+            })?;
+            Ok(format!("{}/{name}", owner.0))
         }
+        _ => Err(usage(format!("--repo {name:?}: expected NAME or OWNER/REPO"))),
     }
 }
 
@@ -314,5 +341,19 @@ pub fn replace_once(body: &str, old: &str, new: &str, number: u64) -> Result<Str
         1 => Ok(body.replacen(old, new, 1)),
         0 => Err(usage(format!("--replace: #{number} has no {old:?}"))),
         n => Err(usage(format!("--replace: {old:?} is in #{number} {n} times"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slug_refuses_parts_of_dots() {
+        for name in [".", "..", "../x", "x/..", "./x", ".../x"] {
+            assert!(slug(name, Some("owner/toolkit")).is_err(), "{name}");
+        }
+        assert_eq!(slug("a.b", Some("owner/toolkit")).unwrap(), "owner/a.b");
+        assert_eq!(slug("o/.x", None).unwrap(), "o/.x");
     }
 }
