@@ -25,6 +25,7 @@ use regex::bytes::Regex;
 use serde::Serialize;
 
 use crate::capture::signalled;
+use crate::origin::Origin;
 use crate::output::{Fail, deadline, missing, print_json, short, size, usage};
 use crate::process::{End, Stop};
 use crate::project::{default_out, new_log, stamp, words};
@@ -392,7 +393,7 @@ impl Target {
             return Ok(Target::Ref(GitRef { name, branch, root, ssh, seen: Mutex::default() }));
         }
         if let Some(url) = args.url {
-            return Target::url(url, Some(args.status.unwrap_or(200)));
+            return Target::url(url, Some(args.status.unwrap_or(200)), None);
         }
         if let Some(port) = args.port {
             return Ok(Target::Port(port));
@@ -419,8 +420,9 @@ impl Target {
     }
 
     /// A check that `url` answers with `status`, or with any 2xx status for None. A redirect
-    /// status is the first answer, so kit follows no redirects for it.
-    pub fn url(url: String, status: Option<u16>) -> Result<Target> {
+    /// status is the first answer, so kit follows no redirects for it. An `origin` pins the
+    /// URL's host and adds its CA file's roots.
+    pub fn url(url: String, status: Option<u16>, origin: Option<&Origin>) -> Result<Target> {
         if !http_url(&url) {
             return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
         }
@@ -431,6 +433,15 @@ impl Target {
         let mut client = reqwest::blocking::Client::builder().connect_timeout(ATTEMPT);
         if status.is_some_and(|status| (300..400).contains(&status)) {
             client = client.redirect(reqwest::redirect::Policy::none());
+        }
+        if let Some(origin) = origin {
+            let (verifier, provider) = origin.verifier()?;
+            let tls = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            client = origin.client(client)?.tls_backend_preconfigured(tls);
         }
         let client = client.build()?;
         Ok(Target::Url { url, status, client })

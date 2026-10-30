@@ -1,6 +1,6 @@
 //! An origin server reached past its CDN: a pinned IP for the site's host, a CA file added to
 //! the platform's roots, and headers sent only to that host over https. `kit site check --live`
-//! uses it, and deploy's health check is to use it for `health_resolve` and `health_cacert`.
+//! uses it, and so does deploy's health check for `health_resolve` and `health_cacert`.
 //!
 //! reqwest's `resolve()` changes only its own DNS lookup. Behind `HTTPS_PROXY` the proxy picks
 //! the address by the host's name, whatever IP kit asks for, so kit pins a host only where it
@@ -46,9 +46,22 @@ impl Origin {
         cacert: Option<&Path>,
         headers: &[String],
     ) -> Result<Origin> {
+        Origin::named(url, resolve, cacert, headers, ["--resolve", "--cacert"])
+    }
+
+    /// As `parse`, with `names` for the pin and the CA file in its errors, such as kit.toml
+    /// keys.
+    pub fn named(
+        url: &Url,
+        resolve: Option<&str>,
+        cacert: Option<&Path>,
+        headers: &[String],
+        [resolve_name, cacert_name]: [&str; 2],
+    ) -> Result<Origin> {
         let host = url.host_str().unwrap_or_default().to_owned();
-        let ip = resolve.map(|resolve| pin(url, resolve)).transpose()?;
-        let roots = cacert.map(certificates).transpose()?.unwrap_or_default();
+        let ip = resolve.map(|resolve| pin(url, resolve, resolve_name)).transpose()?;
+        let roots = cacert.map(|path| certificates(path, cacert_name)).transpose()?;
+        let roots = roots.unwrap_or_default();
         let mut map = HeaderMap::new();
         for header in headers {
             let parsed = header.split_once(':').and_then(|(name, value)| {
@@ -114,22 +127,23 @@ impl Origin {
     }
 }
 
-/// The IP of `--resolve`, which kit must reach directly over https and http.
-fn pin(url: &Url, resolve: &str) -> Result<IpAddr> {
+/// The IP of `--resolve`, or of the setting `name`, which kit must reach directly over https
+/// and http.
+fn pin(url: &Url, resolve: &str, name: &str) -> Result<IpAddr> {
     let ip = |text: &str| text.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>();
     let (host, ip) = match ip(resolve) {
         Ok(ip) => (None, ip),
         Err(_) => {
             let (host, text) = resolve.split_once(':').unwrap_or((resolve, ""));
-            let ip = ip(text).map_err(|_| usage(format!("--resolve {resolve}: not HOST:IP")))?;
+            let ip = ip(text).map_err(|_| usage(format!("{name} {resolve}: not HOST:IP")))?;
             (Some(host), ip)
         }
     };
     let Some(domain) = url.domain() else {
-        return Err(usage(format!("--resolve {resolve}: {url} has no host name to pin")));
+        return Err(usage(format!("{name} {resolve}: {url} has no host name to pin")));
     };
     if host.is_some_and(|host| !host.eq_ignore_ascii_case(domain)) {
-        return Err(usage(format!("--resolve {resolve}: the host is not {domain}")));
+        return Err(usage(format!("{name} {resolve}: the host is not {domain}")));
     }
     if ip.is_loopback() {
         return Ok(ip);
@@ -143,20 +157,21 @@ fn pin(url: &Url, resolve: &str) -> Result<IpAddr> {
         let uri = format!("{scheme}://{literal}/").parse();
         uri.is_ok_and(|uri| proxies.intercept(&uri).is_some())
     });
-    if let Some((name, _)) = proxied.and_then(proxy_variable) {
+    if let Some((variable, _)) = proxied.and_then(proxy_variable) {
         return Err(usage(format!(
-            "--resolve {resolve}: kit pins only a loopback address or one NO_PROXY already \
-             covers; through the proxy ({name}) the address is picked by name"
+            "{name} {resolve}: kit pins only a loopback address or one NO_PROXY already \
+             covers; through the proxy ({variable}) the address is picked by name"
         )));
     }
     Ok(ip)
 }
 
 /// The certificates of a PEM file, each checked as a trust anchor so a bad one exits 2 here on
-/// every platform; a file kit cannot read, or one without a certificate, exits 2 too.
-fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+/// every platform; a file kit cannot read, or one without a certificate, exits 2 too, its
+/// error led by `name`.
+fn certificates(path: &Path, name: &str) -> Result<Vec<CertificateDer<'static>>> {
     let invalid =
-        |error: &dyn std::fmt::Display| usage(format!("--cacert {}: {error}", path.display()));
+        |error: &dyn std::fmt::Display| usage(format!("{name} {}: {error}", path.display()));
     let bytes = std::fs::read(path).map_err(|error| invalid(&error))?;
     let roots: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(&bytes).collect();
     let roots = roots.map_err(|error| invalid(&error))?;

@@ -3423,6 +3423,8 @@ shared = [".env", "data"]       # links in each release to the same paths in sha
 keep = 5                        # releases kept, the default
 after = "systemctl reload app"  # run on the host in current after a switch
 health = "https://app.example/health"
+# health_resolve = "127.0.0.1"  # the IP the health URL's host is pinned to, port from the URL
+# health_cacert = "origin-ca.pem"  # CA file trusted beside the platform's; https:// only
 ```
 
 ```
@@ -3550,7 +3552,13 @@ removed old release 20261027T110312Z-0c9a7e1
    and `.back-after` on the host until a later deploy, on stderr and in the log, and when kit
    stops following without it, its message names those files. Once the host is
    ready, the health URL must answer with a 2xx status, asked every 200 ms through the proxy
-   until `--timeout`, as `kit wait` does; kit then writes `ok`, or `abort` when the check
+   until `--timeout`, as `kit wait` does. `health_resolve` (an IPv4 or IPv6 address) and
+   `health_cacert` (a PEM file, relative to the project root or absolute) check an origin
+   behind a CDN as site check's origin mode does with `--resolve` and `--cacert`, and with its
+   limits: kit pins only a loopback IP or one that no proxy variable covers. A bad value of either,
+   either without `health`, `health_cacert` with an `http://` URL, a pin through the proxy and
+   a CA file that cannot be read or holds no certificate exit 2 before any step. kit then
+   writes `ok`, or `abort` when the check
    failed, and `ok` without a `health` URL; a write that fails is tried again every second
    while the host waits for it, and one whose connection dropped after the host took it
    counts as written. Then kit waits for the final line and prints what the host did: the

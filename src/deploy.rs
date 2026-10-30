@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::gitea::git;
+use crate::origin::Origin;
 use crate::output::{Fail, missing, print_json, short, size, usage};
 use crate::project::{default_out, new_log, stamp, words};
 use crate::shell::quote;
@@ -69,6 +70,11 @@ pub struct DeployConfig {
     after: Option<String>,
     /// A URL that must answer with a 2xx status after the switch.
     health: Option<String>,
+    /// The IP the health URL's host is pinned to, such as an origin behind a CDN.
+    health_resolve: Option<String>,
+    /// A PEM file of CA certificates the https:// health URL may be signed by, besides the
+    /// platform's; relative to the project root or absolute.
+    health_cacert: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -276,7 +282,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             project.root.display()
         )));
     }
-    let target = Target::new(&project.config.deploy)?;
+    let target = Target::new(&project.config.deploy, &project.root)?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
     let timeout = Duration::from_secs(args.timeout);
     let limit = call_bound(timeout);
@@ -1802,7 +1808,7 @@ impl Listing {
 }
 
 impl Target {
-    fn new(config: &DeployConfig) -> Result<Target> {
+    fn new(config: &DeployConfig, root: &Path) -> Result<Target> {
         let host = config.host.clone().ok_or_else(|| usage("kit.toml: [deploy] needs host"))?;
         if !host_name(&host) {
             return Err(usage(format!("kit.toml: [deploy] host {host:?} is not a host")));
@@ -1819,13 +1825,7 @@ impl Target {
         if keep == 0 {
             return Err(usage("kit.toml: [deploy] keep must be at least 1"));
         }
-        let health = match &config.health {
-            Some(url) if !wait::http_url(url) => {
-                return Err(usage(format!("kit.toml: [deploy] health {url}: not an http(s) URL")));
-            }
-            Some(url) => Some((url.clone(), Arc::new(wait::Target::url(url.clone(), None)?))),
-            None => None,
-        };
+        let health = health(config, root)?;
         // Relative paths below the root, for the project's publish and the host's shared/.
         let relative = |key: &str, path: &str| -> Result<String> {
             let path = path.trim_end_matches('/');
@@ -1855,6 +1855,35 @@ impl Target {
             health,
         })
     }
+}
+
+/// The health URL and its check, its host pinned to `health_resolve` and `health_cacert`'s
+/// roots trusted when they are set; each mistake exits 2.
+fn health(config: &DeployConfig, root: &Path) -> Result<Option<(String, Arc<wait::Target>)>> {
+    let (resolve, cacert) = (config.health_resolve.as_deref(), config.health_cacert.as_deref());
+    let Some(url) = &config.health else {
+        if resolve.is_some() || cacert.is_some() {
+            return Err(usage("kit.toml: [deploy] health_resolve and health_cacert need health"));
+        }
+        return Ok(None);
+    };
+    let parsed = url::Url::parse(url).ok().filter(|_| wait::http_url(url));
+    let parsed = parsed
+        .ok_or_else(|| usage(format!("kit.toml: [deploy] health {url}: not an http(s) URL")))?;
+    if let Some(ip) = resolve.filter(|ip| ip.parse::<std::net::IpAddr>().is_err()) {
+        return Err(usage(format!("kit.toml: [deploy] health_resolve {ip}: not an IP address")));
+    }
+    if cacert.is_some() && parsed.scheme() != "https" {
+        return Err(usage(format!("kit.toml: [deploy] health_cacert needs https://, not {url}")));
+    }
+    let origin = (resolve.is_some() || cacert.is_some()).then(|| {
+        let cacert = cacert.map(|path| root.join(path));
+        let names = ["kit.toml: [deploy] health_resolve", "kit.toml: [deploy] health_cacert"];
+        Origin::named(&parsed, resolve, cacert.as_deref(), &[], names)
+    });
+    let origin = origin.transpose()?;
+    let check = wait::Target::url(url.clone(), None, origin.as_ref())?;
+    Ok(Some((url.clone(), Arc::new(check))))
 }
 
 /// A name kit gives a release, or one the host lists: no path separators, no leading dot.
@@ -2022,8 +2051,8 @@ exit "$code"
         fn target(&self, health: Option<String>) -> Target {
             let base = self.dir.join("host").display().to_string();
             let after = "cat version > ../../after".into();
-            let health =
-                health.map(|url| (url.clone(), Arc::new(wait::Target::url(url, None).unwrap())));
+            let health = health
+                .map(|url| (url.clone(), Arc::new(wait::Target::url(url, None, None).unwrap())));
             Target {
                 host: "stub".into(),
                 base,
@@ -2137,6 +2166,17 @@ exit "$code"
         assert_eq!(bench.live(), (format!("releases/{}", fifth.name()), "5".into()));
         assert_eq!(bench.releases(), vec![fourth.name(), fifth.name()]);
         assert!(!bench.dir.join("host/current.next").exists() && !bench.locked());
+        // A health URL whose host is pinned to a loopback IP, which no DNS knows.
+        let config = DeployConfig {
+            health: Some(healthy().replace("127.0.0.1", "app.invalid")),
+            health_resolve: Some("127.0.0.1".into()),
+            ..DeployConfig::default()
+        };
+        let pinned = Target { health: health(&config, &bench.dir).unwrap(), ..bench.target(None) };
+        let sixth = bench.deploy(&pinned, "6");
+        assert!(sixth.settled && sixth.failure.is_none() && sixth.error.is_none());
+        assert!(sixth.health.as_deref().is_some_and(|seen| seen.contains("200")));
+        assert_eq!(bench.live(), (format!("releases/{}", sixth.name()), "6".into()));
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
