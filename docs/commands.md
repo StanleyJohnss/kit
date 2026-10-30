@@ -174,7 +174,8 @@ earlier temporary worktrees whose folders are gone and whose kit no longer runs,
 worktrees' entries stay), also after an error, Ctrl-C, SIGTERM or SIGHUP. The bootstrap
 commands run in one process group of their own, so what they leave running in the background
 lives as long as the run: before it removes the worktree, and at once on a signal during the
-bootstrap, kit sends that group SIGTERM and what is left of it SIGKILL 5 s later. A signal
+bootstrap, kit sends that group SIGINT, as a Ctrl-C would send, SIGTERM 5 s later and SIGKILL
+5 s after that; a command that cleans up on either finishes its cleanup. A signal
 between two commands starts no further one. The server's log and start lock in kit's state
 directory go with the worktree. When the server fails to start there, kit stops what it left
 running first; when that stop fails, they stay with it and kit says so. This worktree's files and checkout stay
@@ -1850,10 +1851,10 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
   positive number exits 2.
 - `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and then its run. A stage that
-  runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
-  SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends every running stage's group the same way and
-  exits with 128 + the signal; a signal during that grace, between stages or while a stage
-  waits for its slots ends the run too, and no further stage starts. A timeout too large for
+  runs out of time fails: its group gets SIGINT, as a Ctrl-C would send, SIGTERM 5 s later and
+  SIGKILL 5 s after that; a stage that cleans up on either finishes its cleanup. On Ctrl-C,
+  SIGTERM or SIGHUP kit ends every running stage's group the same way and exits with 128 + the
+  signal; a signal during that grace, between stages or while a stage waits for its slots ends the run too, and no further stage starts. A timeout too large for
   the clock exits with 2 before anything starts, as it does in `kit shot` and `kit probe`.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log` and `note`.

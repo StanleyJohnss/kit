@@ -358,8 +358,8 @@ fn start_group() -> Result<i32> {
     Ok(pgid)
 }
 
-/// Ends the bootstrap's process group, every command's leftovers with it: SIGTERM, then SIGKILL
-/// to what is left 5 s later.
+/// Ends the bootstrap's process group, every command's leftovers with it: SIGINT, SIGTERM 5 s
+/// later, then SIGKILL to what is left 5 s after that.
 fn end_group() {
     let leader = GROUP.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(mut leader) = leader
