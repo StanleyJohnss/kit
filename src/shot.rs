@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -266,7 +267,10 @@ struct Prepare {
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut plan = plan(ctx, args)?;
-    let slot = slot::browser(plan.load.timeout)?;
+    // A comparison draws in two tabs at once, so it takes two of the machine's browser slots
+    // when there are two, and shoots one side after the other on one.
+    let tabs = if plan.compare.is_some() { 2 } else { 1 };
+    let (tabs, slot) = slot::browsers(tabs, plan.load.timeout)?;
     if let Some(steps) = &plan.steps {
         let (entries, failure) = page::run(&plan.chromium, plan.load.timeout, {
             async |browser| steps::run(browser, &plan, steps).await
@@ -278,18 +282,27 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // they are listed too.
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
-    let (files, failure) = page::run(&plan.chromium, plan.load.timeout, async |browser| {
-        if plan.compare.is_none() {
-            return shoot(browser, &plan, targets).await;
+    let halt = AtomicBool::new(false);
+    let (files, failure, also) = page::run(&plan.chromium, plan.load.timeout, async |browser| {
+        if plan.compare.is_none() || tabs < 2 {
+            let (files, failure) = shoot(browser, &plan, targets, &halt).await;
+            return (files, failure, None);
         }
-        // The two sides at once, each page in a context of its own, listed current first.
+        // The two sides at once, each page in a context of its own, listed current first. A
+        // failure on one side stops the other after its capture under way.
         let (current, other) = targets.split_at(plan.current);
-        let (current, other) =
-            futures::future::join(shoot(browser, &plan, current), shoot(browser, &plan, other))
-                .await;
+        let (current, other) = futures::future::join(
+            shoot(browser, &plan, current, &halt),
+            shoot(browser, &plan, other, &halt),
+        )
+        .await;
         let (mut files, failure) = current;
         files.extend(other.0);
-        (files, failure.or(other.1))
+        // When both sides failed, the current side's error ends the run and REF's goes too.
+        match (failure, other.1) {
+            (Some(failure), also) => (files, Some(failure), also),
+            (None, failure) => (files, failure, None),
+        }
     })?;
     drop(slot);
     if let Some(compare) = plan.compare.take() {
@@ -298,6 +311,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         drop((plan.other.take(), plan.server.take()));
         if let Some(failure) = failure {
             print_files(ctx.json, &files)?;
+            if let Some(also) = also {
+                let _ = writeln!(std::io::stderr(), "kit: {also:#}");
+            }
             return Err(failure);
         }
         let warned: Vec<_> = files.into_iter().filter(|file| !file.warnings.is_empty()).collect();
@@ -319,28 +335,36 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
-/// Captures each target's views, then its sheet. The files written before a failure are listed
-/// with it.
+/// Captures each target's views, then its sheet, until a capture fails here or `halt` says one
+/// failed beside it. The files written before a failure are listed with it.
 async fn shoot(
     browser: Browser<'_>,
     plan: &Plan,
     targets: &[(String, Vec<PathBuf>)],
+    halt: &AtomicBool,
 ) -> (Vec<FileResult>, Option<anyhow::Error>) {
     let mut files = Vec::new();
+    let failed = |files, error: anyhow::Error| {
+        halt.store(true, Ordering::Relaxed);
+        (files, Some(error))
+    };
     for (url, paths) in targets {
         let load = Load { url: url.clone(), ..plan.load.clone() };
         let page = if plan.pages.is_empty() { String::new() } else { format!("{url} ") };
         for (&view, path) in plan.views.iter().zip(paths) {
+            if halt.load(Ordering::Relaxed) {
+                return (files, None);
+            }
             if let Err(error) = capture(browser, plan, &load, view, path, &mut files).await {
                 let scheme = if view.dark { " dark" } else { "" };
                 let context = format!("{page}{}px{scheme}", view.width);
-                return (files, Some(error.context(context)));
+                return failed(files, error.context(context));
             }
         }
         if plan.sheet {
             match sheet(plan, paths) {
                 Ok(sheet) => files.push(sheet),
-                Err(error) => return (files, Some(error.context(format!("{page}sheet")))),
+                Err(error) => return failed(files, error.context(format!("{page}sheet"))),
             }
         }
     }
@@ -473,17 +497,18 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
     page::check_cookies(&setup, opened.into_iter().chain(listed))?;
     let chromium = tools::chromium().map_err(missing)?.path;
-    if let Some(compare) = &compare {
-        compare.clear()?;
-    }
     let files = paths.iter().chain(pages.iter().chain(&others).flat_map(|(_, files)| files));
     let dirs: HashSet<_> = files.filter_map(|file| file.parent()).collect();
-    // Every check has passed: kit's output directory is made only now, private in /tmp.
+    // Every check has passed: kit's output directory is made only now, and in /tmp checked to
+    // be this user's alone before kit removes anything in it.
     if args.out.is_none() && !dirs.is_empty() {
         default_out(ctx.project.as_ref(), "shot")?;
     }
     for dir in dirs {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    if let Some(compare) = &compare {
+        compare.clear()?;
     }
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
     // The files' names come from the path alone, so only the URLs change.
