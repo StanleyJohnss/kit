@@ -94,6 +94,18 @@ pub fn register(
     log: &Path,
     url: Option<&str>,
 ) -> Result<Record> {
+    register_at(pidfile(name), pid, command, cwd, log, url)
+}
+
+/// As `register`, with the pidfile at `path`, or kit's error finding one.
+pub fn register_at(
+    path: Result<PathBuf>,
+    pid: i32,
+    command: &[String],
+    cwd: &Path,
+    log: &Path,
+    url: Option<&str>,
+) -> Result<Record> {
     let record = Record {
         pid,
         pgid: pid,
@@ -104,7 +116,7 @@ pub fn register(
         url: url.map(str::to_owned),
         ready: false,
     };
-    if let Err(error) = save(name, &record) {
+    if let Err(error) = path.and_then(|path| save_at(&path, &record)) {
         signal_group(pid, libc::SIGKILL);
         return Err(error);
     }
@@ -113,8 +125,12 @@ pub fn register(
 
 /// The pidfile written under `name`, whether or not its process still runs.
 pub fn read(name: &str) -> Result<Option<Record>> {
-    let path = pidfile(name)?;
-    let text = match fs::read_to_string(&path) {
+    read_at(&pidfile(name)?)
+}
+
+/// The pidfile at `path`, whether or not its process still runs.
+pub fn read_at(path: &Path) -> Result<Option<Record>> {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
@@ -505,6 +521,26 @@ pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
     }
 }
 
+/// Ends the recorded process group of a kit that is gone with `stop_group`'s steps: SIGINT,
+/// SIGTERM at 3 s and SIGKILL to what is left at 5 s. A group that no longer runs, or whose
+/// leader's pid now names a process started later, is left alone. Returns whether it ran.
+pub fn stop_record(record: &Record) -> Result<bool> {
+    if !record.running() {
+        return Ok(false);
+    }
+    for (signal, grace) in [(libc::SIGINT, INT_GRACE), (libc::SIGTERM, TERM_GRACE)] {
+        signal_group(record.pgid, signal);
+        if record.gone_within(grace) {
+            return Ok(true);
+        }
+    }
+    signal_group(record.pgid, libc::SIGKILL);
+    if !record.gone_within(Duration::from_secs(2)) {
+        bail!("process group {} survived SIGKILL", record.pgid);
+    }
+    Ok(true)
+}
+
 /// Waits until the process, kit's child, exits, `deadline` passes or kit gets a signal, without
 /// reaping it. Without a deadline only an exit or a signal ends the wait.
 pub(crate) fn wait(pid: libc::pid_t, deadline: Option<Instant>) -> Result<End> {
@@ -550,13 +586,17 @@ fn pidfile(name: &str) -> Result<PathBuf> {
 /// Writes the pidfile through a temporary file of this process, so a reader never sees half of
 /// it and two saves never write into the same temporary file.
 pub fn save(name: &str, record: &Record) -> Result<()> {
-    let path = pidfile(name)?;
+    save_at(&pidfile(name)?, record)
+}
+
+/// As `save`, at `path`.
+fn save_at(path: &Path, record: &Record) -> Result<()> {
     let dir = path.parent().context("a pidfile without a directory")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&temp, serde_json::to_string_pretty(record)?)
         .with_context(|| format!("writing {}", temp.display()))?;
-    fs::rename(&temp, &path).with_context(|| format!("writing {}", path.display()))
+    fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))
 }
 
 /// The time since a start recorded in clock ticks since boot.
