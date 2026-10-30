@@ -231,9 +231,8 @@ fn list(
     label: Option<&str>,
     query: Option<&str>,
 ) -> Result<()> {
-    // Gitea's indexer drops punctuation, so such a q has no word to match.
-    if query.is_some_and(|text| !text.chars().any(char::is_alphanumeric)) {
-        return Err(usage("--query has no letter or digit to search for"));
+    if query.is_some_and(|text| text.trim().is_empty()) {
+        return Err(usage("--query is empty"));
     }
     let mut endpoint =
         format!("repos/{{owner}}/{{repo}}/issues?state={}&type=issues", state.query());

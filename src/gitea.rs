@@ -269,14 +269,15 @@ pub struct CommentArgs {
     number: u64,
     #[arg(long, value_name = "FILE", visible_alias = "file")]
     body_file: PathBuf,
-    /// The comment to edit: the number after #issuecomment- in its URL.
+    /// Your comment to edit: the number after #issuecomment- in its URL.
     #[arg(long, value_name = "ID")]
     edit: Option<u64>,
 }
 
 /// `kit issue comment` or `kit pr comment`, after `check` confirms that `number` is of the
-/// command's kind. With `--edit` the comment must be on `number`; Gitea's PATCH decides who may
-/// edit it (its poster or a repository admin).
+/// command's kind. With `--edit` the comment must be on `number` and posted by the token's
+/// user: Gitea lets anyone with write access edit any comment, so a mistyped ID would
+/// otherwise overwrite someone else's. kit edits only your own comments.
 pub fn comment_command(
     repo: &Repo,
     args: CommentArgs,
@@ -284,7 +285,12 @@ pub fn comment_command(
 ) -> Result<Done> {
     let CommentArgs { number, body_file, edit } = args;
     let text = read_text(&body_file)?;
-    check(repo, number)?;
+    match check(repo, number) {
+        Err(error) if error.to_string().contains(": 404 ") => {
+            return Err(usage(format!("#{number} not found in {}", repo.slug)));
+        }
+        checked => checked?,
+    }
     let Some(id) = edit else { return comment(repo, number, &text) };
     let endpoint = format!("repos/{{owner}}/{{repo}}/issues/comments/{id}");
     let comment = match repo.get(&endpoint) {
@@ -306,6 +312,15 @@ pub fn comment_command(
     if on != Some(number) {
         let url = comment["html_url"].as_str().unwrap_or("Gitea gave no URL");
         return Err(usage(format!("comment {id} is not on #{number}: {url}")));
+    }
+    // Without the read:user scope GET user fails with 403; kit then refuses rather than guess.
+    let me = repo
+        .get("user")
+        .and_then(|user| user["login"].as_str().map(str::to_owned).context("no login in it"))
+        .map_err(|error| usage(format!("can't confirm who posted comment {id}: {error:#}")))?;
+    let poster = comment["user"]["login"].as_str().unwrap_or("an unknown user");
+    if poster != me {
+        return Err(usage(format!("comment {id} is by {poster}, not by {me}")));
     }
     let comment = repo.send("PATCH", &endpoint, &json!({ "body": text }))?;
     let url = comment["html_url"].as_str().context("reading the edited comment")?;
