@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::img::{self, Format};
@@ -29,12 +29,51 @@ pub struct Args {
     /// Images (PNG, JPEG, WebP, SVG), HTML fragments, or folders of them, in order.
     #[arg(required = true)]
     files: Vec<PathBuf>,
-    /// The page title [default: the folder of the first option].
+    /// The page title [default: meta.json's title, or the folder of the first option].
     #[arg(long)]
     title: Option<String>,
+    /// The options' names, notes, ranks, swatches and wordmarks [default: meta.json in the
+    /// folder of the first option, when it has one].
+    #[arg(long, value_name = "FILE")]
+    meta: Option<PathBuf>,
     /// The output .html file, or a directory for it [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
+}
+
+/// What meta.json says of one option.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Meta {
+    name: Option<String>,
+    notes: Option<String>,
+    rank: Option<i64>,
+    #[serde(default)]
+    swatches: Vec<String>,
+    wordmark: Option<Wordmark>,
+}
+
+/// Text set beside the mark, in a font file relative to meta.json.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wordmark {
+    text: String,
+    font: Option<PathBuf>,
+    /// The font's family on the page.
+    #[serde(skip)]
+    family: Option<String>,
+}
+
+/// The options' meta.json, read.
+#[derive(Default)]
+struct Metas {
+    title: Option<String>,
+    /// Per option, in the options' order.
+    options: Vec<Meta>,
+    /// The file, for the page key.
+    bytes: Vec<u8>,
+    /// The `@font-face` rules of the wordmarks' fonts.
+    fonts: String,
 }
 
 /// How an option shows on its card.
@@ -60,10 +99,10 @@ struct Page {
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let files = options(&args.files)?;
-    let title = match &args.title {
-        Some(title) => title.clone(),
-        None => default_title(&args.files)?,
-    };
+    let folder = first_folder(&args.files)?;
+    let mut metas = read_meta(args.meta.as_deref(), &folder, &files)?.unwrap_or_default();
+    let title = args.title.clone().or(metas.title.take());
+    let title = title.unwrap_or_else(|| folder_name(&folder));
     let stem = Some(words(&title)).filter(|stem| !stem.is_empty());
     let name = format!("{}.html", stem.as_deref().unwrap_or("gallery"));
     // An .html name is the page; any other, or one that ends in `/` or `/.`, names a directory
@@ -93,24 +132,37 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     // The page keeps its choice under a key of its options' names and contents, each after its
     // length so that no two sets of options run together, and a page of other options with
-    // the same title starts afresh. FNV-1a stays the same across Rust releases.
+    // the same title starts afresh; meta.json counts too. FNV-1a stays the same across Rust
+    // releases.
     let mut key = 0xcbf2_9ce4_8422_2325_u64;
+    let mut hash = |part: &[u8]| {
+        for &byte in (part.len() as u64).to_le_bytes().iter().chain(part) {
+            key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let names = names(&files);
+    // Ranked options come first, by rank, then the rest in their order.
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    let rank = |index: usize| metas.options.get(index).and_then(|meta| meta.rank);
+    order.sort_by_key(|&index| (rank(index).is_none(), rank(index)));
+    let none = Meta::default();
     let mut cards = String::new();
-    for (index, (file, name)) in files.iter().zip(names(&files)).enumerate() {
+    for (index, &option) in order.iter().enumerate() {
+        let (file, name) = (&files[option], &names[option]);
         let bytes =
             std::fs::read(file).map_err(|error| usage(format!("{}: {error}", file.display())))?;
-        let lengths = [name.len(), bytes.len()].map(|length| (length as u64).to_le_bytes());
-        for part in [&lengths[0][..], name.as_bytes(), &lengths[1][..], &bytes] {
-            for &byte in part {
-                key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        cards.push_str(&card(&label(index), &name, &body(file, &bytes)?));
+        hash(name.as_bytes());
+        hash(&bytes);
+        let meta = metas.options.get(option).unwrap_or(&none);
+        cards.push_str(&card(&label(index), name, &body(file, &bytes)?, meta));
+    }
+    if !metas.bytes.is_empty() {
+        hash(&metas.bytes);
     }
     let page = format!(
         "<!doctype html>\n<html lang=\"ru\" data-key=\"{key:016x}\">\n<meta charset=\"utf-8\">\n\
          {GENERATOR}\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{title}</title>\n<style>\n{CSS}</style>\n<div class=\"wrap\">\n\
+         <title>{title}</title>\n<style>\n{CSS}{fonts}</style>\n<div class=\"wrap\">\n\
          <header class=\"top\"><h1>{title}</h1><p>Вариантов: {count}</p>\
          <button type=\"button\" class=\"btn\" id=\"theme\">Переключить тему</button></header>\n\
          <div class=\"list\">{cards}</div>\n\
@@ -120,6 +172,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
          data-done=\"Скопировано\">Скопировать</button></div>\n</div>\n<script>\n{SCRIPT}</script>\n",
         title = escape(&title),
         count = files.len(),
+        fonts = metas.fonts,
     );
     let bytes = img::write_file(&path, |mut file| Ok(file.write_all(page.as_bytes())?))?;
     let written = Page { path, options: files.len(), bytes };
@@ -176,16 +229,110 @@ fn kind(path: &Path) -> Option<Kind> {
 }
 
 /// The first option's folder, or the folder given first.
-fn default_title(inputs: &[PathBuf]) -> Result<String> {
+fn first_folder(inputs: &[PathBuf]) -> Result<PathBuf> {
     let first = img::shown(&inputs[0])?;
-    let mut folder =
-        if first.is_dir() { first.clone() } else { first.parent().unwrap_or(&first).to_path_buf() };
+    Ok(if first.is_dir() { first.clone() } else { first.parent().unwrap_or(&first).to_path_buf() })
+}
+
+/// The default title: the folder's name.
+fn folder_name(folder: &Path) -> String {
+    let mut folder = folder.to_path_buf();
     if folder.file_name().is_none() {
         // A name that ends in `..` after a symlink: the folder the kernel lands in.
         folder = folder.canonicalize().unwrap_or(folder);
     }
     let name = folder.file_name().map(|name| name.to_string_lossy().into_owned());
-    Ok(name.unwrap_or_else(|| "gallery".into()))
+    name.unwrap_or_else(|| "gallery".into())
+}
+
+/// The options' meta.json: `--meta`, or the one in the first option's folder. Its keys are a
+/// `title` and option files relative to it; a key that names no file, an unknown field, a bad
+/// colour or a font that cannot be read exits 2 naming the key.
+fn read_meta(given: Option<&Path>, folder: &Path, files: &[PathBuf]) -> Result<Option<Metas>> {
+    let path = match given {
+        Some(path) => img::shown(path)?,
+        None if folder.join("meta.json").is_file() => folder.join("meta.json"),
+        None => return Ok(None),
+    };
+    let shown = path.display();
+    let bytes = std::fs::read(&path).map_err(|error| usage(format!("{shown}: {error}")))?;
+    let entries: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes).map_err(|error| usage(format!("{shown}: {error}")))?;
+    let base = path.parent().unwrap_or(Path::new("/"));
+    let mut options: Vec<Option<Meta>> = files.iter().map(|_| None).collect();
+    let (mut title, mut fonts) = (None, String::new());
+    // Each font file once, by its family on the page.
+    let mut families: Vec<(PathBuf, String)> = Vec::new();
+    for (key, value) in entries {
+        let wrong = |what: &dyn std::fmt::Display| usage(format!("{shown}: {key}: {what}"));
+        if key == "title" {
+            title = Some(serde_json::from_value(value).map_err(|error| wrong(&error))?);
+            continue;
+        }
+        let file = img::shown(&base.join(&key)).ok();
+        // A file left out of this page, as when some of a folder's options are given, is
+        // passed over; a name of no file is a mistake.
+        let Some(index) = files.iter().position(|option| Some(option) == file.as_ref()) else {
+            if file.is_some_and(|file| file.is_file()) {
+                continue;
+            }
+            return Err(wrong(&"no such option file"));
+        };
+        if options[index].is_some() {
+            return Err(wrong(&"names an option named before"));
+        }
+        let mut meta: Meta = serde_json::from_value(value).map_err(|error| wrong(&error))?;
+        if let Some(swatch) = meta.swatches.iter().find(|swatch| !colour(swatch)) {
+            return Err(wrong(&format!("swatches: {swatch}: not a hex colour such as #1f5fd1")));
+        }
+        if let Some(Wordmark { font: Some(font), family, .. }) = &mut meta.wordmark {
+            let font = img::shown(&base.join(&*font))
+                .map_err(|error| wrong(&format!("wordmark.font: {error}")))?;
+            if let Some((_, known)) = families.iter().find(|(path, _)| *path == font) {
+                *family = Some(known.clone());
+            } else {
+                let Some((mime, format)) = font_type(&font) else {
+                    let shown = font.display();
+                    return Err(wrong(&format!(
+                        "wordmark.font: {shown}: not a woff2, woff, ttf or otf"
+                    )));
+                };
+                let data = std::fs::read(&font).map_err(|error| {
+                    wrong(&format!("wordmark.font: {}: {error}", font.display()))
+                })?;
+                let name = format!("kit-wordmark-{}", families.len() + 1);
+                let data = base64::engine::general_purpose::STANDARD.encode(data);
+                fonts.push_str(&format!(
+                    "@font-face {{ font-family: \"{name}\"; \
+                     src: url(\"data:{mime};base64,{data}\") format(\"{format}\"); }}\n"
+                ));
+                *family = Some(name.clone());
+                families.push((font, name));
+            }
+        }
+        options[index] = Some(meta);
+    }
+    let options = options.into_iter().map(Option::unwrap_or_default).collect();
+    Ok(Some(Metas { title, options, bytes, fonts }))
+}
+
+/// A swatch: `#` and 3, 4, 6 or 8 hex digits.
+fn colour(text: &str) -> bool {
+    text.strip_prefix('#').is_some_and(|digits| {
+        matches!(digits.len(), 3 | 4 | 6 | 8) && digits.chars().all(|c| c.is_ascii_hexdigit())
+    })
+}
+
+/// A font file's MIME type and CSS format, by its extension.
+fn font_type(path: &Path) -> Option<(&'static str, &'static str)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "woff2" => Some(("font/woff2", "woff2")),
+        "woff" => Some(("font/woff", "woff")),
+        "ttf" => Some(("font/ttf", "truetype")),
+        "otf" => Some(("font/otf", "opentype")),
+        _ => None,
+    }
 }
 
 /// Whether an HTML file is a page of kit's: its head, where kit puts the mark, carries it.
@@ -350,8 +497,20 @@ fn label(index: usize) -> String {
     letters.iter().rev().collect()
 }
 
-fn card(label: &str, name: &str, body: &Body) -> String {
-    let name = escape(name);
+fn card(label: &str, name: &str, body: &Body, meta: &Meta) -> String {
+    let name = escape(meta.name.as_deref().unwrap_or(name));
+    // The wordmark stands beside an icon or a larger SVG in each pane, and on a line of its own
+    // above a picture or a fragment.
+    let wordmark = meta.wordmark.as_ref().map(|wordmark| {
+        let style =
+            wordmark.family.as_ref().map(|family| format!(" style=\"font-family: {family}\""));
+        let text = escape(&wordmark.text);
+        format!("<span class=\"wordmark\"{}>{text}</span>", style.unwrap_or_default())
+    });
+    let lockup = |mark: String| match &wordmark {
+        Some(wordmark) => format!("<div class=\"lockup\">{mark}{wordmark}</div>"),
+        None => mark,
+    };
     let view = match body {
         Body::Icon { light, dark } => {
             // Each pane holds its image once, in the large view, and the page's script shows it
@@ -367,9 +526,9 @@ fn card(label: &str, name: &str, body: &Body) -> String {
                 })
                 .concat();
             let pane = |theme: &str, uri: &str| {
+                let hero = lockup(format!("<img class=\"hero{pixel}\" src=\"{uri}\" alt=\"\">"));
                 format!(
-                    "<div class=\"pane {theme}\"><img class=\"hero{pixel}\" src=\"{uri}\" \
-                     alt=\"\"><div class=\"sizes\">{sizes}</div></div>"
+                    "<div class=\"pane {theme}\">{hero}<div class=\"sizes\">{sizes}</div></div>"
                 )
             };
             let dark = dark.as_ref().unwrap_or(light);
@@ -377,25 +536,40 @@ fn card(label: &str, name: &str, body: &Body) -> String {
         }
         Body::Art { light, dark } => {
             let pane = |theme: &str, uri: &str| {
-                format!(
-                    "<div class=\"pane {theme}\"><img class=\"art\" src=\"{uri}\" alt=\"\"></div>"
-                )
+                let art = lockup(format!("<img class=\"art\" src=\"{uri}\" alt=\"\">"));
+                format!("<div class=\"pane {theme}\">{art}</div>")
             };
             format!("<div class=\"panes\">{}{}</div>", pane("light", light), pane("dark", dark))
         }
         Body::Image { uri, width, height } => format!(
-            "<div class=\"shot\"><img src=\"{uri}\" width=\"{width}\" height=\"{height}\" \
-             alt=\"\"></div>"
+            "{}<div class=\"shot\"><img src=\"{uri}\" width=\"{width}\" height=\"{height}\" \
+             alt=\"\"></div>",
+            lockup(String::new())
         ),
-        Body::Html(html) => {
-            format!("<iframe srcdoc=\"{}\" title=\"{label}\"></iframe>", escape(html))
-        }
+        Body::Html(html) => format!(
+            "{}<iframe srcdoc=\"{}\" title=\"{label}\"></iframe>",
+            lockup(String::new()),
+            escape(html)
+        ),
+    };
+    let notes =
+        meta.notes.as_ref().map(|notes| format!("<p class=\"notes\">{}</p>", escape(notes)));
+    let swatches: String = meta
+        .swatches
+        .iter()
+        .map(|hex| format!("<li><span style=\"background: {hex}\"></span>{hex}</li>"))
+        .collect();
+    let swatches = if swatches.is_empty() {
+        swatches
+    } else {
+        format!("<ul class=\"swatches\">{swatches}</ul>")
     };
     format!(
         "\n<article class=\"card\" data-label=\"{label}\" data-name=\"{name}\"><header>\
-         <span class=\"label\">{label}</span><h2>{name}</h2><button type=\"button\" \
-         class=\"btn pick\" data-off=\"Выбрать\" data-on=\"Выбрано\" aria-pressed=\"false\">\
-         Выбрать</button></header>{view}</article>"
+         <span class=\"label\">{label}</span><div class=\"name\"><h2>{name}</h2>{}</div>\
+         <button type=\"button\" class=\"btn pick\" data-off=\"Выбрать\" data-on=\"Выбрано\" \
+         aria-pressed=\"false\">Выбрать</button></header>{view}{swatches}</article>",
+        notes.unwrap_or_default()
     )
 }
 

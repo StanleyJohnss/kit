@@ -42,7 +42,7 @@
   });
   // An icon's image is in its pane once, in the large view, and the sizes show the same image.
   for (const hero of document.querySelectorAll('.hero')) {
-    for (const size of hero.parentElement.querySelectorAll('.sizes img')) size.src = hero.src;
+    for (const size of hero.closest('.pane').querySelectorAll('.sizes img')) size.src = hero.src;
   }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at
   // that height. Content that grows or moves with the frame's height, as a 100vh hero or a bar
