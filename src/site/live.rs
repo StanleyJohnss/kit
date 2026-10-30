@@ -20,7 +20,8 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use url::Url;
 
 use super::{
-    MAX_SITEMAPS, Report, SITEMAPS, body, capped, locs, moved, read, sitemap_text, sitemaps_cut,
+    MAX_SITEMAPS, Report, SITEMAPS, bare, body, capped, locs, moved, read, sitemap_text,
+    sitemaps_cut,
 };
 use crate::process;
 
@@ -154,7 +155,7 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
         true => {
             let early = gathered.early;
             let mut urls = gathered.urls;
-            let cut = capped(&mut urls, live.most, early, site);
+            let cut = capped(&mut urls, live.most, early, &bare(site));
             (urls, cut)
         }
         false => (listed.to_vec(), None),
@@ -162,11 +163,13 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
     if urls.is_empty() {
         urls.push(site.clone());
     }
+    if let Some(cut) = &cut {
+        eprintln!("kit: {cut}");
+    }
     // The warning goes on the first page's report, as in the browser check.
     let first = reports.len();
     reports.extend(live.pages(&urls, indexable));
     if let Some((cut, report)) = cut.zip(reports.get_mut(first)) {
-        eprintln!("kit: {cut}");
         report.warnings.push(cut);
     }
     Ok(reports)
@@ -320,7 +323,7 @@ impl Live {
         let mut text = String::from_utf8_lossy(&text).into_owned();
         if over {
             // The line the limit cuts is left out as well.
-            text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
+            text.truncate(text.rfind(['\n', '\r']).map_or(0, |at| at + 1));
             report
                 .warnings
                 .push("over 500 KiB: what follows is left out, as Google leaves it out".to_owned());
@@ -391,7 +394,8 @@ impl Live {
                 return false;
             }
         };
-        if !xml.contains("<urlset") && !xml.contains("<sitemapindex") {
+        // An index lists sitemaps, not other indexes.
+        if !xml.contains("<urlset") && !(index && xml.contains("<sitemapindex")) {
             report.problems.push(format!("{at}not a sitemap"));
             return false;
         }
@@ -414,10 +418,18 @@ impl Live {
             }
             return true;
         }
-        report.warnings.extend(sitemaps_cut(url, locs.len()));
-        for loc in locs.iter().take(MAX_SITEMAPS) {
+        if let Some(cut) = sitemaps_cut(&bare(url), locs.len()) {
+            eprintln!("kit: {cut}");
+            report.warnings.push(cut);
+        }
+        let read = locs.len().min(MAX_SITEMAPS);
+        for (at, loc) in locs.iter().take(read).enumerate() {
             if gathered.seen.len() >= self.most {
                 gathered.early = true;
+                let left = read - at;
+                report.warnings.push(format!(
+                    "{left} sitemaps were not read after --max-pages pages, so they are unchecked"
+                ));
                 break;
             }
             if let Some(nested) = Url::parse(loc).ok().filter(|_| self.on_site(loc)) {

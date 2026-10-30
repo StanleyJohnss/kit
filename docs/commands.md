@@ -2304,8 +2304,8 @@ are, in order:
   on stderr, and the same line is a warning on the first page's report, so `--json` has it. An
   index's sitemaps are read in order until `--max-pages` pages are in, and then the line says
   `lists at least N pages`; an index that lists more than 1,000 sitemaps gets the warning
-  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 when the pages come
-  from `--page` or `[page] pages`, which are checked whole;
+  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 with `--page`, and
+  with `[page] pages` it is left out with a note on stderr: those pages are checked whole;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
@@ -2394,7 +2394,9 @@ kit: problems on 3 of 5 pages
   sitemap are fine;
 - the sitemaps robots.txt names, else the first of `/sitemap.xml` and `/sitemap-index.xml`
   that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
-  sitemaps are checked in its report. Without a `Sitemap:` line, a usual path that does not
+  sitemaps are checked in its report, those it reads: after `--max-pages` pages are in, the
+  rest are left unread and unchecked, with a warning there that counts them, and a sitemap
+  that is itself an index is `not a sitemap`. Without a `Sitemap:` line, a usual path that does not
   load at all is reported with its error;
 - every page, from `--page`, else `[page] pages`, else the first `--max-pages` of the sitemap
   (1,000 by default, with the note of the browser check and its warning on the first page's

@@ -183,9 +183,11 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let locale = page::locale(ctx.project.as_ref(), &args.time)?;
     let sites: Vec<&Url> = target.iter().chain(&live).collect();
     let paths = page_paths(&args.page, &sites)?;
-    if args.max_pages.is_some() && !(paths.is_empty() && listed.is_empty()) {
-        let from = if paths.is_empty() { "[page] pages" } else { "--page" };
-        return Err(usage(format!("--max-pages caps a sitemap's pages: these come from {from}")));
+    if args.max_pages.is_some() && !paths.is_empty() {
+        return Err(usage("--max-pages caps a sitemap's pages: these come from --page"));
+    }
+    if args.max_pages.is_some() && !listed.is_empty() {
+        eprintln!("kit: --max-pages left out: [page] pages lists the pages, all checked");
     }
     let target_pages = target.as_ref().map(|base| pages_on(base, &paths, listed)).transpose()?;
     let live_pages = live.as_ref().map(|live| pages_on(live, &paths, listed)).transpose()?;
