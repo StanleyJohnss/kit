@@ -1,4 +1,5 @@
 mod browser;
+mod capture;
 mod checks;
 mod deploy;
 mod dev;

@@ -3,18 +3,18 @@
 //! matching names, which killed the agent's own shell.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::project::state_dir;
@@ -330,6 +330,130 @@ pub fn signal_group(pgid: i32, signal: i32) {
         // SAFETY: kill has no memory effects; a group that is gone gives ESRCH.
         unsafe { libc::kill(-pgid, signal) };
     }
+}
+
+/// How long a group `stop_group` ends gets between SIGTERM and SIGKILL.
+pub const GRACE: Duration = Duration::from_secs(5);
+
+/// Stops the groups that a run kit was killed in left behind without a chance to end them:
+/// their pidfiles, `<prefix><kit pid>-<name>`, name a kit that is gone. Each gets `grace`
+/// between SIGTERM and SIGKILL.
+pub fn stop_orphans(prefix: &str, grace: Duration) -> Result<()> {
+    for name in list(prefix)? {
+        let kit = name[prefix.len()..].split('-').next().and_then(|pid| pid.parse().ok());
+        if kit.is_some_and(|pid| !alive(pid))
+            && let Some(record) = stop(&name, grace)?
+        {
+            let _ = writeln!(io::stderr(), "kit: stopped {name}, pid {}", record.pid);
+        }
+    }
+    Ok(())
+}
+
+pub enum End {
+    Exited,
+    TimedOut,
+    Interrupted,
+}
+
+/// Waits for the group's leader, `child`, until `deadline` or a signal, then ends what is left
+/// of its process group. Returns how the wait ended, the leader's status and the seconds until
+/// then.
+pub fn finish(
+    child: &mut Child,
+    started: Instant,
+    deadline: Instant,
+) -> Result<(End, ExitStatus, f64)> {
+    let pid = child.id() as libc::pid_t;
+    let end = wait(pid, deadline);
+    let seconds = started.elapsed().as_secs_f64();
+    let status = match end {
+        Ok(End::Exited) => {
+            // Not reaped yet, the leader still names its group: end what it left behind.
+            // SAFETY: kill takes plain integers and touches no memory of ours.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            child.wait().context("waiting for the stage")?
+        }
+        _ => stop_group(child)?,
+    };
+    Ok((end?, status, seconds))
+}
+
+/// Ends the process group `child` leads: SIGTERM and 5 s for its cleanup, then SIGKILL to what
+/// is left. Returns the leader's status.
+pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: kill takes plain integers and touches no memory of ours.
+    unsafe { libc::kill(-pid, libc::SIGTERM) };
+    let grace = Instant::now() + GRACE;
+    let mut status = None;
+    while Instant::now() < grace {
+        // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
+        if status.is_none() {
+            match exited(pid) {
+                // Reaped, the leader leaves its group, and no new process takes the group's id
+                // while the group has members, so -pid still names only this group.
+                Ok(true) => match child.wait() {
+                    Ok(exit) => status = Some(exit),
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+        if status.is_some() && !group_alive(pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Unless it is reaped above, the leader still names its group.
+    if status.is_none() || group_alive(pid) {
+        // SAFETY: as above.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    match status {
+        Some(status) => Ok(status),
+        None => child.wait().context("waiting for a process group's leader"),
+    }
+}
+
+/// Waits until the process exits, `deadline` passes or kit gets a signal.
+pub fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
+    loop {
+        if exited(pid)? {
+            return Ok(End::Exited);
+        }
+        if interrupted() != 0 {
+            return Ok(End::Interrupted);
+        }
+        if Instant::now() >= deadline {
+            return Ok(End::TimedOut);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether the process has exited, without reaping it: until it is reaped its pid, the id of
+/// its process group, cannot pass to another process.
+fn exited(pid: libc::pid_t) -> Result<bool> {
+    // SAFETY: waitid writes only into `info`; a zeroed siginfo_t is valid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(anyhow!(error).context("waiting for the stage"));
+    }
+    // SAFETY: waitid filled in the pid of an exited child, or left it zero.
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+/// Whether a process is left in the group `pgid`.
+fn group_alive(pgid: libc::pid_t) -> bool {
+    // SAFETY: kill with signal 0 only checks that the group exists.
+    unsafe { libc::kill(-pgid, 0) == 0 }
 }
 
 /// The pidfile of `name`, which must stay a plain file name inside the pids directory.
