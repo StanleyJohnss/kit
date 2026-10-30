@@ -169,8 +169,8 @@ pub fn load(root: &Path) -> Result<Vec<Run>> {
     Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
 }
 
-/// What the runs on `sha` with a clean tree say: the newest ok or failed result of each stage,
-/// in the order the stages first ran, and each stage they require without one, with the status
+/// What the runs on `sha` with a clean tree say: the newest ok, failed or error result of each
+/// stage (an error in kit leaves the stage unproven, so it undoes an earlier ok), in the order the stages first ran, and each stage they require without one, with the status
 /// it last had there (`not run` when they never list it). `required` is false when they
 /// require no stage, as records from before `required` do.
 struct Newest<'a> {
@@ -191,7 +191,7 @@ fn newest<'a>(runs: &'a [Run], sha: &str) -> Newest<'a> {
         }
         for stage in &run.stages {
             last.insert(&stage.name, &stage.status);
-            if !["ok", "failed"].contains(&&*stage.status) {
+            if !["ok", "failed", "error"].contains(&&*stage.status) {
                 continue;
             }
             match results.iter_mut().find(|(seen, _)| seen.name == stage.name) {
@@ -232,7 +232,11 @@ pub fn section(runs: &[Run], sha: &str) -> String {
     } else {
         text.push_str(&format!("`kit test` on {sha}, clean tree:\n\n"));
         for (stage, run) in &results {
-            let status = if stage.status == "ok" { "ok" } else { "FAILED" };
+            let status = match stage.status.as_str() {
+                "ok" => "ok",
+                "error" => "error",
+                _ => "FAILED",
+            };
             let (name, seconds, when) = (&stage.name, stage.seconds, time(&run.time));
             text.push_str(&format!("- {name} {status} {seconds:.1}s, {when} on {}\n", run.machine));
         }
@@ -327,6 +331,8 @@ mod tests {
         assert!(!passed(&[run(A, CLEAN, &[])], A));
         // An earlier failure does not undo a later run that passed.
         assert!(passed(&[run(A, CLEAN, &[("test", "failed")]), run(A, CLEAN, &ok)], A));
+        // A later error in kit leaves the stage unproven.
+        assert!(!passed(&[run(A, CLEAN, &ok), run(A, CLEAN, &[("test", "error")])], A));
     }
 
     #[test]

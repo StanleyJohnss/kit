@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::output::{print_json, usage};
 use crate::process::End;
-use crate::project::{OutBase, default_out, out_base, root_hash, stamp, state_dir, words};
+use crate::project::{
+    OutBase, default_out, out_base, root_hash, stamp, stamp_after, state_dir, words,
+};
 use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
@@ -421,10 +423,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
     let (dir, _held) = {
-        let _dirs = dirs_lock(&base)?;
-        let made = run_dir(&base)?;
-        prune(&base, &made.0, keep);
-        made
+        let _dirs = dirs_lock(&base, Duration::from_secs(args.timeout.unwrap_or(60)))?;
+        let (dir, held, names) = run_dir(&base)?;
+        prune(&base, &names, &dir, keep);
+        (dir, held)
     };
     let started = Instant::now();
     // After SIGHUP the terminal may be gone, and println! would panic.
@@ -494,9 +496,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             let result = match outcome {
                 Ok(result) => result,
                 Err(stage_error) => {
-                    // A stage cut short has not passed, so --rerun-failed runs it again. Neither
-                    // a signal nor an error in kit is a result of the code, so the record says
-                    // `interrupted` or `error`.
+                    // A stage cut short has not passed, so --rerun-failed runs it again. The record
+                    // says `interrupted` after a signal, no result of the code, and `error` after
+                    // an error in kit, which leaves the stage unproven.
                     let note = Some(format!("{stage_error:#}"));
                     error.get_or_insert(stage_error);
                     let name = stages[index].name.clone();
@@ -695,49 +697,82 @@ fn keep() -> Result<usize> {
     }
 }
 
-/// Creates `base` and takes the exclusive flock `<state>/test/dirs-<hash of base>.lock`, which a
-/// run holds while it makes and locks its directory and prunes, so no prune finds a new run's
-/// directory before its run holds it.
-fn dirs_lock(base: &Path) -> Result<File> {
+/// Creates `base` and takes the exclusive flock `base/.kit-dirs.lock`, which a run holds while
+/// it makes and locks its directory and prunes, so no prune finds a new run's directory before
+/// its run holds it. Every writer of the folder shares the file, whatever its state directory.
+/// Waits up to `timeout`.
+fn dirs_lock(base: &Path, timeout: Duration) -> Result<File> {
     fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
-    let base = fs::canonicalize(base).with_context(|| format!("reading {}", base.display()))?;
-    let dir = state_dir()?.join("test");
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(format!("dirs-{}.lock", root_hash(&base)));
-    let lock = File::options().create(true).append(true).open(&path);
-    let lock = lock.with_context(|| format!("opening {}", path.display()))?;
-    lock.lock().with_context(|| format!("locking {}", path.display()))?;
-    Ok(lock)
+    let path = base.join(".kit-dirs.lock");
+    let asked = Instant::now();
+    let mut waiting = false;
+    loop {
+        match slot::try_lock(&path) {
+            Ok(Some(lock)) => return Ok(lock),
+            Ok(None) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == ErrorKind::Interrupted) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        if process::interrupted() != 0 {
+            bail!("interrupted while waiting for {}", path.display());
+        }
+        if asked.elapsed() >= timeout {
+            bail!("{} stayed locked for {}s", path.display(), timeout.as_secs());
+        }
+        // A parallel run's create and prune take milliseconds, and such a wait says nothing.
+        if !waiting && asked.elapsed() >= Duration::from_secs(1) {
+            let _ = writeln!(io::stderr(), "kit: waiting for another kit test's run folders");
+            waiting = true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
-/// A new directory for this run's logs in `base`, named by the local time, and a shared lock on
-/// it that keeps `prune` in other runs from removing it while this run holds the lock.
-fn run_dir(base: &Path) -> Result<(PathBuf, File)> {
-    let stamp = stamp(false);
-    // A stamp at or before the newest run's, after a run in the same second or a clock that went
-    // back, takes that run's name with the next number, so names keep the order runs started in.
-    let names = dirs(base).with_context(|| format!("reading {}", base.display()))?;
-    let (stamp, first) = match names.iter().filter_map(|name| run_key(name)).max() {
-        Some((newest, n)) if newest >= stamp.as_str() => (newest.to_owned(), n + 1),
-        _ => (stamp, 1),
-    };
-    for n in first.. {
-        let dir = match n {
-            1 => base.join(&stamp),
-            n => base.join(format!("{stamp}-{n}")),
+/// How far ahead of the clock the newest run's stamp may be and still count as a clock that
+/// went back: the hour the end of daylight saving repeats, and a minute of clock step.
+const CLOCK_BACK: u64 = 3660;
+
+/// A new directory for this run's logs in `base`, a shared lock on it that keeps `prune` in other
+/// runs from removing it while this run holds the lock, and the directories in `base` with it.
+fn run_dir(base: &Path) -> Result<(PathBuf, File, Vec<String>)> {
+    let mut names = dirs(base).with_context(|| format!("reading {}", base.display()))?;
+    let (stamp, first) = run_name(&names, &stamp(false), &stamp_after(false, CLOCK_BACK));
+    for n in first..=u32::MAX {
+        let name = match n {
+            1 => stamp.clone(),
+            n => format!("{stamp}-{n}"),
         };
+        let dir = base.join(&name);
         match fs::create_dir(&dir) {
             Ok(()) => {
                 let held =
                     File::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
                 held.lock_shared().with_context(|| format!("locking {}", dir.display()))?;
-                return Ok((dir, held));
+                names.push(name);
+                return Ok((dir, held, names));
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
         }
     }
-    unreachable!()
+    bail!("no free run name after {stamp} in {}", base.display())
+}
+
+/// The stamp and first number of a new run among `names`: the local time `now`, or when the
+/// newest run's stamp is at or after `now` and not after `latest` (a run in the same second, or
+/// a clock that went back), that run's stamp with the next number, so names keep the order runs
+/// started in. A run further ahead, from a clock that was wrong, does not count.
+fn run_name(names: &[String], now: &str, latest: &str) -> (String, u32) {
+    match names.iter().filter_map(|name| run_key(name)).filter(|key| key.0 <= latest).max() {
+        Some((newest, n)) if newest >= now => (newest.to_owned(), n.saturating_add(1)),
+        _ => (now.to_owned(), 1),
+    }
 }
 
 /// The run directory's place in time: its stamp, then the number after a second run in the
@@ -766,18 +801,15 @@ fn stale<'a>(names: &'a [String], current: &str, keep: usize) -> Vec<&'a str> {
     runs.into_iter().take(extra).map(|(_, name)| name).filter(|&name| name != current).collect()
 }
 
-/// Removes the oldest run directories in `base` beyond the newest `keep`, except this run's
-/// and those another run still holds. A failure is a warning: the stages run anyway.
-fn prune(base: &Path, current: &Path, keep: usize) {
+/// Removes the oldest run directories among `names`, the directories in `base`, beyond the
+/// newest `keep`, except this run's and those another run still holds. A failure is a warning:
+/// the stages run anyway.
+fn prune(base: &Path, names: &[String], current: &Path, keep: usize) {
     let warn = |path: &Path, error: &dyn fmt::Display| {
         let _ = writeln!(io::stderr(), "kit: removing {}: {error}", path.display());
     };
-    let names = match dirs(base) {
-        Ok(names) => names,
-        Err(error) => return warn(base, &error),
-    };
     let current = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    for name in stale(&names, current, keep) {
+    for name in stale(names, current, keep) {
         let dir = base.join(name);
         // Another run's directory stays while that run holds its lock.
         match File::open(&dir).map(|file| file.try_lock().map(|()| file)) {
@@ -982,7 +1014,11 @@ fn run_stage(
     let finished = process::finish(&mut child, started, started + timeout, process::Stop::Grace);
     // The stage has ended, so a pidfile left behind is a warning and its result stands.
     if let Err(error) = process::forget(key, pid) {
-        let _ = writeln!(io::stderr(), "kit: warning: {error:#}");
+        let _ = writeln!(
+            io::stderr(),
+            "kit: warning: {error:#}; the pidfile stays, and a later run takes it for one a \
+             killed kit left"
+        );
     }
     let (end, status, seconds) = finished?;
     let what = match (&end, status.code(), status.signal()) {
@@ -1115,17 +1151,35 @@ mod tests {
         fs::write(base.join("20261029-090000/backup.tar"), "x").unwrap();
         let held = File::open(base.join("20261029-110000")).unwrap();
         held.lock_shared().unwrap();
-        // A run from a clock that was ahead: the new run's name follows it, so it is the newest.
+        // A run from a clock that was wrong by far: the new run takes the time now.
         fs::create_dir_all(base.join("20991231-000000")).unwrap();
-        let (made, _made_held) = run_dir(&base).unwrap();
-        prune(&base, &made, 1);
+        let dirs = dirs_lock(&base, Duration::from_secs(5)).unwrap();
+        let (made, _made_held, names) = run_dir(&base).unwrap();
+        prune(&base, &names, &made, 1);
+        drop(dirs);
+        let made = made.file_name().unwrap().to_str().unwrap().to_owned();
         let mut left: Vec<String> = fs::read_dir(&base)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| *name != made)
             .collect();
         left.sort();
+        let made_left = base.join(&made).is_dir();
         fs::remove_dir_all(&base).unwrap();
-        assert_eq!(left, ["20261029-090000", "20261029-110000", "20991231-000000-2", "notes"]);
+        assert!(made_left && !made.starts_with("2099"));
+        let rest = [".kit-dirs.lock", "20261029-090000", "20261029-110000", "20991231-000000"];
+        assert_eq!(left, [&rest[..], &["notes"]].concat());
+    }
+
+    #[test]
+    fn a_run_after_the_clock_went_back_follows_the_newest_run() {
+        let names: Vec<String> =
+            ["20261025-025900", "20261025-025900-3", "20991231-000000"].map(String::from).into();
+        let name = |now| run_name(&names, now, "20261025-030100");
+        // The hour the end of daylight saving repeats, and a run in the same second.
+        assert_eq!(name("20261025-020000"), ("20261025-025900".to_owned(), 4));
+        assert_eq!(name("20261025-025900"), ("20261025-025900".to_owned(), 4));
+        assert_eq!(name("20261025-030000"), ("20261025-030000".to_owned(), 1));
     }
 
     fn stages(toml: &str) -> TestConfig {
@@ -1170,7 +1224,7 @@ mod tests {
             fs::create_dir_all(other.join(run)).unwrap();
         }
         fs::create_dir_all(mine.join("20261029-110000")).unwrap();
-        prune(&mine, &mine.join("20261029-110000"), 1);
+        prune(&mine, &dirs(&mine).unwrap(), &mine.join("20261029-110000"), 1);
         let left = other.join("20261029-090000").exists() && other.join("20261029-100000").exists();
         fs::remove_dir_all(&shared).unwrap();
         assert!(left);
