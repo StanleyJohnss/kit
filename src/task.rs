@@ -16,8 +16,8 @@ use crate::Ctx;
 use crate::gitea::{Repo, fetch, git};
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
+use crate::process;
 use crate::project::{self, root_hash, state_dir};
-use crate::{process, test};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -280,7 +280,7 @@ fn start_group() -> Result<i32> {
 fn end_group() {
     let leader = GROUP.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(mut leader) = leader
-        && let Err(error) = test::stop_group(&mut leader)
+        && let Err(error) = process::stop_group(&mut leader)
     {
         let _ = writeln!(
             std::io::stderr(),
