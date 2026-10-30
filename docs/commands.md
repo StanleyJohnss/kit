@@ -1067,6 +1067,26 @@ transcripts hold 957 more inline Pillow snippets.
   never rounds to 0% or 100%: it shows as `<0.01%` or `>99.9%`. Each `--at X,Y` adds a line
   `X,Y #rrggbbaa` under the file's; a point outside any of the images exits with 2 before
   anything is printed. `--json` prints the same fields for each file.
+- `level FILE... --mean-luma L --toward COLOR --width W` brings each image to the mean luma L,
+  0 to 255, as folio's `normalize.sh` does, so a set of panels sits at one value. The luma is
+  measured on the image scaled to 400 px wide, with each pixel weighted by its alpha: on an
+  opaque image it is ffmpeg's YAVG, while `stats` and ffmpeg count every pixel, so on a
+  transparent image `level` and `stats` give different values. A darker image is blended
+  toward the opaque `--toward` (white; folio's paper is `#F3EFE6`), which keeps its hue and
+  softens its contrast; the opacity is solved from the two lumas. A lighter one gets a gamma
+  from 0.5 to 1 on its luma, as ffmpeg's `eq=gamma`, found by bisection on the 400 px copy:
+  the gamma darkens the whites too (255 becomes about 234 at 0.5), and a channel clipped at 0
+  can shift the hue. The change is then made at full size and `--width` scales the result
+  with Lanczos. When the result misses L by more than 1, as fine halftone or hatching makes
+  the 400 px copy mislead, up to three more amounts are tried on full-size results and the
+  closest is kept. Transparency is kept, and a fully transparent image is written as it is,
+  with a warning. When L lies above the luma of `--toward`, every image is measured before any
+  is written, and one darker than L exits with 2. The line ends with
+  `yavg 160.2 → 178.0 (lift 0.62)` or `(darken 0.81)`. Warnings say when even a gamma of 0.5
+  leaves the image lighter than L (`out of reach`), when the result still misses L by more
+  than 1 (`landed at X`), when a lift leaves less than 5% of the image, and when a grey or
+  16-bit image is written as 8-bit RGB or RGBA. `--json` adds `yavg_before`, `yavg_after`,
+  `mode` (`lift` or `darken`) and `amount`, the image's opacity or the gamma.
 
 An SVG input is drawn through `resvg` at the size it declares, rounded to whole pixels, and
 `zoom` and `sheet` draw it at their size, in the shape it declares, rather than scale a smaller
@@ -1074,8 +1094,8 @@ drawing. Its text uses the system fonts, and images it links to are looked up ne
 results of an SVG are PNG unless asked otherwise.
 
 Results go to `img/` in the output directory, named after the input with a suffix: `-crop`,
-`-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, `-sheet` after the first image, and for
-`convert` none, or `-960` with `--width`. A `--out` with an image
+`-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, `-sheet` after the first image, `-level`, and
+for `convert` none, or `-960` with `--width`. A `--out` with an image
 extension is the file for a single input and a single width (for `slice`, the name the strips start with), and
 its extension sets the format; any other `--out` is a directory. The picture of `diff` and
 the sheet are PNG unless `--out` names another format, and `--out` may name none of their
