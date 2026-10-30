@@ -2266,8 +2266,8 @@ clock.
 
 ## kit site check — site checks
 
-`kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--width W,...]
-[--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+`kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--max-pages N]
+[--width W,...] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
 page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
 `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
@@ -2295,8 +2295,17 @@ are, in order:
   leading slash, exit 2 before a server starts or a page loads;
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
-  with their production host replaced by TARGET's; a gzipped sitemap is read unpacked, and a
-  listed sitemap that is missing or is not a sitemap stops the check with exit 1;
+  with their production host replaced by TARGET's; a gzipped sitemap is read unpacked. A
+  sitemap over 50 MB, packed or unpacked (the sitemap protocol's limit), one that is not valid
+  gzip, and a listed sitemap that is missing or is not a sitemap stop the check with exit 1.
+  Each page costs a visit per width, so only the first `--max-pages N` (100 by default) are
+  checked, in the sitemap's order. A sitemap that lists more prints
+  `kit: the sitemap of https://astro.build/ lists 344 pages: checking the first 100; --max-pages raises it`
+  on stderr, and the same line is a warning on the first page's report, so `--json` has it. An
+  index's sitemaps are read in order until `--max-pages` pages are in, and then the line says
+  `lists at least N pages`; an index that lists more than 1,000 sitemaps gets the warning
+  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 with `--page`, and
+  with `[page] pages` it is left out with a note on stderr: those pages are checked whole;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
@@ -2385,10 +2394,14 @@ kit: problems on 3 of 5 pages
   sitemap are fine;
 - the sitemaps robots.txt names, else the first of `/sitemap.xml` and `/sitemap-index.xml`
   that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
-  sitemaps are checked in its report. Without a `Sitemap:` line, a usual path that does not
+  sitemaps are checked in its report, those it reads: after `--max-pages` pages are in, the
+  rest are left unread and unchecked, with a warning there that counts them, and a sitemap
+  that is itself an index is `not a sitemap`. Without a `Sitemap:` line, a usual path that does not
   load at all is reported with its error;
-- every page, from `--page`, else `[page] pages`, else the sitemap, else URL alone, must
-  answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
+- every page, from `--page`, else `[page] pages`, else the first `--max-pages` of the sitemap
+  (1,000 by default, with the note of the browser check and its warning on the first page's
+  report; the 1,000 sitemaps cap of an index is a warning on the index's report), else URL
+  alone, must answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
   may say `noindex` or `none`; with `indexable = false` one of them must. Its
   `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
   once.
@@ -2404,7 +2417,10 @@ image CDN or a redirect's target off the site, get no warning:
 /robots.txt warning: certificate for verifio.example expires on 2026-11-08, in 10 days
 ```
 
-When `/robots.txt` does not load at all, the live check stops there. Pages are fetched 8 at a
+A sitemap over 50 MB packed or unpacked and a page over 15 MB, Googlebot's limit on HTML, are
+the problem `over N MB` of their report. Of a robots.txt over 500 KiB only the lines in the
+first 500 KiB count, as for Google, with a warning. When `/robots.txt` does not load at all,
+the live check stops there. Pages are fetched 8 at a
 time and print in sitemap order: the 344 pages of astro.build take about 15 seconds.
 
 ## kit run — builds and tests with their whole output
@@ -2422,11 +2438,13 @@ the agent to run the build again.
   exits 2.
   Pipes, `&&` and redirections need `-- sh -c '...'`. Everything after `--` goes to the
   program, its options too.
-- stdout and stderr go, in the order the program wrote them, to one file: `--out F`, which
-  replaces an existing file, else `run/PROGRAM-YYYYMMDD-HHMMSS[-N].log` in kit's output
-  directory, named the way `ssh run` names its logs (`./target/debug/kit` gives `kit-…`). An
-  `--out` that is a directory or a symbolic link, or that is the program's file or a file an
-  argument names (`-- sh build.sh`), exits 2 before kit creates or empties it. kit prints all
+- stdout and stderr go, in the order the program wrote them, to one file: `--out F`, a new
+  file, else `run/PROGRAM-YYYYMMDD-HHMMSS[-N].log` in kit's output directory, named the way
+  `ssh run` names its logs (`./target/debug/kit` gives `kit-…`). kit replaces no file: an
+  `--out` that exists, also as a directory or a symbolic link, exits 2 with
+  `--out F: exists; kit writes only a new file` before the program starts, and so does one
+  that ends in `/` or has a file where a directory of its path would be. When the program
+  fails to start, kit removes the file it created, so the same `--out` works again. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a
   line naming the file, each line cut to 200 characters, then a summary line. When the
   program failed (an exit other than 0, a signal or the timeout), kit prints under the line
@@ -2980,14 +2998,16 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   expanded in it: use a function instead. `python3 -` reads the whole script before it runs
   it too. BatchMode makes
   ssh fail at once where it would ask for a password or to accept a new host key.
-- stdout and stderr go to one file: `--out F`, which replaces an existing file, else
+- stdout and stderr go to one file: `--out F`, a new file, else
   `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-N].log` in kit's output directory, with ALIAS's runs of
   letters, digits and `_` joined by `-` (`deploy@web.example.com` gives
-  `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. An `--out` that is a
-  symbolic link, or that names the script file itself (also through a hard link), makes kit
-  exit 2 before it runs anything. kit prints all the lines
-  when there are at most `--lines`, else the first half and the last half around a line naming
-  the file, each line cut to 200 characters, then a summary line:
+  `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. kit replaces no file:
+  an `--out` that exists, also as a directory, a symbolic link or the script itself, exits 2
+  with `--out F: exists; kit writes only a new file` before kit does anything else, and so does
+  one that ends in `/` or has a file where a directory of its path would be. When ssh fails to
+  start, kit removes the file it created, so the same `--out` works again. kit prints all
+  the lines when there are at most `--lines`, else the first half and the last half around a
+  line naming the file, each line cut to 200 characters, then a summary line:
 
 ```
 $ kit ssh run web check-nginx.sh --lines 4
@@ -3006,8 +3026,15 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   before running a `--write` script again. A timeout exits 1 with `ssh stopped after Ns`; a
   signal exits 128 + the signal. Once ssh has ended, kit puts the signals' handlers back, so a
   signal during the reading of a long log stops kit at once. On Linux ssh also dies with kit,
-  so a kit killed with SIGKILL leaves no ssh behind; on the Mac such an ssh keeps running until
-  the script ends or the connection drops.
+  so a kit killed with SIGKILL leaves no ssh behind. On the Mac such an ssh keeps running.
+  For `ssh read` and `ssh run` without `--write` it has a pidfile `ssh-<kit pid>-<ssh pid>`
+  in kit's state directory, and the next `kit ssh run` or `kit ssh read` that finds one whose
+  kit is gone sends that ssh process alone SIGTERM, then SIGKILL after 5 s, and prints
+  `kit: stopped ssh-…, pid N`; a ControlMaster or `ProxyCommand` in its group goes on. When
+  that ssh has already ended (always on Linux), or kit could not record its start time, kit
+  only removes the pidfile. The script on the host gets no signal from this either and runs
+  until it ends or writes to the closed connection. A `--write` ssh gets no pidfile, so the
+  next kit call does not stop a `--write` ssh that a killed kit left.
 - The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
   255 means no connection or login, or a script that exited 255. `--json` prints `host`,
   `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`

@@ -17,11 +17,14 @@ use serde::Serialize;
 
 use crate::Ctx;
 use crate::capture::{ended, open_out, read_capped, settle, signalled};
-use crate::output::{missing, print_json, size, usage};
+use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::Stop;
 use crate::project::{stamp, words};
 use crate::shell::quote;
 use crate::{process, tools};
+
+/// The start of the names of the pidfiles of reads' ssh, `ssh-<kit pid>-<ssh pid>`.
+const PREFIX: &str = "ssh-";
 
 #[derive(clap::Subcommand)]
 #[allow(clippy::large_enum_variant, reason = "parsed once per run")]
@@ -608,19 +611,25 @@ fn exited(error: &anyhow::Error) -> Option<i32> {
 /// and last lines and a summary, and fails unless the job exited 0.
 fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let what = if job.script.is_some() { "script" } else { "command" };
-    let start = Instant::now();
-    let deadline = start
-        .checked_add(Duration::from_secs(job.timeout))
-        .ok_or_else(|| usage(format!("--timeout {}: too long", job.timeout)))?;
+    let timeout = Duration::from_secs(job.timeout);
+    deadline(timeout)?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
     // Without --out, a new log named by the host and the local time.
     let suffix = if job.write { "-write" } else { "" };
     let stem = format!("{}-{}{suffix}", words(&job.host), stamp(false));
-    let guard = job.script.as_deref().map(|script| (script, "script"));
-    let (path, file) = open_out(ctx.project.as_ref(), out, "ssh", &stem, guard)?;
-    let errors = file.try_clone()?;
     // ssh runs in a group of its own, so kit catches the signals and stops ssh's group itself.
+    // Caught from before open_out, so a signal until ssh starts leaves no empty --out.
     let signals = process::Signals::catch();
+    let (path, file, unstarted) = open_out(ctx.project.as_ref(), out, "ssh", &stem)?;
+    // The ssh of a read whose kit was killed: on Linux it died with kit and only its pidfile is
+    // left; on the Mac it still runs.
+    process::stop_orphan_leaders(PREFIX)?;
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
+    let start = Instant::now();
+    let deadline = deadline(timeout)?;
+    let errors = file.try_clone()?;
     // BatchMode fails at once where ssh would ask for a password or a new host key. The
     // process group lets kit stop ssh together with a ProxyCommand it started.
     let mut command = Process::new(ssh);
@@ -632,6 +641,25 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     // On Linux ssh dies with kit, and its ProxyCommand loses its connection.
     process::own_group(&mut command);
     let mut child = command.spawn().context("starting ssh")?;
+    // ssh started: what it writes stays, also when its pidfile cannot be written.
+    unstarted.keep();
+    // A pidfile for a read, so the next kit ssh call stops an ssh this kit left: on the Mac ssh
+    // outlives a kit killed with SIGKILL. A --write ssh gets none, so no later call stops it.
+    // With ssh's pid, so a later kit that gets this kit's pid writes another pidfile.
+    let pid = child.id() as libc::pid_t;
+    let key = (!job.write).then(|| format!("{PREFIX}{}-{pid}", std::process::id()));
+    if let Some(key) = &key {
+        let all: Vec<String> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        if let Err(error) = process::register(key, pid, &all, &cwd, &path, None) {
+            // register killed the group.
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
     let mut stdin = child.stdin.take().context("ssh without stdin")?;
     // A script larger than the pipe would block until the host reads it.
     let input = job.input;
@@ -642,7 +670,9 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     // before it reaps ssh, whose pid names the group until then. An ssh that exits by itself
     // leaves its group alone: a ControlMaster it started still uses the ProxyCommand.
     let finished = process::finish(&mut child, start, deadline, Stop::Kill);
+    let forgotten = key.map_or(Ok(()), |key| process::forget(&key, pid));
     let (status, seconds) = settle(&path, signals, finished)?;
+    forgotten?;
     let _ = writer.join();
     let capped = read_capped(&path, job.lines, None)?;
     let (lines, shown) = (capped.lines, capped.shown());
