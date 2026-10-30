@@ -4,6 +4,7 @@
 //! header links to missing anchors) and accessibility by axe-core. `--live` checks a
 //! production site over HTTP, in `live.rs`.
 
+mod expect;
 mod live;
 
 use std::collections::HashSet;
@@ -158,6 +159,9 @@ pub struct SiteConfig {
     /// The widths to check.
     #[serde(default, deserialize_with = "crate::shot::non_empty")]
     widths: Option<Vec<u32>>,
+    /// `[[site.expect]]`: the status and headers paths of the live site must answer.
+    #[serde(default)]
+    expect: Vec<expect::Expect>,
 }
 
 /// The script's answer: what it finds at one width, or exit 2 for `{invalid}`, a setting it
@@ -184,6 +188,9 @@ struct Checked {
 #[derive(Serialize)]
 struct Report {
     url: String,
+    /// The method of a `[[site.expect]]` rule other than GET.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
     problems: Vec<String>,
@@ -195,7 +202,7 @@ struct Report {
 impl Report {
     fn new(url: &str) -> Report {
         let (problems, warnings, notes) = (vec![], vec![], vec![]);
-        Report { url: url.to_owned(), status: None, problems, warnings, notes }
+        Report { url: url.to_owned(), method: None, status: None, problems, warnings, notes }
     }
 }
 
@@ -278,7 +285,9 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         let indexable = config.and_then(|config| config.site.indexable).unwrap_or(true);
         let most = most(live::MAX_PAGES);
         let locale = locale.as_ref();
-        let reports = live::check(&live, &origin, &listed, most, indexable, timeout, locale)?;
+        let rules = config.map_or(&[][..], |config| &config.site.expect);
+        let reports =
+            live::check(&live, &origin, &listed, rules, most, indexable, timeout, locale)?;
         groups.push((live, reports));
     }
     print(ctx.json, &groups)?;
@@ -742,6 +751,10 @@ fn print(json: bool, groups: &[(Url, Vec<Report>)]) -> Result<()> {
         // Paths are shorter than URLs; a page on another host keeps its URL.
         let page = report.url.strip_prefix(base.origin().ascii_serialization().as_str());
         let page = page.filter(|path| path.starts_with('/')).unwrap_or(&report.url);
+        let page = match &report.method {
+            Some(method) => format!("{method} {page}"),
+            None => page.to_owned(),
+        };
         for problem in report.problems.iter().take(SHOWN) {
             println!("{page} {}", short(problem));
         }
