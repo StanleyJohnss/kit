@@ -22,6 +22,10 @@ pub struct Run {
     /// UTC, `YYYYMMDDTHHMMSSZ`.
     pub time: String,
     pub machine: String,
+    /// The project's folder below the worktree root (`Project::dir`): empty at the top, `sub`
+    /// in a sub-project, whose stages are its own even where their names repeat.
+    #[serde(default)]
+    pub project: String,
     pub head: String,
     /// `clean`, or `dirty` and a fingerprint of the changed and untracked files.
     pub tree: String,
@@ -172,40 +176,57 @@ pub fn load(root: &Path) -> Result<Vec<Run>> {
 /// What the runs on `sha` with a clean tree say: the newest ok, failed or error result of each
 /// stage (an error in kit leaves the stage unproven, so it undoes an earlier ok), in the order
 /// the stages first ran, and each stage they require without one, with the status it last had
-/// there (`not run` when they never list it). `required` is false when they require no stage,
-/// as records from before `required` do.
+/// there (`not run` when they never list it). A stage is its project's: the same name in two
+/// sub-projects is two stages, and the stages required are those of every project that ran.
+/// `required` is false when they require no stage, as records from before `required` do.
 struct Newest<'a> {
     results: Vec<(&'a StageRun, &'a Run)>,
-    missing: Vec<(&'a str, &'a str)>,
+    /// The project, the stage and its last status.
+    missing: Vec<(&'a str, &'a str, &'a str)>,
     required: bool,
 }
 
 fn newest<'a>(runs: &'a [Run], sha: &str) -> Newest<'a> {
     let mut results: Vec<(&StageRun, &Run)> = Vec::new();
-    let mut last: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut required: Vec<&str> = Vec::new();
+    let mut last: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    let mut required: Vec<(&str, &str)> = Vec::new();
     for run in runs.iter().filter(|run| run.head == sha && run.tree == CLEAN) {
+        let project = run.project.as_str();
         for name in &run.required {
-            if !required.contains(&name.as_str()) {
-                required.push(name);
+            if !required.contains(&(project, name.as_str())) {
+                required.push((project, name));
             }
         }
         for stage in &run.stages {
-            last.insert(&stage.name, &stage.status);
+            last.insert((project, &stage.name), &stage.status);
             if !["ok", "failed", "error"].contains(&&*stage.status) {
                 continue;
             }
-            match results.iter_mut().find(|(seen, _)| seen.name == stage.name) {
+            let same = |(seen, by): &&mut (&StageRun, &Run)| {
+                seen.name == stage.name && by.project == project
+            };
+            match results.iter_mut().find(same) {
                 Some(entry) => *entry = (stage, run),
                 None => results.push((stage, run)),
             }
         }
     }
     let any = !required.is_empty();
-    required.retain(|name| !results.iter().any(|(stage, _)| stage.name == *name));
-    let missing =
-        required.into_iter().map(|name| (name, last.get(name).copied().unwrap_or("not run")));
+    required.retain(|&(project, name)| {
+        !results.iter().any(|(stage, run)| stage.name == name && run.project == project)
+    });
+    let missing = required
+        .into_iter()
+        .map(|key| (key.0, key.1, last.get(&key).copied().unwrap_or("not run")));
     Newest { results, missing: missing.collect(), required: any }
+}
+
+/// A stage as the Checks section names it: `sub/x: name` in a sub-project.
+fn stage_name(project: &str, name: &str) -> String {
+    match project {
+        "" => name.to_owned(),
+        project => format!("{project}: {name}"),
+    }
 }
 
 /// Whether, in the runs on `sha` with a clean tree, every stage `kit test --all` runs has
@@ -239,11 +260,12 @@ pub fn section(runs: &[Run], sha: &str) -> String {
                 "error" => "error",
                 _ => "FAILED",
             };
-            let (name, seconds, when) = (&stage.name, stage.seconds, time(&run.time));
+            let (name, seconds) = (stage_name(&run.project, &stage.name), stage.seconds);
+            let when = time(&run.time);
             text.push_str(&format!("- {name} {status} {seconds:.1}s, {when} on {}\n", run.machine));
         }
-        for (name, status) in missing {
-            text.push_str(&format!("- {name} {status}\n"));
+        for (project, name, status) in missing {
+            text.push_str(&format!("- {} {status}\n", stage_name(project, name)));
         }
     }
     match dirty {
@@ -307,6 +329,7 @@ mod tests {
         Run {
             time: "20261029T201349Z".into(),
             machine: "box".into(),
+            project: String::new(),
             head: head.into(),
             tree: tree.into(),
             selection: Selection { pick: "all".into(), profile: None, base: None },
@@ -335,6 +358,18 @@ mod tests {
         assert!(passed(&[run(A, CLEAN, &[("test", "failed")]), run(A, CLEAN, &ok)], A));
         // A later error in kit leaves the stage unproven.
         assert!(!passed(&[run(A, CLEAN, &ok), run(A, CLEAN, &[("test", "error")])], A));
+    }
+
+    #[test]
+    fn a_stage_of_one_sub_project_does_not_stand_for_the_same_name_in_another() {
+        let lint = |project: &str, status| Run {
+            project: project.into(),
+            ..run(A, CLEAN, &[("lint", status)])
+        };
+        assert!(!passed(&[lint("web", "failed"), lint("api", "ok")], A));
+        assert!(passed(&[lint("web", "ok"), lint("api", "ok")], A));
+        let text = section(&[lint("web", "failed"), lint("api", "ok")], A);
+        assert!(text.contains("- web: lint FAILED") && text.contains("- api: lint ok"));
     }
 
     #[test]
