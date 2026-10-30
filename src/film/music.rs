@@ -164,11 +164,12 @@ fn jumps(low: Option<f64>, mix: Option<f64>) -> String {
 }
 
 /// The file as mono samples at `SR`. A file ffmpeg exits with an error on, or one under 8 s, is
-/// a bad argument; ffmpeg failing to start or stopped by a signal is not.
+/// a bad argument; ffmpeg failing to start or stopped by a signal is not. The info level logs
+/// "received signal" last when a signal stopped ffmpeg.
 fn decode(ffmpeg: &Path, path: &Path) -> Result<Vec<f32>> {
     let mut command = Process::new(ffmpeg);
     command
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
+        .args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-i"])
         .arg(tools::ffmpeg_url(path));
     command.args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "-"]);
     let bytes = match run(&mut command, None) {

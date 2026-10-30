@@ -195,14 +195,21 @@ pub fn look(ctx: &Ctx, args: LookArgs) -> Result<()> {
         command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &media.seek(*t)]);
         input(&mut command, &args.video, timeout)?;
         command.args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"]);
-        let png = run(&mut command, None)?.stdout;
-        // A URL's length may be the container's, which runs past the picture when the sound
-        // is longer; a file's comes from its last packet.
-        if png.is_empty() && timeout.is_some() {
-            return Err(usage(format!("{stamp}s is past the end of the video's picture")));
-        }
+        let output = run(&mut command, None)?;
+        let png = output.stdout;
         if png.is_empty() {
-            bail!("ffmpeg gave no frame at {stamp}s");
+            // A URL's length may be the container's, which runs past the picture when the
+            // sound is longer, and ffmpeg then logs nothing; a file's comes from its last
+            // packet. A logged error, such as a timeout, is ffmpeg's failure.
+            let log = String::from_utf8_lossy(&output.stderr);
+            let error = log.lines().rev().find(|line| !line.trim().is_empty());
+            return Err(match error {
+                None if timeout.is_some() => {
+                    usage(format!("{stamp}s is past the end of the video's picture"))
+                }
+                None => anyhow!("ffmpeg gave no frame at {stamp}s"),
+                Some(error) => anyhow!("ffmpeg gave no frame at {stamp}s: {}", error.trim()),
+            });
         }
         let mut frame = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
             .context("reading a frame")?;
@@ -433,29 +440,39 @@ impl std::error::Error for Failed {}
 
 impl Failed {
     /// Whether the program exited with an error of its own, as on a file it cannot read, rather
-    /// than being stopped by a signal. ffmpeg catches SIGTERM and SIGINT and exits with 255
-    /// without logging an error, while 255 with an error logged is AVERROR(EPERM)'s low byte.
+    /// than being stopped by a signal. A signal kit itself caught never gets here: `run` exits
+    /// first. ffmpeg catches SIGTERM and SIGINT and exits with 255, logging "Exiting normally,
+    /// received signal" at the info level, or "Immediate exit requested" from an interrupted
+    /// read; any other 255 is an error of ffmpeg's, such as AVERROR(EPERM)'s low byte.
     pub fn bad_input(&self) -> bool {
-        let caught = self.status.code() == Some(255) && self.log.trim().is_empty();
+        let last = self.log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
+        let signs = ["Exiting normally, received signal", "Immediate exit requested"];
+        let caught =
+            self.status.code() == Some(255) && signs.iter().any(|sign| last.contains(sign));
         self.status.signal().is_none() && !caught
     }
 }
 
-/// `path` as an http(s) URL, the scheme's case aside, when it is one.
-fn remote(path: &Path) -> Option<::url::Url> {
-    let text = path.to_str().filter(|text| crate::wait::http_url(text))?;
-    ::url::Url::parse(text).ok()
+/// `path` as an http(s) URL with its scheme lowercased, as ffmpeg needs, when it starts with
+/// `http://` or `https://` in any case and parses; `http:clip.mp4` stays a file.
+fn remote(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let (scheme, rest) = text.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let address = format!("{scheme}://{rest}");
+    (matches!(scheme.as_str(), "http" | "https") && crate::wait::http_url(&address))
+        .then_some(address)
 }
 
 /// Adds the input to an ffmpeg or ffprobe command: a file as `file:PATH`, or, with a
-/// `-rw_timeout` in microseconds, a URL, its scheme lowercased as ffmpeg needs, so a `-ss`
-/// before it fetches only the byte ranges it needs.
+/// `-rw_timeout` in microseconds, a URL, so a `-ss` before it fetches only the byte ranges it
+/// needs.
 fn input(command: &mut Process, path: &Path, timeout: Option<u64>) -> Result<()> {
     let (Some(timeout), Some(address)) = (timeout, remote(path)) else {
         command.arg("-i").arg(url(path));
         return Ok(());
     };
-    command.args(["-rw_timeout", &timeout.to_string(), "-i", address.as_str()]);
+    command.args(["-rw_timeout", &timeout.to_string(), "-i", &address]);
     // ffmpeg reads its proxy from `http_proxy` alone, for https too, and only an http:// one,
     // and skips the hosts of `no_proxy` alone. The variables kit fills keep a login out of `ps`.
     let set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
@@ -500,13 +517,15 @@ fn probe_error(path: &Path, error: anyhow::Error) -> anyhow::Error {
 /// 404 or 410 that the server sent, logged by its `http` or `https` context. The proxy's answer
 /// to CONNECT, such as a 407 or a 403, comes from the `httpproxy` context. A plain-http proxy
 /// answers in the `http` context too, so other codes, its 403 and 407 among them, are no
-/// fault of the URL.
+/// fault of the URL. Only the last line, ffprobe's error, decides, with a warning line
+/// naming the code.
 fn url_fault(log: &str) -> bool {
-    log.lines().any(|line| {
+    let last = log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
+    let gone = log.lines().any(|line| {
         let server = line.starts_with("[http @") || line.starts_with("[https @");
-        let gone = ["HTTP error 404", "HTTP error 410"].iter().any(|code| line.contains(code));
-        line.contains("Invalid data found") || (server && gone)
-    })
+        server && ["HTTP error 404", "HTTP error 410"].iter().any(|code| line.contains(code))
+    });
+    last.contains("Invalid data found") || (gone && last.contains("Server returned 4"))
 }
 
 /// Removes `temp` and exits with 128 plus the signal kit caught.
@@ -750,9 +769,9 @@ fn sources(video: &Path, sources: &[PathBuf]) -> Result<Sources> {
 /// `video`, as is an empty one.
 fn stem(path: &Path) -> String {
     let name = match remote(path) {
-        Some(url) => {
+        Some(address) => ::url::Url::parse(&address).ok().and_then(|url| {
             url.path_segments().and_then(|mut segments| segments.next_back().map(PathBuf::from))
-        }
+        }),
         None => Some(path.to_path_buf()),
     };
     let stem = name.as_deref().and_then(Path::file_stem).map(|stem| stem.to_string_lossy());
@@ -769,7 +788,7 @@ mod tests {
 
     use super::Failed;
 
-    /// ffmpeg exits with 255 and logs no error after SIGTERM, which is no bad file (#93).
+    /// ffmpeg exits with 255 and logs the signal after SIGTERM, which is no bad file (#93).
     #[test]
     fn bad_input_leaves_out_signals() {
         let failed = |status, log: &str| Failed {
@@ -780,7 +799,8 @@ mod tests {
         assert!(failed(1 << 8, "Invalid data").bad_input());
         assert!(failed(183 << 8, "Invalid data").bad_input());
         assert!(failed(255 << 8, "Operation not permitted").bad_input());
-        assert!(!failed(255 << 8, "").bad_input());
+        assert!(failed(255 << 8, "").bad_input());
+        assert!(!failed(255 << 8, "Exiting normally, received signal 15.\n").bad_input());
         assert!(!failed(libc::SIGTERM, "").bad_input());
     }
 }
