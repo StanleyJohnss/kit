@@ -675,7 +675,7 @@ pub struct Prelude {
 
 enum Entry {
     /// A page, opened and waited for as one without its wait-for, wait-js and pause.
-    Visit(Load),
+    Visit(Box<Load>),
     /// A `fetch` from the page opened before it: the URL, the method and the init object.
     Request(String, String, serde_json::Value),
 }
@@ -699,14 +699,14 @@ impl Prelude {
                 return Err(usage(format!("[page] setup: {label}: not a path or URL")));
             };
             let entry = match entry {
-                Before::Visit(_) => Entry::Visit(Load {
+                Before::Visit(_) => Entry::Visit(Box::new(Load {
                     url: url.into(),
                     wait_for: None,
                     wait_js: None,
                     settle: Duration::ZERO,
                     timeout,
                     setup: pages.clone(),
-                }),
+                })),
                 Before::Request(Request { method, body, headers, .. }) => {
                     let init = serde_json::json!({
                         "method": method,

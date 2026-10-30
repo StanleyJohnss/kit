@@ -119,7 +119,7 @@ impl Browser {
             bootstrap.push("delete window.orientation".into());
         }
         bootstrap.extend(PRELUDE.map(str::to_owned));
-        bootstrap.extend(page::scripts(setup, Engine::Webkit));
+        bootstrap.extend(page::scripts(setup, Engine::Webkit, view));
         let state = Arc::new(State {
             context,
             proxy: OnceLock::new(),
