@@ -20,7 +20,7 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    InitiatorType, ResourceType, SetCacheDisabledParams, SetCookiesParams,
+    Headers, InitiatorType, ResourceType, SetCacheDisabledParams, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
@@ -36,7 +36,7 @@ use futures::stream::select_all;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::net::{Event, Listening, Net};
-use super::route::{Paused, Reply};
+use super::route::{Paused, Preflight, Reply};
 use super::{Area, Clip, Cookie, Engine, Grab, Setup, Shown, Stop};
 use crate::browser::{self, View};
 use crate::output::usage;
@@ -369,8 +369,12 @@ impl Tab {
     }
 
     /// Pauses every request of the page, after turning its cache off as Playwright does while
-    /// routes are on, so cached requests reach the routes too, and reports each to `paused`.
-    pub async fn intercept(&self, paused: UnboundedSender<Paused>) -> Result<Answers, Stop> {
+    /// routes are on, so cached requests reach the routes too, and reports each to `paused`
+    /// until the returned task stops.
+    pub async fn intercept(
+        &self,
+        paused: UnboundedSender<Paused>,
+    ) -> Result<(Answers, Listening), Stop> {
         let page = &self.page;
         let mut events = page.event_listener::<EventRequestPaused>().await?;
         page.execute(SetCacheDisabledParams::new(true)).await?;
@@ -383,21 +387,33 @@ impl Tab {
                 let url = format!("{}{fragment}", event.request.url);
                 let request = event.network_id.as_ref().map(|id| id.inner().clone());
                 let id = event.request_id.inner().clone();
-                if paused.send(Paused { id, request, url }).is_err() {
+                let preflight = preflight(&event.request.method, &event.request.headers);
+                if paused.send(Paused { id, request, url, preflight }).is_err() {
                     break;
                 }
             }
         });
-        Ok(Answers { page: page.clone(), _pausing: Arc::new(Listening(task)) })
+        Ok((Answers { page: page.clone() }, Listening(task)))
     }
+}
+
+/// The CORS preflight a paused request is: an OPTIONS with `Access-Control-Request-Method`,
+/// the one the network stack sends; requestPaused carries no initiator.
+fn preflight(method: &str, headers: &Headers) -> Option<Preflight> {
+    let header = |name: &str| {
+        let headers = headers.inner().as_object()?;
+        let (_, value) = headers.iter().find(|(header, _)| header.eq_ignore_ascii_case(name))?;
+        value.as_str().map(str::to_owned)
+    };
+    let method = header("Access-Control-Request-Method").filter(|_| method == "OPTIONS")?;
+    let (origin, headers) = (header("Origin"), header("Access-Control-Request-Headers"));
+    Some(Preflight { origin, method, headers })
 }
 
 /// Answers to the requests `Tab::intercept` paused, through the Fetch domain.
 #[derive(Clone)]
 pub struct Answers {
     page: Page,
-    /// The task that reports the paused requests, stopped with the last answer.
-    _pausing: Arc<Listening>,
 }
 
 impl Answers {

@@ -729,10 +729,13 @@ impl Page {
             return Ok(());
         }
         let (sender, paused) = tokio::sync::mpsc::unbounded_channel();
-        let answers = match &self.driver {
-            Driver::Chromium(tab) => route::Answers::Chromium(tab.intercept(sender).await?),
+        let (answers, pausing) = match &self.driver {
+            Driver::Chromium(tab) => {
+                let (answers, pausing) = tab.intercept(sender).await?;
+                (route::Answers::Chromium(answers), pausing)
+            }
         };
-        self.routes.serve(paused, answers);
+        self.routes.serve(paused, answers, pausing);
         Ok(())
     }
 }

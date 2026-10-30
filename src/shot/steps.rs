@@ -16,6 +16,7 @@ use chromiumoxide::cdp::browser_protocol::page::{
 };
 use chromiumoxide::keys::{KeyDefinition, get_key_definition};
 use chromiumoxide::layout::Point;
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -646,21 +647,21 @@ impl Answer {
         if !(200..=599).contains(&status) {
             return Err(format!("status {status}: not an HTTP status from 200 to 599"));
         }
-        let broken = |value: &str| value.contains(['\r', '\n', '\0']);
+        // The rules origin.rs checks headers by: a token as the name, visible ASCII, spaces and
+        // tabs in the value.
+        let invalid = |value: &str| HeaderValue::from_str(value).is_err();
         let mut headers = Vec::new();
         for (name, value) in self.headers.unwrap_or_default() {
-            let token =
-                |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte);
-            if name.is_empty() || !name.bytes().all(token) {
+            if HeaderName::from_bytes(name.as_bytes()).is_err() {
                 return Err(format!("headers: {name:?}: not a header name"));
             }
-            if broken(&value) {
-                return Err(format!("headers: {name}: a value takes no line breaks"));
+            if invalid(&value) {
+                return Err(format!("headers: {name}: {value:?}: not a header value"));
             }
             headers.push((name, value));
         }
-        if self.content_type.as_deref().is_some_and(broken) {
-            return Err("content-type takes no line breaks".into());
+        if let Some(value) = self.content_type.as_deref().filter(|value| invalid(value)) {
+            return Err(format!("content-type {value:?}: not a header value"));
         }
         let (body, content_type) = match self.body_file {
             Some(file) => {
@@ -849,8 +850,10 @@ pub async fn run(
         };
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
+    // A route step that a failed step before it kept from running says nothing.
     for (number, shown, route) in &steps.routes {
-        if !route.used() {
+        let tally = route.tally();
+        if tally.ran && tally.hits == 0 {
             out.borrow_mut().push(Entry::Line(Line {
                 result: "warning",
                 view: None,
@@ -911,6 +914,7 @@ async fn run_view(
     // `[page] setup` runs in each tab before the first stage's page.
     let first = run.steps.stages.first().map_or("", |stage| stage.url.as_str());
     let prelude = page::Prelude::new(first, timeout, setup)?;
+    let tallies: Vec<_> = run.steps.routes.iter().map(|(.., route)| route.tally()).collect();
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
         if !checked.get() {
@@ -926,6 +930,10 @@ async fn run_view(
         notes.borrow_mut().clear();
         // The fresh tab has none of the mid-run clock steps' scripts, and none of the routes.
         run.clock.take();
+        // What the routes did in the attempt kit dropped does not count.
+        for ((.., route), tally) in run.steps.routes.iter().zip(&tallies) {
+            route.rewind(*tally);
+        }
         for route in &run.steps.leading {
             tab.route(route.clone()).await?;
         }

@@ -704,7 +704,8 @@ The actions:
     `content-type = "..."` and `headers = { NAME = "VALUE" }`. The Content-Type is
     `content-type`, else the type of `body-file`'s extension (`application/json` for
     `.json`), else a `Content-Type` in `headers`; a body gets a `Content-Length` unless
-    `headers` holds one. CORS headers are the route's own to give;
+    `headers` holds one. A cross-origin response needs the route's own CORS headers, such as
+    `Access-Control-Allow-Origin`;
   - `abort = true`: a network error, `net::ERR_FAILED`;
   - `delay = MS` alone: the request goes to the network after the pause. With a response or
     `abort`, the pause comes before it.
@@ -712,10 +713,14 @@ The actions:
   A delayed request does not keep the network busy while it waits, so the page is ready, and
   a `shot` takes its loading state, without waiting for it; a request the load event waits
   for, such as an image in the HTML, still holds up the load. Once a tab has a route, kit
-  turns its cache off, as Playwright does, so cached requests reach the routes too. data: and
-  blob: URLs and requests a service worker answers never reach a route. After every view, kit
-  prints `warning: step 3 (route "**/api/feed"): answered no request` once for each `route`
-  step that answered no request in any view, with `view` null in `--json`. A loading state:
+  turns its cache off, as Playwright does, so cached requests reach the routes too, and it
+  answers every CORS preflight of the tab itself, as Playwright does, with a 204 that allows
+  the origin, method and headers it asks for; the request after it then meets the routes.
+  data: and blob: URLs and requests a service worker answers never reach a route. After every
+  view, kit prints `warning: step 3 (route "**/api/feed"): answered no request` once for each
+  `route` step that ran but answered or delayed no request, with `view` null in `--json`; a
+  route step that a failed step before it kept from running gets no warning, and the requests
+  of an attempt that kit started over in a fresh tab do not count. A loading state:
 
   ```toml
   [[steps]]
@@ -737,7 +742,7 @@ not know its line; so do a key or combo `press` does not know, a blank `click-te
 `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one file, a
 `route` GLOB that `expect-url` would refuse, a `route` with no answer, `abort` with a response
 key, `body` with `body-file`, a `body-file` kit cannot read, a status outside 200 to 599, a
-header name that is not a token, a line break in a header value, a response key without
+header name or value (`content-type` too) that HTTP does not allow, a response key without
 `route`, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
 URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
 step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
