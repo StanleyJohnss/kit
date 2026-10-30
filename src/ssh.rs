@@ -4,6 +4,9 @@
 //! `kit ssh read`: reads a unit's journal, a container's log or a file on a host the same way,
 //! or lists a directory, the disks and the memory, units' states, the processes or the docker
 //! containers, with a remote command kit builds and quotes itself.
+//! `kit ssh put`: copies local files to a host, each replaced in one rename.
+
+mod put;
 
 use std::fs;
 use std::io::Write;
@@ -35,6 +38,8 @@ pub enum Command {
     /// or list a directory, the disks and the memory, units' states, the processes or the
     /// docker containers there.
     Read(ReadArgs),
+    /// Copy local files to a host, each replaced whole in one rename; a write.
+    Put(put::PutArgs),
 }
 
 #[derive(clap::Args)]
@@ -56,6 +61,9 @@ pub struct RunArgs {
     /// The script changes the host. Without it the run declares it only reads.
     #[arg(long)]
     write: bool,
+    /// Run the script as root through `sudo -n`, which fails rather than ask for a password.
+    #[arg(long)]
+    sudo: bool,
 }
 
 #[derive(clap::Args)]
@@ -221,6 +229,7 @@ struct Outcome {
     command: Option<String>,
     interpreter: String,
     write: bool,
+    sudo: bool,
     /// The exit code of ssh: the script's, or 255 when ssh could not connect or log in.
     exit: Option<i32>,
     timed_out: bool,
@@ -236,6 +245,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Run(args) => run_script(ctx, args),
         Command::Read(args) => read(ctx, args),
+        Command::Put(args) => put::run(ctx, args),
     }
 }
 
@@ -262,17 +272,35 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         script
     };
     let out = args.out.clone();
+    let host = args.alias.clone();
     let job = Job {
         host: args.alias,
         script: Some(args.script),
         command: None,
-        interpreter,
+        interpreter: if args.sudo { format!("{SUDO}{interpreter}") } else { interpreter },
         input: script,
         write: args.write,
+        sudo: args.sudo,
         timeout: args.timeout,
         lines: args.lines,
     };
-    execute(ctx, job, out.as_deref())
+    let result = execute(ctx, job, out.as_deref());
+    match result.as_ref().err().and_then(exited) {
+        Some(exited) if args.sudo && sudo_refused(exited.code, exited.last.as_deref()) => {
+            bail!("{host}: sudo needs a password (sudo -n)")
+        }
+        _ => result,
+    }
+}
+
+/// The start of a remote command that runs the rest as root, failing where sudo would ask for
+/// a password.
+const SUDO: &str = "sudo -n -- ";
+
+/// Whether `sudo -n` exited `code` because it needs a password, with `last` its output's last
+/// line. sudo's message is matched in English only.
+fn sudo_refused(code: i32, last: Option<&str>) -> bool {
+    code == 1 && last.is_some_and(|line| line.trim_end() == "sudo: a password is required")
 }
 
 fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
@@ -308,6 +336,7 @@ fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
         command: Some(command),
         interpreter: "sh -s".to_string(),
         write: false,
+        sudo: false,
         timeout: args.timeout,
         // Room for a journal's boot lines and the errors the host prints besides the N lines;
         // for --status a line and N entries for each unit.
@@ -764,6 +793,7 @@ struct Job {
     interpreter: String,
     input: Vec<u8>,
     write: bool,
+    sudo: bool,
     timeout: u64,
     lines: u64,
 }
@@ -799,8 +829,9 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     deadline(timeout)?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
     // Without --out, a new log named by the host and the local time.
-    let suffix = if job.write { "-write" } else { "" };
-    let stem = format!("{}-{}{suffix}", words(&job.host), stamp(false));
+    let write = if job.write { "-write" } else { "" };
+    let sudo = if job.sudo { "-sudo" } else { "" };
+    let stem = format!("{}-{}{write}{sudo}", words(&job.host), stamp(false));
     // ssh runs in a group of its own, so kit catches the signals and stops ssh's group itself.
     // Caught from before open_out, so a signal until ssh starts leaves no empty --out.
     let signals = process::Signals::catch();
@@ -866,6 +897,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
         command: job.command,
         interpreter: job.interpreter,
         write: job.write,
+        sudo: job.sudo,
         exit: status.and_then(|status| status.code()),
         timed_out: status.is_none(),
         seconds,
@@ -881,6 +913,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
             println!("{line}");
         }
         let mode = if outcome.write { "write" } else { "read" };
+        let mode = if outcome.sudo { format!("{mode} sudo") } else { mode.to_string() };
         let ended = ended(status, seconds, job.timeout);
         let ended = if status.is_none() { format!("ssh {ended}") } else { ended };
         println!(

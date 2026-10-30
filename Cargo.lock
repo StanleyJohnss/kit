@@ -1037,6 +1037,7 @@ dependencies = [
  "regex",
  "reqwest",
  "resvg",
+ "ring",
  "rustls",
  "rustls-platform-verifier",
  "ruzstd",
