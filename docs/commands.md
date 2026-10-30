@@ -120,7 +120,14 @@ come from the transcript study described there.
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
   Chromium at once; `kit film render --jobs N` takes one per tab. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
   least 2. A command that waits for a slot says so on stderr and gives up after its
-  `--timeout`.
+  `--timeout`, exiting with 1.
+- `kit film render`, `film web` and `film probe` take one of the machine's video slots,
+  `<state>/slots/video-N.lock`, for their x264 encode or full decoding pass, and cap ffmpeg's
+  decoder, filters (`-filter_threads`) and encoder at `-threads` of the cores divided by the
+  slots. There are `KIT_VIDEO_SLOTS` slots, by default an eighth of the cores and at least 1
+  (box: 2 slots of 8 threads). `render` takes its video slot before its browser slots, so no
+  two commands hold one kind and wait for the other. `film look`, `music` and `sound` take
+  none: they decode a frame or only audio.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
   cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
@@ -197,12 +204,19 @@ them, in place of acme-dashboard's `capture-app.sh` (98 runs) on two checkouts a
 the `[task]` sparse patterns and bootstrap commands of `kit.toml` as `kit task start` does, and
 starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
 every page with the same flags into `OUT/current/` and `OUT/<REF>/` (REF as a file name:
-`main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there, and
-compares the two folders as `kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png`
-of the pages that differ in `OUT/diff/`. It prints that comparison's lines instead of the
-captures and exits 1 when pages differ. OUT is `--out`, by default `shot/compare-<REF>/` in the
-output directory. kit then stops the servers it started and removes the worktree (`git worktree
-remove --force --force`, which also takes the lock an interrupted add leaves; when git cannot
+`main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there and in
+`OUT/diff/`. The two sides are shot at once in the one browser, a context per page, when two of
+the machine's browser slots are free right away; otherwise kit waits for one, as other runs do,
+and shoots the sides one after the other. It compares the two folders as
+`kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png` of the pages that differ in
+`OUT/diff/`. It prints that comparison's lines instead of the captures, after
+the lines of the captures that carry warnings, such as an HTTP 404 (with `--json` those go to
+stderr as `kit: warning:` lines), and exits 1 when pages differ. When a capture fails, the
+other side stops after the capture it is taking; kit lists the files both sides wrote, current
+first, and exits with the error, and with the other side's error too when both failed,
+comparing nothing. OUT is `--out`, by default `shot/compare-<REF>/` in the output directory.
+kit then stops the servers it started and removes the worktree (`git worktree remove --force
+--force`, which also takes the lock an interrupted add leaves; when git cannot
 remove the folder, kit removes it and has git drop the entry; it also drops the entries of its
 earlier temporary worktrees whose folders are gone and whose kit no longer runs, and other
 worktrees' entries stay), also after an error, Ctrl-C, SIGTERM or SIGHUP. The bootstrap
@@ -215,10 +229,17 @@ SIGINT. A kit that dies otherwise, as by SIGKILL, closes a pipe the group's lead
 the leader then kills the group with SIGKILL. A signal between two commands starts no further
 one. The server's log and start lock in kit's state directory go with the worktree. When the
 server fails to start there, kit stops what it left running first; when that stop fails, they
-stay with it and kit says so. This worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
-directory. `--compare` without `--pages` and `--serve`, with `--sheet`, `--look` or `--slice`,
-whose images would be compared as pages, outside git or with a REF that is not a commit exits
-with 2.
+stay with it and kit says so. This worktree's files and checkout stay as they were. A run
+killed with SIGKILL leaves its worktree, `worktrees/HASH-PID` in kit's state directory, and the
+server there. Each run holds a lock on `worktrees/HASH-PID.lock` while its worktree lives, and
+the next `--compare` run, before it adds its own, sweeps each folder whose pid does not run and
+whose lock it takes at once (so a run in another PID namespace keeps its own): it stops the
+servers that run there, removes their logs and locks, and removes the worktree from the
+repository its `.git` file names, or the folder when git cannot; a folder without a `.git` file
+goes, with this repository's entry for it. `--compare` without `--pages` and `--serve`, with
+`--sheet`, `--look` or `--slice`, whose images would be compared as pages, outside git, with a
+REF that is not a commit or with kit's state directory inside the worktree exits with 2, as
+other usage errors do, before kit makes the output folders or starts a server.
 
 ```
 $ kit shot --pages --serve --compare main~4
@@ -1098,6 +1119,12 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   signal while the soundtrack goes in stops the render when that stream copy ends. A kit killed
   with SIGKILL leaves the hidden file behind, since ffmpeg then sees the end of its input and
   finishes it;
+- the render takes a video slot after the tab that measures a size or length the page gives,
+  and before its browser slots, and holds it until the soundtrack is in, since ffmpeg encodes
+  on after the last frame; the frames' decoder, the filters and libx264 get the slot's threads.
+  It waits for the video slot up to `--timeout` or 600 s, whichever is longer, since the render
+  ahead may encode for minutes; `--timeout` (60 s by default) bounds the wait for the browser
+  slots and the scene's load. A slot that stays busy exits with 1;
 - the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
   so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
   more ffmpeg run copies the video and the soundtrack into the MP4:
@@ -1216,7 +1243,8 @@ $ kit film look /tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
 /tmp/kit/film/mac-demo/look-2.00.png 960x540 97 KB
 ```
 
-**`kit film probe MP4 [--sources PATH,…]`** prints what a check of a finished film needs:
+**`kit film probe MP4 [--sources PATH,…] [--timeout S]`** prints what a check of a finished
+film needs:
 
 ```
 $ kit film probe /tmp/kit/film/results.mp4
@@ -1233,7 +1261,9 @@ frozen: none
   loudness range and the true peak of the audio; `blackdetect=d=0.1:pix_th=0.1` the spans of
   black frames; `freezedetect=d=1` the spans where the picture stands still for a second or
   more. `tpad=stop=1:color=white` before them adds a white frame after the last, so a black or
-  frozen span that runs to the end ends at the end of the last frame;
+  frozen span that runs to the end ends at the end of the last frame. The pass runs in a video
+  slot with the decoder and the filters at the slot's threads, waiting for the slot up to
+  `--timeout` seconds (600 by default) and exiting with 1 when it stays busy;
 - a warning line when the video is full range (`yuvj420p` or `color_range=pc`), as
   `kit film render` wrote with ffmpeg 7 and later before #41: players that ignore the flag show
   crushed blacks and clipped whites, and `kit film web` re-encodes it in the limited range;
@@ -1247,8 +1277,9 @@ Black and frozen spans, the loudness and the range warning are facts for the age
 since a fade from black or a held title card is often intended, so they do not change the exit
 code.
 
-**`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]`** encodes
-the video for a site, the step `site-files.sh` repeats in Sundial and polyshop:
+**`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]
+[--timeout S]`** encodes the video for a site, the step `site-files.sh` repeats in Sundial and
+polyshop:
 
 ```
 $ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
@@ -1267,6 +1298,9 @@ $ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
   through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
 - a video whose aspect ratio is not the profile's, a poster time at or past the end and an
   `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
+- the encode and the poster run in a video slot, the decoder, the filters and libx264 at the
+  slot's threads; kit waits for the slot up to `--timeout` seconds (600 by default) and exits
+  with 1 when it stays busy;
 - the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
   written to a new hidden file and renamed over it when ffmpeg succeeds and wrote something,
   as `kit img` writes: through the user's own symlink, keeping an existing file's permissions.
@@ -2177,7 +2211,16 @@ the agent to run the build again.
   `--out` that is a directory or a symbolic link, or that is the program's file or a file an
   argument names (`-- sh build.sh`), exits 2 before kit creates or empties it. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a
-  line naming the file, each line cut to 200 characters, then a summary line:
+  line naming the file, each line cut to 200 characters, then a summary line. When the
+  program failed (an exit other than 0, a signal or the timeout), kit prints under the line
+  that names the file the cut lines that report an error, with their line numbers in the file
+  (`  1234: error[E0425]: ...`), at most a quarter of `--lines` and at least 10, then
+  `[N more error lines in FILE]` for the rest. kit strips terminal colour codes from them
+  before it matches and prints them. The patterns cover cargo and rustc (`error:`,
+  `error[E…]:`, the `--> file:line` right after one, `panicked at`), Python (`Traceback`,
+  `…Error:`, pytest's `E   ` and `FAILED`), Jest and Playwright (indented `Error:`), go
+  (`--- FAIL:`, `file.go:line:col:`), tsc (`error TS…:`), eslint, gcc and clang
+  (`: error:`), and the `FAIL` and `ERROR` lines of test runners:
 
 ```
 $ kit run --lines 10 -- cargo clippy --all-targets -- -D warnings
@@ -2212,7 +2255,8 @@ cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-2
   interpreter that is missing, exits 3; one that cannot start for another reason, such as a
   file without execute permission, exits 1. `--json` prints `program`, `args`, `cwd`, `exit`,
   `signal` (the one that killed the program), `timed_out`, `seconds`, `output`, `lines`,
-  `bytes` and the `shown` lines.
+  `bytes`, the `shown` lines (without the error lines) and the cut middle's `errors` (`line`,
+  `text`).
 
 ## kit test — test selection
 
@@ -2350,8 +2394,12 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   between stages or while a stage waits for its slots ends the run too, and no further stage
   starts. A timeout too large for the clock exits with 2 before anything starts, as it does in
   `kit shot` and `kit probe`.
+- Under a failed stage's line kit prints the first 10 lines of its log that report an error,
+  found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. A
+  stage that timed out prints them too; a log kit cannot read prints none.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
-  `seconds`, `log` and `note`.
+  `seconds`, `log`, `note` and, for a failed stage with error lines, `errors` (`line`,
+  `text`).
 - In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
   by the repository's common git directory, so every worktree on the machine writes to one
   file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
