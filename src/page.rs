@@ -247,6 +247,7 @@ impl From<anyhow::Error> for Stop {
         let reloaded = [
             "context was destroyed",
             "Cannot find context",
+            "Cannot find default execution context",
             "frame was detached",
             "Inspected target navigated",
         ];
@@ -473,7 +474,7 @@ pub async fn open<T>(
     let document = watch.document.lock().unwrap().0.clone();
     if document.as_ref() != Some(tree.frame.loader_id.inner()) {
         return Err(Stop::Reloaded(match value {
-            Err(Stop::Failed(error)) => Some(error),
+            Err(Stop::Failed(error) | Stop::Reloaded(Some(error))) => Some(error),
             _ => None,
         }));
     }
@@ -646,7 +647,7 @@ async fn ready(
     if let Some(selector) = &load.wait_for {
         // A page that never goes idle has used the timeout up; the element still gets 5 s.
         let until = deadline.max(Instant::now() + Duration::from_secs(5));
-        wait_visible(page, selector, until).await?;
+        wait_visible(page, None, selector, until).await?;
     }
     // A font request that never ends holds fonts.ready; the work goes on with a warning.
     let fonts = evaluate(page, "document.fonts.ready.then(() => true)".into());
@@ -661,44 +662,84 @@ async fn ready(
     Ok(())
 }
 
-/// Waits until an element that matches `selector` is visible, as Playwright's `visible` state:
-/// a box that is not empty and no `visibility: hidden`.
-pub async fn wait_visible(page: &Page, selector: &str, deadline: Instant) -> Result<(), Stop> {
+/// `shown(node)`: whether an element is visible, as Playwright's `visible` state: a box that is
+/// not empty and no `visibility: hidden`.
+pub const SHOWN: &str = "  const shown = (node) => {
+    const box = node.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+  };";
+
+/// Waits until an element that matches `selector` is visible, as `SHOWN` says. With `watch` it
+/// stops once a navigation starts, so that it does not wait on a page kit has not followed yet.
+pub async fn wait_visible(
+    page: &Page,
+    watch: Option<&Watch>,
+    selector: &str,
+    deadline: Instant,
+) -> Result<(), Stop> {
+    let quoted = serde_json::to_string(selector).unwrap_or_default();
     let script = format!(
         "(() => {{
-  const element = document.querySelector({});
-  if (!element) return false;
-  const box = element.getBoundingClientRect();
-  return getComputedStyle(element).visibility !== 'hidden' && box.width > 0 && box.height > 0;
-}})()",
-        serde_json::to_string(selector).unwrap_or_default()
+{SHOWN}
+  const element = document.querySelector({quoted});
+  return !!element && shown(element);
+}})()"
     );
-    while !evaluate::<bool>(page, script.clone()).await? {
+    loop {
+        if watch.is_some_and(|watch| watch.pending().is_some()) {
+            return Err(Stop::Reloaded(None));
+        }
+        if evaluate::<bool>(page, script.clone()).await? {
+            return Ok(());
+        }
         if Instant::now() >= deadline {
             return Err(Stop::Failed(anyhow!("{selector} did not become visible")));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(())
 }
 
 /// Evaluates an expression in the page's current document and returns its value.
 pub async fn evaluate<T: DeserializeOwned>(page: &Page, expression: String) -> Result<T, Stop> {
+    evaluate_reached(page, expression).await.map_err(|(stop, _)| stop)
+}
+
+/// `evaluate`, whose error also says whether the script may have run: false when the message
+/// never left kit or Chromium had no context to run it in, true when, for one, the page
+/// navigated while it ran.
+pub async fn evaluate_reached<T: DeserializeOwned>(
+    page: &Page,
+    expression: String,
+) -> Result<T, (Stop, bool)> {
     let params = EvaluateParams::builder()
         .expression(expression)
         .await_promise(true)
         .return_by_value(true)
         .build()
-        .map_err(|error| Stop::Failed(anyhow!(error)))?;
-    let reply = page.execute(params).await?.result;
+        .map_err(|error| (Stop::Failed(anyhow!(error)), false))?;
+    let reply = match page.execute(params).await {
+        Ok(reply) => reply.result,
+        Err(error) => {
+            let unsent = match &error {
+                CdpError::ChannelSendError(_) => true,
+                CdpError::Chrome(error) => {
+                    ["Cannot find context", "Cannot find default execution context"]
+                        .iter()
+                        .any(|sign| error.message.contains(sign))
+                }
+                _ => false,
+            };
+            return Err((error.into(), !unsent));
+        }
+    };
     // The page's own exception, whatever its text; a reload shows in the document instead.
     if let Some(exception) = reply.exception_details {
         let text = exception_text(&exception.exception, &exception.text);
-        return Err(Stop::Failed(anyhow!("script failed: {text}")));
+        return Err((Stop::Failed(anyhow!("script failed: {text}")), true));
     }
     let value = reply.result.value.unwrap_or(serde_json::Value::Null);
     serde_json::from_value(value)
-        .map_err(|error| Stop::Failed(anyhow!("unexpected script result: {error}")))
+        .map_err(|error| (Stop::Failed(anyhow!("unexpected script result: {error}")), true))
 }
 
 /// Page errors and console errors, as Playwright's `pageerror` and `console` events give them.
