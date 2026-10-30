@@ -29,17 +29,35 @@ come from the transcript study described there.
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
       `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
       `kit render` has no such flag and follows the key, so a template's
-      `prefers-reduced-motion` rules apply under it.
+      `prefers-reduced-motion` rules apply under it;
+    - `clock`, the moment the page's `Date` stands at, as Playwright's `clock.setFixedTime`
+      fixes it: `2026-09-14`, `2026-09-14T12:00`, `2026-09-14T12:00:30.5` or the same with `Z`
+      or an offset such as `+03:00`. A time without an offset, and a date alone at midnight,
+      are local to the page's time zone. `Date.now()`, `new Date()` and `Intl.DateTimeFormat`
+      without a date return that moment for good, while timers, `requestAnimationFrame` and
+      `performance.now()` run on. The clock is Playwright 1.63's own script
+      (`vendor/playwright-clock/`), installed in every document before its scripts. Workers
+      and cross-site iframes keep the real clock. `kit site check` still reads the real
+      response status. `--clock ISO` of `kit shot`, `kit probe` and `kit site check` overrides
+      the key, `--clock=false` turns it off;
+    - `timezone`, the page's time zone instead of the machine's, a name of the tz database
+      such as `Europe/Moscow` or `UTC`, as Playwright's `timezoneId` sets it; `--timezone TZ`
+      overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
-    name or value, or `=` in its name:
+    name or value, or `=` in its name. So does a `clock` that is not such a date or time from
+    1970-01-02 on. A `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
+    `/var/db/timezone/zoneinfo`) exits 2 only in the commands that use it, and so does a zone
+    Chromium itself refuses, once the first page opens; `kit site check` stops there too:
 
     ```toml
     [page]
     storage = { "acme.locale" = "en", "verifio:lang" = "en" }
     cookies = { site_consent = "all" }
     reduced_motion = true
+    clock = "2026-09-14T12:00Z"
+    timezone = "Europe/Moscow"
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
@@ -174,8 +192,9 @@ earlier temporary worktrees whose folders are gone and whose kit no longer runs,
 worktrees' entries stay), also after an error, Ctrl-C, SIGTERM or SIGHUP. The bootstrap
 commands run in one process group of their own, so what they leave running in the background
 lives as long as the run: before it removes the worktree, and at once on a signal during the
-bootstrap, kit sends that group SIGTERM and what is left of it SIGKILL 5 s later. A signal
-between two commands starts no further one. The server's log and start lock in kit's state
+bootstrap, kit sends that group SIGTERM and what is left of it SIGKILL 5 s later. A kit that
+dies otherwise, as by SIGKILL, closes a pipe the group's leader reads, and the leader then
+kills the group with SIGKILL. A signal between two commands starts no further one. The server's log and start lock in kit's state
 directory go with the worktree. When the server fails to start there, kit stops what it left
 running first; when that stop fails, they stay with it and kit says so. This worktree's files and checkout stay
 as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
@@ -215,6 +234,12 @@ Flags, with what agents used in ~480 scratch scripts:
   A width or scheme listed twice exits with 2, from the flags or from `kit.toml`.
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
+- `--clock ISO` fixes the page's `Date` at a moment, such as `2026-09-14T12:00Z`, and
+  `--timezone TZ` sets its time zone, such as `Europe/Moscow`, as `clock` and `timezone` of
+  `[page]` do, in every mode (`--pages`, `--serve`, `--compare` and `--steps` included);
+  `--clock=false` and `--timezone=false` turn the keys off. Agents shot pages at a fixed date ~114 times
+  with scratch scripts (`clockshot.mjs`): acme's member Studio at `2026-09-14T12:00Z` shows
+  «14 сент.» where today's date shows «Сегодня».
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
@@ -304,7 +329,8 @@ Flags, with what agents used in ~480 scratch scripts:
 Each capture:
 
 1. opens the target in a fresh browser context with the `[page]` setup in place before the
-   page's scripts run: consent and `storage` in `localStorage`, `cookies`, reduced motion;
+   page's scripts run: the clock, consent and `storage` in `localStorage`, `cookies`, reduced
+   motion, the time zone;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `document.fonts.ready` and `--settle`, hides the text caret and the
    `--hide` elements, unsticks with `--unstick`, then for each screenshot scrolls to the match
@@ -595,8 +621,9 @@ the page. It replaces 73 scratch copies of such measurements: `measure.mjs`, `ov
 Flags:
 
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
-  and 1440 with 390 26 times). `--height` is 900, `--mobile` emulates a phone, and the device
-  pixel ratio is 2 under 600 px, as in `kit shot`. `--reduced-motion` works as in `kit shot`.
+  and 1440 with 390 26 times); a width given twice is measured once. `--height` is 900,
+  `--mobile` emulates a phone, and the device pixel ratio is 2 under 600 px, as in `kit shot`.
+  `--reduced-motion`, `--clock` and `--timezone` work as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
@@ -607,19 +634,24 @@ Flags:
   element without a full-page shot to search: the part of the element's box that its
   scrolling and clipping containers show and 24 CSS px around it, inside the page, up to
   800×600 CSS px at the probe's device pixel ratio, taken beyond the viewport where needed.
-  The overflow line gets the first culprit the page shows, a crop too wide for the limit keeps
-  the edge of the viewport or of the clipping container in view, and a box wholly outside the
-  page or hidden by its containers, as an item scrolled out of view in a list, gets none.
-  Files go to `probe/PAGE-WIDTH-N.png` in the output
-  directory, or to `--out DIR`, and each path ends its line:
+  The overflow line gets the first of its first 10 culprits that the page shows, a crop too
+  wide for the limit keeps the edge of the viewport or of the clipping container in view, and
+  a box wholly outside the page or hidden by its containers, as an item scrolled out of view
+  in a list or a box translated above the page, gets none. Crops of a rotated container, and
+  the scrollbar side of a right-to-left page, are approximate. Files go to
+  `probe/PAGE-WIDTH-N.png` in the output directory, or to `--out DIR` (one that cannot be
+  created exits 2), and each path ends its line:
   `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`. Each width this run
   measures first removes the `PAGE-WIDTH-N.png` files an earlier run left for that width, also
-  those of another URL with the same PAGE, so its crops in the directory are current; crops of
-  other widths stay. Crops end at `--timeout`, and the first crop that fails ends them for its
-  width: the lines from it on have no path, a warning says
-  `no crop for 4 of 6 findings at 390px, from a.btn on: …`, and the width's measurements stay.
-  A page that stops answering after the crops keeps them too, with the warning `the page
-  stopped answering after kit's work, so a reload could not be ruled out`.
+  those of another URL with the same PAGE and the `.png.part` files of a run killed while it
+  wrote, so its crops in the directory are current; crops of other widths stay. When one of
+  them cannot be removed, the width gets no crops and a warning says why, so old and new crops
+  never mix. Crops end at `--timeout`, and the first crop that fails ends them for its width:
+  the lines from it on have no path, a warning counts every finding shown without a crop,
+  those with no box included, as `no crop for 4 of 6 findings at 390px, from a.btn on: …`, and
+  the width's measurements stay. A page that stops answering after the crops keeps them too,
+  with the warning `the page stopped answering after kit's work, so a reload could not be
+  ruled out`.
 
 Each finding is a line that starts with its width:
 
@@ -640,13 +672,19 @@ Problems make `kit probe` exit 1:
   largest first (`p "https://…" +334` is a long URL). Fixed boxes do not count, nor does the
   content of a container that scrolls or clips sideways, except an absolutely positioned box
   whose containing block is outside it, which escapes the clip. The body's `overflow-x` belongs
-  to the viewport, so `overflow-x: hidden` on `body` alone still shows the overflow.
+  to the viewport, so `overflow-x: hidden` on `body` alone still shows the overflow. A
+  `::before` or `::after` that runs past the edge from a box inside it, with no child of the
+  box past it, is named after the box (`div.card::before +40`), from the box's scroll extent
+  in the box's own direction, and its crop shows the box. When both pseudo-elements are drawn,
+  the one without which the box no longer passes the edge is named, and `::before/::after`
+  when neither alone does; with neither drawn the box is named alone.
 - cut off: with no sideways scroll, because `overflow-x` on both `html` and `body` clips the
   page, the visible boxes past the edge that hold content: text, an image, a video, a frame, a
   form control or a labelled graphic (`[role=img]`, `svg[aria-label]`)
   (`cut off by overflow-x on html and body: table +210`). Decoration (an `<svg>` or `<canvas>`
-  without a label, an image with `alt=""`), hidden boxes and text, and `aria-hidden` ones are
-  left out.
+  without a label, an image with `alt=""`, a `::before` or `::after` whose content is an empty
+  string or that is hidden), hidden boxes and text, and `aria-hidden` ones are left out. A
+  pseudo-element counts by its own content, not by its box's text or the other one's.
 - clipped: text partly cut off by the nearest container with `overflow-x: hidden` or `clip`:
   it starts inside and runs past an edge, as a nowrap link in a flex row that does not fit.
   One line per container. A box that moves between the text and the container is cut on
@@ -672,8 +710,11 @@ Notes leave the exit code alone:
 
 The checks follow the page as drawn, open shadow roots and slots included. The text checks
 leave out text inside `[role=img]` (mockups drawn in HTML) and `[inert]`, hidden text, and
-text in a clipped box under 2 px, which is for screen readers. A width without problems prints
-`no problems`, and a warning about the page (page and console errors, a busy network) prints
+screen-reader text: text in a box that clips its content and shows none of it, being under
+2 px, cut to no area by `clip: rect(...)` (an sr-only class's `rect(0, 0, 0, 0)`, also on a
+padded `<caption>`), or by a `clip-path: inset(...)` of 50% or more. `<html>` and `<body>`
+never are, as an app shell's of no height with `overflow: hidden`. A width without problems
+prints `no problems`, and a warning about the page (page and console errors, a busy network) prints
 once, at the first width that has it. The text output shows 10 findings of a kind per width;
 `--json` prints all of them, as an array with one object per width: `width`, `overflow`,
 `culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `selected` and `warnings`. With
@@ -834,7 +875,8 @@ public/og/blog/first-post.png 1200x630 179 KB
   `window.ready` that rejects or does not settle, for a headline longer than the card holds,
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
-  light,dark` renders each scheme once, the dark one as `NAME-dark`.
+  light,dark` renders each scheme once, the dark one as `NAME-dark`. The template gets the
+  `[page]` setup of `kit.toml`, `clock` and `timezone` included, with no flags of its own.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
   XML; values are not searched for placeholders again, and a `{{K}}` left without a value
@@ -1232,8 +1274,8 @@ at the end, after a blank line.
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks`**
-reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
+**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks |
+--from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
 overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
 exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
 `--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
@@ -1241,7 +1283,26 @@ tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's option
 `--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
 left out. `--title` and `--base` combine with each other and with either of the other two.
 `--checks` puts the `## Checks` section for the head Gitea reports into the body, the new one
-when `--body-file` or `--replace` gives it, and combines with every other option.
+when `--body-file` or `--replace` gives it, and combines with every option but `--from-base`.
+
+`--from-base` merges the base into the PR's branch on the server, Gitea's
+`pulls/N/update?style=merge` (`POST pulls/N/update` ran 40 times on box), after the other
+options' changes. A PR that is not open exits 1 before any change. Also before any change,
+kit fetches the base (the one `--base` names, if given) and the PR's head branch and asks git
+whether the base's head is in the head the API reported, since Gitea recomputes the PR's merge
+base in the background; a head branch that moved since counts as behind, and Gitea's update
+decides. When the base's head is there, the update is skipped and kit prints
+`#N updated URL up to date`, otherwise it reads the PR again after the update and prints
+`#N updated URL head SHA`. `--json` adds `updated_head`, the new head SHA or `null` when up to
+date. A conflict (Gitea's 409) exits 1 with the hint to merge in the task's worktree with
+`kit task sync`, resolve and push. The new head is a merge nobody checked: test it before
+`kit pr merge --head` takes it.
+
+**`kit pr close N [--comment F]`** closes a PR without merging it, as `kit issue close` closes
+an issue: the comment first, then a state change without `content_version`; when the close
+fails after the comment, the error names the comment's URL. It prints `#N closed URL`, with the
+comment's URL after it. A PR that is merged or closed exits 1, an issue number exits 2. Agents
+sent `PATCH pulls/N` 184 times on the Mac and 310 on box, closes among them.
 
 **`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
 each: the number, head `->` base, the title, the author, the last update in the server's time
@@ -1295,8 +1356,9 @@ number exits 2.
   never fills it in from the server: 8 times the SHA was read again from the server in the
   same command, which defeated the guard, and one merge failed on an 8-character SHA. A short
   or non-hex SHA exits 2; a PR whose head on the server differs is refused with exit 1;
-- with `--update`, when the base has moved past the PR's merge base, calls
-  `/pulls/N/update?style=merge`, which merges the base into the branch. kit accepts the new
+- with `--update`, when git does not find the base's head in the PR's head, as
+  `kit pr update --from-base` checks, calls `/pulls/N/update?style=merge`, which merges the
+  base into the branch; a conflict exits 1 with the same hint. kit accepts the new
   head only when it is a merge commit whose first parent is FULLSHA and whose second parent is
   the base's head; anything else (another push, a rebase) carries changes nobody checked, and
   kit stops. The merge then goes in at that merge commit;
@@ -1435,6 +1497,40 @@ skipped origin/kit-pr: not on origin
 deleted /home/me/dev/toolkit/.claude/worktrees/kit-pr
 deleted branch kit-pr
 deleted runtime/kit-pr/
+```
+
+**`kit task land NAME --drop`** removes a task whose work was dropped (an option the owner
+turned down, a PR closed unmerged), unmerged as it is. It throws work away, so run it only after
+the owner chose to drop that work. The task's branch is PREFIX+NAME as `start` named it, by
+the `kit.toml` around the current directory, else origin's, whatever the worktree has checked
+out or its own `kit.toml` says. Before it closes or deletes anything it decides what refuses
+and what stays; a worktree whose folder is gone holds nothing to lose. It
+
+- refuses, deleting nothing, as `land` does when the current directory is inside the task's
+  worktree or the branch is origin's default branch or the main checkout's (exit 2), when the
+  task's worktree has another branch checked out (exit 2), and when that worktree has changes
+  or untracked files, which it lists (exit 1); ignored files go with the worktree, as in
+  `land`;
+- closes the open PR from the branch, if there is one, as `kit pr close` does, and prints
+  `closed #N URL`; a merged or closed PR stays as it is;
+- deletes the remote branch at the SHA `git ls-remote` showed, with `--force-with-lease`, so a
+  push in between keeps it;
+- removes the task's worktree with `git worktree remove`, without `--force`; a detached HEAD
+  goes only when it is in the local branch or the remote tip it deletes (fetched first when it
+  is not here), and the line names its SHA; any other detached HEAD keeps the worktree, and with it `runtime/NAME/`, since it
+  may hold a later task with the same name;
+- deletes the local branch with `git branch -D`;
+- keeps another worktree with the branch checked out, and then the local branch and
+  `runtime/NAME/`, and treats `runtime/NAME/` by `land`'s rules otherwise;
+- names each deleted branch's tip, so `git push origin SHA:refs/heads/BRANCH` or `git branch
+  BRANCH SHA` restores it, and exits 1 when something was kept:
+
+```
+closed #12 http://gitea.example.com:3030/owner/toolkit/pulls/12
+deleted origin/option-b at 4f1c2e0a9b8d7c6e5f4a3b2c1d0e9f8a7b6c5d4e
+deleted /home/me/dev/toolkit/.claude/worktrees/option-b
+deleted branch option-b at 4f1c2e0a9b8d7c6e5f4a3b2c1d0e9f8a7b6c5d4e
+deleted runtime/option-b/
 ```
 
 General cleanup stays with `box-hygiene`.
@@ -1637,9 +1733,9 @@ with a line break exit with 2, and so does a `--timeout` too large for the clock
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--timeout 30]` opens
-every page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
-`tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
+`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--clock ISO]
+[--timezone TZ] [--timeout 30]` opens every page of a site at each width and checks it the way
+`~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
 1440, 390 and 360; a width outside 1 to 10000 and an empty `widths` exit 2. A phone-only site,
 such as box's Mini App, takes its own width:
 
@@ -1659,8 +1755,8 @@ site over HTTP as well, or alone without TARGET. The pages are, in order:
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
-`--reduced-motion`, network idle, fonts, a fresh start when the dev server reloads the page). The
-problems, one line each, after the page's path:
+`--reduced-motion`, `--clock` and `--timezone`, network idle, fonts, a fresh start when the dev
+server reloads the page). The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"
@@ -1703,7 +1799,8 @@ kit: problems on 4 of 22 pages
   `script failed: ...` when a check's script threw.
 
 The text checks read the visible text of the document: text inside `[role=img]` mockups,
-`[inert]` and `aria-hidden` boxes and hidden text are left out. Unlike `kit probe`, they do not
+`[inert]` and `aria-hidden` boxes, hidden text, text in a box under 2 px and screen-reader
+text, as `kit probe` tells it, are left out. Unlike `kit probe`, they do not
 enter shadow roots. A user name and password in TARGET reach the browser and stay out of the
 output. Each problem prints once per page, 20 at most, and a page without problems prints
 `no problems`. Warnings (a busy network, fonts still loading, a page that stopped answering
@@ -1868,6 +1965,14 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
   the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
   positive number exits 2.
+- `lock = "project"` lets one such stage run at a time across the repository's worktrees, for
+  suites whose containers or databases have fixed names (box's `suite.sh` lock). The stage
+  takes the project's test lock, shared by every worktree of the repository (or by the root
+  alone without git), before its test slots and waits for it like the slots, both within its
+  timeout. Its processes inherit the lock, so it lasts until they have all ended, also after
+  kit was killed with SIGKILL. A run starts its `lock = "project"` stages one at a time, and a
+  lock that stayed busy ends the stage as busy slots do, naming the lock. Any other value
+  exits 2.
 - `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
   SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends every running stage's group the same way and

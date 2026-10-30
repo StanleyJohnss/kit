@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output, Stdio};
 use std::thread::{self, JoinHandle};
@@ -361,13 +360,9 @@ pub(super) fn program(name: &str) -> Result<PathBuf> {
 pub(super) fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
     let signals = process::Signals::catch();
     let name = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("starting {name}"))?;
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child =
+        process::own_group(command).spawn().with_context(|| format!("starting {name}"))?;
     let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let status = loop {
         if let Some(status) = child.try_wait()? {
