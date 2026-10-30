@@ -1450,10 +1450,11 @@ of the heading it replaces, or else of the template's last line; the template's 
 or the one `--base` names.
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
-repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
-newest result, with the seconds, the UTC time and the machine, and each stage that
-`kit test --all` runs, by the kit.toml of those runs, without such a result, with the status
-it last had there (`skipped`, `interrupted`, or `not run`, also when no run lists it). Runs on the
+repository, each stage that passed, failed or was cut short by an error in kit (`error`) on the
+head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
+machine, and each stage that `kit test --all` runs, by the kit.toml of those runs, without such
+a result, with the status it last had there (`skipped`, `interrupted` or `not run`, also when
+no run lists it). Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
 machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
@@ -1576,7 +1577,7 @@ number exits 2.
 - prints `kit: warning: kit test on FULLSHA with a clean tree has not passed every stage of
   --all` on stderr, before the head check, and merges anyway, unless the runs `kit test`
   recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
-  `--all` runs is `ok`, and no stage's newest result is a failure. A subset run
+  `--all` runs is `ok`, and no stage's newest result is a failure or an `error`. A subset run
   (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
   section of the SHA shows the same newest results and the required stages without one. With
   `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
@@ -2351,9 +2352,12 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
   as stages end; the summary and `--json` keep the run order.
 - A failure starts no new stage: the running ones finish, and the stages not started print
-  `skipped`, with `needs X` when a stage X they need failed; `--keep-going` runs them.
+  `skipped`, with `needs X` when a stage X they need failed; `--keep-going` runs them. After an
+  error in kit itself, not a stage's failure, no new stage starts either: the running ones
+  finish, and kit exits 1 with the error.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
-  kit's output directory, or under `--out DIR`, where `<run>` is the local time. When that
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time, with `-N`
+  when a run of that name exists. When that
   directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
   projects and worktrees share, the runs go in `test/<project>-<worktree hash>/` instead; run
   folders an older kit left directly in `test/` there are not pruned, so remove them by hand.
@@ -2364,9 +2368,16 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   left running in its group.
 - Each run removes the oldest run directories of its folder, or of `--out DIR`, beyond the newest
   `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
-  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, that
+  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by when the
+  directory was last modified (made, or a stage's log created in it), then by name, so a clock
+  that went back or a directory named in the future does not make the newest runs look old, that
   hold nothing but `.log` files; other files and directories there stay. The current run's directory stays, and so does one
   that another run still holds, by a shared flock on the directory for the length of the run.
+  A run makes and locks its directory, and prunes, under the exclusive flock `.kit-dirs.lock`
+  in the folder, so no prune takes a run's directory before its run holds it. It waits for
+  that flock up to 60 s, printing `kit: waiting for another kit test's run
+  folders`, and exits 1 naming the file when the time runs out. A kit built before #77 holds no such locks and its running runs can be
+  pruned, so update kit on every machine that writes to the folder.
 - While a stage runs, its group has the pidfile
   `<state>/pids/test-<worktree hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
   signal it cannot catch, such as SIGKILL, the next `kit test` in the worktree, also one that
@@ -2410,8 +2421,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
   them: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
-  is `interrupted` (one another error cut short stays `failed`), and one whose slots stayed busy or that did not start
-  before the run ended is `not run`; neither counts as a result of the code. Past 1 MiB the next run drops the file's older half. A failure
+  is `interrupted` and one whose slots stayed busy or that did not start before the run ended
+  is `not run`, neither of which counts as a result of the code; one an error in kit cut short
+  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. Past 1 MiB the next run drops the file's older half. A failure
   to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
