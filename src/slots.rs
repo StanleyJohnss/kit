@@ -75,13 +75,13 @@ struct Lock {
 }
 
 /// A process that holds a lock, found in the system.
-#[derive(Default, Serialize)]
-struct Process {
-    pid: i32,
-    command: Option<String>,
-    cwd: Option<PathBuf>,
+#[derive(Clone, Default, Serialize)]
+pub struct Process {
+    pub pid: i32,
+    pub command: Option<String>,
+    pub cwd: Option<PathBuf>,
     /// When it started, in seconds since the epoch.
-    since: Option<u64>,
+    pub since: Option<u64>,
 }
 
 /// A lock file: missing, free, or held by a process the system names, if it does.
@@ -350,11 +350,11 @@ fn parse(name: &str) -> (&str, Option<u64>) {
 /// each flock, POSIX or open file description lock, which has the pid -1. A waiter's line, with
 /// `->` after its number, holds nothing.
 /// None when kit cannot read it, and on the Mac, which lists no locks.
-struct Table(Option<Vec<(u32, u32, u64, i32)>>);
+pub struct Table(Option<Vec<(u32, u32, u64, i32)>>);
 
 impl Table {
     #[cfg(target_os = "linux")]
-    fn read() -> Table {
+    pub fn read() -> Table {
         let Ok(text) = fs::read_to_string("/proc/locks") else { return Table(None) };
         // `1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF`, the device numbers in hex.
         let locks = text
@@ -374,7 +374,7 @@ impl Table {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn read() -> Table {
+    pub fn read() -> Table {
         Table(None)
     }
 
@@ -383,24 +383,33 @@ impl Table {
     /// inode on another device, as on btrfs and overlayfs, where the table names the file
     /// system's device rather than the file's, kit probes the lock itself.
     fn state(&self, path: &Path) -> Result<State> {
-        use std::os::unix::fs::MetadataExt;
-
         let meta = match fs::metadata(path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(State::Missing),
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
-        let Some(locks) = &self.0 else { return probe(path) };
+        match self.lockers(&meta) {
+            None => probe(path),
+            Some(pids) if pids.is_empty() => Ok(State::Free),
+            Some(pids) => Ok(State::Held(pids.into_iter().find(|&pid| pid > 0))),
+        }
+    }
+
+    /// The pids the table lists as holding a lock on the file `meta` describes, -1 for an
+    /// open file description lock; none when it is free. None when the table cannot tell:
+    /// kit could not read it, or an entry has the inode on another device.
+    pub fn lockers(&self, meta: &fs::Metadata) -> Option<Vec<i32>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let locks = self.0.as_ref()?;
         let id = device(meta.dev());
-        let mut pids = locks
+        let pids: Vec<i32> = locks
             .iter()
             .filter(|lock| (lock.0, lock.1, lock.2) == (id.0, id.1, meta.ino()))
-            .map(|lock| lock.3);
-        match pids.next() {
-            Some(first) => Ok(State::Held(std::iter::once(first).chain(pids).find(|&pid| pid > 0))),
-            None if locks.iter().any(|lock| lock.2 == meta.ino()) => probe(path),
-            None => Ok(State::Free),
-        }
+            .map(|lock| lock.3)
+            .collect();
+        let elsewhere = pids.is_empty() && locks.iter().any(|lock| lock.2 == meta.ino());
+        (!elsewhere).then_some(pids)
     }
 }
 
@@ -466,7 +475,7 @@ fn locks_file(_pid: i32, _meta: &fs::Metadata) -> Option<bool> {
 
 /// Process `pid` with its command line, directory and start.
 #[cfg(target_os = "linux")]
-fn process(pid: i32) -> Process {
+pub fn process(pid: i32) -> Process {
     let command = crate::process::cmdline(pid)
         .map(|command| crate::output::short(&String::from_utf8_lossy(&command)));
     let ran = crate::process::running_for(pid);
@@ -475,7 +484,7 @@ fn process(pid: i32) -> Process {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process(pid: i32) -> Process {
+pub fn process(pid: i32) -> Process {
     Process { pid, ..Process::default() }
 }
 
