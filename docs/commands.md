@@ -169,7 +169,7 @@ and full-page sizing of Playwright 1.64, so with the same settings its captures 
 script's.
 
 The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file, opened as
-`file://` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
+`file://`, or over loopback with `--css` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
 proxy).
 
 `kit shot --pages --base URL` takes no target: it shoots every page of `pages` in `[page]` of
@@ -307,6 +307,32 @@ Flags, with what agents used in ~480 scratch scripts:
   keep their space, so the layout does not move. A selector the browser does not parse exits
   with 2 once the page has loaded. Both `--hide` and `--unstick` reach the document and its open
   shadow roots, not the documents of frames.
+- `--css FILE`, repeatable, styles a local `.html` or `.htm` target with shared stylesheets,
+  as folio's design/brand fragments need `base.css`.
+  - **Serving:** kit serves the project's root over loopback with its static server, inside
+    the run, or the target's folder when the target is outside the project or under a folder
+    whose name starts with `.`. A link to `../` therefore resolves as it does on disk. It
+    opens the target there, so `location` is `http://127.0.0.1:PORT/PATH`; an `expect-url`
+    pattern by file name, such as `**/card.html`, still matches. A path with a part that
+    starts with `.`, such as `/.env` or `/.git/HEAD`, gets 404. Nothing is written beside the
+    target, and the server ends with the run. A UTF-8 page is sent as UTF-8, and a page in
+    another encoding without a charset, so its own `<meta charset>` decides.
+  - **Splicing:** each HTML page the server sends, the target and pages it links to or steps
+    open, is read when it is requested. It gets the files, in the order given, in one
+    `<style>`. The `<style>` goes after leading comments and the doctype, or without a doctype
+    right after `<head>` or `<html>`, so the page keeps its mode. The stylesheets apply before
+    the page's scripts run. They come first in source order, so the page's own rules win only
+    where specificity and cascade layer are equal.
+  - **Reading:** files are read as UTF-8, with other bytes replaced. Each relative
+    `url(...)`, and each string right inside `image-set()` or `-webkit-image-set()` (not one in
+    `type(…)`), is resolved from the
+    file's folder, with percent-encoding and CSS escapes decoded. It becomes a data: URI of a
+    woff2, woff, ttf, otf, SVG, PNG, JPEG, WebP or GIF file, so the stylesheet works wherever
+    it lands. A relative file kit cannot embed becomes its absolute `file://` URL, with a
+    warning. Other URLs, `/…` and `#…` stay as written. A `url(` or `/*` inside another CSS
+    string or a comment is left alone. `@import` is not followed and gets a warning.
+  - **Errors:** these exit with 2: a URL or another kind of file as the target, `--pages` or
+    `--serve`, or a target or `--css` file that cannot be read.
 - `--unstick` keeps sticky and fixed elements from covering content when the page is captured
   beyond the viewport or scrolled to a `--selector` match. Sticky elements become static and
   stay where they are in the flow. Fixed elements in the viewport become absolute with their
@@ -928,7 +954,7 @@ box and the picture.
 
 ## kit gallery — options to choose from
 
-`kit gallery FILE|DIR... [--title TEXT] [--meta FILE] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
+`kit gallery FILE|DIR... [--title TEXT] [--meta FILE] [--css FILE]... [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
 HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
 prints `PATH N options SIZE`. Show it to the owner with `show PATH`. ~40 times in nine projects
 the owner asked for "10 variations… make a site with these variations, I'll look and pick". The
@@ -974,10 +1000,15 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   once its fonts load and when the page's width changes. In between it grows with its content
   and takes the 720 px frame when a fixed box shows, as a dialog that opens; content that
   outgrows its fit by more than 720 px keeps the 720 px frame. A fragment carries its styles
-  and images in itself.
+  and images in itself, or takes a shared stylesheet from `--css FILE`, repeatable: each HTML
+  option gets the files, in the order given, in a `<style>` right after its doctype. Its own
+  rules come later in source order and win where specificity and layer are equal. Relative
+  `url(...)` files are embedded as `kit shot --css` embeds them, and each option carries its
+  own copy of the fonts. Images are unchanged, and `--css` without
+  HTML options warns. A file that cannot be read exits 2.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
-  choice when it reloads, for the same set of options and meta.json, and follows the system's light or dark
+  choice when it reloads, for the same set of options, meta.json and `--css`, and follows the system's light or dark
   theme, with a button to switch.
 - `--title` names the page, by default meta.json's title or the folder of the first option. The page goes to
   `gallery/TITLE.html` in kit's output directory, or to `--out`: an `.html` file, or a

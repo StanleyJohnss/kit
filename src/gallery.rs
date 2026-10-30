@@ -10,10 +10,10 @@ use anyhow::Result;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::Ctx;
 use crate::img::{self, Format};
 use crate::output::{print_json, size, usage};
 use crate::project::{default_out, words};
+use crate::{Ctx, css};
 
 const CSS: &str = include_str!("gallery.css");
 const SCRIPT: &str = include_str!("gallery.js");
@@ -36,6 +36,9 @@ pub struct Args {
     /// first option's folder, when it has one].
     #[arg(long, value_name = "FILE")]
     meta: Option<PathBuf>,
+    /// A stylesheet put before each HTML fragment's own styles; repeatable, in order.
+    #[arg(long, value_name = "FILE")]
+    css: Vec<PathBuf>,
     /// The output .html file, or a directory for it [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -115,6 +118,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let files = options(&args.files)?;
     let folder = first_folder(&args.files)?;
     let mut metas = read_meta(args.meta.as_deref(), &folder, &files)?;
+    let css = css::stylesheets(&args.css)?;
+    if !css.is_empty() && !files.iter().any(|file| matches!(kind(file), Some(Kind::Html))) {
+        eprintln!("kit: warning: --css: no HTML options to style");
+    }
     // `--title` wins over meta.json's; whichever is used must say something.
     let (title, from) = match args.title.clone() {
         Some(title) => (Some(title), "--title".to_owned()),
@@ -153,8 +160,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     // The page keeps its choice under a key of its options' names and contents, each after its
     // length so that no two sets of options run together, and a page of other options with
-    // the same title starts afresh; meta.json counts too. FNV-1a stays the same across Rust
-    // releases.
+    // the same title starts afresh; meta.json and --css count too. FNV-1a stays the same
+    // across Rust releases.
     let mut key = 0xcbf2_9ce4_8422_2325_u64;
     let mut hash = |part: &[u8]| {
         for &byte in (part.len() as u64).to_le_bytes().iter().chain(part) {
@@ -174,11 +181,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         hash(name.as_bytes());
         hash(&bytes);
         let meta = &metas.options[option];
-        cards.push_str(&card(&label(index), name, &body(file, &bytes)?, meta));
+        cards.push_str(&card(&label(index), name, &body(file, &bytes, &css)?, meta));
     }
     if !metas.bytes.is_empty() {
         hash(&metas.bytes);
         hash(metas.fonts.as_bytes());
+    }
+    if !css.is_empty() {
+        hash(css.as_bytes());
     }
     let page = format!(
         "<!doctype html>\n<html lang=\"ru\" data-key=\"{key:016x}\">\n<meta charset=\"utf-8\">\n\
@@ -240,11 +250,13 @@ enum Kind {
 }
 
 fn kind(path: &Path) -> Option<Kind> {
+    if css::html(path) {
+        return Some(Kind::Html);
+    }
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "svg" => Some(Kind::Svg),
         "png" | "jpg" | "jpeg" | "webp" => Some(Kind::Raster),
-        "html" | "htm" => Some(Kind::Html),
         _ => None,
     }
 }
@@ -326,7 +338,7 @@ fn read_meta(given: Option<&Path>, folder: &Path, files: &[PathBuf]) -> Result<M
             {
                 *family = Some(known.clone());
             } else {
-                let Some((mime, format, magic)) = font_type(&font) else {
+                let Some((mime, format, magic)) = css::font_type(&font) else {
                     return Err(bad(&"not a woff2, woff, ttf or otf"));
                 };
                 let data = std::fs::read(&font).map_err(|error| bad(&error))?;
@@ -360,20 +372,6 @@ fn colour(text: &str) -> bool {
     text.strip_prefix('#').is_some_and(|digits| {
         matches!(digits.len(), 3 | 4 | 6 | 8) && digits.chars().all(|c| c.is_ascii_hexdigit())
     })
-}
-
-/// A font file's MIME type, CSS format and the first bytes such a file starts with, by its
-/// extension. A .ttf and an .otf are both sfnt files, with either outline.
-fn font_type(path: &Path) -> Option<(&'static str, &'static str, &'static [&'static [u8]])> {
-    const SFNT: &[&[u8]] = &[b"\0\x01\0\0", b"true", b"OTTO"];
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "woff2" => Some(("font/woff2", "woff2", &[b"wOF2"])),
-        "woff" => Some(("font/woff", "woff", &[b"wOFF"])),
-        "ttf" => Some(("font/ttf", "truetype", SFNT)),
-        "otf" => Some(("font/otf", "opentype", SFNT)),
-        _ => None,
-    }
 }
 
 /// Whether an HTML file is a page of kit's: its head, where kit puts the mark, carries it.
@@ -448,7 +446,8 @@ fn names(files: &[PathBuf]) -> Vec<String> {
     if unique(&short) { short } else { paths(true) }
 }
 
-fn body(path: &Path, bytes: &[u8]) -> Result<Body> {
+/// `css` is the `--css` stylesheets, which an HTML fragment gets before its own styles.
+fn body(path: &Path, bytes: &[u8], css: &str) -> Result<Body> {
     match kind(path) {
         Some(Kind::Html) => {
             // A fragment without a doctype renders in quirks mode, where the page fills its
@@ -458,7 +457,11 @@ fn body(path: &Path, bytes: &[u8]) -> Result<Body> {
                 .trim_start()
                 .get(..9)
                 .is_some_and(|start| start.eq_ignore_ascii_case("<!doctype"));
-            Ok(Body::Html(if doctype { html } else { format!("<!doctype html>\n{html}") }))
+            let html = if doctype { html } else { format!("<!doctype html>\n{html}") };
+            if css.is_empty() {
+                return Ok(Body::Html(html));
+            }
+            Ok(Body::Html(css::splice(&html, css)))
         }
         Some(Kind::Svg) => {
             let size = img::svg_size(path)?;
