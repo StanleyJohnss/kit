@@ -7,8 +7,11 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
+use regex::RegexSet;
+use serde::Serialize;
 
 use crate::img;
 use crate::output::{short, usage};
@@ -56,13 +59,70 @@ pub fn open_out(
     new_log(&default_out(project, command)?, stem)
 }
 
+/// Lines that report an error in the output of cargo and rustc, Python tracebacks and pytest,
+/// tsc, eslint, gcc, go and the test runners that print FAIL.
+pub static ERRORS: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"^error(\[E\d+\])?:",
+        r"^\s+--> \S+:\d+",
+        r"panicked at",
+        r"^Traceback \(most recent",
+        r"^\w*(Error|Exception):",
+        r"^E\s{3}",
+        r"^(FAILED|FAIL|ERROR)\b",
+        r"\berror TS\d+:",
+        r"^\S+:\d+:\d+: (error|[A-Z]+\d+)",
+        r"^\s+\S+:\d+:\d+ - error:",
+        r"^\s*\d+:\d+\s+error\s",
+        r": error:",
+    ])
+    .expect("the error patterns compile")
+});
+
+/// An error line of a log and its number there, from 1.
+#[derive(Serialize)]
+pub struct ErrorLine {
+    pub line: u64,
+    pub text: String,
+}
+
+/// The first `max` lines the matcher finds and how many more it found.
+struct Errors<'a> {
+    matcher: &'a RegexSet,
+    max: usize,
+    found: Vec<ErrorLine>,
+    more: u64,
+}
+
+impl Errors<'_> {
+    fn check(&mut self, line: u64, text: &str) {
+        if !self.matcher.is_match(text) {
+            return;
+        }
+        match self.found.len() < self.max {
+            true => self.found.push(ErrorLine { line, text: text.to_owned() }),
+            false => self.more += 1,
+        }
+    }
+}
+
 /// The number of lines in the file and the ones to print: all of them when there are at most
 /// `keep`, else the first half and the last half around a line that says how many were cut.
-pub fn read_capped(path: &Path, keep: u64) -> Result<(u64, Vec<String>)> {
+/// With a matcher, the cut lines it matches follow that line, at most max(10, keep / 4) of
+/// them, as `  1234: text`, and come back as the third value.
+pub fn read_capped(
+    path: &Path,
+    keep: u64,
+    matcher: Option<&RegexSet>,
+) -> Result<(u64, Vec<String>, Vec<ErrorLine>)> {
     let mut reader =
         BufReader::new(File::open(path).with_context(|| format!("reading {}", path.display()))?);
     let half = keep / 2;
     let (mut head, mut tail) = (Vec::new(), VecDeque::new());
+    let mut errors = matcher.map(|matcher| {
+        let max = (keep / 4).max(10) as usize;
+        Errors { matcher, max, found: Vec::new(), more: 0 }
+    });
     let mut lines = 0;
     let mut bytes = Vec::new();
     while read_line(&mut reader, &mut bytes)? {
@@ -71,17 +131,41 @@ pub fn read_capped(path: &Path, keep: u64) -> Result<(u64, Vec<String>)> {
         if lines <= half {
             head.push(line);
         } else {
-            tail.push_back(line);
+            tail.push_back((lines, line));
             if tail.len() as u64 > keep - half {
-                tail.pop_front();
+                let (number, cut) = tail.pop_front().expect("the tail is not empty");
+                if let Some(errors) = &mut errors {
+                    errors.check(number, &cut);
+                }
             }
         }
     }
     if lines > keep {
         head.push(format!("[{} lines cut, all of them in {}]", lines - keep, path.display()));
     }
-    head.extend(tail);
-    Ok((lines, head))
+    let mut found = Vec::new();
+    if let Some(errors) = errors {
+        head.extend(errors.found.iter().map(|error| format!("  {}: {}", error.line, error.text)));
+        if errors.more > 0 {
+            head.push(format!("[{} more error lines in {}]", errors.more, path.display()));
+        }
+        found = errors.found;
+    }
+    head.extend(tail.into_iter().map(|(_, line)| line));
+    Ok((lines, head, found))
+}
+
+/// The first `max` lines of the file that `ERRORS` matches, cut to 200 characters.
+pub fn error_lines(path: &Path, max: usize) -> Result<Vec<ErrorLine>> {
+    let mut reader =
+        BufReader::new(File::open(path).with_context(|| format!("reading {}", path.display()))?);
+    let mut errors = Errors { matcher: &ERRORS, max, found: Vec::new(), more: 0 };
+    let (mut lines, mut bytes) = (0, Vec::new());
+    while errors.found.len() < max && read_line(&mut reader, &mut bytes)? {
+        lines += 1;
+        errors.check(lines, &short(String::from_utf8_lossy(&bytes).trim_end_matches(['\n', '\r'])));
+    }
+    Ok(errors.found)
 }
 
 /// More bytes than 200 characters of up to 4 bytes each take: as much of a line as `short`

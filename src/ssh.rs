@@ -421,7 +421,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let finished = process::finish(&mut child, start, deadline, Stop::Kill);
     let (status, seconds) = settle(&path, signals, finished)?;
     let _ = writer.join();
-    let (lines, shown) = read_capped(&path, job.lines)?;
+    let (lines, shown, _) = read_capped(&path, job.lines, None)?;
     let outcome = Outcome {
         host: job.host,
         script: job.script,

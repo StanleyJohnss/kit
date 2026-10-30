@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::capture::{ended, open_out, read_capped, settle, signalled};
+use crate::capture::{ERRORS, ErrorLine, ended, open_out, read_capped, settle, signalled};
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{self, Stop};
 use crate::project::{absolute, stamp, words};
@@ -59,6 +59,8 @@ struct Outcome {
     lines: u64,
     bytes: u64,
     shown: Vec<String>,
+    /// The error lines of the cut middle that `shown` prints after the cut line.
+    errors: Vec<ErrorLine>,
 }
 
 /// Runs the program in `dir`, the `--project` value as given, or in the current directory.
@@ -144,7 +146,7 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
     let forgotten = process::forget(&key, pid);
     let (status, seconds) = settle(&path, signals, finished)?;
     forgotten?;
-    let (lines, shown) = read_capped(&path, args.lines)?;
+    let (lines, shown, errors) = read_capped(&path, args.lines, Some(&ERRORS))?;
     let outcome = Outcome {
         program: lossy(program),
         args: all[1..].to_vec(),
@@ -157,6 +159,7 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
         output: path,
         lines,
         shown,
+        errors,
     };
     if ctx.json {
         print_json(&outcome)?;
