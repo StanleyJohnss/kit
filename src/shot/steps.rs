@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Plan, hide_caret, screenshot, write_capture};
 use crate::browser::View;
-use crate::output::{self, FileResult, file_line, print_json, short, usage};
+use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
 use crate::page::{self, Browser, Load, Page, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
@@ -791,6 +791,11 @@ async fn run_view(
     if let Some(invalid) = invalid.into_inner() {
         return Err(invalid);
     }
+    // A setting Chromium refused, such as the time zone, stops the run with exit 2.
+    let result = match result {
+        Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => return Err(error),
+        result => result,
+    };
     let mut seen = HashSet::new();
     for note in notes.into_inner() {
         if seen.insert(note.clone()) {
