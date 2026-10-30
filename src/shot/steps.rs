@@ -272,7 +272,8 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                 stages.last_mut().unwrap().steps.push(step(Action::Shot(name)));
             }
             Action::Check(Check::Url(glob)) => {
-                let pattern = page::glob::pattern(&base, &glob).map_err(fail)?;
+                let pattern = page::glob::pattern(&base, &glob)
+                    .map_err(|error| fail(format!("{key} {glob:?}: {error}")))?;
                 stages.last_mut().unwrap().steps.push(step(Action::Check(Check::Url(pattern))));
             }
             action => stages.last_mut().unwrap().steps.push(step(action)),

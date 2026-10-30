@@ -517,8 +517,11 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
   of whole segments and `{a,b}` either word; `\` escapes the next character, and `?` and the
   rest are literal. A GLOB that starts with `*` or names an about:, data:, chrome:, edge: or
   file: scheme stays as it is (`**/checkout?step=*`); any other is resolved against the target
-  with its glob characters kept, so `expect-url = "#/settings"` checks a hash route and
-  `./*/edit` a page under the target's folder. A nested or unmatched brace exits 2. FAIL
+  with its glob characters kept and the rest percent-encoded as the browser does, so
+  `expect-url = "#/settings"` checks a hash route, `./*/edit` a page under the target's folder
+  and `/search?q=hello world` the encoded URL. Only GLOB's own text is a glob: braces or
+  backslashes in the target's URL match themselves. A nested or unmatched brace exits 2, and so
+  does a GLOB the target cannot resolve, where Playwright would match the text as it is. FAIL
   prints the URL.
 - `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included, as in
   Playwright's `toHaveCount`. FAIL prints the count.
