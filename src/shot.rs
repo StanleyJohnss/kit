@@ -360,6 +360,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             views.push(View::new(width, height, dpr, mobile, scheme == Scheme::Dark));
         }
     }
+    let distinct: HashSet<_> = views.iter().map(|view| (view.width, view.dark)).collect();
+    if distinct.len() < views.len() {
+        return Err(usage("the same width or scheme is listed twice"));
+    }
     // clap counts the --pages flag as given when it is off, so --base cannot require it.
     if args.base.is_some() && !args.pages {
         return Err(usage("--base goes with --pages"));
@@ -415,6 +419,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Ok((steps, paths, pages))
     };
     let (mut steps, paths, mut pages) = resolve(&url)?;
+    if let Some(steps) = &steps {
+        steps.view_deadline(Duration::from_secs(args.timeout))?;
+    }
     // REF's pages, named as the current ones in their own folder.
     let other_pages = |url: &str| match &compare {
         Some(compare) => {
@@ -563,11 +570,7 @@ fn output_paths(
         let scheme = scheme.map_or(String::new(), |name| format!("-{name}"));
         dir.join(format!("{stem}-{}{scheme}.{extension}", view.width))
     });
-    let paths: Vec<PathBuf> = paths.collect();
-    if paths.iter().collect::<HashSet<_>>().len() < paths.len() {
-        return Err(usage("the same width or scheme is listed twice"));
-    }
-    Ok(paths)
+    Ok(paths.collect())
 }
 
 /// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, and a local file

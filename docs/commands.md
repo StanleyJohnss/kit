@@ -204,6 +204,7 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--dpr N`: by default 2 for widths under 600, else 1.
 - `--mobile`: isMobile and touch (47 scripts).
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
+  A width or scheme listed twice exits with 2, from the flags or from `kit.toml`.
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
@@ -333,7 +334,8 @@ preset too; `width` and `scheme` need at least one value.
 
 `kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
 checks and saves the captures the file names. The file is TOML: an optional `on-open` script
-and a list of `[[steps]]`, one action or check each. The example is the Mini App screens of a box review session (the
+and a list of `[[steps]]` (or `[[step]]`; a file with both is a TOML error), one action or
+check each. The example is the Mini App screens of a box review session (the
 scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
 
 ```toml
@@ -432,15 +434,15 @@ The actions:
   `chat-dark.png`, `chat-end-light.png` and so on.
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
-`timeout = MS` in a step that waits for an element, or in a check, sets its own limit. A
-mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
-step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
-do a key or combo `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
-`open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`, `viewport` or
-`scroll = "top"`/`"bottom"`, two captures that write one
-file, an `--out` file name and a target that is not a URL. A selector the browser cannot parse exits
-with 2 once the browser has started, before any step runs: `menu.toml: step 3: div!: not a
-valid CSS selector`. A file with no `shot` step writes
+`timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
+sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
+step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
+not know its line; so do a key or combo `press` does not know, a blank `click-text` or
+`expect-text`, a `timeout` on `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`,
+`viewport`, `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one
+file, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
+URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
+step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
@@ -509,9 +511,11 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
 - `expect-hidden = "CSS"`: no match is visible, or there is none. FAIL names the visible one,
   `button.inner "Save" in the shadow root of x-form`.
 - `expect-text = "..."`, with `in = "CSS"` for the first match instead of the page: the visible
-  text contains the string, ignoring case and runs of spaces as `click-text` does. The text of
-  open shadow roots follows the element's own, and a hidden `in` element has none. FAIL prints
-  the first 120 characters of the text searched.
+  text contains the string, ignoring case and runs of spaces as `click-text` does; with
+  `exact = true` the whole visible text, runs of spaces as one and case kept, equals it. The
+  text of open shadow roots follows the element's own in both forms, not where its host
+  stands (`Total due 12 €` for `Total <x-price> due` with `12 €` in its shadow root), and a
+  hidden `in` element has none. FAIL prints the first 120 characters of the text searched.
 - `expect-url = "GLOB"`: the page's whole URL matches GLOB as Playwright's `page.route` and
   `waitForURL` read it. `*` matches within a path segment, `**` across `/`, `**/` any number
   of whole segments and `{a,b}` either word; `\` escapes the next character, and `?` and the
@@ -1313,6 +1317,52 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 
 ```
 /home/me/dev/app/.claude/worktrees/demo ag/demo
+```
+
+**`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
+worktree `.claude/worktrees/NAME` or by default the current one. On box agents merged origin/main
+into task branches by hand 354 times and worked through conflicts in 368 commands; marker greps,
+`resolve.py` and `git merge-tree` ran ~530 times. It
+
+- refuses with exit 2 on a detached HEAD, on origin's default branch, when a merge is already
+  in progress, or when NAME has no worktree; with tracked changes (`git diff HEAD`) it exits 1
+  listing them, and never stashes;
+- reads origin's default branch from `git ls-remote --symref origin HEAD`, as `start` does,
+  fetches it and merges the fetched commit with `git merge --no-edit` and git's usual message (`Merge remote-tracking branch 'origin/main' into feat/x`); a branch
+  without commits of its own fast-forwards. It never rebases, since the branch is published,
+  and never pushes;
+- prints `up to date` when the branch has every commit already, or one line with the count of
+  commits merged and of files the merge changed;
+- on conflicts leaves the merge in progress to resolve, prints one line per unmerged file with
+  the line ranges of its conflict markers (as long as the file's `conflict-marker-size`
+  attribute, 7 by default), or the kind of conflict where it has none
+  (`deleted by them`, `added by us`, a binary file's `both modified`), and exits 1;
+- `--json` prints `branch`, `onto`, the full `sha`, `commits`, `files` and `conflicts` (`path`,
+  `kind`, `lines` as `[start, end]` pairs).
+
+```
+merged origin/main 3f2a9c1 into feat/x: 12 commits, 30 files
+conflict src/app.rs: 40-52, 300-310
+conflict docs/old.md: deleted by them
+```
+
+**`kit task sync --check [BRANCH...] [--onto REF]`** predicts the same merge without making it:
+for the current branch, or each BRANCH, `git merge-tree --write-tree` (git 2.38+) merges it with
+origin's default branch, fetched, or REF. BRANCH is a branch, any commit, or a task NAME: a
+BRANCH that names no commit stands for `branch_prefix` + NAME, the prefix taken as `start`
+takes it (the `kit.toml` around the current directory, else origin's). `origin/X` as REF is fetched
+first, and `origin/HEAD` is origin's default branch; a branch origin lacks exits 2, a fetch that
+fails otherwise (network, access) exits 1 with git's error. It writes only objects, so the
+worktree, the index, HEAD and the branches stay as they were. It prints one line per branch:
+the conflicted files, `clean` with how many commits it is behind, or `error:` with git's one-line
+reason for a branch git refuses to merge (unrelated histories), and goes on with the others.
+It exits 1 when any branch conflicts or fails; an unknown BRANCH or REF exits 2, a git older
+than 2.38 exits 1 once, naming the version it needs. `--json` prints an array of
+`branch`, `onto`, `behind`, `conflicts` and `error`.
+
+```
+feat/x clean, 3 behind origin/main
+feat/y conflicts with origin/main: src/app.rs, docs/old.md
 ```
 
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
