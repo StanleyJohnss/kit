@@ -18,7 +18,7 @@ use chromiumoxide::layout::Point;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::{HIDE_CARET, Plan, screenshot, write_capture};
+use super::{Plan, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, FileResult, file_line, print_json, short, usage};
 use crate::page::{self, Browser, Load, Page, SHOWN, Stop, Watch, evaluate};
@@ -1175,7 +1175,7 @@ impl Run<'_> {
 
     /// Takes a capture the way kit shot does and lists it, followed by its strips.
     async fn shot(&self, page: &Page, name: &str) -> Result<(), Stop> {
-        let _: bool = evaluate(page, HIDE_CARET.into()).await?;
+        let _: bool = evaluate(page, hide_caret()).await?;
         // --steps excludes --all, so there is one capture.
         let shots = screenshot(page, self.plan, self.view.get()).await?;
         let overflow: i64 = evaluate(
