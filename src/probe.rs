@@ -10,14 +10,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotParams, Viewport};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{missing, print_json, short, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::page::{self, Load, Page, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::url_stem;
 use crate::{dev, img, slot, tools};
@@ -215,6 +214,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if !styles.is_empty() && args.select.is_empty() {
         return Err(usage("--style needs --select"));
     }
+    // A served page is on localhost, as the stand-in is, before the server starts.
+    let path = args.target.as_deref().unwrap_or("/");
+    let target = match &args.serve {
+        Some(_) => dev::stand_in(path)?,
+        None => page::target_url(args.target.as_deref().unwrap_or_default())?,
+    };
+    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion);
+    page::check_cookies(&setup, [target.as_str()])?;
     let crops = match (&args.out, args.crops) {
         (Some(out), _) => {
             let out = img::shown(out)?;
@@ -229,26 +236,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let chromium = tools::chromium().map_err(missing)?;
     // Kept to the end of the run, when a server kit started stops.
-    let path = args.target.as_deref().unwrap_or("/");
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
     let load = Load {
-        url: match &server {
-            Some(server) => server.url.clone(),
-            None => page::target_url(args.target.as_deref().unwrap_or_default())?,
-        },
+        url: server.as_ref().map_or(target, |server| server.url.clone()),
         wait_for: args.wait_for.clone(),
         settle: args.settle.map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        setup: page::setup(ctx.project.as_ref(), args.reduced_motion),
+        setup,
     };
-    page::check_cookies(&load.setup, &load.url)?;
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let options = serde_json::json!({ "selects": args.select, "styles": styles, "crops": shown });
     let script = format!("({PROBE})({options})");
     let stem = url_stem(&load.url);
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
-    let (probes, failure) = browser::run(&chromium.path, load.timeout, &[], async |browser| {
+    let (probes, failure) = page::run(&chromium.path, load.timeout, async |browser| {
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);
@@ -421,7 +423,7 @@ async fn capture(page: &Page, clip: Viewport, fits: bool) -> Result<Vec<u8>, Sto
         capture_beyond_viewport: Some(!fits),
         ..Default::default()
     };
-    let data = page.execute(params).await?.result.data;
+    let data = page.cdp()?.execute(params).await?.result.data;
     base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the crop: {error}")))

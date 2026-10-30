@@ -183,18 +183,23 @@ fn browse(
     if forbidden.iter().any(|word| word.trim().is_empty()) {
         return Err(usage("[site] forbidden: an empty word"));
     }
+    // A sitemap's pages are moved onto `base`'s origin, `[page] pages` are joined to it. A
+    // visit's error becomes a page's problem, so a cookie Chromium refuses on them exits 2
+    // before the sitemap is fetched.
+    let setup = page::setup(ctx.project.as_ref(), reduced_motion);
+    let joined = listed.iter().filter_map(|path| base.join(path).ok().map(String::from));
+    let joined: Vec<String> = joined.collect();
+    page::check_cookies(
+        &setup,
+        [base.as_str()].into_iter().chain(joined.iter().map(String::as_str)),
+    )?;
     let urls = pages(base, listed, timeout)?;
     let dashes = config.and_then(|config| config.site.dashes).unwrap_or(true);
     let options = serde_json::json!({ "forbidden": forbidden, "dashes": dashes });
     let script = format!("({CHECKS})({options})");
-    let setup = page::setup(ctx.project.as_ref(), reduced_motion);
-    // A visit's error becomes a page's problem, so a cookie Chromium refuses exits 2 here.
-    for url in &urls {
-        page::check_cookies(&setup, url.as_str())?;
-    }
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
-    let reports = browser::run(&chromium.path, timeout, &[], async |browser| {
+    let reports = page::run(&chromium.path, timeout, async |browser| {
         let mut reports = Vec::new();
         for url in &urls {
             let load = Load {

@@ -8,13 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, EventLoadingFailed, EventRequestWillBeSent, ResourceType, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    EventLifecycleEvent, FrameId, GetFrameTreeParams,
+    EventLifecycleEvent, FrameId, FrameTree, GetFrameTreeParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
     ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
@@ -25,7 +24,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
-use crate::browser::{Browser, Tab, View};
+use crate::browser::{self, Tab, View};
 use crate::output::usage;
 use crate::project::{Project, absolute};
 
@@ -103,26 +102,30 @@ fn prefixed(text: &str, prefixes: &[&str]) -> bool {
 }
 
 /// The table of `strings`, with the names and values Chromium's `Network.setCookies` accepts
-/// on any origin: no `;`, control characters or whitespace at the ends, no `=` in a name, 4096
-/// bytes at most together, and a value without a name that is neither empty, nor holds `=`,
-/// nor starts with a Secure prefix.
+/// on any origin, as Chromium 1248 answered: no `;` or ASCII control character (a tab
+/// included), no space at the ends, no `=` in a name, 4096 bytes at most together, and a value
+/// without a name that is neither empty, nor holds `=`, nor starts with a Secure prefix.
+/// Other Unicode controls and spaces, U+0085 and U+00A0 among them, pass.
 fn cookies<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<(String, String)>, D::Error> {
     let cookies = strings(deserializer)?;
     let bad = |text: &str| {
-        text.contains(';') || text.chars().any(char::is_control) || text.trim() != text
+        text.contains(';')
+            || text.chars().any(|char| char.is_ascii_control())
+            || text.starts_with(' ')
+            || text.ends_with(' ')
     };
     for (name, value) in &cookies {
         let problem = if bad(name) || name.contains('=') {
-            "the name must have no `=`, `;`, control characters or whitespace at its ends"
+            "the name must have no `=`, `;`, ASCII control characters or spaces at its ends"
         } else if bad(value) {
-            "the value must have no `;`, control characters or whitespace at its ends"
+            "the value must have no `;`, ASCII control characters or spaces at its ends"
         } else if name.len() + value.len() > 4096 {
             "the name and value must fit in 4096 bytes"
-        } else if name.is_empty()
-            && (value.is_empty() || value.contains('=') || prefixed(value, &SECURE_PREFIXES))
-        {
+        } else if name.is_empty() && value.is_empty() {
+            "a cookie without a name needs a value"
+        } else if name.is_empty() && (value.contains('=') || prefixed(value, &SECURE_PREFIXES)) {
             "a cookie without a name needs a value without `=` that does not start with __Secure-, __Host- or __Http-"
         } else {
             continue;
@@ -288,35 +291,102 @@ impl From<CdpError> for Stop {
     }
 }
 
+/// The browser a command's pages open in.
+#[derive(Clone, Copy)]
+pub enum Browser<'a> {
+    Chromium(&'a browser::Browser),
+}
+
+impl<'a> From<&'a browser::Browser> for Browser<'a> {
+    fn from(browser: &'a browser::Browser) -> Browser<'a> {
+        Browser::Chromium(browser)
+    }
+}
+
+impl Browser<'_> {
+    /// A blank page in a fresh context, emulated as `view` and `setup`.
+    async fn page(self, view: View, setup: &Setup) -> Result<Page> {
+        match self {
+            Browser::Chromium(browser) => {
+                Ok(Page { driver: Driver::Chromium(browser.page(view, setup).await?) })
+            }
+        }
+    }
+}
+
+/// Runs `work` with the shared Chromium at `chromium`, as `browser::run` does.
+pub fn run<T>(
+    chromium: &Path,
+    timeout: Duration,
+    work: impl AsyncFnOnce(Browser<'_>) -> T,
+) -> Result<T> {
+    browser::run(chromium, timeout, &[], async |browser| work(Browser::Chromium(browser)).await)
+}
+
+/// A page in a context of its own, in whichever browser the command runs.
+pub struct Page {
+    driver: Driver,
+}
+
+enum Driver {
+    Chromium(Tab),
+}
+
+impl Page {
+    /// The Chromium page, for what kit does through CDP alone.
+    pub fn cdp(&self) -> Result<&chromiumoxide::Page, Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => Ok(&tab.page),
+        }
+    }
+
+    /// The URL the page shows, when the browser tells it.
+    pub async fn url(&self) -> Option<String> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.page.url().await.ok().flatten(),
+        }
+    }
+
+    /// Closes the page with its context.
+    pub async fn close(self, browser: Browser<'_>) {
+        match (self.driver, browser) {
+            (Driver::Chromium(tab), Browser::Chromium(browser)) => tab.close(browser).await,
+        }
+    }
+}
+
 /// Opens the page in a fresh tab emulated as `view` and runs `work` on it once it is ready.
 /// Starts over, up to three times in all and within the one timeout, when the dev server
 /// reloads the page, so `work` may run more than once and should only read the page.
-pub async fn visit<T>(
-    browser: &Browser,
+pub async fn visit<'a, T>(
+    browser: impl Into<Browser<'a>>,
     load: &Load,
     view: View,
     work: impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<Visit<T>> {
     let deadline = Instant::now() + load.timeout;
     let work = async |page: &Page, _: &Watch| work(page).await;
-    retry(browser, view, &load.setup, deadline, async |tab| open(tab, load, deadline, &work).await)
-        .await
+    let browser = browser.into();
+    retry(browser, view, &load.setup, deadline, async |page| {
+        open(page, load, deadline, &work).await
+    })
+    .await
 }
 
 /// Runs `work` in a fresh tab emulated as `view` with `setup`, and starts over in a new tab, up
 /// to three times in all and until `deadline`, when the dev server reloads the page.
 pub async fn retry<T>(
-    browser: &Browser,
+    browser: Browser<'_>,
     view: View,
     setup: &Setup,
     deadline: Instant,
-    work: impl AsyncFn(&Tab) -> Result<T, Stop>,
+    work: impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<T> {
     let mut attempt = 1;
     loop {
-        let tab = browser.page(view, setup).await?;
-        let result = work(&tab).await;
-        tab.close(browser).await;
+        let page = browser.page(view, setup).await?;
+        let result = work(&page).await;
+        page.close(browser).await;
         let cause = match result {
             Ok(value) => return Ok(value),
             Err(Stop::Failed(error)) => return Err(error),
@@ -378,7 +448,7 @@ impl Navigations {
 
 /// Follows the requests of the main frame's documents and the requests that fail.
 async fn navigation_failures(
-    page: &Page,
+    page: &chromiumoxide::Page,
     frame: FrameId,
     listeners: &mut Listeners,
 ) -> Result<Arc<Mutex<Navigations>>, Stop> {
@@ -411,20 +481,20 @@ async fn navigation_failures(
     Ok(navigations)
 }
 
-/// Opens `load.url` in `tab`, waits until it is ready and runs `work` on it. A document other
+/// Opens `load.url` in `page`, waits until it is ready and runs `work` on it. A document other
 /// than the one that went idle at the end, or the one `work` followed to, is a reload.
 pub async fn open<T>(
-    tab: &Tab,
+    page: &Page,
     load: &Load,
     deadline: Instant,
     work: &impl AsyncFn(&Page, &Watch) -> Result<T, Stop>,
 ) -> Result<Visit<T>, Stop> {
-    let page = &tab.page;
-    let frame = page.mainframe().await?.context("the page has no main frame")?;
+    let cdp = page.cdp()?;
+    let frame = cdp.mainframe().await?.context("the page has no main frame")?;
     let loads = Arc::new(Mutex::new(Loads::default()));
     let mut listeners = Listeners::default();
-    let navigations = navigation_failures(page, frame.clone(), &mut listeners).await?;
-    let mut lifecycle = page.event_listener::<EventLifecycleEvent>().await?;
+    let navigations = navigation_failures(cdp, frame.clone(), &mut listeners).await?;
+    let mut lifecycle = cdp.event_listener::<EventLifecycleEvent>().await?;
     let sink = loads.clone();
     listeners.0.push(tokio::spawn(async move {
         while let Some(event) = lifecycle.next().await {
@@ -440,11 +510,16 @@ pub async fn open<T>(
             }
         }
     }));
-    let errors = collect_errors(tab, &mut listeners).await?;
-    set_cookies(page, load).await?;
+    let errors = collect_errors(cdp, &mut listeners).await?;
+    set_cookies(cdp, load).await?;
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
-    let shown = page.execute(GetFrameTreeParams::default()).await?.result.frame_tree.frame;
+    let asked = Instant::now();
+    let Some(shown) = frame_tree(cdp, deadline).await else {
+        let (url, seconds) = (load.bare_url(), asked.elapsed().as_secs());
+        return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
+    };
+    let shown = shown?.frame;
     let shown_url = format!("{}{}", shown.url, shown.url_fragment.as_deref().unwrap_or_default());
     let same_document = same_document(&shown_url, &load.url);
     if same_document {
@@ -465,7 +540,7 @@ pub async fn open<T>(
         // after 30 s while Chromium goes on loading. Either way the network-idle wait below
         // decides: it fails when no document arrived and goes on with a busy page and a warning.
         let left = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(left, page.goto(load.url.as_str())).await {
+        match tokio::time::timeout(left, cdp.goto(load.url.as_str())).await {
             Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => {}
             Ok(Err(error)) => Err(anyhow!("opening {}: {error}", load.bare_url()))?,
         };
@@ -489,13 +564,28 @@ pub async fn open<T>(
     };
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
-    let tree = match page.execute(GetFrameTreeParams::default()).await {
-        Ok(reply) => reply.result.frame_tree,
+    let reloaded = match frame_tree(cdp, deadline).await {
+        Some(Ok(tree)) => {
+            let document = watch.document.lock().unwrap().0.clone();
+            document.as_ref() != Some(tree.frame.loader_id.inner())
+        }
         // A step that failed says more than this.
-        Err(error) => return Err(value.err().unwrap_or_else(|| error.into())),
+        Some(Err(error)) => return Err(value.err().unwrap_or_else(|| error.into())),
+        // A renderer that hangs after the work keeps what the work measured, unless the
+        // events already showed another document.
+        None => {
+            let reloaded = watch.pending().is_some();
+            if !reloaded && value.is_ok() {
+                watch.warnings.lock().unwrap().push(
+                    "the page stopped answering after kit's work, so a reload could not be \
+                     ruled out"
+                        .into(),
+                );
+            }
+            reloaded
+        }
     };
-    let document = watch.document.lock().unwrap().0.clone();
-    if document.as_ref() != Some(tree.frame.loader_id.inner()) {
+    if reloaded {
         return Err(Stop::Reloaded(match value {
             Err(Stop::Failed(error) | Stop::Reloaded(Some(error))) => Some(error),
             _ => None,
@@ -506,6 +596,22 @@ pub async fn open<T>(
     tokio::task::yield_now().await;
     let errors = errors.lock().unwrap().clone();
     Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
+}
+
+/// The page's frame tree, or None when the page does not answer by `deadline`, or in 10 s when
+/// the work ran past it, as crops, steps and film frames may: a busy renderer answers in that
+/// time. A hung one would otherwise hold the request for chromiumoxide's request timeout,
+/// `--timeout` but at least 30 s, plus 5 s (`browser::attach`).
+async fn frame_tree(
+    page: &chromiumoxide::Page,
+    deadline: Instant,
+) -> Option<Result<FrameTree, CdpError>> {
+    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(10));
+    match tokio::time::timeout(left, page.execute(GetFrameTreeParams::default())).await {
+        Ok(Ok(reply)) => Some(Ok(reply.result.frame_tree)),
+        Ok(Err(CdpError::Timeout)) | Err(_) => None,
+        Ok(Err(error)) => Some(Err(error)),
+    }
 }
 
 /// The main frame's documents while a visit's work runs, so that a step that navigates can wait
@@ -644,15 +750,23 @@ pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
     setup.cookies.iter().map(cookie).collect()
 }
 
-/// Exits 2 when Chromium would refuse a cookie of the setup on the page at `url`: the browser
-/// commands call it once the URL is known, before the browser starts.
-pub fn check_cookies(setup: &Setup, url: &str) -> Result<()> {
-    cookies_for(setup, url).map(drop)
+/// Exits 2 when Chromium would refuse a cookie of the setup on a page at one of `urls`: the
+/// browser commands call it before anything else they do. The answer depends on the origin
+/// alone, so each origin is checked once.
+pub fn check_cookies<'a>(setup: &Setup, urls: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut origins = HashSet::new();
+    for url in urls {
+        let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
+        if origins.insert(origin.unwrap_or_default()) {
+            cookies_for(setup, url)?;
+        }
+    }
+    Ok(())
 }
 
 /// Sets the cookies of the setup for the origin of an http or https `load.url`, for the whole
 /// site, before the page loads.
-async fn set_cookies(page: &Page, load: &Load) -> Result<(), Stop> {
+async fn set_cookies(page: &chromiumoxide::Page, load: &Load) -> Result<(), Stop> {
     let cookies = cookies_for(&load.setup, &load.url).map_err(Stop::Failed)?;
     if cookies.is_empty() {
         return Ok(());
@@ -774,7 +888,8 @@ pub async fn evaluate_reached<T: DeserializeOwned>(
         .return_by_value(true)
         .build()
         .map_err(|error| (Stop::Failed(anyhow!(error)), false))?;
-    let reply = match page.execute(params).await {
+    let cdp = page.cdp().map_err(|stop| (stop, false))?;
+    let reply = match cdp.execute(params).await {
         Ok(reply) => reply.result,
         Err(error) => {
             let unsent = match &error {
@@ -801,11 +916,11 @@ pub async fn evaluate_reached<T: DeserializeOwned>(
 
 /// Page errors and console errors, as Playwright's `pageerror` and `console` events give them.
 async fn collect_errors(
-    tab: &Tab,
+    page: &chromiumoxide::Page,
     listeners: &mut Listeners,
 ) -> Result<Arc<Mutex<Vec<String>>>, Stop> {
     let errors = Arc::new(Mutex::new(Vec::new()));
-    let mut thrown = tab.page.event_listener::<EventExceptionThrown>().await?;
+    let mut thrown = page.event_listener::<EventExceptionThrown>().await?;
     let sink = errors.clone();
     listeners.0.push(tokio::spawn(async move {
         while let Some(event) = thrown.next().await {
@@ -814,7 +929,7 @@ async fn collect_errors(
             sink.lock().unwrap().push(format!("page error: {text}"));
         }
     }));
-    let mut console = tab.page.event_listener::<EventConsoleApiCalled>().await?;
+    let mut console = page.event_listener::<EventConsoleApiCalled>().await?;
     let sink = errors.clone();
     listeners.0.push(tokio::spawn(async move {
         while let Some(event) = console.next().await {
@@ -824,7 +939,7 @@ async fn collect_errors(
             }
         }
     }));
-    let mut log = tab.page.event_listener::<EventEntryAdded>().await?;
+    let mut log = page.event_listener::<EventEntryAdded>().await?;
     let sink = errors.clone();
     listeners.0.push(tokio::spawn(async move {
         while let Some(event) = log.next().await {
@@ -867,6 +982,7 @@ mod tests {
             "{ \"a b \" = \"v\" }",
             "{ \"a=b\" = \"v\" }",
             "{ a = \"v\\tw\" }",
+            "{ a = \"v\\u007f\" }",
             &long,
             "{ \"\" = \"\" }",
             "{ \"\" = \"a=b\" }",
@@ -874,6 +990,10 @@ mod tests {
         ];
         for cookies in refused {
             assert!(read(cookies).is_err(), "{cookies} was taken");
+        }
+        // Chromium 1248 takes Unicode controls and spaces, at the ends too.
+        for cookies in ["{ \"a b\" = \"\\u00a0v w\\u0085\" }", "{ \"\\u00a0a\" = \"v\" }"] {
+            assert!(read(cookies).is_ok(), "{cookies} was refused");
         }
         let config =
             read("{ \"__Secure-a\" = \"v\", \"__HTTP-b\" = \"v\", \"\" = \"v\" }").unwrap();

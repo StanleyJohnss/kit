@@ -14,10 +14,10 @@ use chromiumoxide::cdp::browser_protocol::page::{
 use serde::Deserialize;
 
 use crate::Ctx;
-use crate::browser::{self, Browser, View};
+use crate::browser::{self, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, missing, print_files, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::page::{self, Browser, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
 use crate::{dev, process, slot, tools};
 
@@ -264,7 +264,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut plan = plan(ctx, args)?;
     let slot = slot::browser(plan.load.timeout)?;
     if let Some(steps) = &plan.steps {
-        let (entries, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], {
+        let (entries, failure) = page::run(&plan.chromium, plan.load.timeout, {
             async |browser| steps::run(browser, &plan, steps).await
         })?;
         drop(slot);
@@ -274,7 +274,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // they are listed too.
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
-    let (files, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], async |browser| {
+    let (files, failure) = page::run(&plan.chromium, plan.load.timeout, async |browser| {
         let mut files = Vec::new();
         for (url, paths) in targets {
             let load = Load { url: url.clone(), ..plan.load.clone() };
@@ -360,6 +360,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             views.push(View::new(width, height, dpr, mobile, scheme == Scheme::Dark));
         }
     }
+    let distinct: HashSet<_> = views.iter().map(|view| (view.width, view.dark)).collect();
+    if distinct.len() < views.len() {
+        return Err(usage("the same width or scheme is listed twice"));
+    }
     // clap counts the --pages flag as given when it is off, so --base cannot require it.
     if args.base.is_some() && !args.pages {
         return Err(usage("--base goes with --pages"));
@@ -415,6 +419,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Ok((steps, paths, pages))
     };
     let (mut steps, paths, mut pages) = resolve(&url)?;
+    if let Some(steps) = &steps {
+        steps.view_deadline(Duration::from_secs(args.timeout))?;
+    }
     // REF's pages, named as the current ones in their own folder.
     let other_pages = |url: &str| match &compare {
         Some(compare) => {
@@ -424,6 +431,12 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         None => Ok(Vec::new()),
     };
     let mut others = other_pages(&url)?;
+    // Steps open their own URLs, the target's only when they start on it. A served URL is on
+    // localhost, as the stand-in is.
+    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion);
+    let opened: Vec<&str> = steps.as_ref().map_or(vec![&url], |steps| steps.urls().collect());
+    let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
+    page::check_cookies(&setup, opened.into_iter().chain(listed))?;
     let chromium = tools::chromium().map_err(missing)?.path;
     if let Some(compare) = &compare {
         compare.clear()?;
@@ -449,12 +462,6 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         others = other_pages(&other.url)?;
     }
     pages.extend(others);
-    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion);
-    // Steps open their own URLs, the target's only when they start on it.
-    let opened: Vec<&String> = steps.as_ref().map_or(vec![&url], |steps| steps.urls().collect());
-    for url in opened.into_iter().chain(pages.iter().map(|(url, _)| url)) {
-        page::check_cookies(&setup, url)?;
-    }
     let load = Load {
         url,
         wait_for: args.wait_for,
@@ -569,11 +576,7 @@ fn output_paths(
         let scheme = scheme.map_or(String::new(), |name| format!("-{name}"));
         dir.join(format!("{stem}-{}{scheme}.{extension}", view.width))
     });
-    let paths: Vec<PathBuf> = paths.collect();
-    if paths.iter().collect::<HashSet<_>>().len() < paths.len() {
-        return Err(usage("the same width or scheme is listed twice"));
-    }
-    Ok(paths)
+    Ok(paths.collect())
 }
 
 /// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, and a local file
@@ -598,7 +601,7 @@ pub fn url_stem(url: &str) -> String {
 /// Takes one view and lists it in `files`, followed by its strips; with `--all`, each match
 /// and its strips.
 async fn capture(
-    browser: &Browser,
+    browser: Browser<'_>,
     plan: &Plan,
     load: &Load,
     view: View,
@@ -748,11 +751,7 @@ const HIDE_CARET: &str = "(() => {
 
 /// The captures of one view: the matches of `--selector`, the `--clip` box, the whole page or
 /// the viewport.
-async fn screenshot(
-    page: &chromiumoxide::Page,
-    plan: &Plan,
-    view: View,
-) -> Result<Vec<Vec<u8>>, Stop> {
+async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>, Stop> {
     let fits_view = |width: f64, height: f64| {
         width <= f64::from(view.width) && height <= f64::from(view.height)
     };
@@ -812,7 +811,7 @@ async fn screenshot(
         let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
         (Viewport { x: 0.0, y: 0.0, width, height, scale: 1.0 }, fits_view(width, height))
     } else {
-        let metrics = page.execute(GetLayoutMetricsParams::default()).await?.result;
+        let metrics = page.cdp()?.execute(GetLayoutMetricsParams::default()).await?.result;
         let visual = metrics.css_visual_viewport;
         let (width, height) =
             (f64::from(view.width) / visual.scale, f64::from(view.height) / visual.scale);
@@ -839,12 +838,7 @@ fn freeze(plan: &Plan) -> String {
 
 /// Captures `clip`, beyond the viewport unless it `fits`, after `--freeze` stops the
 /// animations again: a scroll to a match may have started new ones.
-async fn grab(
-    page: &chromiumoxide::Page,
-    plan: &Plan,
-    clip: Viewport,
-    fits: bool,
-) -> Result<Vec<u8>, Stop> {
+async fn grab(page: &Page, plan: &Plan, clip: Viewport, fits: bool) -> Result<Vec<u8>, Stop> {
     if plan.prepare.freeze {
         let _: bool = evaluate(page, freeze(plan)).await?;
     }
@@ -862,7 +856,7 @@ async fn grab(
         capture_beyond_viewport: Some(!fits),
         ..Default::default()
     };
-    let data = page.execute(params).await?.result.data;
+    let data = page.cdp()?.execute(params).await?.result.data;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
@@ -872,7 +866,7 @@ async fn grab(
 /// The whole-pixel box of the first element that matches `selector`, scrolled into view, and
 /// whether it fits the viewport.
 pub async fn element_clip(
-    page: &chromiumoxide::Page,
+    page: &Page,
     selector: &str,
     view: View,
 ) -> Result<(Viewport, bool), Stop> {
