@@ -617,7 +617,7 @@ The actions:
   document: the page's `hashchange` handlers run, and there is no load or network wait. Then
   `on-open` runs.
   The steps before the first `open` run on the target, opened the same way; a file that starts
-  with `open`, after its leading `clock` steps if any, does not load the target.
+  with `open`, after its leading `clock` and `route` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width`, `kit.height` and `kit.mobile`; `on-open` is the same. The step waits for the
@@ -679,6 +679,38 @@ The actions:
   the timers the page set before the step can no longer be cleared by the page. A leading
   `clock` step or `--clock` avoids that. When kit starts the view over in a fresh tab, the
   steps run again.
+- `route = "GLOB"` answers the tab's requests whose URL matches GLOB, from this step on and
+  across later opens, as Playwright's `page.route` does; GLOB reads as in `expect-url`. Of the
+  routes that match a request the newest answers, and a request no route matches goes to the
+  network. The `route` steps at the start of the file, before any other step, are in the tab
+  before its first page and `[page] setup` load. The answer:
+  - a response, with any of `status = N` (200 to 599, 200 by default), `body = "..."` or
+    `body-file = "PATH"` (relative to the steps file, read when kit reads the file),
+    `content-type = "..."` and `headers = { NAME = "VALUE" }`. The Content-Type is
+    `content-type`, else the type of `body-file`'s extension (`application/json` for
+    `.json`), else a `Content-Type` in `headers`; a body gets a `Content-Length` unless
+    `headers` holds one. CORS headers are the route's own to give;
+  - `abort = true`: a network error, `net::ERR_FAILED`;
+  - `delay = MS` alone: the request goes to the network after the pause. With a response or
+    `abort`, the pause comes before it.
+
+  A delayed request does not keep the network busy while it waits, so the page is ready, and
+  a `shot` takes its loading state, without waiting for it; a request the load event waits
+  for, such as an image in the HTML, still holds up the load. Once a tab has a route, kit
+  turns its cache off, as Playwright does, so cached requests reach the routes too. data: and
+  blob: URLs and requests a service worker answers never reach a route. After every view, kit
+  prints `warning: step 3 (route "**/api/feed"): answered no request` once for each `route`
+  step that answered no request in any view, with `view` null in `--json`. A loading state:
+
+  ```toml
+  [[steps]]
+  route = "**/api/feed"
+  delay = 5000
+  [[steps]]
+  open = "/feed"
+  [[steps]]
+  shot = "feed-loading"
+  ```
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
 `timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
@@ -686,9 +718,12 @@ sets its own limit. A mistake in the file exits with 2 before the browser starts
 step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
 `expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
-`js`, `shot`, `reload`, `back`, `forward`, `viewport`, `clock`, `scroll = "top"`/`"bottom"`
-or a `press` without `on`, two captures that write one
-file, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
+`js`, `shot`, `reload`, `back`, `forward`, `viewport`, `clock`, `route`,
+`scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one file, a
+`route` GLOB that `expect-url` would refuse, a `route` with no answer, `abort` with a response
+key, `body` with `body-file`, a `body-file` kit cannot read, a status outside 200 to 599, a
+header name that is not a token, a line break in a header value, a response key without
+`route`, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
 URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
 step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
@@ -820,7 +855,8 @@ The lines come in the order of the run, captures among them; page errors and con
 of a view follow its lines once each as `warning 1440px: page error: ...`. The last line counts
 the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1 after every view ran. `--json`
 prints the captures and a `{result, view, step, action, text}` object per line, with `result`
-`ok`, `fail`, `value` or `warning`.
+`ok`, `fail`, `value` or `warning`, and `view` null for the unused-route warnings, which
+follow every view's lines.
 
 Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440 and
 390, `--full`), compared with `kit img diff`.

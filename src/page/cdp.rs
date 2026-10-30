@@ -13,10 +13,14 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
     SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetLocaleOverrideParams,
     SetTimezoneOverrideParams, SetTouchEmulationEnabledParams, SetUserAgentOverrideParams,
 };
+use chromiumoxide::cdp::browser_protocol::fetch::{
+    self, ContinueRequestParams, EventRequestPaused, FailRequestParams, FulfillRequestParams,
+    HeaderEntry, RequestPattern, RequestStage,
+};
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, InitiatorType,
-    ResourceType, SetCookiesParams,
+    CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
+    InitiatorType, ResourceType, SetCacheDisabledParams, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
@@ -29,8 +33,10 @@ use chromiumoxide::cdp::js_protocol::runtime::{
 use chromiumoxide::error::CdpError;
 use futures::StreamExt;
 use futures::stream::select_all;
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::net::{Event, Listening, Net};
+use super::route::{Paused, Reply};
 use super::{Area, Clip, Cookie, Engine, Grab, Setup, Shown, Stop};
 use crate::browser::{self, View};
 use crate::output::usage;
@@ -360,6 +366,59 @@ impl Tab {
             }
         });
         Ok(Listening(task))
+    }
+
+    /// Pauses every request of the page, after turning its cache off as Playwright does while
+    /// routes are on, so cached requests reach the routes too, and reports each to `paused`.
+    pub async fn intercept(&self, paused: UnboundedSender<Paused>) -> Result<Answers, Stop> {
+        let page = &self.page;
+        let mut events = page.event_listener::<EventRequestPaused>().await?;
+        page.execute(SetCacheDisabledParams::new(true)).await?;
+        let pattern =
+            RequestPattern::builder().url_pattern("*").request_stage(RequestStage::Request);
+        page.execute(fetch::EnableParams::builder().pattern(pattern.build()).build()).await?;
+        let task = tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                let fragment = event.request.url_fragment.as_deref().unwrap_or_default();
+                let url = format!("{}{fragment}", event.request.url);
+                let request = event.network_id.as_ref().map(|id| id.inner().clone());
+                let id = event.request_id.inner().clone();
+                if paused.send(Paused { id, request, url }).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Answers { page: page.clone(), _pausing: Arc::new(Listening(task)) })
+    }
+}
+
+/// Answers to the requests `Tab::intercept` paused, through the Fetch domain.
+#[derive(Clone)]
+pub struct Answers {
+    page: Page,
+    /// The task that reports the paused requests, stopped with the last answer.
+    _pausing: Arc<Listening>,
+}
+
+impl Answers {
+    /// Fulfills the request, fails it as a network error does, or with no reply continues it.
+    pub async fn answer(&self, paused: &Paused, reply: Option<&Reply>) -> Result<()> {
+        let id = fetch::RequestId::new(paused.id.clone());
+        match reply {
+            None => drop(self.page.execute(ContinueRequestParams::new(id)).await?),
+            Some(Reply::Abort) => {
+                drop(self.page.execute(FailRequestParams::new(id, ErrorReason::Failed)).await?)
+            }
+            Some(Reply::Fulfill { status, headers, body }) => {
+                let mut params = FulfillRequestParams::new(id, *status);
+                let headers = headers.iter().map(|(name, value)| HeaderEntry::new(name, value));
+                params.response_headers = Some(headers.collect());
+                let body = base64::engine::general_purpose::STANDARD.encode(body);
+                params.body = Some(body.into());
+                drop(self.page.execute(params).await?);
+            }
+        }
+        Ok(())
     }
 }
 

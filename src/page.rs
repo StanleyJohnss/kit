@@ -21,8 +21,10 @@ pub mod cdp;
 pub mod clock;
 pub mod glob;
 pub mod net;
+pub mod route;
 
 use net::{Listening, Net};
+use route::{Route, Routing};
 
 /// The pause once fonts have loaded, unless a command is told otherwise.
 pub const SETTLE: Duration = Duration::from_millis(400);
@@ -519,7 +521,8 @@ impl Browser<'_> {
     async fn page(self, view: View, setup: &Setup) -> Result<Page> {
         match self {
             Browser::Chromium(browser) => {
-                Ok(Page { driver: Driver::Chromium(browser.page(view, setup).await?) })
+                let driver = Driver::Chromium(browser.page(view, setup).await?);
+                Ok(Page { driver, routes: Routing::default() })
             }
         }
     }
@@ -537,6 +540,8 @@ pub fn run<T>(
 /// A page in a context of its own, in whichever browser the command runs.
 pub struct Page {
     driver: Driver,
+    /// The routes the steps gave the page, answered the same way in every engine.
+    routes: Routing,
 }
 
 enum Driver {
@@ -667,9 +672,26 @@ impl Page {
     /// Reports the main frame's documents, the requests and the page's errors to `net` until
     /// the `Listening` is dropped.
     pub async fn listen(&self, net: Arc<Mutex<Net>>) -> Result<Listening, Stop> {
+        // A request a route delays stays out of this open's network idle.
+        self.routes.track(&net);
         match &self.driver {
             Driver::Chromium(tab) => tab.listen(net).await,
         }
+    }
+
+    /// Answers the requests whose URL matches `route` as it says, from now on in this page,
+    /// across its documents; of the page's routes the newest that matches answers. The first
+    /// route makes the engine pause every request of the page.
+    pub async fn route(&self, route: Arc<Route>) -> Result<(), Stop> {
+        if !self.routes.add(route) {
+            return Ok(());
+        }
+        let (sender, paused) = tokio::sync::mpsc::unbounded_channel();
+        let answers = match &self.driver {
+            Driver::Chromium(tab) => route::Answers::Chromium(tab.intercept(sender).await?),
+        };
+        self.routes.serve(paused, answers);
+        Ok(())
     }
 }
 
