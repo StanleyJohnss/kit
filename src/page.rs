@@ -706,9 +706,9 @@ impl Prelude {
         for entry in &setup.before {
             let label = entry.label();
             let (Before::Visit(path) | Before::Request(Request { request: path, .. })) = entry;
-            let url = base
-                .join(path)
-                .map_err(|error| usage(format!("[page] setup: {label}: {error}")))?;
+            let url = base.join(path).map_err(|error| {
+                usage(format!("[page] setup: {label}: not a path or URL ({error})"))
+            })?;
             let entry = match entry {
                 Before::Visit(_) => Entry::Visit(Box::new(Load {
                     url: url.into(),
@@ -753,15 +753,31 @@ impl Prelude {
         for (index, (label, entry)) in self.entries.iter().enumerate() {
             let prefix = format!("[page] setup: {label}");
             let fail = |error: anyhow::Error| Stop::Failed(error.context(prefix.clone()));
+            // The time the entry gets, which earlier entries may have cut below --timeout.
+            let given = deadline.saturating_duration_since(Instant::now());
+            let within = match given.as_secs_f64().round() < self.timeout.as_secs_f64() {
+                true => format!(
+                    "{} (--timeout {}s, less what came before)",
+                    seconds(given),
+                    self.timeout.as_secs()
+                ),
+                false => seconds(given),
+            };
             let status = match entry {
                 Entry::Visit(load) => {
                     let work =
                         async |page: &Page, watch: &Watch| settled(page, watch, deadline).await;
                     match open_with(page, load, deadline, &work, true).await {
                         // A page that never went idle leaves the target no time.
-                        Ok(_) if Instant::now() >= deadline => {
-                            let seconds = self.timeout.as_secs();
-                            return Err(fail(anyhow!("still busy after --timeout {seconds}s")));
+                        Ok(visit) if visit.warnings.iter().any(|warning| busy(warning)) => {
+                            let others = visit.warnings.iter().filter(|warning| !busy(warning));
+                            let text = std::iter::once(format!(
+                                "the network was still busy after {within}"
+                            ))
+                            .chain(others.cloned())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                            return Err(fail(anyhow!(text)));
                         }
                         Ok(visit) => {
                             let prefixed = |text: &String| format!("{prefix}: {text}");
@@ -771,15 +787,14 @@ impl Prelude {
                         }
                         Err(Stop::Failed(error)) => return Err(fail(error)),
                         Err(Stop::Reloaded(cause)) => {
-                            let cause = cause.map(|cause| cause.context(prefix.clone()));
-                            return Err(Stop::Reloaded(cause));
+                            let cause = cause.unwrap_or_else(|| anyhow!("the page navigated"));
+                            return Err(Stop::Reloaded(Some(cause.context(prefix.clone()))));
                         }
                     }
                 }
                 Entry::Request(url, init, safe) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
                     let (url, ms) =
-                        (serde_json::Value::from(url.as_str()), left.as_millis().max(1));
+                        (serde_json::Value::from(url.as_str()), given.as_millis().max(1));
                     let script = format!(
                         "fetch({url}, Object.assign({init}, {{ signal: AbortSignal.timeout({ms}) }})).then(
   (response) => response.status,
@@ -789,14 +804,13 @@ impl Prelude {
   }},
 )"
                     );
-                    if !safe {
+                    let result = evaluate_reached::<i32>(page, script).await;
+                    // A request that may have gone out is not sent again.
+                    if !safe && result.as_ref().map_or_else(|(_, reached)| *reached, |_| true) {
                         self.sent.set(Some(index));
                     }
-                    match evaluate::<i32>(page, script).await {
-                        Ok(-1) => {
-                            let seconds = self.timeout.as_secs();
-                            return Err(fail(anyhow!("no answer within --timeout {seconds}s")));
-                        }
+                    match result.map_err(|(stop, _)| stop) {
+                        Ok(-1) => return Err(fail(anyhow!("no answer within {within}"))),
                         Ok(status) => status,
                         Err(Stop::Failed(error)) => return Err(fail(error)),
                         Err(stop) => return Err(stop),
@@ -819,6 +833,19 @@ impl Prelude {
     }
 }
 
+/// Whether a load warning says the network-idle wait ran out of time.
+fn busy(warning: &str) -> bool {
+    warning.starts_with("the network was still busy after")
+}
+
+/// A duration for messages: whole seconds, or milliseconds under one.
+fn seconds(time: Duration) -> String {
+    match time.as_secs_f64().round() as u64 {
+        0 => format!("{}ms", time.as_millis()),
+        seconds => format!("{seconds}s"),
+    }
+}
+
 /// The status of the page a setup entry opened, once the navigations it started by itself,
 /// up to `FOLLOWS`, have been followed to a ready document; one still going after them is a
 /// reload.
@@ -828,9 +855,13 @@ async fn settled(page: &Page, watch: &Watch, deadline: Instant) -> Result<i32, S
         match evaluate::<i32>(page, STATUS.into()).await {
             // The frame may show a new document before its events reach kit.
             Ok(status) if watch.pending().is_none() => {
-                let shown = page.shown(deadline).await.and_then(Result::ok);
+                let asked = Instant::now();
+                let Some(shown) = page.shown(deadline).await else {
+                    let (url, seconds) = (watch.load.bare_url(), asked.elapsed().as_secs());
+                    return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
+                };
                 let document = watch.document.lock().unwrap().0.clone();
-                if shown.map(|shown| shown.document) == document {
+                if Some(shown?.document) == document {
                     return Ok(status);
                 }
             }

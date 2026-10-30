@@ -89,8 +89,9 @@ come from the transcript study described there.
       request, which has no page to run in, exit 2 before the browser starts. A page or
       request answered outside 200 to 299 fails the capture with exit 1,
       `[page] setup: /reset: the server answered 500`, and so do a page that does not load or
-      is still busy at `--timeout`, and a request without an answer within it
-      (`no answer within --timeout 30s`). A page still navigating after three navigations is
+      whose network is still busy at `--timeout`, and a request without an answer within it;
+      the message gives the time the entry had, `no answer within 12s (--timeout 30s, less
+      what came before)`. A page still navigating after three navigations is
       a reload. The target then opens with a new navigation, even when it differs from the
       last setup page only by its `#fragment`. `kit shot` runs the list before each capture's
       target, and with `--steps` once per tab before the first `open`; `kit probe` and
