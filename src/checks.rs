@@ -43,8 +43,8 @@ pub struct Selection {
 #[derive(Serialize, Deserialize)]
 pub struct StageRun {
     pub name: String,
-    /// ok, failed or skipped; `interrupted` when a signal cut it short, `not run`
-    /// when its slots stayed busy or the run ended before it started.
+    /// ok, failed or skipped; `interrupted` when a signal cut it short, `error` when an error
+    /// in kit did, `not run` when its slots stayed busy or the run ended before it started.
     pub status: String,
     pub seconds: f64,
 }

@@ -270,8 +270,8 @@ struct StageResult {
     log: Option<PathBuf>,
     note: Option<String>,
     /// The status the record of runs gets instead, for a result that says nothing about the
-    /// code: `interrupted` for a stage a signal cut short, `not run` for one whose
-    /// slots stayed busy.
+    /// code: `interrupted` for a stage a signal cut short, `error` for one an error in kit cut
+    /// short, `not run` for one whose slots stayed busy.
     #[serde(skip)]
     recorded: Option<&'static str>,
 }
@@ -420,8 +420,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
-    let (dir, _held) = run_dir(&base)?;
-    prune(&base, &dir, keep);
+    let (dir, _held) = {
+        let _dirs = dirs_lock(&base)?;
+        let made = run_dir(&base)?;
+        prune(&base, &made.0, keep);
+        made
+    };
     let started = Instant::now();
     // After SIGHUP the terminal may be gone, and println! would panic.
     let show = |result: &StageResult| {
@@ -490,13 +494,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             let result = match outcome {
                 Ok(result) => result,
                 Err(stage_error) => {
-                    // A stage cut short has not passed, so --rerun-failed runs it again. Only a
-                    // signal makes it no result of the code; any other error is a failure.
+                    // A stage cut short has not passed, so --rerun-failed runs it again. Neither
+                    // a signal nor an error in kit is a result of the code, so the record says
+                    // `interrupted` or `error`.
                     let note = Some(format!("{stage_error:#}"));
                     error.get_or_insert(stage_error);
                     let name = stages[index].name.clone();
                     let log = Some(log);
-                    let recorded = (process::interrupted() != 0).then_some("interrupted");
+                    let cut = if process::interrupted() != 0 { "interrupted" } else { "error" };
+                    let recorded = Some(cut);
                     let (status, seconds) = ("failed", 0.0);
                     let failed = StageResult { name, status, seconds, log, note, recorded };
                     done[index] = Some(failed);
@@ -689,15 +695,33 @@ fn keep() -> Result<usize> {
     }
 }
 
-/// A new directory for this run's logs, named by the local time, and a shared lock on it that
-/// keeps `prune` in other runs from removing it while this run holds the lock.
-fn run_dir(base: &Path) -> Result<(PathBuf, File)> {
+/// Creates `base` and takes the exclusive flock `<state>/test/dirs-<hash of base>.lock`, which a
+/// run holds while it makes and locks its directory and prunes, so no prune finds a new run's
+/// directory before its run holds it.
+fn dirs_lock(base: &Path) -> Result<File> {
     fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
+    let base = fs::canonicalize(base).with_context(|| format!("reading {}", base.display()))?;
+    let dir = state_dir()?.join("test");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(format!("dirs-{}.lock", root_hash(&base)));
+    let lock = File::options().create(true).append(true).open(&path);
+    let lock = lock.with_context(|| format!("opening {}", path.display()))?;
+    lock.lock().with_context(|| format!("locking {}", path.display()))?;
+    Ok(lock)
+}
+
+/// A new directory for this run's logs in `base`, named by the local time, and a shared lock on
+/// it that keeps `prune` in other runs from removing it while this run holds the lock.
+fn run_dir(base: &Path) -> Result<(PathBuf, File)> {
     let stamp = stamp(false);
-    // After the runs of this second, also those `prune` removed, so names keep their order.
+    // A stamp at or before the newest run's, after a run in the same second or a clock that went
+    // back, takes that run's name with the next number, so names keep the order runs started in.
     let names = dirs(base).with_context(|| format!("reading {}", base.display()))?;
-    let after = names.iter().filter_map(|name| run_key(name)).filter(|key| key.0 == stamp);
-    for n in after.map(|key| key.1).max().unwrap_or(0) + 1.. {
+    let (stamp, first) = match names.iter().filter_map(|name| run_key(name)).max() {
+        Some((newest, n)) if newest >= stamp.as_str() => (newest.to_owned(), n + 1),
+        _ => (stamp, 1),
+    };
+    for n in first.. {
         let dir = match n {
             1 => base.join(&stamp),
             n => base.join(format!("{stamp}-{n}")),
@@ -956,9 +980,11 @@ fn run_stage(
         return Err(error);
     }
     let finished = process::finish(&mut child, started, started + timeout, process::Stop::Grace);
-    let forgotten = process::forget(key, pid);
+    // The stage has ended, so a pidfile left behind is a warning and its result stands.
+    if let Err(error) = process::forget(key, pid) {
+        let _ = writeln!(io::stderr(), "kit: warning: {error:#}");
+    }
     let (end, status, seconds) = finished?;
-    forgotten?;
     let what = match (&end, status.code(), status.signal()) {
         (End::Interrupted, ..) => "interrupted".to_owned(),
         (End::TimedOut, ..) => "timed out".to_owned(),
@@ -1089,14 +1115,17 @@ mod tests {
         fs::write(base.join("20261029-090000/backup.tar"), "x").unwrap();
         let held = File::open(base.join("20261029-110000")).unwrap();
         held.lock_shared().unwrap();
-        prune(&base, &base.join("20261029-120000"), 1);
+        // A run from a clock that was ahead: the new run's name follows it, so it is the newest.
+        fs::create_dir_all(base.join("20991231-000000")).unwrap();
+        let (made, _made_held) = run_dir(&base).unwrap();
+        prune(&base, &made, 1);
         let mut left: Vec<String> = fs::read_dir(&base)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
         fs::remove_dir_all(&base).unwrap();
-        assert_eq!(left, ["20261029-090000", "20261029-110000", "20261029-120000", "notes"]);
+        assert_eq!(left, ["20261029-090000", "20261029-110000", "20991231-000000-2", "notes"]);
     }
 
     fn stages(toml: &str) -> TestConfig {
@@ -1105,19 +1134,21 @@ mod tests {
 
     #[test]
     fn a_stage_cut_short_or_kept_from_its_slots_is_recorded_as_such() {
-        let config = stages("[unit]\ncommand = \"true\"\n[e2e]\ncommand = \"true\"\n");
+        let config = stages(
+            "[unit]\ncommand = \"true\"\n[lint]\ncommand = \"true\"\n[e2e]\ncommand = \"true\"\n",
+        );
         let picked: Vec<&Stage> = config.stages.iter().collect();
-        let cut = StageResult {
-            name: "unit".into(),
+        let cut = |name: &str, recorded| StageResult {
+            name: name.into(),
             status: "failed",
             seconds: 0.0,
             log: None,
             note: None,
-            recorded: Some("interrupted"),
+            recorded: Some(recorded),
         };
-        let runs = stage_runs(&picked, &[cut]);
+        let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")]);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
-        assert_eq!(statuses, ["interrupted", "not run"]);
+        assert_eq!(statuses, ["interrupted", "error", "not run"]);
     }
 
     #[test]
