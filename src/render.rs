@@ -20,7 +20,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_json, usage};
-use crate::page::{self, Load, Page, Setup, Stop, evaluate};
+use crate::page::{self, Clip, Load, Page, Setup, Stop, evaluate};
 use crate::project::{Project, absolute, default_out, words};
 use crate::shot::{Scheme, element_clip};
 use crate::{serve, slot, tools};
@@ -783,7 +783,7 @@ async fn capture(
         Some(selector) => element_clip(page, selector, view).await?,
         None => {
             let (width, height) = (f64::from(view.width), f64::from(view.height));
-            (Viewport { x: 0.0, y: 0.0, width, height, scale: 1.0 }, true)
+            (Clip { x: 0.0, y: 0.0, width, height }, true)
         }
     };
     let css = (clip.width as u32, clip.height as u32);
@@ -796,7 +796,7 @@ async fn capture(
     let params = CaptureScreenshotParams {
         format: Some(format),
         quality,
-        clip: Some(clip),
+        clip: Some(Viewport::from(clip)),
         capture_beyond_viewport: Some(!fits),
         ..Default::default()
     };
