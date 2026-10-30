@@ -432,17 +432,17 @@ Flags, with what agents used in ~480 scratch scripts:
   Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
   once, at that moment, and none runs after. An exception one of them throws is a
   `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
-  for network idle (a page with an event stream, a long poll or a dev server's reload socket
-  never gets there, and has a warning), then for fonts and `--settle`, before it hides,
-  unsticks or scrolls anything. A frame drawn from the `requestAnimationFrame` timestamp or
-  `performance.now()`, which read 10000, is then the same in every run, and with `--clock` so
-  is one drawn from `Date`. A frame that counts its callbacks still depends on how long the
-  page took to load. A page or same-origin frame whose load and waits took longer than 10 s
-  stops where it is, with the warning `--freeze-scripts: the page ran past 10s of script
-  time…` (or `the frame URL`). A page that the timers navigate is followed and captured with
-  its scripts running, with the warning `--freeze-scripts: the page navigated when its clock
-  moved on to 10s…`. The document and its same-origin frames stop; workers and frames of
-  other origins run on. It does not go with `--steps`.
+  for network idle (a page with a long poll never gets there, and has a warning), then for
+  fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
+  `requestAnimationFrame` timestamp or `performance.now()`, which read 10000, is then the same
+  in every run, and with `--clock` so is one drawn from `Date`. A frame that counts its
+  callbacks still depends on how long the page took to load. A page or same-origin frame
+  whose load and waits took longer than 10 s stops where it is, with the warning
+  `--freeze-scripts: the page ran past 10s of script time…` (or `the frame URL`). A page that
+  the timers navigate is followed and captured with its scripts running, with the warning
+  `--freeze-scripts: the page navigated when its clock moved on to 10s…`. The document and
+  its same-origin frames stop; workers and frames of other origins run on. It does not go
+  with `--steps`.
 - `--wait-for CSS` waits until a match, in the document or an open shadow root as the selectors
   of steps find it, is visible: a box that is not empty and no `visibility: hidden`, or for an
   element with `display: contents`, a visible child element or text.
@@ -520,7 +520,11 @@ Each capture:
 1. opens the target in a fresh browser context with the `[page]` setup in place before the
    page's scripts run: the clock, consent and `storage` in `localStorage`, `init`, `cookies`,
    reduced motion, the time zone, the locale, after the pages and requests of `setup`;
-2. waits for network idle: no requests for 500 ms in the document now shown;
+2. waits for network idle, which kit counts by Playwright's rule: the document now shown has
+   fired its load event, or failed to load, and no request of the page's frames or their
+   CORS preflights has been in flight for 500 ms since it came. Favicons, event streams,
+   WebSockets and the requests of workers do not count, and the requests of the documents
+   it replaced end when it comes;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
    page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
    again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
@@ -1930,6 +1934,7 @@ branch_prefix = "agent/"        # default: none
 sparse = ["/src/", "/*.toml"]   # git sparse-checkout set --no-cone; default: everything
 bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 worktrees = "~/.codex/worktrees/{name}/app"   # default: ".claude/worktrees"
+base = "trunk"                  # without an origin; default: main, else master
 ```
 
 `worktrees` is relative to the main checkout, absolute or under `~/`; `{name}` in it stands for
@@ -1957,6 +1962,28 @@ other failures do, and `kit shot --compare` exits 2 (`... or compare another REF
 its temporary worktree. start and candidate print the sub-project's folder in the new
 worktree, where its task commands run, on a line `project: FOLDER`, and as `project` in
 `--json`.
+
+In a repository without an origin (`git remote get-url origin` fails) the task commands work
+locally, at the top and in a sub-project alike. The base is the local branch `[task] base`
+names, else `main`, else `master`, whatever the main checkout has checked out. A `[task] base`
+that does not exist exits 2; when none of them exists, the commands that need the base (start
+without `--from`, sync, `sync --check` and candidate without `--onto`, land) exit 2 asking for
+`[task] base`. start branches from it without a fetch, takes `[task]` from the checkout, and
+records the commit it started from in git's config as `branch.BRANCH.kitStart` (with an origin
+too; a failure to record it removes the new worktree and branch). sync merges the base (git's
+message `Merge branch 'main' into feat/x`) and moves `kitStart` along when the branch had no
+commits of its own; `sync --check` and candidate default `--onto` to it. land needs no Gitea
+and no PR: the task merged when its branch's tip, or without a branch its worktree's HEAD, is
+in the base and differs from `kitStart` (a branch kit did not start has none). A task with no
+commits of its own exits 1 with `t1 has no commits of its own; use --drop to remove it`, an
+unmerged one deletes nothing and exits 1. land prints `skipped origin/BRANCH: no origin`,
+removes the worktree when its HEAD is in the base and deletes the local branch, by the rules
+below; with neither a branch nor a worktree it still removes `runtime/NAME/` and the
+candidate and prints what it skipped, and without `runtime/NAME/` either it exits 1 with
+`BRANCH has no branch or worktree to land`. `--drop` skips the PR and the remote branch with
+`no origin`, and keeps a detached worktree only when its HEAD is outside the local branch;
+when no base exists it drops only a branch kit started. An `origin/X` for `--from` or `--onto`
+exits 2. `kit pr` and `kit issue` still exit 2 without an origin.
 
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
@@ -2333,9 +2360,27 @@ and removes its pidfile. It never matches processes by name.
 **`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended, under
 the flock that starts take, and leaves the pidfile of a server a start is busy with; it never
-signals a process. `--json` prints the results of all three commands as structured data; for
-`start` it adds `started` (whether this call started the server) and `ready_after` (the
-seconds it took to answer, null when it was already running).
+signals a process. `--all` adds a line for every TCP listener a connection to loopback reaches
+(on 127.0.0.0/8, ::1, 0.0.0.0 or ::; `::ffff:127.0.0.1` shows as 127.0.0.1), by port and
+address, and then removes nothing: `4321 127.0.0.1 pid 777 node astro dev in /home/u/dev/appdock (kit dev web)`. The
+command line and directory are the lowest pid's of those that hold the socket, and the
+directory is shown as the nearest folder above it with `.git`, as it is when there is none,
+and as `/path (deleted)` when it was removed. The mark in parentheses is `kit dev NAME` when
+the process's group is that of a dev server, `kit browser`, `kit test`, `kit run` or `kit ssh`
+when it is that of another running process with a kit pidfile, `kit port lock` when kit's lock
+on the port is held by a process of the listener's group or of a kit group, as for a
+container's port proxy of a dev server (on Linux, from `/proc/locks`; kit never takes the lock
+to find out), `kit port lease` when
+the port has a `kit port` lease that has not ended, and `not kit` otherwise. A socket of
+another user's process has the pid `-` and neither command nor folder. On Linux kit reads
+`/proc/net/tcp` and `tcp6` and finds the pids through the `socket:[INODE]` links of its own
+processes' descriptors; on the Mac it runs `lsof`, which lists only the user's own sockets,
+and exits 3 without it (unverified on a Mac). `--json` prints the results of all three
+commands as structured data; for `start` it adds `started` (whether this call started the
+server) and `ready_after` (the seconds it took to answer, null when it was already running),
+and `ls --all` prints `{servers, listeners}` with `port`, `address`, `pid`, `command`,
+`worktree` and `kit` (null for `not kit`) for each listener, while plain `ls` keeps its array
+of servers.
 
 **`kit dev serve DIR --port P`** serves the folder DIR the way static hosting does, in the
 foreground until a signal. It is meant for `[dev] command` (`kit dev serve dist --port {port}`)
@@ -3361,7 +3406,7 @@ run, kit writes nothing and exits 1. Right before each rename kit checks the siz
 more; a change found then stops the run, and kit lists the files it wrote before it. A write
 that lands between that last check and the rename is lost.
 
-## kit ssh run, kit ssh read, kit ssh put, kit deploy
+## kit ssh run, kit ssh read, kit ssh put, kit ssh diff, kit deploy
 
 **`ssh run ALIAS SCRIPT [--write] [--sudo] [--out F] [--timeout 60] [--lines 80]`** runs a local script
 on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
@@ -3414,9 +3459,9 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   signal exits 128 + the signal. Once ssh has ended, kit puts the signals' handlers back, so a
   signal during the reading of a long log stops kit at once. On Linux ssh also dies with kit,
   so a kit killed with SIGKILL leaves no ssh behind. On the Mac such an ssh keeps running.
-  For `ssh read` and `ssh run` without `--write` it has a pidfile `ssh-<kit pid>-<ssh pid>`
-  in kit's state directory, and the next `kit ssh run` or `kit ssh read` that finds one whose
-  kit is gone sends that ssh process alone SIGTERM, then SIGKILL after 5 s, and prints
+  For `ssh read`, `ssh diff` and `ssh run` without `--write` it has a pidfile
+  `ssh-<kit pid>-<ssh pid>` in kit's state directory, and the next `kit ssh run`,
+  `kit ssh read` or `kit ssh diff` that finds one whose kit is gone sends that ssh process alone SIGTERM, then SIGKILL after 5 s, and prints
   `kit: stopped ssh-…, pid N`; a ControlMaster or `ProxyCommand` in its group goes on. When
   that ssh has already ended (always on Linux), or kit could not record its start time, kit
   only removes the pidfile. The script on the host gets no signal from this either and runs
@@ -3633,6 +3678,57 @@ web:/etc/nginx/nginx.conf: written, 4 KB (was 3 KB)
 web:/etc/nginx/verifio.conf: new, 1 KB
 $ kit ssh put web nginx.conf /etc/nginx/ --sudo
 web:/etc/nginx/nginx.conf: unchanged
+```
+
+**`ssh diff ALIAS REMOTE [REF:]LOCAL [--lines 80] [--timeout 60]`** compares a file or
+directory on a host with the working tree or a commit, file by file, by SHA-256. It only reads
+on the host, so auto mode can take it for a read.
+
+- LOCAL is a file or directory of the working tree; in a directory kit takes the regular files
+  below it, leaving out `.git` and links. A LOCAL that does not exist but has a `:` is
+  `REF:PATH`, a path of the commit or tree REF relative to the repository root, also from a
+  sub-project, `HEAD:` for the whole tree. kit reads it from
+  `git --literal-pathspecs archive --format=tar REF -- PATH`, as `kit deploy` ships it:
+  `export-ignore`, `export-subst` and the `eol` attributes apply, and links and submodules
+  are left out. A REF git does not know, a PATH not in it or with `..`, a file PATH that
+  `export-ignore` leaves out or that is a link, and a LOCAL that is missing exit 2.
+- REMOTE is a path on the host; a relative path, or one starting with `~/`, is in the ssh
+  user's home directory. kit runs a POSIX sh script through `ssh -o BatchMode=yes -T`, so a
+  host without bash runs it too. It only reads and tests each entry itself: for a directory
+  it walks `find . -name .git -prune -o -type d -exec sh -c … \; -prune -o -type f -exec …`,
+  so it leaves out `.git` and links, reports each directory the ssh user may not list or
+  search and leaves out what is below it, reports each file the user may not read, and hashes
+  the others with one `sha256sum` per batch of find through `xargs -0` (a name with a newline,
+  a carriage return or `\` gets a call of its own); for a file it runs `sha256sum < REMOTE`.
+  The answer is NUL-separated records, so any byte in a name comes through, and paths are
+  compared as bytes. A file removed during the walk counts as missing on the host; a failure
+  of find, or a file sha256sum cannot read, exits 1 with the host's message. A REMOTE that is
+  missing makes
+  every local file `missing on host`; a REMOTE below a directory the user may not search, or
+  one it may not read, makes them `unreadable on host`. A REMOTE that is neither a file nor a
+  directory, a file against a directory either way, also one the user may not read, and a
+  host without `sha256sum` exit 1.
+- kit prints the files that are not the same, sorted by path, as `differs PATH`,
+  `missing on host PATH`, `only on host PATH` and `unreadable on host PATH`, the first
+  `--lines` of them, then `(M more; the first N shown)`, then a summary line. The local files
+  below an unreadable directory are `unreadable on host`, and so is the directory when no
+  local file is below it. A name that is not UTF-8 or holds a newline or another control
+  character is printed quoted, with `\xNN` and `\n` escapes.
+- The exit code is 0 when every file is the same, else 1. `--json` prints `host`, `remote`,
+  `local`, the counts `same`, `differ`, `missing`, `only_on_host` and `unreadable`, `seconds`
+  and `files`, every file with its `path` (bytes that are not UTF-8 replaced) and `status`
+  (`same`, `differs`, `missing`, `only-on-host`, `unreadable`). `--timeout` bounds the ssh
+  call; a timeout or a signal kills ssh's process group, and its pidfile lets the next
+  `kit ssh run`, `read` or `diff` stop an ssh a killed kit left, as for `ssh read`. When ssh exits 255, kit
+  prints ssh's error lines before `no connection or login`.
+
+```
+$ kit ssh diff web /srv/app/current/server HEAD:server
+differs index.js
+missing on host lib/mail.js
+only on host public/robots.txt
+web:/srv/app/current/server vs HEAD:server: 40 same, 1 differ, 1 missing, 1 only on host
+kit: web:/srv/app/current/server: 3 of 43 files not the same as HEAD:server
 ```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
