@@ -4,12 +4,9 @@
 pub mod check;
 pub mod pipe;
 
-use std::pin::pin;
 use std::process::Command;
-use std::time::Duration;
 
 use anyhow::Result;
-use futures::future::{Either, select};
 
 use crate::browser::{self, Signals};
 use crate::process;
@@ -19,8 +16,8 @@ use self::pipe::Pipe;
 
 /// Starts the WebKit `found` names with the proxy from the environment, runs `work` with it and
 /// closes it. Ctrl-C, SIGTERM and SIGHUP close it too, and kit then exits with 128 + the signal.
-/// `timeout` bounds each call's wait for its answer.
-pub fn run<T>(found: &Found, timeout: Duration, work: impl AsyncFnOnce(&Pipe) -> T) -> Result<T> {
+/// `work` bounds its own calls with a deadline.
+pub fn run<T>(found: &Found, work: impl AsyncFnOnce(&Pipe) -> T) -> Result<T> {
     let mut command = Command::new(&found.path);
     command.args(["--inspector-pipe", "--headless", "--no-startup-window"]).args(proxy_flags()?);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -30,38 +27,29 @@ pub fn run<T>(found: &Found, timeout: Duration, work: impl AsyncFnOnce(&Pipe) ->
         if process::interrupted() != 0 {
             browser::interrupted(128 + process::interrupted());
         }
-        let pipe = Pipe::spawn(command, timeout)?;
-        let outcome = match select(pin!(work(&pipe)), pin!(signals.next())).await {
-            Either::Left((value, _)) => Ok(value),
-            Either::Right((code, _)) => Err(code),
-        };
+        let pipe = Pipe::spawn(command)?;
+        let outcome = signals.race(work(&pipe)).await;
         pipe.close().await;
-        match outcome {
-            Ok(value) => Ok(value),
-            Err(code) => browser::interrupted(code),
-        }
+        outcome.or_else(|code| browser::interrupted(code))
     })
 }
 
-/// The proxy from the environment as WebKit's flags. On Linux GIO, unlike Chromium, does not
+/// The proxy from the environment as WebKit's flags. GIO on Linux, unlike Chromium, does not
 /// skip loopback by itself, so localhost, 127.0.0.1 and ::1 always bypass the proxy.
 fn proxy_flags() -> Result<Vec<String>> {
     let Some((value, variable)) = tools::proxy() else { return Ok(Vec::new()) };
-    let mut flags = vec![format!("--proxy={}", browser::proxy_server(&value, variable, "WebKit")?)];
+    let proxy = format!("--proxy={}", browser::proxy_server(&value, variable, "WebKit")?);
     let no_proxy = tools::no_proxy().unwrap_or_default();
-    if tools::MAC {
-        if !no_proxy.is_empty() {
-            flags.push(format!("--proxy-bypass-list={no_proxy}"));
+    let mut hosts: Vec<&str> =
+        no_proxy.split(',').map(str::trim).filter(|host| !host.is_empty()).collect();
+    for loopback in ["localhost", "127.0.0.1", "::1"] {
+        if !hosts.contains(&loopback) {
+            hosts.push(loopback);
         }
-    } else {
-        let mut hosts: Vec<&str> =
-            no_proxy.split(',').map(str::trim).filter(|host| !host.is_empty()).collect();
-        for loopback in ["localhost", "127.0.0.1", "::1"] {
-            if !hosts.contains(&loopback) {
-                hosts.push(loopback);
-            }
-        }
-        flags.extend(hosts.into_iter().map(|host| format!("--ignore-host={host}")));
     }
-    Ok(flags)
+    if tools::MAC {
+        return Ok(vec![proxy, format!("--proxy-bypass-list={}", hosts.join(","))]);
+    }
+    let ignore = hosts.into_iter().map(|host| format!("--ignore-host={host}"));
+    Ok([proxy].into_iter().chain(ignore).collect())
 }

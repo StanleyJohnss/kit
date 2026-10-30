@@ -15,7 +15,7 @@ use crate::{Ctx, slot, tools};
 pub struct Args {
     /// The page to open.
     url: String,
-    /// Seconds to wait for each answer and for the page's load event.
+    /// Seconds the whole check may take: the browser slot, WebKit's start and the page's load.
     #[arg(long, default_value_t = 30, value_name = "SECONDS")]
     timeout: u64,
 }
@@ -33,10 +33,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     url::Url::parse(&args.url).map_err(|error| usage(format!("{}: {error}", args.url)))?;
     let found = tools::webkit().map_err(output::missing)?;
     let timeout = Duration::from_secs(args.timeout);
-    output::deadline(timeout)?;
-    let _slot = slot::browser(timeout)?;
+    let deadline = output::deadline(timeout)?;
+    let _slot = slot::browser(deadline.saturating_duration_since(Instant::now()))?;
     let (title, answered, loaded) =
-        super::run(&found, timeout, async |pipe| open(pipe, &args.url, timeout).await)??;
+        super::run(&found, async |pipe| open(pipe, &args.url, deadline, args.timeout).await)??;
     let checked = Checked {
         url: args.url,
         title,
@@ -54,55 +54,60 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Opens `url` in a fresh context and page and gives the page's title, how long WebKit took to
-/// answer and how long the page took to load.
-async fn open(pipe: &Pipe, url: &str, timeout: Duration) -> Result<(String, Duration, Duration)> {
+/// Opens `url` in a fresh context and page by `deadline` and gives the page's title, how long
+/// WebKit took to answer and how long the page took to load.
+async fn open(
+    pipe: &Pipe,
+    url: &str,
+    deadline: Instant,
+    seconds: u64,
+) -> Result<(String, Duration, Duration)> {
     let started = Instant::now();
-    pipe.call("Playwright.enable", json!({})).await?;
+    pipe.call("Playwright.enable", json!({}), deadline).await?;
     let answered = started.elapsed();
-    let context = pipe.call("Playwright.createContext", json!({})).await?;
+    let context = pipe.call("Playwright.createContext", json!({}), deadline).await?;
     let context = text(&context, "browserContextId")?;
-    let page = pipe.call("Playwright.createPage", json!({ "browserContextId": context })).await?;
+    let page = json!({ "browserContextId": context });
+    let page = pipe.call("Playwright.createPage", page, deadline).await?;
     let proxy = text(&page, "pageProxyId")?;
-    let deadline = output::deadline(timeout)?;
     // The page's target comes paused, and its event arrives before createPage's answer.
     let mut target = loop {
         let Some(event) = next(pipe, &proxy, deadline).await? else {
-            bail!("WebKit did not open a page in {} s", timeout.as_secs())
+            bail!("WebKit did not open a page in {seconds} s")
         };
         if let Some((target, paused)) = created(&event) {
-            start(pipe, &proxy, &target, paused).await?;
+            start(pipe, &proxy, &target, paused, deadline).await?;
             break target;
         }
     };
     let loading = Instant::now();
-    let navigated =
-        pipe.call("Playwright.navigate", json!({ "url": url, "pageProxyId": proxy })).await?;
+    let navigate = json!({ "url": url, "pageProxyId": proxy });
+    let navigated = pipe.call("Playwright.navigate", navigate, deadline).await?;
     let loader = navigated["loaderId"].as_str().map(str::to_owned);
+    // A navigation without a loader, within the document, matches any.
+    let ours = |value: &Value| loader.is_none() || value.as_str() == loader.as_deref();
     let mut frame = None;
     loop {
         let Some(event) = next(pipe, &proxy, deadline).await? else {
-            bail!("{url} did not load in {} s", timeout.as_secs())
+            bail!("{url} did not load in {seconds} s")
         };
         let params = &event.params;
         match event.method.as_str() {
             // A cross-site navigation loads in a provisional target, which also comes paused.
             "Target.targetCreated" => {
                 if let Some((target, paused)) = created(&event) {
-                    start(pipe, &proxy, &target, paused).await?;
+                    start(pipe, &proxy, &target, paused, deadline).await?;
                 }
             }
             "Target.didCommitProvisionalTarget" => {
                 target = text(params, "newTargetId")?;
             }
-            "Playwright.provisionalLoadFailed" => {
+            "Playwright.provisionalLoadFailed" if ours(&params["loaderId"]) => {
                 bail!("{url}: {}", params["error"].as_str().unwrap_or("failed to load"))
             }
             "Page.frameNavigated" => {
                 let navigated = &params["frame"];
-                let main = navigated.get("parentId").is_none();
-                if main && (loader.is_none() || navigated["loaderId"].as_str() == loader.as_deref())
-                {
+                if navigated.get("parentId").is_none() && ours(&navigated["loaderId"]) {
                     frame = navigated["id"].as_str().map(str::to_owned);
                 }
             }
@@ -117,7 +122,7 @@ async fn open(pipe: &Pipe, url: &str, timeout: Duration) -> Result<(String, Dura
     }
     let loaded = loading.elapsed();
     let title = json!({ "expression": "document.title", "returnByValue": true });
-    let title = pipe.call_target(&proxy, &target, "Runtime.evaluate", title).await?;
+    let title = pipe.call_target(&proxy, &target, "Runtime.evaluate", title, deadline).await?;
     let title = title["result"]["value"].as_str().unwrap_or_default().to_owned();
     Ok((title, answered, loaded))
 }
@@ -147,10 +152,17 @@ fn created(event: &Event) -> Option<(String, bool)> {
 }
 
 /// Enables the page domain of a new page target and lets the target run if it waits paused.
-async fn start(pipe: &Pipe, proxy: &str, target: &str, paused: bool) -> Result<()> {
-    pipe.call_target(proxy, target, "Page.enable", json!({})).await?;
+async fn start(
+    pipe: &Pipe,
+    proxy: &str,
+    target: &str,
+    paused: bool,
+    deadline: Instant,
+) -> Result<()> {
+    pipe.call_target(proxy, target, "Page.enable", json!({}), deadline).await?;
     if paused {
-        pipe.call_proxy(proxy, "Target.resume", json!({ "targetId": target })).await?;
+        let resume = json!({ "targetId": target });
+        pipe.call_proxy(proxy, "Target.resume", resume, deadline).await?;
     }
     Ok(())
 }

@@ -178,14 +178,11 @@ pub fn run<T>(
         // An interrupted connection is dropped with this statement. A Chromium it started runs
         // on under its keeper.
         let connect = Browser::connect(executable, timeout, switches);
-        let browser = match select(pin!(connect), pin!(signals.next())).await {
-            Either::Left((browser, _)) => browser?,
-            Either::Right((code, _)) => interrupted(code),
+        let browser = match signals.race(connect).await {
+            Ok(browser) => browser?,
+            Err(code) => interrupted(code),
         };
-        let outcome = match select(pin!(work(&browser)), pin!(signals.next())).await {
-            Either::Left((value, _)) => Ok(value),
-            Either::Right((code, _)) => Err(code),
-        };
+        let outcome = signals.race(work(&browser)).await;
         browser.release().await;
         match outcome {
             Ok(value) => Ok(value),
@@ -654,6 +651,14 @@ impl Signals {
         });
         select_all(waits).await.0
     }
+
+    /// `work`'s output, or the exit code of a signal that came first; `work` is then dropped.
+    pub(crate) async fn race<T>(&mut self, work: impl Future<Output = T>) -> Result<T, i32> {
+        match select(pin!(work), pin!(self.next())).await {
+            Either::Left((value, _)) => Ok(value),
+            Either::Right((code, _)) => Err(code),
+        }
+    }
 }
 
 /// Sets the page's viewport, screen and device pixel ratio to the view's.
@@ -731,19 +736,19 @@ async fn briefly(cleanup: impl Future) {
 }
 
 /// The proxy as Chromium's `--proxy-server` and WebKit's `--proxy` take it, without the user
-/// name and password, which `engine` cannot log in with. Chromium does not know `socks5h` and
-/// `socks4a`: `socks5h` becomes `socks5`, through which Chromium resolves names on the proxy
-/// anyway, and `socks4a` becomes `socks4`; WebKit gets the same URL.
+/// name and password, which `engine` cannot log in with. Neither knows `socks5h`, which becomes
+/// `socks5`, through which Chromium resolves names on the proxy anyway. Chromium does not know
+/// `socks4a` either, so for it `socks4a` becomes `socks4`; WebKit (GIO) keeps it.
 pub(crate) fn proxy_server(value: &str, variable: &str, engine: &str) -> Result<String> {
     let proxy = tools::proxy_url(value)
         .ok_or_else(|| usage(format!("{variable} is not a proxy URL kit can parse")))?;
     if proxy.login {
         eprintln!("kit: {engine} cannot log in to the proxy, so its password is left out");
     }
-    let scheme = match proxy.scheme.as_str() {
-        "socks5h" => "socks5",
-        "socks4a" => "socks4",
-        other => other,
+    let scheme = match (proxy.scheme.as_str(), engine) {
+        ("socks5h", _) => "socks5",
+        ("socks4a", "Chromium") => "socks4",
+        (other, _) => other,
     };
     Ok(format!("{scheme}://{}", proxy.host))
 }

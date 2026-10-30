@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as std_mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ use crate::process;
 const TAIL: usize = 30;
 /// How long WebKit gets to quit after `Playwright.close` before kit kills its group.
 const CLOSE: Duration = Duration::from_secs(5);
+/// How long the end of the pipe waits for WebKit's last output lines.
+const LAST_LINES: Duration = Duration::from_millis(500);
 
 /// An event from the browser, a page proxy or a page target.
 pub struct Event {
@@ -32,28 +34,29 @@ pub struct Event {
     pub target: Option<String>,
 }
 
-/// WebKit's answer to a call: the result, or its error; None when WebKit exited first.
-type Reply = Result<Value, Option<String>>;
+/// WebKit's answer to a call: the result, or the error it gave.
+type Reply = Result<Value, String>;
 /// The calls that wait for an answer, by id; None once WebKit's end of the pipe has closed.
+/// Dropping a call's sender tells it that WebKit exited.
 type Pending = Arc<Mutex<Option<HashMap<i64, oneshot::Sender<Reply>>>>>;
 
 /// A running WebKit and the pipe to it.
 pub struct Pipe {
     child: Option<Child>,
-    writer: PipeWriter,
+    /// Messages for the writer thread, which a WebKit that stopped reading blocks instead of
+    /// kit's runtime; None once `close` ended the pipe.
+    writer: Option<std_mpsc::Sender<Vec<u8>>>,
     /// The last id used, shared by the calls to the browser, page proxies and page targets.
     last: Cell<i64>,
     pending: Pending,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>,
     /// The last lines of WebKit's stdout and stderr, for error messages.
     tail: Arc<Mutex<VecDeque<String>>>,
-    /// How long each call waits for its answer.
-    timeout: Duration,
 }
 
 impl Pipe {
     /// Starts `command` in a process group of its own, with the pipe on its fds 3 and 4.
-    pub fn spawn(mut command: Command, timeout: Duration) -> Result<Pipe> {
+    pub fn spawn(mut command: Command) -> Result<Pipe> {
         let program = command.get_program().to_owned();
         // std's pipes are close-on-exec, and opened before the spawn they take kit's lowest
         // free descriptors, so std's own exec-error pipe in the child cannot sit on 3 or 4.
@@ -85,54 +88,76 @@ impl Pipe {
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (events, receiver) = mpsc::unbounded_channel();
         let tail = Arc::default();
-        thread::spawn({
-            let pending = pending.clone();
-            move || read(reader, &pending, &events)
-        });
+        // The tail thread drops `output_done` when WebKit's output ends.
+        let (output_done, output_ended) = std_mpsc::channel::<()>();
         thread::spawn({
             let tail = Arc::clone(&tail);
-            move || keep_tail(output, &tail)
+            move || {
+                keep_tail(output, &tail);
+                drop(output_done);
+            }
         });
+        thread::spawn({
+            let pending = pending.clone();
+            move || {
+                read(reader, &pending, &events);
+                // Wait a little for the lines WebKit printed as it exited, so the error the
+                // waiting calls build quotes them.
+                let _ = output_ended.recv_timeout(LAST_LINES);
+                // Dropping the senders fails the waiting calls; calls made later find None.
+                lock(&pending).take();
+                drop(events);
+            }
+        });
+        let (messages, queue) = std_mpsc::channel();
+        thread::spawn(move || write(writer, &queue));
         Ok(Pipe {
             child: Some(child),
-            writer,
+            writer: Some(messages),
             last: Cell::new(0),
             pending,
             events: tokio::sync::Mutex::new(receiver),
             tail,
-            timeout,
         })
     }
 
-    /// A call to the browser.
-    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        self.send(method, params, None).await
+    /// A call to the browser, answered by `deadline`.
+    pub async fn call(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
+        self.send(method, params, None, deadline).await
     }
 
-    /// A call to the page proxy `page_proxy`.
-    pub async fn call_proxy(&self, page_proxy: &str, method: &str, params: Value) -> Result<Value> {
-        self.send(method, params, Some(page_proxy)).await
+    /// A call to the page proxy `page_proxy`, answered by `deadline`.
+    pub async fn call_proxy(
+        &self,
+        page_proxy: &str,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value> {
+        self.send(method, params, Some(page_proxy), deadline).await
     }
 
     /// A call to the page target `target` of `page_proxy`, wrapped in
-    /// `Target.sendMessageToTarget`; its answer comes back in `Target.dispatchMessageFromTarget`.
+    /// `Target.sendMessageToTarget` and answered by `deadline`; its answer comes back in
+    /// `Target.dispatchMessageFromTarget`.
     pub async fn call_target(
         &self,
         page_proxy: &str,
         target: &str,
         method: &str,
         params: Value,
+        deadline: Instant,
     ) -> Result<Value> {
         let (id, answer) = self.register()?;
         let message = json!({ "id": id, "method": method, "params": params }).to_string();
         let params = json!({ "targetId": target, "message": message });
         // A target that is gone fails the outer call, and the inner one never gets an answer.
-        if let Err(error) = self.send("Target.sendMessageToTarget", params, Some(page_proxy)).await
-        {
+        let outer = "Target.sendMessageToTarget";
+        if let Err(error) = self.send(outer, params, Some(page_proxy), deadline).await {
             self.forget(id);
             return Err(error.context(format!("sending {method} to {target}")));
         }
-        self.answer(id, method, answer).await
+        self.answer(id, method, answer, deadline).await
     }
 
     /// The next event; an error once WebKit has exited and every event before it was taken.
@@ -146,15 +171,24 @@ impl Pipe {
     pub async fn close(mut self) {
         // Playwright does not wait for this answer either.
         let _ = self.write(&json!({ "id": -9999, "method": "Playwright.close", "params": {} }));
+        // The writer thread then closes kit's end of fd 3, which WebKit also takes as the end.
+        self.writer = None;
         let Some(child) = self.child.take() else { return };
         let deadline = Instant::now() + CLOSE;
-        while !exited(&child) && Instant::now() < deadline {
+        let pid = child.id() as libc::pid_t;
+        while !process::exited(pid).unwrap_or(true) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         end(child);
     }
 
-    async fn send(&self, method: &str, params: Value, page_proxy: Option<&str>) -> Result<Value> {
+    async fn send(
+        &self,
+        method: &str,
+        params: Value,
+        page_proxy: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Value> {
         let (id, answer) = self.register()?;
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(page_proxy) = page_proxy {
@@ -164,7 +198,7 @@ impl Pipe {
             self.forget(id);
             return Err(error);
         }
-        self.answer(id, method, answer).await
+        self.answer(id, method, answer, deadline).await
     }
 
     /// A new id with the receiver its answer arrives at.
@@ -185,12 +219,12 @@ impl Pipe {
         }
     }
 
-    /// Writes one message. The pipe holds 64 KB, which WebKit reads as they come, so a write
-    /// blocks only briefly.
+    /// Queues one message for the writer thread.
     fn write(&self, message: &Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(message)?;
         bytes.push(0);
-        (&self.writer).write_all(&bytes).map_err(|_| self.exited())
+        let writer = self.writer.as_ref().ok_or_else(|| self.exited())?;
+        writer.send(bytes).map_err(|_| self.exited())
     }
 
     async fn answer(
@@ -198,15 +232,16 @@ impl Pipe {
         id: i64,
         method: &str,
         answer: oneshot::Receiver<Reply>,
+        deadline: Instant,
     ) -> Result<Value> {
-        match tokio::time::timeout(self.timeout, answer).await {
+        match tokio::time::timeout_at(deadline.into(), answer).await {
             Err(_) => {
                 self.forget(id);
-                bail!("WebKit did not answer {method} in {} s", self.timeout.as_secs())
+                bail!("WebKit did not answer {method} in time")
             }
             Ok(Ok(Ok(result))) => Ok(result),
-            Ok(Ok(Err(Some(error)))) => bail!("WebKit: {method}: {error}"),
-            Ok(Ok(Err(None)) | Err(_)) => Err(self.exited()),
+            Ok(Ok(Err(error))) => bail!("WebKit: {method}: {error}"),
+            Ok(Err(_)) => Err(self.exited()),
         }
     }
 
@@ -237,23 +272,20 @@ fn end(mut child: Child) {
     let _ = child.wait();
 }
 
-/// Whether `child` has exited, leaving it unreaped.
-fn exited(child: &Child) -> bool {
-    // SAFETY: waitid writes only into `info`, which starts zeroed: without a state change
-    // si_signo stays 0.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        libc::waitid(libc::P_PID, child.id(), &mut info, flags) == 0
-            && info.si_signo == libc::SIGCHLD
-    }
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Reads NUL-ended messages until WebKit closes its end, then fails the calls still waiting.
+/// Writes the queued messages to fd 3 until the queue ends or WebKit's end closes.
+fn write(mut writer: PipeWriter, queue: &std_mpsc::Receiver<Vec<u8>>) {
+    while let Ok(bytes) = queue.recv() {
+        if writer.write_all(&bytes).is_err() {
+            return;
+        }
+    }
+}
+
+/// Reads NUL-ended messages until WebKit closes its end.
 fn read(reader: PipeReader, pending: &Pending, events: &mpsc::UnboundedSender<Event>) {
     let mut reader = BufReader::new(reader);
     let mut bytes = Vec::new();
@@ -266,8 +298,6 @@ fn read(reader: PipeReader, pending: &Pending, events: &mpsc::UnboundedSender<Ev
         }
         bytes.clear();
     }
-    // Dropping the senders fails the waiting calls; calls made later find None.
-    lock(pending).take();
 }
 
 /// Hands an answer to its call and an event to the channel, unwrapping the messages of page
@@ -293,9 +323,9 @@ fn deliver(
     }
     if let Some(id) = message["id"].as_i64() {
         let reply = match message.get("error") {
-            Some(error) => Err(Some(
-                error["message"].as_str().map_or_else(|| error.to_string(), str::to_owned),
-            )),
+            Some(error) => {
+                Err(error["message"].as_str().map_or_else(|| error.to_string(), str::to_owned))
+            }
             None => Ok(message["result"].take()),
         };
         if let Some(sender) = lock(pending).as_mut().and_then(|calls| calls.remove(&id)) {

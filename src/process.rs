@@ -480,7 +480,7 @@ fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
 
 /// Whether the process has exited, without reaping it: until it is reaped its pid, the id of
 /// its process group, cannot pass to another process.
-fn exited(pid: libc::pid_t) -> Result<bool> {
+pub(crate) fn exited(pid: libc::pid_t) -> Result<bool> {
     // SAFETY: waitid writes only into `info`; a zeroed siginfo_t is valid.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
