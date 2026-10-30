@@ -120,7 +120,14 @@ come from the transcript study described there.
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
   Chromium at once; `kit film render --jobs N` takes one per tab. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
   least 2. A command that waits for a slot says so on stderr and gives up after its
-  `--timeout`.
+  `--timeout`, exiting with 1.
+- `kit film render`, `film web` and `film probe` take one of the machine's video slots,
+  `<state>/slots/video-N.lock`, for their x264 encode or full decoding pass, and cap ffmpeg's
+  decoder, filters (`-filter_threads`) and encoder at `-threads` of the cores divided by the
+  slots. There are `KIT_VIDEO_SLOTS` slots, by default an eighth of the cores and at least 1
+  (box: 2 slots of 8 threads). `render` takes its video slot before its browser slots, so no
+  two commands hold one kind and wait for the other. `film look`, `music` and `sound` take
+  none: they decode a frame or only audio.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
   cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
@@ -1098,6 +1105,12 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   signal while the soundtrack goes in stops the render when that stream copy ends. A kit killed
   with SIGKILL leaves the hidden file behind, since ffmpeg then sees the end of its input and
   finishes it;
+- the render takes a video slot after the tab that measures a size or length the page gives,
+  and before its browser slots, and holds it until the soundtrack is in, since ffmpeg encodes
+  on after the last frame; the frames' decoder, the filters and libx264 get the slot's threads.
+  It waits for the video slot up to `--timeout` or 600 s, whichever is longer, since the render
+  ahead may encode for minutes; `--timeout` (60 s by default) bounds the wait for the browser
+  slots and the scene's load. A slot that stays busy exits with 1;
 - the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
   so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
   more ffmpeg run copies the video and the soundtrack into the MP4:
@@ -1216,7 +1229,8 @@ $ kit film look /tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
 /tmp/kit/film/mac-demo/look-2.00.png 960x540 97 KB
 ```
 
-**`kit film probe MP4 [--sources PATH,…]`** prints what a check of a finished film needs:
+**`kit film probe MP4 [--sources PATH,…] [--timeout S]`** prints what a check of a finished
+film needs:
 
 ```
 $ kit film probe /tmp/kit/film/results.mp4
@@ -1233,7 +1247,9 @@ frozen: none
   loudness range and the true peak of the audio; `blackdetect=d=0.1:pix_th=0.1` the spans of
   black frames; `freezedetect=d=1` the spans where the picture stands still for a second or
   more. `tpad=stop=1:color=white` before them adds a white frame after the last, so a black or
-  frozen span that runs to the end ends at the end of the last frame;
+  frozen span that runs to the end ends at the end of the last frame. The pass runs in a video
+  slot with the decoder and the filters at the slot's threads, waiting for the slot up to
+  `--timeout` seconds (600 by default) and exiting with 1 when it stays busy;
 - a warning line when the video is full range (`yuvj420p` or `color_range=pc`), as
   `kit film render` wrote with ffmpeg 7 and later before #41: players that ignore the flag show
   crushed blacks and clipped whites, and `kit film web` re-encodes it in the limited range;
@@ -1247,8 +1263,9 @@ Black and frozen spans, the loudness and the range warning are facts for the age
 since a fade from black or a held title card is often intended, so they do not change the exit
 code.
 
-**`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]`** encodes
-the video for a site, the step `site-files.sh` repeats in Sundial and polyshop:
+**`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]
+[--timeout S]`** encodes the video for a site, the step `site-files.sh` repeats in Sundial and
+polyshop:
 
 ```
 $ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
@@ -1267,6 +1284,9 @@ $ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
   through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
 - a video whose aspect ratio is not the profile's, a poster time at or past the end and an
   `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
+- the encode and the poster run in a video slot, the decoder, the filters and libx264 at the
+  slot's threads; kit waits for the slot up to `--timeout` seconds (600 by default) and exits
+  with 1 when it stays busy;
 - the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
   written to a new hidden file and renamed over it when ffmpeg succeeds and wrote something,
   as `kit img` writes: through the user's own symlink, keeping an existing file's permissions.
@@ -2831,8 +2851,10 @@ removed old release 20261027T110312Z-0c9a7e1
    machine, pid and time hold it. The host answers which release is live, read under the lock
    it took, or when it refuses the lock. A lock that exists stops the deploy, or a rollback,
    with that line, and only `deploy list` runs past it. Under the lock kit removes the
-   `releases/*.partial` directories that an interrupted upload or a failed removal left; one
-   it cannot remove stays, with a warning in the log, and the deploy goes on. Until the switch
+   `releases/*.partial` directories that an interrupted upload or a failed removal left, each
+   renamed first to `releases/.NAME.partial.dead.PID` (step 3), and the
+   `releases/.*.partial.dead.*` ones earlier removals left. One it cannot remove stays, with a
+   warning in the log, and the deploy goes on. Until the switch
    starts (step 4), kit lets the lock go when the deploy ends, also after a failure or a
    signal, and when taking it fails partway, ssh dropping among the causes; from then on the
    host lets it go. With `build` set, changes that are not committed, untracked files among
@@ -2849,7 +2871,12 @@ removed old release 20261027T110312Z-0c9a7e1
    than about 10,000 files can exceed the system's limit on arguments. On the host the archive
    unpacks into `releases/NAME.partial`, which is renamed to `releases/NAME`, where NAME is the
    UTC time and the short SHA, so names sort by the time of the deploy, and the live release is
-   recorded in `releases/NAME.previous`. Before the rename each path in `shared` becomes a link
+   recorded in `releases/NAME.previous`. kit stops no process on the host: ssh may leave an
+   unpack running after kit stopped a stalled upload, so a removal renames `NAME.partial` to
+   `.NAME.partial.dead.PID` in one step before it deletes it. The unpack then writes on into the
+   renamed directory, and renames `NAME.partial` to `NAME` only while that name still exists, so
+   it never puts in a release; what stays of it, the next lock removes. Before the rename each
+   path in `shared` becomes a link
    to `BASE/shared/PATH`, replacing what the archive has there; a shared path missing on the
    host, or one below a link in the release, stops the deploy, so create `shared/.env` and the
    like on the host first. A name that exists, or an archive that fails, stops the deploy with
@@ -2892,11 +2919,13 @@ removed old release 20261027T110312Z-0c9a7e1
      with `setsid` (util-linux, BusyBox) or else perl's `setpgrp` (macOS has perl). Past
      `--timeout` seconds (up to one more, as the host counts whole seconds) the group, the
      children of `after` among them, gets SIGTERM, and SIGKILL 3 seconds later, and `after`
-     counts as failed (`after did not finish in Ns and was stopped`). On a host with neither,
-     `after` runs until it ends, so that no child of it runs beside the release switched back
-     to; kit's `abort` (step 5) takes effect only then. What `after` leaves running when it
-     ends in time, such as a server it starts, stays; give it a log of its own, since what it
-     prints goes to `runs/ID.after`, which a later deploy removes. `after` and what it
+     counts as failed (`after did not finish in Ns and was stopped`). With `after` set, a host
+     with neither refuses a deploy or a rollback at the lock call (step 1), before the build,
+     since signals to the `sh -c` of `after` alone would leave its children running beside the
+     release switched back to: it takes no lock, `current` stays as it was, and kit exits 3
+     with `after needs setsid or perl on the host to stop it past --timeout`. What `after` leaves
+     running when it ends in time, such as a server it starts, stays; give it a log of its
+     own, since what it prints goes to `runs/ID.after`, which a later deploy removes. `after` and what it
      starts run with SIGINT, SIGQUIT and SIGHUP ignored: the host's shell starts them in the
      background, and no shell (dash, bash, BusyBox) can undo that. So start a server through
      its service manager, such as `systemctl restart app`, rather than with `&` from `after`.
@@ -2936,8 +2965,9 @@ removed old release 20261027T110312Z-0c9a7e1
    failed, and `ok` without a `health` URL; a write that fails is tried again every second
    while the host waits for it, and one whose connection dropped after the host took it
    counts as written. Then kit waits for the final line and prints what the host did: the
-   host's final state is what kit reports, also in `--json`. kit waits `--timeout` + 65
-   seconds for `ready`; past that it writes `abort`, which the host follows once `after`
+   host's final state is what kit reports, also in `--json`. kit waits for `ready` as long
+   as `after` and `after` for the release switched back to may take, each `--timeout` and 5
+   seconds, and one call's bound more (below); past that it writes `abort`, which the host follows once `after`
    ends. A good deploy exits 0, a release that did not stay live exits 1.
 6. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
    run in a process group of their own, so a signal reaches kit alone. A signal kit catches
@@ -2945,7 +2975,7 @@ removed old release 20261027T110312Z-0c9a7e1
    with SIGKILL, but what the build started may run on.
    - Before the transaction started, kit kills the build or the upload under way; the host's
      side of an interrupted upload removes `releases/NAME.partial`. kit removes a complete
-     release that was never live and lets the lock go, each call bounded by 60 seconds, so
+     release that was never live and lets the lock go, each call bounded (below), so
      `current` stays as it was. A second signal stops these calls: the release and the lock
      stay, and kit says to run `deploy unlock` once nothing deploys.
    - After the transaction started, kit writes `abort` with one call and waits for the final
@@ -3018,14 +3048,23 @@ needs:
   `date +%s`, `wc -c` and `tail -c`, which GNU coreutils, BusyBox and macOS have;
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
   uses `mv -h`;
+- `setsid` (util-linux, BusyBox) or perl when `after` is set, to stop `after` past
+  `--timeout`;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with
   `KillUserProcesses=yes` kills the transaction with the session, and kit then reports that it
   ended without a result.
 
-`--timeout`, up to 86400 seconds (a day), bounds `after`, the health check and, with 60
-seconds more, the host's wait for the verdict; the build runs to the end, the upload has no
-limit besides ssh's keepalives, a poll of the state ends after 70 seconds, and every other
-call after 60. The build's output, the host's stderr, the transaction's output with `after`'s
+`--timeout`, up to 86400 seconds (a day), bounds `after` and the health check; with 60
+seconds more it bounds the host's wait for the verdict. Each call to the host, of `deploy
+list` and `deploy unlock` too, is bounded by `--timeout` or 60 seconds, whichever is longer,
+so ssh has the time to connect; so is a poll of the state, past its 10 seconds of waiting on
+the host. The build runs to the end. The upload stops when no byte went into ssh for that
+bound, or the host has not finished that long after the last: kit then removes the release
+(step 3), lets the lock go and fails with
+`HOST: the upload stalled for Ns`, and `current` stays as it was. The bound counts from kit's
+last write into ssh's pipe, and ssh and TCP hold a few megabytes besides, so a link that
+needs longer than the bound to send them can trip it: raise `--timeout` on a slow link. ssh's
+keepalives end a dead connection too. The build's output, the host's stderr, the transaction's output with `after`'s
 among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
 second run in the same second, and an error quotes its last line. `--json` prints, also when
