@@ -13,7 +13,7 @@ mod put;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, ExitStatus, Stdio};
+use std::process::{Command as Process, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -269,65 +269,24 @@ fn grouped(command: &str) -> Vec<u8> {
 }
 
 /// Runs `command`, POSIX sh that only reads, on `host` through `sh -s`, as `kit ssh read` runs
-/// the commands it builds, with ssh's `ConnectTimeout` at `connect` seconds; see `capture`.
+/// the commands it builds, with `options` such as `ConnectTimeout` before the host; see
+/// `exchange`. Returns ssh's exit code and its stdout and stderr together, the last MiB, or
+/// None when `limit` passed first.
 pub fn sh(
     ssh: &Path,
     host: &str,
+    options: &[String],
     command: &str,
-    connect: u64,
     limit: Duration,
-) -> Result<(Option<ExitStatus>, String)> {
+) -> Result<Option<(i32, String)>> {
     let (path, mut file) = temp_file(&std::env::temp_dir())?;
     let input = File::open(&path);
     fs::remove_file(&path)?;
     let input = input.with_context(|| format!("reading {}", path.display()))?;
     file.write_all(&grouped(command))?;
-    let options = ["-o".to_string(), format!("ConnectTimeout={connect}")];
-    let (status, output, _) = capture(ssh, host, &options, "sh -s", input, limit)?;
-    Ok((status, output))
-}
-
-/// Runs `command` on `host` over ssh with `input` on its stdin, `options` before the host:
-/// with BatchMode, so ssh fails at once where it would ask for a password or a new host key,
-/// and in a group of its own, which kit kills with a ProxyCommand in it when `limit` passes or
-/// on a signal, which then fails the call as `interrupted`. Returns ssh's status, None after
-/// the limit, its stdout and stderr together, at most 1 MiB, and the seconds it took.
-pub fn capture(
-    ssh: &Path,
-    host: &str,
-    options: &[String],
-    command: &str,
-    input: File,
-    limit: Duration,
-) -> Result<(Option<ExitStatus>, String, f64)> {
-    // A file rather than a pipe: a ControlMaster that ssh starts keeps its stderr open.
-    let (path, out) = temp_file(&std::env::temp_dir())?;
-    let reader = File::open(&path);
-    fs::remove_file(&path)?;
-    let reader = reader.with_context(|| format!("reading {}", path.display()))?;
-    let signals = process::Signals::catch();
-    let start = Instant::now();
-    let deadline = deadline(limit)?;
-    let mut ssh = Process::new(ssh);
-    ssh.args(["-o", "BatchMode=yes"])
-        .args(options)
-        .args(["-T", "--", host, command])
-        .stdin(Stdio::from(input))
-        .stdout(out.try_clone()?)
-        .stderr(out);
-    // ssh runs in a group of its own, which kit kills with a ProxyCommand on a timeout or a
-    // signal.
-    let mut child = process::own_group(&mut ssh).spawn().context("starting ssh")?;
-    let finished = process::finish(&mut child, start, deadline, Stop::Kill);
-    drop(signals);
-    if process::interrupted() != 0 {
-        bail!("interrupted");
-    }
-    let (end, status, seconds) = finished?;
-    let mut output = Vec::new();
-    reader.take(1 << 20).read_to_end(&mut output)?;
-    let status = (!matches!(end, End::TimedOut)).then_some(status);
-    Ok((status, String::from_utf8_lossy(&output).into_owned(), seconds))
+    let input = Stdio::from(input);
+    let answer = exchange(ssh, host, host, options, "sh -s", input, true, true, limit)?;
+    Ok(answer.map(|answer| (answer.code, String::from_utf8_lossy(&answer.stdout).into_owned())))
 }
 
 fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
@@ -1068,7 +1027,24 @@ fn call(
     timeout: u64,
     note: &str,
 ) -> Result<Answer> {
-    use std::io::Read;
+    let limit = Duration::from_secs(timeout);
+    let answer = exchange(ssh, host, at, &[], command, input, merge, read, limit)?;
+    answer.ok_or_else(|| anyhow::anyhow!("{at}: ssh stopped after {timeout}s{note}"))
+}
+
+/// `call` with `options` before the host and its time `limit`; None when the limit passed.
+#[allow(clippy::too_many_arguments, reason = "the options of one ssh call")]
+fn exchange(
+    ssh: &Path,
+    host: &str,
+    at: &str,
+    options: &[String],
+    command: &str,
+    input: Stdio,
+    merge: bool,
+    read: bool,
+    limit: Duration,
+) -> Result<Option<Answer>> {
     let dir = std::env::temp_dir();
     let mut streams = Vec::new();
     for _ in 0..if merge { 1 } else { 2 } {
@@ -1085,13 +1061,15 @@ fn call(
         bail!("interrupted");
     }
     let begin = Instant::now();
-    let deadline = deadline(Duration::from_secs(timeout))?;
+    let deadline = deadline(limit)?;
     let errors = match streams.get(1) {
         Some((_, file, _)) => file.try_clone()?,
         None => streams[0].1.try_clone()?,
     };
     let mut ssh = Process::new(ssh);
-    ssh.args(["-o", "BatchMode=yes", "-T", "--", host, command])
+    ssh.args(["-o", "BatchMode=yes"])
+        .args(options)
+        .args(["-T", "--", host, command])
         .stdin(input)
         .stdout(streams[0].1.try_clone()?)
         .stderr(errors);
@@ -1105,8 +1083,8 @@ fn call(
     }
     let (end, status, seconds) = finished?;
     forgotten?;
-    if matches!(end, process::End::TimedOut) {
-        bail!("{at}: ssh stopped after {timeout}s{note}");
+    if matches!(end, End::TimedOut) {
+        return Ok(None);
     }
     // Merged output, as put's, is a few lines unless the host floods it: its last MiB, which
     // holds the result line and the last error.
@@ -1126,7 +1104,7 @@ fn call(
     let Some(code) = status.code() else {
         bail!("{at}: ssh {}", signalled(status));
     };
-    Ok(Answer { code, stdout, stderr, seconds })
+    Ok(Some(Answer { code, stdout, stderr, seconds }))
 }
 
 /// The remote command that reads the script from stdin: `python3 -` for a python or python3

@@ -2533,17 +2533,24 @@ seconds (30 by default):
   feeds to `sh -s` over ssh, as `kit ssh read` does; it only reads. Each ssh call runs with
   `BatchMode=yes` in a process group of its own, is bounded by the time left and connects
   within `ConnectTimeout` of at most 10 seconds; after an answer, none starts with less than
-  a second left.
-  The host needs curl for `--url` (a request takes at most 5 seconds), bash's `/dev/tcp` or
-  `nc -z` for `--port` (its 127.0.0.1 or ::1), `stat`, `tail`, `head` and awk for markers, and
-  `pgrep` for `--gone`; a host without one exits 3. There `--match` and `--gone` are POSIX
-  extended regular expressions (awk's and `pgrep -f`'s), and a pattern the host rejects
+  a second left. The checks share one connection: the first ssh starts a master
+  (`ControlMaster=auto`, its socket in `/tmp/kit-UID-ssh/`) that ends when the wait does, or
+  10 seconds after its last check.
+  The host needs curl for `--url` (sent as given, with `-g`; a request takes at most 5
+  seconds), bash's `/dev/tcp` or `nc -z` for `--port` (its 127.0.0.1 or ::1; nc also when
+  bash was built without `/dev/tcp`), awk, `tail`, `head`, `wc` and `cksum` for markers,
+  `tail` and `cut` for `--tail`, and `pgrep` with `-a`, `-f` and `-u` for `--gone`; a host
+  without one exits 3. `--file` alone tests `-e` and `-s`; the size it prints comes from
+  `stat -c`, and markers fall back to `wc -c` without it. There `--match` and `--gone` are
+  POSIX extended regular expressions (awk's and `pgrep -f`'s), and a pattern the host rejects
   exits 2. A line ends at `\n` (a `\r` before it is dropped); a check reads at most 64 MiB,
-  and the next one goes on at once; a file that shrank or got another inode is read again
-  from its start. `--gone` matches the ssh user's processes, without the check's own shell
-  and its parent, sshd's session. What ssh says when it fails, such as a refused connection,
-  is what kit saw, and the wait goes on. `--until`, `--changed`, `--ref` and `--quiet` with
-  `--host` exit 2, and so does an alias that is empty, starts with `-` or holds whitespace.
+  and the next one goes on at once; a file that shrank, got another inode, or whose 64 bytes
+  before where the last check stopped changed is read again from its start. `--tail` prints
+  at most 2 KiB of each line. `--gone` matches the ssh user's processes, without the check's
+  own shell and its parent, sshd's session. What ssh says when it fails, such as a refused
+  connection, is what kit saw, and the wait goes on. `--until`, `--changed`, `--ref` and
+  `--quiet` with `--host` exit 2, and so does an alias that is empty, starts with `-` or holds
+  whitespace.
   The line and `target` in `--json` start with `ALIAS: `, and `--json` adds `host`.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints

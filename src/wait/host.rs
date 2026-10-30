@@ -3,14 +3,15 @@
 //! read` does, and that only reads.
 
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use super::{ATTEMPT, Args, LINE, NO_ANSWER, http_url, lock};
-use crate::capture::signalled;
+use super::{ATTEMPT, Args, LINE, NO_ANSWER, lock};
 use crate::output::{missing, short, size, usage};
+use crate::project::socket_dir;
 use crate::shell::quote;
 use crate::ssh::{self, remote_path};
 use crate::tools;
@@ -50,6 +51,8 @@ pub struct Remote {
     pub host: String,
     check: Check,
     tail: Option<u64>,
+    /// ssh's ControlPath, None without a directory for it.
+    control: Option<PathBuf>,
     pub seen: Mutex<Seen>,
 }
 
@@ -85,6 +88,8 @@ pub struct Seen {
     inode: String,
     read: u64,
     lines: u64,
+    /// The `cksum` of the 64 bytes before `read`, which a file rewritten in place changes.
+    sign: String,
     line: String,
 }
 
@@ -104,12 +109,10 @@ impl Remote {
                 return Err(usage(format!("{flag} does not go with --host")));
             }
         }
+        // Target::new checked the URL and the texts of --contains.
         let check = if let Some(pattern) = args.gone {
             Check::Gone(pattern)
         } else if let Some(url) = args.url {
-            if !http_url(&url) {
-                return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
-            }
             Check::Url { url, status: args.status.unwrap_or(200) }
         } else if let Some(port) = args.port {
             Check::Port(port)
@@ -117,20 +120,39 @@ impl Remote {
             let Some(path) = path.to_str().map(str::to_owned) else {
                 return Err(usage(format!("--file {}: not UTF-8", path.display())));
             };
-            let mut markers = Vec::new();
-            for text in args.contains {
-                if text.contains(['\n', '\r']) {
-                    return Err(usage(format!("--contains {text:?}: a marker is one line")));
-                }
-                markers.push((false, text));
-            }
+            let mut markers: Vec<_> = args.contains.into_iter().map(|text| (false, text)).collect();
             markers.extend(args.matches.into_iter().map(|pattern| (true, pattern)));
             Check::File { path, markers, nonempty: args.nonempty }
         } else {
             Check::Pid(args.pid.unwrap_or_default())
         };
         let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
-        Ok(Remote { ssh, host, check, tail: args.tail, seen: Mutex::default() })
+        // One connection serves every check: the first ssh starts a master that the next ones
+        // use and that ends 10 seconds after the last, or at `close`.
+        let control = socket_dir().ok().map(|dir| dir.join("%C"));
+        Ok(Remote { ssh, host, check, tail: args.tail, control, seen: Mutex::default() })
+    }
+
+    /// The options of every ssh call: the control socket, when kit has a directory for it.
+    fn options(&self) -> Vec<String> {
+        let Some(path) = &self.control else { return Vec::new() };
+        ["ControlMaster=auto", &format!("ControlPath={}", path.display()), "ControlPersist=10"]
+            .iter()
+            .flat_map(|option| ["-o".to_string(), option.to_string()])
+            .collect()
+    }
+
+    /// Ends the master connection the checks started, if one runs.
+    pub fn close(&self) {
+        let Some(path) = &self.control else { return };
+        let mut command = Command::new(&self.ssh);
+        command
+            .args(["-o", &format!("ControlPath={}", path.display()), "-O", "exit", "--"])
+            .arg(&self.host)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = command.status();
     }
 
     /// What kit waits for on the host, as a local wait names it.
@@ -166,7 +188,7 @@ impl Remote {
     /// left bytes unread, the ssh call bounded by `limit`, the time left; between calls, and
     /// with less than a second left, it gives what the last call saw. A call that the limit cut
     /// short gives NO_ANSWER; a host without the tool a check needs, a pattern the host's tools
-    /// reject and a signal end the wait with `fatal`.
+    /// reject, a signal and an ssh killed by one end the wait with `fatal`.
     pub fn check(&self, limit: Duration) -> Result<String, String> {
         let mut seen = lock(&self.seen);
         let now = Instant::now();
@@ -176,22 +198,15 @@ impl Remote {
         }
         seen.next = Some(now + POLL);
         let script = self.script(&seen, limit);
-        let connect = limit.as_secs().clamp(1, CONNECT);
-        let (status, output) = match ssh::sh(&self.ssh, &self.host, &script, connect, limit) {
-            Ok(called) => called,
-            Err(error) => {
-                seen.last = format!("{error:#}");
-                seen.fatal = Some(error);
-                return Err(seen.last.clone());
-            }
-        };
-        let Some(status) = status else { return Err(NO_ANSWER.into()) };
-        let result = match status.code() {
-            Some(code) => self.read(&mut seen, code, &output),
-            None => Ok(Err(format!("ssh {}", signalled(status)))),
-        };
+        let mut options = self.options();
+        options
+            .extend(["-o".into(), format!("ConnectTimeout={}", limit.as_secs().clamp(1, CONNECT))]);
+        let result = ssh::sh(&self.ssh, &self.host, &options, &script, limit).and_then(|answer| {
+            answer.map(|(code, output)| self.read(&mut seen, code, &output)).transpose()
+        });
         let result = match result {
-            Ok(result) => result,
+            Ok(Some(result)) => result,
+            Ok(None) => return Err(NO_ANSWER.into()),
             Err(error) => {
                 seen.last = format!("{error:#}");
                 seen.fatal = Some(error);
@@ -207,56 +222,71 @@ impl Remote {
 
     /// The commands of one check. Every value from the arguments is one quoted word, so the
     /// host's shell reads it back as it was given; each command prints `kit:` lines kit reads,
-    /// and a host without the program a check needs exits 69 after `kit: …`.
+    /// and a host without a program the check needs exits 69 after `kit: …`.
     fn script(&self, seen: &Seen, limit: Duration) -> String {
-        let need = |program: &str, flag: &str| {
+        let need = |programs: &str, what: &str| {
             format!(
-                "command -v {program} >/dev/null 2>&1 || \
-                 {{ echo 'kit: {flag} needs {program} on the host'; exit 69; }}\n"
+                "for x in {programs}; do command -v \"$x\" >/dev/null 2>&1 || \
+                 {{ echo \"kit: {what} needs $x on the host\"; exit 69; }}; done\n"
             )
         };
         match &self.check {
             Check::Url { url, status } => {
-                // A redirect status is the first answer, so curl follows none for it.
+                // A redirect status is the first answer, so curl follows none for it. -g sends
+                // {} and [] as given, which curl would expand.
                 let follow = if (300..400).contains(status) { "" } else { "L" };
                 let time = limit.min(ATTEMPT).as_secs().max(1);
                 format!(
-                    "{}curl -sS{follow} -o /dev/null --max-time {time} \
+                    "{}curl -gsS{follow} -o /dev/null --max-time {time} \
                      -w 'kit:status %{{http_code}}\\n' {} 2>&1\necho \"kit:curl $?\"",
                     need("curl", "--url"),
                     quote(url)
                 )
             }
-            // A connection to loopback is refused or taken at once.
+            // A connection to loopback is refused or taken at once. A bash built without
+            // /dev/tcp says no such file, rather than why the connection failed, so nc tries.
             Check::Port(port) => format!(
-                "if command -v bash >/dev/null 2>&1; then t() {{ bash -c ': <\"/dev/tcp/$0/$1\"' \"$1\" {port}; }}\n\
-                 elif command -v nc >/dev/null 2>&1; then t() {{ nc -z \"$1\" {port}; }}\n\
-                 else echo 'kit: --port needs bash or nc on the host'; exit 69; fi\n\
-                 for ip in 127.0.0.1 ::1; do\n\
-                 t \"$ip\" >/dev/null 2>&1 && {{ echo \"kit:open $ip\"; exit 0; }}\n\
-                 done\necho kit:closed"
+                "b=$(command -v bash) n=$(command -v nc)\n\
+                 [ -n \"$b$n\" ] || {{ echo 'kit: --port needs bash or nc on the host'; exit 69; }}\n\
+                 t() {{\n\
+                 if [ -n \"$b\" ]; then\n\
+                 r=$(bash -c ': <\"/dev/tcp/$0/$1\"' \"$1\" {port} 2>&1) && return 0\n\
+                 case $r in *refused*|*imed\\ out*|*nreachable*|*'assign requested'*|*'not supported'*) return 1 ;; esac\n\
+                 fi\n\
+                 if [ -n \"$n\" ]; then nc -z \"$1\" {port} >/dev/null 2>&1; return; fi\n\
+                 echo \"kit: --port needs nc on the host, as its bash cannot connect: $r\"; exit 69\n\
+                 }}\n\
+                 for ip in 127.0.0.1 ::1; do t \"$ip\" && {{ echo \"kit:open $ip\"; exit 0; }}; done\n\
+                 echo kit:closed"
             ),
             Check::File { path, markers, nonempty } => {
                 let mut script = format!("p={}\n", remote_path(path));
                 if markers.is_empty() {
-                    let dir = if *nonempty {
-                        "if [ -n \"$(ls -A -- \"$p\" 2>/dev/null | head -n 1)\" ]; \
-                         then echo kit:entries; else echo kit:dir; fi"
+                    let (dir, full) = if *nonempty {
+                        (
+                            "if [ -n \"$(ls -A -- \"$p\" 2>/dev/null | head -n 1)\" ]; \
+                             then echo kit:entries; else echo kit:dir; fi",
+                            "echo \"kit:full $(stat -L -c %s -- \"$p\" 2>/dev/null)\"",
+                        )
                     } else {
-                        "echo kit:entries"
+                        ("echo kit:entries", "echo kit:full")
                     };
                     script += &format!(
                         "if [ ! -e \"$p\" ]; then echo kit:missing\n\
                          elif [ -d \"$p\" ]; then {dir}\n\
-                         else echo \"kit:file $(stat -L -c %s -- \"$p\")\"; fi\n"
+                         elif [ -s \"$p\" ]; then {full}\n\
+                         else echo kit:empty; fi\n"
                     );
                 } else {
+                    script += &need("awk tail head wc cksum", "a marker search");
                     script += &self.search(seen, markers);
                 }
+                // At most 2 KiB of each line, so the lines fit in what kit reads of the output.
                 if let Some(lines) = self.tail {
+                    script += &need("tail cut", "--tail");
                     script += &format!(
                         "if [ -f \"$p\" ] && [ -r \"$p\" ]; then echo kit:tail; \
-                         tail -c {} -- \"$p\" | tail -n {lines}; fi\n",
+                         tail -c {} -- \"$p\" | tail -n {lines} | LC_ALL=C cut -c 1-2048; fi\n",
                         LINE as u64 * lines
                     );
                 }
@@ -281,7 +311,11 @@ impl Remote {
     }
 
     /// The marker search: from where the last check stopped, or from the start for a file that
-    /// shrank or another file that took its name, at most CHUNK, through SEARCH.
+    /// shrank, another file that took its name, or one whose 64 bytes before that place
+    /// changed, as when a log is cut and written again past its old end; at most CHUNK, through
+    /// SEARCH. It ends with where the next search starts, after the last whole line read or
+    /// LINE bytes before the end, the inode, and the `cksum` of the 64 bytes before that place
+    /// (`k`). The size comes from `stat`, or `wc -c` where stat has no `-c`.
     fn search(&self, seen: &Seen, markers: &[(bool, String)]) -> String {
         let mut env = format!("KIT_N={} KIT_B=\"$b\"", markers.len());
         for (index, (regex, marker)) in markers.iter().enumerate() {
@@ -290,22 +324,30 @@ impl Remote {
         }
         format!(
             "export LC_ALL=C\n\
+             k() {{ [ \"$1\" -gt 0 ] || {{ echo 0; return; }}; a=$(($1 > 64 ? $1 - 63 : 1))\n\
+             tail -c +\"$a\" -- \"$p\" | head -c $(($1 - a + 1)) | cksum; }}\n\
              if [ ! -e \"$p\" ]; then echo kit:missing\n\
              elif [ -d \"$p\" ]; then echo kit:directory\n\
              elif [ ! -r \"$p\" ]; then echo kit:unreadable\n\
              else\n\
-             set -- $(stat -L -c '%s %i' -- \"$p\") 0 0\n\
-             s=$1 o={read} b={lines}\n\
-             if [ \"$2\" != {inode} ] || [ \"$s\" -lt \"$o\" ]; then o=0 b=0; fi\n\
+             i=$(stat -L -c %i -- \"$p\" 2>/dev/null)\n\
+             s=$(stat -L -c %s -- \"$p\" 2>/dev/null) || s=$(wc -c < \"$p\")\n\
+             s=$((${{s:-0}})) o={read} b={lines}\n\
+             if [ \"$i\" != {inode} ] || [ \"$s\" -lt \"$o\" ] || [ \"$(k \"$o\")\" != {sign} ]; then o=0 b=0; fi\n\
              n=$((s - o)); if [ \"$n\" -gt {CHUNK} ]; then n={CHUNK}; fi\n\
-             echo \"kit:read $2 $o $n $s $b\"\n\
+             echo \"kit:read $o $n $s $b\"\n\
              {{ tail -c +$((o + 1)) -- \"$p\" | head -c \"$n\"; echo kit:end; }} | {env} awk {}\n\
              echo \"kit:awk $?\"\n\
+             e=$((n < {LINE} ? n : {LINE}))\n\
+             u=$({{ tail -c +$((o + n - e + 1)) -- \"$p\" | head -c \"$e\"; echo x; }} | tail -n 1 | wc -c)\n\
+             x=$((o + n - $u + 2))\n\
+             echo \"kit:next $x\"; echo \"kit:inode $i\"; echo \"kit:sign $(k \"$x\")\"\n\
              fi\n",
             quote(SEARCH),
             read = seen.read,
             lines = seen.lines,
             inode = quote(&seen.inode),
+            sign = quote(if seen.read == 0 { "0" } else { &seen.sign }),
         )
     }
 
@@ -357,9 +399,17 @@ impl Remote {
                 let me: Vec<&str> =
                     value("kit:me ").map(|me| me.split(' ').collect()).unwrap_or_default();
                 let Some(exit) = value("kit:pgrep ") else { return Ok(Err(said.clone())) };
-                // pgrep exits 2 or 3 for a pattern it rejects, BusyBox's 1 after `bad regex`.
+                // procps's pgrep exits 2 after `regex error`, BusyBox's 1 after `bad regex`; one
+                // without -a, -f or -u names the option.
                 if let Some(error) = lines.iter().find(|line| line.starts_with("pgrep: ")) {
-                    return Err(usage(format!("{}: --gone {pattern}: {error}", self.host)));
+                    if error.contains("regex") {
+                        return Err(usage(format!("{}: --gone {pattern}: {error}", self.host)));
+                    }
+                    if error.contains("option") {
+                        let message =
+                            format!("{}: --gone needs pgrep -a -f -u: {error}", self.host);
+                        return Err(missing(message));
+                    }
                 }
                 if !matches!(exit, "0" | "1") {
                     return Ok(Err(format!("pgrep exited with {exit}")));
@@ -387,15 +437,16 @@ impl Remote {
                 if value("kit:missing").is_some() {
                     Err("missing".into())
                 } else if markers.is_empty() {
-                    match (value("kit:file "), value("kit:entries"), value("kit:dir")) {
-                        (Some(bytes), ..) => match bytes.parse::<u64>() {
-                            Ok(0) if *nonempty => Err("empty".into()),
-                            Ok(bytes) if *nonempty => Ok(format!("not empty: {}", size(bytes))),
-                            Ok(_) => Ok("exists".into()),
-                            Err(_) => Err(said.clone()),
-                        },
-                        (_, Some(_), _) if *nonempty => Ok("not empty".into()),
-                        (_, Some(_), _) => Ok("exists".into()),
+                    let full = value("kit:full").map(str::trim);
+                    match (full, value("kit:entries"), value("kit:empty").or(value("kit:dir"))) {
+                        (Some(_), ..) | (_, Some(_), _) if !*nonempty => Ok("exists".into()),
+                        // The size where the host's stat has `-c`.
+                        (Some(bytes), ..) => Ok(match bytes.parse::<u64>() {
+                            Ok(bytes) => format!("not empty: {}", size(bytes)),
+                            Err(_) => "not empty".into(),
+                        }),
+                        (_, Some(_), _) => Ok("not empty".into()),
+                        (_, _, Some(_)) if !*nonempty => Ok("exists".into()),
                         (_, _, Some(_)) => Err("empty".into()),
                         _ => Err(said.clone()),
                     }
@@ -433,23 +484,19 @@ impl Remote {
                 return Ok(Ok(format!("{how} {name} on line {line}: {text}")));
             }
         }
-        // `kit:read INODE FROM COUNT SIZE LINES` and `kit:lines WHOLE UNFINISHED`.
-        let words = |name: &str| -> Vec<&str> {
-            value(name).map_or_else(Vec::new, |at| lines[at][name.len()..].split(' ').collect())
+        // `kit:read FROM COUNT SIZE LINES`, `kit:lines WHOLE UNFINISHED` and `kit:next NEXT`.
+        let rest = |name: &str| value(name).map_or("", |at| &lines[at][name.len()..]);
+        let numbers = |name: &str| -> Vec<u64> {
+            rest(name).split(' ').map_while(|word| word.parse().ok()).collect()
         };
-        let numbers = |words: &[&str]| -> Vec<u64> {
-            words.iter().map_while(|word| word.parse().ok()).collect()
-        };
-        let read = words("kit:read ");
-        let (Some((inode, read)), counted) = (read.split_first(), numbers(&words("kit:lines ")))
-        else {
-            return Ok(Err(said.to_owned()));
-        };
-        let (&[from, count, total, before], &[whole, open]) = (&numbers(read)[..], &counted[..])
+        let (read, counted, next) =
+            (numbers("kit:read "), numbers("kit:lines "), numbers("kit:next "));
+        let (&[from, count, total, before], &[whole, _], &[next]) =
+            (&read[..], &counted[..], &next[..])
         else {
             // awk exits 2 for a regular expression it cannot compile.
-            let awk = words("kit:awk ");
-            if awk.first().is_some_and(|code| *code != "0") && markers.iter().any(|(re, _)| *re) {
+            let awk = rest("kit:awk ");
+            if !matches!(awk, "" | "0") && markers.iter().any(|(regex, _)| *regex) {
                 // mawk prints the pattern and its variables after the error line.
                 let error = lines.iter().find(|line| line.starts_with("awk: "));
                 let error = error.map_or_else(|| said.to_owned(), |line| short(line));
@@ -458,10 +505,11 @@ impl Remote {
             return Ok(Err(said.to_owned()));
         };
         // The unfinished last line is read again next time, up to its last LINE bytes.
-        seen.inode = inode.to_string();
-        seen.read = from + count - open.min(count).min(LINE as u64);
+        seen.read = next;
+        seen.inode = rest("kit:inode ").to_owned();
+        seen.sign = rest("kit:sign ").to_owned();
         seen.lines = before + whole;
-        let last = words("kit:last ").join(" ");
+        let last = rest("kit:last ");
         if !last.trim().is_empty() {
             seen.line = short(last.trim());
         }

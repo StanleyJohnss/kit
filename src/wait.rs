@@ -294,6 +294,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let start = Instant::now();
     let waited = deadline(timeout).map(|deadline| target.until(deadline));
     drop(signals);
+    if let Target::Remote(remote) = &target {
+        remote.close();
+    }
     // A program that cannot start ends the wait with its own error, after the JSON.
     let mut fatal = None;
     if let Target::Remote(remote) = &target {
@@ -384,6 +387,12 @@ impl Target {
                 return Err(usage(format!("{flag} goes with --file")));
             }
         }
+        if let Some(text) = args.contains.iter().find(|text| text.contains(['\n', '\r'])) {
+            return Err(usage(format!("--contains {text:?}: a marker is one line")));
+        }
+        if let Some(url) = args.url.as_ref().filter(|url| !http_url(url)) {
+            return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
+        }
         if let Some(host) = args.host.take() {
             return host::Remote::new(host, args).map(Target::Remote);
         }
@@ -419,12 +428,7 @@ impl Target {
         }
         if let Some(path) = args.file {
             let mut markers = Vec::new();
-            for text in args.contains {
-                if text.contains(['\n', '\r']) {
-                    return Err(usage(format!("--contains {text:?}: a marker is one line")));
-                }
-                markers.push(Marker::Text(text));
-            }
+            markers.extend(args.contains.into_iter().map(Marker::Text));
             for pattern in args.matches {
                 markers.push(Marker::Regex(regex("--match", &pattern)?));
             }
