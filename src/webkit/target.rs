@@ -1,17 +1,45 @@
 //! WebKit's tabs: a browser context and a page proxy each, and the page targets that show the
 //! page. Every target comes paused, a cross-site navigation's provisional one included, and runs
-//! once kit has set it up. One task reads WebKit's events and hands each to its tab.
+//! only once it has the tab's emulation and bootstrap script. One task reads WebKit's events and
+//! hands each to its tab.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use futures::future::{try_join, try_join_all};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::pipe::{Event, Pipe, seconds};
+use crate::browser::View;
+use crate::output::usage;
+use crate::page::{self, Engine, Setup, clock::Zone};
+
+/// The user agents Playwright 1.63 gives WebKit: Safari on a Mac, and its iPhone descriptors'.
+const DESKTOP: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Safari/605.1.15";
+const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Mobile/15E148 Safari/604.1";
+
+/// WebKit's settings Playwright overrides on every page, with whether a phone has them on.
+const SETTINGS: [(&str, bool); 7] = [
+    ("FullScreenEnabled", false),
+    ("NotificationsEnabled", false),
+    ("PointerLockEnabled", false),
+    ("InputTypeMonthEnabled", true),
+    ("InputTypeWeekEnabled", true),
+    ("FixedBackgroundsPaintRelativeToDocument", true),
+    ("PushAPIEnabled", false),
+];
+
+/// What Playwright's bootstrap script gives every page, after `delete window.orientation` on a
+/// desktop: Safari's globals the WPE build lacks.
+const PRELUDE: [&str; 3] = [
+    r#"if (!window.safari) window.safari = { pushNotification: { toString() { return "[object SafariRemoteNotification]"; } } };"#,
+    "if (!window.GestureEvent) window.GestureEvent = function GestureEvent() {};",
+    "(() => { window.PublicKeyCredential ??= { async getClientCapabilities() { return {}; }, async isConditionalMediationAvailable() { return false; }, async isUserVerifyingPlatformAuthenticatorAvailable() { return false; } }; })();",
+];
 
 /// The error WebKit gives a call to a target that is gone.
 pub(super) const MISSING: &str = "Missing target for given targetId";
@@ -80,20 +108,35 @@ impl Browser {
         self.pipe.close().await;
     }
 
-    /// A blank page in a fresh context.
-    pub async fn page(&self) -> Result<Tab> {
+    /// A blank page in a fresh context, emulated as `view` and `setup` in each of its targets.
+    pub async fn page(&self, view: View, setup: &Setup) -> Result<Tab> {
         let deadline = self.deadline;
         let context = self.pipe.call("Playwright.createContext", json!({}), deadline).await?;
         let context = text(&context, "browserContextId")?;
         let (ready, readied) = oneshot::channel();
+        let mut bootstrap: Vec<String> = Vec::new();
+        if !view.mobile {
+            bootstrap.push("delete window.orientation".into());
+        }
+        bootstrap.extend(PRELUDE.map(str::to_owned));
+        bootstrap.extend(page::scripts(setup, Engine::Webkit));
         let state = Arc::new(State {
             context,
             proxy: OnceLock::new(),
+            view,
+            reduced_motion: setup.reduced_motion,
+            timezone: setup.timezone.clone(),
+            // One throwing script, or one that ends in a `//` comment, leaves the next whole.
+            bootstrap: bootstrap
+                .iter()
+                .map(|script| format!("try {{\n{script}\n}} catch {{}}"))
+                .collect::<Vec<_>>()
+                .join("\n;\n"),
             inner: Mutex::new(Inner { ready: Some(ready), ..Inner::default() }),
         });
         lock(&self.tabs).open.push(state.clone());
-        let tab = Tab { pipe: self.pipe.clone(), state, tabs: self.tabs.clone() };
-        match tab.open(readied, deadline).await {
+        let tab = Tab { pipe: self.pipe.clone(), state, tabs: self.tabs.clone(), deadline };
+        match tab.open(setup, readied, deadline).await {
             Ok(()) => Ok(tab),
             Err(error) => {
                 tab.close().await;
@@ -109,13 +152,25 @@ pub struct Tab {
     pub(super) pipe: Arc<Pipe>,
     pub(super) state: Arc<State>,
     tabs: Shared,
+    /// The browser's deadline, which bounds the scripts kit runs in the page.
+    pub(super) deadline: Instant,
 }
 
 impl Tab {
-    /// Creates the page, whose first target `start` sets up.
-    async fn open(&self, readied: oneshot::Receiver<Result<()>>, deadline: Instant) -> Result<()> {
+    /// Sets the context's languages and creates the page, whose first target `start` sets up.
+    async fn open(
+        &self,
+        setup: &Setup,
+        readied: oneshot::Receiver<Result<()>>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let context = &self.state.context;
+        if let Some(locale) = &setup.locale {
+            let languages = json!({ "browserContextId": context, "languages": [locale.tag] });
+            self.pipe.call("Playwright.setLanguages", languages, deadline).await?;
+        }
         let started = Instant::now();
-        let page = json!({ "browserContextId": self.state.context });
+        let page = json!({ "browserContextId": context });
         let page = self.pipe.call("Playwright.createPage", page, deadline).await?;
         let proxy = text(&page, "pageProxyId")?;
         lock(&self.tabs).adopt(&self.pipe, &self.state, &proxy, deadline);
@@ -129,11 +184,6 @@ impl Tab {
     /// The page proxy, which every call about the page names.
     pub(super) fn proxy(&self) -> Result<&str> {
         self.state.proxy.get().map(String::as_str).context("WebKit has not created the page")
-    }
-
-    /// The target that shows the page.
-    pub(super) fn current(&self) -> Option<String> {
-        self.state.lock().current.clone()
     }
 
     /// The tab's events from now on, until WebKit exits.
@@ -158,10 +208,15 @@ impl Tab {
     }
 }
 
-/// A tab's context and page proxy, and the target that shows the page.
+/// A tab's emulation, which every target gets, and what its targets show.
 pub(super) struct State {
     context: String,
     proxy: OnceLock<String>,
+    view: View,
+    reduced_motion: bool,
+    timezone: Option<Zone>,
+    /// Playwright's prelude and the page scripts, each in a block of its own, as one source.
+    bootstrap: String,
     inner: Mutex<Inner>,
 }
 
@@ -171,14 +226,43 @@ pub(super) struct Inner {
     /// target before the old one is destroyed, so the current one is destroyed only when its
     /// web process ends.
     pub current: Option<String>,
+    /// The tab's page targets that exist: created and not yet destroyed.
+    pub targets: HashSet<String>,
+    /// The main frame's document in each target.
+    pub documents: HashMap<String, Document>,
     /// Tells `Browser::page` how the first target's setup went.
     ready: Option<oneshot::Sender<Result<()>>>,
+    /// Scripts running in a target, told when its document goes away.
+    pub waiting: Vec<(String, oneshot::Sender<()>)>,
     listeners: Vec<mpsc::UnboundedSender<Event>>,
+}
+
+/// The document a main frame shows.
+pub(super) struct Document {
+    pub frame: String,
+    pub loader: String,
+    pub url: String,
+}
+
+impl Document {
+    fn of(frame: &Value) -> Option<Document> {
+        let field = |key: &str| frame[key].as_str().map(str::to_owned);
+        Some(Document { frame: field("id")?, loader: field("loaderId")?, url: field("url")? })
+    }
 }
 
 impl Inner {
     fn tell(&mut self, event: &Event) {
         self.listeners.retain(|listener| listener.send(event.clone()).is_ok());
+    }
+
+    /// Fails the scripts that run in `target`, whose document went away.
+    fn gone(&mut self, target: &str) {
+        let (gone, kept) = self.waiting.drain(..).partition(|(waits, _)| waits == target);
+        self.waiting = kept;
+        for (_, sender) in gone {
+            let _ = sender.send(());
+        }
     }
 }
 
@@ -187,7 +271,7 @@ impl State {
         lock(&self.inner)
     }
 
-    /// Follows the tab's targets, then hands the event to the listeners.
+    /// Follows the tab's targets and documents, then hands the event to the listeners.
     fn handle(self: &Arc<State>, pipe: &Arc<Pipe>, deadline: Instant, event: Event) {
         let params = &event.params;
         let mut inner = self.lock();
@@ -195,6 +279,7 @@ impl State {
             "Target.targetCreated" if params["targetInfo"]["type"] == "page" => {
                 let info = &params["targetInfo"];
                 if let Some(target) = info["targetId"].as_str() {
+                    inner.targets.insert(target.to_owned());
                     let (paused, provisional) =
                         (info["isPaused"] == true, info["isProvisional"] == true);
                     let (pipe, state, target) = (pipe.clone(), self.clone(), target.to_owned());
@@ -204,21 +289,113 @@ impl State {
             "Target.didCommitProvisionalTarget" => {
                 inner.current = params["newTargetId"].as_str().map(str::to_owned);
             }
+            "Target.targetDestroyed" => {
+                if let Some(target) = params["targetId"].as_str() {
+                    inner.targets.remove(target);
+                    inner.documents.remove(target);
+                    inner.gone(target);
+                }
+            }
+            "Page.frameNavigated" if params["frame"].get("parentId").is_none() => {
+                if let (Some(target), Some(document)) =
+                    (&event.target, Document::of(&params["frame"]))
+                {
+                    let old = inner.documents.get(target).map(|old| old.loader.as_str());
+                    if old != Some(document.loader.as_str()) {
+                        inner.gone(target);
+                    }
+                    inner.documents.insert(target.clone(), document);
+                }
+            }
+            "Page.navigatedWithinDocument" => {
+                let document =
+                    event.target.as_ref().and_then(|target| inner.documents.get_mut(target));
+                if let Some(document) = document
+                    && params["frameId"].as_str() == Some(&document.frame)
+                    && let Some(url) = params["url"].as_str()
+                {
+                    document.url = url.to_owned();
+                }
+            }
             _ => {}
         }
         inner.tell(&event);
     }
 
-    /// Enables the page domain of a new target by `deadline`.
+    /// Sets up a new target as Playwright does by `deadline`, the page proxy too for the tab's
+    /// first, and gives the document it shows. The calls go together and are answered
+    /// together.
     async fn set_up(
         &self,
         pipe: &Pipe,
         proxy: &str,
         target: &str,
+        first: bool,
         deadline: Instant,
-    ) -> Result<()> {
-        pipe.call_target(proxy, target, "Page.enable", json!({}), deadline).await?;
-        Ok(())
+    ) -> Result<Document> {
+        let View { width, height, dpr, mobile, dark } = self.view;
+        // The main frame comes in getResourceTree's answer, sent right after Page.enable.
+        const TREE: usize = 1;
+        let mut calls = vec![
+            ("Page.enable", json!({})),
+            ("Page.getResourceTree", json!({})),
+            ("Runtime.enable", json!({})),
+            ("Page.overrideUserAgent", json!({ "value": if mobile { IPHONE } else { DESKTOP } })),
+            ("Page.setEmulatedMedia", json!({ "media": "" })),
+            ("Page.setForcedColors", json!({ "forcedColors": "None" })),
+            ("Page.setBootstrapScript", json!({ "source": self.bootstrap })),
+            ("Page.setScreenSizeOverride", json!({ "width": width, "height": height })),
+            ("Page.setTouchEmulationEnabled", json!({ "enabled": mobile })),
+        ];
+        let motion = if self.reduced_motion { "Reduce" } else { "NoPreference" };
+        let preferences = [
+            ("PrefersColorScheme", if dark { "Dark" } else { "Light" }),
+            ("PrefersReducedMotion", motion),
+            ("PrefersContrast", "NoPreference"),
+        ];
+        for (name, value) in preferences {
+            calls.push(("Page.overrideUserPreference", json!({ "name": name, "value": value })));
+        }
+        for (setting, phone) in SETTINGS {
+            let value = mobile == phone;
+            calls.push(("Page.overrideSetting", json!({ "setting": setting, "value": value })));
+        }
+        if let Some(zone) = &self.timezone {
+            calls.push(("Page.setTimeZone", json!({ "timeZone": zone.name })));
+        }
+        let calls = calls
+            .into_iter()
+            .map(|(method, params)| pipe.call_target(proxy, target, method, params, deadline));
+        let mut proxy_calls = Vec::new();
+        if first {
+            let metrics = json!({ "width": width, "height": height, "fixedLayout": mobile, "deviceScaleFactor": dpr });
+            proxy_calls.push(("Emulation.setActiveAndFocused", json!({ "active": true })));
+            proxy_calls.push(("Emulation.setDeviceMetricsOverride", metrics));
+            if mobile {
+                let angle = if width > height { 90 } else { 0 };
+                proxy_calls.push(("Emulation.setOrientationOverride", json!({ "angle": angle })));
+            }
+        }
+        let proxy_calls = proxy_calls
+            .into_iter()
+            .map(|(method, params)| pipe.call_proxy(proxy, method, params, deadline));
+        let (replies, _) = try_join(try_join_all(calls), try_join_all(proxy_calls))
+            .await
+            .map_err(|error| self.refused(error))?;
+        Document::of(&replies[TREE]["frameTree"]["frame"]).context("WebKit gave no main frame")
+    }
+
+    /// A time zone WebKit calls invalid ("Invalid time zone" or, in other builds, "Invalid
+    /// timezone") as a usage error that names where it was set; any other failure, such as a
+    /// missing method, keeps WebKit's message.
+    fn refused(&self, error: anyhow::Error) -> anyhow::Error {
+        let text = format!("{error:#}");
+        match &self.timezone {
+            Some(zone) if text.contains("Page.setTimeZone:") && text.contains("nvalid") => {
+                usage(format!("{}: {}: WebKit does not know it", zone.from, zone.name))
+            }
+            _ => error,
+        }
     }
 }
 
@@ -236,9 +413,17 @@ async fn start(
 ) {
     let set = async {
         let proxy = state.proxy.get().context("WebKit named no page proxy")?;
-        state.set_up(&pipe, proxy, &target, deadline).await?;
-        if !provisional {
-            state.lock().current = Some(target.clone());
+        let document = state.set_up(&pipe, proxy, &target, !provisional, deadline).await?;
+        {
+            let mut inner = state.lock();
+            // A target destroyed while it was set up is gone, as a call to it would say.
+            if !inner.targets.contains(&target) {
+                bail!("WebKit: {MISSING}");
+            }
+            inner.documents.entry(target.clone()).or_insert(document);
+            if !provisional {
+                inner.current = Some(target.clone());
+            }
         }
         if paused {
             let resume = json!({ "targetId": target });
@@ -249,6 +434,11 @@ async fn start(
     let set = set.await;
     let mut inner = state.lock();
     if !provisional && let Some(ready) = inner.ready.take() {
+        // The first target destroyed while it was set up is a web process that ended.
+        let set = set.map_err(|error| match format!("{error:#}").contains(MISSING) {
+            true => anyhow!("the page's web process ended"),
+            false => error,
+        });
         let _ = ready.send(set);
         return;
     }
@@ -296,6 +486,7 @@ async fn route(pipe: Arc<Pipe>, tabs: Shared, deadline: Instant) {
         let mut inner = state.lock();
         inner.ready.take();
         inner.listeners.clear();
+        inner.waiting.clear();
     }
 }
 

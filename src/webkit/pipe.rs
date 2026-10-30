@@ -155,15 +155,25 @@ impl Pipe {
     ) -> Result<Value> {
         let started = Instant::now();
         let (id, answer) = self.register()?;
+        let _waiting = Waiting(self, id);
         let message = json!({ "id": id, "method": method, "params": params }).to_string();
         let params = json!({ "targetId": target, "message": message });
         // A target that is gone fails the outer call, and the inner one never gets an answer.
         let outer = "Target.sendMessageToTarget";
         if let Err(error) = self.send(outer, params, Some(page_proxy), deadline).await {
-            self.forget(id);
             return Err(error.context(format!("sending {method} to {target}")));
         }
-        self.answer(id, method, answer, started, deadline).await
+        self.answer(method, answer, started, deadline).await
+    }
+
+    /// A call to the page target `target` of `page_proxy` whose answer kit does not wait for.
+    pub fn notify_target(&self, page_proxy: &str, target: &str, method: &str, params: Value) {
+        let next = || self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        let message = json!({ "id": next(), "method": method, "params": params }).to_string();
+        let params = json!({ "targetId": target, "message": message });
+        let outer = json!({ "id": next(), "method": "Target.sendMessageToTarget", "params": params, "pageProxyId": page_proxy });
+        // The answers find no waiting call and are dropped.
+        let _ = self.write(&outer);
     }
 
     /// The next event; an error once WebKit has exited and every event before it was taken.
@@ -197,15 +207,13 @@ impl Pipe {
     ) -> Result<Value> {
         let started = Instant::now();
         let (id, answer) = self.register()?;
+        let _waiting = Waiting(self, id);
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(page_proxy) = page_proxy {
             message["pageProxyId"] = page_proxy.into();
         }
-        if let Err(error) = self.write(&message) {
-            self.forget(id);
-            return Err(error);
-        }
-        self.answer(id, method, answer, started, deadline).await
+        self.write(&message)?;
+        self.answer(method, answer, started, deadline).await
     }
 
     /// A new id with the receiver its answer arrives at.
@@ -238,17 +246,13 @@ impl Pipe {
 
     async fn answer(
         &self,
-        id: i64,
         method: &str,
         answer: oneshot::Receiver<Reply>,
         started: Instant,
         deadline: Instant,
     ) -> Result<Value> {
         match tokio::time::timeout_at(deadline.into(), answer).await {
-            Err(_) => {
-                self.forget(id);
-                bail!("WebKit did not answer {method} in {}", seconds(started, deadline))
-            }
+            Err(_) => bail!("WebKit did not answer {method} in {}", seconds(started, deadline)),
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => bail!("WebKit: {method}: {error}"),
             Ok(Err(_)) => Err(self.exited()),
@@ -263,6 +267,16 @@ impl Pipe {
         }
         let lines: Vec<&str> = tail.iter().map(String::as_str).collect();
         anyhow!("WebKit exited:\n{}", lines.join("\n"))
+    }
+}
+
+/// A call's place among the pending ones, given up however the call ends: answered, out of
+/// time, unsent, or dropped by a caller that stopped waiting.
+struct Waiting<'a>(&'a Pipe, i64);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.forget(self.1);
     }
 }
 
