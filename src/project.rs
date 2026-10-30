@@ -56,7 +56,8 @@ pub struct Project {
     pub slug: Option<String>,
     pub config: Config,
     pub config_path: Option<PathBuf>,
-    /// Why `kit.toml` could not be used; `kit doctor` reports it, other commands stop on it.
+    /// Why `kit.toml` could not be used: `kit doctor` reports it, the commands that never read
+    /// the file warn, and the others stop on it.
     pub config_error: Option<String>,
     pub git: bool,
 }
@@ -125,7 +126,9 @@ impl Project {
         self.worktree.as_deref().unwrap_or(&self.root)
     }
 
-    /// Whether git ignores the project's `runtime/kit/`, so kit may write there.
+    /// Whether git ignores the project's `runtime/kit/`, so kit may write there. When git
+    /// cannot tell, as for a `runtime/` that is a symlink, which git refuses to look beyond, it
+    /// does not, quietly.
     fn runtime_ignored(&self) -> bool {
         let probe = [PathBuf::from("runtime/kit/probe")];
         self.git && ignored(&self.root, &probe).is_some_and(|found| !found.is_empty())
@@ -174,7 +177,8 @@ pub fn folder(path: &Path, dir: &Path) -> PathBuf {
     }
 }
 
-/// A hash of a worktree's root for the names of its files in kit's state directory.
+/// A hash of a project's root (the worktree root, or a sub-project's folder) for the names of
+/// its files in kit's state directory.
 pub fn root_hash(root: &Path) -> String {
     format!("{:016x}", crate::dev::fnv1a(root.as_os_str().as_bytes()))
 }
@@ -204,28 +208,28 @@ fn sub_project(top: &Path, prefix: &Path) -> PathBuf {
         .filter(|file| top.join(file).is_file())
         .collect();
     // When git cannot tell, none counts, so no folder turns into a project by surprise.
-    let ignored = ignored(top, &files).unwrap_or_else(|| files.clone());
+    let Some(ignored) = ignored(top, &files) else {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            let files: Vec<String> = files.iter().map(|file| file.display().to_string()).collect();
+            eprintln!(
+                "kit: warning: git check-ignore failed in {}: skipped {}, using the top project",
+                top.display(),
+                files.join(", ")
+            );
+        });
+        return PathBuf::new();
+    };
     let found = files.iter().find(|file| !ignored.contains(file)).and_then(|file| file.parent());
     found.map(Path::to_path_buf).unwrap_or_default()
 }
 
 /// The ones of `paths`, relative to `dir`, that git ignores there, from one
-/// `git check-ignore --stdin` call; None, with a warning the first time, when git fails.
+/// `git check-ignore --stdin` call; None when git fails.
 fn ignored(dir: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
     if paths.is_empty() {
         return Some(Vec::new());
     }
-    let found = check_ignore(dir, paths);
-    if found.is_none() {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            eprintln!("kit: warning: git check-ignore failed in {}", dir.display());
-        });
-    }
-    found
-}
-
-fn check_ignore(dir: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let mut git = Command::new("git");
     git.arg("-C").arg(dir).args(["check-ignore", "--stdin", "-z"]);
     git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());

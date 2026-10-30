@@ -13,7 +13,8 @@ come from the transcript study described there.
   the worktree root (`git rev-parse --show-toplevel`), else the worktree root, so a linked
   worktree is a project of its own and a folder of a monorepo, such as `landings/sundial`, can
   be one with its own `kit.toml`. A `kit.toml` git ignores, such as one in `runtime/`, does not
-  count, and when `git check-ignore` fails, kit warns and none below the worktree root counts.
+  count, and when `git check-ignore` fails, none below the worktree root counts: kit warns,
+  naming the `kit.toml` it skipped, and uses the project at the worktree root.
   Outside git the root is the nearest directory with a `kit.toml`. The project name is `name`
   from `kit.toml`, else the directory of the main worktree, or a sub-project's own directory. What belongs to the repository works from the worktree root in a sub-project too:
   `kit pr`, `kit issue`, `kit task` (its worktrees, branches and `runtime/NAME/`), the tree
@@ -22,8 +23,9 @@ come from the transcript study described there.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
   exit 2, except `kit doctor`, which reports it, `kit sessions`, which does not read it, and
-  `kit pr` and `kit issue`, which do not read it either and print a warning, so a stray broken
-  `kit.toml` in a folder does not stop them. Keys:
+  the other commands that never read it, which print a warning, so a stray broken `kit.toml`
+  in a folder does not stop them: `kit pr`, `kit issue`, `kit replace`, `kit img`,
+  `kit gallery`, `kit run`, `kit ssh` and `kit wait`. Keys:
   - `name`: the project name, for the consent key among others;
   - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
     included), `kit probe`, `kit site check` and `kit render` put in place before the page's
@@ -1774,11 +1776,14 @@ take the top's `branch_prefix` and `worktrees`. The task's worktree is still a w
 whole repository, and `worktrees` stays relative to the main checkout. `sparse` patterns are
 relative to the repository root, so a sub-project lists its own folder
 (`/landings/sundial/`). `bootstrap` runs in the sub-project's folder of the new worktree. When
-that folder is not in the new worktree (an older REF, or sparse patterns that leave it out),
-start exits 2 with `FOLDER is not in REF` and removes the worktree and the branch it made;
-`kit task candidate` exits 2 the same way and keeps its worktree, as its other failures do, and
-`kit shot --compare` exits 2 and removes its temporary worktree. start prints the
-sub-project's folder in the new worktree, where its task commands run.
+that folder is not in the new worktree, start exits 2 with the likely cause, such as
+`landings/new is not in origin/main: commit and push it, or pass --from REF` (with `--from`,
+an older commit; with sparse patterns, also that they leave it out), and removes the worktree
+and the branch it made; `kit task candidate` exits 2 the same way (`commit it`) and keeps its
+worktree, as its other failures do, and `kit shot --compare` exits 2 (`an older commit`) and
+removes its temporary worktree. start and candidate print the sub-project's folder in the new
+worktree, where its task commands run, on a line `project: FOLDER`, and as `project` in
+`--json`.
 
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
@@ -1799,16 +1804,19 @@ sub-project's folder in the new worktree, where its task commands run.
 - with `sparse` or `--sparse` patterns (the option adds to the setting, for this worktree
   only), adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone` with the
   patterns and then checks the branch out, as acme needs; when either fails, it removes the new
-  worktree and branch, so a rerun can start afresh, and exits 1;
+  worktree and branch, so a rerun can start afresh, and exits 1 (2 when the sub-project's
+  folder is missing);
 - runs the `bootstrap` commands with their output on stderr; a failing one exits 1 and leaves
   the worktree in place;
-- prints the path, in a sub-project its folder in the worktree, and the branch, and with
-  `--from` the base and its short SHA (`--json` has the same `path`, the base, REF or origin's
-  default branch, and the head SHA):
+- prints the worktree's path and the branch, with `--from` the base and its short SHA, and in
+  a sub-project a line `project:` with its folder in the worktree (`--json` has `path`, the
+  base, REF or origin's default branch, the head SHA, and `project` in a sub-project):
 
 ```
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 /home/me/dev/app/.claude/worktrees/fix ag/fix from origin/release f3ca107
+/home/me/dev/site/.claude/worktrees/hero lp/hero
+project: /home/me/dev/site/.claude/worktrees/hero/landings/sundial
 ```
 
 **`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
@@ -1882,8 +1890,10 @@ It
   the current directory is inside it, or when the folder there is no worktree of this
   repository or has a branch checked out;
 - a failing bootstrap command exits 1 and leaves the candidate in place;
-- prints the path, the branch and HEAD, REF and its commit, and the merged tree; `--json` has
-  `path`, `branch`, the full `head`, `onto`, `onto_sha`, `tree` and `commit`.
+- prints the path, the branch and HEAD, REF and its commit, and the merged tree, and in a
+  sub-project a line `project:` with its folder in the candidate; `--json` has `path`,
+  `project` in a sub-project, `branch`, the full `head`, `onto`, `onto_sha`, `tree` and
+  `commit`.
 
 ```
 /home/me/.local/state/kit/candidate/3f9c0a1e2b4d5c6f/x candidate of feat/x a2afc32 + origin/main 546495d: tree 8ce96e8

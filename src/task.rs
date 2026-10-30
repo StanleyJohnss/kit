@@ -81,14 +81,13 @@ pub struct TaskConfig {
     worktrees: Option<String>,
 }
 
-/// Exit 2 when the new worktree at `path`, of `what`, lacks the project's folder `dir`, where
-/// a sub-project's bootstrap runs and its server serves.
-fn check_folder(path: &Path, dir: &Path, what: &str) -> Result<()> {
+/// Exit 2 when the new worktree at `path` lacks the project's folder `dir`, where a
+/// sub-project's bootstrap runs and its server serves. `what` names the commit and the likely
+/// cause, as `origin/main: commit and push it, or pass --from REF`; `sparse` adds the patterns.
+fn check_folder(path: &Path, dir: &Path, what: &str, sparse: bool) -> Result<()> {
     if !project::folder(path, dir).is_dir() {
-        let dir = dir.display();
-        return Err(usage(format!(
-            "{dir} is not in {what}: an older commit, or sparse patterns that leave it out"
-        )));
+        let or = if sparse { ", or the sparse patterns leave it out" } else { "" };
+        return Err(usage(format!("{} is not in {what}{or}", dir.display())));
     }
     Ok(())
 }
@@ -110,7 +109,7 @@ impl From<Unprepared> for anyhow::Error {
 
 /// Readies the new worktree at `path`, added with `--no-checkout` when there are sparse
 /// `patterns`: sets them and checks out `target`, checks that it holds the project's folder
-/// `dir` (`what` names the commit in the error), and runs the bootstrap `commands` in that
+/// `dir` (`what` names the commit and the cause in the error), and runs the bootstrap `commands` in that
 /// folder. `grouped`, for a temporary worktree, runs them in a process group of their own and
 /// starts none after a signal.
 fn prepare(
@@ -123,7 +122,7 @@ fn prepare(
     grouped: bool,
 ) -> Result<(), Unprepared> {
     sparse_checkout(path, target, patterns)
-        .and_then(|_| check_folder(path, dir, what))
+        .and_then(|_| check_folder(path, dir, what, !patterns.is_empty()))
         .map_err(Unprepared::Checkout)?;
     if grouped && process::interrupted() != 0 {
         return Err(Unprepared::Checkout(anyhow!("interrupted")));
@@ -133,15 +132,6 @@ fn prepare(
         false => None,
     };
     bootstrap(&project::folder(path, dir), commands, group).map_err(Unprepared::Bootstrap)
-}
-
-/// `error` followed by `note`, with the error's exit code 2 kept.
-fn noted(error: anyhow::Error, note: &str) -> anyhow::Error {
-    let message = format!("{error:#}; {note}");
-    match error.downcast_ref() {
-        Some(crate::output::Fail::Usage(_)) => usage(message),
-        _ => anyhow!(message),
-    }
 }
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
@@ -390,6 +380,8 @@ fn remote_config(root: &Path, remote: &str) -> Result<TaskConfig> {
 #[derive(Serialize)]
 struct Started {
     path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<PathBuf>,
     branch: String,
     base: String,
     head: String,
@@ -468,7 +460,11 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
     }
     add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
-    match prepare(path, branch, &patterns, &task.dir, &base, &config.bootstrap, false) {
+    let what = match from {
+        None => format!("origin/{base}: commit and push it, or pass --from REF"),
+        Some(_) => format!("{base}: an older commit; pass another --from REF"),
+    };
+    match prepare(path, branch, &patterns, &task.dir, &what, &config.bootstrap, false) {
         Ok(()) => {}
         Err(Unprepared::Checkout(error)) => {
             // Nothing of the task is in the new worktree yet, so undoing it lets a rerun start
@@ -481,16 +477,15 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
                 }
                 Err(_) => format!("removed the new worktree, the branch {branch} stays"),
             };
-            return Err(noted(error, &note));
+            return Err(error.context(note));
         }
         Err(Unprepared::Bootstrap(error)) => {
-            return Err(noted(error, &format!("the worktree stays at {path_text}")));
+            return Err(error.context(format!("the worktree stays at {path_text}")));
         }
     }
     let head = git(path, &["rev-parse", "HEAD"])?;
-    // A sub-project's task commands run in its folder of the new worktree.
-    let path = project::folder(path, &task.dir);
-    let started = Started { path, branch: branch.clone(), base, head };
+    let project = sub_folder(path, &task.dir);
+    let started = Started { path: path.to_owned(), project, branch: branch.clone(), base, head };
     if ctx.json {
         return print_json(&started);
     }
@@ -499,6 +494,7 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
         Some(from) => println!("{path} {branch} from {from} {}", short(&started.head)),
         None => println!("{path} {branch}"),
     }
+    print_project(started.project.as_deref());
     Ok(())
 }
 
@@ -859,7 +855,8 @@ fn add_temporary(
     add.extend([path_text.as_ref(), commit]);
     git(root, &add)?;
     let path = &worktree.path;
-    prepare(path, commit, &config.sparse, folder, what, &config.bootstrap, true)?;
+    let what = format!("{what}: an older commit");
+    prepare(path, commit, &config.sparse, folder, &what, &config.bootstrap, true)?;
     Ok(worktree)
 }
 
@@ -1546,6 +1543,8 @@ fn check(
 #[derive(Serialize)]
 struct Candidate {
     path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<PathBuf>,
     branch: String,
     head: String,
     onto: String,
@@ -1620,19 +1619,37 @@ fn candidate(ctx: &Ctx, name: Option<&str>, onto: Option<&str>) -> Result<()> {
     }
     add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
-    let (dir, what) = (&project.dir, format!("the candidate {}", short(&commit)));
+    let dir = &project.dir;
+    let what = format!("the candidate {}: commit it", short(&commit));
     let prepared = prepare(path, &commit, &config.sparse, dir, &what, &config.bootstrap, false);
     if let Err(error) = prepared {
-        return Err(noted(error.into(), &format!("the candidate stays at {path_text}")));
+        let error = anyhow::Error::from(error);
+        return Err(error.context(format!("the candidate stays at {path_text}")));
     }
-    let built = Candidate { path: path.clone(), branch, head, onto, onto_sha, tree, commit };
+    let project = sub_folder(path, dir);
+    let path = path.clone();
+    let built = Candidate { path, project, branch, head, onto, onto_sha, tree, commit };
     if ctx.json {
         return print_json(&built);
     }
     let (head, onto_sha, tree) = (short(&built.head), short(&built.onto_sha), short(&built.tree));
     let (branch, onto) = (&built.branch, &built.onto);
     println!("{path_text} candidate of {branch} {head} + {onto} {onto_sha}: tree {tree}");
+    print_project(built.project.as_deref());
     Ok(())
+}
+
+/// A sub-project's folder `dir` in the new worktree at `path`, where its task commands run;
+/// None at the top.
+fn sub_folder(path: &Path, dir: &Path) -> Option<PathBuf> {
+    (!dir.as_os_str().is_empty()).then(|| path.join(dir))
+}
+
+/// The `project: FOLDER` line of `start` and `candidate` in a sub-project.
+fn print_project(folder: Option<&Path>) {
+    if let Some(folder) = folder {
+        println!("project: {}", folder.display());
+    }
 }
 
 /// Where `kit task candidate` puts the candidate NAME of the repository at `root`:

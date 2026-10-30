@@ -24,7 +24,7 @@ use crate::{page, serve, shell, slot, tools, wait};
 /// The name of the server `[dev]` describes, or kit guesses.
 pub const DEFAULT: &str = "web";
 
-/// Pidfiles of dev servers are `dev-<worktree hash>-<name>`.
+/// Pidfiles of dev servers are `dev-<root hash>-<name>`, the hash of the project root.
 const PREFIX: &str = "dev-";
 
 /// Seconds `kit dev start` and `--serve` wait for a server to answer.
@@ -476,7 +476,7 @@ fn ls(ctx: &Ctx) -> Result<()> {
             }
             continue;
         }
-        // The worktree hash is 16 hex digits and a dash.
+        // The root hash is 16 hex digits and a dash.
         let name = key.get(PREFIX.len() + 17..).unwrap_or(&key);
         servers.push(server(name, &record));
     }
