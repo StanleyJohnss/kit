@@ -69,7 +69,8 @@ come from the transcript study described there.
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
     whether search engines may index the live site (by default `true`);
-  - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
+  - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
+    `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
@@ -1359,39 +1360,53 @@ number exits 2.
 
 28 PRs needed several attempts.
 
-A task is NAME (letters, digits, `.`, `_`, `-`) on the branch PREFIX+NAME in the worktree
-`.claude/worktrees/NAME` of the main checkout. `[task]` in `kit.toml` sets it up:
+A task is NAME (letters, digits, `.`, `_`, `-`) on the branch PREFIX+NAME in its worktree,
+`.claude/worktrees/NAME` of the main checkout unless `[task] worktrees` names another.
+`[task]` in `kit.toml` sets it up:
 
 ```toml
 [task]
 branch_prefix = "agent/"        # default: none
 sparse = ["/src/", "/*.toml"]   # git sparse-checkout set --no-cone; default: everything
 bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
+worktrees = "~/.codex/worktrees/{name}/app"   # default: ".claude/worktrees"
 ```
 
-**`kit task start NAME`**
+`worktrees` is relative to the main checkout, absolute or under `~/`; `{name}` in it stands for
+NAME, and without one the worktree is `DIR/NAME`. `sync` and `land` look for the task's worktree
+there, so land keeps the worktree of a task started before the setting changed. A path at the
+main checkout or above it exits 2.
 
-- refuses with exit 2 when git does not ignore `.claude/` (with the hint to add it to
-  `.gitignore`), when the worktree directory or the branch exists;
+**`kit task start NAME [--from REF] [--sparse PATTERN]...`**
+
+- refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore
+  it (with the hint to add its first folder, such as `.claude/`, to `.gitignore`), when the
+  worktree directory or the branch exists;
 - reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
-  sets it when it pushes);
-- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, since the
-  checkout may predate it (box's main checkout named a task `kit-adoption` instead of
-  `feat/kit-adoption`), and the defaults when origin has none either;
-- with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
-  with the patterns and then checks the branch out, as acme needs; when either fails, it
-  removes the new worktree and branch, so a rerun can start afresh, and exits 1;
+  sets it when it pushes); git creates the folders above the worktree;
+- with `--from REF`, branches from REF instead: `origin/X` is fetched first (exit 2 when origin
+  has no branch X), anything else is a local branch, a tag or a SHA (exit 2 when it names no
+  commit);
+- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, with
+  `--from` too, since the checkout may predate it (box's main checkout named a task
+  `kit-adoption` instead of `feat/kit-adoption`), and the defaults when origin has none either;
+- with `sparse` or `--sparse` patterns (the option adds to the setting, for this worktree
+  only), adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone` with the
+  patterns and then checks the branch out, as acme needs; when either fails, it removes the new
+  worktree and branch, so a rerun can start afresh, and exits 1;
 - runs the `bootstrap` commands with their output on stderr; a failing one exits 1 and leaves
   the worktree in place;
-- prints the path and the branch (`--json` adds the base and the head SHA):
+- prints the path and the branch, and with `--from` the base and its short SHA (`--json` has
+  the base, REF or origin's default branch, and the head SHA):
 
 ```
 /home/me/dev/app/.claude/worktrees/demo ag/demo
+/home/me/dev/app/.claude/worktrees/fix ag/fix from origin/release f3ca107
 ```
 
 **`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
-worktree `.claude/worktrees/NAME` or by default the current one. On box agents merged origin/main
+task's worktree or by default the current one. On box agents merged origin/main
 into task branches by hand 354 times and worked through conflicts in 368 commands; marker greps,
 `resolve.py` and `git merge-tree` ran ~530 times. It
 
@@ -1437,7 +1452,7 @@ feat/y conflicts with origin/main: src/app.rs, docs/old.md
 ```
 
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
-checked out in `.claude/worktrees/NAME`, or on a detached HEAD the `branch_prefix` of that
+checked out in the task's worktree, or on a detached HEAD the `branch_prefix` of that
 worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current
 directory count, or origin's when that directory has none, as in `start`, because a main
 checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
@@ -1452,7 +1467,7 @@ recently updated one in any state, and
   deletion failed because the server had already deleted it), and only at the PR's merged head
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
-- removes the task's worktree `.claude/worktrees/NAME` (a detached HEAD too), and no other,
+- removes the task's worktree (a detached HEAD too), and no other,
   only when its HEAD, as git records it, is in the PR's head; one whose folder was deleted by
   hand, which `git worktree list` shows as prunable, is the task's too and loses only git's
   entry, so the worktree of a later task with the same name

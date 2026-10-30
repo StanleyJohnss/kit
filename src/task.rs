@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -22,8 +22,17 @@ use crate::project::{self, root_hash, state_dir};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Create the worktree .claude/worktrees/NAME on a new branch from origin's default branch.
-    Start { name: String },
+    /// Create the task's worktree, .claude/worktrees/NAME unless [task] worktrees says another,
+    /// on a new branch from origin's default branch or REF.
+    Start {
+        name: String,
+        /// Base the branch on REF, a branch (origin/X is fetched first), a tag or a SHA.
+        #[arg(long, value_name = "REF")]
+        from: Option<String>,
+        /// A sparse-checkout pattern added to [task] sparse for this worktree; repeatable.
+        #[arg(long, value_name = "PATTERN")]
+        sparse: Vec<String>,
+    },
     /// After the task's PR merged, delete its branches, its worktree and runtime/NAME/.
     Land {
         name: String,
@@ -60,11 +69,14 @@ pub struct TaskConfig {
     /// Shell commands run in the new worktree, in order.
     #[serde(default)]
     bootstrap: Vec<String>,
+    /// Where task worktrees live: relative to the main checkout, absolute or `~/`; `{name}`
+    /// stands for NAME, else the worktree is DIR/NAME. Default `.claude/worktrees`.
+    worktrees: Option<String>,
 }
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
-        Command::Start { name } => start(ctx, &name),
+        Command::Start { name, from, sparse } => start(ctx, &name, from.as_deref(), &sparse),
         Command::Land { name, drop } => {
             let repo = Repo::find(ctx)?;
             let project = ctx.project.as_ref().context("no project")?;
@@ -166,11 +178,12 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     }
 }
 
-/// A task: its name and branch, and the main checkout that holds `.claude/worktrees/NAME`.
+/// A task: its name and branch, the main checkout, and the path of its worktree.
 struct Task {
     root: PathBuf,
     name: String,
     branch: String,
+    home: PathBuf,
 }
 
 impl Task {
@@ -184,12 +197,25 @@ impl Task {
             return Err(usage(format!("{name:?}: a task name is letters, digits, '.', '_', '-'")));
         }
         let main = worktrees(dir)?.into_iter().next().context("git lists no worktrees")?;
-        Ok(Task { root: main.path, name: name.to_owned(), branch })
+        let template = config.worktrees.as_deref().unwrap_or(".claude/worktrees");
+        let path = match template.contains("{name}") {
+            true => PathBuf::from(template.replace("{name}", name)),
+            false => Path::new(template).join(name),
+        };
+        let home = lexical(&match path.strip_prefix("~") {
+            Ok(rest) => project::home()?.join(rest),
+            Err(_) => main.path.join(path),
+        });
+        if main.path.starts_with(&home) {
+            let worktrees = format!("[task] worktrees = {template:?}");
+            return Err(usage(format!("{worktrees} puts {name} at the main checkout or above")));
+        }
+        Ok(Task { root: main.path, name: name.to_owned(), branch, home })
     }
 
-    /// `.claude/worktrees/NAME` of the main checkout.
+    /// The path of the task's worktree, by `[task] worktrees`.
     fn home(&self) -> PathBuf {
-        self.root.join(".claude/worktrees").join(&self.name)
+        self.home.clone()
     }
 
     /// The task as its worktree has it: the branch checked out there, or on a detached HEAD
@@ -221,7 +247,7 @@ impl Task {
         Task::new(&self.root, &remote_config(&self.root, &remote)?, &self.name)
     }
 
-    /// The linked worktree at `.claude/worktrees/NAME`, if git lists one.
+    /// The linked worktree at the task's path, if git lists one.
     fn worktree(&self) -> Result<Option<Worktree>> {
         let home = self.home();
         Ok(worktrees(&self.root)?.into_iter().skip(1).find(|worktree| worktree.at(&home)))
@@ -248,44 +274,61 @@ struct Started {
     head: String,
 }
 
-fn start(ctx: &Ctx, name: &str) -> Result<()> {
+fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
     let task = Task::new(&project.root, &project.config.task, name)?;
     let root = &task.root.clone();
-    let relative = format!(".claude/worktrees/{name}");
-    let path = root.join(&relative);
-    if git(root, &["check-ignore", "-q", &relative]).is_err() {
-        return Err(usage(format!(
-            "{}: git does not ignore .claude/; add .claude/ to .gitignore first",
-            root.display()
-        )));
-    }
-    if path.exists() {
-        return Err(usage(format!("{} exists", path.display())));
-    }
-    let base = default_branch(root)?;
-    let remote = fetch(root, &base)?;
+    let (base, commit) = match from {
+        None => {
+            let base = default_branch(root)?;
+            let remote = fetch(root, &base)?;
+            (base, remote)
+        }
+        Some(from) => (from.to_owned(), base_commit(root, from)?),
+    };
     let fetched;
     let (config, task) = match project.config_path {
         Some(_) => (&project.config.task, task),
         None => {
+            // `[task]` comes from origin's default branch, whatever the base.
+            let remote = match from {
+                None => commit.clone(),
+                Some(_) => fetch(root, &default_branch(root)?)?,
+            };
             fetched = remote_config(root, &remote)?;
             let task = Task::new(root, &fetched, name)?;
             (&fetched, task)
         }
     };
+    let path = task.home();
+    // A worktree inside the main checkout would show there as untracked files.
+    if let Ok(relative) = path.strip_prefix(root)
+        && git(root, &["check-ignore", "-q", &relative.to_string_lossy()]).is_err()
+    {
+        let first = relative.components().next().map(|part| part.as_os_str().to_string_lossy());
+        return Err(usage(format!(
+            "{}: git does not ignore {}; add {}/ to .gitignore first",
+            root.display(),
+            relative.display(),
+            first.unwrap_or_default()
+        )));
+    }
+    if path.exists() {
+        return Err(usage(format!("{} exists", path.display())));
+    }
     let branch = &task.branch;
     if git(root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).is_ok() {
         return Err(usage(format!("the branch {branch} exists")));
     }
+    let patterns: Vec<String> = config.sparse.iter().chain(sparse).cloned().collect();
     let path_text = path.to_string_lossy();
     let mut add = vec!["worktree", "add", "-q", "--no-track", "-b", branch];
-    if !config.sparse.is_empty() {
+    if !patterns.is_empty() {
         add.push("--no-checkout");
     }
-    add.extend([path_text.as_ref(), remote.as_str()]);
+    add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
-    if let Err(error) = sparse_checkout(&path, branch, config) {
+    if let Err(error) = sparse_checkout(&path, branch, &patterns) {
         // Nothing is in the new worktree yet, so undoing it lets a rerun start afresh.
         let removed = git(root, &["worktree", "remove", "--force", &path_text]);
         bail!(match removed.and_then(|_| git(root, &["branch", "-q", "-D", branch])) {
@@ -304,18 +347,36 @@ fn start(ctx: &Ctx, name: &str) -> Result<()> {
     if ctx.json {
         return print_json(&started);
     }
-    println!("{} {}", started.path.display(), started.branch);
+    let (path, branch) = (started.path.display(), &started.branch);
+    match from {
+        Some(from) => println!("{path} {branch} from {from} {}", short(&started.head)),
+        None => println!("{path} {branch}"),
+    }
     Ok(())
 }
 
-/// With `[task] sparse` patterns, sets them in the worktree at `path`, added with
-/// `--no-checkout`, and checks out `target` there.
-fn sparse_checkout(path: &Path, target: &str, config: &TaskConfig) -> Result<()> {
-    if config.sparse.is_empty() {
+/// The commit `--from REF` names: `origin/X` fetched first, else a local branch, a tag or a SHA;
+/// exit 2 when there is none.
+fn base_commit(root: &Path, from: &str) -> Result<String> {
+    if let Some(branch) = from.strip_prefix("origin/") {
+        if remote_sha(root, branch)?.is_none() {
+            return Err(usage(format!("{from}: origin has no branch {branch}")));
+        }
+        return fetch(root, branch);
+    }
+    let commit = format!("{from}^{{commit}}");
+    git(root, &["rev-parse", "--verify", "-q", "--end-of-options", &commit])
+        .map_err(|_| usage(format!("{from}: no branch, tag or commit of that name")))
+}
+
+/// With sparse `patterns`, sets them in the worktree at `path`, added with `--no-checkout`, and
+/// checks out `target` there.
+fn sparse_checkout(path: &Path, target: &str, patterns: &[String]) -> Result<()> {
+    if patterns.is_empty() {
         return Ok(());
     }
     let mut set = vec!["sparse-checkout", "set", "--no-cone"];
-    set.extend(config.sparse.iter().map(String::as_str));
+    set.extend(patterns.iter().map(String::as_str));
     git(path, &set)?;
     git(path, &["checkout", "-q", target]).map(drop)
 }
@@ -437,7 +498,7 @@ fn add_temporary(
     }
     add.extend([path_text.as_ref(), commit]);
     git(root, &add)?;
-    sparse_checkout(&worktree.path, commit, config)?;
+    sparse_checkout(&worktree.path, commit, &config.sparse)?;
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
@@ -597,6 +658,21 @@ fn remove_worktree(root: &Path, worktree: &Worktree, pr: &Landing) -> Result<(),
 /// `path` with symbolic links resolved, when it exists.
 fn real(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// `path` without `.` and with each `..` dropping the part before it, by spelling alone.
+fn lexical(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            part => clean.push(part),
+        }
+    }
+    clean
 }
 
 /// The task's own worktree and the paths of the other worktrees with its branch checked out,
@@ -1279,7 +1355,8 @@ mod tests {
         fs::write(root.join("runtime/kit/shot.png"), "x").unwrap();
         // "Kit": macOS ignores case, so runtime/Kit/ is runtime/kit/ there.
         let name = if cfg!(target_os = "macos") { "Kit" } else { "kit" };
-        let task = Task { root: root.clone(), name: name.into(), branch: "t1".into() };
+        let task =
+            Task { branch: "t1".into(), ..Task::new(root, &TaskConfig::default(), name).unwrap() };
         let home = task.home();
         run(
             root,
@@ -1288,6 +1365,23 @@ mod tests {
         let steps = fixture.land_as(&task, true).unwrap();
         assert_eq!(Fixture::actions(&steps), ["deleted", "deleted", "deleted", "kept"]);
         assert!(root.join("runtime/kit/shot.png").exists());
+    }
+
+    #[test]
+    fn worktree_in_a_configured_directory_outside_is_removed() {
+        let fixture = fixture("worktrees", true);
+        let root = &fixture.task.root;
+        let template = format!("{}/../wt/{{name}}/app", root.display());
+        let config = TaskConfig { worktrees: Some(template), ..TaskConfig::default() };
+        let task = Task::new(root, &config, "t1").unwrap();
+        let home = root.parent().unwrap().join("wt/t1/app");
+        assert_eq!(task.home(), home);
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        let (from, to) = (fixture.worktree.to_str().unwrap(), home.to_str().unwrap());
+        run(root, &["worktree", "move", from, to]);
+        let steps = fixture.land_as(&task, true).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["deleted", "deleted", "deleted", "deleted"]);
+        assert!(!home.exists() && run(root, &["worktree", "list"]).lines().count() == 1);
     }
 
     #[test]
