@@ -1296,6 +1296,45 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 ```
 
+**`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
+worktree `.claude/worktrees/NAME` or by default the current one. On box agents merged origin/main
+into task branches by hand 354 times and worked through conflicts in 368 commands; marker greps,
+`resolve.py` and `git merge-tree` ran ~530 times. It
+
+- refuses with exit 2 on a detached HEAD, on origin's default branch, when a merge is already
+  in progress, or when NAME has no worktree; with tracked changes (`git diff HEAD`) it exits 1
+  listing them, and never stashes;
+- fetches origin's default branch and merges the fetched commit with `git merge --no-edit` and
+  git's usual message (`Merge remote-tracking branch 'origin/main' into feat/x`); a branch
+  without commits of its own fast-forwards. It never rebases, since the branch is published,
+  and never pushes;
+- prints `up to date` when the branch has every commit already, or one line with the count of
+  commits merged and of files the merge changed;
+- on conflicts leaves the merge in progress to resolve, prints one line per unmerged file with
+  the line ranges of its conflict markers, or the kind of conflict where it has none
+  (`deleted by them`, `added by us`, a binary file's `both modified`), and exits 1;
+- `--json` prints `branch`, `onto`, the full `sha`, `commits`, `files` and `conflicts` (`path`,
+  `kind`, `lines` as `[start, end]` pairs).
+
+```
+merged origin/main 3f2a9c1 into feat/x: 12 commits, 30 files
+conflict src/app.rs: 40-52, 300-310
+conflict docs/old.md: deleted by them
+```
+
+**`kit task sync --check [BRANCH...] [--onto REF]`** predicts the same merge without making it:
+for the current branch, or each BRANCH (a branch or any commit), `git merge-tree --write-tree`
+(git 2.38+) merges it with origin's default branch, fetched, or REF (`origin/X` is fetched
+first; one origin lacks exits 2). It writes only objects, so the worktree, the index, HEAD and
+the branches stay as they were. It prints one line per branch, the conflicted files or `clean`
+with how many commits it is behind, and exits 1 when any branch conflicts; an unknown BRANCH or
+REF exits 2. `--json` prints an array of `branch`, `onto`, `behind` and `conflicts`.
+
+```
+feat/x clean, 3 behind origin/main
+feat/y conflicts with origin/main: src/app.rs, docs/old.md
+```
+
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
 checked out in `.claude/worktrees/NAME`, or on a detached HEAD the `branch_prefix` of that
 worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current

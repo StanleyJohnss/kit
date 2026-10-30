@@ -8,6 +8,7 @@ mod gallery;
 mod gitea;
 mod img;
 mod issue;
+mod merge;
 mod output;
 mod page;
 mod pr;
@@ -78,7 +79,8 @@ enum Command {
     /// Video from an HTML scene: render it or take stills; look at, probe and encode an MP4.
     #[command(subcommand)]
     Film(film::Command),
-    /// Tasks in worktrees of their own: start one, land it after its PR merged.
+    /// Tasks in worktrees of their own: start one, sync it with origin, land it after its PR
+    /// merged.
     #[command(subcommand)]
     Task(task::Command),
     /// Run a script on a host over ssh, or read a journal, container log or file there.
