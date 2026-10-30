@@ -1,13 +1,12 @@
 //! WebKit's inspector pipe: JSON messages, each ended by a NUL byte, that kit writes to the
 //! browser's fd 3 and reads from its fd 4.
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as std_mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +25,7 @@ const CLOSE: Duration = Duration::from_secs(5);
 const LAST_LINES: Duration = Duration::from_millis(500);
 
 /// An event from the browser, a page proxy or a page target.
+#[derive(Clone)]
 pub struct Event {
     pub method: String,
     pub params: Value,
@@ -41,14 +41,14 @@ type Reply = Result<Value, String>;
 /// Dropping a call's sender tells it that WebKit exited.
 type Pending = Arc<Mutex<Option<HashMap<i64, oneshot::Sender<Reply>>>>>;
 
-/// A running WebKit and the pipe to it.
+/// A running WebKit and the pipe to it, shared by the tasks that drive its pages.
 pub struct Pipe {
-    child: Option<Child>,
+    child: Mutex<Option<Child>>,
     /// Messages for the writer thread, which a WebKit that stopped reading blocks instead of
     /// kit's runtime; None once `close` ended the pipe.
-    writer: Option<std_mpsc::Sender<Vec<u8>>>,
+    writer: Mutex<Option<std_mpsc::Sender<Vec<u8>>>>,
     /// The last id used, shared by the calls to the browser, page proxies and page targets.
-    last: Cell<i64>,
+    last: AtomicI64,
     pending: Pending,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>,
     /// The last lines of WebKit's stdout and stderr, for error messages.
@@ -117,9 +117,9 @@ impl Pipe {
             }
         });
         Ok(Pipe {
-            child: Some(child),
-            writer: Some(messages),
-            last: Cell::new(0),
+            child: Mutex::new(Some(child)),
+            writer: Mutex::new(Some(messages)),
+            last: AtomicI64::new(0),
             pending,
             events: tokio::sync::Mutex::new(receiver),
             tail,
@@ -174,12 +174,12 @@ impl Pipe {
 
     /// Asks WebKit to quit, waits for it 5 seconds at most and then kills its process group, so
     /// that nothing it started stays behind.
-    pub async fn close(mut self) {
+    pub async fn close(&self) {
         // Playwright does not wait for this answer either.
         let _ = self.write(&json!({ "id": -9999, "method": "Playwright.close", "params": {} }));
         // The writer thread then closes kit's end of fd 3, which WebKit also takes as the end.
-        self.writer = None;
-        let Some(child) = self.child.take() else { return };
+        lock(&self.writer).take();
+        let Some(child) = lock(&self.child).take() else { return };
         let deadline = Instant::now() + CLOSE;
         let pid = child.id() as libc::pid_t;
         while !process::exited(pid).unwrap_or(true) && Instant::now() < deadline {
@@ -210,8 +210,7 @@ impl Pipe {
 
     /// A new id with the receiver its answer arrives at.
     fn register(&self) -> Result<(i64, oneshot::Receiver<Reply>)> {
-        let id = self.last.get() + 1;
-        self.last.set(id);
+        let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, receiver) = oneshot::channel();
         match lock(&self.pending).as_mut() {
             Some(calls) => calls.insert(id, sender),
@@ -230,8 +229,11 @@ impl Pipe {
     fn write(&self, message: &Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(message)?;
         bytes.push(0);
-        let writer = self.writer.as_ref().ok_or_else(|| self.exited())?;
-        writer.send(bytes).map_err(|_| self.exited())
+        let sent = lock(&self.writer).as_ref().map(|writer| writer.send(bytes).is_ok());
+        if sent != Some(true) {
+            return Err(self.exited());
+        }
+        Ok(())
     }
 
     async fn answer(
@@ -254,7 +256,7 @@ impl Pipe {
     }
 
     /// "WebKit exited" with the last lines it printed.
-    fn exited(&self) -> anyhow::Error {
+    pub(super) fn exited(&self) -> anyhow::Error {
         let tail = lock(&self.tail);
         if tail.is_empty() {
             return anyhow!("WebKit exited");
@@ -267,7 +269,7 @@ impl Pipe {
 impl Drop for Pipe {
     /// A pipe dropped without `close`, after an error, kills WebKit's group.
     fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
+        if let Some(child) = lock(&self.child).take() {
             end(child);
         }
     }
