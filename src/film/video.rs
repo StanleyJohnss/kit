@@ -161,8 +161,10 @@ pub fn look(ctx: &Ctx, args: LookArgs) -> Result<()> {
         return Err(usage("--timeout takes 0.001 to 86400 seconds"));
     }
     // ffmpeg's -rw_timeout is in microseconds.
-    let timeout = remote(&args.video).map(|_| (args.timeout * 1e6).round() as u64);
-    let media = media(&args.video, timeout)?;
+    let remote =
+        remote(&args.video).map(|url| Remote { url, timeout: (args.timeout * 1e6).round() as u64 });
+    let remote = remote.as_ref();
+    let media = media(&args.video, remote)?;
     let (times, stamps) = moments(args.at, args.every, media.duration)?;
     if let Some(t) = times.iter().find(|&&t| t >= media.duration) {
         return Err(usage(format!("{t}s is past the end of the {:.2}s video", media.duration)));
@@ -186,30 +188,27 @@ pub fn look(ctx: &Ctx, args: LookArgs) -> Result<()> {
     }
     let dir = match args.out {
         Some(dir) => dir,
-        None => default_out(ctx.project.as_ref(), "film")?.join(stem(&args.video)),
+        None => default_out(ctx.project.as_ref(), "film")?
+            .join(stem(&args.video, remote.map(|remote| &remote.url))),
     };
     let mut files = Vec::new();
     let mut labels = Vec::new();
     for (t, stamp) in times.iter().zip(&stamps) {
         let mut command = Process::new(&ffmpeg);
         command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &media.seek(*t)]);
-        input(&mut command, &args.video, timeout)?;
+        input(&mut command, &args.video, remote)?;
         command.args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"]);
         let output = run(&mut command, None)?;
         let png = output.stdout;
         if png.is_empty() {
             // A URL's length may be the container's, which runs past the picture when the
-            // sound is longer, and ffmpeg then logs nothing; a file's comes from its last
-            // packet. A logged error, such as a timeout, is ffmpeg's failure.
+            // sound is longer; a file's comes from its last packet.
             let log = String::from_utf8_lossy(&output.stderr);
-            let error = log.lines().rev().find(|line| !line.trim().is_empty());
-            return Err(match error {
-                None if timeout.is_some() => {
-                    usage(format!("{stamp}s is past the end of the video's picture"))
-                }
-                None => anyhow!("ffmpeg gave no frame at {stamp}s"),
-                Some(error) => anyhow!("ffmpeg gave no frame at {stamp}s: {}", error.trim()),
-            });
+            let error = match last_line(&log) {
+                "" => String::new(),
+                line => format!(", or ffmpeg: {line}"),
+            };
+            bail!("no frame at {stamp} s (past the end of the picture{error})");
         }
         let mut frame = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
             .context("reading a frame")?;
@@ -328,7 +327,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
             return Err(usage(format!("--out {}: kit film web writes .mp4", out.display())));
         }
         None => default_out(ctx.project.as_ref(), "film")?
-            .join(format!("{}-{name}.mp4", stem(&args.video))),
+            .join(format!("{}-{name}.mp4", stem(&args.video, None))),
     };
     // The poster is a JPEG and stays full range; the video is converted to the limited range,
     // which ffmpeg 9 does not do by itself for a full-range source, and to the BT.709 matrix
@@ -414,8 +413,7 @@ pub(super) fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> 
     };
     if !output.status.success() {
         let log = String::from_utf8_lossy(&output.stderr);
-        let last = log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
-        let message = format!("{name} failed ({}): {}", output.status, last.trim());
+        let message = format!("{name} failed ({}): {}", output.status, last_line(&log));
         return Err(Failed { status: output.status, message, log: log.into_owned() }.into());
     }
     Ok(output)
@@ -440,39 +438,51 @@ impl std::error::Error for Failed {}
 
 impl Failed {
     /// Whether the program exited with an error of its own, as on a file it cannot read, rather
-    /// than being stopped by a signal. A signal kit itself caught never gets here: `run` exits
-    /// first. ffmpeg catches SIGTERM and SIGINT and exits with 255, logging "Exiting normally,
-    /// received signal" at the info level, or "Immediate exit requested" from an interrupted
-    /// read; any other 255 is an error of ffmpeg's, such as AVERROR(EPERM)'s low byte.
+    /// than being stopped by a signal (SIGTERM, SIGINT, SIGHUP and the rest). A signal kit
+    /// itself caught never gets here: `run` exits first. ffmpeg catches SIGTERM and SIGINT and
+    /// exits with 255, at `-loglevel error` without a line or with "received signal" or
+    /// "Immediate exit requested" last; a 255 after another error, such as AVERROR(EPERM)'s low
+    /// byte, is ffmpeg's error.
     pub fn bad_input(&self) -> bool {
-        let last = self.log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
-        let signs = ["Exiting normally, received signal", "Immediate exit requested"];
-        let caught =
-            self.status.code() == Some(255) && signs.iter().any(|sign| last.contains(sign));
+        let last = last_line(&self.log);
+        let signs = ["received signal", "Immediate exit requested"];
+        let caught = self.status.code() == Some(255)
+            && (last.is_empty() || signs.iter().any(|sign| last.contains(sign)));
         self.status.signal().is_none() && !caught
     }
 }
 
-/// `path` as an http(s) URL with its scheme lowercased, as ffmpeg needs, when it starts with
-/// `http://` or `https://` in any case and parses; `http:clip.mp4` stays a file.
-fn remote(path: &Path) -> Option<String> {
-    let text = path.to_str()?;
-    let (scheme, rest) = text.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let address = format!("{scheme}://{rest}");
-    (matches!(scheme.as_str(), "http" | "https") && crate::wait::http_url(&address))
-        .then_some(address)
+/// The last line of a log that holds more than blanks, trimmed, or "".
+fn last_line(log: &str) -> &str {
+    log.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default()
 }
 
-/// Adds the input to an ffmpeg or ffprobe command: a file as `file:PATH`, or, with a
-/// `-rw_timeout` in microseconds, a URL, so a `-ss` before it fetches only the byte ranges it
-/// needs.
-fn input(command: &mut Process, path: &Path, timeout: Option<u64>) -> Result<()> {
-    let (Some(timeout), Some(address)) = (timeout, remote(path)) else {
+/// A URL `look` reads, and ffmpeg's `-rw_timeout` for it in microseconds.
+struct Remote {
+    url: ::url::Url,
+    timeout: u64,
+}
+
+/// `path` as an http(s) URL when it starts with `http://` or `https://`, in any case, and
+/// parses; `http:clip.mp4` stays a file. The parsed URL is normalised: its scheme and host
+/// lowercased, spaces and other characters a URL cannot hold percent-encoded.
+fn remote(path: &Path) -> Option<::url::Url> {
+    let text = path.to_str()?;
+    let scheme = text.split_once("://")?.0.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") || !crate::wait::http_url(text) {
+        return None;
+    }
+    ::url::Url::parse(text).ok()
+}
+
+/// Adds the input to an ffmpeg or ffprobe command: a file as `file:PATH`, or, after
+/// `-rw_timeout`, a normalised URL, so a `-ss` before it fetches only the byte ranges it needs.
+fn input(command: &mut Process, path: &Path, remote: Option<&Remote>) -> Result<()> {
+    let Some(Remote { url: address, timeout }) = remote else {
         command.arg("-i").arg(url(path));
         return Ok(());
     };
-    command.args(["-rw_timeout", &timeout.to_string(), "-i", &address]);
+    command.args(["-rw_timeout", &timeout.to_string(), "-i", address.as_str()]);
     // ffmpeg reads its proxy from `http_proxy` alone, for https too, and only an http:// one,
     // and skips the hosts of `no_proxy` alone. The variables kit fills keep a login out of `ps`.
     let set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
@@ -505,27 +515,24 @@ fn input(command: &mut Process, path: &Path, timeout: Option<u64>) -> Result<()>
 /// An ffprobe failure on `path`: the input's fault (exit 2) when ffprobe exited with an error,
 /// for a URL only on data that is no media or the server's 404 or 410; a network failure, the
 /// proxy's answer, a failed start or a signal exits with 1.
-fn probe_error(path: &Path, error: anyhow::Error) -> anyhow::Error {
-    let bad = error.downcast_ref::<Failed>().is_some_and(|failed| {
-        failed.bad_input() && (remote(path).is_none() || url_fault(&failed.log))
-    });
+fn probe_error(path: &Path, remote: bool, error: anyhow::Error) -> anyhow::Error {
+    let bad = error
+        .downcast_ref::<Failed>()
+        .is_some_and(|failed| failed.bad_input() && (!remote || url_fault(&failed.log)));
     let message = format!("{}: {error:#}", path.display());
     if bad { usage(message) } else { anyhow!(message) }
 }
 
-/// Whether ffprobe's warning-level log of a URL blames the URL: data that is no media, or a
-/// 404 or 410 that the server sent, logged by its `http` or `https` context. The proxy's answer
-/// to CONNECT, such as a 407 or a 403, comes from the `httpproxy` context. A plain-http proxy
-/// answers in the `http` context too, so other codes, its 403 and 407 among them, are no
-/// fault of the URL. Only the last line, ffprobe's error, decides, with a warning line
-/// naming the code.
+/// Whether ffprobe's warning-level log of a URL blames the URL: "Invalid data found" as its
+/// last line, or a 404 or 410 the server sent, logged by its `http` or `https` context. The
+/// proxy's answer to CONNECT, such as a 407 or a 403, comes from the `httpproxy` context; a
+/// plain-http proxy answers in the `http` context, but with 407, 403 or 5xx.
 fn url_fault(log: &str) -> bool {
-    let last = log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
     let gone = log.lines().any(|line| {
         let server = line.starts_with("[http @") || line.starts_with("[https @");
         server && ["HTTP error 404", "HTTP error 410"].iter().any(|code| line.contains(code))
     });
-    last.contains("Invalid data found") || (gone && last.contains("Server returned 4"))
+    gone || last_line(log).contains("Invalid data found")
 }
 
 /// Removes `temp` and exits with 128 plus the signal kit caught.
@@ -568,10 +575,11 @@ fn write_with(ffmpeg: &Path, out: &Path, args: impl FnOnce(&mut Process)) -> Res
 }
 
 /// The first video stream, the length and the first audio stream, from ffprobe. A file that is
-/// not a video exits with 2. `timeout` is given for a URL, which only `look` takes.
-fn media(path: &Path, timeout: Option<u64>) -> Result<Media> {
+/// not a video exits with 2. `remote` is given for a URL, which only `look` takes.
+fn media(path: &Path, remote: Option<&Remote>) -> Result<Media> {
     let ffprobe = program("ffprobe")?;
-    if timeout.is_none() && remote(path).is_some() {
+    let timeout = remote.map(|remote| remote.timeout);
+    if timeout.is_none() && self::remote(path).is_some() {
         let message = "the command reads a local file; kit film look takes a URL";
         return Err(usage(format!("{}: {message}", path.display())));
     }
@@ -583,8 +591,8 @@ fn media(path: &Path, timeout: Option<u64>) -> Result<Media> {
     let probe = |args: &[&str]| {
         let mut command = Process::new(&ffprobe);
         command.args(["-v", level]).args(args);
-        input(&mut command, path, timeout)?;
-        run(&mut command, None).map_err(|error| probe_error(path, error))
+        input(&mut command, path, remote)?;
+        run(&mut command, None).map_err(|error| probe_error(path, remote.is_some(), error))
     };
     let output = probe(&[
         "-of",
@@ -767,11 +775,11 @@ fn sources(video: &Path, sources: &[PathBuf]) -> Result<Sources> {
 /// The file name, or a URL's last path segment, without its extension, naming the default
 /// outputs. A name of dots alone, such as `..` from `...`, would leave `film/`, so it is
 /// `video`, as is an empty one.
-fn stem(path: &Path) -> String {
-    let name = match remote(path) {
-        Some(address) => ::url::Url::parse(&address).ok().and_then(|url| {
+fn stem(path: &Path, url: Option<&::url::Url>) -> String {
+    let name = match url {
+        Some(url) => {
             url.path_segments().and_then(|mut segments| segments.next_back().map(PathBuf::from))
-        }),
+        }
         None => Some(path.to_path_buf()),
     };
     let stem = name.as_deref().and_then(Path::file_stem).map(|stem| stem.to_string_lossy());
@@ -788,7 +796,7 @@ mod tests {
 
     use super::Failed;
 
-    /// ffmpeg exits with 255 and logs the signal after SIGTERM, which is no bad file (#93).
+    /// ffmpeg exits with 255 after SIGTERM, which is no bad file (#93).
     #[test]
     fn bad_input_leaves_out_signals() {
         let failed = |status, log: &str| Failed {
@@ -799,7 +807,7 @@ mod tests {
         assert!(failed(1 << 8, "Invalid data").bad_input());
         assert!(failed(183 << 8, "Invalid data").bad_input());
         assert!(failed(255 << 8, "Operation not permitted").bad_input());
-        assert!(failed(255 << 8, "").bad_input());
+        assert!(!failed(255 << 8, "").bad_input());
         assert!(!failed(255 << 8, "Exiting normally, received signal 15.\n").bad_input());
         assert!(!failed(libc::SIGTERM, "").bad_input());
     }
