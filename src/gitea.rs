@@ -296,6 +296,11 @@ const TEA_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The trimmed output of a git command in `dir`, or an error with what git said.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    git_raw(dir, args).map(|out| out.trim().to_owned())
+}
+
+/// The output of a git command in `dir` as it is, or an error with what git said.
+pub fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -306,7 +311,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!("git {}: {}", args.join(" "), stderr.trim()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Fetches `branch` from origin into `refs/remotes/origin/BRANCH` and returns that ref.
@@ -322,8 +327,19 @@ pub fn read_text(file: &Path) -> Result<String> {
 }
 
 /// The long options of `kit pr update` and `kit issue edit`, global ones included.
-const OPTIONS: &[&str] =
-    &["--base", "--body-file", "--title", "--replace", "--tick", "--json", "--project", "--help"];
+const OPTIONS: &[&str] = &[
+    "--base",
+    "--body-file",
+    "--template",
+    "--checks",
+    "--from-base",
+    "--title",
+    "--replace",
+    "--tick",
+    "--json",
+    "--project",
+    "--help",
+];
 
 /// `body` with its one occurrence of `old` replaced by `new`; exit 2 when `old` is empty, missing
 /// or repeated in #`number`.

@@ -1372,7 +1372,8 @@ Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stay
 is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
 `kit test` recorded (see `kit test`).
 
-**`kit pr open --body-file F [--base main] [--title T] [--checks]`** opens the current branch's PR:
+**`kit pr open --body-file F [--base main] [--title T] [--checks] [--template]`** opens the
+current branch's PR:
 
 - fetches the base and takes the title from the subject of the branch's first commit after
   `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
@@ -1380,12 +1381,39 @@ is no CI, so the evidence of checks goes into the PR body: `--checks` builds it 
 - pushes the branch with `git push -u origin BRANCH`;
 - looks through every page of open PRs for one from this repository with the same head and
   base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
+- with `--template`, fills Gitea's PR template with the body file (below), and without it warns
+  when a template exists and the file has none of its `##` headings (Checks counts as shared
+  with `--checks`);
 - with `--checks`, puts into the body a `## Checks` section for the local HEAD (below);
 - prints the number, what it did, the URL and the local head SHA:
 
 ```
 #12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
 ```
+
+`--template` reads the template at `origin/BASE`, the first file present in Gitea's order:
+`PULL_REQUEST_TEMPLATE` and then `pull_request_template`, each with `.md`, `.yaml` and `.yml`, at
+the root, then in `.gitea/`, then in `.github/` (Gitea itself takes them from the default
+branch). A directory or submodule at one of those paths does not count. No template exits 2,
+and so does one kit cannot fill: a `.yaml` or `.yml` form or a symlink. Without `--template` the
+lookup is only advice: kit skips a form or a symlink silently, a git error reading the template
+prints a warning, and the PR goes ahead either way. kit leaves out a YAML front matter as Gitea
+does: from a first line of three or more `-`s after spaces only to the next such line. Gitea
+strips it only when the lines between parse as the template's YAML mapping; kit has no YAML
+parser and strips it only when each of those lines is blank, a `#` comment, a top-level `key:`
+or `key: value` (the key of letters, digits, `_` and `-`) or indented with a space, and at least
+one is a `key:` line. A top-level `- ` line, as in a checklist, keeps the text. The template and
+the file are cut into sections at the `#` and `##`
+headings outside code fences and HTML comments, as the Checks section is (below). Each `##`
+section of the template becomes the file's first section
+of the same title in any case, heading included, and the file's text before its first heading,
+when not blank, takes the place of the template's. The file's other sections follow at the end,
+after a blank line. Each template section the file lacks stays as it is, with
+`kit: warning: no "## X" section in F: the template's stays`, except Checks with `--checks`,
+which fills it next. Text from the file loses its trailing blank lines and takes the line ending
+of the heading it replaces, or else of the template's last line; the template's other bytes stay.
+`kit pr update N --body-file F --template` does the same with the template at the PR's base,
+or the one `--base` names.
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
@@ -1395,8 +1423,9 @@ it last had there (`skipped`, `interrupted`, or `not run`, also when no run list
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
 machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
-Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence,
-is replaced up to the next `#` heading of level 1 or 2; a heading underlined with `=` or `-`
+Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence
+and an HTML comment (from a line that starts with `<!--` to the first `-->`), is replaced up to
+the next `#` heading of level 1 or 2 outside them; a heading underlined with `=` or `-`
 does not end it. The rest of the body stays byte for byte. kit takes as the Checks heading
 `##`, a space or tab, then `Checks` in any case, with closing `#`s or not (`## checks`,
 `##  Checks ##`). Without one the section goes at the end, after a blank line. The section and
@@ -1414,8 +1443,8 @@ line.
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks |
---from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
+**`kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B |
+--checks | --from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
 overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
 exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
 `--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
