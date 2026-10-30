@@ -115,6 +115,16 @@ impl View {
         let dpr = dpr.unwrap_or(if width < PHONE { 2.0 } else { 1.0 });
         View { width, height, dpr, mobile, dark }
     }
+
+    /// The view as the page's scripts get it in `kit`: the scheme, width, height and mobile.
+    pub fn kit(self) -> serde_json::Value {
+        serde_json::json!({
+            "scheme": if self.dark { "dark" } else { "light" },
+            "width": self.width,
+            "height": self.height,
+            "mobile": self.mobile,
+        })
+    }
 }
 
 /// Refuses widths and a height kit does not emulate: under 1 or over 10000 pixels.

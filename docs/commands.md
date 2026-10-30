@@ -75,16 +75,25 @@ come from the transcript study described there.
     - `setup`, a list run in the target's fresh tab before the target, on http and https
       targets only (so not on `kit render`'s templates). A string is a path, relative to the
       target, or a URL that kit opens and waits for until the network is idle, without
-      `--wait-for`, `--wait-js` or `--settle`, as acme Studio's `"/?studio=reset"`. A table
+      `--wait-for`, `--wait-js` or `--settle`, as acme Studio's `"/?studio=reset"`; kit
+      follows up to three navigations the page starts by itself, and its load warnings and
+      page errors print after `[page] setup: PATH:`. A table
       `{ request = "/api/v1/session/locale", method = "PATCH", body = "…", headers = { … } }`
-      is a `fetch` kit runs in the page opened before it, with the page's cookies; `method`
-      is `GET` by default. An entry that is not a path or URL, and a first entry that is a
-      request, which has no page to run in, exit 2. A page or request answered outside 200 to 299 fails the capture with exit 1,
-      `[page] setup: /reset: the server answered 500`, and so does a page that does not load;
-      a page that navigates on by itself after it loaded counts as done. `kit shot` runs the
-      list before each capture's target, and with `--steps` once per tab before the first
-      `open`; `kit probe` and `kit site check`, `--serve` included, before each page and
-      width.
+      is a `fetch` kit runs in the page opened before it, to a path relative to the target,
+      with the browser's cookies (`credentials: "include"`); `method` is `GET` by default. A
+      request to another origin than that page's needs that server's CORS answer, credentials
+      allowed, and its cookies count as third-party, so keep requests on the page's origin.
+      An entry that is neither a path nor an http or https URL, and a first entry that is a
+      request, which has no page to run in, exit 2 before the browser starts. A page or
+      request answered outside 200 to 299 fails the capture with exit 1,
+      `[page] setup: /reset: the server answered 500`, and so do a page that does not load or
+      keeps navigating and a request without an answer within `--timeout`. The target then
+      opens with a new navigation, even when it differs from the last setup page only by its
+      `#fragment`. `kit shot` runs the list before each capture's target, and with `--steps`
+      once per tab before the first `open`; `kit probe` and `kit site check`, `--serve`
+      included, before each page and width. When the dev server reloads the page and kit
+      starts over in a fresh tab, the list runs again, unless it holds a request other than
+      `GET`: kit sends such a request once and fails the capture instead.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
@@ -595,7 +604,7 @@ The actions:
   with `open`, after its leading `clock` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
-  `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
+  `dark`), `kit.width`, `kit.height` and `kit.mobile`; `on-open` is the same. The step waits for the
   function, and its exception fails the step. A value other than `undefined` prints on a line
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.

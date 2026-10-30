@@ -749,6 +749,9 @@ async fn run_view(
     let (checked, invalid) = (Cell::new(!check), RefCell::new(None));
     let setup = &run.plan.load.setup;
     let view = run.view.get();
+    // `[page] setup` runs in each tab before the first stage's page.
+    let first = run.steps.stages.first().map_or("", |stage| stage.url.as_str());
+    let prelude = page::Prelude::new(first, timeout, setup)?;
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
         if !checked.get() {
@@ -764,21 +767,17 @@ async fn run_view(
         notes.borrow_mut().clear();
         // The fresh tab has none of the mid-run clock steps' scripts.
         run.clock.take();
-        let load = |stage: &Stage| Load {
-            url: stage.url.clone(),
-            wait_for: run.plan.load.wait_for.clone(),
-            wait_js: run.plan.load.wait_js.clone(),
-            settle: run.plan.load.settle,
-            timeout,
-            setup: setup.clone(),
-        };
-        // `[page] setup` runs once, before the first stage's page.
-        if let Some(stage) = run.steps.stages.first() {
-            let warnings = page::before(tab, &load(stage), Instant::now() + timeout).await?;
-            notes.borrow_mut().extend(warnings);
-        }
+        let (warnings, errors) = prelude.run(tab, deadline).await?;
+        notes.borrow_mut().extend(warnings.into_iter().chain(errors));
         for stage in &run.steps.stages {
-            let load = load(stage);
+            let load = Load {
+                url: stage.url.clone(),
+                wait_for: run.plan.load.wait_for.clone(),
+                wait_js: run.plan.load.wait_js.clone(),
+                settle: run.plan.load.settle,
+                timeout,
+                setup: setup.clone(),
+            };
             let first = run.out.borrow().len();
             // Whether the stage's steps ended, and the failure of the step that ended them.
             let ended = RefCell::new(None);
@@ -1167,14 +1166,11 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Runs a script as the body of an async function of `kit`: the scheme, width and height.
-    /// Returns what the function returned as JSON, unless it returned undefined; an error says
-    /// whether the script reached the page.
+    /// Runs a script as the body of an async function of `kit`: the scheme, width, height and
+    /// mobile. Returns what the function returned as JSON, unless it returned undefined; an
+    /// error says whether the script reached the page.
     async fn js(&self, page: &Page, body: &str) -> Result<Option<String>, (Stop, bool)> {
-        let view = self.view.get();
-        let scheme = if view.dark { "dark" } else { "light" };
-        let kit =
-            serde_json::json!({ "scheme": scheme, "width": view.width, "height": view.height });
+        let kit = self.view.get().kit();
         let script = format!(
             "(async (kit) => {{\n{body}\n}})({kit}).then((value) => {{
   if (value === undefined) return null;

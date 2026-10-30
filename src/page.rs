@@ -2,6 +2,7 @@
 //! network idle, an element to wait for, fonts and a pause, and a fresh start when the dev
 //! server reloads the page.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -347,7 +348,7 @@ fn init(project: &Project) -> Result<Option<String>> {
 }
 
 /// Refuses, with exit 2, a `[page] setup` that starts with a request, which has no page to
-/// send it from, and an entry that is not a path or URL.
+/// send it from, and an entry that is neither a path nor an http or https URL.
 fn check_before(before: &[Before]) -> Result<()> {
     if let Some(first @ Before::Request(_)) = before.first() {
         return Err(usage(format!(
@@ -358,8 +359,8 @@ fn check_before(before: &[Before]) -> Result<()> {
     let base = url::Url::parse("http://a.invalid/")?;
     for entry in before {
         let (Before::Visit(path) | Before::Request(Request { request: path, .. })) = entry;
-        if base.join(path).is_err() {
-            return Err(usage(format!("[page] setup: {path}: not a path or URL")));
+        if !base.join(path).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+            return Err(usage(format!("[page] setup: {path}: not a path or http(s) URL")));
         }
     }
     Ok(())
@@ -370,12 +371,7 @@ fn check_before(before: &[Before]) -> Result<()> {
 pub fn scripts(setup: &Setup, engine: Engine, view: View) -> Vec<String> {
     let installed = setup.clock.is_some() || setup.freeze_scripts;
     let clock = installed.then(|| clock::script(setup.clock.as_ref(), engine));
-    let kit = serde_json::json!({
-        "scheme": if view.dark { "dark" } else { "light" },
-        "width": view.width,
-        "height": view.height,
-        "mobile": view.mobile,
-    });
+    let kit = view.kit();
     let init = (setup.init.as_ref()).map(|init| format!("((kit) => {{\n{init}\n}})({kit});"));
     clock.into_iter().chain(setup.scripts.iter().cloned()).chain(init).collect()
 }
@@ -656,84 +652,176 @@ pub async fn visit<'a, T>(
     let deadline = Instant::now() + load.timeout;
     let work = async |page: &Page, _: &Watch| work(page).await;
     let browser = browser.into();
+    let prelude = Prelude::new(&load.url, load.timeout, &load.setup)?;
     retry(browser, view, &load.setup, deadline, async |page| {
-        let warnings = before(page, load, deadline).await?;
+        let (warnings, errors) = prelude.run(page, deadline).await?;
         let mut visit = open(page, load, deadline, &work).await?;
         visit.warnings.splice(0..0, warnings);
+        visit.errors.splice(0..0, errors);
         Ok(visit)
     })
     .await
 }
 
-/// Runs `[page] setup` in the fresh `page` before `load`'s target, when that is http or https,
-/// and returns the warnings of the pages it opened. A path is opened, relative to the target,
-/// and waited for as a page without its wait-for, wait-js and pause; a request is a `fetch`
-/// from the page opened before it. An answer outside 200 to 299 fails, naming the entry.
-pub async fn before(page: &Page, load: &Load, deadline: Instant) -> Result<Vec<String>, Stop> {
-    let mut warnings = Vec::new();
-    let Ok(base) = url::Url::parse(&load.url) else { return Ok(warnings) };
-    if !matches!(base.scheme(), "http" | "https") {
-        return Ok(warnings);
-    }
-    let setup = Setup { freeze_scripts: false, ..load.setup.clone() };
-    for entry in &load.setup.before {
-        let label = entry.label();
-        let fail =
-            |error: anyhow::Error| Stop::Failed(error.context(format!("[page] setup: {label}")));
-        let status = match entry {
-            Before::Visit(path) => {
-                let url = base.join(path).map_err(|error| fail(error.into()))?;
-                if !matches!(url.scheme(), "http" | "https") {
-                    return Err(fail(usage(
-                        "kit opens only http and https pages before the target",
-                    )));
-                }
-                let load = Load {
+/// `[page] setup` for one view's target, resolved once and run in each attempt's fresh tab
+/// before the target, when that is http or https.
+pub struct Prelude {
+    /// The target, which the entries' paths are relative to.
+    target: String,
+    entries: Vec<(String, Entry)>,
+    /// Whether an attempt ran the entries already.
+    ran: Cell<bool>,
+}
+
+enum Entry {
+    /// A page, opened and waited for as one without its wait-for, wait-js and pause.
+    Visit(Load),
+    /// A `fetch` from the page opened before it: the URL, the method and the init object.
+    Request(String, String, serde_json::Value),
+}
+
+/// The status of the navigation the document shows; 0 when it has none, as a cached one.
+const STATUS: &str = "performance.getEntriesByType('navigation')[0]?.responseStatus || 0";
+
+impl Prelude {
+    /// The setup's entries, resolved against `target`, which open their pages within
+    /// `timeout`; none when the target is not http or https.
+    pub fn new(target: &str, timeout: Duration, setup: &Setup) -> Result<Prelude> {
+        let mut entries = Vec::new();
+        let base = url::Url::parse(target).ok();
+        let base = base.filter(|base| matches!(base.scheme(), "http" | "https"));
+        let pages = Setup { freeze_scripts: false, before: Vec::new(), ..setup.clone() };
+        for entry in base.iter().flat_map(|_| &setup.before) {
+            let label = entry.label();
+            let (Before::Visit(path) | Before::Request(Request { request: path, .. })) = entry;
+            let joined = base.as_ref().map(|base| base.join(path));
+            let Some(Ok(url)) = joined else {
+                return Err(usage(format!("[page] setup: {label}: not a path or URL")));
+            };
+            let entry = match entry {
+                Before::Visit(_) => Entry::Visit(Load {
                     url: url.into(),
                     wait_for: None,
                     wait_js: None,
                     settle: Duration::ZERO,
-                    timeout: load.timeout,
-                    setup: setup.clone(),
-                };
-                // The navigation's status; 0 when the page has none, as a cached one.
-                let status = "performance.getEntriesByType('navigation')[0]?.responseStatus || 0";
-                let work =
-                    async |page: &Page, _: &Watch| evaluate::<u16>(page, status.into()).await;
-                match open(page, &load, deadline, &work).await {
-                    Ok(visit) => {
-                        let prefix = format!("[page] setup: {label}: ");
-                        warnings
-                            .extend(visit.warnings.iter().map(|warning| prefix.clone() + warning));
-                        visit.value
-                    }
-                    // A page that moved on by itself after it loaded has done its part.
-                    Err(Stop::Reloaded(_)) => 0,
-                    Err(Stop::Failed(error)) => return Err(fail(error)),
+                    timeout,
+                    setup: pages.clone(),
+                }),
+                Before::Request(Request { method, body, headers, .. }) => {
+                    let init = serde_json::json!({
+                        "method": method,
+                        "body": body,
+                        "headers": headers,
+                        "credentials": "include",
+                    });
+                    Entry::Request(url.into(), method.clone(), init)
                 }
-            }
-            Before::Request(Request { request, method, body, headers }) => {
-                let init = serde_json::json!({
-                    "method": method,
-                    "body": body,
-                    "headers": headers,
-                    "credentials": "same-origin",
-                });
-                let request = serde_json::Value::from(request.as_str());
-                let script =
-                    format!("fetch({request}, {init}).then((response) => response.status)");
-                match evaluate::<u16>(page, script).await {
-                    Ok(status) => status,
-                    Err(Stop::Failed(error)) => return Err(fail(error)),
-                    Err(stop) => return Err(stop),
-                }
-            }
-        };
-        if status != 0 && !(200..300).contains(&status) {
-            return Err(fail(anyhow!("the server answered {status}")));
+            };
+            entries.push((label, entry));
         }
+        Ok(Prelude { target: target.to_owned(), entries, ran: Cell::new(false) })
     }
-    Ok(warnings)
+
+    /// Runs the entries in `page` and returns the warnings and the page errors of the pages
+    /// they opened, each after the entry. An answer outside 200 to 299, a page that does not
+    /// load and a request without an answer by `deadline` fail, naming the entry. A request
+    /// other than GET is sent once: an attempt after the one that sent it fails instead.
+    pub async fn run(
+        &self,
+        page: &Page,
+        deadline: Instant,
+    ) -> Result<(Vec<String>, Vec<String>), Stop> {
+        if self.ran.replace(true) {
+            let changes = |(_, entry): &&(String, Entry)| matches!(entry, Entry::Request(_, method, _) if !method.eq_ignore_ascii_case("GET"));
+            if let Some((label, _)) = self.entries.iter().find(changes) {
+                return Err(Stop::Failed(anyhow!(
+                    "[page] setup: {label}: the page reloaded, and kit does not send this \
+                     request again"
+                )));
+            }
+        }
+        let (mut warnings, mut errors) = (Vec::new(), Vec::new());
+        for (label, entry) in &self.entries {
+            let prefix = format!("[page] setup: {label}");
+            let fail = |error: anyhow::Error| Stop::Failed(error.context(prefix.clone()));
+            let status = match entry {
+                Entry::Visit(load) => {
+                    let work =
+                        async |page: &Page, watch: &Watch| settled(page, watch, deadline).await;
+                    match open(page, load, deadline, &work).await {
+                        Ok(visit) => {
+                            let prefixed = |text: &String| format!("{prefix}: {text}");
+                            warnings.extend(visit.warnings.iter().map(prefixed));
+                            errors.extend(visit.errors.iter().map(prefixed));
+                            visit.value
+                        }
+                        Err(Stop::Failed(error) | Stop::Reloaded(Some(error))) => {
+                            return Err(fail(error));
+                        }
+                        Err(Stop::Reloaded(None)) => {
+                            return Err(fail(anyhow!("the page kept navigating after it loaded")));
+                        }
+                    }
+                }
+                Entry::Request(url, _, init) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (url, ms) =
+                        (serde_json::Value::from(url.as_str()), left.as_millis().max(1));
+                    let script = format!(
+                        "fetch({url}, Object.assign({init}, {{ signal: AbortSignal.timeout({ms}) }})).then(
+  (response) => response.status,
+  (error) => {{
+    if (error.name === 'TimeoutError') return -1;
+    throw error;
+  }},
+)"
+                    );
+                    match evaluate::<i32>(page, script).await {
+                        Ok(-1) => {
+                            let seconds = left.as_secs();
+                            return Err(fail(anyhow!("no answer in {seconds}s")));
+                        }
+                        Ok(status) => status,
+                        Err(Stop::Failed(error)) => return Err(fail(error)),
+                        Err(stop) => return Err(stop),
+                    }
+                }
+            };
+            if status != 0 && !(200..300).contains(&status) {
+                return Err(fail(anyhow!("the server answered {status}")));
+            }
+        }
+        // A target that differs from the page shown only by its #fragment is opened anew, so
+        // it reflects the setup rather than keeping the setup page's document.
+        if !self.entries.is_empty() {
+            let shown = page.shown(deadline).await.and_then(Result::ok);
+            if shown.is_some_and(|shown| same_document(&shown.url, &self.target)) {
+                page.goto("about:blank", deadline).await.map_err(Stop::Failed)?;
+            }
+        }
+        Ok((warnings, errors))
+    }
+}
+
+/// The status of the page a setup entry opened, once the navigations it started by itself,
+/// up to three, have been followed to a ready document.
+async fn settled(page: &Page, watch: &Watch, deadline: Instant) -> Result<i32, Stop> {
+    for _ in 0..3 {
+        match evaluate::<i32>(page, STATUS.into()).await {
+            Ok(status) if watch.pending().is_none() => return Ok(status),
+            Ok(_) => {}
+            // The navigation's events may come after the error.
+            Err(Stop::Reloaded(_)) => {
+                let until = Instant::now() + Duration::from_millis(500);
+                while watch.pending().is_none() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            Err(stop) => return Err(stop),
+        }
+        watch.follow(page, deadline).await?;
+    }
+    Err(Stop::Reloaded(None))
 }
 
 /// Runs `work` in a fresh tab emulated as `view` with `setup`, and starts over in a new tab, up
