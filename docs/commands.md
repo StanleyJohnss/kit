@@ -62,7 +62,43 @@ come from the transcript study described there.
       frames in its process; cross-site iframes, workers and popups keep the machine's
       locale. `kit site check` sends the same `Accept-Language` from its HTTP client
       (robots.txt, sitemaps, `--live`). `--locale TAG` overrides it, `--locale=false` turns it
-      off. Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium.
+      off. Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium;
+    - `init`, the project's script, run in every document before the page's own scripts and
+      after kit's (the clock, consent and `storage`), as the body of
+      `((kit) => { INIT })({ scheme, width, height, mobile })`: `kit.scheme` is `light` or
+      `dark` from `--scheme`, the rest is the view the tab opened at. Box's early theme script
+      reads `localStorage.theme`, so `init = "localStorage.setItem('theme', kit.scheme)"`
+      makes `kit shot … --scheme dark` show its dark theme. `init_file`, a path from the
+      project root, holds the script instead; both, or a file kit cannot read, exit 2. An
+      exception in it is a page error. `kit render` leaves it out, since a template is not one
+      of the project's pages;
+    - `setup`, a list run in the target's fresh tab before the target, on http and https
+      targets only (so not on `kit render`'s templates). A string is a path, relative to the
+      target, or a URL that kit opens and waits for until the network is idle, without
+      `--wait-for`, `--wait-js` or `--settle`, as acme Studio's `"/?studio=reset"`; kit
+      follows up to three navigations the page starts by itself and reads the status of the
+      page it lands on. Its load warnings and page errors print as warnings after
+      `[page] setup: PATH:`, and `kit site check` counts them as warnings, not problems of the
+      target. A table
+      `{ request = "/api/v1/session/locale", method = "PATCH", body = "…", headers = { … } }`
+      is a `fetch` kit runs in the page opened before it, to a path relative to the target,
+      with the browser's cookies (`credentials: "include"`); `method` is `GET` by default. A
+      request to another origin than that page's needs that server's CORS answer, credentials
+      allowed, and its cookies count as third-party, so keep requests on the page's origin.
+      An entry that is neither a path nor an http or https URL, and a first entry that is a
+      request, which has no page to run in, exit 2 before the browser starts. A page or
+      request answered outside 200 to 299 fails the capture with exit 1,
+      `[page] setup: /reset: the server answered 500`, and so do a page that does not load or
+      whose network is still busy at `--timeout`, and a request without an answer within it;
+      the message gives the time the entry had, `no answer within 12s (--timeout 30s, less
+      what came before)`. A page still navigating after three navigations is
+      a reload. The target then opens with a new navigation, even when it differs from the
+      last setup page only by its `#fragment`. `kit shot` runs the list before each capture's
+      target, and with `--steps` once per tab before the first `open`; `kit probe` and
+      `kit site check`, `--serve` included, before each page and width. When the page
+      reloads and kit starts over in a fresh tab, up to three attempts, the list runs again,
+      unless an attempt already sent a request other than `GET`, `HEAD` or `OPTIONS`: kit
+      sends such a request once and fails the capture instead.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
@@ -84,6 +120,11 @@ come from the transcript study described there.
     clock = "2026-09-14T12:00Z"
     timezone = "Europe/Moscow"
     locale = "de-DE"
+    init = "localStorage.setItem('theme', kit.scheme)"
+    setup = [
+      "/?studio=reset",
+      { request = "/api/v1/session/locale", method = "PATCH", body = '{"locale":"en"}', headers = { "content-type" = "application/json" } },
+    ]
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
@@ -98,7 +139,10 @@ come from the transcript study described there.
     whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
     `kit task`;
-  - `[test.NAME]`: the stages of `kit test`.
+  - `[test.NAME]`: the stages of `kit test`;
+  - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
+    relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
+    skips `.git`, `node_modules` and `target` directories its wildcards would enter.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a
@@ -458,8 +502,8 @@ Flags, with what agents used in ~480 scratch scripts:
 Each capture:
 
 1. opens the target in a fresh browser context with the `[page]` setup in place before the
-   page's scripts run: the clock, consent and `storage` in `localStorage`, `cookies`, reduced
-   motion, the time zone;
+   page's scripts run: the clock, consent and `storage` in `localStorage`, `init`, `cookies`,
+   reduced motion, the time zone, the locale, after the pages and requests of `setup`;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
    page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
@@ -569,7 +613,7 @@ The actions:
   with `open`, after its leading `clock` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
-  `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
+  `dark`), `kit.width`, `kit.height` and `kit.mobile`; `on-open` is the same. The step waits for the
   function, and its exception fails the step. A value other than `undefined` prints on a line
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.
@@ -790,10 +834,22 @@ Flags:
   `--reduced-motion`, `--clock`, `--timezone` and `--locale` work as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
+- `--contrast CSS`, repeated for more selectors: the contrast of the shown text inside the
+  elements that match, in open shadow roots too, text inside `[role=img]` included, which axe
+  skips: mockups drawn in HTML. Each box's text colour (an SVG text's `fill` and
+  `fill-opacity`) is measured against its background: the background colours of the box and
+  the boxes around it painted over the canvas colour, which is white, or dark under
+  `color-scheme: dark`, with each box's `opacity` fading what it holds. The ratio is WCAG's,
+  and below 4.5:1, or 3:1 for text of 24 px and more or bold text of 18.66 px and more, is a
+  problem. Text over a background image or gradient, drawn with a transparent colour (a
+  gradient clipped to the text) or with a fill that is not a plain colour (an SVG gradient),
+  is not measured, and one note counts it. Each box counts once over all the selectors. A box
+  drawn over the text's background without being its ancestor, as a positioned badge over a
+  sibling's picture or an SVG shape under SVG text, is not seen.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
-- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A selector the
-  browser cannot parse and an unknown `--style` property exit 2.
+- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`
+  or `--contrast` selector the browser cannot parse and an unknown `--style` property exit 2.
 - `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
   element without a full-page shot to search: the part of the element's box that its
   scrolling and clipping containers show and 24 CSS px around it, inside the page, up to
@@ -824,7 +880,10 @@ Each finding is a line that starts with its width:
 390 clipped: button.cta "Попробовать бесплатно" by 14px
 390 wraps: a.btn "Скачать для Mac" on 2 lines
 390 ellipsis: span.name "Очень длинное имя пользователя" by 40px
+390 contrast: span.badge "Paid" 2.9:1, needs 4.5:1
 390 orphan: h2.title "Ваш ассистент для работы с кодом" ends with "кодом"
+390 target: a.terms "Terms" 18x16
+390 tiny text: p.legal "Все права защищены" 11px
 390 .card: div.card 16,320 328x210  font-size: 16px; padding: 24px
 1440 no problems
 ```
@@ -861,7 +920,11 @@ Problems make `kit probe` exit 1:
   `[role=button]`, or a link drawn as a button (not inline, with a background or a border all
   around). Longer text, as a question in a FAQ or a card that is a link, may wrap, and a `<br>`
   breaks a label on purpose.
-- a `--select` selector that matches nothing.
+- contrast: text inside a `--contrast` match under its ratio, with the ratio rounded down
+  (`contrast: span.badge "Paid" 2.9:1, needs 4.5:1`). One line per box, the first 10 of all
+  the selectors together.
+- a `--select` selector that matches nothing, and a `--contrast` one
+  (`contrast .mock: no element matches`).
 
 Notes leave the exit code alone:
 
@@ -871,9 +934,27 @@ Notes leave the exit code alone:
   word's block counts, since a block inside the heading starts lines of its own (an inline
   block of one line sits on the heading's lines, one that wraps has lines of its own), and a
   heading with a `<br>` is broken on purpose.
+- target, at widths under 600: a shown interactive element under 24×24 CSS px, WCAG 2.5.8's
+  minimum, with its text or `aria-label` and its size: `a[href]`, `button`, `input` but a
+  hidden one, `select`, `textarea`, `summary`, `[role=button]`, `[role=link]`,
+  `[role=checkbox]`, `[role=tab]`, `[role=menuitem]` and any element with a `tabindex` of 0 or
+  more. A checkbox or radio button takes the largest of its box and its shown labels' boxes,
+  the `<label>` around it and those whose `for` names it. An inline target inside a run of
+  text is left out, as WCAG's exception has it: a link in a sentence, with words outside any
+  target on its own lines or on the line just before or after it in its block, as a link
+  that wraps with only a full stop after it. Words in an inline block or a block inside the
+  target's block do not count. A row of links with only `·` or `|` between them is not such a
+  run. The spacing exception (a small target with 24 px free around it) is not checked.
+- tiny text, at widths under 600: shown text drawn under 12 px, one line per box: the
+  computed `font-size` times the smaller of the horizontal and vertical `transform` and
+  `scale` of the box and the boxes around it (an inline box takes none). Text inside an
+  `<svg>`, which its `viewBox` scales, is left out.
+- contrast: how many texts inside the `--contrast` matches were not measured (`contrast: 1
+  text not measured (background image, gradient, transparent or non-plain fill)`).
 
-The checks follow the page as drawn, open shadow roots and slots included. The text checks
-leave out text inside `[role=img]` (mockups drawn in HTML) and `[inert]`, hidden text, and
+The checks follow the page as drawn, open shadow roots and slots included. The text checks,
+the tap targets among them, leave out what is inside `[role=img]` (mockups drawn in HTML) and
+`[inert]`, except `--contrast`, which measures `[role=img]`. All of them leave out hidden text and
 screen-reader text: text in a box that clips its content and shows none of it, being under
 2 px, cut to no area by `clip: rect(...)` (an sr-only class's `rect(0, 0, 0, 0)`, also on a
 padded `<caption>`), or by a `clip-path: inset(...)` of 50% or more. `<html>` and `<body>`
@@ -881,7 +962,10 @@ never are, as an app shell's of no height with `overflow: hidden`. A width witho
 prints `no problems`, and a warning about the page (page and console errors, a busy network) prints
 once, at the first width that has it. The text output shows 10 findings of a kind per width;
 `--json` prints all of them, as an array with one object per width: `width`, `overflow`,
-`culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `selected` and `warnings`. With
+`culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `targets` (`element`, `text`,
+`width`, `height`), `tiny` (`element`, `text`, `size`), `contrast` (one object per selector:
+`selector`, `matched`, the count of elements it matches, `low`, with `element`, `text`,
+`ratio` and `needs`, and `unmeasured`), `selected` and `warnings`. With
 `--crops` the findings the text shows have a `crop` field with the path.
 
 ## kit img — image operations
@@ -2300,6 +2384,44 @@ without `--file`, a `--match` or `--gone` that does not parse (kit prints the la
 parser's error, such as `error: unclosed group`), a `--contains` with a line break and a
 `--changed` PATH kit cannot read exit with 2, and so does a `--timeout` too large for the
 clock.
+
+**`kit slots`** shows what the machine is busy with, so an agent can tell a wait for a slot
+from a hang. It only reads and exits with 0:
+
+- the first line: the load averages, the cores, the memory available and the swap free
+  (`load 3.2 2.9 2.1 on 8 cores, memory 5.1 GB available of 16.0 GB, swap 1.0 GB free of 2.0
+  GB`), from `/proc/meminfo` on Linux and on the Mac from the host's page counts, where the
+  free (speculative included) and inactive pages count as available;
+- the browser, test and video slots held of their capacity (`browser 1/4 held, test 0/4 held,
+  video 0/1 held`);
+- a line per held lock in `<state>/slots/`: `browser-0 pid 1234 2m kit shot … in /path`, a
+  port of a dev server as `port-41234 pid 5555 3h web dev server in /path`, and the project
+  lock of test stages, the `kit replace` and `kit issue file` locks and a `-turn` lock, which
+  a command holds while it takes its slots, the same way. A command that takes slots writes
+  this record, one JSON line, into their lock files and empties them when it lets go; `kit dev
+  start` writes the server's pid instead of its own once the server answers, also when it
+  finishes a start that was cut off. A lock without a record shows its holder from
+  `/proc/locks` on Linux and `held` on the Mac. A holder that no longer runs, or a pid another
+  process now has (its start time differs from the record's, or on Linux none of its
+  descriptors holds the lock), shows as `pid 1234 gone kit shot … in /path`; on Linux, when a
+  process it started still holds the lock through an inherited descriptor, as a dev server or
+  a test stage does after its kit was killed, as `pid 1234 gone kit dev start … in /path, held
+  by pid 5678 3h … in /path`;
+- a line per lock of `[slots] locks` in kit.toml, by its path from the project root: its
+  holder as above, `held`, or `free`.
+
+On Linux kit tells a held lock from `/proc/locks` (flock, POSIX and open file description
+locks), matched by the file's device and inode, without touching the lock; a file with no entry
+is free. The Mac lists no locks, so there kit takes a lock without waiting for a moment and lets
+go at once when it gets it; a command that tries the same lock in that moment finds it busy.
+Linux falls back to the same probe for a file when `/proc/locks` cannot be read, and when an
+entry has the file's inode on another device, as on btrfs and overlayfs, which list the file
+system's device there. `--json` prints `load`,
+`cores`, `memory` (`total`, `available`, `swap_total` and `swap_free` in bytes), `kinds`
+(`kind`, `held`, `capacity`) and `locks` (`path`, `kind`, `held`, `pid`, `running`,
+`command`, `cwd`, `since`, in seconds since the epoch, and `held_by`, the process that holds
+the lock for a gone holder, with `pid`, `command`, `cwd` and `since`), with the free project
+locks among them.
 
 ## kit site check — site checks
 

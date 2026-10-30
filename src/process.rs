@@ -734,14 +734,21 @@ pub fn listing(user: u32) -> Result<Vec<Listed>> {
         if status(pid).is_none_or(|(_, uid)| uid != user) {
             continue;
         }
-        let Ok(mut command) = fs::read(entry.path().join("cmdline")) else { continue };
-        while command.last() == Some(&0) {
-            command.pop();
-        }
-        command.iter_mut().filter(|byte| **byte == 0).for_each(|byte| *byte = b' ');
+        let Some(command) = cmdline(pid) else { continue };
         all.push(Listed { pid, command });
     }
     Ok(all)
+}
+
+/// The command line of process `pid` from `/proc/PID/cmdline`, its arguments joined by spaces.
+#[cfg(target_os = "linux")]
+pub fn cmdline(pid: i32) -> Option<Vec<u8>> {
+    let mut command = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    while command.last() == Some(&0) {
+        command.pop();
+    }
+    command.iter_mut().filter(|byte| **byte == 0).for_each(|byte| *byte = b' ');
+    Some(command)
 }
 
 /// kit's own pid and its ancestors, so a check of the processes leaves out the shell that runs
@@ -838,6 +845,16 @@ fn since_start(started: u64) -> Option<Duration> {
 fn since_start(started: u64) -> Option<Duration> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     Some(now.saturating_sub(Duration::from_micros(started)))
+}
+
+/// When process `pid` started, in the system's units as in `Record::started`.
+pub fn start_time(pid: i32) -> Option<u64> {
+    info(pid).map(|info| info.started)
+}
+
+/// How long process `pid` has run.
+pub fn running_for(pid: i32) -> Option<Duration> {
+    since_start(start_time(pid)?)
 }
 
 struct Info {

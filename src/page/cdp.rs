@@ -99,7 +99,7 @@ impl Tab {
             agent.accept_language = Some(tag.clone());
             page.execute(agent).await?;
         }
-        for script in super::scripts(setup, Engine::Chromium) {
+        for script in super::scripts(setup, Engine::Chromium, view) {
             page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
         }
         Ok(())
