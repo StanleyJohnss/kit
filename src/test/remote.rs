@@ -3,7 +3,6 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +18,11 @@ use crate::shell::quote;
 use crate::{ssh, tools};
 
 /// How long the second ssh that stops a stage, and the one that removes the folder, may take.
-const HELPER: Duration = Duration::from_secs(30);
+const HELPER: Duration = Duration::from_secs(45);
+
+/// How long `stop` waits on the host for a stage's pidfile: the stage's ssh may connect
+/// later than the stopping one, through a slow proxy.
+const PIDFILE_WAIT: Duration = Duration::from_secs(15);
 
 /// How long a stage's ssh gets to exit by itself once the stage on the host has been stopped.
 const GRACE: Duration = Duration::from_secs(5);
@@ -158,26 +161,16 @@ fn removable(dir: &str) -> bool {
 }
 
 /// Waits until kit's child `pid` exits or `deadline` passes, also after kit caught a signal,
-/// without reaping it. Whether it exited.
-fn exits_by(pid: libc::pid_t, deadline: Instant) -> Result<bool> {
-    loop {
-        if process::exited(pid)? {
-            return Ok(true);
-        }
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        thread::sleep(Duration::from_millis(50));
+/// then kills its group unless it exited by itself, as `kit ssh` does: a ControlMaster may
+/// still use the ProxyCommand in it. Reaps it, and says whether it exited by itself.
+fn reap(child: &mut std::process::Child, deadline: Instant) -> Result<(bool, ExitStatus)> {
+    let pid = child.id() as libc::pid_t;
+    let exited = process::wait_with(pid, Some(deadline), false);
+    let exited = matches!(exited, Ok(End::Exited));
+    if !exited {
+        process::signal_group(pid, libc::SIGKILL);
     }
-}
-
-/// The stage's status as the host's shell reports it: an exit above 128 is the signal that
-/// ended the stage, as the local runner reports it.
-fn stage_status(status: ExitStatus) -> ExitStatus {
-    match status.code() {
-        Some(code @ 129..=192) => ExitStatus::from_raw(code - 128),
-        _ => status,
-    }
+    Ok((exited, child.wait().context("waiting for ssh")?))
 }
 
 impl Upload<'_> {
@@ -227,25 +220,21 @@ impl Upload<'_> {
         let seconds = started.elapsed().as_secs_f64();
         // The stage's session on the host outlives the local ssh, so a second ssh ends it
         // first; ssh then exits by itself once the stage's output ends.
-        let exited = match end {
-            Ok(End::Exited) => Ok(true),
-            _ => {
-                if !self.stop(stage, &file) {
-                    self.running.store(true, Ordering::SeqCst);
-                }
-                exits_by(pid, Instant::now() + GRACE)
-            }
-        };
-        // As in `kit ssh`: an ssh that exits by itself leaves its group alone, where a
-        // ControlMaster may still use the ProxyCommand; one that does not is killed with it.
-        if !matches!(exited, Ok(true)) {
-            process::signal_group(pid, libc::SIGKILL);
+        let by_itself = matches!(end, Ok(End::Exited));
+        if !by_itself {
+            self.stop(stage, &file);
         }
-        let status = child.wait().context("waiting for ssh");
+        let reaped =
+            reap(&mut child, Instant::now() + if by_itself { Duration::ZERO } else { GRACE });
+        // ssh's own 255 is a connection that dropped, maybe with the stage still running.
+        if by_itself && reaped.as_ref().is_ok_and(|(_, status)| status.code() == Some(255)) {
+            let _ = writeln!(&file, "\nkit: ssh exited with 255; the stage may still run");
+            self.stop(stage, &file);
+        }
         if let Err(error) = process::forget(key, pid) {
             let _ = writeln!(io::stderr(), "kit: warning: {error:#}");
         }
-        let (end, status) = (end?, stage_status(status?));
+        let (end, (_, status)) = (end?, reaped?);
         outcome(stage, log, &file, end, status, seconds, timeout)
     }
 
@@ -295,13 +284,16 @@ impl Upload<'_> {
             ),
             _ => ("exec sh -c \"$1\"".to_owned(), String::new()),
         };
-        // The outer shell is no group leader's child but a plain child, so setsid does not
-        // fork, and the shell waits for the stage in the foreground: SIGINT is not ignored.
+        // The shell waits for the stage in the foreground, so SIGINT is not ignored, and `-w`
+        // keeps a setsid that forks waiting too. Then, unless `stop` is ending the session
+        // (its flag file), what the stage left in its session gets SIGTERM and, if it is
+        // still there after a second, SIGKILL.
         let leader = quote(&format!("echo $$ >\"$0\"; {run}"));
         let shell = format!(
-            "setsid sh -c {leader} \"$0\" \"$1\" \"$2\"; s=$?; p=$(cat \"$0\" 2>/dev/null); \
-             if [ -n \"$p\" ] && kill -s TERM -- -$p 2>/dev/null; then sleep 1; \
-             kill -s KILL -- -$p 2>/dev/null; fi; exit $s"
+            "setsid -w sh -c {leader} \"$0\" \"$1\" \"$2\"; s=$?; p=$(cat \"$0\" 2>/dev/null); \
+             if [ -n \"$p\" ] && [ ! -e \"$0.stop\" ] && pkill -TERM -s \"$p\"; then i=0; \
+             while [ $i -lt 10 ] && pgrep -s \"$p\" >/dev/null; do sleep 0.1; i=$((i+1)); done; \
+             pkill -KILL -s \"$p\"; fi; exit $s"
         );
         let pidfile = quote(&self.pidfile(stage));
         let command = quote(&stage.command);
@@ -313,53 +305,49 @@ impl Upload<'_> {
         format!("{}/{}.pid", self.dir, stage.name)
     }
 
-    /// Ends the stage's session on the host as `process::stop_group` ends a group here: SIGINT,
-    /// SIGTERM 3 s later and SIGKILL 2 s after that, each once the group is still there. A
-    /// pidfile still missing after 3 s means the stage may still run: false, with a warning.
-    fn stop(&self, stage: &Stage, log: &File) -> bool {
+    /// Ends the stage's whole session on the host as `process::stop_group` ends a group here:
+    /// SIGINT, SIGTERM 3 s later and SIGKILL 2 s after that, each while something of it is
+    /// left. Its flag file keeps the stage's own shell from cutting that short. A pidfile
+    /// still missing after `PIDFILE_WAIT`, or a stop that fails, means the stage may still
+    /// run: a warning, and the folder stays.
+    fn stop(&self, stage: &Stage, log: &File) {
         let _ = writeln!(&*log, "\nkit: stopping the stage on {}", self.host.alias);
         let pidfile = quote(&self.pidfile(stage));
+        let flag = quote(&format!("{}.stop", self.pidfile(stage)));
+        let wait = PIDFILE_WAIT.as_secs();
         let script = format!(
-            "i=0; while [ ! -s {pidfile} ] && [ $i -lt 3 ]; do sleep 1; i=$((i+1)); done; \
-             p=$(cat {pidfile} 2>/dev/null); [ -n \"$p\" ] || exit 3; \
-             k() {{ kill -s $1 -- -$p 2>/dev/null || exit 0; i=0; \
-             while [ $i -lt $2 ] && kill -s 0 -- -$p 2>/dev/null; do sleep 1; i=$((i+1)); done; }}; \
-             k INT 3; k TERM 2; kill -s KILL -- -$p 2>/dev/null; exit 0"
+            ": >{flag}; i=0; while [ ! -s {pidfile} ] && [ $i -lt {wait} ]; do sleep 1; \
+             i=$((i+1)); done; p=$(cat {pidfile} 2>/dev/null); [ -n \"$p\" ] || exit 3; \
+             k() {{ pkill -$1 -s \"$p\" || exit 0; i=0; \
+             while [ $i -lt $2 ] && pgrep -s \"$p\" >/dev/null; do sleep 0.1; i=$((i+1)); done; }}; \
+             k INT 30; k TERM 20; pkill -KILL -s \"$p\"; exit 0"
         );
-        let Some(failed) = self.helper(&script, Some(log)) else { return true };
-        let what = match failed.as_str() {
-            "ssh exit status: 3" => "it wrote no pidfile in 3s".to_owned(),
-            _ => failed,
+        let what = match self.helper(&script, Some(log)) {
+            Ok(status) if status.success() => return,
+            Ok(status) if status.code() == Some(3) => format!("it wrote no pidfile in {wait}s"),
+            Ok(status) => format!("ssh {status}"),
+            Err(what) => what,
         };
+        self.running.store(true, Ordering::SeqCst);
         let (alias, name, dir) = (&self.host.alias, &stage.name, &self.dir);
         let warning = format!("kit: warning: {alias}: stage {name} may still run in {dir}: {what}");
         let _ = writeln!(&*log, "{warning}");
         let _ = writeln!(io::stderr(), "{warning}");
-        false
     }
 
-    /// Runs `script` on the host within `HELPER`, its output to `log`, and says how it failed.
-    /// It runs to its end after a signal too: it cleans up after one.
-    fn helper(&self, script: &str, log: Option<&File>) -> Option<String> {
+    /// Runs `script` on the host within `HELPER`, its output to `log`: ssh's status, or how it
+    /// failed to end in time. It runs to its end after a signal too: it cleans up after one.
+    fn helper(&self, script: &str, log: Option<&File>) -> Result<ExitStatus, String> {
         let copy = || log.and_then(|log| log.try_clone().ok());
         let (out, err) = (copy().map_or(Stdio::null(), Stdio::from), copy());
         let mut ssh = self.host.ssh(script);
         ssh.stdin(Stdio::null()).stdout(out).stderr(err.map_or(Stdio::inherit(), Stdio::from));
         let deadline = Instant::now() + HELPER;
-        let result = ssh.spawn().map_err(anyhow::Error::from).and_then(|mut child| {
-            let pid = child.id() as libc::pid_t;
-            let exited = exits_by(pid, deadline);
-            if !matches!(exited, Ok(true)) {
-                process::signal_group(pid, libc::SIGKILL);
-            }
-            let status = child.wait()?;
-            Ok(exited?.then_some(status))
-        });
-        match result {
-            Ok(Some(status)) if status.success() => None,
-            Ok(Some(status)) => Some(format!("ssh {status}")),
-            Ok(None) => Some(format!("not done in {}s", HELPER.as_secs())),
-            Err(error) => Some(format!("{error:#}")),
+        let mut child = ssh.spawn().map_err(|error| format!("starting ssh: {error}"))?;
+        match reap(&mut child, deadline) {
+            Ok((true, status)) => Ok(status),
+            Ok((false, _)) => Err(format!("not done in {}s", HELPER.as_secs())),
+            Err(error) => Err(format!("{error:#}")),
         }
     }
 }
@@ -375,8 +363,9 @@ impl Drop for Upload<'_> {
             "a stage may still run there".to_owned()
         } else {
             match self.helper(&format!("rm -rf -- {}", quote(dir)), None) {
-                None => return,
-                Some(failed) => failed,
+                Ok(status) if status.success() => return,
+                Ok(status) => format!("ssh {status}"),
+                Err(what) => what,
             }
         };
         if !dir.is_empty() {

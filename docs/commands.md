@@ -3159,14 +3159,16 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   over its own ssh in the project's folder of that tree, its output in the local log. Output
   of the host's shell startup files lands in the logs too and does not disturb the upload.
   Uncommitted changes stay here, with a warning, and the tree has no `.git`, so
-  `KIT_TEST_BASE` names a local commit only. Each stage runs in a session of its own
-  (`setsid`, and for `lock = "project"` a flock with `-w`, as util-linux's; busybox's lacks
-  it). When the stage's shell exits, what it left in its session gets SIGTERM and SIGKILL a
-  second later. An exit status above 128, the shell's report of a signal, reads as that
-  signal: `signal 9` for 137. On a timeout or a signal a second ssh sends the session SIGINT,
-  SIGTERM at 3 s and SIGKILL at 5 s, then kit stops the local ssh. When the session wrote no
-  pidfile within 3 s, kit warns that the stage may still run and leaves the folder on the host
-  with a warning naming it. Remote stages take no test slots
+  `KIT_TEST_BASE` names a local commit only. Each stage runs in a session of its own, so the
+  host needs util-linux's `setsid -w` and `flock -w` (busybox's lack `-w`) and procps'
+  `pkill` and `pgrep`. When the stage's shell exits, what it left anywhere in its session, also
+  in a process group of its own, gets SIGTERM, and SIGKILL if it is still there a second
+  later. The stage's status is the shell's: a stage killed by a signal reads `exit 137` and the
+  like. On a timeout, a signal, or an ssh that exits 255 (a dropped connection may leave the
+  stage running), a second ssh sends the whole session SIGINT, SIGTERM at 3 s and SIGKILL at
+  5 s, each while something of it is left, and the stage's shell leaves that to it. When the
+  session wrote no pidfile within 15 s, or that ssh fails, kit warns that the stage may still
+  run and leaves the folder on the host with a warning naming it. Remote stages take no test slots
   here; `--jobs` still bounds them. `home = "temp"` makes `home-NAME` in the folder, with
   `XDG_CACHE_HOME` and `XDG_STATE_HOME` from the host's environment or its real HOME. `lock =
   "project"` runs the stage under `flock -w TIMEOUT` on `${TMPDIR:-/tmp}/kit-test-<hash>.lock`
