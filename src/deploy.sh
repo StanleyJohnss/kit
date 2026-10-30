@@ -439,7 +439,9 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     mv -f -- "$runs/$1.verdict.next" "$runs/$1.verdict"
     ;;
 lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time changes the host,
-    # and removes the .partial directories that an interrupted upload or removal left.
+    # and removes the .partial directories that an interrupted upload or removal left. Answers
+    # `live NAME` first, so kit can say what is live also when the lock is refused.
+    say "live $(live)"
     mkdir -p "$base/releases"
     if ! error=$(mkdir -- "$base/deploy.lock" 2>&1); then
         if [ -d "$base/deploy.lock" ]; then
