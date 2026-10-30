@@ -18,6 +18,7 @@ mod process;
 mod project;
 mod render;
 mod replace;
+mod serve;
 mod sessions;
 mod shell;
 mod shot;

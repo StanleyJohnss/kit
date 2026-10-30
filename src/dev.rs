@@ -19,7 +19,7 @@ use crate::Ctx;
 use crate::output::{deadline, missing, print_json, usage};
 use crate::process::{self, Record};
 use crate::project::{Project, root_hash, state_dir};
-use crate::{page, slot, tools, wait};
+use crate::{page, serve, shell, slot, tools, wait};
 
 /// The name of the server `[dev]` describes, or kit guesses.
 pub const DEFAULT: &str = "web";
@@ -62,6 +62,8 @@ pub enum Command {
     },
     /// List the dev servers of every worktree.
     Ls,
+    /// Serve a folder as static hosting does, in the foreground; meant for [dev] command.
+    Serve(serve::Args),
 }
 
 #[derive(clap::Args)]
@@ -92,6 +94,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Start(args) => start(ctx, args),
         Command::Stop { name } => stop(ctx, name.as_deref()),
         Command::Ls => ls(ctx),
+        Command::Serve(args) => serve::run(args),
     }
 }
 
@@ -570,7 +573,7 @@ fn spec(project: &Project, name: &str) -> Result<(Option<String>, String)> {
 }
 
 /// The dev command of a project without `[dev] command`: its package.json `dev` script when
-/// that runs astro, next or vite, else a static server for a folder with index.html.
+/// that runs astro, next or vite, else `kit dev serve` for a folder with index.html.
 fn guess(root: &Path) -> Result<String> {
     let package = root.join("package.json");
     if let Ok(text) = fs::read_to_string(&package) {
@@ -610,8 +613,12 @@ fn guess(root: &Path) -> Result<String> {
         }
     }
     if root.join("index.html").is_file() {
-        need("python3")?;
-        return Ok("python3 -m http.server {port} --bind 127.0.0.1".into());
+        let exe = std::env::current_exe().context("finding kit's own binary")?;
+        // Linux names the binary `kit (deleted)` once `cargo install` has replaced it, and the
+        // new one is at the old path.
+        let exe = exe.to_string_lossy();
+        let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+        return Ok(format!("{} dev serve . --port {{port}}", shell::quote(exe)));
     }
     Err(usage(
         "no [dev] command in kit.toml, no package.json dev script and no index.html to guess from",
