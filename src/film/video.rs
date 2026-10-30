@@ -350,7 +350,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     print_files(ctx.json, &files)
 }
 
-pub(super) fn program(name: &str) -> Result<PathBuf> {
+pub(crate) fn program(name: &str) -> Result<PathBuf> {
     tools::on_path(name)
         .ok_or_else(|| missing(format!("no {name}: {}", doctor::install_hint(name))))
 }
@@ -358,7 +358,7 @@ pub(super) fn program(name: &str) -> Result<PathBuf> {
 /// Runs ffmpeg or ffprobe in its own process group. A Ctrl-C or a kill of kit's group does not
 /// reach that group, so kit catches those signals, kills the group, removes `temp` and exits.
 /// A failure gives the last line the program logged.
-pub(super) fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
+pub(crate) fn run(command: &mut Process, temp: Option<&Path>) -> Result<Output> {
     run_fed(command, temp, None)
 }
 

@@ -218,7 +218,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         return Err(usage("the device pixel ratio must be 0.25 to 8"));
     }
     let named = args.out.as_deref().map(Format::of_path).transpose()?.flatten();
-    // Only Chromium encodes lossy WebP, so the card preset draws an SVG as lossless WebP.
+    // render takes lossy WebP only from Chromium, so the card preset draws an SVG as lossless.
     let fallback = match preset.format {
         Format::Webp(Some(_)) if svg => Format::Webp(None),
         format => format,

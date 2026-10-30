@@ -777,10 +777,12 @@ transcripts hold 957 more inline Pillow snippets.
   with transparency kept, as folio's sharp script did: a run without ffmpeg, or with an ffmpeg
   built without libwebp, exits with 3 before it writes anything. `--width 960,1600,2400` writes
   `NAME-960`, `NAME-1600` and `NAME-2400` of each input; a width above a picture's own is
-  skipped with a warning on stderr, while an SVG is drawn at every width. `--bg COLOR`
+  skipped with a warning on stderr, while an SVG is drawn at every width; when `--out` names
+  the file and its width is skipped, nothing is written and kit exits with 1. `--bg COLOR`
   flattens as in `zoom`, and replaces the white under JPEG. `--fresh` keeps a result that is
   not older than its input and prints its line with `fresh, kept`, so a rerun over a folder
-  of masters writes only what changed.
+  of masters writes only what changed. It compares only the times: after a change of quality
+  or `--bg`, run once without it. A `--fresh` whose `--out` names the input exits with 2.
 - `sheet FILE... --cols N --width W --labels A,B --dark` lays images out in a grid, row by row,
   each under its label: before and after, light and dark themes, frames of a video, icons. The
   labels are the file names unless `--labels` gives one per image. `--cols` is one per image up
@@ -817,7 +819,7 @@ kit checks every input and result before it writes a result, and exits with 2 fo
 - two results with one name, or two names that turn out to be one file;
 - an `--out` directory that is a file or lies under one;
 - a result with more than 100 million pixels, which kit could not read back, or more than
-  WebP's 16384 or JPEG's 65535 px on a side;
+  WebP's 16384 (lossy 16383) or JPEG's 65535 px on a side;
 - an SVG that would be drawn at more than 100 million pixels.
 
 Results have 8 bits per channel. Each goes to a new temporary file that is then renamed, so a
