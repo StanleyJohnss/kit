@@ -1662,16 +1662,19 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   `--label L` puts the repository's label of that name (any case) on it by id; when the
   repository has no such label the issue goes in without one and the line ends with a
   warning, which `--json` gives as `detail`.
+- The title's white space, newlines included, is collapsed to single spaces for the new issue,
+  the search and the comment of `--to` alike.
 - A run that may open an issue holds the repository's `issue-file-owner--repo` slot (the slug
-  in lower case, `/` as `--`) in the user's state directory (`<state>/slots`) from the listing
-  to the create, waiting up to `--timeout` seconds (100 by default, under the 120 s an agent's
-  shell call may last) while another run holds it, so two runs of one user for the same bug
-  cannot both find none similar and both open one. Runs of other users or on other machines
-  are not serialized. When the slot stays busy, kit lists and files nothing and exits 1 with
-  `another kit issue file for OWNER/REPO is still running`. Rerun the same command: with
-  `--new` it would skip the check and could file the other run's bug a second time.
-- `--to N` adds the text as a comment on N instead, under the title in bold (its white space
-  collapsed to single spaces, Markdown marks escaped) and a blank line, and prints `#N commented URL`; it takes neither `--label` nor
+  in lower case, `/` as `--`, any other byte outside `a-z`, `0-9`, `.`, `_` and `-` as `%XX`)
+  in the user's state directory (`<state>/slots`) from the listing to the create, waiting up
+  to `--timeout` seconds (100 by default) while another run holds it, so two runs of one user
+  for the same bug cannot both find none similar and both open one. Runs of other users or on
+  other machines are not serialized. When the slot stays busy, kit lists and files nothing and
+  exits 1 with `another kit issue file for OWNER/REPO is still running`. Rerun the same
+  command: with `--new` it would skip the check and could file the other run's bug a second
+  time.
+- `--to N` adds the text as a comment on N instead, under the title in bold (Markdown marks
+  escaped) and a blank line, and prints `#N commented URL`; it takes neither `--label` nor
   `--timeout`.
 - The issue or comment ends with a footer that says where the bug was found: `Filed with kit
   issue file from OWNER/REPO at SHA.`, with the current project's slug (its name without an

@@ -376,17 +376,16 @@ struct Candidate {
 }
 
 fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
-    if args.title.trim().is_empty() {
+    // One line with single spaces, for the issue, the search and the bold line of --to alike.
+    let title = args.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
         return Err(usage("--title is empty"));
     }
     let text = read_text(&args.body_file)?;
     let body = format!("{}\n\n---\n{}\n", text.trim_end(), footer(ctx));
     if let Some(number) = args.to {
         read(repo, number)?;
-        let body = format!(
-            "**{}**\n\n{body}",
-            escape(&args.title.split_whitespace().collect::<Vec<_>>().join(" "))
-        );
+        let body = format!("**{}**\n\n{body}", escape(&title));
         return comment(repo, number, &body)?.print(ctx.json);
     }
     let _lock =
@@ -403,7 +402,7 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
             }
         })?;
     if !args.new {
-        let similar = similar(repo, &args.title)?;
+        let similar = similar(repo, &title)?;
         if !similar.is_empty() {
             if ctx.json {
                 print_json(&similar)?;
@@ -420,7 +419,7 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
             );
         }
     }
-    let mut new = json!({ "title": args.title, "body": body });
+    let mut new = json!({ "title": title, "body": body });
     let mut warning = None;
     if let Some(name) = &args.label {
         match find_label(repo, name)? {
