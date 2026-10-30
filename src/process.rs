@@ -352,34 +352,55 @@ pub fn signal_group(pgid: i32, signal: i32) {
 const GRACE: Duration = Duration::from_secs(5);
 
 /// Stops the groups that a run kit was killed in left behind without a chance to end them:
-/// their pidfiles, `<prefix><kit pid>-<name>`, name a kit that is gone. A group kit cannot
-/// stop, such as one left with a sudo child, is reported and keeps its pidfile, and the run goes
-/// on.
+/// their pidfiles, `<prefix><kit pid>-<name>`, name a kit that is gone, or a process that
+/// started after the pidfile was written and only got the gone kit's pid. A group kit cannot
+/// stop, such as one left with a sudo child, and a pidfile kit cannot read are reported once and
+/// their pidfiles removed, so this run and later ones go on without waiting for them.
 pub fn stop_orphans(prefix: &str) -> Result<()> {
     for name in list(prefix)? {
         let kit = name[prefix.len()..].split('-').next().and_then(|pid| pid.parse().ok());
-        if kit.is_none_or(alive) {
+        if kit.is_none_or(|pid| writer_alive(pid, &name)) {
             continue;
         }
-        // A group kit may not signal at all would hold every run for the whole grace.
-        if let Ok(Some(record)) = read(&name)
-            && record.running()
-            && !group_signalled(record.pgid)
-        {
-            let _ = writeln!(io::stderr(), "kit: warning: {name}: kit may not signal its group");
-            continue;
-        }
-        match stop(&name, GRACE) {
-            Ok(Some(record)) => {
-                let _ = writeln!(io::stderr(), "kit: stopped {name}, pid {}", record.pid);
+        let problem = match read(&name) {
+            // It would only hold the run for the whole grace.
+            Ok(Some(record)) if record.running() && !group_signalled(record.pgid) => {
+                Some("kit may not signal its group".to_owned())
             }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = writeln!(io::stderr(), "kit: warning: stopping {name}: {error:#}");
+            Ok(_) => match stop(&name, GRACE) {
+                Ok(Some(record)) => {
+                    let _ = writeln!(io::stderr(), "kit: stopped {name}, pid {}", record.pid);
+                    None
+                }
+                Ok(None) => None,
+                Err(error) => Some(format!("{error:#}")),
+            },
+            Err(error) => Some(format!("{error:#}")),
+        };
+        if let Some(problem) = problem {
+            let _ = writeln!(io::stderr(), "kit: warning: {name}: {problem}; pidfile removed");
+            if let Ok(path) = pidfile(&name) {
+                let _ = fs::remove_file(path);
             }
         }
     }
     Ok(())
+}
+
+/// Whether the kit `pid` that wrote the pidfile `name` still runs: a process with that pid that
+/// started after the pidfile was written only reuses the pid of a kit that is gone.
+fn writer_alive(pid: i32, name: &str) -> bool {
+    if !alive(pid) {
+        return false;
+    }
+    let written = pidfile(name).ok().and_then(|path| fs::metadata(path).ok()?.modified().ok());
+    let age = written.and_then(|time| time.elapsed().ok());
+    let uptime = info(pid).and_then(|info| since_start(info.started));
+    match (age, uptime) {
+        // A second of slack for the clock ticks a start time counts in.
+        (Some(age), Some(uptime)) => uptime + Duration::from_secs(1) >= age,
+        _ => true,
+    }
 }
 
 /// How `finish` stopped waiting for a group's leader.
@@ -401,9 +422,9 @@ pub enum Stop {
     /// After the leader exits, SIGKILL to what it left behind; on a timeout, a signal or an
     /// error, `stop_group`.
     Grace,
-    /// After the leader exits, SIGTERM to what it left behind and SIGKILL 2 s later; on a
-    /// timeout, a signal or an error, `stop_group`.
-    Term,
+    /// A leader that exits by itself is only reaped: what it left in its group goes on, as an
+    /// sccache server a build started. On a timeout, a signal or an error, `stop_group`.
+    Leave,
 }
 
 /// Waits for the group's leader, `child`, until `deadline` or a signal, then ends its process
@@ -420,26 +441,9 @@ pub fn finish(
     let seconds = started.elapsed().as_secs_f64();
     let exited = matches!(end, Ok(End::Exited));
     let status = match (stop, exited) {
-        (Stop::Grace | Stop::Term, false) => stop_group(child),
-        (Stop::Kill, true) => child.wait().with_context(|| format!("waiting for pid {pid}")),
-        (Stop::Term, true) => {
-            let status = child.wait().with_context(|| format!("waiting for pid {pid}"));
-            if status.is_err() {
-                // Not reaped, the leader still names its group.
-                signal_group(pid, libc::SIGKILL);
-            } else if group_signalled(pid) {
-                // Reaped, the leader leaves its group, and no new process takes the group's id
-                // while the group has members, so -pid still names only this group.
-                signal_group(pid, libc::SIGTERM);
-                let grace = Instant::now() + TERM_GRACE;
-                while group_signalled(pid) && Instant::now() < grace {
-                    thread::sleep(Duration::from_millis(50));
-                }
-                if group_signalled(pid) {
-                    signal_group(pid, libc::SIGKILL);
-                }
-            }
-            status
+        (Stop::Grace | Stop::Leave, false) => stop_group(child),
+        (Stop::Kill | Stop::Leave, true) => {
+            child.wait().with_context(|| format!("waiting for pid {pid}"))
         }
         // Not reaped yet, the leader still names its group: end the group, what the leader
         // left behind with it.

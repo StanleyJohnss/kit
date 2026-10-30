@@ -5,7 +5,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,7 +18,7 @@ use crate::Ctx;
 use crate::capture::{ended, open_out, read_capped, settle, signalled};
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{self, Stop};
-use crate::project::{stamp, words};
+use crate::project::{absolute, stamp, words};
 use crate::{img, tools};
 
 /// The pidfiles of runs: `run-<kit pid>-<program pid>`.
@@ -64,12 +64,12 @@ struct Outcome {
 /// Runs the program in `dir`, the `--project` value as given, or in the current directory.
 pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
     let current = std::env::current_dir().context("reading the current directory")?;
+    // The directory Ctx found the project from, so the program, kit.toml and the log agree.
     let cwd = match dir {
-        // The real directory: `..` after a symbolic link leaves the link's target.
-        Some(dir) => fs::canonicalize(current.join(dir))
-            .map_err(|error| usage(format!("--project {}: {error}", dir.display())))?,
+        Some(dir) => absolute(&current.join(dir)),
         None => current,
     };
+    let gone = |cwd: &Path| usage(format!("{}: not a directory any more", cwd.display()));
     let timeout = Duration::from_secs(args.timeout);
     deadline(timeout)?;
     let program = args.command[0].as_os_str();
@@ -86,6 +86,9 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
                 out.display()
             )));
         }
+    }
+    if !cwd.is_dir() {
+        return Err(gone(&cwd));
     }
     process::stop_orphans(PREFIX)?;
     // Without --out, a new log named by the program and the local time.
@@ -107,19 +110,19 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
     process::own_group(&mut command);
-    let gone = |cwd: &Path| usage(format!("{}: not a directory any more", cwd.display()));
-    if !cwd.is_dir() {
-        return Err(gone(&cwd));
-    }
     let started = Instant::now();
     let deadline = deadline(timeout)?;
     let mut child = match command.spawn() {
         Ok(child) => child,
+        // The directory or the file went away since kit checked them, or the file's #! line
+        // names an interpreter that does not exist.
         Err(error) if error.kind() == ErrorKind::NotFound && !cwd.is_dir() => {
             return Err(gone(&cwd));
         }
-        // The file exists, so its #! line names an interpreter that does not.
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        Err(error) if error.kind() == ErrorKind::NotFound && !file.is_file() => {
+            return Err(missing(format!("{}: no such program", program.display())));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound && shebang(&file) => {
             return Err(missing(format!("{}: its interpreter is missing", program.display())));
         }
         Err(error) => {
@@ -127,7 +130,7 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
         }
     };
     let pid = child.id() as libc::pid_t;
-    // The program's pid too: a later kit with this kit's pid neither skips nor replaces it.
+    // With the program's pid, so a later kit that gets this kit's pid writes another pidfile.
     let key = format!("{PREFIX}{}-{pid}", std::process::id());
     let all: Vec<String> = args.command.iter().map(|word| lossy(word)).collect();
     if let Err(error) = process::register(&key, pid, &all, &cwd, &path, None) {
@@ -135,9 +138,9 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
         let _ = child.wait();
         return Err(error);
     }
-    // On a timeout or signal, stop_group; after the program exits, SIGTERM to what it left in
-    // its group and SIGKILL 2 s later.
-    let finished = process::finish(&mut child, started, deadline, Stop::Term);
+    // On a timeout or signal, stop_group; after the program exits, what it left running in its
+    // group, such as an sccache server, goes on.
+    let finished = process::finish(&mut child, started, deadline, Stop::Leave);
     let forgotten = process::forget(&key, pid);
     let (status, seconds) = settle(&path, signals, finished)?;
     forgotten?;
@@ -188,6 +191,12 @@ fn found(program: &OsStr, cwd: &Path) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| cwd.join(dir).join(program))
         .find(|path| tools::is_executable(path))
+}
+
+/// Whether the file starts with `#!`.
+fn shebang(file: &Path) -> bool {
+    let mut start = [0; 2];
+    fs::File::open(file).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == *b"#!"
 }
 
 fn lossy(word: &OsStr) -> String {
