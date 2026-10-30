@@ -902,14 +902,130 @@ async fn ready(
 }
 
 /// `shown(node)`: whether an element is visible, as Playwright's `visible` state: a box that is
-/// not empty and no `visibility: hidden`.
+/// not empty and no `visibility: hidden`. An element with `display: contents` has no box, and
+/// is visible when a child element is or a child text has a box.
 pub const SHOWN: &str = "  const shown = (node) => {
+    const style = getComputedStyle(node);
+    if (style.display === 'contents') {
+      return [...node.childNodes].some((child) => {
+        if (child.nodeType === Node.ELEMENT_NODE) return shown(child);
+        if (child.nodeType !== Node.TEXT_NODE) return false;
+        const range = node.ownerDocument.createRange();
+        range.selectNode(child);
+        const box = range.getBoundingClientRect();
+        return box.width > 0 && box.height > 0;
+      });
+    }
     const box = node.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+    return box.width > 0 && box.height > 0 && style.visibility !== 'hidden';
   };";
 
-/// Waits until an element that matches `selector` is visible, as `SHOWN` says. With `watch` it
-/// stops once a navigation starts, so that it does not wait on a page kit has not followed yet.
+/// `up(node)`, an element's parent in the composed tree: its parent element, or the host of the
+/// shadow root it tops. `deep(css)`: the elements that match a selector list, the document's
+/// matches first, as `querySelectorAll` gives them, then those in open shadow roots, as
+/// Playwright's CSS engine finds them: a descendant combinator and `>` go up the composed tree
+/// (`x-form button`), while `+` and `~` stay inside one tree. A selector kit cannot split
+/// gives the document's matches only and sets `unsearched`, a note for the failure message.
+pub const DEEP: &str = r#"  const up = (node) => node.parentElement ?? node.parentNode?.host ?? null;
+  let unsearched = null;
+  const deep = (css) => {
+    const found = [...document.querySelectorAll(css)];
+    // Each complex selector as its compounds, each with the combinator before it.
+    const lists = [];
+    let steps = [];
+    let part = '';
+    let how = null;
+    let depth = 0;
+    let quote = null;
+    const push = () => {
+      if (part) steps.push({ css: part, how });
+      if (part) how = null;
+      part = '';
+    };
+    for (let at = 0; at < css.length; at++) {
+      const char = css[at];
+      if (char === '\\') {
+        // A hex escape takes up to six digits and one space after them.
+        const hex = /^[0-9a-fA-F]{1,6}\s?/.exec(css.slice(at + 1));
+        const length = hex ? hex[0].length : 1;
+        part += css.slice(at, at + 1 + length);
+        at += length;
+        continue;
+      }
+      if (quote) {
+        if (char === quote) quote = null;
+      } else if (char === '"' || char === "'") {
+        quote = char;
+      } else if (char === '[' || char === '(') {
+        depth++;
+      } else if (char === ']' || char === ')') {
+        depth--;
+      } else if (!depth && char === ',') {
+        push();
+        lists.push(steps);
+        [steps, how] = [[], null];
+        continue;
+      } else if (!depth && /\s/.test(char)) {
+        push();
+        if (steps.length && !how) how = ' ';
+        continue;
+      } else if (!depth && '>+~'.includes(char)) {
+        push();
+        how = char;
+        continue;
+      }
+      part += char;
+    }
+    push();
+    lists.push(steps);
+    try {
+      for (const steps of lists) {
+        if (!steps.length) throw new Error('an empty selector in the list');
+        for (const step of steps) document.documentElement.matches(step.css);
+      }
+    } catch (error) {
+      unsearched = `kit could not split ${css} to search open shadow roots: ${error.message}`;
+      return found;
+    }
+    // Whether a node matches the compounds up to `index`, each answer kept for the call.
+    const memo = lists.map((steps) => steps.map(() => new Map()));
+    const fits = (node, index, list) => {
+      const seen = memo[list][index];
+      if (!seen.has(node)) seen.set(node, test(node, index, list));
+      return seen.get(node);
+    };
+    const test = (node, index, list) => {
+      const steps = lists[list];
+      if (!node.matches(steps[index].css)) return false;
+      if (index === 0) return true;
+      const how = steps[index].how;
+      if (how === '>' || how === '+') {
+        const next = how === '>' ? up(node) : node.previousElementSibling;
+        return !!next && fits(next, index - 1, list);
+      }
+      const next = how === '~' ? (at) => at.previousElementSibling : up;
+      for (let at = next(node); at; at = next(at)) {
+        if (fits(at, index - 1, list)) return true;
+      }
+      return false;
+    };
+    const last = lists.map((steps) => steps[steps.length - 1].css).join(', ');
+    const walk = (root) => {
+      for (const node of root.querySelectorAll('*')) {
+        if (!node.shadowRoot) continue;
+        for (const match of node.shadowRoot.querySelectorAll(last)) {
+          if (lists.some((steps, list) => fits(match, steps.length - 1, list))) found.push(match);
+        }
+        walk(node.shadowRoot);
+      }
+    };
+    walk(document);
+    return found;
+  };"#;
+
+/// Waits until an element that matches `selector`, in the document or an open shadow root, is
+/// visible, as `SHOWN` says. With `watch` it stops once a navigation starts, so that it does not
+/// wait on a page kit has not followed yet.
 pub async fn wait_visible(
     page: &Page,
     watch: Option<&Watch>,
@@ -920,19 +1036,22 @@ pub async fn wait_visible(
     let script = format!(
         "(() => {{
 {SHOWN}
-  const element = document.querySelector({quoted});
-  return !!element && shown(element);
+{DEEP}
+  return [deep({quoted}).some(shown), unsearched];
 }})()"
     );
     loop {
         if watch.is_some_and(|watch| watch.pending().is_some()) {
             return Err(Stop::Reloaded(None));
         }
-        if evaluate::<bool>(page, script.clone()).await? {
+        let (visible, unsearched) =
+            evaluate::<(bool, Option<String>)>(page, script.clone()).await?;
+        if visible {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(Stop::Failed(anyhow!("{selector} did not become visible")));
+            let note = unsearched.map(|note| format!(" ({note})")).unwrap_or_default();
+            return Err(Stop::Failed(anyhow!("{selector} did not become visible{note}")));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

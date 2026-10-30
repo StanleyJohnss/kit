@@ -181,14 +181,11 @@ pub fn run<T>(
         // An interrupted connection is dropped with this statement. A Chromium it started runs
         // on under its keeper.
         let connect = Browser::connect(executable, timeout, switches);
-        let browser = match select(pin!(connect), pin!(signals.next())).await {
-            Either::Left((browser, _)) => browser?,
-            Either::Right((code, _)) => interrupted(code),
+        let browser = match signals.race(connect).await {
+            Ok(browser) => browser?,
+            Err(code) => interrupted(code),
         };
-        let outcome = match select(pin!(work(&browser)), pin!(signals.next())).await {
-            Either::Left((value, _)) => Ok(value),
-            Either::Right((code, _)) => Err(code),
-        };
+        let outcome = signals.race(work(&browser)).await;
         browser.release().await;
         match outcome {
             Ok(value) => Ok(value),
@@ -200,7 +197,7 @@ pub fn run<T>(
 /// Leaves kit after a signal, once its browser contexts are disposed, and stops the dev servers
 /// `--serve` started and removes the temporary worktree of `--compare`, since exiting skips
 /// their drops.
-fn interrupted(code: i32) -> ! {
+pub(crate) fn interrupted(code: i32) -> ! {
     dev::stop_served();
     task::remove_temporary();
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
@@ -299,7 +296,7 @@ fn command(executable: &Path, switches: &[&str]) -> Result<Vec<String>> {
         VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
     // Chromium ignores the proxy variables; it bypasses loopback by itself.
     if let Some((proxy, variable)) = tools::proxy() {
-        values.push(("proxy-server", chromium_proxy(&proxy, variable)?));
+        values.push(("proxy-server", proxy_server(&proxy, variable, Engine::Chromium)?));
         if let Some(bypass) = tools::no_proxy() {
             values.push(("proxy-bypass-list", bypass_list(&bypass)));
         }
@@ -746,11 +743,12 @@ fn terminate(chromium: &mut Child) {
     }
 }
 
-/// The signals that stop kit, caught so that it disposes its browser contexts first.
-struct Signals(Vec<(Signal, i32)>);
+/// The signals that stop kit, caught so that it disposes its browser contexts, or closes its
+/// WebKit, first.
+pub(crate) struct Signals(Vec<(Signal, i32)>);
 
 impl Signals {
-    fn catch() -> Signals {
+    pub(crate) fn catch() -> Signals {
         let kinds = [
             (SignalKind::interrupt(), 130),
             (SignalKind::terminate(), 143),
@@ -762,7 +760,7 @@ impl Signals {
     }
 
     /// The exit code for the first signal that arrives.
-    async fn next(&mut self) -> i32 {
+    pub(crate) async fn next(&mut self) -> i32 {
         if self.0.is_empty() {
             return std::future::pending().await;
         }
@@ -773,6 +771,14 @@ impl Signals {
             })
         });
         select_all(waits).await.0
+    }
+
+    /// `work`'s output, or the exit code of a signal that came first; `work` is then dropped.
+    pub(crate) async fn race<T>(&mut self, work: impl Future<Output = T>) -> Result<T, i32> {
+        match select(pin!(work), pin!(self.next())).await {
+            Either::Left((value, _)) => Ok(value),
+            Either::Right((code, _)) => Err(code),
+        }
     }
 }
 
@@ -850,18 +856,24 @@ async fn briefly(cleanup: impl Future) {
     let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
 }
 
-/// The proxy as `--proxy-server` takes it, without the user name and password. Chromium does
-/// not know `socks5h` and `socks4a`: `socks5h` becomes `socks5`, through which Chromium
-/// resolves names on the proxy anyway, and `socks4a` becomes `socks4`.
-fn chromium_proxy(value: &str, variable: &str) -> Result<String> {
+/// The proxy as Chromium's `--proxy-server` and WebKit's `--proxy` take it, without the user
+/// name and password, which `engine` cannot log in with. Neither knows `socks5h`, which becomes
+/// `socks5`, through which Chromium resolves names on the proxy anyway. Only WebKit on Linux
+/// (GIO) knows `socks4a`; elsewhere `socks4a` becomes `socks4`.
+pub(crate) fn proxy_server(value: &str, variable: &str, engine: Engine) -> Result<String> {
     let proxy = tools::proxy_url(value)
         .ok_or_else(|| usage(format!("{variable} is not a proxy URL kit can parse")))?;
     if proxy.login {
-        eprintln!("kit: Chromium cannot log in to the proxy, so its password is left out");
+        let name = match engine {
+            Engine::Chromium => "Chromium",
+            Engine::Webkit => "WebKit",
+        };
+        eprintln!("kit: {name} cannot log in to the proxy, so its password is left out");
     }
+    let gio = engine == Engine::Webkit && !tools::MAC;
     let scheme = match proxy.scheme.as_str() {
         "socks5h" => "socks5",
-        "socks4a" => "socks4",
+        "socks4a" if !gio => "socks4",
         other => other,
     };
     Ok(format!("{scheme}://{}", proxy.host))

@@ -18,6 +18,7 @@ mod process;
 mod project;
 mod render;
 mod replace;
+mod run;
 mod serve;
 mod sessions;
 mod shell;
@@ -31,6 +32,7 @@ mod test;
 mod tools;
 mod transcripts;
 mod wait;
+mod webkit;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -94,6 +96,9 @@ enum Command {
     /// Gitea issues: show, comment, edit, close, open and file.
     #[command(subcommand)]
     Issue(issue::Command),
+    /// Run a program, a build or a test suite, save its whole output and print the first and
+    /// last lines.
+    Run(run::Args),
     /// Run the test stages from kit.toml that a change touches, or all of them.
     Test(test::Args),
     /// Publish HEAD to the host in kit.toml as a new release, or roll back or list releases.
@@ -101,6 +106,9 @@ enum Command {
     /// Run the shared Chromium until it stands idle; the browser commands start it.
     #[command(name = "browser-keeper", hide = true)]
     BrowserKeeper(browser::KeeperArgs),
+    /// Open a page in WebKit and print its title, to try the WebKit transport.
+    #[command(name = "webkit-check", hide = true)]
+    WebkitCheck(webkit::check::Args),
     /// Replace text, a regular expression or a Markdown section in files, all or nothing.
     Replace(replace::Args),
     /// Search and count the transcripts of Claude Code and Codex.
@@ -131,9 +139,11 @@ fn main() -> ExitCode {
         Command::Ssh(command) => ssh::run(&ctx, command),
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
+        Command::Run(args) => run::run(&ctx, args, cli.project.as_deref()),
         Command::Test(args) => test::run(&ctx, args),
         Command::Deploy(args) => deploy::run(&ctx, args),
         Command::BrowserKeeper(args) => browser::keep(args),
+        Command::WebkitCheck(args) => webkit::check::run(&ctx, args),
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
     });

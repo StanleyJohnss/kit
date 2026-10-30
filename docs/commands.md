@@ -8,7 +8,7 @@ come from the transcript study described there.
 
 - `--project DIR` finds the project from DIR instead of the current directory (`kit sessions`
   also takes a project's name, and reads only that project's transcripts); `--json` prints the
-  results as JSON. Both go before or after the command.
+  results as JSON. Both go before or after the command, and for `kit run` before its program.
 - The project root is `git rev-parse --show-toplevel`, so a linked worktree is a project of its
   own; outside git it is the nearest directory with a `kit.toml`. The project name is `name`
   from `kit.toml`, else the directory of the main worktree.
@@ -288,8 +288,9 @@ Flags, with what agents used in ~480 scratch scripts:
   animations stop before kit scrolls to the match and measures it. The text caret is always
   hidden, also on pages whose CSP refuses inline styles: kit adds a constructed stylesheet,
   which a CSP does not govern.
-- `--wait-for CSS` waits until an element is visible: a box that is not empty and no
-  `visibility: hidden`.
+- `--wait-for CSS` waits until a match, in the document or an open shadow root as the selectors
+  of steps find it, is visible: a box that is not empty and no `visibility: hidden`, or for an
+  element with `display: contents`, a visible child element or text.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
   and 1500 ms most often).
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
@@ -439,6 +440,12 @@ wait = ".message.sent"
 shot = "sent"
 ```
 
+The selectors of actions, `wait` and checks match in the document and in every open shadow
+root, as Playwright's do, the document's matches first: a space, the descendant combinator,
+and `>` cross from an element at the top of a shadow root to its host, so `x-form button`
+finds a button in the shadow root of `x-form`, while `+` and `~` stay inside one tree.
+`click-text` finds text in open shadow roots too.
+
 The actions:
 
 - `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
@@ -453,11 +460,17 @@ The actions:
   function, and its exception fails the step. A value other than `undefined` prints on a line
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.
-- `click = "CSS"` clicks the middle of the first match once it is visible, scrolled into view
-  and neither covered by another element nor off the screen, as Playwright's click waits; a
-  link that wraps onto two lines gets the middle of its first line.
+- `click = "CSS"` clicks the middle of the first match once it is visible, enabled, scrolled
+  into view and neither covered by another element nor off the screen, as Playwright's click
+  waits; a link that wraps onto two lines gets the middle of its first line. Enabled means
+  that neither the element nor the button, checkbox or radio it sits in (across shadow roots)
+  is `:disabled`, and when one of them is a native control or has a role that Playwright lets
+  `aria-disabled` disable (button, link, checkbox, menuitem, option, tab, textbox, row, group
+  and the rest of its list), that neither the element nor an ancestor has
+  `aria-disabled="true"` (a nearer `aria-disabled="false"` ends the search).
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
-  ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way.
+  ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way, and
+  does not wait for an enabled element.
 - `fill = "CSS"` with `text = "..."` focuses the field, selects what it holds and types the
   text over it, so the page gets its input events; an empty text clears the field.
 - `press = "Enter"` presses a key (Enter, Tab, Escape, ArrowDown, a letter…) or a combo of
@@ -469,8 +482,10 @@ The actions:
   the text, with input and change events, once the select is enabled and holds the option
   enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an
   element with its role and `aria-checked`, or the label of such an input) only when its state
-  differs and once it is enabled, and fail when the click did not change it; a click that
-  navigates, as on a checkbox whose change submits its form, is done.
+  differs and once it is enabled as `click` means it, and fail when the click did not change
+  it within the step's `timeout = MS` from the click, 5 seconds by default, so a page that
+  sets `aria-checked` after a request passes; a click that navigates, as on a checkbox whose
+  change submits its form, is done.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
@@ -556,8 +571,10 @@ expect-visible = "#invite-form"
 
 A check waits up to 5 seconds (or its `timeout = MS`) until it holds, then prints one line,
 `OK` or `FAIL`, with the view, the step and what kit saw. A failing check does not stop its
-stage. Selectors of checks reach into open shadow roots, as Playwright's do, and visible means
-what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibility: hidden`.
+stage. Selectors of checks reach into open shadow roots as those of actions do, and visible
+means what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibility:
+hidden`, or for an element with `display: contents`, which has no box, a visible child element
+or text, as Playwright decides.
 
 - `expect-visible = "CSS"`: a match is visible. FAIL says `no match` or `2 matches, all
   hidden`.
@@ -850,7 +867,7 @@ box and the picture.
 
 ## kit gallery — options to choose from
 
-`kit gallery FILE|DIR... [--title TEXT] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
+`kit gallery FILE|DIR... [--title TEXT] [--meta FILE] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
 HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
 prints `PATH N options SIZE`. Show it to the owner with `show PATH`. ~40 times in nine projects
 the owner asked for "10 variations… make a site with these variations, I'll look and pick". The
@@ -861,6 +878,32 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   gallery pages. An option is named by its file stem. Where stems repeat, each option is named
   by its path from the folder that holds them all (`kit gallery logos/*/mark.svg` gives
   `L01-thrown-bolt/mark`), with extensions when only those tell them apart.
+- `meta.json` in the folder of the first option, or `--meta FILE`, describes the options. It
+  holds an optional `title` and optional `options` keyed by files relative to it, each with any
+  of `name` (for the card, and in the copied choice with the file:
+  `Вариант B · Round seal (seal.svg)`), `notes` (text under the name, line breaks kept), `rank`
+  (ranked options come first, ascending, then the rest in their order, before the letters are
+  given), `swatches` (`#hex` colours shown as chips with their hex) and `wordmark` (`text`
+  beside the mark, in the font file `font` relative to meta.json, a woff2, woff, ttf or otf
+  that the page embeds). A key names a file by its exact path, case included on Linux; a
+  symlink names its target, and an option given twice gets its meta on both cards. A file left
+  off the page is passed over, so a few of a folder's options can be shown with its meta.json.
+  A found meta.json that is JSON with neither `title` nor `options` is another tool's and is
+  passed over with a warning. A meta.json that cannot be read or is not JSON, an unknown key, a
+  key that names no file, a bad colour, or a font that cannot be read or whose bytes are not of
+  its kind exits 2 naming the key. `--title` wins over meta.json's title; the title used must
+  not be empty.
+
+  ```json
+  {
+    "title": "AppDock marks",
+    "options": {
+      "seal.svg": {"name": "Round seal", "notes": "Works at 16 px.", "rank": 1,
+                   "swatches": ["#1f5fd1", "#14161a"],
+                   "wordmark": {"text": "AppDock", "font": "fonts/Inter-Bold.woff2"}}
+    }
+  }
+  ```
 - An image up to 128 px is an icon: large, and at 16, 24, 32 and 48 px, on light and on dark.
   An SVG draws `currentColor`, and the fill of a mark that sets none, in each background's ink.
   A larger SVG shows on light and on dark, a larger raster image as it is, and an HTML fragment
@@ -873,9 +916,9 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   and images in itself.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
-  choice when it reloads, for the same set of options, and follows the system's light or dark
+  choice when it reloads, for the same set of options and meta.json, and follows the system's light or dark
   theme, with a button to switch.
-- `--title` names the page, the folder of the first option by default. The page goes to
+- `--title` names the page, by default meta.json's title or the folder of the first option. The page goes to
   `gallery/TITLE.html` in kit's output directory, or to `--out`: an `.html` file, or a
   directory for `TITLE.html` (any other name, or one that ends in `/`). A page that would
   replace an option, also through a link, exits 2.
@@ -2016,6 +2059,64 @@ image CDN or a redirect's target off the site, get no warning:
 
 When `/robots.txt` does not load at all, the live check stops there. Pages are fetched 8 at a
 time and print in sitemap order: the 344 pages of astro.build take about 15 seconds.
+
+## kit run — builds and tests with their whole output
+
+**`run [--out F] [--timeout 540] [--lines 80] -- PROGRAM [ARGS...]`** runs a program, such as
+a build, a linter or a test suite, saves its whole output and prints its first and last lines.
+It replaces `cargo build 2>&1 | tail -40`, whose cut drops the errors in the middle and sends
+the agent to run the build again.
+
+- PROGRAM runs directly, without a shell, with kit's environment unchanged and stdin from
+  `/dev/null`. A name without `/` is looked up on PATH, a path is taken from the directory the
+  program runs in, and kit starts the file it found, with PROGRAM as given for its name. The
+  directory is the current one, or DIR with `--project DIR`, for sessions that refuse `cd`,
+  the same DIR kit finds the project and its `kit.toml` from; a DIR that is gone by the start
+  exits 2.
+  Pipes, `&&` and redirections need `-- sh -c '...'`. Everything after `--` goes to the
+  program, its options too.
+- stdout and stderr go, in the order the program wrote them, to one file: `--out F`, which
+  replaces an existing file, else `run/PROGRAM-YYYYMMDD-HHMMSS[-N].log` in kit's output
+  directory, named the way `ssh run` names its logs (`./target/debug/kit` gives `kit-…`). An
+  `--out` that is a directory or a symbolic link, or that is the program's file or a file an
+  argument names (`-- sh build.sh`), exits 2 before kit creates or empties it. kit prints all
+  the lines when there are at most `--lines`, else the first half and the last half around a
+  line naming the file, each line cut to 200 characters, then a summary line:
+
+```
+$ kit run --lines 10 -- cargo clippy --all-targets -- -D warnings
+   Compiling unicode-ident v1.0.27
+    Checking cfg-if v1.0.5
+    Checking memchr v2.8.3
+    Checking once_cell v1.21.4
+    Checking stable_deref_trait v1.2.1
+[202 lines cut, all of them in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-20261030-164412.log]
+    Checking tower-http v0.6.11
+    Checking reqwest v0.13.5
+    Checking chromiumoxide v0.9.1
+    Checking kit v0.1.0 (/Users/me/dev/toolkit)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 55.70s
+cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-20261030-164412.log
+```
+
+- The program runs in a process group of its own, with a pidfile in kit's state directory.
+  After `--timeout` seconds, or on Ctrl-C, SIGTERM or SIGHUP, kit sends the group SIGINT, as
+  a Ctrl-C would send, SIGTERM at 3 s and SIGKILL to what is left at 5 s. When the program
+  exits by itself, background processes it left keep running, such as the sccache server a
+  `cargo build` starts. The `--timeout` clock starts with the program. A timeout prints `cargo stopped after 540s`
+  in the summary and exits 1; a signal exits 128 + the signal. The default of 540 seconds
+  fits builds and test suites and stays within the 10 minutes Claude Code gives a foreground
+  command. On Linux the program itself dies with kit, but only the program: a kit killed with
+  SIGKILL leaves what it started running, also on Linux, and so does a setuid program, which
+  drops that link. The next `kit run` stops such a group. One it cannot stop, such as a sudo
+  child's, and a pidfile it cannot read, it reports once and forgets, and runs the program
+  anyway.
+- The exit code is 0 when the program exits 0, else 1 with `kit: cargo exited with 101` (or
+  `killed by signal 9`) on stderr. A program that is not found, or whose `#!` line names an
+  interpreter that is missing, exits 3; one that cannot start for another reason, such as a
+  file without execute permission, exits 1. `--json` prints `program`, `args`, `cwd`, `exit`,
+  `signal` (the one that killed the program), `timed_out`, `seconds`, `output`, `lines`,
+  `bytes` and the `shown` lines.
 
 ## kit test — test selection
 
