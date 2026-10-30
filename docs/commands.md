@@ -2084,8 +2084,10 @@ seconds (30 by default):
   kit gives up they come before its error line on stderr;
 - `--pid N`: the process has exited; a zombie counts as exited;
 - `--gone REGEX`: no process of this user has a command line matching REGEX, anywhere in it
-  as `pgrep -f` matches (on Linux from `/proc/*/cmdline`, the arguments joined by spaces; on
-  the Mac from `ps -axo pid=,ppid=,uid=,command=`). kit, its parents and its `ps` never count,
+  as `pgrep -f` matches (on Linux the real uid from `/proc/*/status`, then that user's
+  `/proc/*/cmdline`, the arguments joined by spaces; on the Mac
+  `ps -axww -o pid=,ppid=,uid=,command=`, whose `ww` keeps long command lines whole). kit, the
+  parents it had when the wait started and its `ps` never count,
   so the shell that runs `kit wait --gone 'sleep 30'` does not match itself; a pipeline
   neighbour such as `| grep sleep` does. It only reads. While one matches, kit saw `pid 123
   still runs: sleep 30`; then `no process matches /sleep 30/`;
@@ -2093,13 +2095,15 @@ seconds (30 by default):
   do sleep 1; done` loop. kit runs the program, without a shell (`sh -c '…'` gives one), in
   the current directory, at most once a second, until it exits with 0. Each run starts in a
   process group of its own with a pidfile, `wait-<kit pid>-<pid>`, in kit's state directory,
-  its stdout and stderr go to a log kit removes at the end, and it may take the time left; at
-  `--timeout`, on Ctrl-C, SIGTERM or SIGHUP (kit then exits with 128 + the signal) and right
-  after the program exits, kit kills its group with SIGKILL, so nothing it started outlives
-  the run, and the next `--until` stops what a kit killed with SIGKILL left. The line names
-  the run and its last output line (`exit 0 on run 3, last line: call 3`); a run the deadline
-  cut short follows the run before it (`exit 1 on run 4, …; run 5 stopped at the deadline
-  after 0.4s`). A program that is not found exits with 3;
+  its stdout and stderr go to a log, `wait/until-<kit pid>-…` in the output directory, which
+  kit removes at the end, and it may take the time left; no run starts with less than 100 ms
+  left. At `--timeout`, on Ctrl-C, SIGTERM or SIGHUP (kit then exits with 128 + the signal)
+  and right after the program exits, kit kills its group with SIGKILL, so nothing it started
+  outlives the run. The next `--until` stops what a kit killed with SIGKILL left and removes
+  its log. The line names the run and its last output line (`exit 0 on run 3, last line: call
+  3`); a run the deadline cut short follows the run before it (`exit 1 on run 4, …; run 5
+  stopped at the deadline after 0.4s`). A program that is not found, whose `#!` interpreter is
+  missing or that kit may not run (no execute permission) exits with 3 at once;
 - `--changed PATH`: the file or directory changed since the wait started. kit keeps a file's
   size, mtime, inode and, for a regular file up to 1 MiB, a hash of its content, or a
   directory's own entries (not their contents) with their type, size, mtime and inode. A

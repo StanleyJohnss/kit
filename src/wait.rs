@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -25,7 +25,7 @@ use regex::bytes::Regex;
 use serde::Serialize;
 
 use crate::capture::signalled;
-use crate::output::{deadline, missing, print_json, short, size, usage};
+use crate::output::{Fail, deadline, missing, print_json, short, size, usage};
 use crate::process::{End, Stop};
 use crate::project::{default_out, new_log, stamp, words};
 use crate::{Ctx, dev, process, run, tools};
@@ -66,6 +66,9 @@ const NAMES: usize = 5;
 
 /// How often `--until` starts its program, at most.
 const EVERY: Duration = Duration::from_secs(1);
+
+/// The least time left in which `--until` starts another run.
+const SHORTEST: Duration = Duration::from_millis(100);
 
 /// The pidfiles of `--until` runs: `wait-<kit pid>-<program pid>`.
 const PREFIX: &str = "wait-";
@@ -146,7 +149,8 @@ pub enum Target {
         nonempty: bool,
     },
     Pid(i32),
-    Gone(Regex),
+    /// `--gone`: the regex, and kit's pid and its ancestors, which never count.
+    Gone(Regex, Vec<i32>),
     Until(Until),
     Changed {
         path: PathBuf,
@@ -187,23 +191,26 @@ pub struct GitRef {
     seen: Mutex<RefSeen>,
 }
 
-/// `--until`: the program's file, the command as given, where it runs, the log each run writes
-/// its output to, and what the runs saw.
+/// `--until`: the program's file, the command as given and as text, where it runs, the log each
+/// run writes its output to, and what the runs saw.
 pub struct Until {
     file: PathBuf,
     command: Vec<OsString>,
+    words: Vec<String>,
     cwd: PathBuf,
     log: PathBuf,
     seen: Mutex<UntilSeen>,
 }
 
-/// The runs so far, when the next may start, what the last one ended with and its exit code.
+/// The runs so far, when the next may start, what the last one ended with, its exit code, and
+/// the error that ends the wait when the program cannot start.
 #[derive(Default)]
 struct UntilSeen {
     runs: u32,
     next: Option<Instant>,
     last: String,
     exit: Option<i32>,
+    fatal: Option<anyhow::Error>,
 }
 
 /// The commit at the start and the one the wait ended on, None for a missing ref; when origin
@@ -280,9 +287,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     drop(signals);
     if let Target::Until(until) = &target {
         let _ = fs::remove_file(&until.log);
-    }
-    if process::interrupted() != 0 {
-        bail!("interrupted");
+        if process::interrupted() != 0 {
+            bail!("interrupted");
+        }
+        if let Some(error) = lock(&until.seen).fatal.take() {
+            return Err(error);
+        }
     }
     let (ready, last) = match waited? {
         Ok(ready) => (true, ready),
@@ -355,7 +365,7 @@ impl Target {
             }
         }
         if let Some(pattern) = args.gone {
-            return Ok(Target::Gone(regex("--gone", &pattern)?));
+            return Ok(Target::Gone(regex("--gone", &pattern)?, process::lineage()));
         }
         if args.until {
             return Ok(Target::Until(Until::new(ctx, args.command)?));
@@ -431,11 +441,8 @@ impl Target {
             Target::Pid(pid) => format!("pid {pid}"),
             Target::Changed { path, .. } => path.display().to_string(),
             Target::Ref(git_ref) => git_ref.name.clone(),
-            Target::Gone(regex) => format!("/{regex}/"),
-            Target::Until(until) => {
-                let words: Vec<String> = until.command.iter().map(lossy).collect();
-                short(&words.join(" "))
-            }
+            Target::Gone(regex, _) => format!("/{regex}/"),
+            Target::Until(until) => short(&until.words.join(" ")),
         }
     }
 
@@ -457,9 +464,12 @@ impl Target {
         let mut before = None;
         let mut skipped = false;
         loop {
-            // Only `--until` catches signals; the program's group is stopped already.
-            if process::interrupted() != 0 {
-                return Err("interrupted".into());
+            // `--until` catches signals and ends on one, its program's group stopped already, or
+            // on a program that cannot start; other targets, also deploy's, never stop here.
+            if let Target::Until(until) = self
+                && until.stopped()
+            {
+                return Err(lock(&until.seen).last.clone());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             let (result, more) = self.probe(left);
@@ -585,13 +595,11 @@ impl Target {
                 Ok(text)
             }
             Target::Ref(git_ref) => git_ref.check(limit),
-            Target::Gone(regex) => {
-                let all = process::listing().map_err(|error| format!("{error:#}"))?;
-                let skip = process::lineage(&all);
-                let user = process::user();
+            Target::Gone(regex, skip) => {
+                let all =
+                    process::listing(process::user()).map_err(|error| format!("{error:#}"))?;
                 let mut found = all.iter().filter(|listed| {
-                    listed.uid == user
-                        && !skip.contains(&listed.pid)
+                    !skip.contains(&listed.pid)
                         && !listed.command.is_empty()
                         && regex.is_match(&listed.command)
                 });
@@ -668,91 +676,122 @@ fn regex(flag: &str, pattern: &str) -> Result<Regex> {
     })
 }
 
-fn lossy(word: &OsString) -> String {
-    word.to_string_lossy().into_owned()
-}
-
 impl Until {
-    /// Finds the program, which must exist (exit 3), stops the runs a killed kit left, and
-    /// makes the log the runs write to.
+    /// Finds the program, which must exist (exit 3), stops the runs a killed kit left and
+    /// removes their logs, and makes the log the runs write to.
     fn new(ctx: &Ctx, command: Vec<OsString>) -> Result<Until> {
         let cwd = std::env::current_dir().context("reading the current directory")?;
         let program = command[0].as_os_str();
         let file = run::found(program, &cwd)
             .ok_or_else(|| missing(format!("{}: no such program", program.display())))?;
         process::stop_orphans(PREFIX)?;
+        let dir = default_out(ctx.project.as_ref(), "wait")?;
+        sweep_logs(&dir);
         let name = Path::new(program).file_name().unwrap_or(program).to_string_lossy();
-        let stem = format!("until-{}-{}", words(&name), stamp(false));
-        let (log, _) = new_log(&default_out(ctx.project.as_ref(), "wait")?, &stem)?;
-        Ok(Until { file, command, cwd, log, seen: Mutex::default() })
+        let stem = format!("until-{}-{}-{}", std::process::id(), words(&name), stamp(false));
+        let (log, _) = new_log(&dir, &stem)?;
+        let words = command.iter().map(|word| run::lossy(word)).collect();
+        Ok(Until { file, command, words, cwd, log, seen: Mutex::default() })
+    }
+
+    /// Whether the wait has to end now: kit caught a signal, or the program cannot start.
+    fn stopped(&self) -> bool {
+        process::interrupted() != 0 || lock(&self.seen).fatal.is_some()
     }
 
     /// Runs the program once EVERY at most, each run bounded by `limit`, the time left, and
-    /// ready when it exits with 0. Between runs it gives what the last run ended with.
+    /// ready when it exits with 0. Between runs, and with less than SHORTEST left, it gives
+    /// what the last run ended with.
     fn check(&self, limit: Duration) -> Result<String, String> {
         let mut seen = lock(&self.seen);
-        if seen.next.is_some_and(|next| Instant::now() < next) {
+        let now = Instant::now();
+        if seen.next.is_some_and(|next| now < next) || (seen.runs > 0 && limit < SHORTEST) {
             return Err(seen.last.clone());
         }
-        seen.next = Some(Instant::now() + EVERY);
+        seen.next = Some(now + EVERY);
+        let opened = File::create(&self.log).and_then(|log| Ok((log.try_clone()?, log)));
+        let (out, err) = match opened {
+            Ok(pair) => pair,
+            Err(error) => {
+                seen.last = format!("writing {}: {error}", self.log.display());
+                return Err(seen.last.clone());
+            }
+        };
         seen.runs += 1;
         let run = seen.runs;
-        let (ended, exit) = match self.start(limit) {
-            Ok((End::Exited, status, _)) => match status.code() {
-                Some(code) => (format!("exit {code} on run {run}"), Some(code)),
-                None => (format!("{} on run {run}", signalled(status)), None),
-            },
-            Ok((End::TimedOut, _, seconds)) => {
-                (format!("run {run} stopped at the deadline after {seconds:.1}s"), None)
-            }
-            Ok((End::Interrupted, ..)) => return Err("interrupted".into()),
-            Err(error) => (format!("{error:#}"), None),
-        };
-        let mut text = ended;
-        if let Some(line) = last_line(&self.log) {
-            text += &format!(", last line: {line}");
-        }
-        // A run the deadline cut short says less than the run before it.
-        if exit.is_none() && run > 1 && text.starts_with(&format!("run {run} stopped")) {
-            text = format!("{}; {text}", seen.last);
-        } else {
-            seen.exit = exit;
-        }
-        seen.last = text.clone();
-        if exit == Some(0) { Ok(text) } else { Err(text) }
-    }
-
-    /// Starts the program in a group of its own with its output in the log, records it in a
-    /// pidfile and waits up to `limit`; the group is killed at the bound, on a signal, and after
-    /// the program exits, so nothing it started outlives the run.
-    fn start(&self, limit: Duration) -> Result<(End, ExitStatus, f64)> {
-        let log =
-            File::create(&self.log).with_context(|| format!("writing {}", self.log.display()))?;
         let mut command = Command::new(&self.file);
         command
             .arg0(&self.command[0])
             .args(&self.command[1..])
             .current_dir(&self.cwd)
             .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        process::own_group(&mut command);
-        let started = Instant::now();
-        let mut child =
-            command.spawn().with_context(|| format!("starting {}", self.command[0].display()))?;
-        let pid = child.id() as i32;
-        let key = format!("{PREFIX}{}-{pid}", std::process::id());
-        let words: Vec<String> = self.command.iter().map(lossy).collect();
-        if let Err(error) = process::register(&key, pid, &words, &self.cwd, &self.log, None) {
-            // register killed the group.
-            let _ = child.wait();
-            return Err(error);
+            .stdout(out)
+            .stderr(err);
+        let program = run::Program {
+            file: &self.file,
+            words: &self.words,
+            cwd: &self.cwd,
+            log: &self.log,
+            prefix: PREFIX,
+        };
+        let mut child = match program.start(&mut command) {
+            Ok(child) => child,
+            Err(error) => {
+                seen.last = format!("{error:#}");
+                // A file that cannot run now will not run later either.
+                let io = error.downcast_ref::<io::Error>().map(io::Error::kind);
+                if error.downcast_ref::<Fail>().is_some() {
+                    seen.fatal = Some(error);
+                } else if matches!(io, Some(ErrorKind::NotFound | ErrorKind::PermissionDenied)) {
+                    seen.fatal = Some(missing(seen.last.clone()));
+                }
+                return Err(seen.last.clone());
+            }
+        };
+        let watched = program.watch(&mut child, now + limit, Stop::Sweep);
+        let finished = watched.and_then(|(finished, forgotten)| {
+            let finished = finished?;
+            forgotten?;
+            Ok(finished)
+        });
+        let last = || last_line(&self.log).map(|line| format!(", last line: {line}"));
+        let (text, exit, cut) = match finished {
+            Ok((End::Exited, status, _)) => {
+                let (ended, exit) = match status.code() {
+                    Some(code) => (format!("exit {code} on run {run}"), Some(code)),
+                    None => (format!("{} on run {run}", signalled(status)), None),
+                };
+                (ended + &last().unwrap_or_default(), exit, false)
+            }
+            Ok((End::TimedOut, _, seconds)) => {
+                let ended = format!("run {run} stopped at the deadline after {seconds:.1}s");
+                (ended + &last().unwrap_or_default(), None, true)
+            }
+            Ok((End::Interrupted, ..)) => return Err("interrupted".into()),
+            Err(error) => (format!("{error:#}"), None, false),
+        };
+        // A run the deadline cut short says less than the run before it.
+        if cut && run > 1 {
+            seen.last = format!("{}; {text}", seen.last);
+        } else {
+            seen.exit = exit;
+            seen.last = text;
         }
-        let finished = process::finish(&mut child, started, started + limit, Stop::Sweep);
-        let forgotten = process::forget(&key, pid);
-        let finished = finished?;
-        forgotten?;
-        Ok(finished)
+        if exit == Some(0) { Ok(seen.last.clone()) } else { Err(seen.last.clone()) }
+    }
+}
+
+/// Removes the logs `until-<pid>-…` in `dir` of `--until` runs whose kit no longer runs, as
+/// one killed with SIGKILL leaves them.
+fn sweep_logs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|name| name.strip_prefix("until-")?.split('-').next());
+        let Some(pid) = pid.and_then(|pid| pid.parse::<i32>().ok()) else { continue };
+        if pid != std::process::id() as i32 && !process::alive(pid) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 

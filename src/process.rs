@@ -561,49 +561,67 @@ pub fn save(name: &str, record: &Record) -> Result<()> {
     fs::rename(&temp, &path).with_context(|| format!("writing {}", path.display()))
 }
 
-/// A process of the machine: its pid, its parent's, its user and its command line with the
-/// arguments joined by spaces, empty for a kernel thread or a zombie on Linux.
+/// A process of the user: its pid and its command line with the arguments joined by spaces,
+/// empty for a zombie on Linux.
 pub struct Listed {
     pub pid: i32,
-    pub ppid: i32,
-    pub uid: u32,
     pub command: Vec<u8>,
 }
 
-/// The processes of the machine from `/proc`; one that exits meanwhile is left out.
+/// The parent and the real user of process `pid`, from `/proc/PID/status`: `/proc/PID` itself
+/// belongs to root for a process that is not dumpable, such as ssh-agent.
 #[cfg(target_os = "linux")]
-pub fn listing() -> Result<Vec<Listed>> {
-    use std::os::unix::fs::MetadataExt;
+fn status(pid: i32) -> Option<(i32, u32)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let value = |key: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(key))?;
+        line.split_whitespace().next()?.parse::<i64>().ok()
+    };
+    Some((i32::try_from(value("PPid:")?).ok()?, u32::try_from(value("Uid:")?).ok()?))
+}
+
+/// The processes of `user` from `/proc`; one that exits meanwhile is left out. Only theirs have
+/// their command line read.
+#[cfg(target_os = "linux")]
+pub fn listing(user: u32) -> Result<Vec<Listed>> {
     let mut all = Vec::new();
     for entry in fs::read_dir("/proc").context("reading /proc")?.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
             continue;
         };
-        let dir = entry.path();
-        let (Ok(meta), Ok(stat), Ok(mut command)) = (
-            fs::metadata(&dir),
-            fs::read_to_string(dir.join("stat")),
-            fs::read(dir.join("cmdline")),
-        ) else {
+        if status(pid).is_none_or(|(_, uid)| uid != user) {
             continue;
-        };
-        // The fields after the command name in parentheses start with the state, then the ppid.
-        let ppid = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1));
-        let Some(ppid) = ppid.and_then(|ppid| ppid.parse().ok()) else { continue };
+        }
+        let Ok(mut command) = fs::read(entry.path().join("cmdline")) else { continue };
         while command.last() == Some(&0) {
             command.pop();
         }
         command.iter_mut().filter(|byte| **byte == 0).for_each(|byte| *byte = b' ');
-        all.push(Listed { pid, ppid, uid: meta.uid(), command });
+        all.push(Listed { pid, command });
     }
     Ok(all)
 }
 
-/// The processes of the machine from `ps`, which every Mac has; ps itself is left out.
+/// kit's own pid and its ancestors, so a check of the processes leaves out the shell that runs
+/// kit.
+#[cfg(target_os = "linux")]
+pub fn lineage() -> Vec<i32> {
+    let mut chain = vec![std::process::id() as i32];
+    while chain.len() < 256 {
+        match status(chain[chain.len() - 1]) {
+            Some((parent, _)) if parent > 0 && !chain.contains(&parent) => chain.push(parent),
+            _ => break,
+        }
+    }
+    chain
+}
+
+/// Every process of the machine from `ps`, which every Mac has, as pid, parent, user and
+/// command line; ps itself is left out. `ww` keeps the command line whole without a terminal.
 #[cfg(target_os = "macos")]
-pub fn listing() -> Result<Vec<Listed>> {
+fn ps() -> Result<Vec<(i32, i32, u32, Vec<u8>)>> {
     let child = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,uid=,command="])
+        .args(["-axww", "-o", "pid=,ppid=,uid=,command="])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -627,20 +645,28 @@ pub fn listing() -> Result<Vec<Listed>> {
         let (pid, rest) = field(line)?;
         let (ppid, rest) = field(rest)?;
         let (uid, rest) = field(rest)?;
-        let command = rest.trim_ascii().to_vec();
-        Some(Listed { pid: number(pid)?, ppid: number(ppid)?, uid: number(uid)?, command })
+        Some((number(pid)?, number(ppid)?, number(uid)?, rest.trim_ascii().to_vec()))
     };
     let lines = output.stdout.split(|&byte| byte == b'\n');
-    Ok(lines.filter_map(parse).filter(|listed| listed.pid != ps).collect())
+    Ok(lines.filter_map(parse).filter(|(pid, ..)| *pid != ps).collect())
 }
 
-/// kit's own pid and its ancestors in `all`, so a check of the processes leaves out the shell
-/// that runs kit.
-pub fn lineage(all: &[Listed]) -> Vec<i32> {
+/// The processes of `user` from `ps`.
+#[cfg(target_os = "macos")]
+pub fn listing(user: u32) -> Result<Vec<Listed>> {
+    let all = ps()?.into_iter().filter(|(_, _, uid, _)| *uid == user);
+    Ok(all.map(|(pid, _, _, command)| Listed { pid, command }).collect())
+}
+
+/// kit's own pid and its ancestors, so a check of the processes leaves out the shell that runs
+/// kit; only kit itself when ps fails.
+#[cfg(target_os = "macos")]
+pub fn lineage() -> Vec<i32> {
+    let all = ps().unwrap_or_default();
     let mut chain = vec![std::process::id() as i32];
     while chain.len() < 256 {
         let last = chain[chain.len() - 1];
-        let parent = all.iter().find(|listed| listed.pid == last).map(|listed| listed.ppid);
+        let parent = all.iter().find(|(pid, ..)| *pid == last).map(|(_, ppid, ..)| *ppid);
         match parent {
             Some(parent) if parent > 0 && !chain.contains(&parent) => chain.push(parent),
             _ => break,
