@@ -19,6 +19,8 @@ struct Tool {
     source: Option<String>,
     /// What to do when the program is missing.
     missing: Option<String>,
+    /// A missing optional program does not make the command exit 3.
+    optional: bool,
 }
 
 #[derive(Serialize)]
@@ -47,12 +49,14 @@ struct ProjectInfo {
 
 pub fn run(ctx: &Ctx) -> Result<()> {
     let chromium = tools::chromium().map(|found| (found.path, Some(found.source)));
+    let webkit = tools::webkit().map(|found| (found.path, Some(found.source)));
     let probes = [
-        ("chromium", chromium, "--version"),
-        ("ffmpeg", program("ffmpeg"), "-version"),
-        ("ffprobe", program("ffprobe"), "-version"),
-        ("tea", program("tea"), "--version"),
-        ("git", program("git"), "--version"),
+        ("chromium", chromium, Version::Arg("--version")),
+        ("webkit", webkit, Version::WebkitBuild),
+        ("ffmpeg", program("ffmpeg"), Version::Arg("-version")),
+        ("ffprobe", program("ffprobe"), Version::Arg("-version")),
+        ("tea", program("tea"), Version::Arg("--version")),
+        ("git", program("git"), Version::Arg("--version")),
     ];
     // Each version probe may take up to its 5-second limit, so they run side by side.
     let tools = thread::scope(|scope| {
@@ -91,8 +95,12 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     if let Some(error) = report.project.as_ref().and_then(|project| project.config_error.as_ref()) {
         return Err(usage(format!("kit.toml: {error}")));
     }
-    let absent: Vec<_> =
-        report.tools.iter().filter(|tool| tool.path.is_none()).map(|tool| tool.name).collect();
+    let absent: Vec<_> = report
+        .tools
+        .iter()
+        .filter(|tool| tool.path.is_none() && !tool.optional)
+        .map(|tool| tool.name)
+        .collect();
     if absent.is_empty() { Ok(()) } else { Err(missing(format!("missing: {}", absent.join(", ")))) }
 }
 
@@ -122,20 +130,37 @@ pub fn install_hint(name: &str) -> String {
     }
 }
 
+/// Where a program's version comes from.
+#[derive(Clone, Copy)]
+enum Version {
+    /// The first line the program prints for this argument.
+    Arg(&'static str),
+    /// The build number in WebKit's directory name: running `pw_run.sh` starts a browser.
+    WebkitBuild,
+}
+
 fn tool(
     name: &'static str,
     found: Result<(PathBuf, Option<String>), String>,
-    version_arg: &str,
+    version: Version,
 ) -> Tool {
+    // No command needs WebKit unless asked for it, so its absence is no reason to exit 3.
+    let optional = matches!(version, Version::WebkitBuild);
     match found {
         Ok((path, source)) => Tool {
             name,
-            version: tools::version(&path, version_arg),
+            version: match version {
+                Version::Arg(arg) => tools::version(&path, arg),
+                Version::WebkitBuild => tools::webkit_build(&path),
+            },
             path: Some(path),
             source,
             missing: None,
+            optional,
         },
-        Err(hint) => Tool { name, path: None, version: None, source: None, missing: Some(hint) },
+        Err(hint) => {
+            Tool { name, path: None, version: None, source: None, missing: Some(hint), optional }
+        }
     }
 }
 
@@ -148,7 +173,11 @@ fn print_text(report: &Report) {
                     tool.source.as_ref().map(|source| format!(" ({source})")).unwrap_or_default();
                 println!("{:<9} {version} {}{source}", tool.name, path.display());
             }
-            (None, hint) => println!("{:<9} missing: {}", tool.name, hint.as_deref().unwrap_or("")),
+            (None, hint) => {
+                let optional = if tool.optional { " (optional)" } else { "" };
+                let hint = hint.as_deref().unwrap_or("");
+                println!("{:<9} missing{optional}: {hint}", tool.name);
+            }
         }
     }
     match &report.project {
