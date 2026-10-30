@@ -10,10 +10,10 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command as Process, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::process::{Child, ChildStdin, ChildStdout, Command as Process, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,8 +32,6 @@ const SCRIPT: &str = include_str!("deploy.sh");
 const KEEP: usize = 5;
 /// How long kit waits for the host past `--timeout`, when the host stops `after`.
 const AFTER_GRACE: Duration = Duration::from_secs(5);
-/// The bound of a call to the host other than the upload and the state's polls.
-const CALL: Duration = Duration::from_secs(60);
 /// How long a poll of the transaction's state waits on the host for news.
 const POLL_WAIT: u64 = 10;
 /// How long the host waits for kit's verdict past `--timeout`, which bounds the health check.
@@ -75,8 +73,9 @@ pub struct DeployConfig {
 pub struct Args {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Seconds, up to a day, that `after` may run and the health check waits for a 2xx answer;
-    /// the host waits 60 more for kit's verdict.
+    /// Seconds, up to a day, that `after` may run, the health check waits for a 2xx answer,
+    /// each call to the host may take and the upload may go without progress; the host waits
+    /// 60 more for kit's verdict.
     #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86400))]
     timeout: u64,
 }
@@ -116,6 +115,9 @@ struct Remote<'a> {
     signal: &'a dyn Fn() -> (i32, u32),
     /// How long the host waits for kit's verdict past `--timeout`.
     margin: Duration,
+    /// The bound of each call to the host, `--timeout`: of the upload, while no byte goes out
+    /// and once the last went out; of a poll of the state, past its wait on the host.
+    limit: Duration,
 }
 
 /// The signal that interrupted a deploy or rollback; JSON and messages show its name.
@@ -266,6 +268,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let target = Target::new(&project.config.deploy)?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
     let timeout = Duration::from_secs(args.timeout);
+    let limit = timeout;
     // A log of its own for each run; each call to the host appends to it.
     let log_path = |action: &str| -> Result<PathBuf> {
         let dir = default_out(Some(project), "deploy")?;
@@ -292,6 +295,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 log: Some(&log),
                 signal: &caught,
                 margin: MARGIN,
+                limit,
             };
             let deployed = deploy(&remote, &project.root, uncommitted, timeout, &say);
             let outcome = deployed.map_err(|error| stopped_by(error, &log))?;
@@ -318,6 +322,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 log: Some(&log),
                 signal: &caught,
                 margin: MARGIN,
+                limit,
             };
             let rolled = rollback(&remote, release.as_deref(), timeout, &say);
             let outcome = rolled.map_err(|error| stopped_by(error, &log))?;
@@ -363,8 +368,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
         }
         Some(Command::Unlock) => {
-            let remote =
-                Remote { ssh: &ssh, target: &target, log: None, signal: &caught, margin: MARGIN };
+            let remote = Remote {
+                ssh: &ssh,
+                target: &target,
+                log: None,
+                signal: &caught,
+                margin: MARGIN,
+                limit,
+            };
             remote.unlock(None)?;
             if ctx.json {
                 return print_json(&serde_json::json!({ "unlocked": true }));
@@ -373,8 +384,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             Ok(())
         }
         Some(Command::List) => {
-            let remote =
-                Remote { ssh: &ssh, target: &target, log: None, signal: &caught, margin: MARGIN };
+            let remote = Remote {
+                ssh: &ssh,
+                target: &target,
+                log: None,
+                signal: &caught,
+                margin: MARGIN,
+                limit,
+            };
             let (live, _, releases) = remote.list()?;
             if ctx.json {
                 return print_json(&serde_json::json!({ "live": live, "releases": releases }));
@@ -667,7 +684,7 @@ fn build_and_ship(
         build.arg("-c").arg(&target.build).current_dir(root);
         build.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
         let mut build = process::own_group(&mut build).spawn().context("starting sh")?;
-        let status = match remote.finish(&mut build, 1, None)? {
+        let status = match remote.finish(&mut build, 1, &|| None)? {
             Waited::Exited(status) => status,
             Waited::Interrupted(signal) => {
                 stopped(remote, None, signal, outcome);
@@ -773,8 +790,13 @@ fn ship(
     let input = archive.stdout.take().context("git archive without stdout")?;
     let mut args = vec![release.as_str()];
     args.extend(target.shared.iter().map(String::as_str));
-    let (code, bytes, _) = remote.call("unpack", &args, Some(input), 1, None)?;
-    if remote.interrupt().is_some() {
+    let (code, bytes, stalled) =
+        match remote.call("unpack", &args, Some(input), 1, Some(remote.limit)) {
+            Ok((code, bytes, _)) => (code, bytes, None),
+            Err(error) if error.downcast_ref::<Stalled>().is_some() => (None, 0, Some(error)),
+            Err(error) => return Err(error),
+        };
+    if remote.interrupt().is_some() || stalled.is_some() {
         let _ = archive.kill();
     }
     let archived = archive.wait()?;
@@ -782,10 +804,14 @@ fn ship(
         stopped(remote, Some(&release), signal, outcome);
         return Ok(false);
     }
+    let checked = match stalled {
+        Some(error) => Err(anyhow!("{}: {error}", target.host)),
+        None => remote.check("unpack", code),
+    };
     // The host's error first: when the host stops reading, git archive dies of SIGPIPE.
-    if let Err(error) = remote.check("unpack", code) {
-        // ssh failed or died, perhaps after the host unpacked the whole release, which was
-        // never live.
+    if let Err(error) = checked {
+        // ssh failed, died or stalled, perhaps after the host unpacked the whole release, which
+        // was never live.
         if matches!(code, None | Some(255))
             && let Err(removing) = remote.remove(&[&release])
         {
@@ -947,8 +973,8 @@ fn transaction(
     let mut written = None;
     // The verdict kit could not write, and why.
     let mut unwritten = None;
-    // `after` runs on the host under `timeout`, or with no bound where the host lacks it.
-    let ready_by = later(timeout + AFTER_GRACE + CALL);
+    // `after` runs on the host under `timeout`: a host that cannot bound it refuses the start.
+    let ready_by = later(timeout + AFTER_GRACE + remote.limit);
     let ready = |run: &Run| run.finished() || run.value("ready").is_some();
     let polled = remote.poll(id, &mut run, ready_by, 1, &ready, &show);
     // The host waits for the verdict from `ready`, which came no later than kit saw it.
@@ -983,7 +1009,7 @@ fn transaction(
         }
         Polled::TimedOut(error) => {
             let why = error.map_or(String::new(), |error| format!(": {error}"));
-            let waited = (timeout + AFTER_GRACE + CALL).as_secs();
+            let waited = (timeout + AFTER_GRACE + remote.limit).as_secs();
             reason = Some(format!("{}: the switch was not ready in {waited}s{why}", target.host));
             Some("abort")
         }
@@ -1017,7 +1043,7 @@ fn transaction(
     if !run.finished() && !remote.hurried() {
         // The host may wait for a verdict that never came, then run `after` again.
         let wait = timeout + remote.margin;
-        let done_by = later(wait + timeout + AFTER_GRACE + CALL);
+        let done_by = later(wait + timeout + AFTER_GRACE + remote.limit);
         let polled = remote.poll(id, &mut run, done_by, 2, &Run::finished, &show);
         if let Polled::TimedOut(Some(error)) = polled {
             outcome.fail(format!("asking the host failed: {error}"));
@@ -1152,6 +1178,35 @@ impl fmt::Display for Unsent {
     }
 }
 
+/// An upload that kit stopped, as no byte went out for the bound, or it ran that long past the
+/// last one.
+#[derive(Debug)]
+struct Stalled(Duration);
+
+impl fmt::Display for Stalled {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "the upload stalled for {}s", self.0.as_secs())
+    }
+}
+
+/// ssh's stdin, which records when a byte last went out.
+struct Progress {
+    stdin: ChildStdin,
+    sent: Arc<Mutex<Instant>>,
+}
+
+impl Write for Progress {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.stdin.write(bytes)?;
+        *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdin.flush()
+    }
+}
+
 /// Whether the transaction started on the host.
 enum Started {
     Yes,
@@ -1187,15 +1242,21 @@ impl Remote<'_> {
         }
     }
 
-    /// Waits for `child`, which runs in a process group of its own, until it exits, `deadline`
-    /// passes or kit has caught `kill_at` signals; kit then kills the group.
-    fn finish(&self, child: &mut Child, kill_at: u32, deadline: Option<Instant>) -> Result<Waited> {
+    /// Waits for `child`, which runs in a process group of its own, until it exits, the
+    /// deadline, which may move, passes or kit has caught `kill_at` signals; kit then kills the
+    /// group.
+    fn finish(
+        &self,
+        child: &mut Child,
+        kill_at: u32,
+        deadline: &dyn Fn() -> Option<Instant>,
+    ) -> Result<Waited> {
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(Waited::Exited(status));
             }
             let signal = self.stop_at(kill_at);
-            if signal.is_some() || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if signal.is_some() || deadline().is_some_and(|deadline| Instant::now() >= deadline) {
                 // The whole group before reaping its leader, whose pid is the group's id.
                 process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
                 child.wait()?;
@@ -1206,8 +1267,9 @@ impl Remote<'_> {
     }
 
     /// Runs ACTION of deploy.sh with `args`, `input` on its stdin, until it ends, `bound`
-    /// passes or kit has caught `kill_at` signals. Returns the exit code, None when kit killed
-    /// it, the bytes of input sent and the stdout.
+    /// passes or kit has caught `kill_at` signals. With `input`, `bound` counts from the last
+    /// byte that went out, and a call it ends fails with `Stalled`. Returns the exit code, None
+    /// when kit killed it, the bytes of input sent and the stdout.
     fn call(
         &self,
         action: &str,
@@ -1232,7 +1294,9 @@ impl Remote<'_> {
         let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
         let stdout = output.map_or(Stdio::piped(), Stdio::from);
         let mut child = self.spawn(action, args, stdin, stdout).context(Unsent)?;
-        let writer = input.zip(child.stdin.take()).map(|(mut input, mut stdin)| {
+        let sent = Arc::new(Mutex::new(Instant::now()));
+        let writer = input.zip(child.stdin.take()).map(|(mut input, stdin)| {
+            let mut stdin = Progress { stdin, sent: Arc::clone(&sent) };
             thread::spawn(move || io::copy(&mut input, &mut stdin).unwrap_or(0))
         });
         let reader = child.stdout.take().map(|mut stdout| {
@@ -1242,8 +1306,13 @@ impl Remote<'_> {
                 bytes
             })
         });
-        let code = match self.finish(&mut child, kill_at, bound.map(later))? {
+        let deadline =
+            || bound.map(|bound| *sent.lock().unwrap_or_else(|e| e.into_inner()) + bound);
+        let code = match self.finish(&mut child, kill_at, &deadline)? {
             Waited::Exited(status) => status.code(),
+            Waited::TimedOut if writer.is_some() => {
+                return Err(anyhow::Error::msg(Stalled(bound.unwrap_or_default())));
+            }
             // The threads end with the pipes; a process left on the host may hold them open.
             Waited::Interrupted(_) | Waited::TimedOut => return Ok((None, 0, String::new())),
         };
@@ -1291,7 +1360,7 @@ impl Remote<'_> {
     /// meanwhile. Returns the release the host answered is live, also when it refused the
     /// lock, or None without an answer, and whether kit took the lock.
     fn lock(&self, owner: &str) -> (Option<String>, Result<()>) {
-        match self.call("lock", &[owner], None, 2, Some(CALL)) {
+        match self.call("lock", &[owner], None, 2, Some(self.limit)) {
             Ok((code, _, stdout)) => (answer(&stdout, "live "), self.settle_lock(owner, code)),
             Err(error) => (None, Err(error)),
         }
@@ -1357,7 +1426,8 @@ impl Remote<'_> {
     /// Removes the lock when `owner` holds it, or whoever holds it without `owner`. False when
     /// the host answered that the lock is not `owner`'s: there is none, or another deploy's.
     fn unlock(&self, owner: Option<&str>) -> Result<bool> {
-        let (code, _, stdout) = self.call("unlock", &Vec::from_iter(owner), None, 2, Some(CALL))?;
+        let (code, _, stdout) =
+            self.call("unlock", &Vec::from_iter(owner), None, 2, Some(self.limit))?;
         if code == Some(2) && stdout.lines().any(|line| line == "run not-ours") {
             return Ok(false);
         }
@@ -1377,7 +1447,7 @@ impl Remote<'_> {
         let wait = (timeout + self.margin).as_secs().to_string();
         let keep = self.target.keep.to_string();
         let args = [id, mode, release, owner, &seconds, &wait, &keep, &self.target.after];
-        let error = match self.call("start", &args, None, 2, Some(CALL)) {
+        let error = match self.call("start", &args, None, 2, Some(self.limit)) {
             Ok((Some(0), _, stdout)) if stdout.lines().any(|line| line == "run started") => {
                 return Started::Yes;
             }
@@ -1392,7 +1462,7 @@ impl Remote<'_> {
         let asked = if self.hurried() {
             Err(anyhow!("not asked after a second signal"))
         } else {
-            self.call("status", &[id, "0", "0"], None, 2, Some(CALL))
+            self.call("status", &[id, "0", "0"], None, 2, Some(self.limit))
                 .and_then(|(code, _, stdout)| self.check("status", code).map(|()| stdout))
         };
         let answered = |stdout: &str, word: &str| stdout.lines().any(|line| line == word);
@@ -1440,7 +1510,7 @@ impl Remote<'_> {
             }
             let wait = left.as_secs().clamp(1, POLL_WAIT);
             let (wait, seen) = (wait.to_string(), run.lines.len().to_string());
-            let bound = Duration::from_secs(POLL_WAIT) + CALL;
+            let bound = Duration::from_secs(POLL_WAIT) + self.limit;
             let called = self.call("status", &[id, &wait, &seen], None, kill_at, Some(bound));
             let stdout = match called.and_then(|(code, _, stdout)| match code {
                 // kit killed it: the loop says why.
@@ -1490,9 +1560,9 @@ impl Remote<'_> {
             self.warn(&format!("after a second signal the switch's output stays in {path}"));
             return;
         }
-        let called = append(log)
-            .map_err(anyhow::Error::from)
-            .and_then(|(file, _)| self.exchange("output", &[id], None, Some(file), 2, Some(CALL)));
+        let called = append(log).map_err(anyhow::Error::from).and_then(|(file, _)| {
+            self.exchange("output", &[id], None, Some(file), 2, Some(self.limit))
+        });
         // Not `check`, which would quote the transaction's own output, the call's last lines.
         let error = match called {
             Ok((Some(0), ..)) => return,
@@ -1517,7 +1587,7 @@ impl Remote<'_> {
 
     /// Writes kit's verdict on the transaction `id`: `ok` or `abort`.
     fn verdict(&self, id: &str, word: &str) -> Result<()> {
-        let (code, _, _) = self.call("verdict", &[id, word], None, 2, Some(CALL))?;
+        let (code, _, _) = self.call("verdict", &[id, word], None, 2, Some(self.limit))?;
         self.check("verdict", code)
     }
 
@@ -1564,7 +1634,7 @@ impl Remote<'_> {
     }
 
     fn remove(&self, names: &[&str]) -> Result<()> {
-        let (code, _, _) = self.call("remove", names, None, 2, Some(CALL))?;
+        let (code, _, _) = self.call("remove", names, None, 2, Some(self.limit))?;
         self.check("remove", code)
     }
 
@@ -1596,7 +1666,7 @@ impl Remote<'_> {
 
     /// The live release, the one live before it was deployed, and every release, oldest first.
     fn list(&self) -> Result<(Option<String>, Option<String>, Vec<String>)> {
-        let (code, _, stdout) = self.call("list", &[], None, 1, Some(CALL))?;
+        let (code, _, stdout) = self.call("list", &[], None, 1, Some(self.limit))?;
         self.check("list", code)?;
         let (live, before) = (answer(&stdout, "live "), answer(&stdout, "before "));
         let names = stdout.lines().filter_map(|line| line.strip_prefix("release "));
@@ -1699,17 +1769,25 @@ mod tests {
         dir: PathBuf,
         ssh: PathBuf,
         log: PathBuf,
+        /// The bound of each call to the host, 30 seconds.
+        limit: Duration,
     }
 
     /// Drops the options and the host and runs the command as the login shell would. Like
     /// sshd, it starts the command in a process group of its own, which outlives a kill of
     /// ssh's group. With the file `drop-ACTION`, a start or verdict the host ran ends with the
-    /// code the file holds, or 255, as when ssh drops.
+    /// code the file holds, or 255, as when ssh drops. With `stall-unpack`, the next unpack
+    /// reads nothing for 30 seconds; with `host-path`, the command runs with the PATH it holds.
     const SSH: &str = r#"#!/bin/sh
 while [ "$1" != -- ]; do shift; done
 # A login script on the host may print lines of its own.
 echo started; echo none; echo gone
-perl -e 'setpgrp(0, 0); exec @ARGV' sh -c "$3"
+case $3 in *"' kit unpack '"*)
+    if [ -e "$dir/stall-unpack" ]; then rm "$dir/stall-unpack"; sleep 30; fi ;;
+esac
+perl=$(command -v perl)
+if [ -e "$dir/host-path" ]; then PATH=$(cat "$dir/host-path"); fi
+"$perl" -e 'setpgrp(0, 0); exec @ARGV' sh -c "$3"
 code=$?
 for action in start verdict; do
     case $3 in *"' kit $action '"*)
@@ -1746,7 +1824,7 @@ exit "$code"
             fs::write(&ssh, script).unwrap();
             fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
             let log = dir.join("log");
-            let bench = Bench { dir, ssh, log };
+            let bench = Bench { dir, ssh, log, limit: Duration::from_secs(30) };
             bench.git(&["init", "-q"]);
             bench
         }
@@ -1758,8 +1836,8 @@ exit "$code"
             target: &'a Target,
             signal: &'a dyn Fn() -> (i32, u32),
         ) -> Remote<'a> {
-            let margin = Duration::from_secs(3);
-            Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin }
+            let (margin, limit) = (Duration::from_secs(3), self.limit);
+            Remote { ssh: &self.ssh, target, log: Some(&self.log), signal, margin, limit }
         }
 
         fn git(&self, args: &[&str]) {
@@ -2193,6 +2271,48 @@ exit "$code"
         let error = bench.deploy(&Target { after, ..bench.target(None) }, "5").error.unwrap();
         assert!(error.contains("no longer this deploy's") && !error.contains("unlock"), "{error}");
         assert!(bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn stalled_upload_and_unbounded_after_leave_current() {
+        let mut bench = Bench::new("stall");
+        let target = bench.target(None);
+        let first = bench.deploy(&target, "1");
+        let unchanged = |outcome: &Outcome, bench: &Bench, why: &str| {
+            let failure = outcome.failure.as_deref().unwrap();
+            assert!(failure.contains(why), "{failure}");
+            assert!(outcome.settled && !outcome.switched && outcome.error.is_none());
+            assert_eq!(outcome.live.as_deref(), Some(first.name().as_str()));
+            assert_eq!(bench.live(), (format!("releases/{}", first.name()), "1".into()));
+            assert_eq!(bench.releases(), vec![first.name()]);
+            assert!(!bench.locked());
+        };
+        // An unpack that reads nothing ends the bound after the last byte went out.
+        bench.limit = Duration::from_secs(2);
+        fs::write(bench.dir.join("stall-unpack"), "").unwrap();
+        let start = Instant::now();
+        let stalled = bench.deploy(&target, "2");
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+        assert!(!bench.dir.join("stall-unpack").exists());
+        unchanged(&stalled, &bench, "stub: the upload stalled for 2s");
+        // A host with neither setsid nor perl cannot stop `after` past --timeout: the start
+        // refuses before the state, and kit removes the release.
+        bench.limit = Duration::from_secs(30);
+        let bare = bench.dir.join("bare");
+        fs::create_dir(&bare).unwrap();
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap()) {
+            for entry in fs::read_dir(dir).into_iter().flatten().map_while(Result::ok) {
+                if !["setsid", "perl"].map(OsString::from).contains(&entry.file_name()) {
+                    // The first of a name on PATH wins, as it does for the shell.
+                    let _ = std::os::unix::fs::symlink(entry.path(), bare.join(entry.file_name()));
+                }
+            }
+        }
+        fs::write(bench.dir.join("host-path"), bare.display().to_string()).unwrap();
+        let refused = bench.deploy(&target, "3");
+        unchanged(&refused, &bench, "after needs setsid or perl on the host");
+        assert!(bench.state().ends_with(&format!("done kept {}\n", first.name())));
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 }

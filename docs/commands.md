@@ -2527,11 +2527,13 @@ removed old release 20261027T110312Z-0c9a7e1
      with `setsid` (util-linux, BusyBox) or else perl's `setpgrp` (macOS has perl). Past
      `--timeout` seconds (up to one more, as the host counts whole seconds) the group, the
      children of `after` among them, gets SIGTERM, and SIGKILL 3 seconds later, and `after`
-     counts as failed (`after did not finish in Ns and was stopped`). On a host with neither,
-     `after` runs until it ends, so that no child of it runs beside the release switched back
-     to; kit's `abort` (step 5) takes effect only then. What `after` leaves running when it
-     ends in time, such as a server it starts, stays; give it a log of its own, since what it
-     prints goes to `runs/ID.after`, which a later deploy removes. `after` and what it
+     counts as failed (`after did not finish in Ns and was stopped`). A host with neither
+     refuses the switch before the transaction starts, since signals to the `sh -c` of `after`
+     alone would leave its children running beside the release switched back to: `current`
+     stays as it was, kit removes the release and lets the lock go, and the failure says
+     `after needs setsid or perl on the host to stop it past --timeout`. What `after` leaves
+     running when it ends in time, such as a server it starts, stays; give it a log of its
+     own, since what it prints goes to `runs/ID.after`, which a later deploy removes. `after` and what it
      starts run with SIGINT, SIGQUIT and SIGHUP ignored: the host's shell starts them in the
      background, and no shell (dash, bash, BusyBox) can undo that. So start a server through
      its service manager, such as `systemctl restart app`, rather than with `&` from `after`.
@@ -2571,8 +2573,8 @@ removed old release 20261027T110312Z-0c9a7e1
    failed, and `ok` without a `health` URL; a write that fails is tried again every second
    while the host waits for it, and one whose connection dropped after the host took it
    counts as written. Then kit waits for the final line and prints what the host did: the
-   host's final state is what kit reports, also in `--json`. kit waits `--timeout` + 65
-   seconds for `ready`; past that it writes `abort`, which the host follows once `after`
+   host's final state is what kit reports, also in `--json`. kit waits twice `--timeout` and
+   5 seconds more for `ready`; past that it writes `abort`, which the host follows once `after`
    ends. A good deploy exits 0, a release that did not stay live exits 1.
 6. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
    run in a process group of their own, so a signal reaches kit alone. A signal kit catches
@@ -2580,7 +2582,7 @@ removed old release 20261027T110312Z-0c9a7e1
    with SIGKILL, but what the build started may run on.
    - Before the transaction started, kit kills the build or the upload under way; the host's
      side of an interrupted upload removes `releases/NAME.partial`. kit removes a complete
-     release that was never live and lets the lock go, each call bounded by 60 seconds, so
+     release that was never live and lets the lock go, each call bounded by `--timeout`, so
      `current` stays as it was. A second signal stops these calls: the release and the lock
      stay, and kit says to run `deploy unlock` once nothing deploys.
    - After the transaction started, kit writes `abort` with one call and waits for the final
@@ -2653,14 +2655,19 @@ needs:
   `date +%s`, `wc -c` and `tail -c`, which GNU coreutils, BusyBox and macOS have;
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
   uses `mv -h`;
+- `setsid` (util-linux, BusyBox) or perl when `after` is set, to stop `after` past
+  `--timeout`;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with
   `KillUserProcesses=yes` kills the transaction with the session, and kit then reports that it
   ended without a result.
 
-`--timeout`, up to 86400 seconds (a day), bounds `after`, the health check and, with 60
-seconds more, the host's wait for the verdict; the build runs to the end, the upload has no
-limit besides ssh's keepalives, a poll of the state ends after 70 seconds, and every other
-call after 60. The build's output, the host's stderr, the transaction's output with `after`'s
+`--timeout`, up to 86400 seconds (a day), bounds `after`, the health check, each call to the
+host, of `deploy list` and `deploy unlock` too, a poll of the state past its 10 seconds of
+waiting on the host, and the upload while it makes no progress; with 60 seconds more it
+bounds the host's wait for the verdict. The build runs to the end. kit stops an upload when no
+byte went out for `--timeout` seconds, or the host has not finished that long after the last
+byte, removes the release, lets the lock go and fails with `HOST: the upload stalled for Ns`;
+`current` stays as it was. The build's output, the host's stderr, the transaction's output with `after`'s
 among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
 second run in the same second, and an error quotes its last line. `--json` prints, also when

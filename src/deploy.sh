@@ -39,22 +39,19 @@ switch() {
 }
 
 # Runs `after` ($2) in the live release, in a subshell of its own, and in a process group of its
-# own made with `setsid`, or else perl's setpgrp. Once it runs past $1 seconds, the group gets
-# SIGTERM, and SIGKILL 3 seconds later, and `after` exits 124. Without either, `after` runs to
-# its end, since signals to its `sh -c` alone would leave its children running beside the
-# release switched back to. What `after` leaves running when it ends in time, such as a server
-# it started, stays.
+# own made with `setsid`, or else perl's setpgrp; `start` refuses a host with neither, since
+# signals to its `sh -c` alone would leave its children running beside the release switched
+# back to. Once it runs past $1 seconds, the group gets SIGTERM, and SIGKILL 3 seconds later,
+# and `after` exits 124. What `after` leaves running when it ends in time, such as a server it
+# started, stays.
 after() (
     if [ -z "$2" ]; then exit 0; fi
     cd "$base/current" || exit 1
     # A background job is no group leader, so either makes its pid the id of a new group.
     if command -v setsid >/dev/null 2>&1; then
         setsid sh -c "$2" &
-    elif command -v perl >/dev/null 2>&1; then
-        perl -e 'setpgrp(0, 0); exec @ARGV' sh -c "$2" &
     else
-        sh -c "$2"
-        exit
+        perl -e 'setpgrp(0, 0); exec @ARGV' sh -c "$2" &
     fi
     pid=$!
     # A second more, as `date +%s` counts whole seconds.
@@ -334,6 +331,11 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
     # `run started` once its first heartbeat is there.
     if [ "$(cat "$base/deploy.lock/owner" 2>/dev/null)" != "$4" ]; then
         say "kit: $base/deploy.lock is not this deploy's" >&2
+        exit 1
+    fi
+    # Before the state, so `status` answers `run none` and kit removes the release.
+    if [ -n "$8" ] && ! command -v setsid >/dev/null 2>&1 && ! command -v perl >/dev/null 2>&1; then
+        say "kit: after needs setsid or perl on the host to stop it past --timeout" >&2
         exit 1
     fi
     mkdir -p "$runs"
