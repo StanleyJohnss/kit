@@ -26,13 +26,17 @@ use crate::{dev, img, slot, tools};
 mod ax;
 mod cls;
 
-/// The measurements: a function of `{selects, styles, contrasts, phone, crops}` and `SRONLY`
-/// that returns a `Report`.
+/// The measurements: a function of `{selects, styles, contrasts, phone, crops}`, `SRONLY` and
+/// `NAME` that returns a `Report`.
 const PROBE: &str = include_str!("probe.js");
 
 /// Whether an element is the box of screen-reader text, a function that probe.js and site.js
 /// take.
 pub const SRONLY: &str = include_str!("sronly.js");
+
+/// An element's name as the findings give it, `tag#id.class`, a function that probe.js and
+/// cls.js take.
+const NAME: &str = include_str!("name.js");
 
 /// The findings of one kind a width prints; `--json` has all of them.
 const SHOWN: usize = 10;
@@ -331,7 +335,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // They may exit 2, so before --out is made and the server starts.
     let mut setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
     if args.cls {
-        setup.scripts.push(cls::OBSERVE.to_owned());
+        setup.scripts.push(cls::observe());
     }
     page::check_cookies(&setup, [target.as_str()])?;
     let crops = match (&args.out, args.crops) {
@@ -373,7 +377,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 "phone": width < browser::PHONE,
                 "crops": shown,
             });
-            let script = format!("({PROBE})({options}, {SRONLY})");
+            let script = format!("({PROBE})({options}, {SRONLY}, {NAME})");
             // The visit's own deadline, which its work does not see. page::visit shares one
             // deadline over all its attempts by design (page::retry), so the crops of an attempt
             // after a reload get what the earlier attempts left, as the page load does.
@@ -395,13 +399,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     }
                 }
                 let mut failed = Vec::new();
+                // The shifts at load are read before the crops, whose relayouts are not the
+                // page's, and the scroll comes after them, as it moves what they show.
+                let mut early = None;
                 if let Some(dir) = &crops {
+                    if args.cls {
+                        early = Some(cls::load(page, deadline).await?);
+                    }
                     let stem = dir.join(format!("{stem}-{width}"));
                     failed = take_crops(page, &mut report, view, &stem, deadline).await?;
                 }
-                // The scroll comes last, as it moves the page the measurements and crops read.
                 if args.cls {
-                    let (cls, warnings) = cls::measure(page, deadline).await?;
+                    let (cls, warnings) = cls::measure(page, deadline, early).await?;
                     report.cls = cls;
                     failed.extend(warnings);
                 }
@@ -595,7 +604,7 @@ async fn capture(page: &Page, clip: Viewport, fits: bool) -> Result<Vec<u8>, Sto
 /// The overflow line `kit probe` prints for the page as it is now; None without overflow.
 pub async fn overflow(page: &Page) -> Result<Option<String>, Stop> {
     let options = serde_json::json!({ "selects": [], "styles": [] });
-    match evaluate(page, format!("({PROBE})({options}, {SRONLY})")).await? {
+    match evaluate(page, format!("({PROBE})({options}, {SRONLY}, {NAME})")).await? {
         Answer::Report(report) => Ok(report.overflow()),
         Answer::Invalid { invalid } => Err(Stop::Failed(anyhow!(invalid))),
     }
@@ -615,9 +624,9 @@ impl Report {
             + usize::from(self.shifted())
     }
 
-    /// Whether the `--cls` score is over Google's limit.
+    /// Whether the `--cls` score, as printed, is over Google's limit.
     fn shifted(&self) -> bool {
-        self.cls.as_ref().is_some_and(|cls| cls.score > cls::LIMIT)
+        self.cls.as_ref().is_some_and(cls::Cls::over)
     }
 
     /// The overflow line: how far the page scrolls sideways, or that overflow-x on html and

@@ -870,21 +870,30 @@ Flags:
   kit follows 256 levels below the tree's top, and a tree nested deeper ends with
   `ax: deeper levels left out`. An iframe is one node, without the tree of its document. The
   tree leaves the exit code alone.
-- `--cls` measures layout shifts after the measurements and crops at each width: a
-  `PerformanceObserver` installed before the page's own scripts keeps the `layout-shift`
-  entries since the navigation began, kit reads them, then scrolls the page down one viewport
-  at a time, 100 ms per step, until it moves no further, and back to the top, reading the new
-  entries after each step. Shifts after input (`hadRecentInput`) are left out. The score is
-  the cumulative layout shift as web-vitals counts it: the largest session window of shifts
-  less than 1 s apart and within 5 s of the window's first. The line gives the score, the sums
-  of the shifts at load and on the scroll, then each shift's largest moved element with the
-  scroll it came at, summed per element and scroll, largest first, 10 and then `and N more`
+- `--cls` measures layout shifts after the measurements at each width: a `PerformanceObserver`
+  installed before the page's own scripts keeps the `layout-shift` entries since the
+  navigation began, and kit reads them. Then it scrolls the page to the top, also one that
+  opened scrolled to a `#fragment`, down one viewport at a time, 100 ms per step, until it
+  moves no further, and back to the top, reading the new entries after each step and 100 ms
+  after the return. With `--crops` the shifts at load are read before the crops and the
+  scroll comes after them; the relayouts the crops cause until the scroll starts are left
+  out. Shifts after input (`hadRecentInput`) are left out. The score is the cumulative layout
+  shift as web-vitals counts it: the largest session window of shifts less than 1 s apart and
+  within 5 s of the window's first. The line gives the score, the sums of the shifts at load
+  and on the scroll, then each shift's largest moved element with where it came, summed per
+  element and place, largest first, 10 and then `and N more`: `at load`, `at 900px` for the
+  scroll position, `back at the top` after the return
   (`390 cls 0.15 (load 0, scroll 0.15): div.after 0.15 at 900px`); a page without shifts
-  prints `cls 0`. Entry times come from the performance timeline, so a fake `--clock` does not
-  change them. A scroll that `--timeout` stops, as an endless feed's, ends with a warning
+  prints `cls 0`. Values print with two decimals (three, or `<0.001`, under 0.01), and the
+  problem check takes the score as printed, so `cls 0.10` is a note and `cls 0.11` a problem.
+  Entry times come from the performance timeline, so a fake `--clock` does not change them.
+  Each read gets what is left of `--timeout` (the read at load at least 2 s), and kit sends
+  no scroll step after it: a scroll that it stops, as an endless feed's, ends with a warning
   (`--cls: --timeout ran out at 27000px of 28832px`), and the score counts the shifts read
-  until then. Frame pacing is not measured: headless Chromium has no display vsync, so its
-  frame times say nothing about a device.
+  until then. A page whose browser has no `layout-shift` entries gets the warning
+  `--cls: the page has no layout-shift entries` and no `cls` line. Frame pacing is not
+  measured: headless Chromium has no display vsync, so its frame times say nothing about a
+  device.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
 - `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`,
@@ -964,7 +973,8 @@ Problems make `kit probe` exit 1:
 - contrast: text inside a `--contrast` match under its ratio, with the ratio rounded down
   (`contrast: span.badge "Paid" 2.9:1, needs 4.5:1`). One line per box, the first 10 of all
   the selectors together.
-- cls: with `--cls`, a cumulative layout shift over 0.1, Google's limit of a good one.
+- cls: with `--cls`, a cumulative layout shift over 0.1 as printed, Google's limit of a good
+  one.
 - a `--select` selector that matches nothing, and a `--contrast` or `--ax-root` one
   (`contrast .mock: no element matches`, `ax-root .menu: no element matches`).
 
@@ -1012,8 +1022,8 @@ once, at the first width that has it. The text output shows 10 findings of a kin
 `name` uncut, `depth`, `states` and, when it has one, `value` uncut), `ax_cut: true` when
 levels were left out, or the `--ax-root` selector that matches nothing as `ax_unmatched`, with
 `--cls` the `cls` object (`score` and `shifts`, each with `value`, `at` in ms since the
-navigation began, `scroll`, the page's scroll in px or `null` at load, and `sources`, the moved
-elements largest first), and `warnings`. With
+navigation began, `phase`, `load`, `scroll` or `back`, `scroll`, the page's scroll in px or
+`null` at load, and `sources`, the moved elements largest first), and `warnings`. With
 `--crops` the findings the text shows have a `crop` field with the path.
 
 ## kit img — image operations
