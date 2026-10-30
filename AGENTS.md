@@ -77,7 +77,10 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
 1. **One operation is one plain command:** flags and file paths, no heredocs, `cd`, pipes or
    substitutions. Multi-step flows (`pr open`, `task land`, `film render`) run inside `kit`.
 2. **`kit` finds its context.** The project or worktree root comes from the current directory,
-   `--project DIR` covers the exceptions. The Gitea slug comes from `git remote get-url origin`.
+   `--project DIR` covers the exceptions: the nearest `kit.toml` below the git toplevel that git
+   does not ignore defines the project, else the toplevel does. What belongs to the repository
+   (Gitea, task worktrees, tree state, transcripts) uses `Project::repo_root()`, the toplevel.
+   The Gitea slug comes from `git remote get-url origin`.
 3. **Waiting happens inside the command**, bounded by `--timeout`. Agents need no `sleep`, which
    the harness blocks.
 4. **Short output.** One line per result: path, width×height, bytes, warnings. `--json` prints
