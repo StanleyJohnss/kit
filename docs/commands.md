@@ -2120,7 +2120,7 @@ cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-2
 
 ## kit test — test selection
 
-`kit test --changed | --all | --rerun-failed [--profile P] [--keep-going] [--jobs N]` runs the
+`kit test --changed | --all | --rerun-failed | --profile P [--keep-going] [--jobs N]` runs the
 project's test stages from `kit.toml` and prints one line per stage as it ends: name, `ok` or
 `FAILED`, seconds and the log, then a summary. It exits 1 when a stage failed. The models are
 `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
@@ -2170,14 +2170,24 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
   `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
   slots the stage takes.
-- `timeout = S` replaces `--timeout` for the stage. `env` adds variables to its environment.
+- `timeout = S` replaces the default of `--timeout` for the stage. `env` adds variables to its
+  environment; values are literal: `$PATH` is not expanded; use the command for that. Every
+  stage also gets `KIT_TEST_MODE` (`changed`, `all` or `rerun-failed`), `KIT_TEST_PROFILE`
+  with `--profile`, and with `--changed` `KIT_TEST_BASE`, the merge-base commit kit diffed
+  against, so a stage that wraps a planner of its own can pick the same way: diff against
+  `KIT_TEST_BASE`. kit removes the ones the run does not set from the environment it was
+  given, and the stage's `env` wins over all three.
   `home = "temp"` gives it a new HOME under the system temporary directory, as box's `suite.sh`
   does, removed after the stage, after kit gives back write permission to directories the
-  stage made read-only, as Go's module cache is; a kit killed with SIGKILL leaves it there. `{port}` in
-  `command` or an `env` value takes a free loopback port under kit's port lock, as `kit dev`
-  does, so stages in two worktrees get different ports; the stage gets it as `{port}` and as
-  `KIT_TEST_PORT`, and holds it until its group has ended. The log's first lines name the
-  port and the HOME.
+  stage made read-only, as Go's module cache is; a kit killed with SIGKILL leaves it there.
+  `XDG_CONFIG_HOME` and `XDG_DATA_HOME` then point to `.config` and `.local/share` in it,
+  while caches and state stay the machine's (kit's slots, Playwright's browsers):
+  `XDG_CACHE_HOME` and `XDG_STATE_HOME` keep kit's values, or without them point to `.cache`
+  and `.local/state` in the real HOME. A variable the stage's `env` sets stays as it sets it.
+  `{port}` in `command` or an `env` value takes a free loopback port under kit's port lock, as
+  `kit dev` does, so stages in two worktrees get different ports; the stage gets it as
+  `{port}` and as `KIT_TEST_PORT`, and holds it until its group has ended. The log's first
+  lines name the port, and the HOME with the XDG variables kit set.
 - `needs = ["build"]` names stages that must pass earlier in the same run: picking a stage, by
   `--changed`, `--rerun-failed` or `--profile`, picks what it needs, and a stage whose need
   failed prints `skipped  needs build`. An unknown name or a cycle exits 2.
@@ -2194,13 +2204,14 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   worktree's runs and have not passed since, kept in `<state>/test/<worktree hash>.json`: each
   run records the stages it ran, also when an error or a signal cuts it short, with the stage
   it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
-  stages of profile P; a profile no stage has exits 2.
+  stages of profile P; alone it means `--all --profile P`, and a profile no stage has exits 2.
+  A run needs one of the four, or exits 2.
 - `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
   the stages it needs have passed, the first such in run order; it still waits for its weight
   of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
   as stages end; the summary and `--json` keep the run order.
 - A failure starts no new stage: the running ones finish, and the stages not started print
-  `skipped`; `--keep-going` runs them.
+  `skipped`, with `needs X` when a stage X they need failed; `--keep-going` runs them.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
   kit's output directory, or under `--out DIR`, where `<run>` is the local time. When that
   directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
@@ -2234,10 +2245,10 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   kit was killed with SIGKILL. A run starts its `lock = "project"` stages one at a time, and a
   lock that stayed busy ends the stage as busy slots do, naming the lock. Any other value
   exits 2.
-- `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and
-  then its run. A stage that runs out of time fails: its group gets SIGINT, as a Ctrl-C would
-  send, SIGTERM at 3 s and SIGKILL at 5 s, so a cleanup has to fit in those 3 s or handle
-  SIGTERM too. In that window bash, the Mac's sh, may start the stage's next command when a
+- `--timeout S` bounds a stage's wait for slots and then its run. An explicit `--timeout` wins
+  over a stage's `timeout`; without it the stage's `timeout` holds, else 600. A stage that
+  runs out of time fails: its group gets SIGINT, as a Ctrl-C would send, SIGTERM at 3 s and
+  SIGKILL at 5 s, so a cleanup has to fit in those 3 s or handle SIGTERM too. In that window bash, the Mac's sh, may start the stage's next command when a
   child ends after cleaning up on SIGINT. On Ctrl-C, SIGTERM or SIGHUP kit ends every running
   stage's group the same way and exits with 128 + the signal; a signal during that grace,
   between stages or while a stage waits for its slots ends the run too, and no further stage
