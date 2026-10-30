@@ -421,15 +421,16 @@ Flags, with what agents used in ~480 scratch scripts:
   once, at that moment, and none runs after. An exception one of them throws is a
   `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
   for network idle (a page with a long poll never gets there, and has a warning), then for
-  fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the `requestAnimationFrame` timestamp or
-  `performance.now()`, which read 10000, is then the same in every run, and with `--clock` so
-  is one drawn from `Date`. A frame that counts its callbacks still depends on how long the
-  page took to load. A page or same-origin frame whose load and waits took longer than 10 s
-  stops where it is, with the warning `--freeze-scripts: the page ran past 10s of script
-  time…` (or `the frame URL`). A page that the timers navigate is followed and captured with
-  its scripts running, with the warning `--freeze-scripts: the page navigated when its clock
-  moved on to 10s…`. The document and its same-origin frames stop; workers and frames of
-  other origins run on. It does not go with `--steps`.
+  fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
+  `requestAnimationFrame` timestamp or `performance.now()`, which read 10000, is then the same
+  in every run, and with `--clock` so is one drawn from `Date`. A frame that counts its
+  callbacks still depends on how long the page took to load. A page or same-origin frame
+  whose load and waits took longer than 10 s stops where it is, with the warning
+  `--freeze-scripts: the page ran past 10s of script time…` (or `the frame URL`). A page that
+  the timers navigate is followed and captured with its scripts running, with the warning
+  `--freeze-scripts: the page navigated when its clock moved on to 10s…`. The document and
+  its same-origin frames stop; workers and frames of other origins run on. It does not go
+  with `--steps`.
 - `--wait-for CSS` waits until a match, in the document or an open shadow root as the selectors
   of steps find it, is visible: a box that is not empty and no `visibility: hidden`, or for an
   element with `display: contents`, a visible child element or text.
@@ -506,9 +507,10 @@ Each capture:
    page's scripts run: the clock, consent and `storage` in `localStorage`, `init`, `cookies`,
    reduced motion, the time zone, the locale, after the pages and requests of `setup`;
 2. waits for network idle, which kit counts by Playwright's rule: the document now shown has
-   fired its load event, or failed to load, and no request of the page's frames has been in
-   flight for 500 ms since it came; a document that never fires its load event gets 1 s.
-   Favicons, event streams, WebSockets and the requests of workers do not count, and the requests of the document it replaced end when it comes;
+   fired its load event, or failed to load, and no request of the page's frames or their
+   CORS preflights has been in flight for 500 ms since it came. Favicons, event streams,
+   WebSockets and the requests of workers do not count, and the requests of the documents
+   it replaced end when it comes;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
    page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
    again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for

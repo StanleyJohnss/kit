@@ -17,24 +17,24 @@ pub enum Event {
     Document(String),
     /// The main frame's document with this loader id fired its load event.
     Load(String),
-    /// A request of one of the page's frames started, or was redirected, which keeps its id.
-    /// Favicons, event streams and requests without a frame or a document, such as a worker's,
-    /// are not reported, as Playwright does not count them. `loader`: the document of the frame that
-    /// made it, the new one for a document request. `document`: a document request of the main
-    /// frame.
+    /// A request of one of the page's frames, or a CORS preflight of one, started, or was
+    /// redirected, which keeps its id. Favicons, event streams and the requests of workers
+    /// are not reported, as Playwright does not count them. `loader`: the document that made
+    /// it, the new one for a document request, empty for a preflight. `document`: a document
+    /// request of the main frame.
     Request {
         id: String,
         loader: String,
         document: bool,
     },
     Finished(String),
-    /// A request failed with a network error, such as `net::ERR_EMPTY_RESPONSE`.
-    /// `navigation`: a document request of any frame; Net keeps their errors, and those of the
-    /// main frame's document requests are its navigation errors.
+    /// A request failed with a network error, such as `net::ERR_EMPTY_RESPONSE`. `document`: a
+    /// document request. A failure does not name its frame, so Net keeps the error only of a
+    /// request its `Request` showed to be a document request of the main frame.
     Failed {
         id: String,
         error: String,
-        navigation: bool,
+        document: bool,
     },
     /// A line of the visit's errors: `page error: …` or `console error: …`.
     Error(String),
@@ -48,10 +48,13 @@ pub struct Net {
     replaced: HashSet<String>,
     /// The documents whose load event fired.
     loaded: HashSet<String>,
-    /// The main frame's document requests, in the order they started.
-    documents: Vec<(String, Instant)>,
-    /// The document requests that failed, with their network error.
+    /// The main frame's document requests, with the document each brings, in the order they
+    /// started.
+    documents: Vec<(String, String, Instant)>,
+    /// The main frame's document requests that failed, with their network error, and the
+    /// failures of document requests whose start has not been reported yet.
     failed: HashMap<String, String>,
+    early: HashMap<String, String>,
     /// The requests in flight, with the document that made each.
     in_flight: HashMap<String, String>,
     /// The requests a route holds, which do not keep the network busy.
@@ -67,29 +70,32 @@ impl Net {
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::Document(loader) => {
-                // As Playwright does on a commit: the requests of the documents it replaced
-                // are over, even those whose end never comes.
-                let old: Vec<String> = (self.in_flight.iter())
-                    .filter(|(_, from)| **from != loader)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in old {
-                    self.in_flight.remove(&id);
-                    if !self.held.remove(&id) {
-                        self.changed = Some(Instant::now());
-                    }
-                }
-                if let Some((previous, _)) = self.current.take() {
-                    self.replaced.insert(previous);
+                // As Playwright does on a commit: the requests of the main frame's documents it
+                // replaced are over, even those whose end never comes. The new document's own,
+                // its frames' among them, may already be here.
+                let Net { current, replaced, in_flight, held, changed, .. } = self;
+                if let Some((previous, _)) = current.take() {
+                    replaced.insert(previous);
                 }
                 // The back-forward cache may bring a replaced document back.
-                self.replaced.remove(&loader);
-                self.current = Some((loader, Instant::now()));
+                replaced.remove(&loader);
+                in_flight.retain(|id, from| {
+                    let over = replaced.contains(from);
+                    if over && !held.remove(id) {
+                        *changed = Some(Instant::now());
+                    }
+                    !over
+                });
+                *current = Some((loader, Instant::now()));
             }
             Event::Load(loader) => drop(self.loaded.insert(loader)),
             Event::Request { id, loader, document } => {
-                if document && !self.documents.iter().any(|(request, _)| *request == id) {
-                    self.documents.push((id.clone(), Instant::now()));
+                let early = self.early.remove(&id);
+                if document && !self.documents.iter().any(|(request, ..)| *request == id) {
+                    self.documents.push((id.clone(), loader.clone(), Instant::now()));
+                    if let Some(error) = early {
+                        self.failed.insert(id.clone(), error);
+                    }
                 }
                 // A request of a replaced document whose report came after the commit.
                 let over = self.replaced.contains(&loader) || self.ended.contains(&id);
@@ -99,9 +105,13 @@ impl Net {
                 }
             }
             Event::Finished(id) => self.end(id),
-            Event::Failed { id, error, navigation } => {
-                if navigation {
+            Event::Failed { id, error, document } => {
+                // A request in flight but not among the documents is another frame's.
+                let main = self.documents.iter().any(|(request, ..)| *request == id);
+                if document && main {
                     self.failed.insert(id.clone(), error);
+                } else if document && !self.in_flight.contains_key(&id) {
+                    self.early.insert(id.clone(), error);
                 }
                 self.end(id);
             }
@@ -153,14 +163,16 @@ impl Net {
     }
 
     /// Whether the network of the document the main frame shows is idle, Playwright's rule:
-    /// its load event fired, or its navigation failed, and no request but the held ones has
-    /// been in flight for 500 ms since it committed. A document that never fires its load
-    /// event goes idle once the network has been quiet twice as long.
+    /// its load event fired, or its own document request failed, and no request but the held
+    /// ones has been in flight for 500 ms since it committed.
     pub fn idle(&self) -> bool {
         let Some((loader, committed)) = &self.current else { return false };
-        let failed = self.documents.last().is_some_and(|(id, _)| self.failed.contains_key(id));
-        let quiet = if self.loaded.contains(loader) || failed { QUIET } else { 2 * QUIET };
-        self.quiet_since(*committed).is_some_and(|since| since >= quiet)
+        let ours = |(id, from, _): &(String, String, Instant)| {
+            from == loader && self.failed.contains_key(id)
+        };
+        let failed = self.documents.iter().any(ours);
+        let quiet = self.quiet_since(*committed).is_some_and(|since| since >= QUIET);
+        (self.loaded.contains(loader) || failed) && quiet
     }
 
     /// How long no request but the held ones has been in flight, counted from `start` at the
@@ -179,7 +191,7 @@ impl Net {
 
     /// When the main frame's document request at `index`, counted from 0, started.
     pub fn requested_at(&self, index: usize) -> Option<Instant> {
-        self.documents.get(index).map(|(_, at)| *at)
+        self.documents.get(index).map(|(.., at)| *at)
     }
 
     /// How many document requests started after the first `seen`, when there are some and all
@@ -187,14 +199,14 @@ impl Net {
     pub fn all_failed_since(&self, seen: usize) -> Option<usize> {
         let requests = self.documents.get(seen..).unwrap_or_default();
         let all =
-            !requests.is_empty() && requests.iter().all(|(id, _)| self.failed.contains_key(id));
+            !requests.is_empty() && requests.iter().all(|(id, ..)| self.failed.contains_key(id));
         all.then_some(requests.len())
     }
 
     /// The error of the main frame's last document request that failed, such as
     /// `net::ERR_EMPTY_RESPONSE`.
     pub fn navigation_error(&self) -> Option<String> {
-        let failed = self.documents.iter().rev().find_map(|(id, _)| self.failed.get(id));
+        let failed = self.documents.iter().rev().find_map(|(id, ..)| self.failed.get(id));
         failed.cloned()
     }
 
