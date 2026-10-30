@@ -202,7 +202,6 @@ transact() {
     # `after` started prints stays out of LAST, and what one this `after` started prints later
     # still reaches `output`. Sets code.
     step() {
-        if [ -n "$command" ]; then say "== kit deploy after $(live)"; fi
         part=$runs/$id.$1
         after "$seconds" "$command" >"$part" 2>&1
         code=$?
@@ -339,7 +338,7 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
     fi
     mkdir -p "$runs"
     # Earlier runs' files go, but for the newest run's, which its kit may still read, and those
-    # of a run that still goes on. A run of this ID, the same kit in the same second, goes too.
+    # of a run that still goes on. Files of this ID go too.
     newest=
     for file in "$runs"/*.state; do
         if [ -f "$file" ]; then newest=${file##*/}; fi
@@ -367,7 +366,10 @@ start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detach
         beat "$1"
         transact "$@" &
         switch=$!
-        while sleep 2 && [ -f "$runs/$1.state" ] && kill -0 "$switch" 2>/dev/null; do
+        # A sleep that fails, killed or short of a fork, must not end the beat.
+        while :; do
+            sleep 2 || :
+            [ -f "$runs/$1.state" ] && kill -0 "$switch" 2>/dev/null || break
             beat "$1" || :
         done
         wait "$switch" || :
@@ -422,15 +424,14 @@ output) # ID: the transaction's output, then each `after`'s as it is now, which 
     # started may still add to; exits 3 when it is gone, which a later run removes.
     if [ ! -f "$runs/$1.out" ]; then exit 3; fi
     cat -- "$runs/$1.out"
-    last=$runs/$1.out
     for step in after back-after; do
         part=$runs/$1.$step
-        if [ ! -f "$part" ]; then continue; fi
-        # A header on a line of its own, whatever the output before it ends with.
-        if [ -n "$(tail -c 1 "$last")" ]; then echo; fi
+        if [ ! -s "$part" ]; then continue; fi
+        # A header on a line of its own: a process `after` started may still be writing, so
+        # the end of what cat sent cannot be read back.
+        echo
         say "== kit deploy $step output"
         cat -- "$part"
-        last=$part
     done
     ;;
 verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.

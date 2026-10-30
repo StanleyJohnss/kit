@@ -2216,7 +2216,7 @@ removed old release 20261027T110312Z-0c9a7e1
      `after` runs until it ends, so that no child of it runs beside the release switched back
      to; kit's `abort` (step 5) takes effect only then. What `after` leaves running when it
      ends in time, such as a server it starts, stays; give it a log of its own, since what it
-     prints goes to `runs/ID.out`, which the next deploy removes. `after` and what it
+     prints goes to `runs/ID.after`, which a later deploy removes. `after` and what it
      starts run with SIGINT, SIGQUIT and SIGHUP ignored: the host's shell starts them in the
      background, and no shell (dash, bash, BusyBox) can undo that. So start a server through
      its service manager, such as `systemctl restart app`, rather than with `&` from `after`.
@@ -2246,11 +2246,11 @@ removed old release 20261027T110312Z-0c9a7e1
    deadline, writes its verdict when the host gets ready, and reports a transaction that ended
    without a result only when its heartbeat is still stale at the end. kit stops at once when
    the host knows the transaction ended (beat 0) or its state is gone. Once the transaction has
-   ended, kit appends `runs/ID.out` and then each `after`'s output to its log byte for byte,
-   with one call; when that call
-   fails, kit warns that the output stays in `runs/ID.out` on the host until the next deploy,
-   on stderr and in the log, and when kit stops following without it, its message names that
-   file. Once the host is
+   ended, kit appends `runs/ID.out` and then each non-empty `after` output under a header of its
+   own line, `== kit deploy after output` or `== kit deploy back-after output`, to its log with
+   one call; when that call fails, kit warns that the output stays in `runs/ID.out`, `.after`
+   and `.back-after` on the host until a later deploy, on stderr and in the log, and when kit
+   stops following without it, its message names those files. Once the host is
    ready, the health URL must answer with a 2xx status, asked every 200 ms through the proxy
    until `--timeout`, as `kit wait` does; kit then writes `ok`, or `abort` when the check
    failed, and `ok` without a `health` URL; a write that fails is tried again every second

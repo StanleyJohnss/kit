@@ -1033,11 +1033,12 @@ fn later(wait: Duration) -> Instant {
 }
 
 /// A name for a transaction's files on the host: the time, kit's pid and a count, so two runs
-/// of one kit in one second, as in the tests, cannot share files, and names sort by start.
+/// of one kit in one second, as in the tests, cannot share files. The pid is padded, so names
+/// sort by start up to the second, by the clock of the machine kit runs on.
 fn run_id() -> String {
     static RUNS: AtomicU32 = AtomicU32::new(0);
     let count = RUNS.fetch_add(1, Ordering::Relaxed);
-    format!("{}-{}-{count:04}", stamp(true), std::process::id())
+    format!("{}-{:010}-{count:04}", stamp(true), std::process::id())
 }
 
 /// Whether the transaction started on the host.
@@ -1359,7 +1360,7 @@ impl Remote<'_> {
         }
     }
 
-    /// Appends the transaction's output, `runs/ID.out`, to the log as it is, with one call;
+    /// Appends the transaction's output, `runs/ID.out` and each `after`'s, to the log, with one call;
     /// when that fails, says where the output stays.
     fn keep_output(&self, id: &str) {
         let Some(log) = self.log else { return };
@@ -1386,9 +1387,11 @@ impl Remote<'_> {
         self.warn(&format!("the switch's output stays in {path}: {error}"));
     }
 
-    /// Where the transaction `id` keeps its output on the host, until a later run removes it.
+    /// Where the transaction `id` keeps its output and each `after`'s on the host, until a later
+    /// run removes them.
     fn output(&self, id: &str) -> String {
-        format!("{}:{}/runs/{id}.out", self.target.host, self.target.base)
+        let (host, base) = (&self.target.host, &self.target.base);
+        format!("{host}:{base}/runs/{id}.out, .after and .back-after")
     }
 
     /// Writes kit's verdict on the transaction `id`: `ok` or `abort`.
