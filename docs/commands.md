@@ -2287,8 +2287,8 @@ clock.
 
 ## kit site check — site checks
 
-`kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--width W,...]
-[--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+`kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--max-pages N]
+[--width W,...] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
 page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
 `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
@@ -2316,8 +2316,17 @@ are, in order:
   leading slash, exit 2 before a server starts or a page loads;
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
-  with their production host replaced by TARGET's; a gzipped sitemap is read unpacked, and a
-  listed sitemap that is missing or is not a sitemap stops the check with exit 1;
+  with their production host replaced by TARGET's; a gzipped sitemap is read unpacked. A
+  sitemap over 50 MB, packed or unpacked (the sitemap protocol's limit), one that is not valid
+  gzip, and a listed sitemap that is missing or is not a sitemap stop the check with exit 1.
+  Each page costs a visit per width, so only the first `--max-pages N` (100 by default) are
+  checked, in the sitemap's order. A sitemap that lists more prints
+  `kit: the sitemap of https://astro.build/ lists 344 pages: checking the first 100; --max-pages raises it`
+  on stderr, and the same line is a warning on the first page's report, so `--json` has it. An
+  index's sitemaps are read in order until `--max-pages` pages are in, and then the line says
+  `lists at least N pages`; an index that lists more than 1,000 sitemaps gets the warning
+  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 with `--page`, and
+  with `[page] pages` it is left out with a note on stderr: those pages are checked whole;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
@@ -2406,10 +2415,14 @@ kit: problems on 3 of 5 pages
   sitemap are fine;
 - the sitemaps robots.txt names, else the first of `/sitemap.xml` and `/sitemap-index.xml`
   that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
-  sitemaps are checked in its report. Without a `Sitemap:` line, a usual path that does not
+  sitemaps are checked in its report, those it reads: after `--max-pages` pages are in, the
+  rest are left unread and unchecked, with a warning there that counts them, and a sitemap
+  that is itself an index is `not a sitemap`. Without a `Sitemap:` line, a usual path that does not
   load at all is reported with its error;
-- every page, from `--page`, else `[page] pages`, else the sitemap, else URL alone, must
-  answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
+- every page, from `--page`, else `[page] pages`, else the first `--max-pages` of the sitemap
+  (1,000 by default, with the note of the browser check and its warning on the first page's
+  report; the 1,000 sitemaps cap of an index is a warning on the index's report), else URL
+  alone, must answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
   may say `noindex` or `none`; with `indexable = false` one of them must. Its
   `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
   once.
@@ -2425,7 +2438,10 @@ image CDN or a redirect's target off the site, get no warning:
 /robots.txt warning: certificate for verifio.example expires on 2026-11-08, in 10 days
 ```
 
-When `/robots.txt` does not load at all, the live check stops there. Pages are fetched 8 at a
+A sitemap over 50 MB packed or unpacked and a page over 15 MB, Googlebot's limit on HTML, are
+the problem `over N MB` of their report. Of a robots.txt over 500 KiB only the lines in the
+first 500 KiB count, as for Google, with a warning. When `/robots.txt` does not load at all,
+the live check stops there. Pages are fetched 8 at a
 time and print in sitemap order: the 344 pages of astro.build take about 15 seconds.
 
 ## kit run — builds and tests with their whole output
