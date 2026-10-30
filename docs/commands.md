@@ -2296,11 +2296,11 @@ the agent to run the build again.
   exits 2.
   Pipes, `&&` and redirections need `-- sh -c '...'`. Everything after `--` goes to the
   program, its options too.
-- stdout and stderr go, in the order the program wrote them, to one file: `--out F`, which
-  replaces an existing file, else `run/PROGRAM-YYYYMMDD-HHMMSS[-N].log` in kit's output
-  directory, named the way `ssh run` names its logs (`./target/debug/kit` gives `kit-…`). An
-  `--out` that is a directory or a symbolic link, or that is the program's file or a file an
-  argument names (`-- sh build.sh`), exits 2 before kit creates or empties it. kit prints all
+- stdout and stderr go, in the order the program wrote them, to one file: `--out F`, a new
+  file, else `run/PROGRAM-YYYYMMDD-HHMMSS[-N].log` in kit's output directory, named the way
+  `ssh run` names its logs (`./target/debug/kit` gives `kit-…`). kit replaces no file: an
+  `--out` that exists, also as a directory or a symbolic link, exits 2 with
+  `--out F: exists; kit writes only a new file` before the program starts. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a
   line naming the file, each line cut to 200 characters, then a summary line. When the
   program failed (an exit other than 0, a signal or the timeout), kit prints under the line
@@ -2854,14 +2854,14 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   expanded in it: use a function instead. `python3 -` reads the whole script before it runs
   it too. BatchMode makes
   ssh fail at once where it would ask for a password or to accept a new host key.
-- stdout and stderr go to one file: `--out F`, which replaces an existing file, else
+- stdout and stderr go to one file: `--out F`, a new file, else
   `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-N].log` in kit's output directory, with ALIAS's runs of
   letters, digits and `_` joined by `-` (`deploy@web.example.com` gives
-  `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. An `--out` that is a
-  symbolic link, or that names the script file itself (also through a hard link), makes kit
-  exit 2 before it runs anything. kit prints all the lines
-  when there are at most `--lines`, else the first half and the last half around a line naming
-  the file, each line cut to 200 characters, then a summary line:
+  `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. kit replaces no file:
+  an `--out` that exists, also as a directory, a symbolic link or the script itself, exits 2
+  with `--out F: exists; kit writes only a new file` before kit runs anything. kit prints all
+  the lines when there are at most `--lines`, else the first half and the last half around a
+  line naming the file, each line cut to 200 characters, then a summary line:
 
 ```
 $ kit ssh run web check-nginx.sh --lines 4
@@ -2880,8 +2880,11 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   before running a `--write` script again. A timeout exits 1 with `ssh stopped after Ns`; a
   signal exits 128 + the signal. Once ssh has ended, kit puts the signals' handlers back, so a
   signal during the reading of a long log stops kit at once. On Linux ssh also dies with kit,
-  so a kit killed with SIGKILL leaves no ssh behind; on the Mac such an ssh keeps running until
-  the script ends or the connection drops.
+  so a kit killed with SIGKILL leaves no ssh behind; on the Mac such an ssh keeps running, and
+  the next `kit ssh run` or `kit ssh read` stops its group. Each ssh has a pidfile
+  `ssh-<kit pid>-<ssh pid>` in kit's state directory for that; the call that finds one whose
+  kit is gone prints `kit: stopped ssh-…, pid N` (on Linux it only removes the pidfile). The
+  script on the host runs on either way.
 - The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
   255 means no connection or login, or a script that exited 255. `--json` prints `host`,
   `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`

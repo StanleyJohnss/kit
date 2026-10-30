@@ -22,6 +22,9 @@ use crate::project::{stamp, words};
 use crate::shell::quote;
 use crate::{process, tools};
 
+/// The start of the names of ssh's pidfiles, `ssh-<kit pid>-<ssh pid>`.
+const PREFIX: &str = "ssh-";
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Run a bash or Python script on a host and save its output; reads unless --write.
@@ -385,6 +388,8 @@ struct Job {
 /// and last lines and a summary, and fails unless the job exited 0.
 fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let what = if job.script.is_some() { "script" } else { "command" };
+    // The ssh of a kit that was killed: on Linux it died with kit and only its pidfile is left.
+    process::stop_orphans(PREFIX)?;
     let start = Instant::now();
     let deadline = start
         .checked_add(Duration::from_secs(job.timeout))
@@ -393,8 +398,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     // Without --out, a new log named by the host and the local time.
     let suffix = if job.write { "-write" } else { "" };
     let stem = format!("{}-{}{suffix}", words(&job.host), stamp(false));
-    let guard = job.script.as_deref().map(|script| (script, "script"));
-    let (path, file) = open_out(ctx.project.as_ref(), out, "ssh", &stem, guard)?;
+    let (path, file) = open_out(ctx.project.as_ref(), out, "ssh", &stem)?;
     let errors = file.try_clone()?;
     // ssh runs in a group of its own, so kit catches the signals and stops ssh's group itself.
     let signals = process::Signals::catch();
@@ -409,6 +413,21 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     // On Linux ssh dies with kit, and its ProxyCommand loses its connection.
     process::own_group(&mut command);
     let mut child = command.spawn().context("starting ssh")?;
+    // A pidfile, so the next kit ssh call stops an ssh this kit left: on the Mac ssh outlives a
+    // kit killed with SIGKILL. With ssh's pid, so a later kit that gets this kit's pid writes
+    // another pidfile.
+    let pid = child.id() as libc::pid_t;
+    let key = format!("{PREFIX}{}-{pid}", std::process::id());
+    let all: Vec<String> = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if let Err(error) = process::register(&key, pid, &all, &cwd, &path, None) {
+        // register killed the group.
+        let _ = child.wait();
+        return Err(error);
+    }
     let mut stdin = child.stdin.take().context("ssh without stdin")?;
     // A script larger than the pipe would block until the host reads it.
     let input = job.input;
@@ -419,7 +438,9 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     // before it reaps ssh, whose pid names the group until then. An ssh that exits by itself
     // leaves its group alone: a ControlMaster it started still uses the ProxyCommand.
     let finished = process::finish(&mut child, start, deadline, Stop::Kill);
+    let forgotten = process::forget(&key, pid);
     let (status, seconds) = settle(&path, signals, finished)?;
+    forgotten?;
     let _ = writer.join();
     let capped = read_capped(&path, job.lines, None)?;
     let (lines, shown) = (capped.lines, capped.shown());

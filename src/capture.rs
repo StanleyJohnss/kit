@@ -4,7 +4,6 @@
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::LazyLock;
@@ -13,48 +12,32 @@ use anyhow::{Context, Result};
 use regex::{Regex, RegexSet};
 use serde::Serialize;
 
-use crate::img;
 use crate::output::{short, usage};
 use crate::process::{self, End};
 use crate::project::{Project, default_out, new_log};
 
-/// The output file: `--out`, replaced if it exists and is not a symbolic link, or a new log
-/// `STEM.log` in the directory of `command` in kit's output directory. `guard` is a file and
-/// what it is (`script`) that `--out` must not name.
+/// The output file: `--out`, which must not exist yet, or a new log `STEM.log` in the directory
+/// of `command` in kit's output directory. An `--out` that exists, also as a symbolic link or a
+/// directory, exits 2: kit replaces no file, so it cannot empty a script, a program or the file
+/// a link points to.
 pub fn open_out(
     project: Option<&Project>,
     out: Option<&Path>,
     command: &str,
     stem: &str,
-    guard: Option<(&Path, &str)>,
 ) -> Result<(PathBuf, File)> {
     if let Some(path) = out {
-        if path.is_dir() {
-            return Err(usage(format!("--out {}: a directory, not a file", path.display())));
-        }
-        if let Some((file, what)) = guard
-            && img::same_file(path, file)
-        {
-            return Err(usage(format!(
-                "--out {}: the output would replace the {what}",
-                path.display()
-            )));
-        }
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        // O_NOFOLLOW: through a link kit would empty the file it points to, wherever that is.
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|error| match error.raw_os_error() {
-                Some(libc::ELOOP) => usage(format!("--out {}: a symbolic link", path.display())),
-                _ => anyhow::Error::new(error).context(format!("writing {}", path.display())),
-            })?;
-        return Ok((path.to_path_buf(), file));
+        // create_new is O_CREAT | O_EXCL, which fails on a symbolic link too, dangling or not.
+        return match File::options().write(true).create_new(true).open(path) {
+            Ok(file) => Ok((path.to_path_buf(), file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(usage(format!("--out {}: exists; kit writes only a new file", path.display())))
+            }
+            Err(error) => Err(error).with_context(|| format!("writing {}", path.display())),
+        };
     }
     new_log(&default_out(project, command)?, stem)
 }
