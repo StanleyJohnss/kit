@@ -108,13 +108,21 @@ come from the transcript study described there.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
   cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
+- Chromium is `KIT_CHROMIUM`, else the newest Playwright build (the headless shell first),
+  else the system Chrome. WebKit is `KIT_WEBKIT`, a build's `pw_run.sh`, else the newest
+  complete `webkit-<build>` in the Playwright cache: `PLAYWRIGHT_BROWSERS_PATH`, else
+  `~/.cache/ms-playwright` on Linux and `~/Library/Caches/ms-playwright` on the Mac. A
+  `KIT_CHROMIUM` or `KIT_WEBKIT` that is not an executable file counts as missing.
 
 ## kit doctor
 
-One line per program (Chromium, ffmpeg, ffprobe, tea, git): version, path and, for Chromium,
-where the path came from. Then the project (name, root, Gitea slug, `kit.toml`), the output
-directory and why it was chosen, the state directory and the proxy. A missing program gets a
-line with what to install, and the command exits with 3.
+One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git): version, path and, for
+Chromium and WebKit, where the path came from. WebKit's version is the build number from its
+directory's name, because running `pw_run.sh` starts a browser. Then the project (name, root,
+Gitea slug, `kit.toml`), the output directory and why it was chosen, the state directory and
+the proxy. A missing program gets a line with what to install, and the command exits with 3.
+WebKit is optional: a missing WebKit gets `missing (optional)` and `"optional": true` in
+`--json` but no exit 3; a command that needs it exits 3 itself.
 
 ## kit shot — screenshots
 
@@ -222,6 +230,7 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--dpr N`: by default 2 for widths under 600, else 1.
 - `--mobile`: isMobile and touch (47 scripts).
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
+  A width or scheme listed twice exits with 2, from the flags or from `kit.toml`.
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--clock ISO` fixes the page's `Date` at a moment, such as `2026-09-14T12:00Z`, and
@@ -258,7 +267,8 @@ Flags, with what agents used in ~480 scratch scripts:
   every animation to MS milliseconds from its start, so two captures with the same `--at` are
   identical; a scroll-driven animation keeps its scroll position. With `--selector` the
   animations stop before kit scrolls to the match and measures it. The text caret is always
-  hidden.
+  hidden, also on pages whose CSP refuses inline styles: kit adds a constructed stylesheet,
+  which a CSP does not govern.
 - `--wait-for CSS` waits until an element is visible: a box that is not empty and no
   `visibility: hidden`.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
@@ -358,7 +368,8 @@ preset too; `width` and `scheme` need at least one value.
 
 `kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
 checks and saves the captures the file names. The file is TOML: an optional `on-open` script
-and a list of `[[steps]]`, one action or check each. The example is the Mini App screens of a box review session (the
+and a list of `[[steps]]` (or `[[step]]`; a file with both is a TOML error), one action or
+check each. The example is the Mini App screens of a box review session (the
 scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
 
 ```toml
@@ -457,15 +468,15 @@ The actions:
   `chat-dark.png`, `chat-end-light.png` and so on.
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
-`timeout = MS` in a step that waits for an element, or in a check, sets its own limit. A
-mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
-step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
-do a key or combo `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
-`open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`, `viewport` or
-`scroll = "top"`/`"bottom"`, two captures that write one
-file, an `--out` file name and a target that is not a URL. A selector the browser cannot parse exits
-with 2 once the browser has started, before any step runs: `menu.toml: step 3: div!: not a
-valid CSS selector`. A file with no `shot` step writes
+`timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
+sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
+step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
+not know its line; so do a key or combo `press` does not know, a blank `click-text` or
+`expect-text`, a `timeout` on `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`,
+`viewport`, `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one
+file, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
+URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
+step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
@@ -534,13 +545,29 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
 - `expect-hidden = "CSS"`: no match is visible, or there is none. FAIL names the visible one,
   `button.inner "Save" in the shadow root of x-form`.
 - `expect-text = "..."`, with `in = "CSS"` for the first match instead of the page: the visible
-  text contains the string, ignoring case and runs of spaces as `click-text` does. The text of
-  open shadow roots follows the element's own, and a hidden `in` element has none. FAIL prints
-  the first 120 characters of the text searched.
-- `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
-  `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
-  a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the
-  whole URL as it is (`**/checkout?step=*`). FAIL prints the URL.
+  text contains the string, ignoring case and runs of spaces as `click-text` does; with
+  `exact = true` the whole visible text, runs of spaces as one and case kept, equals it. The
+  text of open shadow roots follows the element's own in both forms, not where its host
+  stands (`Total due 12 €` for `Total <x-price> due` with `12 €` in its shadow root), and a
+  hidden `in` element has none. FAIL prints the first 120 characters of the text searched.
+- `expect-url = "GLOB"`: the page's whole URL matches GLOB as Playwright's `page.route` and
+  `waitForURL` read it. `*` matches within a path segment, `**` across `/`, `**/` any number
+  of whole segments and `{a,b}` either word; `\` escapes the next character, and `?` and the
+  rest are literal. A GLOB that starts with `*` or names an about:, data:, chrome:, edge: or
+  file: scheme stays as it is (`**/checkout?step=*`); any other is resolved against the target
+  with its glob characters kept and its literal text, inside `{a b,c}` and `\ ` too,
+  percent-encoded as the browser does, so `expect-url = "#/settings"` checks a hash route,
+  `./*/edit` a page under the target's folder and `/search?q=hello world` the encoded URL. An
+  escaped `\?` still starts the query. Only GLOB's own text is a glob: braces or backslashes in
+  the target's URL match themselves. These exit 2:
+  - a nested or unmatched brace;
+  - a GLOB the target cannot resolve, such as any relative GLOB on `about:blank`, where
+    Playwright would match the text as it is;
+  - a `{…}` group or escape that reaches from the host into the path, or holds `?` or `#` in
+    the path or `#` in the query;
+  - non-ASCII text in a host with glob characters (write it in punycode).
+
+  FAIL prints the URL.
 - `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included, as in
   Playwright's `toHaveCount`. FAIL prints the count.
 - `expect-focus = "CSS"`: the focused element matches, looking through open shadow roots and
@@ -1326,6 +1353,52 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 
 ```
 /home/me/dev/app/.claude/worktrees/demo ag/demo
+```
+
+**`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
+worktree `.claude/worktrees/NAME` or by default the current one. On box agents merged origin/main
+into task branches by hand 354 times and worked through conflicts in 368 commands; marker greps,
+`resolve.py` and `git merge-tree` ran ~530 times. It
+
+- refuses with exit 2 on a detached HEAD, on origin's default branch, when a merge is already
+  in progress, or when NAME has no worktree; with tracked changes (`git diff HEAD`) it exits 1
+  listing them, and never stashes;
+- reads origin's default branch from `git ls-remote --symref origin HEAD`, as `start` does,
+  fetches it and merges the fetched commit with `git merge --no-edit` and git's usual message (`Merge remote-tracking branch 'origin/main' into feat/x`); a branch
+  without commits of its own fast-forwards. It never rebases, since the branch is published,
+  and never pushes;
+- prints `up to date` when the branch has every commit already, or one line with the count of
+  commits merged and of files the merge changed;
+- on conflicts leaves the merge in progress to resolve, prints one line per unmerged file with
+  the line ranges of its conflict markers (as long as the file's `conflict-marker-size`
+  attribute, 7 by default), or the kind of conflict where it has none
+  (`deleted by them`, `added by us`, a binary file's `both modified`), and exits 1;
+- `--json` prints `branch`, `onto`, the full `sha`, `commits`, `files` and `conflicts` (`path`,
+  `kind`, `lines` as `[start, end]` pairs).
+
+```
+merged origin/main 3f2a9c1 into feat/x: 12 commits, 30 files
+conflict src/app.rs: 40-52, 300-310
+conflict docs/old.md: deleted by them
+```
+
+**`kit task sync --check [BRANCH...] [--onto REF]`** predicts the same merge without making it:
+for the current branch, or each BRANCH, `git merge-tree --write-tree` (git 2.38+) merges it with
+origin's default branch, fetched, or REF. BRANCH is a branch, any commit, or a task NAME: a
+BRANCH that names no commit stands for `branch_prefix` + NAME, the prefix taken as `start`
+takes it (the `kit.toml` around the current directory, else origin's). `origin/X` as REF is fetched
+first, and `origin/HEAD` is origin's default branch; a branch origin lacks exits 2, a fetch that
+fails otherwise (network, access) exits 1 with git's error. It writes only objects, so the
+worktree, the index, HEAD and the branches stay as they were. It prints one line per branch:
+the conflicted files, `clean` with how many commits it is behind, or `error:` with git's one-line
+reason for a branch git refuses to merge (unrelated histories), and goes on with the others.
+It exits 1 when any branch conflicts or fails; an unknown BRANCH or REF exits 2, a git older
+than 2.38 exits 1 once, naming the version it needs. `--json` prints an array of
+`branch`, `onto`, `behind`, `conflicts` and `error`.
+
+```
+feat/x clean, 3 behind origin/main
+feat/y conflicts with origin/main: src/app.rs, docs/old.md
 ```
 
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
