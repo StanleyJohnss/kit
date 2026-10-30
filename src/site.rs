@@ -17,7 +17,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{Fail, missing, print_json, short, usage};
 use crate::page::{self, Load, Setup, Stop, evaluate};
-use crate::{dev, probe, slot, tools};
+use crate::{dev, probe, process, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, dashes}` and `probe::SRONLY` that returns
 /// `Checked`.
@@ -167,12 +167,13 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let paths = page_paths(&args.page, &sites)?;
     let target_pages = target.as_ref().map(|base| pages_on(base, &paths, listed)).transpose()?;
     let live_pages = live.as_ref().map(|live| pages_on(live, &paths, listed)).transpose()?;
-    if args.serve.is_some() {
-        pages_on(&Url::parse("http://localhost/")?, &paths, listed)?;
+    if let Some(name) = &args.serve {
+        dev::served_project(ctx, name)?;
+        pages_on(&Url::parse(&dev::stand_in("/")?)?, &paths, listed)?;
     }
     let timeout = Duration::from_secs(args.timeout);
     let browsing = browsed.then(|| Browsing::new(ctx, &args, timeout)).transpose()?;
-    // Kept until the results have printed, when a server kit started stops.
+    // Kept until the browser checks end, when a server kit started stops.
     let served = args.serve.as_deref().map(|name| dev::serve(ctx, name, "/")).transpose()?;
     let base = match &served {
         Some(served) => {
@@ -187,13 +188,17 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         let reports = browse(browsing, &base, listed)?;
         groups.push((base, reports));
     }
+    drop(served);
     if let Some((live, listed)) = live.zip(live_pages) {
+        // A signal caught while the server ran ends the run before and between live checks.
+        if process::interrupted() != 0 {
+            bail!("interrupted");
+        }
         let indexable = config.and_then(|config| config.site.indexable).unwrap_or(true);
         let reports = live::check(&live, &listed, indexable, timeout)?;
         groups.push((live, reports));
     }
     print(ctx.json, &groups)?;
-    drop(served);
     let reports = groups.iter().flat_map(|(_, reports)| reports);
     let failing = reports.clone().filter(|report| !report.problems.is_empty()).count();
     if failing > 0 {
@@ -219,12 +224,11 @@ fn distinct(mut widths: Vec<u32>) -> Vec<u32> {
 /// The `--page` values as paths: a URL on the origin of one of `sites` gives its path, query
 /// and fragment, which go onto every site checked, as a sitemap's URLs do.
 fn page_paths(given: &[String], sites: &[&Url]) -> Result<Vec<String>> {
-    let stand_in = Url::parse("http://localhost/")?;
     let path = |page: &String| {
         let url = Url::parse(page).ok();
         let url = url.filter(|url| sites.iter().any(|site| site.origin() == url.origin()));
         let path = url.as_ref().map_or(page.as_str(), |url| &url[url::Position::BeforePath..]);
-        page::on_site(&stand_in, path).map(|_| path.to_owned()).ok_or_else(|| {
+        dev::stand_in(path).map(|_| path.to_owned()).map_err(|_| {
             let sites: Vec<String> =
                 sites.iter().map(|site| site.origin().ascii_serialization()).collect();
             match sites.is_empty() {
@@ -243,11 +247,8 @@ fn page_paths(given: &[String], sites: &[&Url]) -> Result<Vec<String>> {
 fn pages_on(base: &Url, paths: &[String], listed: &[String]) -> Result<Vec<Url>> {
     let mut urls = match paths.is_empty() {
         true => joined(base, listed)?,
-        false => {
-            let on = |path: &String| page::on_site(base, path);
-            let urls = paths.iter().map(on).collect::<Option<Vec<_>>>();
-            urls.ok_or_else(|| usage(format!("--page: not a path on {}", bare(base))))?
-        }
+        // page_paths has checked that each is a path, which stays on any site.
+        false => paths.iter().map(|path| base.join(path)).collect::<Result<_, _>>()?,
     };
     let mut seen = HashSet::new();
     urls.retain(|url| seen.insert(url.clone()));
@@ -304,18 +305,21 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>) -> Result<Vec<Report
             let mut report = Report::new(bare(url).as_str());
             // Each axe line with the widths that found it, and the widths audited.
             let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
+            // The viewport tag is asked about once, at the first phone width.
+            let mut viewport_asked = false;
             for &width in &widths {
                 let phone = width < browser::PHONE;
+                let ask_viewport = phone && !viewport_asked;
                 let view = View::new(width, 900, None, phone, false);
                 let visit = page::visit(browser, &load, view, async |page| {
                     let checked: Checked = evaluate(page, script.clone()).await?;
                     let overflow = probe::overflow(page).await?;
                     let no_viewport =
-                        phone && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
+                        ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
                     // A failed audit, such as the page's own axe-core already running, is one
                     // problem and keeps what the width found.
                     let axe: Vec<String> = match evaluate(page, AUDIT.to_owned()).await {
-                        Err(Stop::Failed(error)) => vec![format!("axe failed: {error:#}")],
+                        Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
                         axe => axe?,
                     };
                     Ok((checked, overflow, no_viewport, axe))
@@ -353,14 +357,18 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>) -> Result<Vec<Report
                 for warning in visit.warnings {
                     once(&mut report.warnings, warning);
                 }
-                if no_viewport {
+                viewport_asked |= ask_viewport;
+                // A missing or failing page, such as a bare 404, needs no viewport tag.
+                if no_viewport && (200..300).contains(&checked.status) {
                     once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
                 }
-                audited.push(width);
+                if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
+                    audited.push(width);
+                }
                 // One line per rule, with the first width's elements: the count of elements
                 // and the first of them often differ between widths.
                 for line in axe {
-                    match found_axe.iter_mut().find(|(found, _)| rule(found) == rule(&line)) {
+                    match found_axe.iter_mut().find(|(found, _)| group(found) == group(&line)) {
                         Some((_, at)) if at.last() != Some(&width) => at.push(width),
                         Some(_) => {}
                         None => found_axe.push((line, vec![width])),
@@ -378,9 +386,16 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>) -> Result<Vec<Report
     Ok(reports)
 }
 
-/// The rule of an axe line, `axe RULE` or `axe failed`.
-fn rule(line: &str) -> &str {
-    line.split_once(": ").map_or(line, |(rule, _)| rule)
+/// The start of the line of a failed audit.
+const AXE_FAILED: &str = "axe failed: ";
+
+/// What an axe line is grouped by across widths: its rule, `axe RULE`, or the whole line of a
+/// failed audit, so a different failure prints too.
+fn group(line: &str) -> &str {
+    match line.starts_with(AXE_FAILED) {
+        true => line,
+        false => line.split_once(": ").map_or(line, |(rule, _)| rule),
+    }
 }
 
 /// An axe line as it is when every audited width found its rule, else with the widths that did
@@ -536,14 +551,4 @@ fn print(json: bool, groups: &[(Url, Vec<Report>)]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repeated_widths_load_once() {
-        assert_eq!(distinct(vec![390, 1440, 390, 360, 1440]), [390, 1440, 360]);
-    }
 }

@@ -1791,16 +1791,17 @@ kit: problems on 4 of 22 pages
   renamed;
 - `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at each width, one line per
   rule: the first element, how many more there are, and what is wrong with the first, as the
-  first width that found the rule saw them. A rule every width found prints as it is; one only
-  some widths found names them after the rule, as `axe target-size (390,360): …`.
+  first width that found the rule saw them. A rule every width that ran axe found prints as it
+  is; one only some found names them after the rule, as `axe target-size (390,360): …`.
   axe-core 4.13.0 is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
   sandboxed frames, where axe cannot run and would hold the audit up. A page that is not HTML,
   such as a feed, is not audited;
-- `viewport`: an HTML page without `<meta name="viewport">`, at a width under 600, once per
-  page;
-- `axe failed`: the audit itself failed, such as when the page's own axe-core is running, with
-  the widths as an `axe` line; the width's other checks stand;
+- `viewport`: an HTML page that answered 2xx without `<meta name="viewport">`, checked once,
+  at the first width under 600;
+- `axe failed`: the audit itself failed, such as when the page's own axe-core is running, one
+  line per message with the widths it failed at, as `axe failed (390): …`; the width's other
+  checks stand;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
   `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
