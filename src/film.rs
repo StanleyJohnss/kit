@@ -283,9 +283,7 @@ impl Scene {
             }
         };
         let scale = args.scale.or(number("scale")).unwrap_or(1.0);
-        if !(0.25..=8.0).contains(&scale) {
-            return Err(usage("the scale must be 0.25 to 8"));
-        }
+        browser::check_dpr(Some(scale))?;
         Ok(Scene {
             name,
             dir,

@@ -125,6 +125,14 @@ pub fn check_sizes(widths: &[u32], height: u32) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a device pixel ratio kit does not emulate: under 0.25 or over 8.
+pub fn check_dpr(dpr: Option<f64>) -> Result<()> {
+    if dpr.is_some_and(|dpr| !(0.25..=8.0).contains(&dpr)) {
+        return Err(usage("the device pixel ratio must be 0.25 to 8"));
+    }
+    Ok(())
+}
+
 /// A connection to the machine's shared Chromium.
 pub struct Browser {
     cdp: chromiumoxide::Browser,
