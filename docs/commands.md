@@ -2261,7 +2261,7 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 
 ## kit sessions — transcripts
 
-`kit sessions` only reads: it searches and counts the transcripts of Claude Code and Codex.
+`kit sessions` only reads: it searches, counts and shows the transcripts of Claude Code and Codex.
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
@@ -2412,6 +2412,54 @@ agents wrote, the second half of the adoption check:
   when it names it twice. A file name run from two folders counts each command once, and a
   committed script with the same name (`scripts/shot.mjs`) counts as well.
 - `--json` prints `scripts` (`name`, `files`, `runs`, `example`), `files`, `runs` and `rest`.
+
+```
+$ kit sessions show 8d41f0a7 --from 763 --tail 3
+session 8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913, project toolkit, 774 entries: /Users/me/.claude/projects/-Users-me-dev-toolkit--claude-worktrees-orchestrator/8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913.jsonl
+#763 2026-10-30 15:42:57 command/Bash
+  git merge-base origin/main origin/ssh-run-04
+#764 2026-10-30 15:42:57 output
+  The file /Users/me/.claude/jobs/8d41f0a7/tmp/leftovers.md has been updated successfully. (file state is current in your context — no need to Read it back)
+#765 2026-10-30 15:42:57 command/Bash
+  git status -sb
+762 earlier entries: --from 760
+9 later entries: --from 766
+```
+
+**`sessions show SESSION [--tail 50 | --from N|TIME | --entry N] [--in PART,...] [--subagents]`**
+prints one transcript's entries in file order, so an agent reads a session without a parser of
+its own:
+
+- SESSION is a session id or a prefix of it (a Claude file's name, the uuid at the end of a
+  Codex `rollout-<time>-<uuid>`), a subagent's `agent-<id>` or a prefix of it, or the path of a
+  `.jsonl` or `.jsonl.zst` file (Codex's when its name starts with `rollout-`, it is compressed
+  or its first line is a `session_meta`). kit looks for it by file name among the sources below
+  without reading them, in every project: `--project` does not apply. A whole id wins over the
+  longer ids it starts. No file, several, or a folder exits 2; several are listed, five at most.
+  A file that cannot be read exits 1 with the error.
+- The entries are the ones `grep` searches, numbered from 1 in file order. Each prints a header,
+  `#57 2026-10-29 11:37:02 command/Bash` (the UTC time to the second and the role as `grep`
+  prints it, `error` for an output that reports a failure), then its text indented two spaces
+  with control characters other than newline and tab removed. An output shows its first and
+  last 10 lines, any other entry its first 40, and a line such as `… 340 lines cut: --entry 57`
+  stands for the rest. A line longer than 300 characters is cut with `…`, and `… lines cut at
+  300 characters: --entry 57` follows when no lines were cut.
+- The first line names the session, a subagent's `agent-<id>` after its parent session, the
+  project, the entries and the file. By default the last
+  50 entries print, `--tail N` sets how many. `--from` starts at an entry's number or at a UTC
+  time as `grep` prints it (`2026-10-29 11:37`, with a space or `T`, to the hour, minute or
+  second) and prints `--tail` entries from there. `--in` keeps only some parts, numbered as
+  before. The last lines count the entries left out before and after, with the `--from` that
+  shows them. `--entry N` prints one entry whole and takes no `--tail`, `--from` or `--in`.
+- `--subagents` lists a Claude session's subagents instead: one line per file under
+  `<session>/subagents/` (workflows' folders included) in the order they started, with its id,
+  the `agentType` and `description` of its `agent-<id>.meta.json`, its entries and its first
+  prompt, ~100 characters each. A Codex session has none.
+- `--json` prints `session`, `agent` (`null` for a session), `project`, `file`, `total` and
+  `entries` (`n`, `time`, `role`,
+  `tool`, `key`, `error` and the whole `text`), with `earlier` and `later`; with `--subagents`,
+  `subagents` (`id`, `type`, `description`, `entries`, `prompt`, `file`) in place of the
+  entries.
 
 `cmds` and `scripts` parse every line of the scope. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.

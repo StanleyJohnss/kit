@@ -115,8 +115,12 @@ pub fn size(bytes: u64) -> String {
 
 /// A warning cut to its first line and 200 characters, for the one-line output.
 pub fn short(warning: &str) -> String {
-    let line = warning.lines().next().unwrap_or_default();
-    match line.char_indices().nth(200) {
+    cut(warning.lines().next().unwrap_or_default(), 200)
+}
+
+/// A line cut to `chars` characters, with `…` when it was longer.
+pub fn cut(line: &str, chars: usize) -> String {
+    match line.char_indices().nth(chars) {
         Some((end, _)) => format!("{}…", &line[..end]),
         None => line.to_owned(),
     }
