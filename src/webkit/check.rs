@@ -36,13 +36,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let deadline = output::deadline(timeout)?;
     let _slot = slot::browser(timeout)?;
     let started = Instant::now();
-    let left = deadline.saturating_duration_since(started);
-    let (title, answered, loaded) = super::run(&found, left, async |browser| {
+    // The tab stays open: WebKit closes with it.
+    let (title, answered, loaded) = super::run(&found, deadline, async |browser| {
         let answered = started.elapsed();
         let tab = browser.page().await?;
-        let opened = open(&tab, &args.url, deadline).await;
-        tab.close().await;
-        let (title, loaded) = opened?;
+        let (title, loaded) = open(&tab, &args.url, deadline).await?;
         anyhow::Ok((title, answered, loaded))
     })??;
     let checked = Checked {

@@ -1,38 +1,44 @@
 //! What kit does in a WebKit tab's current target. The methods match `page::Page`'s.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
 use serde_json::json;
 
-use super::target::Tab;
+use super::pipe::seconds;
+use super::target::{Tab, UNSET};
 
 impl Tab {
-    /// Opens `url` and waits for its load event by `deadline`; running out of time is no
-    /// error, since the network-idle wait after it decides. A navigation within the document
-    /// has no load to wait for.
+    /// Opens `url` and waits for its load event by `deadline`. A navigation within the
+    /// document has no load to wait for.
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
+        let started = Instant::now();
         let mut events = self.events();
-        self.state.lock().failed = None;
         let navigate = json!({ "url": url, "pageProxyId": self.proxy()? });
         let navigated = self.pipe.call("Playwright.navigate", navigate, deadline).await?;
         let Some(loader) = navigated["loaderId"].as_str() else { return Ok(()) };
-        // The new document's target and main frame: a cross-site one loads in a new target.
+        // The targets WebKit made for this navigation, and the new document's target and main
+        // frame: a cross-site one loads in a new target.
+        let mut created = HashSet::new();
         let mut frame = None;
         loop {
-            let event = tokio::time::timeout_at(deadline.into(), events.recv()).await;
-            // A provisional target that could not be set up never runs.
-            let failed = self.state.lock().failed.take();
-            if let Some(error) = failed {
-                bail!("{url}: {error}");
-            }
-            let event = match event {
-                Err(_) => return Ok(()),
+            let event = match tokio::time::timeout_at(deadline.into(), events.recv()).await {
+                Err(_) => bail!("{url} did not load in {}", seconds(started, deadline)),
                 Ok(None) => return Err(self.pipe.exited()),
                 Ok(Some(event)) => event,
             };
             let params = &event.params;
             match event.method.as_str() {
+                "Target.targetCreated" => {
+                    created.extend(params["targetInfo"]["targetId"].as_str().map(str::to_owned));
+                }
+                UNSET if event.target.as_ref().is_some_and(|target| created.contains(target)) => {
+                    bail!("{url}: {}", params["error"].as_str().unwrap_or_default())
+                }
+                "Target.targetDestroyed" if self.current().is_none() => {
+                    bail!("{url}: the page's web process ended")
+                }
                 // A failure that names another navigation's loader is not this one's.
                 "Playwright.provisionalLoadFailed"
                     if params["loaderId"].as_str().is_none_or(|failed| failed == loader) =>
