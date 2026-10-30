@@ -1870,22 +1870,27 @@ seconds (30 by default):
   that was already there before the wait ends it at once;
 - `--file F --quiet S`: F exists and has kept its size, mtime and inode for S seconds, counted
   from its mtime or from the check that saw them change, whichever is later, as when a job
-  stops writing its log. A file already quiet when the wait starts ends it at once; to wait for
+  stops writing its log; an mtime in the future counts from the first check. A file already
+  quiet when the wait starts ends it at once; to wait for
   the next write to a file that is old at the start, use `--changed`. With markers, both run in
   every check and the first to fire ends the wait, the markers once they have read the whole
   file; the line says which (`quiet for 5s: 48 KB, last line: …`, or the marker);
 - `--pid N`: the process has exited; a zombie counts as exited;
 - `--changed PATH`: the file or directory changed since the wait started. kit keeps a file's
-  size, mtime, inode and, up to 1 MiB, a hash of its content, or a directory's own entries
-  (not their contents) with their type, size, mtime and inode. The line says what changed:
+  size, mtime, inode and, for a regular file up to 1 MiB, a hash of its content, or a
+  directory's own entries (not their contents) with their type, size, mtime and inode. A
+  check hashes the file again when its size, mtime or inode changed, else at most once a
+  second; a FIFO, socket or device is never opened. The line says what changed:
   `created`, `removed`, `size 1 KB → 3 KB`, `content changed`, `modified` (only the time or
   the inode), `replaced by a directory`, or for a directory `added a, b; removed c; changed d`,
   with at most 5 names and then `and N more`;
 - `--ref REF`: the git ref points at another commit than at the first check, appeared or went,
   in the project's checkout (exit 2 outside one). A local ref is read with `git rev-parse`
-  every check; `origin/NAME` asks origin with `git ls-remote origin refs/heads/NAME` every 5
-  seconds and fetches nothing. A git call that takes longer than 15 seconds or the time left
-  is stopped with its process group.
+  every second; `origin/NAME` asks origin with `git ls-remote origin refs/heads/NAME` every 5
+  seconds and fetches nothing. git never prompts (`GIT_TERMINAL_PROMPT=0`, and ssh runs with
+  `BatchMode=yes` unless `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` names another). A
+  git call that takes longer than 15 seconds or the time left is stopped with its process
+  group, and a failed or stopped call shows git's first error line.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:
@@ -1898,7 +1903,7 @@ runtime/dev.log matches /(?i)\berror\b/ on line 7: Error: listen EADDRINUSE :::4
 $ kit wait --file runtime/job.log --quiet 5 --timeout 600
 runtime/job.log quiet for 5s: 48 KB, last line: done in 212s after 214.3s
 $ kit wait --changed dist --timeout 60
-dist added app.js, app.css; removed old.js after 3.1s
+dist added app.css, app.js; removed old.js after 3.1s
 $ kit wait --ref origin/main --timeout 900
 origin/main moved 50db54c → 1a2b3c4 after 312.4s
 ```
