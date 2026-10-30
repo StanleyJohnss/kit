@@ -19,7 +19,7 @@ use crate::capture::{ERRORS, ErrorLine, ended, open_out, read_capped, settle, si
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{self, End, Stop};
 use crate::project::{absolute, stamp, words};
-use crate::{img, tools};
+use crate::tools;
 
 /// The pidfiles of runs: `run-<kit pid>-<program pid>`.
 const PREFIX: &str = "run-";
@@ -79,29 +79,22 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
     let name = Path::new(program).file_name().unwrap_or(program).to_string_lossy().into_owned();
     let file = found(program, &cwd)
         .ok_or_else(|| missing(format!("{}: no such program", program.display())))?;
-    // An --out that names the program or a file an argument names would replace it.
-    if let Some(out) = &args.out {
-        let named = std::iter::once(file.clone())
-            .chain(args.command[1..].iter().map(|word| cwd.join(word)));
-        if named.into_iter().any(|path| img::same_file(out, &path)) {
-            return Err(usage(format!(
-                "--out {}: the output would replace a file the command names",
-                out.display()
-            )));
-        }
-    }
     if !cwd.is_dir() {
         return Err(gone(&cwd));
     }
-    process::stop_orphans(PREFIX)?;
     // Without --out, a new log named by the program and the local time.
     let stem = match words(&name) {
         stem if stem.is_empty() => format!("run-{}", stamp(false)),
         stem => format!("{stem}-{}", stamp(false)),
     };
-    let (path, log) = open_out(ctx.project.as_ref(), args.out.as_deref(), "run", &stem, None)?;
     // The program runs in a group of its own, so kit catches the signals and stops it itself.
+    // Caught from before open_out, so a signal until the program starts leaves no empty --out.
     let signals = process::Signals::catch();
+    let (path, log, unstarted) = open_out(ctx.project.as_ref(), args.out.as_deref(), "run", &stem)?;
+    process::stop_orphans(PREFIX)?;
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
     // The file kit found, so the check and the start agree; the program sees its name as given.
     let mut command = Command::new(&file);
     // One file description for both: their writes keep their order.
@@ -115,9 +108,12 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
     let deadline = deadline(timeout)?;
     let all: Vec<String> = args.command.iter().map(|word| lossy(word)).collect();
     let runner = Program { file: &file, words: &all, cwd: &cwd, log: &path, prefix: PREFIX };
+    let mut child = runner.start(&mut command)?;
+    // The program started: what it writes stays, also when its pidfile cannot be written.
+    unstarted.keep();
     // On a timeout or signal, stop_group; after the program exits, what it left running in its
     // group, such as an sccache server, goes on.
-    let (finished, forgotten) = runner.supervise(&mut command, deadline, Stop::Leave)?;
+    let (finished, forgotten) = runner.watch(&mut child, deadline, Stop::Leave)?;
     let (status, seconds) = settle(&path, signals, finished)?;
     forgotten?;
     // A program that exited 0 has no errors to show.
@@ -174,17 +170,6 @@ pub(crate) struct Program<'a> {
 pub(crate) type Supervised = (Result<(End, ExitStatus, f64)>, Result<()>);
 
 impl Program<'_> {
-    /// `start`, then `watch`.
-    pub(crate) fn supervise(
-        &self,
-        command: &mut Command,
-        deadline: Instant,
-        stop: Stop,
-    ) -> Result<Supervised> {
-        let mut child = self.start(command)?;
-        self.watch(&mut child, deadline, stop)
-    }
-
     /// Starts `command`, which runs `file`, in a process group of its own. A directory, file or
     /// `#!` interpreter that went away since kit checked them exits 2 or 3; another failure to
     /// start, such as a file without execute permission, is an error that holds the io::Error.
