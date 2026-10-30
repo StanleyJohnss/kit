@@ -493,7 +493,7 @@ The actions:
   `#fragment` (`open = "#/settings"` in a hash-routed app) stays in the same document: the
   page's `hashchange` handlers run, and there is no load or network wait. Then `on-open` runs.
   The steps before the first `open` run on the target, opened the same way; a file that starts
-  with `open` does not load the target.
+  with `open`, after its leading `clock` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
@@ -540,14 +540,30 @@ The actions:
   go with `--steps`) and saves `NAME.png` in the `--out` directory. Several widths add
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
+- `clock = "ISO"` fixes the page's `Date` from this step on, as `--clock` does and with its
+  formats. The `clock` steps at the start of the file, before any other step, act as
+  `--clock` for the whole run, the last one winning, so the first page already sees the
+  moment; with `--clock` or `[page] clock` also set, kit prints `kit: warning: the steps
+  file's leading clock replaces --clock` (or `[page] clock`). A later `clock` step sets the
+  moment at once in the current document and its same-origin frames (a frame whose content
+  security policy refuses `eval` keeps its clock), and in every later document of the tab,
+  where its script runs after kit's own (the clock, consent and `storage`) and before the
+  page's; it replaces the moment of an earlier `clock` step, and a failure to remove the
+  earlier step's script is a warning line. On a document that has no clock yet, because
+  neither `--clock` nor a leading `clock` step set one, the step installs the clock there:
+  `performance.now()` and the timestamps of `requestAnimationFrame` start again from 0, and
+  the timers the page set before the step can no longer be cleared by the page. A leading
+  `clock` step or `--clock` avoids that. When kit starts the view over in a fresh tab, the
+  steps run again.
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
 `timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
 sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
 step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
-`expect-text`, a `timeout` on `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`,
-`viewport`, `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one
+`expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
+`js`, `shot`, `reload`, `back`, `forward`, `viewport`, `clock`, `scroll = "top"`/`"bottom"`
+or a `press` without `on`, two captures that write one
 file, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
 URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
 step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
@@ -2921,7 +2937,8 @@ web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
-**`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
+**`deploy list`** prints the releases, oldest first, with ` live` after the live one and
+` rollback` after the one a bare rollback goes back to, and
 **`deploy unlock`** removes the lock that a deploy or rollback left on the host when it was
 stopped before its switch started, or that a switch which ended without a result left. It
 refuses while a switch still runs on the host. A release is a directory in `releases/` with
@@ -2930,7 +2947,7 @@ a name kit gives, `YYYYMMDDTHHMMSSZ-SHA`: `list`, `rollback` and pruning see no 
 ```toml
 [deploy]
 host = "web"                    # an alias from ~/.ssh/config, or USER@HOST
-path = "/srv/app"               # holds releases/, shared/, runs/, current and deploy.lock
+path = "/srv/app"               # holds releases/, shared/, runs/, current, history, deploy.lock
 paths = ["server", "package.json"]  # the paths of the commit to publish; all of it by default
 build = "pnpm build"            # run locally in the project root before the upload
 # publish = "dist"              # instead of paths: this directory's files make the release
@@ -3038,9 +3055,11 @@ removed old release 20261027T110312Z-0c9a7e1
      prints later reaches kit's log too. A failed switch records the last line of its error;
    - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
      verdict, the file `runs/ID.verdict`;
-   - on `ok`, keeps the release and removes the releases older than the newest `keep`, never
-     the live one or the one live before it, which a rollback goes back to. Only directories
-     with names kit gives (`YYYYMMDDTHHMMSSZ-SHA`) count and go, oldest first. A removal renames
+   - on `ok`, keeps the release, writes the history (below) and keeps `keep` releases, never
+     fewer than the new one and the one live before it, picked in this order: those two, the
+     history newest first, then the other releases newest first. A release rolled back from
+     thus goes before an older one that stayed good. Only directories with names kit gives
+     (`YYYYMMDDTHHMMSSZ-SHA`) count and go, oldest first. A removal renames
      the release to `NAME.partial` first, so a delete that fails partway leaves no half release
      in the list;
    - on `abort`, a failed `after` or no verdict in time, switches `current` back to the release
@@ -3109,7 +3128,7 @@ kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runt
 
 Every failure after kit reached the host ends with the outcome, also in `--json`, and a last
 line that says which release is live. One before the switch, under the lock, a failed build,
-upload or start, or a `rollback` that finds no release older than the live one, is the
+upload or start, or a bare `rollback` with no record of the release before the live one, is the
 `failure`; `current` is unchanged, `previous` and `live` name the release the host answered was
 live when kit took the lock, and the last line is the failure and that release:
 
@@ -3135,9 +3154,25 @@ it; when it cannot tell, a state without a heartbeat among the causes, kit says 
 release and names `deploy list` and `deploy unlock`. When the transaction's heartbeat goes
 stale without its final line, killed or with the host rebooted, kit says so once its wait for
 the final line runs out, or at once when the host knows it ended, and names `deploy list`
-and `deploy unlock`. `rollback` without RELEASE picks the
-release that was live before the live one was deployed, or, when that one is gone, the newest
-release older than the live one. It runs the same transaction with that release: a failed
+and `deploy unlock`. Each switch the host keeps writes `history` in the host's directory, in
+one rename: the releases that went live and were not rolled back from, oldest first, one per
+line, the last the release kit left live, without the releases that are gone. A history whose
+last line is not the release that was live, as when there is none or the host cannot read it,
+or after a switch by hand or by an older kit, starts again from the chain of
+`releases/NAME.previous` back from the release that was live. Then a deploy appends its
+release. A rollback cuts the lines after the last RELEASE, the release rolled back from among
+them, or appends RELEASE when the history lacks it, so a bare rollback after a rollback by name
+to a newer release returns to the release that was live. A switch back leaves the history
+as it was. `rollback` without RELEASE picks the line before the live one in the history, when
+its last line is the live one; else the one live before the live one was deployed
+(`releases/LIVE.previous`), the line before it once the chain restarts the history. When that
+names no release that exists, it fails with `HOST: no record of the release before LIVE: name
+one (kit deploy list)`; with no `current`, `HOST: nothing is live: name a release (kit deploy
+list)`; with `current` pointing elsewhere, `HOST: current points at "NAME", not at a release
+kit lists: name one (kit deploy list)`. kit never picks by name, since the newest older
+release may be the one rolled back from. So each bare rollback goes one release further back.
+It runs the same transaction with that
+release: a failed
 `after` or health check, or a signal, switches back to the release that was live and keeps the
 one it tried, and exits 1, or 128 + the signal. Every call is `ssh -o BatchMode=yes -o
 ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT kit ACTION ...` with kit's
@@ -3176,7 +3211,8 @@ is live), `rolled_back`, `removed` (the old releases, or the failed one after a 
 `error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
 transaction to the host, or the lock call failed) and `log`; for `rollback`, `release`
 (null when it picked none), `previous`, `health`, `failure`, `live`, `rolled_back`, `error`,
-`interrupted`, `settled` and `log`; for `list`, `live` and `releases`; for `unlock`,
+`interrupted`, `settled` and `log`; for `list`, `live`, `rollback` (the release a bare rollback picks, or null), `history`
+(oldest first) and `releases`; for `unlock`,
 `unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
