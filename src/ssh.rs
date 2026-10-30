@@ -83,9 +83,8 @@ pub struct ReadArgs {
     #[arg(long, value_name = "N", conflicts_with_all = ["unit", "container", "file", "disk"],
         value_parser = clap::value_parser!(u64).range(1..=10))]
     depth: Option<u64>,
-    /// Print each filesystem's size, use and free space, and the memory; with PATH, the sizes
-    /// of PATH and of the directories in it, biggest first.
-    /// PATH comes as --disk=PATH, so a bare --disk before the host leaves the host alone.
+    /// Print each filesystem's size, use and free space, and the memory; --disk=PATH prints
+    /// the sizes of PATH and of the directories in it, biggest first. PATH needs the `=`.
     #[arg(long, value_name = "PATH", num_args = 0..=1, require_equals = true)]
     disk: Option<Option<String>>,
     /// Lines from this time: 15m, 2h, 1d ago, or YYYY-MM-DD[ HH:MM[:SS]] on the host's clock.
@@ -313,13 +312,11 @@ fn remote_command(args: &ReadArgs) -> String {
     }
 }
 
-/// `grep [-rnI] -E [-i] -e REGEX` for `--grep`; `recursive` searches the text files under a
-/// directory and numbers the lines.
-fn grep(args: &ReadArgs, recursive: bool) -> Option<String> {
-    let tree = if recursive { " -rnI" } else { "" };
+/// grep's options for `--grep`: `-E [-i] -e REGEX`.
+fn grep(args: &ReadArgs) -> Option<String> {
     let case = if args.ignore_case { " -i" } else { "" };
     let pattern = args.grep.as_deref()?;
-    Some(format!("grep{tree} -E{case} -e {}", quote(pattern)))
+    Some(format!("-E{case} -e {}", quote(pattern)))
 }
 
 /// Runs `stages`, pairs of a shell variable's name and a command, as one pipeline whose last
@@ -420,14 +417,14 @@ fn container(args: &ReadArgs, name: &str) -> String {
     let lines = args.lines;
     let name = quote(name);
     let since = times(args, Time::docker);
-    let Some(grep) = grep(args, false) else {
+    let Some(options) = grep(args) else {
         return format!("docker logs --timestamps --tail {lines}{since} -- {name} 2>&1");
     };
     // grep would filter out docker's own error for a missing container.
     let logs = format!("docker logs --timestamps{since} -- {name} 2>&1");
     format!(
         "docker inspect --type container --format . -- {name} >/dev/null || exit\n{}",
-        last_matches(Some(&logs), &grep, lines)
+        last_matches(Some(&logs), &format!("grep {options}"), lines)
     )
 }
 
@@ -441,36 +438,45 @@ fn remote_path(path: &str) -> String {
     }
 }
 
-/// The errors of an entry below PATH that a user other than root meets in any system
-/// directory; `--ls` adds `No such file or directory` for an entry gone during the walk.
-const UNREADABLE: [&str; 2] = ["Permission denied", "Operation not permitted"];
+/// The errors of an entry below PATH that a walk meets: one a user other than root may not
+/// read, which any system directory holds, or one removed while the walk ran.
+const UNREADABLE: [&str; 3] =
+    ["Permission denied", "Operation not permitted", "No such file or directory"];
 
 /// Runs `command` with its output through the `filters` stages (see `pipeline`), and turns the
-/// lines of `programs` on stderr that end in one of `errors` into one `(N entries unreadable)`
-/// line after the output. Messages are in English (`LC_MESSAGES=C`), while LC_CTYPE stays the
-/// host's, so `grep -i` still folds the case of non-ASCII letters. A `path` that is missing,
-/// out of reach or a directory the user cannot list fails before anything runs, so only
-/// entries below it are counted. A failing filter fails the script; any other error line is
-/// printed and fails it with the command's code, or 1. Otherwise the script exits 0 when the
-/// command's code matches `fine`, a `case` pattern, or when every error was counted.
+/// lines of `programs` on stderr that end in one of `UNREADABLE` into one
+/// `(N entries unreadable)` line after the output. Messages are in English (`LC_MESSAGES=C`),
+/// while LC_CTYPE stays the host's, so `grep -i` still folds the case of non-ASCII letters. A
+/// `path` that is missing, out of reach or a directory the user cannot list fails before
+/// anything runs, and one gone after the walk fails after it, so only entries below it are
+/// counted. `adjust` runs on the stages' codes before they are checked. A failing filter
+/// fails the script; any other error line is printed and fails it with the command's code or
+/// with 1. Otherwise the script exits 0 when the command's code matches `fine`, a `case` pattern, or
+/// when every error was counted.
 fn unreadable(
     path: Option<&str>,
     programs: &[&str],
-    errors: &[&str],
     command: &str,
     filters: &[(&str, &str)],
     fine: &str,
+    adjust: &str,
 ) -> String {
-    let check = path.map_or(String::new(), |path| {
-        format!(
-            "[ -e {path} ] || [ -L {path} ] || {{ ls -d -- {path} >/dev/null; exit 1; }}\n\
-             [ ! -d {path} ] || {{ [ -r {path} ] && [ -x {path} ]; }} || \
-             {{ printf 'kit: %s: Permission denied\\n' {path} >&2; exit 1; }}\n"
+    let (check, gone) = path.map_or_else(Default::default, |path| {
+        (
+            format!(
+                "[ -e {path} ] || [ -L {path} ] || {{ ls -d -- {path} >/dev/null; exit 1; }}\n\
+                 [ ! -d {path} ] || {{ [ -r {path} ] && [ -x {path} ]; }} || \
+                 {{ printf 'kit: %s: Permission denied\\n' {path} >&2; exit 1; }}\n"
+            ),
+            format!(
+                "[ -e {path} ] || [ -L {path} ] || \
+                 {{ printf 'kit: %s: No such file or directory\\n' {path} >&2; exit 1; }}\n"
+            ),
         )
     });
     let counted: Vec<String> = programs
         .iter()
-        .flat_map(|program| errors.iter().map(move |error| format!("'{program}: '*': {error}'")))
+        .flat_map(|program| UNREADABLE.map(|error| format!("'{program}: '*': {error}'")))
         .collect();
     let arms = format!(
         "{}) n=$((n + 1)) ;;\n?*) printf '%s\\n' \"$x\" >&2; other=1 ;;\n",
@@ -486,6 +492,7 @@ fn unreadable(
          export LC_MESSAGES=C LANGUAGE=\n\
          {check}n=0 other=\n\
          {}\
+         {gone}{adjust}\n\
          [ $n = 0 ] || echo \"($n entries unreadable)\"\n\
          for x in{codes}; do [ \"$x\" = 0 ] || exit ${{x:-1}}; done\n\
          [ -z \"$other\" ] || {{ [ \"${{c:-0}}\" = 0 ] && exit 1; exit $c; }}\n\
@@ -506,27 +513,28 @@ const HUMAN: &str = r#"function h(k, u, r) { u = "KMGTP"; for (;;) { r = sprintf
 fn file(args: &ReadArgs, path: &str) -> String {
     let lines = args.lines;
     let path = remote_path(path);
-    let (Some(grep), Some(tree)) = (grep(args, false), grep(args, true)) else {
+    let Some(options) = grep(args) else {
         return format!(
             "if [ -d {path} ]; then printf 'kit: %s is a directory\\n' {path} >&2; exit 64; fi\n\
              tail -n {lines} -- {path}"
         );
     };
-    // awk reads on past the first N matches, so grep ends by itself and its code is its own.
+    // awk quits after N matches, so grep stops early on a large tree, and exits 3 to say so:
+    // grep's 141 (SIGPIPE) is then the cut, not a failure.
     let filter = format!(
-        r#"awk 'NR > {lines} {{ more = 1; next }} {{ sub(/:[0-9]+:/, "& "); print }} END {{ if (more) print "(more matches; the first {lines} shown)" }}'"#
+        r#"awk 'NR > {lines} {{ more = 1; exit }} {{ sub(/:[0-9]+:/, "& "); print }} END {{ if (more) {{ print "(more matches; the first {lines} shown)"; exit 3 }} }}'"#
     );
     let search = unreadable(
         Some(&path),
         &["grep"],
-        &UNREADABLE,
-        &format!("{tree} -- {path}"),
+        &format!("grep -rnI {options} -- {path}"),
         &[("a", &filter)],
         "0|1",
+        "[ \"$a\" = 3 ] && { a=0; [ \"$c\" = 141 ] && c=0; }",
     );
     format!(
         "if [ -d {path} ]; then\n{search}\nfi\n{}",
-        last_matches(None, &format!("{grep} -- {path}"), lines)
+        last_matches(None, &format!("grep {options} -- {path}"), lines)
     )
 }
 
@@ -544,9 +552,8 @@ fn ls(args: &ReadArgs, path: &str) -> String {
          else {stat} -- {path}; fi"
     );
     let sed = r#"sed -E -e "s/ '(.*)' -> '(.*)'\$/ \1 -> \2/" -e 's/ ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}):[0-9.]+ [-+][0-9]{4} (\.\/)?/ \1 /'"#;
-    let errors = [UNREADABLE[0], UNREADABLE[1], "No such file or directory"];
     let filters = [("e", sed), ("o", "LC_ALL=C sort -k 6")];
-    unreadable(Some(&path), &["find", "stat"], &errors, &command, &filters, "0")
+    unreadable(Some(&path), &["find", "stat"], &command, &filters, "0", "")
 }
 
 /// `--disk`: a line `MOUNT SIZE USED FREE USE% TYPE` for each filesystem, without those that
@@ -559,7 +566,7 @@ fn disk(args: &ReadArgs, path: Option<&str>) -> String {
             r#"awk '{HUMAN} NR > 1 && $2 !~ /^({skip})$/ && !seen[$1]++ {{ m = $7; for (i = 8; i <= NF; i++) m = m " " $i; print m, h($3), h($4), h($5), $6, $2 }}' &&
 awk '{HUMAN} /^MemTotal:/ {{ t = $2 }} /^MemAvailable:/ {{ a = $2 }} /^SwapTotal:/ {{ st = $2 }} /^SwapFree:/ {{ sf = $2 }} END {{ printf "memory %s, %s used, %s available; swap %s, %s used\n", h(t), h(t - a), h(a), h(st), h(st - sf) }}' /proc/meminfo"#
         );
-        return unreadable(None, &["df"], &UNREADABLE, "df -PTk", &[("a", &filter)], "0");
+        return unreadable(None, &["df"], "df -PTk", &[("a", &filter)], "0", "");
     };
     let path = remote_path(path);
     // awk reads on past the first N, so sort ends by itself.
@@ -568,8 +575,9 @@ awk '{HUMAN} /^MemTotal:/ {{ t = $2 }} /^MemAvailable:/ {{ a = $2 }} /^SwapTotal
         args.lines
     );
     let filters = [("o", "sort -rn"), ("a", filter.as_str())];
-    let du = format!("du -x -k -d 1 -- {path}");
-    unreadable(Some(&path), &["du"], &UNREADABLE, &du, &filters, "0")
+    // -H follows PATH when it is a link, as --ls does.
+    let du = format!("du -H -x -k -d 1 -- {path}");
+    unreadable(Some(&path), &["du"], &du, &filters, "0", "")
 }
 
 /// What kit runs on a host: the input it feeds to `interpreter` through stdin.

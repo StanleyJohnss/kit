@@ -3072,10 +3072,11 @@ or path with spaces and quotes needs no quoting of its own:
 - `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
   path, or one starting with `~/`, is in the ssh user's home directory; the same holds for
   `--ls` and `--disk`. A directory with `--grep` runs `grep -rnIE -e REGEX -- DIR`, which
-  skips binary files, and prints the first N matches, not the last, as `path:line: text`,
-  then `(more matches; the first N shown)` when there were more. grep still searches the
-  whole directory, so its exit code is its own. A directory without
-  `--grep` prints `kit: PATH is a directory` and exits 2.
+  skips binary files with GNU grep (BusyBox grep searches them too), and prints the first N matches, not the last, as `path:line: text`,
+  then `(more matches; the first N shown)` when there were more; grep stops there. grep
+  searches every filesystem below DIR, `/proc` and `/sys` too, which BusyBox grep cannot
+  exclude, so pick a DIR below them rather than `/`. A directory without `--grep` prints
+  `kit: PATH is a directory` and exits 2.
 - `--ls PATH` prints a file's own line, or the entries of a directory (or of the one a link
   points to) down to `--depth` levels (1 to 10, default 1), sorted by name with `LC_ALL=C`:
   `-rw-r--r-- root:root 13 2026-10-30 18:42 hostname`, mode, owner and group, bytes,
@@ -3088,16 +3089,18 @@ or path with spaces and quotes needs no quoting of its own:
   `memory TOTAL, USED used, AVAIL available; swap TOTAL, USED used` from `/proc/meminfo`.
   `--disk=PATH` (with `=`, so a `--disk` before ALIAS leaves ALIAS alone) prints the sizes of
   PATH and of the directories in it, biggest first, the first `--lines` of them, from
-  `du -x -k -d 1`, which stays on PATH's filesystem. Sizes are rounded before the unit is
+  `du -H -x -k -d 1`, which follows PATH when it is a link, as `--ls` does, and stays on
+  PATH's filesystem. Sizes are rounded before the unit is
   chosen: `1.0M`, never `1024K`.
 - `--grep` over a directory, `--ls` and `--disk` meet entries the ssh user cannot read. kit
-  counts the `Permission denied` and `Operation not permitted` errors of grep, find, stat, du
-  and df, and for `--ls` also `No such file or directory` of an entry removed during the
-  walk, into one `(N entries unreadable)` line after the output, and exits 0 for them. These
-  commands run with `LC_MESSAGES=C`, and an `LC_ALL` moves to `LC_CTYPE`, so the messages are
-  English on any host while `grep -i` keeps the host's case rules. PATH itself must be there
-  and, for a directory, readable and searchable: otherwise kit prints the host's message, or
-  `kit: PATH: Permission denied`, and exits 1. Any other error, also of awk, sed or sort that
+  counts the `Permission denied`, `Operation not permitted` and `No such file or directory`
+  (an entry removed during the walk) errors of grep, find, stat, du and df into one
+  `(N entries unreadable)` line after the output, and exits 0 for them. These commands run
+  with `LC_MESSAGES=C`, and an `LC_ALL` moves to `LC_CTYPE`, so the messages are English on
+  any host while `grep -i` keeps the host's case rules. PATH itself must be there and, for a
+  directory, readable and searchable: otherwise kit prints the host's message, or
+  `kit: PATH: Permission denied`, and exits 1; a PATH gone by the end of the walk prints
+  `kit: PATH: No such file or directory` and exits 1. Any other error, also of awk, sed or sort that
   shape the output, is printed and exits 1.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
