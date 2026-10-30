@@ -555,7 +555,7 @@ fn remake(
 }
 
 /// `image` over a background of `bg`: opaque, unless `bg` is not.
-fn flatten(image: &DynamicImage, bg: Rgba<u8>) -> DynamicImage {
+pub(crate) fn flatten(image: &DynamicImage, bg: Rgba<u8>) -> DynamicImage {
     let mut rgba = image.to_rgba8();
     let [r, g, b, back] = bg.0.map(u32::from);
     for pixel in rgba.pixels_mut() {
@@ -619,7 +619,7 @@ fn convert(ctx: &Ctx, args: ConvertArgs) -> Result<()> {
 }
 
 /// ffmpeg with the libwebp encoder, which writes lossy WebP; looked up once.
-fn webp_ffmpeg() -> Result<PathBuf> {
+pub(crate) fn webp_ffmpeg() -> Result<PathBuf> {
     static FOUND: OnceLock<PathBuf> = OnceLock::new();
     if let Some(ffmpeg) = FOUND.get() {
         return Ok(ffmpeg.clone());

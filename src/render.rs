@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use crate::Ctx;
 use crate::browser::{self, View};
+use crate::film::SWITCHES;
 use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_json, usage};
 use crate::page::{self, Load, Page, Setup, Stop, evaluate};
@@ -51,9 +52,18 @@ pub struct Args {
     #[arg(long, value_delimiter = ',', ignore_case = true)]
     scheme: Vec<Scheme>,
     /// png, png8 (256 colours), jpeg or webp, with an optional quality such as jpeg:90 or
-    /// webp:86 (lossy, HTML only).
+    /// webp:86 (lossy).
     #[arg(long)]
     format: Option<Format>,
+    /// The icon sides in pixels, comma-separated [default: 16,32,180,1024].
+    #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u32).range(1..))]
+    sizes: Vec<u32>,
+    /// A colour behind the icon's mark: #rgb, #rrggbb, #rrggbbaa, white or black.
+    #[arg(long, value_name = "COLOR", value_parser = img::color)]
+    bg: Option<image::Rgba<u8>>,
+    /// The margin around the icon's mark, as a share of the side: 0 or more, under 0.5.
+    #[arg(long, value_name = "RATIO", value_parser = pad)]
+    pad: Option<f64>,
     /// Exit 1 when a file is larger than this many KB; 0 turns the preset's limit off.
     #[arg(long, value_name = "KB")]
     max_kb: Option<u64>,
@@ -122,9 +132,31 @@ fn defaults(preset: Option<Preset>) -> Defaults {
     }
 }
 
-/// The icon files drawn from one square SVG: name and side.
-const ICONS: &[(&str, u32)] =
-    &[("favicon-16", 16), ("favicon-32", 32), ("apple-touch-icon", 180), ("icon-1024", 1024)];
+/// The icon sides drawn from one square SVG without `--sizes`.
+const ICON_SIZES: &[u32] = &[16, 32, 180, 1024];
+
+/// The file name of the icon with `side` pixels.
+fn icon_name(side: u32) -> String {
+    match side {
+        180 => "apple-touch-icon".into(),
+        16 | 32 | 48 => format!("favicon-{side}"),
+        side => format!("icon-{side}"),
+    }
+}
+
+fn pad(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(pad) if (0.0..0.5).contains(&pad) => Ok(pad),
+        _ => Err(format!("{text}: use a ratio of 0 or more and under 0.5, such as 0.19")),
+    }
+}
+
+/// How icons are drawn: their sides, the colour behind the mark and the margin around it.
+struct Icons {
+    sizes: Vec<u32>,
+    bg: Option<image::Rgba<u8>>,
+    pad: f64,
+}
 
 #[derive(Clone)]
 struct Param {
@@ -204,6 +236,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if !template.is_file() {
         return Err(usage(format!("{}: no such file", template.display())));
     }
+    // Chromium would only fail on it after starting, with net::ERR_ACCESS_DENIED.
+    if let Err(error) = std::fs::File::open(template) {
+        return Err(usage(format!("{}: {error}", template.display())));
+    }
     let svg = img::is_svg(template);
     let html = template
         .extension()
@@ -216,17 +252,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let dpr = args.dpr.unwrap_or(preset.dpr);
     browser::check_dpr(Some(dpr))?;
     let named = args.out.as_deref().map(Format::of_path).transpose()?.flatten();
-    // render takes lossy WebP only from Chromium, so the card preset draws an SVG as lossless.
-    let fallback = match preset.format {
-        Format::Webp(Some(_)) if svg => Format::Webp(None),
-        format => format,
-    };
-    let format = Format::choose(args.format, named, fallback)?;
+    let format = Format::choose(args.format, named, preset.format)?;
     let max_kb = args.max_kb.unwrap_or(preset.max_kb);
+    if args.preset != Some(Preset::Icons)
+        && (!args.sizes.is_empty() || args.bg.is_some() || args.pad.is_some())
+    {
+        return Err(usage("--sizes, --bg and --pad are for --preset icons"));
+    }
+    // Chromium encodes an HTML template's lossy WebP; ffmpeg encodes an SVG's.
     if let (Format::Webp(Some(_)), true) = (format, svg) {
-        return Err(usage(
-            "lossy WebP comes from Chromium: an HTML template, or webp for lossless",
-        ));
+        img::webp_ffmpeg()?;
     }
     let jobs = match &args.batch {
         Some(_) if args.preset == Some(Preset::Icons) => {
@@ -251,12 +286,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 || args.selector.is_some()
             {
                 return Err(usage(
-                    "--preset icons has fixed sizes: --width, --height, --dpr, --scheme and \
-                     --selector do not apply; the dark set comes from the SVG's \
+                    "--preset icons takes its sides from --sizes: --width, --height, --dpr, \
+                     --scheme and --selector do not apply; the dark set comes from the SVG's \
                      prefers-color-scheme style or --param dark:K=V",
                 ));
             }
-            icons(template, &args.params, format)?
+            let sizes = match args.sizes.is_empty() {
+                true => ICON_SIZES.to_vec(),
+                false => args.sizes.clone(),
+            };
+            let settings = Icons { sizes, bg: args.bg, pad: args.pad.unwrap_or(0.0) };
+            icons(template, &args.params, &settings, format)?
         }
         (_, true) => {
             if !args.scheme.is_empty() || args.selector.is_some() || args.height.is_some() {
@@ -278,7 +318,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         img::check_size(drawn.image.width(), drawn.image.height(), format)?;
     }
     let mut files = Vec::new();
-    let paths = output_paths(ctx, template, args.out.as_deref(), named.is_some(), &drawn, format)?;
+    let out = args.out.as_deref();
+    let paths = output_paths(ctx, template, out, named.is_some(), &args.params, &drawn, format)?;
     if let Some(path) = repeated(&paths) {
         return Err(usage(format!("two images would be written to {}", path.display())));
     }
@@ -523,28 +564,37 @@ fn draw_svg(
     Ok(drawn)
 }
 
-/// The icon files from a square SVG, in each of its versions. iOS fills the transparent pixels
-/// of a home-screen icon with black, so the 180 px one warns about them unless JPEG puts them
-/// on white.
-fn icons(path: &Path, params: &[Param], format: Format) -> Result<Vec<Drawn>> {
+/// The icon files from a square SVG, in each of its versions: the mark (1 − 2·pad) of the side,
+/// centred, over the background. iOS fills the transparent pixels of a home-screen icon with
+/// black, so the 180 px one warns about them unless an opaque background or JPEG fills them.
+fn icons(path: &Path, params: &[Param], settings: &Icons, format: Format) -> Result<Vec<Drawn>> {
     let opaque = matches!(format, Format::Jpeg(_));
     let mut drawn: Vec<Drawn> = Vec::new();
     for (suffix, filled) in versions(&read_svg(path)?, params)? {
-        for &(name, side) in ICONS {
+        for &side in &settings.sizes {
             let mut warnings = Vec::new();
             let first = drawn.is_empty();
+            let mark = (f64::from(side) * (1.0 - 2.0 * settings.pad)).round().max(1.0) as u32;
             let image = img::draw_svg(path, filled.as_bytes(), |width, height| {
                 if first && (width - height).abs() > 0.01 {
                     warnings.push(format!("the SVG is {width}x{height}, stretched to a square"));
                 }
                 img::check_size(side, side, format)?;
-                Ok((side, side))
+                Ok((mark, mark))
             })?;
-            let transparent = || image.pixels().any(|pixel| pixel[3] < u8::MAX);
+            let mut canvas = image::RgbaImage::new(side, side);
+            let at = i64::from((side - mark) / 2);
+            image::imageops::replace(&mut canvas, &image, at, at);
+            let image = match settings.bg {
+                Some(bg) => img::flatten(&DynamicImage::ImageRgba8(canvas), bg),
+                None => DynamicImage::ImageRgba8(canvas),
+            };
+            let name = icon_name(side);
+            let transparent =
+                || image.as_rgba8().is_some_and(|image| image.pixels().any(|p| p[3] < u8::MAX));
             if name == "apple-touch-icon" && !opaque && transparent() {
                 warnings.push("transparent pixels, which iOS shows black".into());
             }
-            let image = DynamicImage::ImageRgba8(image);
             let mut icon = Drawn::new(format!("{name}{suffix}"), image, (side, side), warnings);
             icon.whole = true;
             drawn.push(icon);
@@ -593,7 +643,7 @@ fn capture_html(
     setup.init = None;
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
-    let drawn = browser::run(&chromium.path, timeout, &[], async |browser| {
+    let drawn = browser::run(&chromium.path, timeout, &SWITCHES, async |browser| {
         let mut drawn = Vec::new();
         for job in jobs {
             let made = async || {
@@ -723,6 +773,20 @@ const READY: &str = "(async () => {
   return true;
 })()";
 
+/// Eight hex digits of FNV-1a over the parameters' last values, sorted; None without any.
+fn params_hash(params: &[Param]) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for param in params.iter().rev() {
+        let key = format!("{}{}=", if param.dark { "dark:" } else { "" }, param.key);
+        if !lines.iter().any(|line| line.starts_with(&key)) {
+            lines.push(format!("{key}{}", param.value));
+        }
+    }
+    lines.sort();
+    let hash = crate::dev::fnv1a(lines.join("\0").as_bytes()) as u32;
+    (!lines.is_empty()).then(|| format!("{hash:08x}"))
+}
+
 /// The first path that names the same file as an earlier one: `a//b` is `a/b`, and on the Mac's
 /// case-insensitive disk `Post` is `post`.
 fn repeated(paths: &[PathBuf]) -> Option<&PathBuf> {
@@ -746,12 +810,14 @@ const FONTS: &str = "(() => {
 
 /// One path per image. `--out` with an image extension (`named`) is the file of a single image;
 /// with several, their suffixes go before its extension. Any other `--out` is a directory.
-/// Icons and `--batch` images keep their names; other images are named after the template.
+/// Icons and `--batch` images keep their names; other images are named after the template, and
+/// without `--out` also after a hash of the parameters, so renders with other values keep theirs.
 fn output_paths(
     ctx: &Ctx,
     template: &Path,
     out: Option<&Path>,
     named: bool,
+    params: &[Param],
     drawn: &[Drawn],
     format: Format,
 ) -> Result<Vec<PathBuf>> {
@@ -775,6 +841,10 @@ fn output_paths(
             stem if stem.is_empty() => "render".into(),
             stem => stem,
         },
+    };
+    let stem = match (out, params_hash(params)) {
+        (None, Some(hash)) => format!("{stem}-{hash}"),
+        _ => stem,
     };
     // A named --out keeps its own extension, .jpeg or .PNG as given.
     let extension = match out.and_then(Path::extension) {

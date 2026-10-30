@@ -1138,8 +1138,10 @@ public/og/blog/first-post.png 1200x630 179 KB
 ```
 
 - **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
-  string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for fonts,
-  `window.ready` (a promise, or a function kit calls with the parameters) and the fonts it
+  string and in `window.KIT_PARAMS`, with `kit film`'s switches: the template can read its
+  sibling files with XHR and `fetch` and the rules of its linked stylesheets, and text is
+  drawn unhinted, as Sundial's renderer draws it. Fonts and scripts from sibling folders load
+  either way. It waits for the network to go quiet, then for fonts, `window.ready` (a promise, or a function kit calls with the parameters) and the fonts it
   adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
   or a short `--timeout` has used the time up. Fonts still loading are a warning, and so is
   a page that stopped answering after the capture, so that a reload could not be ruled out. A
@@ -1172,13 +1174,16 @@ public/og/blog/first-post.png 1200x630 179 KB
   printing them; `--max-kb 0` turns a preset's limit off.
 - `--format png|png8|jpeg[:Q]|webp[:Q]`, or the extension of `--out`, picks the format.
   `png8` is a PNG of 256 colours that NeuQuant picks, with Floyd-Steinberg dithering. `webp`
-  is lossless, and `webp:Q` lossy at quality Q, which Chromium encodes, so an SVG template
-  exits with 2 on it. JPEG has no transparency, so transparent pixels go on white; PNG and
-  WebP keep them.
+  is lossless, and `webp:Q` lossy at quality Q, which Chromium encodes for an HTML template
+  and ffmpeg's libwebp for an SVG one (exit 3 without it). JPEG has no transparency, so
+  transparent pixels go on white; PNG and WebP keep them.
 - Files go to `render/` in the output directory, named after the template (`render` when its
-  name has no letters, digits or underscores). A `--out` with an image extension is the file of
-  a single image, and several images put their suffix (`-dark`) before its extension; any other
-  `--out` is a directory. An image too large for its format exits with 2 before any file is
+  name has no letters, digits or underscores) and, with `--param`, a hash of the parameters'
+  values, such as `og-1a2b3c4d.png`, so renders with other values do not overwrite each
+  other. Without `--param`, or with a `--out` directory, the name is `og.png`. A `--out` with
+  an image extension is the file of a single image, and several images put their suffix
+  (`-dark`) before its extension; any other `--out` is a directory. A template kit cannot
+  read exits with 2. An image too large for its format exits with 2 before any file is
   written. A save that fails stops the command after the files already written are listed.
 
 Presets set defaults that the flags override:
@@ -1193,14 +1198,20 @@ Presets set defaults that the flags override:
 - `og` warns about a file that is not 1200×630. It writes a palette PNG as folio does with
   sharp, so art cards keep under 250 KB (a 1200×630 gradient: 180 KB, 320 KB in full colour);
   `--format png` gives full colour and `--format jpeg:90` Sundial's JPEG.
-- `card` writes lossy WebP at quality 86, as the projects' cards were, and lossless WebP from
-  an SVG template, which Chromium does not draw.
-- `icons` draws a square SVG, such as `favicon.svg`, to `favicon-16.png`, `favicon-32.png`,
-  `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. An SVG
-  with a `prefers-color-scheme` rule, or a `dark:` parameter, also gets the dark set,
+- `card` writes lossy WebP at quality 86, as the projects' cards were, from an HTML or an SVG
+  template.
+- `icons` draws a square SVG, such as `favicon.svg`, at each side of `--sizes`, by default
+  16,32,180,1024, and `--out` is their directory. The 180 px icon is `apple-touch-icon.png`,
+  16, 32 and 48 are `favicon-N.png`, and the others `icon-N.png`. `--bg COLOR` (as in
+  `kit img`) fills the square behind the mark, and `--pad RATIO`, from 0 up to but not
+  including 0.5, leaves that share of the side on each edge, so the mark takes (1 − 2·pad) of
+  it, centred: acme-dashboard's icons are `--sizes 180,192,512 --bg '#121314' --pad 0.19`
+  (mark 0.62) and its maskable one `--sizes 512 --pad 0.25` (mark 0.5). An SVG with a
+  `prefers-color-scheme` rule, or a `dark:` parameter, also gets the dark set,
   `favicon-16-dark.png` and so on. It warns once about an SVG that is not square and, unless
-  JPEG puts them on white, about transparent pixels in the 180 px icon, which iOS shows black.
-  `--width`, `--height`, `--dpr`, `--scheme` and `--selector` exit with 2.
+  an opaque `--bg` or JPEG fills them, about transparent pixels in the 180 px icon, which iOS
+  shows black. `--width`, `--height`, `--dpr`, `--scheme` and `--selector` exit with 2, and
+  so do `--sizes`, `--bg` and `--pad` without `--preset icons`.
 
 Sources:
 
