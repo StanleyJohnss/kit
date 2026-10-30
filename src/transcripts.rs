@@ -95,6 +95,41 @@ pub fn sources(since: Option<SystemTime>) -> Result<Vec<Source>> {
     Ok(found)
 }
 
+/// One transcript file named by its path: Codex's when its name starts with `rollout-`, it is
+/// compressed or its first line is a `session_meta`, else Claude's. A folder is an error.
+pub fn source(path: &Path) -> io::Result<Source> {
+    let path = fs::canonicalize(path)?;
+    let meta = fs::metadata(&path)?;
+    if !meta.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // A file that cannot be opened here fails when it is read.
+    let first = || -> Option<Vec<u8>> {
+        let mut line = Vec::new();
+        BufReader::new(File::open(&path).ok()?.take(1 << 20)).read_until(b'\n', &mut line).ok()?;
+        Some(line)
+    };
+    let codex = name.starts_with("rollout-")
+        || name.ends_with(".zst")
+        || first().is_some_and(|line| memmem::find(&line, b"\"type\":\"session_meta\"").is_some());
+    let kind = if codex { Kind::Codex } else { Kind::Claude };
+    Ok(Source { path, kind, size: meta.len() })
+}
+
+/// The transcripts under a folder, such as a Claude session's `subagents/`.
+pub fn under(dir: &Path) -> Vec<Source> {
+    let mut found = Vec::new();
+    walk(dir, Kind::Claude, None, &mut HashSet::new(), &mut found);
+    found
+}
+
+/// Every item of one transcript in file order; an error when the file cannot be read.
+pub fn each(source: &Source, emit: &mut impl FnMut(Item)) -> io::Result<()> {
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    read(source, &[], &home, None, emit)
+}
+
 fn walk(
     dir: &Path,
     kind: Kind,
