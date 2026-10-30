@@ -1,6 +1,8 @@
 //! An origin server reached past its CDN: a pinned IP for the site's host, a CA file added to
 //! the platform's roots, and headers sent only to that host over https. `kit site check --live`
-//! uses it, and deploy's health check is to use it for `health_resolve` and `health_cacert`.
+//! uses it. Deploy's `health_resolve` does not: from box the proxy covers every public IP, so
+//! deploy asks a pinned health URL with curl on the deploy host instead; it reads
+//! `health_cacert` with `certificates`.
 //!
 //! reqwest's `resolve()` changes only its own DNS lookup. Behind `HTTPS_PROXY` the proxy picks
 //! the address by the host's name, whatever IP kit asks for, so kit pins a host only where it
@@ -48,7 +50,8 @@ impl Origin {
     ) -> Result<Origin> {
         let host = url.host_str().unwrap_or_default().to_owned();
         let ip = resolve.map(|resolve| pin(url, resolve)).transpose()?;
-        let roots = cacert.map(certificates).transpose()?.unwrap_or_default();
+        let roots = cacert.map(|path| certificates(path, "--cacert")).transpose()?;
+        let roots = roots.unwrap_or_default();
         let mut map = HeaderMap::new();
         for header in headers {
             let parsed = header.split_once(':').and_then(|(name, value)| {
@@ -153,10 +156,11 @@ fn pin(url: &Url, resolve: &str) -> Result<IpAddr> {
 }
 
 /// The certificates of a PEM file, each checked as a trust anchor so a bad one exits 2 here on
-/// every platform; a file kit cannot read, or one without a certificate, exits 2 too.
-fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+/// every platform; a file kit cannot read, or one without a certificate, exits 2 too. `name`,
+/// the flag or setting, leads the error.
+pub(crate) fn certificates(path: &Path, name: &str) -> Result<Vec<CertificateDer<'static>>> {
     let invalid =
-        |error: &dyn std::fmt::Display| usage(format!("--cacert {}: {error}", path.display()));
+        |error: &dyn std::fmt::Display| usage(format!("{name} {}: {error}", path.display()));
     let bytes = std::fs::read(path).map_err(|error| invalid(&error))?;
     let roots: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(&bytes).collect();
     let roots = roots.map_err(|error| invalid(&error))?;

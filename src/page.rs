@@ -89,7 +89,49 @@ pub struct PageConfig {
     /// The paths of the project's pages: `kit site check` takes them instead of the sitemap's,
     /// and `kit shot --pages` shoots them.
     #[serde(default)]
-    pub pages: Vec<String>,
+    pub pages: Pages,
+}
+
+/// `pages` in `[page]` or `[dev.servers.NAME]`: a list of paths, or `"sitemap"`, the pages of
+/// the site's sitemap.
+#[derive(Debug)]
+pub enum Pages {
+    List(Vec<String>),
+    Sitemap,
+}
+
+impl Default for Pages {
+    fn default() -> Pages {
+        Pages::List(Vec::new())
+    }
+}
+
+impl Pages {
+    /// The listed paths; none for the sitemap, which `kit site check` reads without a list.
+    pub fn listed(&self) -> &[String] {
+        match self {
+            Pages::List(paths) => paths,
+            Pages::Sitemap => &[],
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Pages {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged, expecting = "a list of paths or \"sitemap\"")]
+        enum Raw {
+            List(Vec<String>),
+            Word(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::List(paths) => Ok(Pages::List(paths)),
+            Raw::Word(word) if word == "sitemap" => Ok(Pages::Sitemap),
+            Raw::Word(word) => Err(serde::de::Error::custom(format!(
+                "pages = {word:?}: a list of paths or \"sitemap\""
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -550,6 +592,31 @@ pub struct Shown {
     pub document: String,
 }
 
+/// A rectangle of the page in CSS pixels, from its top left corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// What a capture takes.
+#[derive(Clone, Copy)]
+pub enum Area {
+    /// The part of the page the view, emulated as this one, shows now, at the page's zoom.
+    Viewport(View),
+    /// `clip`, painted beyond the viewport when `beyond`: a clip outside the viewport needs it.
+    Page { clip: Clip, beyond: bool },
+}
+
+/// The format of a capture: PNG, or JPEG of a quality from 1 to 100.
+#[derive(Clone, Copy)]
+pub enum Grab {
+    Png,
+    Jpeg(u8),
+}
+
 impl Page {
     /// The Chromium page, for what kit does through CDP alone.
     pub fn cdp(&self) -> Result<&chromiumoxide::Page, Stop> {
@@ -607,6 +674,13 @@ impl Page {
     pub async fn resize(&self, view: View) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.resize(view).await,
+        }
+    }
+
+    /// The pixels of `area` at the view's device pixel ratio, encoded as `grab` says.
+    pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.capture(area, grab).await,
         }
     }
 
@@ -1022,7 +1096,7 @@ async fn open_with<T>(
         }));
     }
     let value = value?;
-    // The listeners take the errors already sent before the list is read.
+    // The listener task takes the errors the browser already sent before the list is read.
     tokio::task::yield_now().await;
     let errors = watch.net.lock().unwrap().errors().to_vec();
     Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
@@ -1043,7 +1117,7 @@ impl Watch {
     /// the main frame, or now for a new document that came without one.
     pub fn pending(&self) -> Option<Instant> {
         let (document, seen) = self.document.lock().unwrap().clone();
-        let (requested, (current, _)) = {
+        let (requested, current) = {
             let net = self.net.lock().unwrap();
             (net.requested_at(seen), net.current())
         };
@@ -1117,16 +1191,15 @@ impl Watch {
         settle(page, &self.load, deadline, &self.warnings).await
     }
 
-    /// Waits until no request of the page has been in flight for 500 ms since now, as network
-    /// idle, for 3 s at most and not past `deadline`, so that an event stream, a long poll or
-    /// a dev server's reload socket costs no more; a network still busy then is a warning.
+    /// Waits until no request that network idle counts has been in flight for 500 ms since
+    /// now, for 3 s at most and not past `deadline`, so that a long poll or a request that
+    /// never ends costs no more; a network still busy then is a warning.
     async fn quiet(&self, deadline: Instant) {
         let start = Instant::now();
         let until = (start + Duration::from_secs(3)).min(deadline.max(start));
         loop {
-            let (busy, changed) = self.net.lock().unwrap().busy();
-            let since = changed.map_or(start, |changed| changed.max(start));
-            if !busy && since.elapsed() >= Duration::from_millis(500) {
+            let quiet = self.net.lock().unwrap().quiet_since(start);
+            if quiet.is_some_and(|quiet| quiet >= net::QUIET) {
                 return;
             }
             if Instant::now() >= until {
@@ -1139,9 +1212,9 @@ impl Watch {
         }
     }
 
-    /// Waits for network idle in the document now shown: like Playwright's networkidle, no
-    /// requests for 500 ms. After `from`, the document and the count of requests the work runs
-    /// on, the document must be another one, and none comes when all the requests since failed.
+    /// Waits for network idle in the document now shown, as `Net::idle` counts it. After
+    /// `from`, the document and the count of requests the work runs on, the document must be
+    /// another one, and none comes when all the requests since failed.
     async fn idle(
         &self,
         from: Option<(Option<String>, usize)>,
@@ -1149,11 +1222,14 @@ impl Watch {
         name: &str,
     ) -> Result<Option<String>, Stop> {
         loop {
-            let (current, idle) = self.net.lock().unwrap().current();
+            let (current, idle, failed) = {
+                let net = self.net.lock().unwrap();
+                let failed = from.as_ref().and_then(|(_, seen)| net.all_failed_since(*seen));
+                (net.current(), net.idle(), failed)
+            };
             let new = match &from {
                 Some((document, _)) if current != *document => true,
                 Some((_, seen)) => {
-                    let failed = self.net.lock().unwrap().all_failed_since(*seen);
                     if let Some(count) = failed {
                         self.document.lock().unwrap().1 = seen + count;
                         return Ok(None);
