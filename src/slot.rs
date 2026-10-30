@@ -143,6 +143,27 @@ pub fn replace(timeout: Duration) -> Result<Slot> {
     acquire("replace", 1, 1, timeout)
 }
 
+/// The `kit issue file` slot of this user for the repository `slug`, held from listing the open
+/// issues to creating the new one, so two runs cannot both find none similar and both create.
+pub fn issue_file(slug: &str, timeout: Duration) -> Result<Slot> {
+    acquire(&format!("issue-file-{}", lock_name(slug)), 1, 1, timeout)
+}
+
+/// `slug` as a file name: lower case, as Gitea compares names; `/` as `--`, which a Gitea owner
+/// can neither contain nor end before; any other byte outside `[a-z0-9._-]` as `%XX`. Two slugs
+/// of one repository give one name, and two repositories never share one.
+fn lock_name(slug: &str) -> String {
+    let mut name = String::new();
+    for byte in slug.to_lowercase().bytes() {
+        match byte {
+            b'/' => name.push_str("--"),
+            b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => name.push(byte as char),
+            _ => name.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    name
+}
+
 /// The number of slots in `variable`, by default half the cores and at least 2.
 fn capacity(variable: &str) -> Result<usize> {
     let cores = thread::available_parallelism().map_or(2, |cores| cores.get());
