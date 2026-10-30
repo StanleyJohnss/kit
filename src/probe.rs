@@ -413,7 +413,13 @@ fn remove_crops(stem: &Path) -> Result<()> {
         });
         if crop && entry.file_type()?.is_file() {
             let path = entry.path();
-            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            // A concurrent run may have renamed or removed it first.
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error).with_context(|| format!("removing {}", path.display()));
+                }
+                _ => {}
+            }
         }
     }
     Ok(())

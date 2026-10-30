@@ -625,14 +625,15 @@ Problems make `kit probe` exit 1:
   to the viewport, so `overflow-x: hidden` on `body` alone still shows the overflow. A
   `::before` or `::after` that runs past the edge from a box inside it, with no child of the
   box past it, is named after the box (`div.card::before +40`; `::before/::after` when both
-  have content, no suffix when neither has), from the box's scroll extent, and its crop shows
-  the box.
+  have content, no suffix when neither has), from the box's scroll extent in the box's own
+  direction, and its crop shows the box.
 - cut off: with no sideways scroll, because `overflow-x` on both `html` and `body` clips the
   page, the visible boxes past the edge that hold content: text, an image, a video, a frame, a
   form control or a labelled graphic (`[role=img]`, `svg[aria-label]`)
   (`cut off by overflow-x on html and body: table +210`). Decoration (an `<svg>` or `<canvas>`
-  without a label, an image with `alt=""`), hidden boxes and text, and `aria-hidden` ones are
-  left out.
+  without a label, an image with `alt=""`, a `::before` or `::after` whose content is an empty
+  string), hidden boxes and text, and `aria-hidden` ones are left out. A pseudo-element counts
+  by its own content, not by its box's text.
 - clipped: text partly cut off by the nearest container with `overflow-x: hidden` or `clip`:
   it starts inside and runs past an edge, as a nowrap link in a flex row that does not fit.
   One line per container. A box that moves between the text and the container is cut on
@@ -660,7 +661,8 @@ The checks follow the page as drawn, open shadow roots and slots included. The t
 leave out text inside `[role=img]` (mockups drawn in HTML) and `[inert]`, hidden text, and
 screen-reader text: text in a box that clips its content and shows none of it, being under
 2 px, cut to no area by `clip: rect(...)` (an sr-only class's `rect(0, 0, 0, 0)`, also on a
-padded `<caption>`), or by a `clip-path: inset(...)` of 50% or more. A width without problems prints
+padded `<caption>`), or by a `clip-path: inset(...)` of 50% or more. The root is never such a
+box, nor is a body whose overflow belongs to the viewport, as an app shell's. A width without problems prints
 `no problems`, and a warning about the page (page and console errors, a busy network) prints
 once, at the first width that has it. The text output shows 10 findings of a kind per width;
 `--json` prints all of them, as an array with one object per width: `width`, `overflow`,

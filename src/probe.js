@@ -106,11 +106,6 @@
       checkOpacity: true,
       checkVisibilityCSS: true,
     });
-  const clips = (style) =>
-    style.overflowX !== 'visible' ||
-    style.overflowY !== 'visible' ||
-    style.clip !== 'auto' ||
-    style.clipPath !== 'none';
   // A box that clips its content sideways. Overflow does not apply to an inline box, and an <svg>
   // clips what it draws.
   const clipping = (element, style) =>
@@ -241,8 +236,8 @@
       const style = getComputedStyle(node);
       if (style.display === 'none' || style.position === 'fixed') continue;
       const held = absolute(style) ? (kept.get(anchorOf(node)) ?? false) : inside;
-      const box = node.getBoundingClientRect();
-      if (!held && box.width > 0 && box.height > 0 && past(box) > 0.5) {
+      const box = held ? null : node.getBoundingClientRect();
+      if (box && box.width > 0 && box.height > 0 && past(box) > 0.5) {
         beyond.push({ node, rect: box });
         continue;
       }
@@ -251,31 +246,41 @@
       walk(node, held || holds);
       if (held || holds || beyond.length > count || !(node instanceof HTMLElement)) continue;
       // What runs past the edge from a box inside it with no child past it is its ::before or
-      // ::after, which no walk reaches: the box's scroll extent tells, and the box gets the crop.
-      // An SVG element's scroll extent is not its drawing's.
+      // ::after, which no walk reaches: the box's scroll extent, towards the end of its own
+      // direction, tells, and the box gets the crop. The scroll sizes are whole pixels, so the
+      // extent must pass the edge by 1 px more. An SVG element's scroll extent is not its
+      // drawing's.
       const start = box.left + node.clientLeft;
-      const extent = rtl
-        ? new DOMRect(start + node.clientWidth - node.scrollWidth, box.top, node.scrollWidth, box.height)
-        : new DOMRect(box.left, box.top, start + node.scrollWidth - box.left, box.height);
-      if (past(extent) > 0.5) {
-        const pseudos = ['::before', '::after'].filter(
-          (pseudo) => !['none', 'normal'].includes(getComputedStyle(node, pseudo).content),
-        );
-        beyond.push({ node, pseudo: pseudos.join('/'), rect: extent, box });
+      const extent =
+        style.direction === 'rtl'
+          ? new DOMRect(start + node.clientWidth - node.scrollWidth, box.top, node.scrollWidth, box.height)
+          : new DOMRect(box.left, box.top, start + node.scrollWidth - box.left, box.height);
+      if (past(extent) > 1.5) {
+        const contents = ['::before', '::after']
+          .map((pseudo) => [pseudo, getComputedStyle(node, pseudo).content])
+          .filter(([, content]) => !['none', 'normal'].includes(content));
+        // Whether a pseudo-element shows content, for what overflow-x on html and body cuts
+        // off: an empty string is decoration.
+        const says = contents.length
+          ? contents.some(([, content]) => /[^"\s]/.test(content))
+          : undefined;
+        const pseudo = contents.map(([pseudo]) => pseudo).join('/');
+        beyond.push({ node, pseudo, says, rect: extent, box });
       }
     }
   };
   if (overflow > 0 || cutOff) walk(root, false);
   // What body cuts off matters when it is content: a visible box that holds text or media, not
-  // decoration.
+  // decoration. A pseudo-element counts by its own content, not its box's.
   const media =
     'img:not([alt=""]), video, iframe, input, select, textarea, button, [role=img], svg[aria-label]';
-  const content = ({ node, text }) =>
+  const content = ({ node, text, says }) =>
     shown(node) &&
     !within(node, '[aria-hidden=true]') &&
     (text !== undefined ||
-      /\S/.test(readable(node)) ||
-      tree(node).some((item) => item.nodeType === Node.ELEMENT_NODE && item.matches(media)));
+      (says ??
+        (/\S/.test(readable(node)) ||
+          tree(node).some((item) => item.nodeType === Node.ELEMENT_NODE && item.matches(media)))));
   const culprits = (overflow > 0 ? beyond : beyond.filter(content))
     .map(({ node, pseudo = '', text, rect, box = rect }) => ({
       element: name(node) + pseudo,
