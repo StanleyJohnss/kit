@@ -82,24 +82,23 @@ impl Tabs {
 pub struct Browser {
     pipe: Arc<Pipe>,
     tabs: Shared,
-    /// The end of the command's time, which bounds each call kit makes on its own, such as a
-    /// target's setup.
-    deadline: Instant,
+    /// How long each call kit makes on its own may take, such as a target's setup.
+    timeout: Duration,
     router: JoinHandle<()>,
 }
 
 impl Browser {
     /// Starts reading `pipe`'s events.
-    pub(super) fn launch(pipe: Pipe, deadline: Instant) -> Browser {
+    pub(super) fn launch(pipe: Pipe, timeout: Duration) -> Browser {
         let pipe = Arc::new(pipe);
         let tabs = Shared::default();
-        let router = tokio::spawn(route(pipe.clone(), tabs.clone(), deadline));
-        Browser { pipe, tabs, deadline, router }
+        let router = tokio::spawn(route(pipe.clone(), tabs.clone(), timeout));
+        Browser { pipe, tabs, timeout, router }
     }
 
     /// Enables Playwright's domain, which kit drives WebKit through.
     pub(super) async fn enable(&self) -> Result<()> {
-        self.pipe.call("Playwright.enable", json!({}), self.deadline).await?;
+        self.pipe.call("Playwright.enable", json!({}), Instant::now() + self.timeout).await?;
         Ok(())
     }
 
@@ -110,7 +109,7 @@ impl Browser {
 
     /// A blank page in a fresh context, emulated as `view` and `setup` in each of its targets.
     pub async fn page(&self, view: View, setup: &Setup) -> Result<Tab> {
-        let deadline = self.deadline;
+        let deadline = Instant::now() + self.timeout;
         let context = self.pipe.call("Playwright.createContext", json!({}), deadline).await?;
         let context = text(&context, "browserContextId")?;
         let (ready, readied) = oneshot::channel();
@@ -135,7 +134,8 @@ impl Browser {
             inner: Mutex::new(Inner { ready: Some(ready), ..Inner::default() }),
         });
         lock(&self.tabs).open.push(state.clone());
-        let tab = Tab { pipe: self.pipe.clone(), state, tabs: self.tabs.clone(), deadline };
+        let tabs = self.tabs.clone();
+        let tab = Tab { pipe: self.pipe.clone(), state, tabs, timeout: self.timeout };
         match tab.open(setup, readied, deadline).await {
             Ok(()) => Ok(tab),
             Err(error) => {
@@ -152,8 +152,8 @@ pub struct Tab {
     pub(super) pipe: Arc<Pipe>,
     pub(super) state: Arc<State>,
     tabs: Shared,
-    /// The browser's deadline, which bounds the scripts kit runs in the page.
-    pub(super) deadline: Instant,
+    /// How long each script kit runs in the page may take.
+    pub(super) timeout: Duration,
 }
 
 impl Tab {
@@ -340,6 +340,7 @@ impl State {
             ("Page.enable", json!({})),
             ("Page.getResourceTree", json!({})),
             ("Runtime.enable", json!({})),
+            ("Network.enable", json!({})),
             ("Page.overrideUserAgent", json!({ "value": if mobile { IPHONE } else { DESKTOP } })),
             ("Page.setEmulatedMedia", json!({ "media": "" })),
             ("Page.setForcedColors", json!({ "forcedColors": "None" })),
@@ -453,9 +454,10 @@ async fn start(
 }
 
 /// Hands every event to the tab it names until WebKit exits, then drops what waits on a tab, so
-/// that it hears of the exit. `deadline` bounds the setup of the targets the events announce.
-async fn route(pipe: Arc<Pipe>, tabs: Shared, deadline: Instant) {
+/// that it hears of the exit. `timeout` bounds the setup of the targets the events announce.
+async fn route(pipe: Arc<Pipe>, tabs: Shared, timeout: Duration) {
     while let Ok(event) = pipe.event().await {
+        let deadline = Instant::now() + timeout;
         let params = &event.params;
         // Playwright's own events carry the page proxy among their parameters.
         let proxy = event.page_proxy.as_deref().or(params["pageProxyId"].as_str());

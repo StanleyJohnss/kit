@@ -164,8 +164,14 @@ impl Net {
 
     /// Whether the network of the document the main frame shows is idle, Playwright's rule:
     /// its load event fired, or its own document request failed, and no request but the held
-    /// ones has been in flight for 500 ms since it committed.
+    /// ones has been in flight for 500 ms since it committed. A navigation that failed and
+    /// left the old document in place, as WebKit's do, is idle 500 ms after the last request.
     pub fn idle(&self) -> bool {
+        if self.failure().is_some() {
+            let started = self.documents.last().map(|(.., at)| *at);
+            let quiet = started.and_then(|started| self.quiet_since(started));
+            return quiet.is_some_and(|quiet| quiet >= QUIET);
+        }
         let Some((loader, committed)) = &self.current else { return false };
         let ours = |(id, from, _): &(String, String, Instant)| {
             from == loader && self.failed.contains_key(id)
@@ -210,6 +216,16 @@ impl Net {
         failed.cloned()
     }
 
+    /// The error of a navigation that failed and kept the document the main frame showed: its
+    /// last document request failed and brought no document. Chromium shows an error page
+    /// instead, a document of the request's own.
+    pub fn failure(&self) -> Option<String> {
+        let (id, loader, _) = self.documents.last()?;
+        let error = self.failed.get(id)?;
+        let came = self.current.as_ref().is_some_and(|(current, _)| current == loader);
+        (!came).then(|| error.clone())
+    }
+
     /// The page errors and console errors, in the order they came.
     pub fn errors(&self) -> &[String] {
         &self.errors
@@ -217,7 +233,7 @@ impl Net {
 }
 
 /// The task that reports the engine's events to a `Net`, stopped when this is dropped.
-pub struct Listening(pub(super) JoinHandle<()>);
+pub struct Listening(pub(crate) JoinHandle<()>);
 
 impl Drop for Listening {
     fn drop(&mut self) {

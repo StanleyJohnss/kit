@@ -1,7 +1,10 @@
-//! What kit does in a WebKit tab's current target: navigate, tell the document it shows and
-//! evaluate scripts. The methods match `page::Page`'s.
+//! What kit does in a WebKit tab's current target: navigate, report the documents and requests
+//! to `page::net`, tell the document it shows and evaluate scripts. The methods match
+//! `page::Page`'s.
 
+use std::collections::{HashMap, HashSet};
 use std::pin::pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -9,15 +12,16 @@ use futures::future::{Either, select};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use super::pipe::seconds;
-use super::target::{MISSING, Tab, UNSET};
+use super::pipe::Event as Message;
+use super::target::{MISSING, State, Tab, UNSET};
+use crate::page::net::{Event, Listening, Net};
 use crate::page::{Shown, Stop};
 
 impl Tab {
-    /// Opens `url` and waits for its load event by `deadline`. A navigation within the
-    /// document has no load to wait for.
+    /// Opens `url` and waits for its load event, as Chromium's goto does. Neither `deadline`
+    /// nor a navigation that fails is an error: the network-idle wait after it decides, with
+    /// the failure `listen` reports. A navigation within the document has no load to wait for.
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
-        let started = Instant::now();
         let mut events = self.events();
         let navigate = json!({ "url": url, "pageProxyId": self.proxy()? });
         let navigated = self.pipe.call("Playwright.navigate", navigate, deadline).await?;
@@ -28,7 +32,7 @@ impl Tab {
         let mut frame = None;
         loop {
             let event = match tokio::time::timeout_at(deadline.into(), events.recv()).await {
-                Err(_) => bail!("{url} did not load in {}", seconds(started, deadline)),
+                Err(_) => return Ok(()),
                 Ok(None) => return Err(self.pipe.exited()),
                 Ok(Some(event)) => event,
             };
@@ -36,10 +40,9 @@ impl Tab {
             // A target the page shows or is about to show; one a later one replaced does not
             // matter any more.
             let target = params["targetId"].as_str();
+            let current = || target.is_some() && target == self.state.lock().current.as_deref();
             let ours = |provisional: &Option<String>| {
-                target.is_some()
-                    && (target == provisional.as_deref()
-                        || target == self.state.lock().current.as_deref())
+                current() || (target.is_some() && target == provisional.as_deref())
             };
             match event.method.as_str() {
                 "Target.targetCreated" => {
@@ -51,14 +54,16 @@ impl Tab {
                 UNSET if ours(&provisional) => {
                     bail!("{url}: {}", params["error"].as_str().unwrap_or_default())
                 }
-                "Target.targetDestroyed" if ours(&provisional) => {
+                // A provisional target that goes is a navigation that failed, which
+                // provisionalLoadFailed tells.
+                "Target.targetDestroyed" if current() => {
                     bail!("{url}: the page's web process ended")
                 }
                 // A failure that names another navigation's loader is not this one's.
                 "Playwright.provisionalLoadFailed"
                     if params["loaderId"].as_str().is_none_or(|failed| failed == loader) =>
                 {
-                    bail!("{url}: {}", params["error"].as_str().unwrap_or("failed to load"))
+                    return Ok(());
                 }
                 "Page.frameNavigated"
                     if params["frame"].get("parentId").is_none()
@@ -76,6 +81,28 @@ impl Tab {
                 _ => {}
             }
         }
+    }
+
+    /// Reports the main frame's documents and loads, and the requests of every target of the
+    /// tab, to `net` until the `Listening` is dropped. WebKit sends its events in order, so a
+    /// request's end comes after its start.
+    pub fn listen(&self, net: Arc<Mutex<Net>>) -> Listening {
+        let mut events = self.events();
+        let state = self.state.clone();
+        Listening(tokio::spawn(async move {
+            let mut follow = Follow::default();
+            while let Some(message) = events.recv().await {
+                let reports = follow.report(&state, &message);
+                let mut net = net.lock().unwrap();
+                reports.into_iter().for_each(|event| net.apply(event));
+            }
+        }))
+    }
+
+    /// The URL the current target's main frame shows, as kit last heard of it.
+    pub fn url(&self) -> Option<String> {
+        let inner = self.state.lock();
+        inner.documents.get(inner.current.as_ref()?).map(|document| document.url.clone())
     }
 
     /// The document the current target's main frame shows, as kit last heard of it.
@@ -157,7 +184,7 @@ impl Tab {
         target: &str,
         expression: String,
     ) -> Result<Value, (Stop, bool)> {
-        let deadline = self.deadline;
+        let deadline = Instant::now() + self.timeout;
         let call = |method, params| self.pipe.call_target(proxy, target, method, params, deadline);
         let ran = match call("Runtime.evaluate", json!({ "expression": expression })).await {
             Ok(ran) => ran,
@@ -190,6 +217,109 @@ impl Tab {
             return Err((thrown(&settled["result"]), true));
         }
         Ok(settled["result"].get("value").cloned().unwrap_or(Value::Null))
+    }
+}
+
+/// What `listen` keeps of the tab's targets to report WebKit's events as `net::Event`s. A
+/// request id is its target's own, so `listen` names each one with its target.
+#[derive(Default)]
+struct Follow {
+    /// Each target's main frame and the document it shows.
+    main: HashMap<String, (String, String)>,
+    /// The counted requests in flight in each target.
+    flight: HashMap<String, HashSet<String>>,
+    /// The requests network idle leaves out, whose redirects keep their id.
+    uncounted: HashSet<String>,
+    /// The main frame's document request of each loader.
+    documents: HashMap<String, String>,
+}
+
+impl Follow {
+    fn report(&mut self, state: &State, message: &Message) -> Vec<Event> {
+        let params = &message.params;
+        let target = message.target.clone().unwrap_or_default();
+        let id = format!("{target}/{}", params["requestId"].as_str().unwrap_or_default());
+        match message.method.as_str() {
+            "Network.requestWillBeSent" => {
+                let url = params["request"]["url"].as_str().unwrap_or_default();
+                let flight = self.flight.entry(target.clone()).or_default();
+                // Playwright's network idle leaves out favicons, with their redirects, which
+                // keep the request's id, and event streams; data: and about: never reach it.
+                let path = url.split(['?', '#']).next().unwrap_or_default();
+                let skipped = path.ends_with("/favicon.ico")
+                    || params["type"] == "EventSource"
+                    || url.starts_with("data:")
+                    || url.starts_with("about:");
+                if self.uncounted.contains(&id) || (skipped && !flight.contains(&id)) {
+                    self.uncounted.insert(id);
+                    return Vec::new();
+                }
+                flight.insert(id.clone());
+                // The main frame of a target that has shown no document yet, as its setup
+                // found it.
+                let frame = self.main.get(&target).map(|(frame, _)| frame.clone()).or_else(|| {
+                    state.lock().documents.get(&target).map(|document| document.frame.clone())
+                });
+                let loader = params["loaderId"].as_str().unwrap_or_default().to_owned();
+                let document = params["type"] == "Document"
+                    && frame.is_some_and(|frame| params["frameId"].as_str() == Some(&frame));
+                if document {
+                    self.documents.insert(loader.clone(), id.clone());
+                }
+                vec![Event::Request { id, loader, document }]
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                let ended = self.flight.get_mut(&target).is_some_and(|flight| flight.remove(&id));
+                if !ended {
+                    return Vec::new();
+                }
+                if message.method == "Network.loadingFinished" {
+                    return vec![Event::Finished(id)];
+                }
+                let error = params["errorText"].as_str().unwrap_or("failed").to_owned();
+                let document = self.documents.values().any(|request| *request == id);
+                vec![Event::Failed { id, error, document }]
+            }
+            "Page.frameNavigated" if params["frame"].get("parentId").is_none() => {
+                let field = |key: &str| params["frame"][key].as_str().unwrap_or_default();
+                let (frame, loader) = (field("id").to_owned(), field("loaderId").to_owned());
+                self.main.insert(target, (frame, loader.clone()));
+                vec![Event::Document(loader)]
+            }
+            "Page.loadEventFired" => match self.main.get(&target) {
+                Some((frame, loader)) if params["frameId"].as_str() == Some(frame) => {
+                    vec![Event::Load(loader.clone())]
+                }
+                _ => Vec::new(),
+            },
+            // The requests of a target that is gone are over, whether WebKit ends them or not.
+            "Target.targetDestroyed" => {
+                let gone = params["targetId"].as_str().unwrap_or_default();
+                self.main.remove(gone);
+                let flight = self.flight.remove(gone).unwrap_or_default();
+                flight.into_iter().map(Event::Finished).collect()
+            }
+            // A navigation may fail before its document request starts, as one to a
+            // restricted port does, so its failure then stands in for that request.
+            "Playwright.provisionalLoadFailed" => {
+                let loader = params["loaderId"].as_str().unwrap_or_default().to_owned();
+                let error = params["error"].as_str().unwrap_or("failed to load").to_owned();
+                let mut events = Vec::new();
+                let id = match self.documents.get(&loader) {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = format!("{loader}/navigation");
+                        self.documents.insert(loader.clone(), id.clone());
+                        events.push(Event::Request { id: id.clone(), loader, document: true });
+                        id
+                    }
+                };
+                self.flight.values_mut().for_each(|flight| _ = flight.remove(&id));
+                events.push(Event::Failed { id, error, document: true });
+                events
+            }
+            _ => Vec::new(),
+        }
     }
 }
 

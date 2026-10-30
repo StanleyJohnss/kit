@@ -1,17 +1,18 @@
 //! The hidden `kit webkit-check URL...`: opens pages one after another in a WebKit tab emulated
-//! as the flags say, and prints each one's title and the value of `--js`. It tries the WebKit
-//! driver until the page layer drives WebKit, and goes when `--engine` comes.
+//! as the flags say, as the browser commands open theirs, and prints each one's title, the
+//! value of `--js`, and the load's warnings. It tries WebKit in the page layer until `--engine`
+//! comes, and goes then.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::Tab;
 use crate::browser::{self, View};
 use crate::output::{self, usage};
-use crate::page::{self, Stop, clock};
+use crate::page::{self, Engine, Load, Page, Setup, Stop, Watch, clock};
 use crate::{Ctx, slot, tools};
 
 #[derive(clap::Args)]
@@ -35,7 +36,7 @@ pub struct Args {
     reduced_motion: bool,
     #[command(flatten)]
     time: clock::Time,
-    /// An expression to evaluate in each page once it has loaded; its value prints as JSON.
+    /// An expression to evaluate in each page once it is ready; its value prints as JSON.
     #[arg(long, value_name = "EXPR")]
     js: Option<String>,
     /// Seconds the whole check may take: the browser slot, WebKit's start and the pages' loads.
@@ -54,8 +55,10 @@ struct Checked {
 struct Opened {
     url: String,
     title: String,
-    loaded_ms: u128,
+    /// From the navigation until the page was ready: network idle, fonts.
+    ready_ms: u128,
     value: Option<Value>,
+    warnings: Vec<String>,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -71,11 +74,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let deadline = output::deadline(timeout)?;
     let _slot = slot::browser(timeout)?;
     let started = Instant::now();
-    // The tab stays open: WebKit closes with it.
-    let (answered, pages) = super::run(&found, deadline, async |browser| {
+    // WebKit needs no Chromium.
+    let (answered, pages) = page::run(Engine::Webkit, Path::new(""), timeout, async |browser| {
         let answered = started.elapsed();
-        let tab = browser.page(view, &setup).await?;
-        anyhow::Ok((answered, open(&tab, &args, deadline).await?))
+        let pages = page::retry(browser, view, &setup, deadline, async |page| {
+            open(page, &args, &setup, timeout, deadline).await
+        });
+        anyhow::Ok((answered, pages.await?))
     })??;
     let checked = Checked {
         webkit: tools::webkit_build(&found.path).unwrap_or(found.source),
@@ -87,45 +92,55 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     println!("WebKit {} answered in {} ms", checked.webkit, checked.answered_ms);
     for page in &checked.pages {
-        println!("{} {:?}  loaded in {} ms", page.url, page.title, page.loaded_ms);
+        println!("{} {:?}  ready in {} ms", page.url, page.title, page.ready_ms);
         if let Some(value) = &page.value {
             println!("  {value}");
+        }
+        for warning in &page.warnings {
+            println!("  warning: {warning}");
         }
     }
     Ok(())
 }
 
-/// Opens each URL by `deadline` and reads the URL the page shows, its title and `--js`.
-async fn open(tab: &Tab, args: &Args, deadline: Instant) -> Result<Vec<Opened>> {
-    let mut pages = Vec::new();
-    for url in &args.urls {
-        let loading = Instant::now();
-        tab.goto(url, deadline).await?;
-        let loaded_ms = loading.elapsed().as_millis();
-        let title = evaluate(tab, "document.title").await?;
+/// Opens each URL in `page` as the browser commands do, and reads the URL the page shows, its
+/// title and `--js`.
+async fn open(
+    page: &Page,
+    args: &Args,
+    setup: &Setup,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<Vec<Opened>, Stop> {
+    let read = async |page: &Page, _: &Watch| {
+        let title: String = page::evaluate(page, "document.title".into()).await?;
         let value = match &args.js {
-            Some(js) => Some(evaluate(tab, js).await?),
+            Some(js) => Some(page::evaluate::<Value>(page, js.clone()).await?),
             None => None,
         };
-        // A navigation within the document answers before WebKit tells the new URL.
-        let shown = tab.shown(deadline).await.transpose().map_err(stopped)?;
+        Ok((title, value))
+    };
+    let mut pages = Vec::new();
+    for url in &args.urls {
+        let load = Load {
+            url: url.clone(),
+            wait_for: None,
+            wait_js: None,
+            settle: Duration::ZERO,
+            timeout,
+            setup: setup.clone(),
+        };
+        let loading = Instant::now();
+        let visit = page::open(page, &load, deadline, &read).await?;
+        let ((title, value), mut warnings) = (visit.value, visit.warnings);
+        warnings.extend(visit.errors);
         pages.push(Opened {
-            url: shown.map_or_else(|| url.clone(), |shown| shown.url),
-            title: title.as_str().unwrap_or_default().to_owned(),
-            loaded_ms,
+            url: page.url().await.unwrap_or_else(|| url.clone()),
+            title,
+            ready_ms: loading.elapsed().as_millis(),
             value,
+            warnings,
         });
     }
     Ok(pages)
-}
-
-async fn evaluate(tab: &Tab, expression: &str) -> Result<Value> {
-    tab.evaluate(expression.to_owned()).await.map_err(|(stop, _)| stopped(stop))
-}
-
-fn stopped(stop: Stop) -> anyhow::Error {
-    match stop {
-        Stop::Reloaded(_) => anyhow!("the page navigated while the script ran"),
-        Stop::Failed(error) => error,
-    }
 }

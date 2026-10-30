@@ -21,7 +21,7 @@ use url::Url;
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{Fail, missing, print_json, short, usage};
-use crate::page::{self, Load, Setup, Stop, evaluate};
+use crate::page::{self, Engine, Load, Setup, Stop, evaluate};
 use crate::{dev, origin, probe, process, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, allow, exclude, dashes}` and
@@ -398,7 +398,7 @@ impl Browsing {
     fn check_settings(&self) -> Result<()> {
         let probe = || -> Result<Checked> {
             let _slot = slot::browser(self.timeout)?;
-            page::run(&self.chromium.path, self.timeout, async |browser| {
+            page::run(Engine::Chromium, &self.chromium.path, self.timeout, async |browser| {
                 let view = View::new(self.widths[0], 900, None, false, false);
                 let deadline = Instant::now() + self.timeout;
                 page::retry(browser, view, &self.setup, deadline, async |page| {
@@ -423,7 +423,7 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
     let Browsing { widths, chromium, setup, script, timeout } = browsing;
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
     let slot = slot::browser(timeout)?;
-    let mut reports = page::run(&chromium.path, timeout, async |browser| {
+    let mut reports = page::run(Engine::Chromium, &chromium.path, timeout, async |browser| {
         let mut reports = Vec::new();
         for url in &urls {
             let mut load = Load {

@@ -14,7 +14,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_files, usage};
-use crate::page::{self, Area, Browser, Clip, Grab, Load, Page, Stop, evaluate};
+use crate::page::{self, Area, Browser, Clip, Engine, Grab, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
 use crate::{css, dev, process, serve, slot, tools};
 
@@ -281,8 +281,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Some(slot) => (2, slot),
         None => (1, slot::browser(plan.load.timeout)?),
     };
+    let (engine, chromium, timeout) = (Engine::Chromium, &plan.chromium, plan.load.timeout);
     if let Some(steps) = &plan.steps {
-        let (entries, failure) = page::run(&plan.chromium, plan.load.timeout, {
+        let (entries, failure) = page::run(engine, chromium, timeout, {
             async |browser| steps::run(browser, &plan, steps).await
         })?;
         drop(slot);
@@ -293,7 +294,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
     let halt = AtomicBool::new(false);
-    let (files, failure, also) = page::run(&plan.chromium, plan.load.timeout, async |browser| {
+    let (files, failure, also) = page::run(engine, chromium, timeout, async |browser| {
         if plan.compare.is_none() || tabs < 2 {
             let (files, failure) = shoot(browser, &plan, targets, &halt).await;
             return (files, failure, None);
