@@ -161,7 +161,7 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64) -> Result<Up> {
         Some(command) => command,
         None => guess(root)?,
     };
-    let (port, port_slot) = slot::port()?;
+    let (port, mut port_slot) = slot::port()?;
     let url = format!("http://localhost:{port}/");
     let log = state_dir()?.join("logs").join(format!("{key}.log"));
     let dir = log.parent().context("a log without a directory")?;
@@ -173,6 +173,7 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64) -> Result<Up> {
     // the server binds its port does not free the port for another worktree.
     let spawned = process::spawn(&key, &shell, root, &log, Some(&url), Some(port_slot.file()));
     let mut record = spawned?;
+    port_slot.claim(record.pid, &format!("{name} dev server"), root);
     let begun = Instant::now();
     let ready = format!("http://localhost:{port}{ready}");
     ready_or_stop(&key, &record, &ready, deadline, timeout)?;
@@ -661,7 +662,7 @@ fn tail(log: &Path) -> String {
 }
 
 /// A duration in its largest whole unit: 45s, 12m, 3h, 2d.
-fn age(seconds: u64) -> String {
+pub fn age(seconds: u64) -> String {
     match seconds {
         0..60 => format!("{seconds}s"),
         60..3600 => format!("{}m", seconds / 60),

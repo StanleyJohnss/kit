@@ -840,6 +840,16 @@ fn since_start(started: u64) -> Option<Duration> {
     Some(now.saturating_sub(Duration::from_micros(started)))
 }
 
+/// When process `pid` started, in the system's units as in `Record::started`.
+pub fn start_time(pid: i32) -> Option<u64> {
+    info(pid).map(|info| info.started)
+}
+
+/// How long process `pid` has run.
+pub fn running_for(pid: i32) -> Option<Duration> {
+    since_start(start_time(pid)?)
+}
+
 struct Info {
     zombie: bool,
     started: u64,
