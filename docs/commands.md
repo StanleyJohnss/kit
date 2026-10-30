@@ -775,11 +775,11 @@ transcripts hold 957 more inline Pillow snippets.
 - `convert FILE... --format png|png8|jpeg[:Q]|webp[:Q]`: JPEG at quality 80 by default, `png8`
   a PNG of 256 colours with Floyd-Steinberg dithering, as `kit render --preset og` writes.
   `webp` is lossless; `webp:Q` is lossy at quality Q, encoded by ffmpeg's libwebp at effort 6
-  with transparency kept, as folio's sharp script did: a run without ffmpeg, or with an ffmpeg
-  built without libwebp, exits with 3 before it writes anything. `--width 960,1600,2400` writes
+  with transparency kept, as folio's sharp script did: a run with a file to encode exits with 3 before it
+  writes anything when ffmpeg is missing or built without libwebp. `--width 960,1600,2400` writes
   `NAME-960`, `NAME-1600` and `NAME-2400` of each input; a width above a picture's own is
-  skipped with a warning on stderr, while an SVG is drawn at every width; when `--out` names
-  the file and its width is skipped, nothing is written and kit exits with 1. `--bg COLOR`
+  skipped with a warning on stderr, while an SVG is drawn at every width; when every width
+  of every input is skipped, nothing is written and kit exits with 1. `--bg COLOR`
   flattens as in `zoom`, and replaces the white under JPEG. `--fresh` keeps a result that is
   not older than its input and prints its line with `fresh, kept`, so a rerun over a folder
   of masters writes only what changed. It compares only the times: after a change of quality

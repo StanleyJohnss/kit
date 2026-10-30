@@ -337,7 +337,8 @@ fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {
         Some(_) => return Err(usage("--scale must be above 0")),
         None => args.width.iter().map(|&w| (format!("-w{w}"), Some(Resize::Width(w)))).collect(),
     };
-    let (jobs, _, exact) = sized_jobs(ctx, &args.files, args.out.as_deref(), None, &sizes, true)?;
+    let Sized { jobs, exact, .. } =
+        sized_jobs(ctx, &args.files, args.out.as_deref(), None, &sizes, true)?;
     check_paths(&jobs, &[], exact)?;
     let (filter, bg) = (args.filter, args.bg);
     finish(ctx, write_all(&jobs, None, |job, image| remake(job, image, filter, bg)))
@@ -353,8 +354,8 @@ enum Resize {
 /// The jobs of every input at every size of `sizes`, each with the suffix of its name, input by
 /// input, so that `write_all` decodes a picture once for all its sizes. Unless `enlarge`, a
 /// width above a picture's own is skipped with a warning, as folio's optimize-images.mjs skips
-/// it; an SVG is drawn at every size. Each job's size is checked, and an SVG is drawn at it.
-/// Returns the jobs, the inputs every width skipped, and whether `--out` named the file.
+/// it. Each job's size is checked, and an SVG is drawn at it. Returns the jobs, the inputs every
+/// width skipped, the warnings and whether `--out` named the file, as `Sized`.
 fn sized_jobs(
     ctx: &Ctx,
     files: &[PathBuf],
@@ -362,12 +363,12 @@ fn sized_jobs(
     asked: Option<Format>,
     sizes: &[(String, Option<Resize>)],
     enlarge: bool,
-) -> Result<(Vec<Job>, Vec<Input>, bool)> {
+) -> Result<Sized> {
     let (bases, exact) = name_results(ctx, files, out, "", asked, None)?;
     if exact && sizes.len() > 1 {
         return Err(usage("with several widths, --out must be a directory"));
     }
-    let (mut jobs, mut skipped) = (Vec::new(), Vec::new());
+    let (mut jobs, mut skipped, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
     for (base, file) in bases.into_iter().zip(files) {
         let before = jobs.len();
         for (suffix, resize) in sizes {
@@ -376,9 +377,7 @@ fn sized_jobs(
                 && *to > input.width
             {
                 let (path, width) = (input.path.display(), input.width);
-                eprintln!(
-                    "kit: warning: {path}: {to} px is wider than the image, {width} px; skipped"
-                );
+                warnings.push(format!("{path}: {to} px is wider than the image, {width} px"));
                 continue;
             }
             let to = match resize {
@@ -404,7 +403,18 @@ fn sized_jobs(
             skipped.push(base.input);
         }
     }
-    Ok((jobs, skipped, exact))
+    Ok(Sized { jobs, skipped, warnings, exact })
+}
+
+/// What `sized_jobs` plans.
+struct Sized {
+    jobs: Vec<Job>,
+    /// The inputs every width skipped.
+    skipped: Vec<Input>,
+    /// A line for each skipped width.
+    warnings: Vec<String>,
+    /// Whether `--out` named the file.
+    exact: bool,
 }
 
 /// The result of a job of `zoom` or `convert`: the image at the job's size, flattened onto `bg`,
@@ -467,20 +477,25 @@ fn convert(ctx: &Ctx, args: ConvertArgs) -> Result<()> {
         widths => widths.iter().map(|&w| (format!("-{w}"), Some(Resize::Width(w)))).collect(),
     };
     let out = args.out.as_deref();
-    let (mut jobs, skipped, exact) =
+    let Sized { mut jobs, skipped, warnings, exact } =
         sized_jobs(ctx, &args.files, out, Some(args.format), &sizes, false)?;
     check_paths(&jobs, &skipped.iter().collect::<Vec<_>>(), exact)?;
     if args.fresh && jobs.iter().any(|job| same_file(&job.path, &job.input.path)) {
         return Err(usage("--fresh compares a result with its input: --out names the input"));
     }
-    if jobs.is_empty() && exact {
-        bail!("nothing written: every width is wider than the image");
-    }
-    if let Format::Webp(Some(_)) = args.format {
-        webp_ffmpeg()?;
-    }
     for job in &mut jobs {
         job.fresh = args.fresh;
+    }
+    let encodes = jobs.iter().any(|job| !job.fresh || fresh(job).is_none());
+    if let (Format::Webp(Some(_)), true) = (args.format, encodes) {
+        webp_ffmpeg()?;
+    }
+    for warning in &warnings {
+        eprintln!("kit: warning: {warning}; skipped");
+    }
+    if jobs.is_empty() {
+        print_files(ctx.json, &[])?;
+        bail!("nothing written: every width is wider than its image");
     }
     finish(ctx, write_all(&jobs, None, |job, image| remake(job, image, None, args.bg)))
 }
@@ -491,13 +506,17 @@ fn webp_ffmpeg() -> Result<PathBuf> {
     if let Some(ffmpeg) = FOUND.get() {
         return Ok(ffmpeg.clone());
     }
-    let ffmpeg = film::video::program("ffmpeg")?;
+    let hint = doctor::install_hint("ffmpeg");
+    let ffmpeg = film::video::program("ffmpeg").map_err(|_| {
+        missing(format!(
+            "no ffmpeg, which lossy WebP needs: {hint}; lossless --format webp works without it"
+        ))
+    })?;
     let mut command = Process::new(&ffmpeg);
     let encoders = film::video::run(command.args(["-hide_banner", "-encoders"]), None)
         .map_err(|error| missing(format!("{error:#}, so kit cannot encode lossy WebP")))?;
     let listed = String::from_utf8_lossy(&encoders.stdout);
     if !listed.lines().any(|line| line.split_whitespace().nth(1) == Some("libwebp")) {
-        let hint = doctor::install_hint("ffmpeg");
         return Err(missing(format!(
             "{} has no libwebp encoder for lossy WebP: {hint}, or use webp for lossless",
             ffmpeg.display()
