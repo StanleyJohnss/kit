@@ -1147,9 +1147,10 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   4-minute track takes about 1 s.
 
 The film commands share a Chromium started with the switches of `kit shot` plus
-`--allow-file-access-from-files`, which the Sundial, polyshop and ratecard renderers pass so
-that a scene can read its sibling files. polyshop and Sundial also pass `--font-render-hinting=none`, which kit does not, so
-glyph edges may differ by a hair from their renders.
+`--allow-file-access-from-files` and `--font-render-hinting=none`, as the Sundial and
+polyshop renderers start theirs: a scene can read its sibling files, and text is drawn as in
+their frames. ratecard's renderer passes only the first, so its glyph edges may differ by a hair
+from kit's.
 
 Sources:
 
