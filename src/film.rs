@@ -155,6 +155,13 @@ const MAX_STILLS: usize = 200;
 /// Shows the frames rendered so far after every this many.
 const PROGRESS: usize = 300;
 
+/// Chromium switches on top of `kit shot`'s. Every project renderer (Sundial, polyshop,
+/// ratecard) passes the first, so scenes read their sibling files with XHR and fetch; only
+/// Sundial and polyshop pass the second, so ratecard's frames differ slightly from its own
+/// renderer's. Unhinted glyphs match Sundial's frames pixel for pixel in chrome-headless-shell
+/// on Linux; system Chrome's new headless mode or the Mac may still draw text differently.
+pub(crate) const SWITCHES: [&str; 2] = ["allow-file-access-from-files", "font-render-hinting=none"];
+
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Render(args) => render(ctx, args),
@@ -275,9 +282,7 @@ impl Scene {
     ) -> Result<Visit<T>> {
         let chromium = tools::chromium().map_err(missing)?;
         let (jobs, _slots) = slot::browsers(jobs, self.timeout)?;
-        // The project renderers pass it too: scenes read their sibling files with XHR and fetch.
-        let switches = ["allow-file-access-from-files"];
-        browser::run(&chromium.path, self.timeout, &switches, async |browser| {
+        browser::run(&chromium.path, self.timeout, &SWITCHES, async |browser| {
             let visit =
                 self.visit(browser, async |page, stage| work(browser, jobs, page, stage).await);
             let visit = visit.await?;
