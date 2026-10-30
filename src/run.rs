@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::Ctx;
 use crate::capture::{ERRORS, ErrorLine, ended, open_out, read_capped, settle, signalled};
 use crate::output::{deadline, missing, print_json, size, usage};
-use crate::process::{self, Stop};
+use crate::process::{self, End, Stop};
 use crate::project::{absolute, stamp, words};
 use crate::tools;
 
@@ -87,10 +87,14 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
         stem if stem.is_empty() => format!("run-{}", stamp(false)),
         stem => format!("{stem}-{}", stamp(false)),
     };
+    // The program runs in a group of its own, so kit catches the signals and stops it itself.
+    // Caught from before open_out, so a signal until the program starts leaves no empty --out.
+    let signals = process::Signals::catch();
     let (path, log, unstarted) = open_out(ctx.project.as_ref(), args.out.as_deref(), "run", &stem)?;
     process::stop_orphans(PREFIX)?;
-    // The program runs in a group of its own, so kit catches the signals and stops it itself.
-    let signals = process::Signals::catch();
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
     // The file kit found, so the check and the start agree; the program sees its name as given.
     let mut command = Command::new(&file);
     // One file description for both: their writes keep their order.
@@ -101,40 +105,15 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    process::own_group(&mut command);
-    let started = Instant::now();
     let deadline = deadline(timeout)?;
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        // The directory or the file went away since kit checked them, or the file's #! line
-        // names an interpreter that does not exist.
-        Err(error) if error.kind() == ErrorKind::NotFound && !cwd.is_dir() => {
-            return Err(gone(&cwd));
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound && !file.is_file() => {
-            return Err(missing(format!("{}: no such program", program.display())));
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound && shebang(&file) => {
-            return Err(missing(format!("{}: its interpreter is missing", program.display())));
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("starting {}", program.display()));
-        }
-    };
-    let pid = child.id() as libc::pid_t;
-    // With the program's pid, so a later kit that gets this kit's pid writes another pidfile.
-    let key = format!("{PREFIX}{}-{pid}", std::process::id());
     let all: Vec<String> = args.command.iter().map(|word| lossy(word)).collect();
-    if let Err(error) = process::register(&key, pid, &all, &cwd, &path, None) {
-        // register killed the group.
-        let _ = child.wait();
-        return Err(error);
-    }
+    let runner = Program { file: &file, words: &all, cwd: &cwd, log: &path, prefix: PREFIX };
+    let mut child = runner.start(&mut command)?;
+    // The program started: what it writes stays, also when its pidfile cannot be written.
     unstarted.keep();
     // On a timeout or signal, stop_group; after the program exits, what it left running in its
     // group, such as an sccache server, goes on.
-    let finished = process::finish(&mut child, started, deadline, Stop::Leave);
-    let forgotten = process::forget(&key, pid);
+    let (finished, forgotten) = runner.watch(&mut child, deadline, Stop::Leave)?;
     let (status, seconds) = settle(&path, signals, finished)?;
     forgotten?;
     // A program that exited 0 has no errors to show.
@@ -176,10 +155,68 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
     }
 }
 
+/// A program kit runs and watches: the file `found` gave, the command as text, the directory it
+/// runs in, its log and the prefix of its pidfile.
+pub(crate) struct Program<'a> {
+    pub file: &'a Path,
+    pub words: &'a [String],
+    pub cwd: &'a Path,
+    pub log: &'a Path,
+    pub prefix: &'a str,
+}
+
+/// How the wait for a program ended, as `process::finish` returns it, and whether its pidfile
+/// was removed.
+pub(crate) type Supervised = (Result<(End, ExitStatus, f64)>, Result<()>);
+
+impl Program<'_> {
+    /// Starts `command`, which runs `file`, in a process group of its own. A directory, file or
+    /// `#!` interpreter that went away since kit checked them exits 2 or 3; another failure to
+    /// start, such as a file without execute permission, is an error that holds the io::Error.
+    pub(crate) fn start(&self, command: &mut Command) -> Result<Child> {
+        let program = &self.words[0];
+        process::own_group(command);
+        match command.spawn() {
+            Ok(child) => Ok(child),
+            Err(error) if error.kind() == ErrorKind::NotFound && !self.cwd.is_dir() => {
+                Err(usage(format!("{}: not a directory any more", self.cwd.display())))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && !self.file.is_file() => {
+                Err(missing(format!("{program}: no such program")))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && shebang(self.file) => {
+                Err(missing(format!("{program}: its interpreter is missing")))
+            }
+            Err(error) => Err(error).with_context(|| format!("starting {program}")),
+        }
+    }
+
+    /// Records `child`, which `start` started, in the pidfile `<prefix><kit pid>-<pid>`, waits
+    /// for it until `deadline`, ends its group as `stop` says and removes the pidfile.
+    pub(crate) fn watch(
+        &self,
+        child: &mut Child,
+        deadline: Instant,
+        stop: Stop,
+    ) -> Result<Supervised> {
+        let started = Instant::now();
+        let pid = child.id() as libc::pid_t;
+        // With the program's pid, so a later kit that gets this kit's pid writes another pidfile.
+        let key = format!("{}{}-{pid}", self.prefix, std::process::id());
+        if let Err(error) = process::register(&key, pid, self.words, self.cwd, self.log, None) {
+            // register killed the group.
+            let _ = child.wait();
+            return Err(error);
+        }
+        let finished = process::finish(child, started, deadline, stop);
+        Ok((finished, process::forget(&key, pid)))
+    }
+}
+
 /// The program's file: a name without a `/` is looked up on PATH, as the start of the program
 /// would; a path, and a relative directory on PATH, are taken from `cwd`, where the program
 /// starts.
-fn found(program: &OsStr, cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn found(program: &OsStr, cwd: &Path) -> Option<PathBuf> {
     if program.as_encoded_bytes().contains(&b'/') {
         let file = cwd.join(program);
         return file.is_file().then_some(file);
@@ -195,6 +232,6 @@ fn shebang(file: &Path) -> bool {
     fs::File::open(file).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == *b"#!"
 }
 
-fn lossy(word: &OsStr) -> String {
+pub(crate) fn lossy(word: &OsStr) -> String {
     word.to_string_lossy().into_owned()
 }

@@ -394,6 +394,7 @@ impl Scene {
         let load = Load {
             url: self.url.clone(),
             wait_for: None,
+            wait_js: None,
             settle: Duration::ZERO,
             timeout: self.timeout,
             setup: Setup { scripts: vec![format!("window.FILM = {film};")], ..Setup::default() },

@@ -394,15 +394,19 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     // Without --out, a new log named by the host and the local time.
     let suffix = if job.write { "-write" } else { "" };
     let stem = format!("{}-{}{suffix}", words(&job.host), stamp(false));
+    // ssh runs in a group of its own, so kit catches the signals and stops ssh's group itself.
+    // Caught from before open_out, so a signal until ssh starts leaves no empty --out.
+    let signals = process::Signals::catch();
     let (path, file, unstarted) = open_out(ctx.project.as_ref(), out, "ssh", &stem)?;
     // The ssh of a read whose kit was killed: on Linux it died with kit and only its pidfile is
     // left; on the Mac it still runs.
     process::stop_orphan_leaders(PREFIX)?;
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
     let start = Instant::now();
     let deadline = deadline(timeout)?;
     let errors = file.try_clone()?;
-    // ssh runs in a group of its own, so kit catches the signals and stops ssh's group itself.
-    let signals = process::Signals::catch();
     // BatchMode fails at once where ssh would ask for a password or a new host key. The
     // process group lets kit stop ssh together with a ProxyCommand it started.
     let mut command = Process::new(ssh);
@@ -414,10 +418,11 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     // On Linux ssh dies with kit, and its ProxyCommand loses its connection.
     process::own_group(&mut command);
     let mut child = command.spawn().context("starting ssh")?;
+    // ssh started: what it writes stays, also when its pidfile cannot be written.
+    unstarted.keep();
     // A pidfile for a read, so the next kit ssh call stops an ssh this kit left: on the Mac ssh
-    // outlives a kit killed with SIGKILL. A --write ssh gets none and runs on, since stopping it
-    // would cut its script off halfway. With ssh's pid, so a later kit that gets this kit's pid
-    // writes another pidfile.
+    // outlives a kit killed with SIGKILL. A --write ssh gets none, so no later call stops it.
+    // With ssh's pid, so a later kit that gets this kit's pid writes another pidfile.
     let pid = child.id() as libc::pid_t;
     let key = (!job.write).then(|| format!("{PREFIX}{}-{pid}", std::process::id()));
     if let Some(key) = &key {
@@ -433,7 +438,6 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
         }
     }
     let mut stdin = child.stdin.take().context("ssh without stdin")?;
-    unstarted.keep();
     // A script larger than the pipe would block until the host reads it.
     let input = job.input;
     let writer = thread::spawn(move || {
