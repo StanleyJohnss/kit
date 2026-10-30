@@ -3026,7 +3026,7 @@ allowed server work in the session, and it excludes a script that prints databas
 mail or other user data, which kit would keep in its log on box.
 
 **`ssh read ALIAS (--unit U [--user] | --container C | --file PATH | --ls PATH [--depth N] |
---disk [PATH]) [--since T] [--until T] [--grep REGEX] [-i] [--lines 50] [--out F]
+--disk[=PATH]) [--since T] [--until T] [--grep REGEX] [-i] [--lines 50] [--out F]
 [--timeout 60]`** prints the last lines of a systemd unit's journal, a docker container's log
 or a file on a host, searches the files under a directory, lists a directory, or prints the
 disks and memory. kit builds the remote command and quotes every value itself, so a pattern
@@ -3046,24 +3046,32 @@ or path with spaces and quotes needs no quoting of its own:
   path, or one starting with `~/`, is in the ssh user's home directory; the same holds for
   `--ls` and `--disk`. A directory with `--grep` runs `grep -rnIE -e REGEX -- DIR`, which
   skips binary files, and prints the first N matches, not the last, as `path:line: text`,
-  then `(more matches; the first N shown)` when there were more. A directory without
+  then `(more matches; the first N shown)` when there were more. grep still searches the
+  whole directory, so its exit code is its own. A directory without
   `--grep` prints `kit: PATH is a directory` and exits 2.
 - `--ls PATH` prints a file's own line, or the entries of a directory (or of the one a link
   points to) down to `--depth` levels (1 to 10, default 1), sorted by name with `LC_ALL=C`:
   `-rw-r--r-- root:root 13 2026-10-30 18:42 hostname`, mode, owner and group, bytes,
   modification time to the minute, the path below PATH, and `-> TARGET` for a link. It runs
-  `find . -mindepth 1 -maxdepth N -exec stat -c '%A %U:%G %s %y %N' {} +` in the directory.
-  A missing path fails with the host's message.
+  `find . -xdev -mindepth 1 -maxdepth N -exec stat -c '%A %U:%G %s %y %N' {} +` in the
+  directory, so it stays on PATH's filesystem.
 - `--disk` prints a line `MOUNT SIZE USED FREE USE% TYPE` from `df -PTk` for each
   filesystem, sizes in K, M, G and T, leaving out tmpfs, devtmpfs, overlay, squashfs, proc,
   sysfs, cgroup, devpts, efivarfs, ramfs and nsfs and a second mount of the same source, then
   `memory TOTAL, USED used, AVAIL available; swap TOTAL, USED used` from `/proc/meminfo`.
-  `--disk PATH` prints the sizes of PATH and of the directories in it, biggest first, the
-  first `--lines` of them, from `du -x -k -d 1`, which stays on PATH's filesystem.
-- `--grep`, the directory listing and `--disk` meet entries the ssh user cannot read. kit
-  counts grep's, find's, du's and df's `Permission denied` errors into one
-  `(N entries unreadable)` line after the output and exits 0 for them; any other error is
-  printed and keeps its exit code.
+  `--disk=PATH` (with `=`, so a `--disk` before ALIAS leaves ALIAS alone) prints the sizes of
+  PATH and of the directories in it, biggest first, the first `--lines` of them, from
+  `du -x -k -d 1`, which stays on PATH's filesystem. Sizes are rounded before the unit is
+  chosen: `1.0M`, never `1024K`.
+- `--grep` over a directory, `--ls` and `--disk` meet entries the ssh user cannot read. kit
+  counts the `Permission denied` and `Operation not permitted` errors of grep, find, stat, du
+  and df, and for `--ls` also `No such file or directory` of an entry removed during the
+  walk, into one `(N entries unreadable)` line after the output, and exits 0 for them. These
+  commands run with `LC_MESSAGES=C`, and an `LC_ALL` moves to `LC_CTYPE`, so the messages are
+  English on any host while `grep -i` keeps the host's case rules. PATH itself must be there
+  and, for a directory, readable and searchable: otherwise kit prints the host's message, or
+  `kit: PATH: Permission denied`, and exits 1. Any other error, also of awk, sed or sort that
+  shape the output, is printed and exits 1.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
   `2026-02-30` or `24:00`, a date before 1970-01-02 (on a host east of UTC an earlier date can
