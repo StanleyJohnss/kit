@@ -12,7 +12,6 @@ use crate::output::missing;
 /// What merging two commits would give: the merged tree, conflicts written in, and the files
 /// that conflict.
 pub struct Prediction {
-    #[allow(dead_code, reason = "kit task candidate checks the tree out")]
     pub tree: String,
     pub conflicts: Vec<String>,
 }
