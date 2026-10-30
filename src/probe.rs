@@ -11,14 +11,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
-use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotParams, Viewport};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{missing, print_json, short, usage};
-use crate::page::{self, Load, Page, Stop, evaluate};
+use crate::page::{self, Clip, Grab, Load, Page, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::url_stem;
 use crate::{dev, img, slot, tools};
@@ -471,18 +469,18 @@ async fn take_crops(
         let x = span(area.x, area.width, area.focus, page_width, MOST[0]);
         let y = span(area.y, area.height, None, page_height, MOST[1]);
         let (Some((x, right)), Some((y, bottom))) = (x, y) else { continue };
-        let clip = Viewport { x, y, width: right - x, height: bottom - y, scale: 1.0 };
+        let clip = Clip { x, y, width: right - x, height: bottom - y };
         let fits = x >= left
             && y >= top
             && right <= left + f64::from(view.width)
             && bottom <= top + f64::from(view.height);
-        clips.push((clip, fits, element, crop));
+        clips.push((page::Area::Page { clip, beyond: !fits }, element, crop));
     }
-    for (index, (clip, fits, element, crop)) in clips.into_iter().enumerate() {
+    for (index, (area, element, crop)) in clips.into_iter().enumerate() {
         let path = PathBuf::from(format!("{}-{}.png", stem.display(), index + 1));
         // A crop that fails costs the pictures, not the width's measurements.
         let left = deadline.saturating_duration_since(Instant::now());
-        let saved = match tokio::time::timeout(left, capture(page, clip, fits)).await {
+        let saved = match tokio::time::timeout(left, page.capture(area, Grab::Png)).await {
             Ok(Ok(png)) => save(&path, &png),
             Ok(Err(Stop::Failed(error))) => Err(error),
             Ok(Err(reloaded)) => return Err(reloaded),
@@ -560,19 +558,6 @@ fn span(start: f64, size: f64, focus: Option<f64>, page: f64, most: f64) -> Opti
     }
     let low = focus.map_or(low, |focus| (focus - most / 2.0).floor().clamp(low, high - most));
     Some((low, low + most))
-}
-
-/// A PNG of `clip` at the page's device pixel ratio, beyond the viewport unless it `fits`.
-async fn capture(page: &Page, clip: Viewport, fits: bool) -> Result<Vec<u8>, Stop> {
-    let params = CaptureScreenshotParams {
-        clip: Some(clip),
-        capture_beyond_viewport: Some(!fits),
-        ..Default::default()
-    };
-    let data = page.cdp()?.execute(params).await?.result.data;
-    base64::engine::general_purpose::STANDARD
-        .decode(AsRef::<str>::as_ref(&data))
-        .map_err(|error| Stop::Failed(anyhow!("decoding the crop: {error}")))
 }
 
 /// The overflow line `kit probe` prints for the page as it is now; None without overflow.
