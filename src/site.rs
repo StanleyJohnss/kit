@@ -18,7 +18,8 @@ use crate::output::{Fail, missing, print_json, short, usage};
 use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::{probe, slot, tools};
 
-/// The checks of one width: a function of `{forbidden, dashes}` that returns `Checked`.
+/// The checks of one width: a function of `{forbidden, dashes}` and `probe::SRONLY` that returns
+/// `Checked`.
 const CHECKS: &str = include_str!("site.js");
 
 /// axe-core, run as an init script so it reaches the page's same-origin frames as well.
@@ -189,7 +190,7 @@ fn browse(
     let urls = pages(base, listed, timeout)?;
     let dashes = config.and_then(|config| config.site.dashes).unwrap_or(true);
     let options = serde_json::json!({ "forbidden": forbidden, "dashes": dashes });
-    let script = format!("({CHECKS})({options})");
+    let script = format!("({CHECKS})({options}, {})", probe::SRONLY);
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
     let reports = page::run(&chromium.path, timeout, async |browser| {
