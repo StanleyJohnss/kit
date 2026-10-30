@@ -522,15 +522,20 @@ The actions:
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
 - `clock = "ISO"` fixes the page's `Date` from this step on, as `--clock` does and with its
-  formats. The `clock` steps at the start of the file, before any other step, take the place
-  of `--clock` for the whole run, the last one winning, so the first page already sees the
-  moment. A later `clock` step sets the moment at once in the current document and its
-  same-origin frames (a frame whose content security policy refuses `eval` keeps its clock),
-  and in every later document of the tab, where its script runs after kit's own (the clock
-  of `--clock`, consent and `storage`) and before the page's; it replaces the moment of an
-  earlier `clock` step. In a document that had no clock, it installs the clock there, and
-  `performance.now()` goes on from where it stood. When kit starts the view over in a fresh
-  tab, the steps run again from the leading clock.
+  formats. The `clock` steps at the start of the file, before any other step, act as
+  `--clock` for the whole run, the last one winning, so the first page already sees the
+  moment; with `--clock` or `[page] clock` also set, kit prints `kit: warning: the steps
+  file's leading clock replaces --clock` (or `[page] clock`). A later `clock` step sets the
+  moment at once in the current document and its same-origin frames (a frame whose content
+  security policy refuses `eval` keeps its clock), and in every later document of the tab,
+  where its script runs after kit's own (the clock, consent and `storage`) and before the
+  page's; it replaces the moment of an earlier `clock` step, and a failure to remove the
+  earlier step's script is a warning line. On a document that has no clock yet, because
+  neither `--clock` nor a leading `clock` step set one, the step installs the clock there:
+  `performance.now()` and the timestamps of `requestAnimationFrame` start again from 0, and
+  the timers the page set before the step can no longer be cleared by the page. A leading
+  `clock` step or `--clock` avoids that. When kit starts the view over in a fresh tab, the
+  steps run again.
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
 `timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,

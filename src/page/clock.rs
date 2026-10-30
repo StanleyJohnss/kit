@@ -132,19 +132,14 @@ pub fn config<'de, D: serde::Deserializer<'de>>(
 /// scripts, and fixes it at `clock`, read by the page's native Date in its time zone. The clock
 /// fakes `performance`, whose entries are then empty, so the native one stays for kit's own
 /// scripts under `Symbol.for('kit.performance')` (site.js reads the response status there).
-/// The fake `performance.now()`, and the timestamps of requestAnimationFrame and events, start
-/// where the native one stands instead of at 0, so a clock step that installs the clock in a
-/// document that has run for a while does not send them back.
 pub fn script(clock: &Clock, engine: Engine) -> String {
     let (engine, moment) =
         (serde_json::Value::from(engine.name()), serde_json::Value::from(clock.0.as_str()));
     format!(
         "(() => {{\nconst module = {{}};\n{SOURCE}\n\
          if (!globalThis.__pwClock) {{\n\
-         const native = globalThis.performance;\n\
-         Object.defineProperty(globalThis, Symbol.for('kit.performance'), {{ value: native }});\n\
-         globalThis.__pwClock = (module.exports.inject())(globalThis, {engine});\n\
-         globalThis.__pwClock.controller._now.ticks = Math.ceil(native.now());\n}}\n\
+         Object.defineProperty(globalThis, Symbol.for('kit.performance'), {{ value: globalThis.performance }});\n\
+         globalThis.__pwClock = (module.exports.inject())(globalThis, {engine});\n}}\n\
          const clock = globalThis.__pwClock;\n\
          clock.controller.setFixedTime(new clock.builtins.Date({moment}).getTime());\n}})();"
     )

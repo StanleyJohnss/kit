@@ -495,7 +495,15 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     // They may exit 2, so before the captures are cleared and the servers start. Steps open
     // their own URLs, the target's only when they start on it. A served URL is on localhost,
     // as the stand-in is.
-    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    let mut setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    // The steps file's leading clock steps fix the Date of its first page already.
+    if let Some(clock) = steps.as_ref().and_then(|steps| steps.clock.clone()) {
+        if setup.clock.is_some() {
+            let from = if args.time.clock.is_some() { "--clock" } else { "[page] clock" };
+            eprintln!("kit: warning: the steps file's leading clock replaces {from}");
+        }
+        setup.clock = Some(clock);
+    }
     let opened: Vec<&str> = steps.as_ref().map_or(vec![&url], |steps| steps.urls().collect());
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
     page::check_cookies(&setup, opened.into_iter().chain(listed))?;

@@ -202,8 +202,8 @@ struct Stage {
 pub struct Steps {
     on_open: Option<String>,
     /// The moment of the last `clock` step at the start of the file, which takes the place of
-    /// `--clock` in the view's setup, so the first page already sees it.
-    clock: Option<page::clock::Clock>,
+    /// `--clock` in the run's setup, so the first page already sees it.
+    pub clock: Option<page::clock::Clock>,
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
@@ -747,11 +747,7 @@ async fn run_view(
     let failures = RefCell::new(Vec::new());
     let notes = RefCell::new(Vec::new());
     let (checked, invalid) = (Cell::new(!check), RefCell::new(None));
-    let mut setup = run.plan.load.setup.clone();
-    if let Some(clock) = &run.steps.clock {
-        setup.clock = Some(clock.clone());
-    }
-    let setup = &setup;
+    let setup = &run.plan.load.setup;
     let view = run.view.get();
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
@@ -1149,7 +1145,7 @@ impl Run<'_> {
                 let _: bool = find(page, Some(watch), target, script, deadline, None).await?;
             }
             Action::Shot(name) => self.shot(page, name).await?,
-            Action::Clock(clock) => self.set_clock(page, clock).await?,
+            Action::Clock(clock) => self.set_clock(page, step, clock).await?,
             Action::Check(check) => {
                 let (holds, mut seen) = match expect(page, watch, check, deadline).await {
                     Err(Stop::Failed(error)) => (false, format!("{error:#}")),
@@ -1183,14 +1179,27 @@ impl Run<'_> {
 
     /// Fixes the page's Date at `clock` in the current document and its same-origin frames, and
     /// in the tab's later documents in place of the last clock step's. The new script goes in
-    /// before the old one goes out, so no document starts without either.
-    async fn set_clock(&self, page: &Page, clock: &page::clock::Clock) -> Result<(), Stop> {
+    /// before the old one goes out, so no document starts without either; the old one runs
+    /// before it, so a removal that fails leaves the new moment in force and is a warning.
+    async fn set_clock(
+        &self,
+        page: &Page,
+        step: &Step,
+        clock: &page::clock::Clock,
+    ) -> Result<(), Stop> {
         let engine = page.engine();
         let id = page.add_script(page::clock::script(clock, engine)).await?;
-        if let Some(old) = self.clock.replace(Some(id)) {
-            page.remove_script(&old).await?;
+        let old = self.clock.replace(Some(id));
+        let set: Result<bool, Stop> = evaluate(page, page::clock::now(clock, engine)).await;
+        if let Some(old) = old
+            && let Err(error) = page.remove_script(&old).await
+        {
+            let label = &step.label;
+            let text =
+                format!("{label}: the earlier clock step's script could not be removed: {error:#}");
+            self.line("warning", None, text);
         }
-        let _: bool = evaluate(page, page::clock::now(clock, engine)).await?;
+        set?;
         Ok(())
     }
 
