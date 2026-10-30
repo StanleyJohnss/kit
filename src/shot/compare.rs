@@ -36,7 +36,7 @@ pub struct Other {
 pub fn prepare(ctx: &Ctx, reference: &str, out: Option<&Path>) -> Result<Compare> {
     let project = ctx.project.as_ref().filter(|project| project.git);
     let project = project.ok_or_else(|| usage("--compare runs in a git worktree"))?;
-    task::temporary_path(&project.root)?;
+    task::temporary_path(project.repo_root())?;
     let commit = Some(reference)
         .filter(|reference| !reference.starts_with('-'))
         .and_then(|reference| {
@@ -85,9 +85,11 @@ impl Compare {
         let project = ctx.project.as_ref().context("--compare without a project")?;
         // A signal ends the bootstrap and the waits, and kit removes the worktree before it exits.
         process::catch_signals();
-        let worktree = task::temporary(&project.root, &self.commit, &project.config.task)?;
+        let (root, config) = (project.repo_root(), &project.config.task);
+        let worktree = task::temporary(root, &project.dir, &self.commit, config)?;
         let at = Some(self.reference.as_str());
-        let server = dev::serve_in(project, &worktree.path, name, "/", at)?;
+        // A sub-project serves from its own folder of the worktree.
+        let server = dev::serve_in(project, &worktree.path.join(&project.dir), name, "/", at)?;
         Ok(Other { url: server.url.clone(), _server: server, _worktree: worktree })
     }
 

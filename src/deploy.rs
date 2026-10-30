@@ -269,6 +269,13 @@ impl Outcome {
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let project = ctx.project.as_ref().filter(|project| project.git);
     let project = project.ok_or_else(|| usage("kit deploy runs in a git repository"))?;
+    // Its paths and its archive of HEAD are not written for a sub-project's folder yet.
+    if !project.dir.as_os_str().is_empty() {
+        return Err(usage(format!(
+            "{}: kit deploy runs from a project at the git toplevel",
+            project.root.display()
+        )));
+    }
     let target = Target::new(&project.config.deploy)?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
     let timeout = Duration::from_secs(args.timeout);

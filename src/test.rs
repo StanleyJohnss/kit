@@ -413,7 +413,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         false => None,
     };
     // The commit and tree the stages start on, for the repository's record of runs.
-    let before = if project.git { checks::state(root).ok() } else { None };
+    let before = if project.git { checks::state(project.repo_root()).ok() } else { None };
 
     let base = match &args.out {
         Some(dir) => dir.clone(),
@@ -541,7 +541,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // The stages that ran before an error or a signal still count for --rerun-failed.
     let recorded = record(&state, root, &dir, all, &results);
     if let Some(before) = before {
-        remember(root, before, &args, all, &stages, &results);
+        remember(project.repo_root(), before, &args, all, &stages, &results);
     }
     if let Some(error) = error {
         return Err(error);
@@ -854,7 +854,9 @@ fn changed(root: &Path, base: Option<&str>) -> Result<(String, String, Vec<Strin
         .map_err(|error| usage(format!("no merge base with {base}: {error:#}")))?
         .trim()
         .to_owned();
-    let diff = git(root, &["diff", "--name-only", "--no-renames", "-z", &merge_base])?;
+    // Both lists are relative to the root, a sub-project's folder, and hold only its files.
+    let diff =
+        git(root, &["diff", "--name-only", "--relative", "--no-renames", "-z", &merge_base])?;
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut files: Vec<String> = [diff, untracked]
         .iter()

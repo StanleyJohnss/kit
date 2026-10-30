@@ -88,7 +88,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Land { name, drop } => {
             let repo = Repo::find(ctx)?;
             let project = ctx.project.as_ref().context("no project")?;
-            let task = Task::new(&repo.root, &project.config.task, &name)?;
+            let task = Task::new(&repo.root, &project.dir, &project.config.task, &name)?;
             let has_config = project.config_path.is_some();
             // A drop deletes unmerged work, so it takes only the branch start named.
             let task = if drop { task.started(has_config)? } else { task.checked_out(has_config)? };
@@ -117,7 +117,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Sync { targets, check: true, onto } => {
             let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
             let config = project.config_path.is_some().then_some(&project.config.task);
-            let checked = check(&project.root, config, &targets, onto.as_deref())?;
+            let (root, dir) = (project.repo_root(), &project.dir);
+            let checked = check(root, dir, config, &targets, onto.as_deref())?;
             if ctx.json {
                 print_json(&checked)?;
             } else {
@@ -132,11 +133,12 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Sync { targets, check: false, .. } => {
             let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
             let dir = match targets.as_slice() {
-                [] => project.root.clone(),
+                [] => project.repo_root().to_owned(),
                 [name] => {
-                    let task = Task::new(&project.root, &project.config.task, name)?;
+                    let root = project.repo_root();
+                    let task = Task::new(root, &project.dir, &project.config.task, name)?;
                     let home = task.home().to_owned();
-                    let mut linked = worktrees(&project.root)?.into_iter().skip(1);
+                    let mut linked = worktrees(root)?.into_iter().skip(1);
                     if !home.is_dir() || !linked.any(|worktree| worktree.at(&home)) {
                         return Err(usage(format!("{}: no worktree of {name}", home.display())));
                     }
@@ -178,10 +180,12 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     }
 }
 
-/// A task: its name and branch, the main checkout, the path of its worktree, and the folder of
+/// A task: its name and branch, the main checkout, the project's folder in a checkout (empty at
+/// the top, `sub` for a sub-project's kit.toml), the path of its worktree, and the folder of
 /// `[task] worktrees` all tasks share.
 struct Task {
     root: PathBuf,
+    dir: PathBuf,
     name: String,
     branch: String,
     home: PathBuf,
@@ -189,9 +193,9 @@ struct Task {
 }
 
 impl Task {
-    /// The task NAME of the repository around `dir`; exits 2 for a name that cannot be both a
-    /// directory and a branch.
-    fn new(dir: &Path, config: &TaskConfig, name: &str) -> Result<Task> {
+    /// The task NAME of the repository around `dir`, of the project in the folder `project` of
+    /// each checkout; exits 2 for a name that cannot be both a directory and a branch.
+    fn new(dir: &Path, project: &Path, config: &TaskConfig, name: &str) -> Result<Task> {
         let branch = branch_name(dir, &config.branch_prefix, name)?;
         let main = worktrees(dir)?.into_iter().next().context("git lists no worktrees")?;
         let template = config.worktrees.as_deref().unwrap_or(".claude/worktrees");
@@ -215,7 +219,8 @@ impl Task {
             let worktrees = format!("[task] worktrees = {template:?}");
             return Err(usage(format!("{worktrees} puts {name} at the main checkout or above")));
         }
-        Ok(Task { root: main.path, name: name.to_owned(), branch, home, shared })
+        let (root, dir, name) = (main.path, project.to_owned(), name.to_owned());
+        Ok(Task { root, dir, name, branch, home, shared })
     }
 
     /// The path of the task's worktree, by `[task] worktrees` of the kit.toml around the current
@@ -250,7 +255,7 @@ impl Task {
             if let Some(branch) = worktree.branch {
                 return Ok(Task { branch, ..self });
             }
-            let file = worktree.path.join("kit.toml");
+            let file = worktree.path.join(&self.dir).join("kit.toml");
             if file.is_file() {
                 let branch = branch_name(&self.root, &branch_prefix(&file)?, &self.name)?;
                 return Ok(Task { branch, ..self });
@@ -267,7 +272,7 @@ impl Task {
             return Ok(self);
         }
         let remote = fetch(&self.root, &default_branch(&self.root)?)?;
-        let prefix = remote_config(&self.root, &remote)?.branch_prefix;
+        let prefix = remote_config(&self.root, &remote, &self.dir)?.branch_prefix;
         Ok(Task { branch: branch_name(&self.root, &prefix, &self.name)?, ..self })
     }
 
@@ -308,10 +313,10 @@ fn branch_prefix(file: &Path) -> Result<String> {
     }
 }
 
-/// `[task]` of the kit.toml on `remote`, origin's default branch: a checkout without kit.toml
-/// may predate the one the project has now.
-fn remote_config(root: &Path, remote: &str) -> Result<TaskConfig> {
-    let spec = format!("{remote}:kit.toml");
+/// `[task]` of the kit.toml in the folder `dir` on `remote`, origin's default branch: a checkout
+/// without kit.toml may predate the one the project has now.
+fn remote_config(root: &Path, remote: &str, dir: &Path) -> Result<TaskConfig> {
+    let spec = format!("{remote}:{}", dir.join("kit.toml").display());
     if git(root, &["cat-file", "-e", &spec]).is_err() {
         return Ok(TaskConfig::default());
     }
@@ -330,7 +335,7 @@ struct Started {
 
 fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
-    let task = Task::new(&project.root, &project.config.task, name)?;
+    let task = Task::new(project.repo_root(), &project.dir, &project.config.task, name)?;
     let root = &task.root.clone();
     // The worktree's path comes from the local kit.toml only, so it is checked before origin.
     let path = &task.home().to_owned();
@@ -364,7 +369,7 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
             // `[task]` comes from origin's default branch, whatever the base; `worktrees` stays
             // the local default.
             let (branch, remote) = fetch_default()?;
-            fetched = remote_config(root, &remote)?;
+            fetched = remote_config(root, &remote, &task.dir)?;
             default = Some((branch, remote));
             let branch = branch_name(root, &fetched.branch_prefix, name)?;
             (&fetched, Task { branch, ..task })
@@ -412,7 +417,8 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
             Err(_) => format!("{error}; removed the new worktree, the branch {branch} stays"),
         });
     }
-    if let Err(error) = bootstrap(path, &config.bootstrap, None) {
+    // A sub-project's commands run in its folder of the new worktree.
+    if let Err(error) = bootstrap(&path.join(&task.dir), &config.bootstrap, None) {
         bail!("{error:#}; the worktree stays at {path_text}");
     }
     let head = git(path, &["rev-parse", "HEAD"])?;
@@ -606,10 +612,16 @@ pub struct Temporary {
 }
 
 /// Adds a detached worktree of `commit` from the worktree at `root`, with the `[task]` sparse
-/// patterns and bootstrap commands, as `kit task start` adds one. Exits 2 when kit's state
-/// directory lies inside `root`. The run holds a lock on `HASH-PID.lock` beside the folder
-/// while the worktree lives, so a sweep by another kit leaves it alone.
-pub fn temporary(root: &Path, commit: &str, config: &TaskConfig) -> Result<Temporary> {
+/// patterns and bootstrap commands, these run in its folder `project`, as `kit task start` adds
+/// one. Exits 2 when kit's state directory lies inside `root`. The run holds a lock on
+/// `HASH-PID.lock` beside the folder while the worktree lives, so a sweep by another kit leaves
+/// it alone.
+pub fn temporary(
+    root: &Path,
+    project: &Path,
+    commit: &str,
+    config: &TaskConfig,
+) -> Result<Temporary> {
     // A run has one: a second would share the first's lock file and leave its group to nobody.
     if let Some((held, _)) = temporary_lock().as_ref() {
         bail!("this run has a temporary worktree already, {}", held.display());
@@ -631,7 +643,7 @@ pub fn temporary(root: &Path, commit: &str, config: &TaskConfig) -> Result<Tempo
             break lock;
         }
     };
-    match add_temporary(root, path, commit, config) {
+    match add_temporary(root, path, project, commit, config) {
         Ok(mut worktree) => {
             worktree.lock = Some(lock);
             Ok(worktree)
@@ -759,6 +771,7 @@ fn remove_temporary_folder(repo: &Path, path: &Path) -> bool {
 fn add_temporary(
     root: &Path,
     path: PathBuf,
+    dir: &Path,
     commit: &str,
     config: &TaskConfig,
 ) -> Result<Temporary> {
@@ -780,7 +793,8 @@ fn add_temporary(
         bail!("interrupted");
     }
     if !config.bootstrap.is_empty() {
-        bootstrap(&worktree.path, &config.bootstrap, Some(start_group(&worktree.path)?))?;
+        let group = Some(start_group(&worktree.path)?);
+        bootstrap(&worktree.path.join(dir), &config.bootstrap, group)?;
     }
     Ok(worktree)
 }
@@ -1414,9 +1428,11 @@ fn onto_commit(dir: &Path, onto: Option<&str>) -> Result<(String, String)> {
 /// Predicts with `git merge-tree` whether each of `branches`, the current one by default, merges
 /// cleanly into `onto`, origin's default branch by default; only remote-tracking refs and
 /// objects change. A NAME that is no commit stands for the task's branch, with the
-/// `branch_prefix` of `config`, or of origin's kit.toml without one, as `start` takes it.
+/// `branch_prefix` of `config`, or of origin's kit.toml in the folder `project` without one, as
+/// `start` takes it.
 fn check(
     dir: &Path,
+    project: &Path,
     config: Option<&TaskConfig>,
     branches: &[String],
     onto: Option<&str>,
@@ -1433,7 +1449,10 @@ fn check(
         if prefix.is_none() {
             prefix = Some(match config {
                 Some(config) => config.branch_prefix.clone(),
-                None => remote_config(dir, &fetch(dir, &default_branch(dir)?)?)?.branch_prefix,
+                None => {
+                    let remote = fetch(dir, &default_branch(dir)?)?;
+                    remote_config(dir, &remote, project)?.branch_prefix
+                }
             });
         }
         let task = format!("refs/heads/{}{name}", prefix.as_deref().unwrap_or_default());
@@ -1483,7 +1502,7 @@ struct Candidate {
 fn candidate(ctx: &Ctx, name: Option<&str>, onto: Option<&str>) -> Result<()> {
     let project = ctx.project.as_ref().filter(|project| project.git);
     let project = project.ok_or_else(|| usage("not in a git repository"))?;
-    let (root, config) = (&project.root, &project.config.task);
+    let (root, config) = (project.repo_root(), &project.config.task);
     let branch = current_branch(root);
     let name = match (name, &branch) {
         (Some(name), _) => name.to_owned(),
@@ -1543,7 +1562,7 @@ fn candidate(ctx: &Ctx, name: Option<&str>, onto: Option<&str>) -> Result<()> {
     add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
     let prepared = sparse_checkout(path, &commit, &config.sparse)
-        .and_then(|_| bootstrap(path, &config.bootstrap, None));
+        .and_then(|_| bootstrap(&path.join(&project.dir), &config.bootstrap, None));
     if let Err(error) = prepared {
         bail!("{error:#}; the candidate stays at {path_text}");
     }
@@ -1680,7 +1699,7 @@ mod tests {
         }
         fs::create_dir_all(root.join("runtime/t1")).unwrap();
         fs::write(root.join("runtime/t1/log"), "x").unwrap();
-        let task = Task::new(&worktree, &TaskConfig::default(), "t1").unwrap();
+        let task = Task::new(&worktree, Path::new(""), &TaskConfig::default(), "t1").unwrap();
         assert_eq!(task.root, fs::canonicalize(&root).unwrap());
         Fixture { dir, task, worktree, head }
     }
@@ -1819,7 +1838,9 @@ mod tests {
         let fixture = fixture("checked-out", true);
         let (root, worktree) = (&fixture.task.root, &fixture.worktree);
         let task = |has_config| {
-            Task::new(root, &TaskConfig::default(), "t1").unwrap().checked_out(has_config)
+            Task::new(root, Path::new(""), &TaskConfig::default(), "t1")
+                .unwrap()
+                .checked_out(has_config)
         };
         run(worktree, &["branch", "-m", "feat/t1"]);
         assert_eq!(task(true).unwrap().branch, "feat/t1");
@@ -1859,7 +1880,8 @@ mod tests {
     #[test]
     fn base_branch_is_no_task() {
         let fixture = fixture("base", true);
-        let task = Task::new(&fixture.task.root, &TaskConfig::default(), "main").unwrap();
+        let task =
+            Task::new(&fixture.task.root, Path::new(""), &TaskConfig::default(), "main").unwrap();
         let result = land(&task, &fixture.dir, |_| panic!("looked up the PR"));
         assert!(result.is_err());
         assert!(fixture.branches().1.contains("refs/heads/main"));
@@ -1873,8 +1895,10 @@ mod tests {
         fs::write(root.join("runtime/kit/shot.png"), "x").unwrap();
         // "Kit": macOS ignores case, so runtime/Kit/ is runtime/kit/ there.
         let name = if cfg!(target_os = "macos") { "Kit" } else { "kit" };
-        let task =
-            Task { branch: "t1".into(), ..Task::new(root, &TaskConfig::default(), name).unwrap() };
+        let task = Task {
+            branch: "t1".into(),
+            ..Task::new(root, Path::new(""), &TaskConfig::default(), name).unwrap()
+        };
         let home = task.home();
         run(
             root,
@@ -1886,12 +1910,40 @@ mod tests {
     }
 
     #[test]
+    fn sub_project_lands_the_task_of_the_toplevel() {
+        let fixture = fixture("sub", true);
+        let root = &fixture.task.root;
+        fs::create_dir_all(root.join("sub/x")).unwrap();
+        fs::write(root.join("sub/kit.toml"), "[task]\nworktrees = \".claude/tasks\"\n").unwrap();
+        // git ignores runtime/, so a kit.toml there defines no project.
+        fs::create_dir_all(root.join("runtime/box")).unwrap();
+        fs::write(root.join("runtime/box/kit.toml"), "").unwrap();
+        let ignored = project::Project::find(&root.join("runtime/box")).unwrap();
+        assert_eq!((&ignored.root, &ignored.dir), (root, &PathBuf::new()));
+        let project = project::Project::find(&root.join("sub/x")).unwrap();
+        assert_eq!((&project.root, &project.dir), (&root.join("sub"), &PathBuf::from("sub")));
+        assert_eq!((project.repo_root(), project.name.as_str()), (root.as_path(), "sub"));
+        let config = &project.config.task;
+        let task = Task::new(project.repo_root(), &project.dir, config, "t1").unwrap();
+        // [task] worktrees is relative to the main checkout, not to the sub-project.
+        let home = root.join(".claude/tasks/t1");
+        assert_eq!(task.home(), home);
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        let (from, to) = (fixture.worktree.to_str().unwrap(), home.to_str().unwrap());
+        run(root, &["worktree", "move", from, to]);
+        let steps = fixture.land_in(&task, true, &root.join("sub/x")).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["deleted"; 4]);
+        assert!(!home.exists() && !root.join("runtime/t1").exists());
+        assert_eq!(run(root, &["worktree", "list"]).lines().count(), 1);
+    }
+
+    #[test]
     fn worktree_in_a_configured_directory_outside_is_removed() {
         let fixture = fixture("worktrees", true);
         let root = &fixture.task.root;
         let template = format!("{}/../wt/{{name}}/app", root.display());
         let config = TaskConfig { worktrees: Some(template), ..TaskConfig::default() };
-        let task = Task::new(root, &config, "t1").unwrap();
+        let task = Task::new(root, Path::new(""), &config, "t1").unwrap();
         let home = root.parent().unwrap().join("wt/t1/app");
         assert_eq!(task.home(), home);
         fs::create_dir_all(home.parent().unwrap()).unwrap();
@@ -1929,7 +1981,8 @@ mod tests {
         let path = fixture.dir.join("detached-run");
         let config = TaskConfig { bootstrap: vec!["touch made".into()], ..TaskConfig::default() };
         let root = &fixture.task.root;
-        let worktree = add_temporary(root, path.clone(), &fixture.head, &config).unwrap();
+        let worktree =
+            add_temporary(root, path.clone(), Path::new(""), &fixture.head, &config).unwrap();
         assert!(path.join("work").exists() && path.join("made").exists());
         assert!(group_record(&path).exists());
         // Another worktree whose folder is gone, as on an unmounted volume, stays registered;
@@ -2031,19 +2084,21 @@ mod tests {
     fn drop_refuses_what_is_not_the_task() {
         let fixture = fixture("drop-base", false);
         let root = &fixture.task.root;
-        let task = Task::new(root, &TaskConfig::default(), "main").unwrap();
+        let task = Task::new(root, Path::new(""), &TaskConfig::default(), "main").unwrap();
         assert!(discard(&task, &fixture.dir, |_| panic!("closed the PR")).is_err());
         assert!(fixture.branches().1.contains("refs/heads/main"));
         // Another task's branch in the task's worktree.
         run(&fixture.worktree, &["checkout", "-q", "-b", "other"]);
-        let task = Task::new(root, &TaskConfig::default(), "t1").unwrap().started(true);
+        let task =
+            Task::new(root, Path::new(""), &TaskConfig::default(), "t1").unwrap().started(true);
         let result = discard(&task.unwrap(), &fixture.dir, |_| panic!("closed the PR"));
         assert!(format!("{:#}", result.err().unwrap()).contains("other"));
         assert!(fixture.worktree.exists() && !run(root, &["branch", "--list", "other"]).is_empty());
         assert!(fixture.branches().1.contains("refs/heads/t1"));
         // The task's kit.toml, even a broken one, does not rename what start named.
         fs::write(fixture.worktree.join("kit.toml"), "[task]\nbranch_prefix = 1\n").unwrap();
-        let task = Task::new(root, &TaskConfig::default(), "t1").unwrap().started(true);
+        let task =
+            Task::new(root, Path::new(""), &TaskConfig::default(), "t1").unwrap().started(true);
         assert_eq!(task.unwrap().branch, "t1");
     }
 
@@ -2111,7 +2166,7 @@ mod tests {
             args.map(|args| run(dir, args))
         };
         let before = state();
-        let checked = check(dir, Some(&TaskConfig::default()), &[], None).unwrap();
+        let checked = check(dir, Path::new(""), Some(&TaskConfig::default()), &[], None).unwrap();
         assert_eq!((checked[0].branch.as_str(), checked[0].behind), ("t1", 1));
         assert_eq!(checked[0].conflicts, ["work"]);
         assert_eq!(state(), before);
