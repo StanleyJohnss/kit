@@ -1346,7 +1346,9 @@ of the four project renderers stays the default:
   with no audio ffmpeg can decode, such as an HTML page served with 200, an image or a silent
   video, is an error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop
   the downloads and the mix too;
-- film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
+- film.json's `music` sets the cut: `file` (relative to the film's directory, else, in a git
+  repository, to the project root, the nearest `kit.toml` git does not ignore, else to the
+  repository root),
   `trackDrop`, the second of the drop in the audio file, which `kit film music` measures, and
   `drop`, the film's second it lands on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit`
   (0.84) and `leadLowpass` (Hz).
@@ -1758,7 +1760,8 @@ repository, each stage that passed, failed or was cut short by an error in kit (
 head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
 machine, and each stage that `kit test --all` runs, by the kit.toml of those runs, without such
 a result, with the status it last had there (`skipped`, `interrupted` or `not run`, also when
-no run lists it). Runs on the
+no run lists it). A stage of a sub-project is named with its folder (`- web: lint ok …`),
+and a stage name in two sub-projects is two stages. Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
 machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
@@ -2959,7 +2962,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `text`).
 - In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
   by the repository's common git directory, so every worktree on the machine writes to one
-  file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
+  file, under a flock: `time` (UTC), `machine`, `project` (the sub-project's folder below the
+  worktree root, empty at the top), the full `head` SHA, `tree` (`clean`, or
   `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
   `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
@@ -2969,8 +2973,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
   is `interrupted` and one whose slots stayed busy or that did not start before the run ended
   is `not run`, neither of which counts as a result of the code; one an error in kit cut short
-  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. Past 1 MiB the next run drops the file's older half. A failure
-  to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
+  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. A
+  stage belongs to its `project`: `lint` in `web` and `lint` in `api` are two stages, and a
+  merge needs the required stages of every project that ran on the SHA. Past 1 MiB the next
+  run drops the file's older half. A failure to write it is a warning. `kit pr open --checks`,
+  `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
 
