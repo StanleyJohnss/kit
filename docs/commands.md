@@ -1464,8 +1464,9 @@ worktrees = "~/.codex/worktrees/{name}/app"   # default: ".claude/worktrees"
 ```
 
 `worktrees` is relative to the main checkout, absolute or under `~/`; `{name}` in it stands for
-NAME, and without one the worktree is `DIR/NAME`. `sync` and `land` look for the task's worktree
-there (origin's setting in a checkout without `kit.toml`, as for `start`), so land keeps the
+NAME, and without one the worktree is `DIR/NAME`. It counts only in the `kit.toml` around the
+current directory: a checkout without one uses `.claude/worktrees`, even when origin's
+`kit.toml` sets another. `sync` and `land` look for the task's worktree there, so land keeps the
 worktree of a task started before the setting changed. A path at the main checkout or above it
 exits 2; paths are compared with symbolic links resolved. When land or `--drop` removes the
 worktree, it also removes the folders of the path below the first part with `{name}` that this
@@ -1476,17 +1477,18 @@ one.
 
 - refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore
   it (with the hint to add its first folder, such as `.claude/`, to `.gitignore`), when the
-  worktree directory or the branch exists; with a `kit.toml` it checks these before it reaches
-  origin;
+  worktree directory or the branch exists; it checks the worktree before it reaches origin,
+  and the branch too with a `kit.toml`;
 - reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
   sets it when it pushes); git creates the folders above the worktree;
 - with `--from REF`, branches from REF instead: `origin/X` is fetched first (exit 2 when origin
   answers without a branch X), `origin/HEAD` is origin's default branch, anything else is a
   local branch, a tag or a SHA (exit 2 when it names no commit);
-- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, with
-  `--from` too, since the checkout may predate it (box's main checkout named a task
-  `kit-adoption` instead of `feat/kit-adoption`), and the defaults when origin has none either;
+- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, except
+  `worktrees`, with `--from` too, since the checkout may predate it (box's main checkout named
+  a task `kit-adoption` instead of `feat/kit-adoption`), and the defaults when origin has none
+  either;
 - with `sparse` or `--sparse` patterns (the option adds to the setting, for this worktree
   only), adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone` with the
   patterns and then checks the branch out, as acme needs; when either fails, it removes the new
@@ -1547,11 +1549,11 @@ feat/x clean, 3 behind origin/main
 feat/y conflicts with origin/main: src/app.rs, docs/old.md
 ```
 
-**`kit task land NAME`** cleans up after the task's PR merged. The task's worktree is where the
-`kit.toml` around the current directory puts it, or origin's when that directory has none, as
-in `start`. The task's branch is the one checked out there, or on a detached HEAD the
-`branch_prefix` of that worktree's `kit.toml` plus NAME; only without those does the prefix of
-the `kit.toml` that placed the worktree count, because a main
+**`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
+checked out in the task's worktree, or on a detached HEAD the `branch_prefix` of that
+worktree's `kit.toml` (only that key is read) plus NAME; only without those does the `kit.toml`
+around the current directory count, or origin's when that directory has none, as in `start`,
+because a main
 checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
 `feat/NAME`. land finds the open PR from the branch in this repository, or else the most
 recently updated one in any state, and
