@@ -204,6 +204,7 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--dpr N`: by default 2 for widths under 600, else 1.
 - `--mobile`: isMobile and touch (47 scripts).
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
+  A width or scheme listed twice exits with 2, from the flags or from `kit.toml`.
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
@@ -437,9 +438,9 @@ step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a 
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
 `expect-text`, a `timeout` on `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`,
 `viewport`, `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one
-file, a width and scheme listed twice, an `--out` file name and a target that is not a URL. A
-selector the browser cannot parse exits with 2 once the browser has started, before any step runs: `menu.toml: step 3: div!: not a
-valid CSS selector`. A file with no `shot` step writes
+file, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
+URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
+step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
@@ -510,7 +511,8 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
 - `expect-text = "..."`, with `in = "CSS"` for the first match instead of the page: the visible
   text contains the string, ignoring case and runs of spaces as `click-text` does; with
   `exact = true` the whole visible text, runs of spaces as one and case kept, equals it. The
-  text of open shadow roots follows the element's own, and a hidden `in` element has none.
+  text of open shadow roots follows the element's own, and with `exact` stands where its host
+  is, slotted text where its slot is, as the page shows them; a hidden `in` element has none.
   FAIL prints the first 120 characters of the text searched.
 - `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
   `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within

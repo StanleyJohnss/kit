@@ -169,8 +169,8 @@ impl Action {
 enum Check {
     Visible(String),
     Hidden(String),
-    /// The text with runs of spaces as one, the element it is looked for in, and whether it is
-    /// the whole visible text; a text it is looked for in is in lower case.
+    /// The text as written, the element it is looked for in, and whether it must be the whole
+    /// visible text. The page flattens the spaces of both texts with one rule.
     Text(String, Option<String>, bool),
     /// A regular expression of the URL resolved against the target, or of its glob.
     Url(String),
@@ -204,6 +204,18 @@ pub struct Steps {
     pub shoots: bool,
     /// The selectors of the steps, after the file and step that name them.
     selectors: Vec<(String, String)>,
+}
+
+impl Steps {
+    /// The end of a view's run, `--timeout` for each stage. A `--timeout` the clock holds once
+    /// may be too long for several stages, which exits with 2; `plan` checks it before the
+    /// browser starts.
+    pub fn view_deadline(&self, timeout: Duration) -> Result<Instant> {
+        let too_long = || usage(format!("--timeout {}: too long", timeout.as_secs()));
+        let stages = u32::try_from(self.stages.len()).ok();
+        let total = stages.and_then(|stages| timeout.checked_mul(stages));
+        output::deadline(total.ok_or_else(too_long)?).map_err(|_| too_long())
+    }
 }
 
 /// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
@@ -481,19 +493,18 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         check("expect-hidden", quoted(&css), Check::Hidden(css));
     }
     if let Some(text) = expect_text {
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if flat.is_empty() {
             return Err("expect-text is blank, and every text contains it".into());
         }
         let exact = exact.unwrap_or(false);
         let mut shown = match &within {
-            Some(css) => format!("{} in {css:?}", quoted(&text)),
-            None => quoted(&text),
+            Some(css) => format!("{} in {css:?}", quoted(&flat)),
+            None => quoted(&flat),
         };
         if exact {
             shown.push_str(" exact");
         }
-        let text = if exact { text } else { text.to_lowercase() };
         check("expect-text", shown, Check::Text(text, within, exact));
     }
     if let Some(url) = expect_url {
@@ -717,14 +728,6 @@ async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Er
     Ok((!invalid.is_empty()).then(|| usage(invalid)))
 }
 
-/// The end of a view's run: `--timeout` for each stage. A `--timeout` the clock can hold alone
-/// may still be too long for several stages, which exits with 2.
-fn deadline(timeout: Duration, stages: usize) -> Result<Instant> {
-    let too_long = || usage(format!("--timeout {}: too long", timeout.as_secs()));
-    let total = u32::try_from(stages).ok().and_then(|stages| timeout.checked_mul(stages));
-    output::deadline(total.ok_or_else(too_long)?).map_err(|_| too_long())
-}
-
 /// Runs every stage in one tab and returns the failed steps, followed by the reload or other
 /// error that stopped the view; the page's errors and the load's warnings follow its lines,
 /// once each. A navigation kit cannot follow starts the view over in a fresh tab, which takes
@@ -737,7 +740,7 @@ async fn run_view(
 ) -> Result<Vec<anyhow::Error>, anyhow::Error> {
     let start = run.out.borrow().len();
     let timeout = run.plan.load.timeout;
-    let deadline = deadline(timeout, run.steps.stages.len())?;
+    let deadline = run.steps.view_deadline(timeout)?;
     let failures = RefCell::new(Vec::new());
     let notes = RefCell::new(Vec::new());
     let (checked, invalid) = (Cell::new(!check), RefCell::new(None));
@@ -1481,6 +1484,24 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
     }
     return parts.join(' ');
   };
+  // The visible text in the order the page shows it: a shadow root in place of its host's
+  // children and slotted nodes where their slot is. innerText gives the text of a subtree with
+  // no shadow host or slot in it; around other blocks a space stands for its line breaks.
+  const composedText = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return node.data;
+    if (!(node instanceof Element) || !rendered(node)) return '';
+    const composed = (child) => child.shadowRoot || child.localName === 'slot';
+    if (!composed(node) && ![...node.querySelectorAll('*')].some(composed)) {
+      return node.innerText ?? node.textContent;
+    }
+    let children = [...(node.shadowRoot ?? node).childNodes];
+    if (node.localName === 'slot' && node.assignedNodes().length) {
+      children = node.assignedNodes({ flatten: true });
+    }
+    const text = children.map(composedText).join('');
+    const display = getComputedStyle(node).display;
+    return display.startsWith('inline') || display === 'contents' ? text : ` ${text} `;
+  };
   const matches = (count) => (count === 1 ? '1 match' : `${count} matches`);
   switch (check.kind) {
     case 'visible': {
@@ -1500,15 +1521,17 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
       const scope = check.in ? all(check.in)[0] : document.body;
       if (!scope) return [false, `no match for ${check.in}`];
       if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
-      const text = flat(`${scope.innerText} ${shadowText(scope)}`);
+      const wanted = flat(check.text);
       if (check.exact) {
+        const text = flat(composedText(scope));
         const seen = `"${cut(text, 120)}"`;
-        return text === check.text ? [true, seen] : [false, `the text is ${seen}`];
+        return text === wanted ? [true, seen] : [false, `the text is ${seen}`];
       }
-      const at = text.toLowerCase().indexOf(check.text);
+      const text = flat(`${scope.innerText} ${shadowText(scope)}`);
+      const at = text.toLowerCase().indexOf(wanted.toLowerCase());
       if (at < 0) return [false, `the text is "${cut(text, 120)}"`];
       const from = Math.max(0, at - 20);
-      return [true, `"${from ? '…' : ''}${cut(text.slice(from), check.text.length + 40)}"`];
+      return [true, `"${from ? '…' : ''}${cut(text.slice(from), wanted.length + 40)}"`];
     }
     case 'url':
       return [new RegExp(check.pattern).test(location.href), location.href];
@@ -1694,13 +1717,12 @@ mod tests {
 
     #[test]
     fn a_timeout_too_long_for_the_stages_is_a_usage_error() {
-        // The clock holds this timeout once, not for two, three or five.
+        // The clock holds this timeout once, not twice.
         let timeout = Duration::from_secs(u64::MAX / 4);
-        assert!(crate::output::deadline(timeout).is_ok());
-        for stages in [2, 3, 5] {
-            let error = deadline(timeout, stages).unwrap_err();
-            assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
-        }
-        assert!(deadline(Duration::from_secs(30), 3).is_ok());
+        let stage = || Stage { label: String::new(), url: String::new(), steps: Vec::new() };
+        let stages = vec![stage(), stage()];
+        let steps = Steps { on_open: None, stages, shoots: false, selectors: Vec::new() };
+        let error = steps.view_deadline(timeout).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
     }
 }

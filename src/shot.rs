@@ -419,6 +419,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Ok((steps, paths, pages))
     };
     let (mut steps, paths, mut pages) = resolve(&url)?;
+    if let Some(steps) = &steps {
+        steps.view_deadline(Duration::from_secs(args.timeout))?;
+    }
     // REF's pages, named as the current ones in their own folder.
     let other_pages = |url: &str| match &compare {
         Some(compare) => {
