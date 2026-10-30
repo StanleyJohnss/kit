@@ -1,6 +1,5 @@
 //! What kit does in a WebKit tab's current target. The methods match `page::Page`'s.
 
-use std::collections::HashSet;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
@@ -18,9 +17,10 @@ impl Tab {
         let navigate = json!({ "url": url, "pageProxyId": self.proxy()? });
         let navigated = self.pipe.call("Playwright.navigate", navigate, deadline).await?;
         let Some(loader) = navigated["loaderId"].as_str() else { return Ok(()) };
-        // The targets WebKit made for this navigation, and the new document's target and main
-        // frame: a cross-site one loads in a new target.
-        let mut created = HashSet::new();
+        // The target that shows the page, the navigation's newest provisional target, and the
+        // new document's target and main frame: a cross-site one loads in a new target.
+        let mut current = self.current();
+        let mut provisional = None;
         let mut frame = None;
         loop {
             let event = match tokio::time::timeout_at(deadline.into(), events.recv()).await {
@@ -29,14 +29,24 @@ impl Tab {
                 Ok(Some(event)) => event,
             };
             let params = &event.params;
+            let target = params["targetId"].as_str().map(str::to_owned);
             match event.method.as_str() {
                 "Target.targetCreated" => {
-                    created.extend(params["targetInfo"]["targetId"].as_str().map(str::to_owned));
+                    let info = &params["targetInfo"];
+                    if info["type"] == "page" && info["isProvisional"] == true {
+                        provisional = info["targetId"].as_str().map(str::to_owned);
+                    }
                 }
-                UNSET if event.target.as_ref().is_some_and(|target| created.contains(target)) => {
+                "Target.didCommitProvisionalTarget" => {
+                    current = params["newTargetId"].as_str().map(str::to_owned);
+                }
+                // A target a later one replaced does not matter any more.
+                UNSET if target.is_some() && target == provisional => {
                     bail!("{url}: {}", params["error"].as_str().unwrap_or_default())
                 }
-                "Target.targetDestroyed" if self.current().is_none() => {
+                "Target.targetDestroyed"
+                    if params["crashed"] == true || (target.is_some() && target == current) =>
+                {
                     bail!("{url}: the page's web process ended")
                 }
                 // A failure that names another navigation's loader is not this one's.
