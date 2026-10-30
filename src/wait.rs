@@ -387,7 +387,7 @@ impl Target {
                 return Err(missing("git is not on PATH"));
             }
             let branch = name.strip_prefix("origin/").map(str::to_owned);
-            let root = project.root.clone();
+            let root = project.repo_root().to_owned();
             let ssh = branch.as_ref().and_then(|_| ssh_command(&root));
             return Ok(Target::Ref(GitRef { name, branch, root, ssh, seen: Mutex::default() }));
         }
