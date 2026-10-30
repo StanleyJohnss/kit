@@ -321,10 +321,9 @@ Flags, with what agents used in ~480 scratch scripts:
   shadow roots, not the documents of frames.
 - `--css FILE`, repeatable, styles a local `.html` or `.htm` target with shared stylesheets,
   as folio's design/brand fragments need `base.css`.
-  - **Serving:** kit serves the worktree root (also from a sub-project, so its
-    `../../shared/` links resolve) over loopback with its static server, inside the run, or
-    the target's folder when the target is outside the worktree or under a folder whose name
-    starts with `.`. A link to `../` therefore resolves as it does on disk. It
+  - **Serving:** kit serves the project's root over loopback with its static server, inside
+    the run, or the target's folder when the target is outside the project or under a folder
+    whose name starts with `.`. A link to `../` therefore resolves as it does on disk. It
     opens the target there, so `location` is `http://127.0.0.1:PORT/PATH`; an `expect-url`
     pattern by file name, such as `**/card.html`, still matches. A path with a part that
     starts with `.`, such as `/.env` or `/.git/HEAD`, gets 404. Nothing is written beside the
@@ -1757,8 +1756,8 @@ worktrees = "~/.codex/worktrees/{name}/app"   # default: ".claude/worktrees"
 ```
 
 `worktrees` is relative to the main checkout, absolute or under `~/`; `{name}` in it stands for
-NAME, and without one the worktree is `DIR/NAME`. It counts only in the toplevel `kit.toml` of
-the current checkout: a checkout without one uses `.claude/worktrees`, even when origin's
+NAME, and without one the worktree is `DIR/NAME`. It counts only in the `kit.toml` around the
+current directory: a checkout without one uses `.claude/worktrees`, even when origin's
 `kit.toml` sets another. `sync` and `land` look for the task's worktree there, so land keeps the
 worktree of a task started before the setting changed. A path at the main checkout or above it
 exits 2; paths are compared with symbolic links resolved. When land or `--drop` removes the
@@ -1766,17 +1765,16 @@ worktree, it also removes the folders of the path below the first part with `{na
 leaves empty, such as `t1/` of `~/.codex/worktrees/t1/app`, unless the current directory is in
 one.
 
-`branch_prefix`, `worktrees` and `sparse` belong to the whole repository: they come from the
-toplevel `kit.toml` (or origin's, as above, or the defaults) from whatever folder kit runs in,
-so start and land agree on a task's branch and worktree from any of them. In a sub-project (a
-folder with its own `kit.toml`) the task's worktree is a worktree of the whole repository, and
-a sub-project that sets one of these keys gets a warning and has it ignored. `sparse` patterns
-are relative to the repository root, so they must keep the sub-project's folder
-(`/landings/sundial/`). A sub-project's own `bootstrap` replaces the top's and runs in its
-folder of the new worktree. When that folder is not in the new worktree (an older REF, or
-sparse patterns that leave it out), start fails with `FOLDER is not in REF` and removes the
-worktree and the branch it made; `kit task candidate` and `kit shot --compare` fail the same
-way.
+In a sub-project (a folder with its own `kit.toml`) the task commands read the sub-project's
+`[task]`, so run start, land and sync for its tasks from inside it: from the top they would
+take the top's `branch_prefix` and `worktrees`. The task's worktree is still a worktree of the
+whole repository, and `worktrees` stays relative to the main checkout. `sparse` patterns are
+relative to the repository root, so a sub-project lists its own folder
+(`/landings/sundial/`). `bootstrap` runs in the sub-project's folder of the new worktree. When
+that folder is not in the new worktree (an older REF, or sparse patterns that leave it out),
+start fails with `FOLDER is not in REF` and removes the worktree and the branch it made;
+`kit task candidate` fails the same way and keeps its worktree, as its other failures do, and
+`kit shot --compare` fails and removes its temporary worktree.
 
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
@@ -1839,7 +1837,7 @@ conflict docs/old.md: deleted by them
 for the current branch, or each BRANCH, `git merge-tree --write-tree` (git 2.38+) merges it with
 origin's default branch, fetched, or REF. BRANCH is a branch, any commit, or a task NAME: a
 BRANCH that names no commit stands for `branch_prefix` + NAME, the prefix taken as `start`
-takes it (the current checkout's toplevel `kit.toml`, else origin's). `origin/X` as REF is fetched
+takes it (the `kit.toml` around the current directory, else origin's). `origin/X` as REF is fetched
 first, and `origin/HEAD` is origin's default branch; a branch origin lacks exits 2, a fetch that
 fails otherwise (network, access) exits 1 with git's error. It writes only objects, so the
 worktree, the index, HEAD and the branches stay as they were. It prints one line per branch:
@@ -1863,7 +1861,7 @@ ref, kit's identity, no signature) and checks the commit out on a detached HEAD 
 `<state>/candidate/HASH/NAME`, where `<state>` is kit's state directory and HASH that of the
 git directory the repository's worktrees share: outside every worktree, one folder per
 repository, the same path from any of its worktrees and jobs. It uses the `[task]` sparse
-patterns and bootstrap commands of the current checkout's toplevel `kit.toml`, as `start`
+patterns and bootstrap commands of the `kit.toml` around the current directory, as `start`
 does. NAME is by default the current branch without its `branch_prefix`, with `/` turned into
 `-` (`feat/x` gives `x`, `fix/x` gives `fix-x`); on a detached HEAD it is required. A candidate
 is kit's scratch: kit replaces and removes it by force, with what was changed or added in it.
@@ -1941,7 +1939,7 @@ deleted runtime/kit-pr/
 **`kit task land NAME --drop`** removes a task whose work was dropped (an option the owner
 turned down, a PR closed unmerged), unmerged as it is. It throws work away, so run it only after
 the owner chose to drop that work. The task's branch is PREFIX+NAME as `start` named it, by
-the current checkout's toplevel `kit.toml`, else origin's, whatever the worktree has checked
+the `kit.toml` around the current directory, else origin's, whatever the worktree has checked
 out or its own `kit.toml` says. Before it closes or deletes anything it decides what refuses
 and what stays; a worktree whose folder is gone holds nothing to lose. It
 

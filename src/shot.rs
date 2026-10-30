@@ -604,7 +604,7 @@ fn styled_url(ctx: &Ctx, target: &str, paths: &[PathBuf]) -> Result<String> {
     let unread = |error: std::io::Error| usage(format!("{target}: {error}"));
     std::fs::read(&file).map_err(unread)?;
     let file = file.canonicalize().map_err(unread)?;
-    let project = ctx.project.as_ref().and_then(|project| project.repo_root().canonicalize().ok());
+    let project = ctx.project.as_ref().and_then(|project| project.root.canonicalize().ok());
     let folder = file.parent().unwrap_or(Path::new("/")).to_path_buf();
     // The server leaves out paths through dot folders, so a target in one gets its folder.
     let dotted = |root: &PathBuf| {
