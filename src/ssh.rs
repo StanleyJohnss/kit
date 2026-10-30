@@ -10,8 +10,8 @@
 mod diff;
 mod put;
 
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::thread;
@@ -22,8 +22,9 @@ use serde::Serialize;
 
 use crate::Ctx;
 use crate::capture::{ended, open_out, read_capped, settle, signalled};
+use crate::img::temp_file;
 use crate::output::{deadline, missing, print_json, size, usage};
-use crate::process::Stop;
+use crate::process::{End, Stop};
 use crate::project::{stamp, words};
 use crate::shell::quote;
 use crate::{process, tools};
@@ -261,6 +262,43 @@ pub fn host_name(host: &str) -> bool {
     !host.is_empty() && !host.starts_with('-') && !host.contains(char::is_whitespace)
 }
 
+/// POSIX sh commands as the input of `sh -s`, in a group, which sh parses whole before it runs
+/// any of it, so a command that reads stdin cannot eat the lines after it.
+fn grouped(command: &str) -> Vec<u8> {
+    [b"{ ", command.as_bytes(), b"\n}\n"].concat()
+}
+
+/// Runs `command`, POSIX sh that only reads, on `host` through `sh -s`, as `kit ssh read` runs
+/// the commands it builds, with `options` such as `ControlMaster` before the host; see
+/// `exchange`. A timeout or a signal kills ssh alone, never a ControlMaster it forked. No
+/// pidfile: the caller sweeps once (`sweep`) and bounds each call. Returns ssh's exit code and
+/// its stdout and stderr together, the last MiB, or Err with how a signal killed ssh; None when
+/// `limit` passed first.
+pub fn sh(
+    ssh: &Path,
+    host: &str,
+    options: &[String],
+    command: &str,
+    limit: Duration,
+) -> Result<Option<Result<(i32, String), String>>> {
+    let (path, mut file) = temp_file(&std::env::temp_dir())?;
+    let input = File::open(&path);
+    fs::remove_file(&path)?;
+    let input = input.with_context(|| format!("reading {}", path.display()))?;
+    file.write_all(&grouped(command))?;
+    let input = Stdio::from(input);
+    let answer = exchange(ssh, host, options, "sh -s", input, true, false, limit, Stop::Leader)?;
+    Ok(answer.map(|answer| match answer.status.code() {
+        Some(code) => Ok((code, String::from_utf8_lossy(&answer.stdout).into_owned())),
+        None => Err(format!("ssh {}", signalled(answer.status))),
+    }))
+}
+
+/// Stops the ssh of reads that a killed kit left (see `spawn_ssh`).
+pub fn sweep() -> Result<()> {
+    process::stop_orphan_leaders(PREFIX)
+}
+
 fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     if !host_name(&args.alias) {
         return Err(usage(format!("{:?}: not a host", args.alias)));
@@ -343,7 +381,7 @@ fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
     let job = Job {
         host: host.clone(),
         script: None,
-        input: [b"{ ", command.as_bytes(), b"\n}\n"].concat(),
+        input: grouped(&command),
         command: Some(command),
         interpreter: "sh -s".to_string(),
         write: false,
@@ -534,7 +572,7 @@ fn container(args: &ReadArgs, name: &str) -> String {
 
 /// PATH as one word for the host's shell. The local shell expands an unquoted ~ to the local
 /// home; a quoted one is the host's, so a leading ~ becomes `"$HOME"`.
-fn remote_path(path: &str) -> String {
+pub fn remote_path(path: &str) -> String {
     match path.strip_prefix('~') {
         Some("") => "\"$HOME\"".to_string(),
         Some(rest) if rest.starts_with('/') => format!("\"$HOME\"{}", quote(rest)),
@@ -975,6 +1013,7 @@ fn spawn_ssh(
 struct Answer {
     /// ssh's exit code: the remote command's, or 255 when ssh could not connect or log in.
     code: i32,
+    status: std::process::ExitStatus,
     /// With stderr when merged, then the last MiB.
     stdout: Vec<u8>,
     /// Empty when stderr went with stdout; the first MiB.
@@ -999,7 +1038,31 @@ fn call(
     timeout: u64,
     note: &str,
 ) -> Result<Answer> {
-    use std::io::Read;
+    let limit = Duration::from_secs(timeout);
+    let answer = exchange(ssh, host, &[], command, input, merge, read, limit, Stop::Kill)?;
+    let answer =
+        answer.ok_or_else(|| anyhow::anyhow!("{at}: ssh stopped after {timeout}s{note}"))?;
+    if answer.status.code().is_none() {
+        bail!("{at}: ssh {}", signalled(answer.status));
+    }
+    Ok(answer)
+}
+
+/// `call` with `options` before the host, its time `limit` and how a timeout or a signal stops
+/// ssh; None when the limit passed. An ssh killed by a signal kit did not send has a `status`
+/// without a code, and `code` -1.
+#[allow(clippy::too_many_arguments, reason = "the options of one ssh call")]
+fn exchange(
+    ssh: &Path,
+    host: &str,
+    options: &[String],
+    command: &str,
+    input: Stdio,
+    merge: bool,
+    read: bool,
+    limit: Duration,
+    stop: Stop,
+) -> Result<Option<Answer>> {
     let dir = std::env::temp_dir();
     let mut streams = Vec::new();
     for _ in 0..if merge { 1 } else { 2 } {
@@ -1016,19 +1079,21 @@ fn call(
         bail!("interrupted");
     }
     let begin = Instant::now();
-    let deadline = deadline(Duration::from_secs(timeout))?;
+    let deadline = deadline(limit)?;
     let errors = match streams.get(1) {
         Some((_, file, _)) => file.try_clone()?,
         None => streams[0].1.try_clone()?,
     };
     let mut ssh = Process::new(ssh);
-    ssh.args(["-o", "BatchMode=yes", "-T", "--", host, command])
+    ssh.args(["-o", "BatchMode=yes"])
+        .args(options)
+        .args(["-T", "--", host, command])
         .stdin(input)
         .stdout(streams[0].1.try_clone()?)
         .stderr(errors);
     let (mut child, key) = spawn_ssh(&mut ssh, read, &streams[0].2, || {})?;
     let pid = child.id() as libc::pid_t;
-    let finished = process::finish(&mut child, begin, deadline, Stop::Kill);
+    let finished = process::finish(&mut child, begin, deadline, stop);
     let forgotten = key.map_or(Ok(()), |key| process::forget(&key, pid));
     drop(signals);
     if process::interrupted() != 0 {
@@ -1036,8 +1101,8 @@ fn call(
     }
     let (end, status, seconds) = finished?;
     forgotten?;
-    if matches!(end, process::End::TimedOut) {
-        bail!("{at}: ssh stopped after {timeout}s{note}");
+    if matches!(end, End::TimedOut) {
+        return Ok(None);
     }
     // Merged output, as put's, is a few lines unless the host floods it: its last MiB, which
     // holds the result line and the last error.
@@ -1054,10 +1119,8 @@ fn call(
     if let Some((reader, ..)) = streams.get_mut(1) {
         reader.take(1 << 20).read_to_end(&mut stderr)?;
     }
-    let Some(code) = status.code() else {
-        bail!("{at}: ssh {}", signalled(status));
-    };
-    Ok(Answer { code, stdout, stderr, seconds })
+    let code = status.code().unwrap_or(-1);
+    Ok(Some(Answer { code, status, stdout, stderr, seconds }))
 }
 
 /// The remote command that reads the script from stdin: `python3 -` for a python or python3
