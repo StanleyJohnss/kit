@@ -1053,15 +1053,18 @@ Three flags fit a page with a contract of its own, such as folio's dev route
 - `--duration EXPR` gives the length in seconds once the page has loaded, such as
   `window.__octavoRender.duration / 1000`, instead of film.json's or `--param`'s.
 
-kit waits for `assetsReady`, then up to `--timeout` for the stage to exist and have a size, for
-`window.renderFrame` when `--seek` is not given, and for `--duration` to give a number over 0,
-so a page that builds its stage after it loads works; on the timeout it exits with 1 and names
-what was missing. Without width and height from film.json or `--param`, the page loads at
-1920x1080, the film takes the size of the stage's box, the view takes that size and the stage
-must keep it (exit 2 otherwise). A URL has no film.json, so `FILM` holds the flags alone and
-the music comes from `--music` or `--param music.file=…`; its NAME is the words of the URL's
-path, such as `render-abc` for `/render/abc/`, and the music and sfx.json are looked up from the
-current directory.
+Within `--timeout` after the load kit waits for `assetsReady`, the stage with a size,
+`window.renderFrame` when `--seek` is not given, and `--duration`'s finite number over 0. A
+URL's page is asked again every 50 ms until all are there, so a route that builds its stage
+after it loads works; a file scene fails at once on what is missing. Past the timeout kit exits
+with 1 and names what was missing. Without width and height from film.json or `--param`, the
+page loads at 1920x1080, the film takes the size of the stage's box, the view takes that size,
+and the stage must keep it and lie inside the view (exit 2 otherwise). `render` measures the
+size and length in one tab first, so it checks them and opens at most a tab per frame; the
+other commands measure in their one tab. A URL has no film.json, so `FILM` holds the flags
+alone and the music comes from `--music` or `--param music.file=…`; its NAME is the words of the
+URL's path, such as `render-abc` for `/render/abc/`, with a hash of the query when it has one
+(`render-abc-1f2e3d4c`), and the music and sfx.json are looked up from the current directory.
 
 **`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--jobs N] [--scale S] [--param K=V]
 [--seek EXPR] [--stage CSS] [--duration EXPR] [--no-captions] [--music F | --no-music]`**
@@ -1159,8 +1162,8 @@ of `stills`; `--json` prints `frames` (`t`, `pure`, `differing`, `box`, `drawing
 
 ```
 $ kit film check ~/dev/polyshop/design/video/films/mac-demo --pure 2,3.5
-2.00s: 8520 pixels changed, box 778,19 1090x912: /tmp/kit/film/mac-demo/pure-2.00-first.png /tmp/kit/film/mac-demo/pure-2.00-again.png
-3.50s: 256050 pixels changed, box 57,172 1797x891: /tmp/kit/film/mac-demo/pure-3.50-first.png /tmp/kit/film/mac-demo/pure-3.50-again.png
+2.00s: 8520 pixels changed, box 778,19 1090x912: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-again.png
+3.50s: 256050 pixels changed, box 57,172 1797x891: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-again.png
 kit: 2 of 2 frames changed when drawn again
 ```
 

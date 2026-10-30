@@ -199,12 +199,18 @@ struct Scene {
     /// The film's size, 0 until the first tab measures the stage when `measure_size` is set.
     width: u32,
     height: u32,
-    /// The film's length, which the first tab reads with `duration_expr` when it is set.
+    /// The film's length, 0 until the first tab reads it with `duration_expr` when
+    /// `measure_duration` is set.
     duration: f64,
     measure_size: bool,
+    measure_duration: bool,
+    /// `--duration`, which every tab waits for, even once the length is known.
     duration_expr: Option<String>,
     seek: Option<String>,
     stage: String,
+    /// A URL, whose page may build its stage after it loads: kit waits for it. A file scene's
+    /// stage and `renderFrame` are there once its assets are.
+    poll: bool,
     scale: f64,
     timeout: Duration,
 }
@@ -212,19 +218,32 @@ struct Scene {
 /// The view a scene whose size comes from its stage loads in first.
 const MEASURE_VIEW: (u32, u32) = (1920, 1080);
 
+/// A URL film's name: the words of its path, else of its host, and a hash of the query when it
+/// has one, so that `?id=1` and `?id=2` get files of their own.
+fn url_name(url: &url::Url) -> String {
+    let mut name = project::words(url.path());
+    if name.is_empty() {
+        name = project::words(url.host_str().unwrap_or(""));
+    }
+    if name.is_empty() {
+        name = "film".to_owned();
+    }
+    match url.query() {
+        Some(query) if !query.is_empty() => {
+            format!("{name}-{:08x}", crate::dev::fnv1a(query.as_bytes()) as u32)
+        }
+        _ => name,
+    }
+}
+
 impl Scene {
     fn load(args: &SceneArgs, fps: Option<u32>) -> Result<Scene> {
-        let (name, dir, url, mut film) = match video::remote(&args.film) {
+        let remote = video::remote(&args.film);
+        let poll = remote.is_some();
+        let (name, dir, url, mut film) = match remote {
             Some(url) => {
-                let words = project::words(url.path());
-                let name = if words.is_empty() {
-                    project::words(url.host_str().unwrap_or(""))
-                } else {
-                    words
-                };
-                let name = if name.is_empty() { "film".to_owned() } else { name };
                 let dir = std::env::current_dir().context("reading the current directory")?;
-                (name, dir, url.into(), Map::new())
+                (url_name(&url), dir, url.into(), Map::new())
             }
             None => Scene::file(&args.film)?,
         };
@@ -273,9 +292,11 @@ impl Scene {
             height,
             duration,
             measure_size,
+            measure_duration: args.duration.is_some(),
             duration_expr: args.duration.clone(),
             seek: args.seek.clone(),
             stage: args.stage.clone(),
+            poll,
             scale,
             timeout: Duration::from_secs(args.timeout),
         })
@@ -384,8 +405,10 @@ impl Scene {
             let (mut stage, duration): ([f64; 4], Option<f64>) =
                 evaluate(page, ready.clone()).await?;
             let mut scene = self.clone();
-            if let Some(duration) = duration {
-                scene.duration = film_duration(duration).map_err(Stop::Failed)?;
+            if self.measure_duration {
+                let duration = duration.ok_or_else(|| usage("--duration gave no number"));
+                scene.duration = duration.and_then(film_duration).map_err(Stop::Failed)?;
+                scene.measure_duration = false;
             }
             if self.measure_size {
                 let (width, height) = film_size(stage[2], stage[3]).map_err(Stop::Failed)?;
@@ -399,6 +422,19 @@ impl Scene {
                         self.stage, view.width, view.height, again[2], again[3]
                     ))));
                 }
+                // The capture takes the stage's box, so it must lie inside the view.
+                let shown = enclosing(again[0], again[1], again[2], again[3]);
+                if shown.x < 0.0
+                    || shown.y < 0.0
+                    || shown.x + shown.width > f64::from(width)
+                    || shown.y + shown.height > f64::from(height)
+                {
+                    return Err(Stop::Failed(usage(format!(
+                        "{} sits at {},{} in a {width}x{height} view of its own size, so part \
+                         of it is outside: it must start at the view's top left corner",
+                        self.stage, shown.x, shown.y
+                    ))));
+                }
                 (scene.width, scene.height, scene.measure_size) = (width, height, false);
                 stage = again;
             }
@@ -408,20 +444,23 @@ impl Scene {
         .await
     }
 
-    /// The script that waits for the scene's assets, then up to the timeout for the stage to
-    /// have a size, for `window.renderFrame` without `--seek` and for `--duration` to give a
-    /// number over 0, and gives the stage's box and that number. Marks the document, which a
-    /// reload replaces with one that lacks the mark: see `DRAWN`.
+    /// The script that waits up to the timeout for the scene's assets, the stage with a size,
+    /// `window.renderFrame` without `--seek` and `--duration`'s finite number over 0, and gives
+    /// the stage's box and that number. Only a URL's page is asked again until all are there.
+    /// The timeout ends before the CDP request's, so the error is kit's. Marks the document,
+    /// which a reload replaces with one that lacks the mark: see `DRAWN`.
     fn ready(&self) -> String {
-        let text = |text: String| Value::String(text).to_string();
-        let duration = self.duration_expr.as_ref().map(|expr| format!("async () => ({expr}\n)"));
-        READY
-            .replace("__MS__", &self.timeout.as_millis().to_string())
-            .replace("__CHECK__", &self.seek.is_none().to_string())
-            .replace("__NO_STAGE__", &text(format!("the page has no {}", self.stage)))
-            .replace("__NO_SIZE__", &text(format!("{} has no size", self.stage)))
-            .replace("__STAGE__", &text(self.stage.clone()))
-            .replace("__DURATION__", duration.as_deref().unwrap_or("null"))
+        let duration = match &self.duration_expr {
+            Some(expr) => format!("async () => ({expr}\n)"),
+            None => "null".to_owned(),
+        };
+        let kit = serde_json::json!({
+            "ms": self.timeout.as_millis() as u64,
+            "stage": self.stage,
+            "renderFrame": self.seek.is_none(),
+            "poll": self.poll,
+        });
+        format!("({READY})({duration}, {kit})")
     }
 }
 
@@ -454,30 +493,33 @@ struct Visit<T> {
     warnings: Vec<String>,
 }
 
-/// `Scene::ready`'s script. `--duration`'s expression is a function made outside kit's own, so
-/// it sees the page's globals alone.
-const READY: &str = "(async (duration) => {
-  await window.assetsReady;
-  const deadline = Date.now() + __MS__;
+/// `Scene::ready`'s function, called with `--duration`'s expression as a function made outside
+/// kit's own, so it sees the page's globals alone, and kit's settings as one JSON object.
+const READY: &str = "async (duration, kit) => {
+  const deadline = Date.now() + kit.ms;
+  const bounded = (promise, what) => Promise.race([promise, new Promise((_, fail) => setTimeout(
+    () => fail(new Error(`${what} did not settle in ${kit.ms / 1000} s`)),
+    Math.max(0, deadline - Date.now())))]);
+  await bounded(window.assetsReady, 'window.assetsReady');
   for (;;) {
     let missing = null, seconds = null;
-    const stage = document.querySelector(__STAGE__);
+    const stage = document.querySelector(kit.stage);
     const box = stage && stage.getBoundingClientRect();
-    if (!stage) missing = __NO_STAGE__;
-    else if (!box.width || !box.height) missing = __NO_SIZE__;
-    else if (__CHECK__ && typeof window.renderFrame !== 'function') missing = 'the scene has no window.renderFrame';
+    if (!stage) missing = `the page has no ${kit.stage}`;
+    else if (!box.width || !box.height) missing = `${kit.stage} has no size`;
+    else if (kit.renderFrame && typeof window.renderFrame !== 'function') missing = 'the scene has no window.renderFrame';
     else if (duration) {
-      try { seconds = await duration(); } catch (error) { missing = `--duration failed: ${error}`; }
-      if (!missing && !(typeof seconds === 'number' && seconds > 0)) missing = `--duration gave ${seconds}`;
+      try { seconds = await bounded(duration(), '--duration'); } catch (error) { missing = `--duration failed: ${error}`; }
+      if (!missing && !(Number.isFinite(seconds) && seconds > 0)) missing = `--duration gave ${seconds}`;
     }
     if (!missing) {
       window.__kitReady = true;
       return [[box.x + scrollX, box.y + scrollY, box.width, box.height], seconds];
     }
-    if (Date.now() >= deadline) throw new Error(missing);
+    if (!kit.poll || Date.now() >= deadline) throw new Error(missing);
     await new Promise((done) => setTimeout(done, 50));
   }
-})(__DURATION__)";
+}";
 
 /// Whether the tab still shows the document READY marked. Asked after a capture: a document
 /// only gives way to a newer one, so a marked document now means the frame was drawn on it.
@@ -567,20 +609,23 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     };
     let out = img::shown(&out)?;
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let frames = |duration: f64| (duration * f64::from(fps)).round().max(1.0) as usize;
-    // A length the page gives is not known before the browser starts.
-    let jobs = match scene.duration_expr {
-        Some(_) => usize::from(args.jobs),
-        None => usize::from(args.jobs).min(frames(scene.duration)),
+    // A size or length the page gives is measured in one tab first, so that the checks below
+    // run before the render takes its slots and it opens no more tabs than the film has frames.
+    let scene = match scene.measure_size || scene.measure_duration {
+        true => scene.open(async |_, scene, _| Ok(scene.clone()))?.value,
+        false => scene,
     };
-    let visit = scene.open_tabs(jobs, async |browser, jobs, page, scene, stage| {
-        // yuv420p keeps colour for 2×2 pixel blocks, so x264 refuses odd sides.
-        if scene.width % 2 == 1 || scene.height % 2 == 1 {
-            return Err(Stop::Failed(usage(format!(
-                "a {}x{} film: an H.264 video needs an even width and height",
-                scene.width, scene.height
-            ))));
-        }
+    // yuv420p keeps colour for 2×2 pixel blocks, so x264 refuses odd sides.
+    if scene.width % 2 == 1 || scene.height % 2 == 1 {
+        return Err(usage(format!(
+            "a {}x{} film: an H.264 video needs an even width and height",
+            scene.width, scene.height
+        )));
+    }
+    let mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
+    let total = (scene.duration * f64::from(fps)).round().max(1.0) as usize;
+    let jobs = usize::from(args.jobs).min(total);
+    let visit = scene.open_tabs(jobs, async |browser, jobs, page, _, stage| {
         // The video and the size kit reports are the film's, so the frames must be its size.
         if (stage.width, stage.height) != (f64::from(scene.width), f64::from(scene.height)) {
             return Err(Stop::Failed(usage(format!(
@@ -590,9 +635,8 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             ))));
         }
         // The soundtrack first, so a bad cue, effect or music file fails before the frames.
-        let mut mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
-        let mix_warnings = mix.warnings.clone();
         let cues: Value = evaluate(page, CUES.into()).await?;
+        let mut mix = mix.clone();
         mix.add_cues(&ffmpeg, cues).await?;
         let audio = if mix.is_empty() {
             None
@@ -601,15 +645,13 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             mix.write(&ffmpeg, &audio.0).await?;
             Some(audio)
         };
-        let mut encoder = Encoder::start(&ffmpeg, scene, fps, args.crf, &out)?;
-        let total = frames(scene.duration);
-        let tabs = Tabs { scene, browser, jobs: jobs.min(total), total, fps };
-        let mut warnings = tabs.draw(page, &stage, &mut encoder).await?;
+        let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, &out)?;
+        let tabs = Tabs { scene: &scene, browser, jobs, total, fps };
+        let warnings = tabs.draw(page, &stage, &mut encoder).await?;
         encoder.end_input();
-        warnings.splice(0..0, mix_warnings);
-        Ok((encoder, audio, warnings, (scene.width, scene.height)))
+        Ok((encoder, audio, warnings))
     })?;
-    let (encoder, audio, tab_warnings, (width, height)) = visit.value;
+    let (encoder, audio, tab_warnings) = visit.value;
     let bytes = match audio {
         None => encoder.finish(&out)?,
         Some(audio) => {
@@ -623,7 +665,9 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             film.keep(&out)?
         }
     };
-    let mut warnings = visit.warnings;
+    let (width, height) = (scene.width, scene.height);
+    let mut warnings = mix.warnings;
+    warnings.extend(visit.warnings);
     warnings.extend(tab_warnings);
     // Every tab reports the same broken asset or page error.
     let mut seen = HashSet::new();
@@ -919,8 +963,16 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
         None => default_out(ctx.project.as_ref(), "film")?.join(&scene.name),
     };
     let dir = img::shown(&dir)?;
+    // Only --every needs the length, which a page may give once it loads.
+    let early = match scene.measure_duration && args.every.is_some() {
+        true => None,
+        false => Some(moments(&args.at, args.every, scene.duration)?),
+    };
     let visit = scene.open(async |page, scene, stage| {
-        let (times, stamps) = moments(&args.at, args.every, scene.duration)?;
+        let (times, stamps) = match &early {
+            Some(early) => early.clone(),
+            None => moments(&args.at, args.every, scene.duration)?,
+        };
         let mut frames = Vec::new();
         for &t in &times {
             frames.push(frame(page, scene, &stage, t, CaptureScreenshotFormat::Png).await?);
@@ -1091,6 +1143,11 @@ fn moments(at: &[f64], every: Option<f64>, duration: f64) -> Result<(Vec<f64>, V
 fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
     let ffmpeg = ffmpeg()?;
     let scene = Scene::load(&args.scene, None)?;
+    // The music is checked before the browser starts unless the page gives the length.
+    let early = match scene.measure_duration {
+        true => None,
+        false => Some(Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?),
+    };
     let out = match args.out {
         Some(out) if out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) => out,
         Some(out) => {
@@ -1102,7 +1159,10 @@ fn sound(ctx: &Ctx, args: SoundArgs) -> Result<()> {
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // The fetches and the mix run in the browser's run, where a signal stops them.
     let visit = scene.open(async |page, scene, _| {
-        let mut mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
+        let mut mix = match &early {
+            Some(mix) => mix.clone(),
+            None => Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?,
+        };
         let mix_warnings = mix.warnings.clone();
         let cues = evaluate::<Value>(page, CUES.into()).await?;
         mix.add_cues(&ffmpeg, cues).await?;
