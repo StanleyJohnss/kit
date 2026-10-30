@@ -510,10 +510,14 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
   text contains the string, ignoring case and runs of spaces as `click-text` does. The text of
   open shadow roots follows the element's own, and a hidden `in` element has none. FAIL prints
   the first 120 characters of the text searched.
-- `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
-  `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
-  a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the
-  whole URL as it is (`**/checkout?step=*`). FAIL prints the URL.
+- `expect-url = "GLOB"`: the page's whole URL matches GLOB as Playwright's `page.route` and
+  `waitForURL` read it. `*` matches within a path segment, `**` across `/`, `**/` any number
+  of whole segments and `{a,b}` either word; `\` escapes the next character, and `?` and the
+  rest are literal. A GLOB that starts with `*` or names an about:, data:, chrome:, edge: or
+  file: scheme stays as it is (`**/checkout?step=*`); any other is resolved against the target
+  with its glob characters kept, so `expect-url = "#/settings"` checks a hash route and
+  `./*/edit` a page under the target's folder. A nested or unmatched brace exits 2. FAIL
+  prints the URL.
 - `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included, as in
   Playwright's `toHaveCount`. FAIL prints the count.
 - `expect-focus = "CSS"`: the focused element matches, looking through open shadow roots and

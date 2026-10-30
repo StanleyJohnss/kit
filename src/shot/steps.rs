@@ -272,16 +272,8 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                 names.push((key, number));
                 stages.last_mut().unwrap().steps.push(step(Action::Shot(name)));
             }
-            // A glob that starts with * or names a scheme matches whole URLs as it is.
-            Action::Check(Check::Url(url)) => {
-                let glob = url.contains('*');
-                let url = if glob && (url.starts_with('*') || url.contains("://")) {
-                    url
-                } else {
-                    let joined = base.join(&url);
-                    joined.map_err(|error| fail(format!("expect-url {url}: {error}")))?.into()
-                };
-                let pattern = url_glob(&url);
+            Action::Check(Check::Url(glob)) => {
+                let pattern = page::glob::pattern(&base, &glob).map_err(fail)?;
                 stages.last_mut().unwrap().steps.push(step(Action::Check(Check::Url(pattern))));
             }
             action => stages.last_mut().unwrap().steps.push(step(action)),
@@ -292,30 +284,6 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
         stages.remove(0);
     }
     Ok(Steps { on_open: file.on_open, stages, shoots: !names.is_empty(), selectors })
-}
-
-/// A URL glob as a regular expression for the page: `**/` is any number of path segments,
-/// `**` anything and `*` anything but a slash. A URL without a star matches only itself.
-fn url_glob(glob: &str) -> String {
-    let mut pattern = String::from("^");
-    let mut rest = glob;
-    while let Some(char) = rest.chars().next() {
-        let (piece, taken) = if rest.starts_with("**/") {
-            ("(?:.*/)?".to_owned(), 3)
-        } else if rest.starts_with("**") {
-            (".*".to_owned(), 2)
-        } else if char == '*' {
-            ("[^/]*".to_owned(), 1)
-        } else if "\\^$.|?+()[]{}".contains(char) {
-            (format!("\\{char}"), 1)
-        } else {
-            (char.to_string(), char.len_utf8())
-        };
-        pattern.push_str(&piece);
-        rest = &rest[taken..];
-    }
-    pattern.push('$');
-    pattern
 }
 
 /// The step's key, its value for messages and its action.
