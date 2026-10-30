@@ -21,7 +21,8 @@ use crate::project::{self, root_hash, state_dir};
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Create the task's worktree, .claude/worktrees/NAME unless [task] worktrees says another,
-    /// on a new branch from origin's default branch or REF.
+    /// on a new branch from origin's default branch (without an origin, the main checkout's
+    /// branch) or REF.
     Start {
         name: String,
         /// Base the branch on REF, a branch (origin/X is fetched first), a tag or a SHA.
@@ -31,7 +32,8 @@ pub enum Command {
         #[arg(long, value_name = "PATTERN")]
         sparse: Vec<String>,
     },
-    /// After the task's PR merged, delete its branches, its worktree and runtime/NAME/.
+    /// After the task's PR merged, or without an origin once the main checkout's branch holds
+    /// it, delete its branches, its worktree and runtime/NAME/.
     Land {
         name: String,
         /// Throw the task's work away unmerged: close its open PR, delete its branches, its
@@ -158,17 +160,31 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Start { name, from, sparse } => start(ctx, &name, from.as_deref(), &sparse),
         Command::Candidate { name, onto } => candidate(ctx, name.as_deref(), onto.as_deref()),
         Command::Land { name, drop } => {
-            let repo = Repo::find(ctx)?;
-            let project = ctx.project.as_ref().context("no project")?;
-            let task = Task::new(&repo.root, &project.dir, &project.config.task, &name)?;
+            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let root = project.repo_root();
+            // Without an origin there is no PR: the main checkout's branch holds merged work.
+            let local = local_base(root)?;
+            let repo = match local {
+                Some(_) => None,
+                None => Some(Repo::find(ctx)?),
+            };
+            let task = Task::new(root, &project.dir, &project.config.task, &name)?;
             let has_config = project.config_path.is_some();
             // A drop deletes unmerged work, so it takes only the branch start named.
             let task = if drop { task.started(has_config)? } else { task.checked_out(has_config)? };
             let cwd = std::env::current_dir().context("reading the current directory")?;
             let steps = if drop {
-                discard(&task, &cwd, |branch| pr::close_open(&repo, branch))?
+                let close = repo.as_ref().map(|repo| |branch: &str| pr::close_open(repo, branch));
+                discard(&task, &cwd, close)?
             } else {
-                land(&task, &cwd, |branch| pr::latest(&repo, branch))?
+                land(&task, &cwd, |branch| match (local, &repo) {
+                    (Some(base), _) => Ok(Evidence::Local(base)),
+                    (None, Some(repo)) => {
+                        let pr = pr::latest(repo, branch)?;
+                        pr.map(Evidence::Pr).ok_or_else(|| anyhow!("{branch} has no PR"))
+                    }
+                    (None, None) => bail!("an origin without its Gitea repository"),
+                })?
             };
             if ctx.json {
                 print_json(&steps)?;
@@ -336,10 +352,11 @@ impl Task {
     }
 
     /// The task as `start` named it, whatever its worktree has checked out: by the kit.toml
-    /// around the current directory (`has_config`), else by origin's `branch_prefix`. The
-    /// worktree's path stays the local one.
+    /// around the current directory (`has_config`), else by origin's `branch_prefix`, and
+    /// without an origin by the checkout's. The worktree's path stays the local one.
     fn started(self, has_config: bool) -> Result<Task> {
-        if has_config {
+        // Without an origin `[task]` comes from the checkout.
+        if has_config || !has_origin(&self.root) {
             return Ok(self);
         }
         let remote = fetch(&self.root, &default_branch(&self.root)?)?;
@@ -428,20 +445,18 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
         return Err(usage(format!("{} exists", path.display())));
     }
     // origin's default branch and its fetched ref, fetched once and only when needed: for the
-    // base, or for `[task]` in a checkout without kit.toml.
-    let fetch_default = || -> Result<(String, String)> {
-        let branch = default_branch(root)?;
-        let remote = fetch(root, &branch)?;
-        Ok((branch, remote))
-    };
+    // base, or for `[task]` in a checkout without kit.toml. Without an origin the base is the
+    // main checkout's branch, and `[task]` comes from the checkout.
+    let local = !has_origin(root);
     let mut default = None;
     let fetched;
     let (config, task) = match project.config_path {
         Some(_) => (&project.config.task, task),
+        None if local => (&project.config.task, task),
         None => {
             // `[task]` comes from origin's default branch, whatever the base; `worktrees` stays
             // the local default.
-            let (branch, remote) = fetch_default()?;
+            let (branch, remote) = base_branch(root)?;
             fetched = remote_config(root, &remote)?;
             default = Some((branch, remote));
             let branch = branch_name(root, &fetched.branch_prefix, name)?;
@@ -453,10 +468,11 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
         return Err(usage(format!("the branch {branch} exists")));
     }
     let (base, commit) = match from.map(|from| (from, from.strip_prefix("origin/"))) {
+        Some((from, Some(_))) if local => return Err(no_origin("--from", from)),
         None | Some((_, Some("HEAD"))) => {
             let (branch, remote) = match default {
                 Some(default) => default,
-                None => fetch_default()?,
+                None => base_branch(root)?,
             };
             (from.map_or(branch, str::to_owned), remote)
         }
@@ -480,7 +496,7 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
     add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
     let of = match from {
-        None => format!("origin/{base}"),
+        None => shown(&commit).to_owned(),
         Some(from) => from.to_owned(),
     };
     let hint = "commit it (and push it, for a branch of origin), or pass another --from REF";
@@ -940,6 +956,51 @@ fn default_branch(root: &Path) -> Result<String> {
     branch.map(str::to_owned).ok_or_else(|| anyhow!("origin names no default branch"))
 }
 
+/// Whether the repository around `dir` has an origin remote.
+fn has_origin(dir: &Path) -> bool {
+    git(dir, &["remote", "get-url", "origin"]).is_ok()
+}
+
+/// Without an origin, the branch the task commands start from and merge: the main checkout's;
+/// None with an origin. Exit 2 without an origin when the main checkout's HEAD is detached.
+fn local_base(dir: &Path) -> Result<Option<String>> {
+    if has_origin(dir) {
+        return Ok(None);
+    }
+    let main = worktrees(dir)?.into_iter().next().context("git lists no worktrees")?;
+    match main.branch {
+        Some(branch) => Ok(Some(branch)),
+        None => Err(usage(format!(
+            "{}: no origin, and the main checkout's HEAD is detached: check out the base branch \
+             there",
+            main.path.display()
+        ))),
+    }
+}
+
+/// The base branch and the ref that holds it: origin's default branch, fetched, or without an
+/// origin the main checkout's branch.
+fn base_branch(dir: &Path) -> Result<(String, String)> {
+    if let Some(branch) = local_base(dir)? {
+        let reference = format!("refs/heads/{branch}");
+        return Ok((branch, reference));
+    }
+    let branch = default_branch(dir)?;
+    let remote = fetch(dir, &branch)?;
+    Ok((branch, remote))
+}
+
+/// The ref `base_branch` gives as people write it: `origin/main` or `main`.
+fn shown(reference: &str) -> &str {
+    let remote = reference.strip_prefix("refs/remotes/");
+    remote.or_else(|| reference.strip_prefix("refs/heads/")).unwrap_or(reference)
+}
+
+/// Exit 2 for an `origin/X` REF of `option` in a repository without an origin.
+fn no_origin(option: &str, reference: &str) -> anyhow::Error {
+    usage(format!("{option} {reference}: the repository has no origin"))
+}
+
 struct Worktree {
     path: PathBuf,
     head: Option<String>,
@@ -997,22 +1058,28 @@ fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -
     Step { action, what: what.into(), reason }
 }
 
-/// Removes the task's worktree only when its HEAD is in the merged PR, so the worktree of a
-/// later task with the same name stays; otherwise the reason it stays. A worktree whose folder
-/// was deleted loses only git's entry.
-fn remove_worktree(root: &Path, worktree: &Worktree, pr: &Landing) -> Result<(), String> {
-    // Gitea's merge commit from `kit pr merge --update` can be the PR's head and exist only on
-    // origin; Gitea keeps it at refs/pull/N/head after deleting the branch.
-    let commit = format!("{}^{{commit}}", pr.head_sha);
-    if git(root, &["cat-file", "-e", &commit]).is_err() {
-        let pull = format!("refs/pull/{}/head", pr.number);
-        git(root, &["fetch", "-q", "origin", &pull]).map_err(|error| {
-            format!("the PR's head {} is not in this repository: {error}", pr.head_sha)
-        })?;
-    }
+/// Removes the task's worktree only when its HEAD is in the merged work, the PR's head or the
+/// local base branch, so the worktree of a later task with the same name stays; otherwise the
+/// reason it stays. A worktree whose folder was deleted loses only git's entry.
+fn remove_worktree(root: &Path, worktree: &Worktree, evidence: &Evidence) -> Result<(), String> {
+    let (merged, what) = match evidence {
+        Evidence::Pr(pr) => {
+            // Gitea's merge commit from `kit pr merge --update` can be the PR's head and exist
+            // only on origin; Gitea keeps it at refs/pull/N/head after deleting the branch.
+            let commit = format!("{}^{{commit}}", pr.head_sha);
+            if git(root, &["cat-file", "-e", &commit]).is_err() {
+                let pull = format!("refs/pull/{}/head", pr.number);
+                git(root, &["fetch", "-q", "origin", &pull]).map_err(|error| {
+                    format!("the PR's head {} is not in this repository: {error}", pr.head_sha)
+                })?;
+            }
+            (pr.head_sha.clone(), format!("#{}", pr.number))
+        }
+        Evidence::Local(base) => (format!("refs/heads/{base}"), base.clone()),
+    };
     let head = worktree.head.as_deref().ok_or("git lists no HEAD for it")?;
-    if git(root, &["merge-base", "--is-ancestor", head, &pr.head_sha]).is_err() {
-        return Err(format!("HEAD {head} is not in #{}", pr.number));
+    if git(root, &["merge-base", "--is-ancestor", head, &merged]).is_err() {
+        return Err(format!("HEAD {head} is not in {what}"));
     }
     let path = worktree.path.to_string_lossy();
     git(root, &["worktree", "remove", &path]).map(drop).map_err(|error| error.to_string())
@@ -1080,7 +1147,9 @@ fn guard(task: &Task, cwd: &Path) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
     // Landing origin's default branch or the main checkout's would delete it. Other long-lived
     // branches are not detected.
     let checked_out = worktrees(root)?.into_iter().next().and_then(|main| main.branch);
-    if checked_out.as_deref() == Some(branch) || default_branch(root)? == branch {
+    if checked_out.as_deref() == Some(branch)
+        || (has_origin(root) && default_branch(root)? == branch)
+    {
         return Err(usage(format!(
             "{branch} is origin's default branch or the main checkout's branch, not a task"
         )));
@@ -1116,33 +1185,60 @@ fn kept_elsewhere(steps: &mut Vec<Step>, branch: &str, others: &[PathBuf]) {
     }
 }
 
+/// What shows that the task merged: its PR, or without an origin the main checkout's branch,
+/// which must hold the task's work.
+enum Evidence {
+    Pr(Landing),
+    Local(String),
+}
+
 /// Deletes what the merged task left: the remote branch, the worktree, the local branch and
-/// `runtime/NAME/`, each only when nothing in it is lost. `lookup` finds the branch's PR.
+/// `runtime/NAME/`, each only when nothing in it is lost. `evidence` finds the branch's PR, or
+/// names the local base branch, which must hold the task's branch, or without one the HEAD of
+/// its worktree.
 fn land(
     task: &Task,
     cwd: &Path,
-    lookup: impl FnOnce(&str) -> Result<Option<Landing>>,
+    evidence: impl FnOnce(&str) -> Result<Evidence>,
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let home = task.home();
     let (own, others) = guard(task, cwd)?;
-    let pr = lookup(branch)?.ok_or_else(|| anyhow!("{branch} has no PR"))?;
-    if !pr.merged {
-        bail!("#{} from {branch} is {}, not merged: nothing deleted", pr.number, pr.state);
-    }
-    git(root, &["fetch", "-q", "--prune", "origin"])?;
-    let base = format!("refs/remotes/origin/{}", pr.base);
+    let reference = format!("refs/heads/{branch}");
+    let evidence = evidence(branch)?;
+    let base = match &evidence {
+        Evidence::Pr(pr) => {
+            if !pr.merged {
+                bail!("#{} from {branch} is {}, not merged: nothing deleted", pr.number, pr.state);
+            }
+            git(root, &["fetch", "-q", "--prune", "origin"])?;
+            format!("refs/remotes/origin/{}", pr.base)
+        }
+        Evidence::Local(base) => {
+            let base_ref = format!("refs/heads/{base}");
+            let tip = git(root, &["rev-parse", "--verify", "-q", &reference]).ok();
+            let tip = tip.or_else(|| own.as_ref().and_then(|own| own.head.clone()));
+            let tip = tip.ok_or_else(|| anyhow!("{branch} has no branch or worktree to land"))?;
+            if git(root, &["merge-base", "--is-ancestor", &tip, &base_ref]).is_err() {
+                bail!("{branch} at {tip} is not in {base}, not merged: nothing deleted");
+            }
+            base_ref
+        }
+    };
     let in_base = |commit: &str| git(root, &["merge-base", "--is-ancestor", commit, &base]).is_ok();
     let mut steps = Vec::new();
 
     let remote = format!("origin/{branch}");
-    steps.push(match remote_sha(root, branch)? {
-        None => step("skipped", remote, Some("not on origin".into())),
-        // The head the PR merged, or a commit in the base: deleting it loses nothing.
-        Some(sha) if sha == pr.head_sha || in_base(&sha) => {
-            delete_remote(root, branch, &sha, remote)
-        }
-        Some(sha) => step("kept", remote, Some(format!("at {sha}, past the merged head"))),
+    steps.push(match &evidence {
+        Evidence::Local(_) => step("skipped", remote, Some("no origin".into())),
+        Evidence::Pr(pr) => match remote_sha(root, branch)? {
+            None => step("skipped", remote, Some("not on origin".into())),
+            // The head the PR merged, or a commit in the base: deleting it loses nothing.
+            Some(sha) if sha == pr.head_sha || in_base(&sha) => {
+                delete_remote(root, branch, &sha, remote)
+            }
+            Some(sha) => step("kept", remote, Some(format!("at {sha}, past the merged head"))),
+        },
     });
 
     // A worktree that stays may hold a later task with the same name, which owns runtime/NAME/.
@@ -1153,7 +1249,7 @@ fn land(
         }
         Some(worktree) => {
             let what = worktree.path.display().to_string();
-            let (removed, stays) = match remove_worktree(root, &worktree, &pr) {
+            let (removed, stays) = match remove_worktree(root, &worktree, &evidence) {
                 Ok(()) => {
                     task.remove_empty_parents(cwd);
                     (step("deleted", what, None), false)
@@ -1168,13 +1264,12 @@ fn land(
     steps.extend(remove_candidate(task, cwd, worktree_stays));
 
     let local = format!("branch {branch}");
-    let reference = format!("refs/heads/{branch}");
     steps.push(if git(root, &["rev-parse", "--verify", "-q", &reference]).is_err() {
         step("skipped", local, Some("none".into()))
     } else if let Some(path) = others.first() {
         step("kept", local, Some(format!("checked out in {}", path.display())))
     } else if !in_base(&reference) {
-        step("kept", local, Some(format!("not in origin/{}", pr.base)))
+        step("kept", local, Some(format!("not in {}", shown(&base))))
     } else {
         match git(root, &["branch", "-q", "-D", branch]) {
             Ok(_) => step("deleted", local, None),
@@ -1187,12 +1282,13 @@ fn land(
 
 /// Deletes a task whose work was dropped, unmerged: closes its open PR through `close`, then
 /// deletes the remote branch, the worktree, the local branch and `runtime/NAME/`, naming the
-/// branches' tips so they can be restored. A worktree with changes or untracked files refuses
-/// it before anything goes.
+/// branches' tips so they can be restored. Without an origin `close` is None, and there is no
+/// PR or remote branch. A worktree with changes or untracked files refuses it before anything
+/// goes.
 fn discard(
     task: &Task,
     cwd: &Path,
-    close: impl FnOnce(&str) -> Result<Option<Done>>,
+    close: Option<impl FnOnce(&str) -> Result<Option<Done>>>,
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let (own, others) = guard(task, cwd)?;
@@ -1217,7 +1313,8 @@ fn discard(
             );
         }
     }
-    let remote_tip = remote_sha(root, branch)?;
+    let origin = close.is_some();
+    let remote_tip = if origin { remote_sha(root, branch)? } else { None };
     let worktree_kept = match present {
         Some(worktree) if worktree.branch.is_none() => {
             outside_tips(root, branch, worktree.head.as_deref(), remote_tip.as_deref())?
@@ -1226,14 +1323,16 @@ fn discard(
     };
 
     let mut steps = Vec::new();
-    steps.push(match close(branch)? {
-        Some(done) => step("closed", format!("#{} {}", done.number, done.url), None),
-        None => step("skipped", format!("PR of {branch}"), Some("none open".into())),
+    steps.push(match close.map(|close| close(branch)).transpose()? {
+        Some(Some(done)) => step("closed", format!("#{} {}", done.number, done.url), None),
+        Some(None) => step("skipped", format!("PR of {branch}"), Some("none open".into())),
+        None => step("skipped", format!("PR of {branch}"), Some("no origin".into())),
     });
 
     // From here on an error keeps the item, so the lines above still print.
     let remote = format!("origin/{branch}");
     steps.push(match &remote_tip {
+        None if !origin => step("skipped", remote, Some("no origin".into())),
         None => step("skipped", remote, Some("not on origin".into())),
         Some(sha) => delete_remote(root, branch, sha, format!("{remote} at {sha}")),
     });
@@ -1370,8 +1469,9 @@ fn current_branch(dir: &Path) -> Option<String> {
     git(dir, &["symbolic-ref", "-q", "--short", "HEAD"]).ok()
 }
 
-/// Merges origin's default branch, fetched, into the branch of the worktree at `dir`. It never
-/// stashes, rebases or pushes; a conflict leaves the merge in progress.
+/// Merges origin's default branch, fetched, or without an origin the main checkout's branch,
+/// into the branch of the worktree at `dir`. It never stashes, rebases or pushes; a conflict
+/// leaves the merge in progress.
 fn sync(dir: &Path) -> Result<Synced> {
     let branch = current_branch(dir)
         .ok_or_else(|| usage(format!("{}: HEAD is detached, not on a branch", dir.display())))?;
@@ -1381,9 +1481,15 @@ fn sync(dir: &Path) -> Result<Synced> {
             dir.display()
         )));
     }
-    let base = default_branch(dir)?;
+    let local = local_base(dir)?;
+    let base = match &local {
+        Some(base) => base.clone(),
+        None => default_branch(dir)?,
+    };
     if branch == base {
-        return Err(usage(format!("{branch} is origin's default branch, not a task")));
+        let what =
+            if local.is_some() { "the main checkout's branch" } else { "origin's default branch" };
+        return Err(usage(format!("{branch} is {what}, not a task")));
     }
     let changed = git(dir, &["diff", "--name-only", "HEAD", "--"])?;
     if !changed.is_empty() {
@@ -1391,17 +1497,22 @@ fn sync(dir: &Path) -> Result<Synced> {
             "{branch} has uncommitted changes; commit them first, sync never stashes:\n{changed}"
         );
     }
-    let remote = fetch(dir, &base)?;
-    let sha = git(dir, &["rev-parse", &remote])?;
+    let reference = match local {
+        Some(_) => format!("refs/heads/{base}"),
+        None => fetch(dir, &base)?,
+    };
+    let sha = git(dir, &["rev-parse", &reference])?;
     let commits = merge::behind(dir, "HEAD", &sha)?;
-    let onto = format!("origin/{base}");
+    let onto = shown(&reference).to_owned();
     let mut synced = Synced { branch, onto, sha, commits, files: 0, conflicts: Vec::new() };
     if commits == 0 {
         return Ok(synced);
     }
     let old = git(dir, &["rev-parse", "HEAD"])?;
-    // The SHA counted above, with the message `git merge origin/main` writes.
-    let message = format!("Merge remote-tracking branch '{}' into {}", synced.onto, synced.branch);
+    // The SHA counted above, with the message `git merge origin/main` or `git merge main` writes.
+    let kind =
+        if reference.starts_with("refs/remotes/") { "remote-tracking branch" } else { "branch" };
+    let message = format!("Merge {kind} '{}' into {}", synced.onto, synced.branch);
     if let Err(error) = git(dir, &["merge", "-q", "--no-edit", "-m", &message, &synced.sha]) {
         // A merge git refused to start, or one that stopped on something other than a
         // conflict (a hook), is git's error.
@@ -1490,15 +1601,16 @@ fn commit(dir: &Path, name: &str) -> Result<String> {
         .map_err(|_| usage(format!("{name}: no such branch or commit")))
 }
 
-/// The ref `--onto` names and its commit: origin's default branch, fetched, without one or for
-/// `origin/HEAD`; `origin/X` fetched (exit 2 when origin has no X); else any commit (exit 2 when
-/// it names none).
+/// The ref `--onto` names and its commit: the base branch of `base_branch` without one or for
+/// `origin/HEAD`; `origin/X` fetched (exit 2 when origin has no X, or there is no origin); else
+/// any commit (exit 2 when it names none).
 fn onto_commit(dir: &Path, onto: Option<&str>) -> Result<(String, String)> {
     let commit = |name: &str| commit(dir, name);
     Ok(match onto.map(|name| (name, name.strip_prefix("origin/"))) {
+        Some((name, Some(_))) if !has_origin(dir) => return Err(no_origin("--onto", name)),
         None | Some((_, Some("HEAD"))) => {
-            let remote = fetch(dir, &default_branch(dir)?)?;
-            (remote.trim_start_matches("refs/remotes/").to_owned(), commit(&remote)?)
+            let (_, reference) = base_branch(dir)?;
+            (shown(&reference).to_owned(), commit(&reference)?)
         }
         Some((name, Some(branch))) => {
             let remote = fetch_branch(dir, branch, &format!("--onto {name}"))?;
@@ -1530,6 +1642,8 @@ fn check(
         if prefix.is_none() {
             prefix = Some(match config {
                 Some(config) => config.branch_prefix.clone(),
+                // Without an origin `[task]` comes from the checkout, which has no kit.toml.
+                None if !has_origin(dir) => String::new(),
                 None => remote_config(dir, &fetch(dir, &default_branch(dir)?)?)?.branch_prefix,
             });
         }
@@ -1819,7 +1933,7 @@ mod tests {
                 base: "main".into(),
                 head_sha: self.head.clone(),
             };
-            land(task, cwd, |_| Ok(Some(pr)))
+            land(task, cwd, |_| Ok(Evidence::Pr(pr)))
         }
 
         fn actions(steps: &[Step]) -> Vec<&str> {
@@ -1895,6 +2009,33 @@ mod tests {
         assert!(fixture.land(false).is_err());
         let (local, remote) = fixture.branches();
         assert!(!local.is_empty() && remote.contains("refs/heads/t1"));
+        assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
+    }
+
+    /// The fixture without its origin, landed against the main checkout's branch.
+    fn land_locally(fixture: &Fixture) -> Result<Vec<Step>> {
+        let root = &fixture.task.root;
+        run(root, &["remote", "remove", "origin"]);
+        let base = local_base(root).unwrap().unwrap();
+        assert_eq!(base, "main");
+        land(&fixture.task, &fixture.dir, |_| Ok(Evidence::Local(base)))
+    }
+
+    #[test]
+    fn local_merged_task_is_deleted() {
+        let fixture = fixture("local", true);
+        let steps = land_locally(&fixture).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["skipped", "deleted", "deleted", "deleted"]);
+        assert_eq!(steps[0].reason.as_deref(), Some("no origin"));
+        assert!(run(&fixture.task.root, &["branch", "--list", "t1"]).is_empty());
+        assert!(!fixture.worktree.exists() && !fixture.task.root.join("runtime/t1").exists());
+    }
+
+    #[test]
+    fn local_unmerged_task_deletes_nothing() {
+        let fixture = fixture("local-unmerged", false);
+        assert!(land_locally(&fixture).is_err());
+        assert!(!run(&fixture.task.root, &["branch", "--list", "t1"]).is_empty());
         assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
     }
 
@@ -2151,7 +2292,7 @@ mod tests {
     #[test]
     fn drop_deletes_the_unmerged_task() {
         let fixture = fixture("drop", false);
-        let steps = discard(&fixture.task, &fixture.dir, closed).unwrap();
+        let steps = discard(&fixture.task, &fixture.dir, Some(closed)).unwrap();
         assert_eq!(
             Fixture::actions(&steps),
             ["closed", "deleted", "deleted", "deleted", "deleted"]
@@ -2170,7 +2311,7 @@ mod tests {
         let fixture = fixture("drop-untracked", false);
         fs::create_dir_all(fixture.worktree.join("new")).unwrap();
         fs::write(fixture.worktree.join("new/draft"), "unsaved").unwrap();
-        let result = discard(&fixture.task, &fixture.dir, |_| panic!("closed the PR"));
+        let result = discard(&fixture.task, &fixture.dir, Some(|_: &str| panic!("closed the PR")));
         assert!(format!("{:#}", result.err().unwrap()).contains("new/draft"));
         let (local, remote) = fixture.branches();
         assert!(!local.is_empty() && remote.contains("refs/heads/t1"));
@@ -2183,13 +2324,13 @@ mod tests {
         let fixture = fixture("drop-base", false);
         let root = &fixture.task.root;
         let task = Task::new(root, Path::new(""), &TaskConfig::default(), "main").unwrap();
-        assert!(discard(&task, &fixture.dir, |_| panic!("closed the PR")).is_err());
+        assert!(discard(&task, &fixture.dir, Some(|_: &str| panic!("closed the PR"))).is_err());
         assert!(fixture.branches().1.contains("refs/heads/main"));
         // Another task's branch in the task's worktree.
         run(&fixture.worktree, &["checkout", "-q", "-b", "other"]);
         let task =
             Task::new(root, Path::new(""), &TaskConfig::default(), "t1").unwrap().started(true);
-        let result = discard(&task.unwrap(), &fixture.dir, |_| panic!("closed the PR"));
+        let result = discard(&task.unwrap(), &fixture.dir, Some(|_: &str| panic!("closed the PR")));
         assert!(format!("{:#}", result.err().unwrap()).contains("other"));
         assert!(fixture.worktree.exists() && !run(root, &["branch", "--list", "other"]).is_empty());
         assert!(fixture.branches().1.contains("refs/heads/t1"));
@@ -2205,7 +2346,7 @@ mod tests {
         let fixture = fixture("drop-detached", false);
         run(&fixture.worktree, &["checkout", "-q", "--detach"]);
         run(&fixture.worktree, &["commit", "-q", "--allow-empty", "-m", "later"]);
-        let steps = discard(&fixture.task, &fixture.dir, closed).unwrap();
+        let steps = discard(&fixture.task, &fixture.dir, Some(closed)).unwrap();
         assert_eq!(Fixture::actions(&steps), ["closed", "deleted", "kept", "deleted", "kept"]);
         assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
     }

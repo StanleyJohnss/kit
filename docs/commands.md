@@ -1915,6 +1915,17 @@ its temporary worktree. start and candidate print the sub-project's folder in th
 worktree, where its task commands run, on a line `project: FOLDER`, and as `project` in
 `--json`.
 
+In a repository without an origin (`git remote get-url origin` fails) the task commands work
+locally, at the top and in a sub-project alike: the base is the branch the main checkout has
+checked out, and a detached HEAD there exits 2. start branches from it without a fetch and
+takes `[task]` from the checkout; sync merges it (git's message `Merge branch 'main' into
+feat/x`); `sync --check` and candidate default `--onto` to it. land needs no Gitea and no PR:
+the task merged when its branch's tip, or without a branch its worktree's HEAD, is in the base
+branch. It prints `skipped origin/BRANCH: no origin`, removes the worktree when its HEAD is in
+the base and deletes the local branch, by the rules below; an unmerged task deletes nothing
+and exits 1. `--drop` skips the PR and the remote branch with `no origin`. An `origin/X` for
+`--from` or `--onto` exits 2. `kit pr` and `kit issue` still exit 2 without an origin.
+
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
 - refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore
