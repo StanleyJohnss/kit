@@ -1022,7 +1022,7 @@ async fn open_with<T>(
         }));
     }
     let value = value?;
-    // The listeners take the errors already sent before the list is read.
+    // The listener task takes the errors the browser already sent before the list is read.
     tokio::task::yield_now().await;
     let errors = watch.net.lock().unwrap().errors().to_vec();
     Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
@@ -1043,7 +1043,7 @@ impl Watch {
     /// the main frame, or now for a new document that came without one.
     pub fn pending(&self) -> Option<Instant> {
         let (document, seen) = self.document.lock().unwrap().clone();
-        let (requested, (current, _)) = {
+        let (requested, current) = {
             let net = self.net.lock().unwrap();
             (net.requested_at(seen), net.current())
         };
@@ -1126,7 +1126,7 @@ impl Watch {
         loop {
             let (busy, changed) = self.net.lock().unwrap().busy();
             let since = changed.map_or(start, |changed| changed.max(start));
-            if !busy && since.elapsed() >= Duration::from_millis(500) {
+            if !busy && since.elapsed() >= net::QUIET {
                 return;
             }
             if Instant::now() >= until {
@@ -1139,9 +1139,9 @@ impl Watch {
         }
     }
 
-    /// Waits for network idle in the document now shown: like Playwright's networkidle, no
-    /// requests for 500 ms. After `from`, the document and the count of requests the work runs
-    /// on, the document must be another one, and none comes when all the requests since failed.
+    /// Waits for network idle in the document now shown, as `Net::idle` counts it. After
+    /// `from`, the document and the count of requests the work runs on, the document must be
+    /// another one, and none comes when all the requests since failed.
     async fn idle(
         &self,
         from: Option<(Option<String>, usize)>,
@@ -1149,11 +1149,14 @@ impl Watch {
         name: &str,
     ) -> Result<Option<String>, Stop> {
         loop {
-            let (current, idle) = self.net.lock().unwrap().current();
+            let (current, idle, failed) = {
+                let net = self.net.lock().unwrap();
+                let failed = from.as_ref().and_then(|(_, seen)| net.all_failed_since(*seen));
+                (net.current(), net.idle(), failed)
+            };
             let new = match &from {
                 Some((document, _)) if current != *document => true,
                 Some((_, seen)) => {
-                    let failed = self.net.lock().unwrap().all_failed_since(*seen);
                     if let Some(count) = failed {
                         self.document.lock().unwrap().1 = seen + count;
                         return Ok(None);

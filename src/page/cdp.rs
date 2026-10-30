@@ -1,5 +1,6 @@
 //! The Chromium side of a page: a tab in a browser context of its own, driven over CDP.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -237,15 +238,26 @@ impl Tab {
         let page = &self.page;
         let frame = page.mainframe().await?.context("the page has no main frame")?;
         let main = frame.clone();
+        // Favicons with their redirects, which keep the request's id, and event streams:
+        // Playwright's network idle leaves them out.
+        let mut uncounted = HashSet::new();
         let sent = page.event_listener::<EventRequestWillBeSent>().await?.map(move |event| {
+            let id = event.request_id.inner().clone();
+            let favicon =
+                event.redirect_response.is_none() && event.request.url.ends_with("/favicon.ico");
+            if favicon || event.r#type == Some(ResourceType::EventSource) {
+                uncounted.insert(id.clone());
+            }
+            if uncounted.contains(&id) {
+                return None;
+            }
             let document = event.r#type == Some(ResourceType::Document)
                 && event.frame_id.as_ref() == Some(&main);
-            let id = event.request_id.inner().clone();
-            Some(Event::Request { id, document, counted: true })
+            Some(Event::Request { id, document })
         });
         let failed = page.event_listener::<EventLoadingFailed>().await?.map(|event| {
             let (id, error) = (event.request_id.inner().clone(), event.error_text.clone());
-            Some(Event::Failed { id, error, document: event.r#type == ResourceType::Document })
+            Some(Event::Failed { id, error })
         });
         let finished = page.event_listener::<EventLoadingFinished>().await?;
         let finished =
@@ -255,7 +267,7 @@ impl Tab {
             match event.name.as_str() {
                 _ if event.frame_id != frame => None,
                 "init" => Some(Event::Document(loader)),
-                "networkIdle" => Some(Event::Idle(loader)),
+                "load" => Some(Event::Load(loader)),
                 _ => None,
             }
         });
@@ -297,7 +309,7 @@ impl Tab {
                 }
             }
         });
-        Ok(Listening(vec![task]))
+        Ok(Listening(task))
     }
 }
 

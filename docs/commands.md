@@ -423,9 +423,8 @@ Flags, with what agents used in ~480 scratch scripts:
   Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
   once, at that moment, and none runs after. An exception one of them throws is a
   `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
-  for network idle (a page with an event stream, a long poll or a dev server's reload socket
-  never gets there, and has a warning), then for fonts and `--settle`, before it hides,
-  unsticks or scrolls anything. A frame drawn from the `requestAnimationFrame` timestamp or
+  for network idle (a page with a long poll never gets there, and has a warning), then for
+  fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the `requestAnimationFrame` timestamp or
   `performance.now()`, which read 10000, is then the same in every run, and with `--clock` so
   is one drawn from `Date`. A frame that counts its callbacks still depends on how long the
   page took to load. A page or same-origin frame whose load and waits took longer than 10 s
@@ -509,7 +508,10 @@ Each capture:
 1. opens the target in a fresh browser context with the `[page]` setup in place before the
    page's scripts run: the clock, consent and `storage` in `localStorage`, `init`, `cookies`,
    reduced motion, the time zone, the locale, after the pages and requests of `setup`;
-2. waits for network idle: no requests for 500 ms in the document now shown;
+2. waits for network idle, which kit counts by Playwright's rule: the document now shown has
+   fired its load event, and no request of its frames has been in flight for 500 ms since it
+   came. Favicons, event streams and WebSockets do not count, and the requests of the
+   document it replaced end when it comes;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
    page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
    again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
