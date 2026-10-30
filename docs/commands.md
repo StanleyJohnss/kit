@@ -66,7 +66,43 @@ come from the transcript study described there.
       frames in its process; cross-site iframes, workers and popups keep the machine's
       locale. `kit site check` sends the same `Accept-Language` from its HTTP client
       (robots.txt, sitemaps, `--live`). `--locale TAG` overrides it, `--locale=false` turns it
-      off. Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium.
+      off. Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium;
+    - `init`, the project's script, run in every document before the page's own scripts and
+      after kit's (the clock, consent and `storage`), as the body of
+      `((kit) => { INIT })({ scheme, width, height, mobile })`: `kit.scheme` is `light` or
+      `dark` from `--scheme`, the rest is the view the tab opened at. Box's early theme script
+      reads `localStorage.theme`, so `init = "localStorage.setItem('theme', kit.scheme)"`
+      makes `kit shot … --scheme dark` show its dark theme. `init_file`, a path from the
+      project root, holds the script instead; both, or a file kit cannot read, exit 2. An
+      exception in it is a page error. `kit render` leaves it out, since a template is not one
+      of the project's pages;
+    - `setup`, a list run in the target's fresh tab before the target, on http and https
+      targets only (so not on `kit render`'s templates). A string is a path, relative to the
+      target, or a URL that kit opens and waits for until the network is idle, without
+      `--wait-for`, `--wait-js` or `--settle`, as acme Studio's `"/?studio=reset"`; kit
+      follows up to three navigations the page starts by itself and reads the status of the
+      page it lands on. Its load warnings and page errors print as warnings after
+      `[page] setup: PATH:`, and `kit site check` counts them as warnings, not problems of the
+      target. A table
+      `{ request = "/api/v1/session/locale", method = "PATCH", body = "…", headers = { … } }`
+      is a `fetch` kit runs in the page opened before it, to a path relative to the target,
+      with the browser's cookies (`credentials: "include"`); `method` is `GET` by default. A
+      request to another origin than that page's needs that server's CORS answer, credentials
+      allowed, and its cookies count as third-party, so keep requests on the page's origin.
+      An entry that is neither a path nor an http or https URL, and a first entry that is a
+      request, which has no page to run in, exit 2 before the browser starts. A page or
+      request answered outside 200 to 299 fails the capture with exit 1,
+      `[page] setup: /reset: the server answered 500`, and so do a page that does not load or
+      whose network is still busy at `--timeout`, and a request without an answer within it;
+      the message gives the time the entry had, `no answer within 12s (--timeout 30s, less
+      what came before)`. A page still navigating after three navigations is
+      a reload. The target then opens with a new navigation, even when it differs from the
+      last setup page only by its `#fragment`. `kit shot` runs the list before each capture's
+      target, and with `--steps` once per tab before the first `open`; `kit probe` and
+      `kit site check`, `--serve` included, before each page and width. When the page
+      reloads and kit starts over in a fresh tab, up to three attempts, the list runs again,
+      unless an attempt already sent a request other than `GET`, `HEAD` or `OPTIONS`: kit
+      sends such a request once and fails the capture instead.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
@@ -88,6 +124,11 @@ come from the transcript study described there.
     clock = "2026-09-14T12:00Z"
     timezone = "Europe/Moscow"
     locale = "de-DE"
+    init = "localStorage.setItem('theme', kit.scheme)"
+    setup = [
+      "/?studio=reset",
+      { request = "/api/v1/session/locale", method = "PATCH", body = '{"locale":"en"}', headers = { "content-type" = "application/json" } },
+    ]
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
@@ -102,7 +143,10 @@ come from the transcript study described there.
     whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
     `kit task`;
-  - `[test.NAME]`: the stages of `kit test`.
+  - `[test.NAME]`: the stages of `kit test`;
+  - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
+    relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
+    skips `.git`, `node_modules` and `target` directories its wildcards would enter.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a
@@ -462,8 +506,8 @@ Flags, with what agents used in ~480 scratch scripts:
 Each capture:
 
 1. opens the target in a fresh browser context with the `[page]` setup in place before the
-   page's scripts run: the clock, consent and `storage` in `localStorage`, `cookies`, reduced
-   motion, the time zone;
+   page's scripts run: the clock, consent and `storage` in `localStorage`, `init`, `cookies`,
+   reduced motion, the time zone, the locale, after the pages and requests of `setup`;
 2. waits for network idle: no requests for 500 ms in the document now shown;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
    page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
@@ -573,7 +617,7 @@ The actions:
   with `open`, after its leading `clock` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
-  `dark`), `kit.width` and `kit.height`; `on-open` is the same. The step waits for the
+  `dark`), `kit.width`, `kit.height` and `kit.mobile`; `on-open` is the same. The step waits for the
   function, and its exception fails the step. A value other than `undefined` prints on a line
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.
@@ -794,10 +838,22 @@ Flags:
   `--reduced-motion`, `--clock`, `--timezone` and `--locale` work as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
+- `--contrast CSS`, repeated for more selectors: the contrast of the shown text inside the
+  elements that match, in open shadow roots too, text inside `[role=img]` included, which axe
+  skips: mockups drawn in HTML. Each box's text colour (an SVG text's `fill` and
+  `fill-opacity`) is measured against its background: the background colours of the box and
+  the boxes around it painted over the canvas colour, which is white, or dark under
+  `color-scheme: dark`, with each box's `opacity` fading what it holds. The ratio is WCAG's,
+  and below 4.5:1, or 3:1 for text of 24 px and more or bold text of 18.66 px and more, is a
+  problem. Text over a background image or gradient, drawn with a transparent colour (a
+  gradient clipped to the text) or with a fill that is not a plain colour (an SVG gradient),
+  is not measured, and one note counts it. Each box counts once over all the selectors. A box
+  drawn over the text's background without being its ancestor, as a positioned badge over a
+  sibling's picture or an SVG shape under SVG text, is not seen.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
-- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A selector the
-  browser cannot parse and an unknown `--style` property exit 2.
+- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`
+  or `--contrast` selector the browser cannot parse and an unknown `--style` property exit 2.
 - `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
   element without a full-page shot to search: the part of the element's box that its
   scrolling and clipping containers show and 24 CSS px around it, inside the page, up to
@@ -828,7 +884,10 @@ Each finding is a line that starts with its width:
 390 clipped: button.cta "Попробовать бесплатно" by 14px
 390 wraps: a.btn "Скачать для Mac" on 2 lines
 390 ellipsis: span.name "Очень длинное имя пользователя" by 40px
+390 contrast: span.badge "Paid" 2.9:1, needs 4.5:1
 390 orphan: h2.title "Ваш ассистент для работы с кодом" ends with "кодом"
+390 target: a.terms "Terms" 18x16
+390 tiny text: p.legal "Все права защищены" 11px
 390 .card: div.card 16,320 328x210  font-size: 16px; padding: 24px
 1440 no problems
 ```
@@ -865,7 +924,11 @@ Problems make `kit probe` exit 1:
   `[role=button]`, or a link drawn as a button (not inline, with a background or a border all
   around). Longer text, as a question in a FAQ or a card that is a link, may wrap, and a `<br>`
   breaks a label on purpose.
-- a `--select` selector that matches nothing.
+- contrast: text inside a `--contrast` match under its ratio, with the ratio rounded down
+  (`contrast: span.badge "Paid" 2.9:1, needs 4.5:1`). One line per box, the first 10 of all
+  the selectors together.
+- a `--select` selector that matches nothing, and a `--contrast` one
+  (`contrast .mock: no element matches`).
 
 Notes leave the exit code alone:
 
@@ -875,9 +938,27 @@ Notes leave the exit code alone:
   word's block counts, since a block inside the heading starts lines of its own (an inline
   block of one line sits on the heading's lines, one that wraps has lines of its own), and a
   heading with a `<br>` is broken on purpose.
+- target, at widths under 600: a shown interactive element under 24×24 CSS px, WCAG 2.5.8's
+  minimum, with its text or `aria-label` and its size: `a[href]`, `button`, `input` but a
+  hidden one, `select`, `textarea`, `summary`, `[role=button]`, `[role=link]`,
+  `[role=checkbox]`, `[role=tab]`, `[role=menuitem]` and any element with a `tabindex` of 0 or
+  more. A checkbox or radio button takes the largest of its box and its shown labels' boxes,
+  the `<label>` around it and those whose `for` names it. An inline target inside a run of
+  text is left out, as WCAG's exception has it: a link in a sentence, with words outside any
+  target on its own lines or on the line just before or after it in its block, as a link
+  that wraps with only a full stop after it. Words in an inline block or a block inside the
+  target's block do not count. A row of links with only `·` or `|` between them is not such a
+  run. The spacing exception (a small target with 24 px free around it) is not checked.
+- tiny text, at widths under 600: shown text drawn under 12 px, one line per box: the
+  computed `font-size` times the smaller of the horizontal and vertical `transform` and
+  `scale` of the box and the boxes around it (an inline box takes none). Text inside an
+  `<svg>`, which its `viewBox` scales, is left out.
+- contrast: how many texts inside the `--contrast` matches were not measured (`contrast: 1
+  text not measured (background image, gradient, transparent or non-plain fill)`).
 
-The checks follow the page as drawn, open shadow roots and slots included. The text checks
-leave out text inside `[role=img]` (mockups drawn in HTML) and `[inert]`, hidden text, and
+The checks follow the page as drawn, open shadow roots and slots included. The text checks,
+the tap targets among them, leave out what is inside `[role=img]` (mockups drawn in HTML) and
+`[inert]`, except `--contrast`, which measures `[role=img]`. All of them leave out hidden text and
 screen-reader text: text in a box that clips its content and shows none of it, being under
 2 px, cut to no area by `clip: rect(...)` (an sr-only class's `rect(0, 0, 0, 0)`, also on a
 padded `<caption>`), or by a `clip-path: inset(...)` of 50% or more. `<html>` and `<body>`
@@ -885,7 +966,10 @@ never are, as an app shell's of no height with `overflow: hidden`. A width witho
 prints `no problems`, and a warning about the page (page and console errors, a busy network) prints
 once, at the first width that has it. The text output shows 10 findings of a kind per width;
 `--json` prints all of them, as an array with one object per width: `width`, `overflow`,
-`culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `selected` and `warnings`. With
+`culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `targets` (`element`, `text`,
+`width`, `height`), `tiny` (`element`, `text`, `size`), `contrast` (one object per selector:
+`selector`, `matched`, the count of elements it matches, `low`, with `element`, `text`,
+`ratio` and `needs`, and `unmeasured`), `selected` and `warnings`. With
 `--crops` the findings the text shows have a `crop` field with the path.
 
 ## kit img — image operations
@@ -1494,9 +1578,9 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   in the 2 s after, nearest the candidate, moved onto the strongest onset within 80 ms;
 - the tempo: the grid from 88 to 176 BPM, at its best phase, that collects the most onset
   strength over up to 40 s after the slam, then a least-squares line through the onset peaks
-  on its beats over 40 s and over up to 120 s. Each line is kept when within 0.3 BPM of the
-  grid's tempo, or 0.3 × 40 / S over a span of S < 40 s (up to 3 BPM over 4 s), where the grid
-  is coarser, so the tempo agrees with the grid of the drop and `offset`; a whole number when
+  on its beats over 40 s and over up to 120 s. Both lines are kept when within 0.3 BPM of the
+  grid's tempo, or 0.3 × 40 / S when the grid searched a span of S < 40 s (up to 3 BPM over
+  4 s) and is coarser, so the tempo agrees with the grid of the drop and `offset`; a whole number when
   within 0.03 of one. The octave is fixed, so a track felt at 75 reads 150. Trap's kicks on dotted beats make
   the grid at 2/3 of the tempo nearly as strong as the real one, so of two tempos 3:2 apart the
   faster wins when it scores 75 % of the slower;
@@ -1512,9 +1596,12 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   each one that fails on stderr (in the array with `--json`) and exits with the worst code;
 - with under 5 s after the drop, or with hits on under 8 of the beats there (half of them when
   there are fewer than 16), the line says `no tempo`. A hit is an onset peak within 30 ms of
-  the beat, at least a tenth as high as the beats' 75th percentile, so a slam far above the
-  drums does not raise it, and above the flicker of a steady tone: a steady tone with one onset
-  has one hit;
+  the beat, at least a tenth as high as the 75th percentile of the onset peaks over those
+  beats, so a slam far above the drums does not raise it, and above the flicker of a steady
+  tone: a steady tone with one onset has one hit. The mix where a hit lies is at most 10 dB
+  under its median over the beats: drums land on the music's level, while a pad of two tones
+  a few Hz apart swells and fades, and its onset peaks lie in the nulls, 16 dB and more under
+  it, so such a pad reads `no tempo`;
 - `--json` prints an array: `path`, `duration`, `bpm` (null for `no tempo`), `drop`, `offset`,
   `low_db`, `mix_db` (both null for a drop in the first 0.25 s, `at the start` in the line) and
   `others`, each `{ drop, low_db, mix_db }`. A file that fails is `{ path, error }`;
@@ -2313,6 +2400,44 @@ without `--file`, a `--match` or `--gone` that does not parse (kit prints the la
 parser's error, such as `error: unclosed group`), a `--contains` with a line break and a
 `--changed` PATH kit cannot read exit with 2, and so does a `--timeout` too large for the
 clock.
+
+**`kit slots`** shows what the machine is busy with, so an agent can tell a wait for a slot
+from a hang. It only reads and exits with 0:
+
+- the first line: the load averages, the cores, the memory available and the swap free
+  (`load 3.2 2.9 2.1 on 8 cores, memory 5.1 GB available of 16.0 GB, swap 1.0 GB free of 2.0
+  GB`), from `/proc/meminfo` on Linux and on the Mac from the host's page counts, where the
+  free (speculative included) and inactive pages count as available;
+- the browser, test and video slots held of their capacity (`browser 1/4 held, test 0/4 held,
+  video 0/1 held`);
+- a line per held lock in `<state>/slots/`: `browser-0 pid 1234 2m kit shot … in /path`, a
+  port of a dev server as `port-41234 pid 5555 3h web dev server in /path`, and the project
+  lock of test stages, the `kit replace` and `kit issue file` locks and a `-turn` lock, which
+  a command holds while it takes its slots, the same way. A command that takes slots writes
+  this record, one JSON line, into their lock files and empties them when it lets go; `kit dev
+  start` writes the server's pid instead of its own once the server answers, also when it
+  finishes a start that was cut off. A lock without a record shows its holder from
+  `/proc/locks` on Linux and `held` on the Mac. A holder that no longer runs, or a pid another
+  process now has (its start time differs from the record's, or on Linux none of its
+  descriptors holds the lock), shows as `pid 1234 gone kit shot … in /path`; on Linux, when a
+  process it started still holds the lock through an inherited descriptor, as a dev server or
+  a test stage does after its kit was killed, as `pid 1234 gone kit dev start … in /path, held
+  by pid 5678 3h … in /path`;
+- a line per lock of `[slots] locks` in kit.toml, by its path from the project root: its
+  holder as above, `held`, or `free`.
+
+On Linux kit tells a held lock from `/proc/locks` (flock, POSIX and open file description
+locks), matched by the file's device and inode, without touching the lock; a file with no entry
+is free. The Mac lists no locks, so there kit takes a lock without waiting for a moment and lets
+go at once when it gets it; a command that tries the same lock in that moment finds it busy.
+Linux falls back to the same probe for a file when `/proc/locks` cannot be read, and when an
+entry has the file's inode on another device, as on btrfs and overlayfs, which list the file
+system's device there. `--json` prints `load`,
+`cores`, `memory` (`total`, `available`, `swap_total` and `swap_free` in bytes), `kinds`
+(`kind`, `held`, `capacity`) and `locks` (`path`, `kind`, `held`, `pid`, `running`,
+`command`, `cwd`, `since`, in seconds since the epoch, and `held_by`, the process that holds
+the lock for a gone holder, with `pid`, `command`, `cwd` and `since`), with the free project
+locks among them.
 
 ## kit site check — site checks
 
@@ -3120,15 +3245,18 @@ passes no `--write` for a script that writes misleads them. Read-Only Inspection
 allowed server work in the session, and it excludes a script that prints database rows, logs,
 mail or other user data, which kit would keep in its log on box.
 
-**`ssh read ALIAS (--unit U [--user] | --container C | --file PATH | --ls PATH [--depth N] |
---disk[=PATH]) [--since T] [--until T] [--grep REGEX] [-i] [--lines 50] [--out F]
-[--timeout 60]`** prints the last lines of a systemd unit's journal, a docker container's log
-or a file on a host, searches the files under a directory, lists a directory, or prints the
-disks and memory. kit builds the remote command and quotes every value itself, so a pattern
-or path with spaces and quotes needs no quoting of its own:
+**`ssh read ALIAS (--unit U [--user] | --status U... [--user] | --container C | --file PATH |
+--ls PATH [--depth N] | --disk[=PATH] | --ps | --containers) [--since T] [--until T]
+[--grep REGEX] [-i] [--lines N] [--out F] [--timeout 60]`** prints the last lines of a
+systemd unit's journal, a docker container's log or a file on a host, searches the files
+under a directory, lists a directory, or prints the disks and memory, the state of units, the
+processes or the docker containers. kit builds the remote command and quotes every value
+itself, so a pattern or path with spaces and quotes needs no quoting of its own. `--lines`
+is 50, or 5 journal entries for each `--status` unit:
 
 - `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
-  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep`
+  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`, and is taken only
+  with `--unit` or `--status`. With `--grep`
   journalctl keeps the N newest entries that match `--grep=REGEX` (PCRE) and stops there,
   newest first with `-r`, since journalctl 255 prints `-n` with `-g` that way anyway, and kit
   turns them back to oldest first, without the `-- Boot ID --` lines; N counts entries, so an
@@ -3170,19 +3298,52 @@ or path with spaces and quotes needs no quoting of its own:
   `kit: PATH: Permission denied`, and exits 1; a PATH gone by the end of the walk prints
   `kit: PATH: No such file or directory` and exits 1. Any other error, also of awk, sed or sort that
   shape the output, is printed and exits 1.
+- `--status U`, repeated for more units, runs `systemctl [--user] show` once for all of them
+  and prints a line for each unit: `nginx active (running) since 2026-10-30 09:00:01 MSK, pid
+  811, 42M, 0 restarts`, the ActiveState and SubState, since when (the time an active or
+  reloading unit became active, or an inactive or failed one inactive, on the host's clock),
+  the main pid, the memory, the restarts and a LoadState other than `loaded` (`masked`), each
+  part only when systemd has it. A unit whose file was removed while it still runs or after
+  it failed ends in ` (unit file gone)`; any other unit systemd does not know prints
+  `nosuch not-found`. Under each known unit come its last N journal entries
+  (`journalctl --no-pager -o short-iso [--user] --unit=U -n N`, N 5 unless `--lines` is
+  given), indented by two spaces, without the `-- Boot ID --` lines. A unit is down when it is
+  inactive, failed, deactivating, activating in `auto-restart` (waiting to restart after a
+  failure) or not found; the other states count as up. When a unit is down, the host prints
+  `kit: not active: a, b` last and exits 4, and kit exits 1 with `HOST: not active: a, b`. A
+  name that systemctl refuses, such as a template's `getty@.service`, fails the call for all
+  units, so kit then asks for each unit alone: the bad one prints systemctl's error, the
+  others their lines, and kit exits 1, as for a failing journalctl. A name with `*`, `?` or
+  `[` exits 2: systemctl would expand the pattern to units kit cannot pair with names.
+- `--ps` lists the processes busiest first, from
+  `ps -ww -eo pid,ppid,user,pcpu,pmem,etime,args --sort=-pcpu,-rss`: the header, then the
+  first N rows with each command cut to 200 characters after `--grep` matched the whole row,
+  then `(M more; the first N shown)` when there were more. kit hides its own `sh` and the processes it started; the sshd processes of
+  its connection (`sshd: USER [priv]`, `sshd: USER@notty`), and a login shell that did not
+  replace itself with `sh`, stay in the list. It needs the procps `ps`: on another, such as
+  BusyBox's, it prints `kit: --ps needs the procps ps` and exits 1.
+- `--containers` lists the docker containers, running or not, newest first, from
+  `docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.RunningFor}}'`:
+  the header `NAMES STATUS IMAGE CREATED`, the first N rows, then
+  `(M more; the first N shown)`.
+- With `--ps` and `--containers`, `--grep` keeps the rows that `grep -E [-i]` matches
+  anywhere in the row, so `--grep '^ *[0-9]+ +[0-9]+ +postgres '` picks a user's processes
+  and `--grep '^app-'` the containers whose name starts with `app-`; the header always
+  stays.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
   `2026-02-30` or `24:00`, a date before 1970-01-02 (on a host east of UTC an earlier date can
-  fall before the epoch), and either with `--file`, `--ls` or `--disk`, exit 2, as do
-  `--grep` with `--ls` or `--disk` and `--depth` without `--ls`. `-i` matches `--grep`
+  fall before the epoch), and either with `--status`, `--file`, `--ls`, `--disk`, `--ps` or
+  `--containers`, exit 2, as do `--grep` with `--status`, `--ls` or `--disk`, `--user` without
+  `--unit` or `--status`, and `--depth` without `--ls`. `-i` matches `--grep`
   regardless of case. A filter that matches nothing exits 0; a missing container or file
   fails with the host's message and its exit code (grep's 2 for a missing file with
   `--grep`). With `--grep` the exit code is grep's error, else that of a failing
   `docker logs`, else that of `tail`.
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
-`--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
-before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
+`--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors),
+for `--status` (N + 2) × units + 20, before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
 `sh -s` reading kit's own command in POSIX sh, so a host without bash, such as Alpine's
 BusyBox, runs it too. The command only reads, so auto mode can take `ssh read` for a
 read; what it reads stays in kit's log on box, so logs that hold user data on the owner's
@@ -3197,6 +3358,18 @@ $ kit ssh read web --disk
 / 492G 209G 258G 45% ext4
 memory 7.8G, 1.5G used, 6.3G available; swap 4.0G, 588M used
 web read exit 0 after 0.9s: 2 lines, 87 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-204728.log
+$ kit ssh read web --status ssh --status nosuch --lines 1
+ssh active (running) since 2026-10-15 06:39:53 MSK, pid 381473, 22M, 0 restarts
+  2026-10-30T22:28:48+0300 web sshd[1245126]: pam_unix(sshd:session): session opened for user deploy(uid=1000) by (uid=0)
+nosuch not-found
+kit: not active: nosuch
+web read exit 4 after 0.9s: 4 lines, 254 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212847.log
+kit: web: not active: nosuch
+$ kit ssh read web --ps --grep 'sshd: '
+    PID    PPID USER     %CPU %MEM     ELAPSED COMMAND
+    107       1 root      0.0  0.0       00:00 sshd: deploy [priv]
+    113     107 deploy    0.0  0.0       00:00 sshd: deploy@notty
+web read exit 0 after 0.2s: 3 lines, 182 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212827.log
 ```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
