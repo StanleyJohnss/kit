@@ -2792,7 +2792,8 @@ web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
-**`deploy list`** prints the releases, oldest first, with ` live` after the live one, and
+**`deploy list`** prints the releases, oldest first, with ` live` after the live one and
+` rollback` after the one a bare rollback goes back to, and
 **`deploy unlock`** removes the lock that a deploy or rollback left on the host when it was
 stopped before its switch started, or that a switch which ended without a result left. It
 refuses while a switch still runs on the host. A release is a directory in `releases/` with
@@ -2909,9 +2910,11 @@ removed old release 20261027T110312Z-0c9a7e1
      prints later reaches kit's log too. A failed switch records the last line of its error;
    - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
      verdict, the file `runs/ID.verdict`;
-   - on `ok`, keeps the release and removes the releases older than the newest `keep`, never
-     the live one or the one live before it, which a rollback goes back to. Only directories
-     with names kit gives (`YYYYMMDDTHHMMSSZ-SHA`) count and go, oldest first. A removal renames
+   - on `ok`, keeps the release, writes the history (below) and keeps `keep` releases, never
+     fewer than the new one and the one live before it, picked in this order: those two, the
+     history newest first, then the other releases newest first. A release rolled back from
+     thus goes before an older one that stayed good. Only directories with names kit gives
+     (`YYYYMMDDTHHMMSSZ-SHA`) count and go, oldest first. A removal renames
      the release to `NAME.partial` first, so a delete that fails partway leaves no half release
      in the list;
    - on `abort`, a failed `after` or no verdict in time, switches `current` back to the release
@@ -2980,7 +2983,7 @@ kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runt
 
 Every failure after kit reached the host ends with the outcome, also in `--json`, and a last
 line that says which release is live. One before the switch, under the lock, a failed build,
-upload or start, or a `rollback` that finds no release older than the live one, is the
+upload or start, or a bare `rollback` with no record of the release before the live one, is the
 `failure`; `current` is unchanged, `previous` and `live` name the release the host answered was
 live when kit took the lock, and the last line is the failure and that release:
 
@@ -3006,9 +3009,20 @@ it; when it cannot tell, a state without a heartbeat among the causes, kit says 
 release and names `deploy list` and `deploy unlock`. When the transaction's heartbeat goes
 stale without its final line, killed or with the host rebooted, kit says so once its wait for
 the final line runs out, or at once when the host knows it ended, and names `deploy list`
-and `deploy unlock`. `rollback` without RELEASE picks the
-release that was live before the live one was deployed, or, when that one is gone, the newest
-release older than the live one. It runs the same transaction with that release: a failed
+and `deploy unlock`. Each switch the host keeps writes `history` in the host's directory, in
+one rename: the releases that went live and were not rolled back from, oldest first, one per
+line, the last the release kit left live, without the releases that are gone. A deploy appends
+its release; a rollback cuts the lines after RELEASE, or appends it when the history lacks it.
+A history whose last line is not the release that was live, as when there is none, or after a
+switch by hand or by an older kit, starts again from the switch: the release that was live and
+the new one for a deploy, RELEASE alone for a rollback. A switch back leaves it as it was.
+`rollback` without RELEASE picks the release before the live one in the history, when its last
+line is the live one; else the one live before the live one was deployed
+(`releases/LIVE.previous`), as on a host an older kit deployed to. When neither names a
+release that exists, it fails with `HOST: no record of the release before LIVE: name one (kit
+deploy list)`: kit never picks by name, since the newest older release may be the one rolled
+back from. So two bare rollbacks walk two releases back. It runs the same transaction with that
+release: a failed
 `after` or health check, or a signal, switches back to the release that was live and keeps the
 one it tried, and exits 1, or 128 + the signal. Every call is `ssh -o BatchMode=yes -o
 ConnectTimeout=15 -o ServerAliveInterval=15 -T -- HOST sh -c SCRIPT kit ACTION ...` with kit's
@@ -3047,7 +3061,8 @@ is live), `rolled_back`, `removed` (the old releases, or the failed one after a 
 `error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
 transaction to the host, or the lock call failed) and `log`; for `rollback`, `release`
 (null when it picked none), `previous`, `health`, `failure`, `live`, `rolled_back`, `error`,
-`interrupted`, `settled` and `log`; for `list`, `live` and `releases`; for `unlock`,
+`interrupted`, `settled` and `log`; for `list`, `live`, `rollback` (the release a bare rollback picks, or null), `history`
+(oldest first) and `releases`; for `unlock`,
 `unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.

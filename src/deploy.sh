@@ -188,8 +188,8 @@ await() {
 # RELEASE and runs AFTER; once AFTER passed it records `ready` and waits up to WAIT seconds for
 # kit's verdict. `ok` keeps RELEASE; `abort`, a failed AFTER or no verdict switches back to the
 # release that was live and runs AFTER for it. MODE `deploy` then removes RELEASE, which was
-# never good, and after an `ok` removes the releases past the newest KEEP. In every case the
-# lock goes and the last line of the state is `done OUTCOME LIVE`.
+# never good, and after an `ok` keeps KEEP releases (`prune`). An `ok` writes BASE/history. In
+# every case the lock goes and the last line of the state is `done OUTCOME LIVE`.
 transact() {
     set +e
     id=$1 mode=$2 release=$3 owner=$4 seconds=$5 wait=$6 keep=$7 command=$8
@@ -246,7 +246,9 @@ transact() {
         fi
         if [ "$word" = ok ]; then
             outcome=kept
+            chronicle
             if [ "$mode" = deploy ]; then prune; fi
+            record
         elif [ -z "$previous" ] || [ "$previous" = "$release" ]; then
             outcome=stays
         elif switched "$previous"; then
@@ -280,19 +282,77 @@ named() {
     esac
 }
 
-# Removes the releases past the newest $keep, oldest first, never $release or $previous, the one
-# a rollback goes back to.
+# Whether $1 names a release kit named that exists.
+known() {
+    case $1 in '' | */*) return 1 ;; esac
+    named "$base/releases/$1"
+}
+
+# BASE/history holds the releases that went live and were not rolled back from, oldest first,
+# one per line: its last line is the release kit last left live, and the line before it the one
+# a bare rollback goes back to. Sets hist, space-joined (names have no spaces), to the history
+# after the switch from $previous to $release that kit kept. A deploy appends RELEASE when the
+# last line is $previous, and a rollback then cuts the lines after RELEASE, or appends it when
+# the history lacks it. A history that is not in step, as with no file or after a switch by hand
+# or by an older kit, starts again: `previous RELEASE` for a deploy, RELEASE for a rollback.
+chronicle() {
+    hist= last=
+    if [ -f "$base/history" ]; then
+        while IFS= read -r name || [ -n "$name" ]; do
+            if known "$name"; then hist="$hist $name" last=$name; fi
+        done <"$base/history"
+    fi
+    if [ "$last" != "$previous" ]; then
+        hist=$release
+        if [ "$mode" = deploy ] && known "$previous"; then hist="$previous $release"; fi
+    elif [ "$mode" = deploy ]; then
+        hist="$hist $release"
+    else
+        case "$hist " in
+        *" $release "*)
+            cut=
+            for name in $hist; do
+                cut="$cut $name"
+                if [ "$name" = "$release" ]; then break; fi
+            done
+            hist=$cut
+            ;;
+        *) hist="$hist $release" ;;
+        esac
+    fi
+}
+
+# Writes hist to BASE/history in one rename, without the releases a prune removed.
+record() {
+    for name in $hist; do
+        if known "$name"; then say "$name"; fi
+    done >"$base/history.next" && mv -f -- "$base/history.next" "$base/history" ||
+        note "history-failed"
+}
+
+# Keeps $keep releases, never fewer than $release and $previous, the one live before, picked in
+# this order: those two, the history newest first, then the other releases newest first. The
+# rest go, oldest first.
 prune() {
-    count=0
+    newest=
     for dir in "$base"/releases/*; do
-        if named "$dir"; then count=$((count + 1)); fi
+        if named "$dir"; then newest="${dir##*/} $newest"; fi
+    done
+    back=
+    for name in $hist; do back="$name $back"; done
+    picked=" " count=0
+    for name in "$release" "$previous" $back $newest; do
+        case $picked in *" $name "*) continue ;; esac
+        if [ "$name" != "$release" ] && [ "$name" != "$previous" ] &&
+            [ "$count" -ge "$keep" ]; then
+            break
+        fi
+        if known "$name"; then picked="$picked$name " count=$((count + 1)); fi
     done
     for dir in "$base"/releases/*; do
-        if ! named "$dir"; then continue; fi
-        if [ "$count" -le "$keep" ]; then break; fi
-        count=$((count - 1))
         name=${dir##*/}
-        if [ "$name" = "$release" ] || [ "$name" = "$previous" ]; then continue; fi
+        case $picked in *" $name "*) continue ;; esac
+        if ! named "$dir"; then continue; fi
         if remove "$name"; then note "pruned $name"; else note "prune-failed $name"; fi
     done
 }
@@ -342,7 +402,8 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
         say "kit: $base/releases/$name.partial was removed during the upload" >&2
         exit 1
     fi
-    # The release live before this one, which a rollback goes back to.
+    # The release live before this one, which a bare rollback goes back to when the history
+    # does not say, as on a host an older kit deployed to.
     live >"$name.previous"
     ;;
 start) # ID MODE RELEASE OWNER SECONDS WAIT KEEP AFTER: starts `transact` detached from the
@@ -503,12 +564,17 @@ unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock 
     fi
     unlock "$@"
     ;;
-list) # The live release and every release kit named, one per line with a prefix, since a
-    # login script on the host may print lines of its own.
+list) # The live release, the history and every release kit named, one per line with a prefix,
+    # since a login script on the host may print lines of its own.
     current=$(live)
     say "live $current"
     if [ -n "$current" ] && [ -f "$base/releases/$current.previous" ]; then
         say "before $(cat "$base/releases/$current.previous")"
+    fi
+    if [ -f "$base/history" ]; then
+        while IFS= read -r name || [ -n "$name" ]; do
+            if known "$name"; then say "history $name"; fi
+        done <"$base/history"
     fi
     for dir in "$base"/releases/*; do
         if named "$dir"; then say "release ${dir##*/}"; fi
