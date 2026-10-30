@@ -89,7 +89,7 @@ pub fn check<'a>(
     timeout: Duration,
     locale: Option<&crate::page::Locale>,
 ) -> Result<Vec<Report>> {
-    let (client, certificates) = client(origin, timeout, locale)?;
+    let (client, certificates) = client(origin, &origin.verifier()?, timeout, locale)?;
     let rules = &settings.expect;
     let indexable = settings.indexable.unwrap_or(true);
     let live = Live { client, site: site.clone(), timeout, most, origin, rules };
@@ -113,9 +113,10 @@ pub fn check<'a>(
 }
 
 /// A client that follows no redirects, through origin mode's pin, and the certificates it
-/// checks.
+/// checks. `trust` is `Origin::verifier()`'s, built once for every client of a run.
 pub(super) fn client(
     origin: &Origin,
+    trust: &Trust,
     timeout: Duration,
     locale: Option<&crate::page::Locale>,
 ) -> Result<(Client, Arc<Certificates>)> {
@@ -123,13 +124,17 @@ pub(super) fn client(
     let builder = origin.client(builder)?;
     // The platform's verifier, as reqwest's own, with --cacert's roots: a certificate that is
     // expired or for another host fails the request.
-    let (platform, provider) = origin.verifier()?;
-    let certificates = Arc::new(Certificates { platform, expiry: Mutex::default() });
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
+    let (platform, provider) = trust.clone();
+    let (expiry, last) = (Mutex::default(), Mutex::default());
+    let certificates = Arc::new(Certificates { platform, expiry, last });
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(certificates.clone())
         .with_no_client_auth();
+    // A resumed session skips the check, and rustls keys sessions by name alone, so another
+    // port of a host could pass without its certificate seen.
+    tls.resumption = rustls::client::Resumption::disabled();
     Ok((builder.tls_backend_preconfigured(tls).build()?, certificates))
 }
 
@@ -178,28 +183,45 @@ pub(super) fn send(
     response.map_err(|error| format!("did not load: {:#}", anyhow::Error::from(error)))
 }
 
+/// Where `follow` stopped: the error, the redirects followed before it and the URL it was at.
+pub(super) struct Stopped {
+    pub error: String,
+    pub hops: Hops,
+    pub at: Url,
+}
+
 /// Follows redirects by hand with `method`, 10 at most: the URL that answered, its response
-/// and each redirect's status and URL.
+/// and each redirect's status and URL. `asked` sees each URL after its request.
 pub(super) fn follow(
     client: &Client,
     origin: &Origin,
     method: &Method,
     url: &Url,
-) -> Result<(Url, Response, Hops), String> {
+    asked: &mut dyn FnMut(&Url),
+) -> Result<(Url, Response, Hops), Box<Stopped>> {
+    let stopped = |error, hops, at| Err(Box::new(Stopped { error, hops, at }));
     let mut url = url.clone();
     let mut hops = Vec::new();
     loop {
-        let response = send(client, origin, method.clone(), &url)?;
+        let response = send(client, origin, method.clone(), &url);
+        asked(&url);
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return stopped(error, hops, url),
+        };
         let status = response.status().as_u16();
         if !response.status().is_redirection() {
             return Ok((url, response, hops));
         }
         let location = response.headers().get(LOCATION).and_then(|value| value.to_str().ok());
-        let next = location.and_then(|location| url.join(location).ok());
-        let next = next.ok_or_else(|| format!("status {status} at {url} without a Location"))?;
+        let Some(next) = location.and_then(|location| url.join(location).ok()) else {
+            let error =
+                format!("did not load: status {status} at {} without a Location", bare(&url));
+            return stopped(error, hops, url);
+        };
         hops.push((status, url));
         if hops.len() > 10 {
-            return Err("more than 10 redirects".into());
+            return stopped("did not load: more than 10 redirects".into(), hops, next);
         }
         url = next;
     }
@@ -300,7 +322,8 @@ impl Live<'_> {
     }
 
     fn follow(&self, url: &Url) -> Result<(Url, Response, Hops), String> {
-        follow(&self.client, self.origin, &Method::GET, url)
+        let followed = follow(&self.client, self.origin, &Method::GET, url, &mut |_| {});
+        followed.map_err(|stopped| stopped.error)
     }
 
     /// http:// on the site's host, and the www twin when its name resolves. Under a wildcard,
@@ -631,14 +654,24 @@ pub(super) struct Certificates {
     platform: Arc<rustls_platform_verifier::Verifier>,
     /// Each host, the Unix time its certificate expires and that day as YYYY-MM-DD.
     expiry: Mutex<HashMap<String, (u64, String)>>,
+    /// The expiry of the certificate checked last, until `take_last`.
+    last: Mutex<Option<(u64, String)>>,
 }
+
+/// The platform's verifier with --cacert's roots, and its crypto provider.
+pub(super) type Trust =
+    (Arc<rustls_platform_verifier::Verifier>, Arc<rustls::crypto::CryptoProvider>);
 
 impl Certificates {
     /// The day HOST's certificate expires, as YYYY-MM-DD, and the whole days left until then,
     /// once a request has checked it.
-    pub(super) fn expiry(&self, host: &str) -> Option<(String, u64)> {
-        let expiry = self.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        expiry.get(host).map(|(expires, date)| (date.clone(), days_left(*expires)))
+    /// The day the certificate checked since the last call expires, as YYYY-MM-DD, and the
+    /// whole days left until then. A client that sends one request at a time learns this way
+    /// which request opened a connection and so which host and port the certificate is for;
+    /// none means the request reused a connection.
+    pub(super) fn take_last(&self) -> Option<(String, u64)> {
+        let mut last = self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        last.take().map(|(expires, date)| (date, days_left(expires)))
     }
 }
 
@@ -660,7 +693,9 @@ impl ServerCertVerifier for Certificates {
         )?;
         if let Some(expires) = not_after(end_entity) {
             let mut expiry = self.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            expiry.insert(server_name.to_str().into_owned(), expires);
+            expiry.insert(server_name.to_str().into_owned(), expires.clone());
+            drop(expiry);
+            *self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(expires);
         }
         Ok(verified)
     }
