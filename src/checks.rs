@@ -170,9 +170,10 @@ pub fn load(root: &Path) -> Result<Vec<Run>> {
 }
 
 /// What the runs on `sha` with a clean tree say: the newest ok, failed or error result of each
-/// stage (an error in kit leaves the stage unproven, so it undoes an earlier ok), in the order the stages first ran, and each stage they require without one, with the status
-/// it last had there (`not run` when they never list it). `required` is false when they
-/// require no stage, as records from before `required` do.
+/// stage (an error in kit leaves the stage unproven, so it undoes an earlier ok), in the order
+/// the stages first ran, and each stage they require without one, with the status it last had
+/// there (`not run` when they never list it). `required` is false when they require no stage,
+/// as records from before `required` do.
 struct Newest<'a> {
     results: Vec<(&'a StageRun, &'a Run)>,
     missing: Vec<(&'a str, &'a str)>,
@@ -208,7 +209,8 @@ fn newest<'a>(runs: &'a [Run], sha: &str) -> Newest<'a> {
 }
 
 /// Whether, in the runs on `sha` with a clean tree, every stage `kit test --all` runs has
-/// passed and no stage's newest result is a failure: what `kit pr merge` takes as proof. The
+/// passed and no stage's newest result is a failure or an `error`: what `kit pr merge` takes as
+/// proof. The
 /// stages may pass in several runs.
 pub fn passed(runs: &[Run], sha: &str) -> bool {
     let newest = newest(runs, sha);
@@ -217,8 +219,8 @@ pub fn passed(runs: &[Run], sha: &str) -> bool {
         && newest.results.iter().all(|(stage, _)| stage.status == "ok")
 }
 
-/// The `## Checks` section for `sha`: the newest result of each stage that passed or failed in
-/// runs on it with a clean tree, the stages `--all` runs that have none with the status they
+/// The `## Checks` section for `sha`: the newest result of each stage that passed, failed or
+/// ended in an `error` of kit in runs on it with a clean tree, the stages `--all` runs that have none with the status they
 /// last had, and how many runs on it had a dirty tree.
 pub fn section(runs: &[Run], sha: &str) -> String {
     let on_sha: Vec<&Run> = runs.iter().filter(|run| run.head == sha).collect();

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -24,9 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::output::{print_json, usage};
 use crate::process::End;
-use crate::project::{
-    OutBase, default_out, out_base, root_hash, stamp, stamp_after, state_dir, words,
-};
+use crate::project::{OutBase, default_out, out_base, root_hash, stamp, state_dir, words};
 use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
@@ -423,9 +421,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
     let (dir, _held) = {
-        let _dirs = dirs_lock(&base, Duration::from_secs(args.timeout.unwrap_or(60)))?;
-        let (dir, held, names) = run_dir(&base)?;
-        prune(&base, &names, &dir, keep);
+        let _dirs = dirs_lock(&base)?;
+        let (dir, held, dirs) = run_dir(&base)?;
+        prune(&base, &dirs, &dir, keep);
         (dir, held)
     };
     let started = Instant::now();
@@ -700,30 +698,21 @@ fn keep() -> Result<usize> {
 /// Creates `base` and takes the exclusive flock `base/.kit-dirs.lock`, which a run holds while
 /// it makes and locks its directory and prunes, so no prune finds a new run's directory before
 /// its run holds it. Every writer of the folder shares the file, whatever its state directory.
-/// Waits up to `timeout`.
-fn dirs_lock(base: &Path, timeout: Duration) -> Result<File> {
+/// Waits up to 60 s.
+fn dirs_lock(base: &Path) -> Result<File> {
     fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
     let path = base.join(".kit-dirs.lock");
     let asked = Instant::now();
     let mut waiting = false;
     loop {
-        match slot::try_lock(&path) {
-            Ok(Some(lock)) => return Ok(lock),
-            Ok(None) => {}
-            Err(error)
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == ErrorKind::Interrupted) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
+        if let Some(lock) = slot::try_lock(&path)? {
+            return Ok(lock);
         }
         if process::interrupted() != 0 {
             bail!("interrupted while waiting for {}", path.display());
         }
-        if asked.elapsed() >= timeout {
-            bail!("{} stayed locked for {}s", path.display(), timeout.as_secs());
+        if asked.elapsed() >= Duration::from_secs(60) {
+            bail!("{} stayed locked for 60s", path.display());
         }
         // A parallel run's create and prune take milliseconds, and such a wait says nothing.
         if !waiting && asked.elapsed() >= Duration::from_secs(1) {
@@ -734,16 +723,17 @@ fn dirs_lock(base: &Path, timeout: Duration) -> Result<File> {
     }
 }
 
-/// How far ahead of the clock the newest run's stamp may be and still count as a clock that
-/// went back: the hour the end of daylight saving repeats, and a minute of clock step.
-const CLOCK_BACK: u64 = 3660;
+/// A run folder's modification time and name: prune's order, which a clock step or a folder
+/// named in the future cannot upset as the names' order could.
+type RunDir = (SystemTime, String);
 
-/// A new directory for this run's logs in `base`, a shared lock on it that keeps `prune` in other
-/// runs from removing it while this run holds the lock, and the directories in `base` with it.
-fn run_dir(base: &Path) -> Result<(PathBuf, File, Vec<String>)> {
-    let mut names = dirs(base).with_context(|| format!("reading {}", base.display()))?;
-    let (stamp, first) = run_name(&names, &stamp(false), &stamp_after(false, CLOCK_BACK));
-    for n in first..=u32::MAX {
+/// A new directory for this run's logs in `base`, named by the local time with `-N` when that
+/// name is taken, a shared lock on it that keeps `prune` in other runs from removing it while
+/// this run holds the lock, and the directories in `base` with it.
+fn run_dir(base: &Path) -> Result<(PathBuf, File, Vec<RunDir>)> {
+    let mut dirs = dirs(base).with_context(|| format!("reading {}", base.display()))?;
+    let stamp = stamp(false);
+    for n in 1..=u32::MAX {
         let name = match n {
             1 => stamp.clone(),
             n => format!("{stamp}-{n}"),
@@ -754,8 +744,9 @@ fn run_dir(base: &Path) -> Result<(PathBuf, File, Vec<String>)> {
                 let held =
                     File::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
                 held.lock_shared().with_context(|| format!("locking {}", dir.display()))?;
-                names.push(name);
-                return Ok((dir, held, names));
+                let made = held.metadata().and_then(|meta| meta.modified());
+                dirs.push((made.unwrap_or_else(|_| SystemTime::now()), name));
+                return Ok((dir, held, dirs));
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
@@ -764,52 +755,43 @@ fn run_dir(base: &Path) -> Result<(PathBuf, File, Vec<String>)> {
     bail!("no free run name after {stamp} in {}", base.display())
 }
 
-/// The stamp and first number of a new run among `names`: the local time `now`, or when the
-/// newest run's stamp is at or after `now` and not after `latest` (a run in the same second, or
-/// a clock that went back), that run's stamp with the next number, so names keep the order runs
-/// started in. A run further ahead, from a clock that was wrong, does not count.
-fn run_name(names: &[String], now: &str, latest: &str) -> (String, u32) {
-    match names.iter().filter_map(|name| run_key(name)).filter(|key| key.0 <= latest).max() {
-        Some((newest, n)) if newest >= now => (newest.to_owned(), n.saturating_add(1)),
-        _ => (now.to_owned(), 1),
-    }
-}
-
-/// The run directory's place in time: its stamp, then the number after a second run in the
-/// same second. None for a name `run_dir` does not make.
-fn run_key(name: &str) -> Option<(&str, u32)> {
+/// Whether `name` is one `run_dir` makes: `YYYYMMDD-HHMMSS`, then `-N` for an N above 1.
+fn is_run(name: &str) -> bool {
     let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
     // ASCII, so the byte slices below fall on character boundaries.
-    let stamp = name.get(..15).filter(|stamp| stamp.is_ascii())?;
+    let Some(stamp) = name.get(..15).filter(|stamp| stamp.is_ascii()) else { return false };
     if !(digits(&stamp[..8]) && &stamp[8..9] == "-" && digits(&stamp[9..])) {
-        return None;
+        return false;
     }
-    let n = match &name[15..] {
-        "" => 1,
-        rest => rest.strip_prefix('-').filter(|n| digits(n))?.parse().ok().filter(|&n| n > 1)?,
-    };
-    Some((stamp, n))
+    match &name[15..] {
+        "" => true,
+        rest => rest
+            .strip_prefix('-')
+            .filter(|n| digits(n))
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| n > 1),
+    }
 }
 
-/// The run directories in `names` beyond the newest `keep`, oldest first, never `current`.
-/// Names that are not runs stay.
-fn stale<'a>(names: &'a [String], current: &str, keep: usize) -> Vec<&'a str> {
-    let mut runs: Vec<((&str, u32), &str)> =
-        names.iter().filter_map(|name| Some((run_key(name)?, name.as_str()))).collect();
+/// The run directories in `dirs` beyond the newest `keep` by modification time, then name,
+/// oldest first, never `current`. Names that are not runs stay.
+fn stale<'a>(dirs: &'a [RunDir], current: &str, keep: usize) -> Vec<&'a str> {
+    let mut runs: Vec<(SystemTime, &str)> =
+        dirs.iter().filter(|(_, name)| is_run(name)).map(|(made, name)| (*made, &**name)).collect();
     runs.sort_unstable();
     let extra = runs.len().saturating_sub(keep);
     runs.into_iter().take(extra).map(|(_, name)| name).filter(|&name| name != current).collect()
 }
 
-/// Removes the oldest run directories among `names`, the directories in `base`, beyond the
+/// Removes the oldest run directories among `dirs`, the directories in `base`, beyond the
 /// newest `keep`, except this run's and those another run still holds. A failure is a warning:
 /// the stages run anyway.
-fn prune(base: &Path, names: &[String], current: &Path, keep: usize) {
+fn prune(base: &Path, dirs: &[RunDir], current: &Path, keep: usize) {
     let warn = |path: &Path, error: &dyn fmt::Display| {
         let _ = writeln!(io::stderr(), "kit: removing {}: {error}", path.display());
     };
     let current = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    for name in stale(names, current, keep) {
+    for name in stale(dirs, current, keep) {
         let dir = base.join(name);
         // Another run's directory stays while that run holds its lock.
         match File::open(&dir).map(|file| file.try_lock().map(|()| file)) {
@@ -840,12 +822,15 @@ fn only_logs(dir: &Path) -> bool {
     })
 }
 
-/// The names of the directories in `base`, symlinks left out.
-fn dirs(base: &Path) -> io::Result<Vec<String>> {
+/// The modification times and names of the directories in `base`, symlinks left out.
+fn dirs(base: &Path) -> io::Result<Vec<RunDir>> {
     Ok(fs::read_dir(base)?
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|entry| {
+            let made = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+            Some((made, entry.file_name().into_string().ok()?))
+        })
         .collect())
 }
 
@@ -1115,27 +1100,30 @@ mod tests {
 
     #[test]
     fn stale_runs_are_the_oldest_beyond_keep_and_never_the_current_or_other_names() {
-        let names: Vec<String> = [
-            "20261029-120000-2",
-            "20261029-120000-10",
+        // Made in this order, a second apart: the folder named in 2099 first, so it is the oldest.
+        let dirs: Vec<RunDir> = [
+            "20991231-000000",
             "20261029-120000",
-            "20261028-235959",
-            "20261029-130000",
+            "20261029-120000-2",
             "notes",
             "20261029-1200",
             "20261029-120000-1",
             "20261029-120000-x",
             "1234567\u{e9}-123456",
+            "20261029-130000",
+            "20261029-120000-10",
         ]
-        .map(String::from)
-        .into();
-        // Five runs: -10 sorts after -2 by number, and keep 2 leaves the two newest.
-        let removed = stale(&names, "20261029-130000", 2);
-        assert_eq!(removed, ["20261028-235959", "20261029-120000", "20261029-120000-2"]);
-        // A current run that sorts among the oldest, after the clock went back, stays.
-        let removed = stale(&names, "20261028-235959", 2);
-        assert_eq!(removed, ["20261029-120000", "20261029-120000-2"]);
-        assert!(stale(&names, "20261029-130000", 5).is_empty());
+        .iter()
+        .zip(1..)
+        .map(|(name, secs)| (SystemTime::UNIX_EPOCH + Duration::from_secs(secs), name.to_string()))
+        .collect();
+        // Five runs, and keep 2 leaves the two made last.
+        let removed = stale(&dirs, "20261029-120000-10", 2);
+        assert_eq!(removed, ["20991231-000000", "20261029-120000", "20261029-120000-2"]);
+        // The current run stays wherever it falls.
+        let removed = stale(&dirs, "20261029-120000", 2);
+        assert_eq!(removed, ["20991231-000000", "20261029-120000-2"]);
+        assert!(stale(&dirs, "20261029-120000-10", 5).is_empty());
     }
 
     #[test]
@@ -1151,12 +1139,19 @@ mod tests {
         fs::write(base.join("20261029-090000/backup.tar"), "x").unwrap();
         let held = File::open(base.join("20261029-110000")).unwrap();
         held.lock_shared().unwrap();
-        // A run from a clock that was wrong by far: the new run takes the time now.
+        // A folder named in 2099 by a clock that was wrong, made before the others.
         fs::create_dir_all(base.join("20991231-000000")).unwrap();
-        let dirs = dirs_lock(&base, Duration::from_secs(5)).unwrap();
-        let (made, _made_held, names) = run_dir(&base).unwrap();
-        prune(&base, &names, &made, 1);
-        drop(dirs);
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        let order = ["20991231-000000", "20261029-090000", "20261029-100000", "20261029-110000"];
+        for (name, minutes) in order.iter().chain(&["20261029-120000"]).zip(0..) {
+            let when = hour_ago + Duration::from_secs(60 * minutes);
+            File::open(base.join(name)).unwrap().set_modified(when).unwrap();
+        }
+        let lock = dirs_lock(&base).unwrap();
+        let (made, _made_held, dirs) = run_dir(&base).unwrap();
+        // The two made last stay: this run and 20261029-120000, not the one named in 2099.
+        prune(&base, &dirs, &made, 2);
+        drop(lock);
         let made = made.file_name().unwrap().to_str().unwrap().to_owned();
         let mut left: Vec<String> = fs::read_dir(&base)
             .unwrap()
@@ -1166,20 +1161,9 @@ mod tests {
         left.sort();
         let made_left = base.join(&made).is_dir();
         fs::remove_dir_all(&base).unwrap();
-        assert!(made_left && !made.starts_with("2099"));
-        let rest = [".kit-dirs.lock", "20261029-090000", "20261029-110000", "20991231-000000"];
+        assert!(made_left);
+        let rest = [".kit-dirs.lock", "20261029-090000", "20261029-110000", "20261029-120000"];
         assert_eq!(left, [&rest[..], &["notes"]].concat());
-    }
-
-    #[test]
-    fn a_run_after_the_clock_went_back_follows_the_newest_run() {
-        let names: Vec<String> =
-            ["20261025-025900", "20261025-025900-3", "20991231-000000"].map(String::from).into();
-        let name = |now| run_name(&names, now, "20261025-030100");
-        // The hour the end of daylight saving repeats, and a run in the same second.
-        assert_eq!(name("20261025-020000"), ("20261025-025900".to_owned(), 4));
-        assert_eq!(name("20261025-025900"), ("20261025-025900".to_owned(), 4));
-        assert_eq!(name("20261025-030000"), ("20261025-030000".to_owned(), 1));
     }
 
     fn stages(toml: &str) -> TestConfig {

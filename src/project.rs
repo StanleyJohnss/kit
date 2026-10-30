@@ -272,13 +272,8 @@ pub fn new_log(dir: &Path, stem: &str) -> Result<(PathBuf, fs::File)> {
 
 /// The time now for file names: YYYYMMDD-HHMMSS in local time, or YYYYMMDDTHHMMSSZ in UTC.
 pub fn stamp(utc: bool) -> String {
-    stamp_after(utc, 0)
-}
-
-/// The time `secs` from now, as `stamp` writes it.
-pub fn stamp_after(utc: bool, secs: u64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let now = now.unwrap_or_default().as_secs().saturating_add(secs) as libc::time_t;
+    let now = now.unwrap_or_default().as_secs() as libc::time_t;
     // SAFETY: tm is plain data, so all zeros is a valid value, and gmtime_r and localtime_r
     // write only into the tm they are given.
     let tm = unsafe {

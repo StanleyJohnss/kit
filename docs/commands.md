@@ -2346,9 +2346,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   error in kit itself, not a stage's failure, no new stage starts either: the running ones
   finish, and kit exits 1 with the error.
 - Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
-  kit's output directory, or under `--out DIR`, where `<run>` is the local time, or after the
-  clock went back by up to an hour and a minute (the end of daylight saving), the newest run's
-  name with the next number; a run named further ahead does not count. When that
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time, with `-N`
+  when a run of that name exists. When that
   directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
   projects and worktrees share, the runs go in `test/<project>-<worktree hash>/` instead; run
   folders an older kit left directly in `test/` there are not pruned, so remove them by hand.
@@ -2359,12 +2358,14 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   left running in its group.
 - Each run removes the oldest run directories of its folder, or of `--out DIR`, beyond the newest
   `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
-  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by that name, that
+  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by when the
+  directory was last modified (made, or a stage's log created in it), then by name, so a clock
+  that went back or a directory named in the future does not make the newest runs look old, that
   hold nothing but `.log` files; other files and directories there stay. The current run's directory stays, and so does one
   that another run still holds, by a shared flock on the directory for the length of the run.
   A run makes and locks its directory, and prunes, under the exclusive flock `.kit-dirs.lock`
   in the folder, so no prune takes a run's directory before its run holds it. It waits for
-  that flock up to `--timeout`, else 60 s, printing `kit: waiting for another kit test's run
+  that flock up to 60 s, printing `kit: waiting for another kit test's run
   folders`, and exits 1 naming the file when the time runs out. A kit built before #77 holds no such locks and its running runs can be
   pruned, so update kit on every machine that writes to the folder.
 - While a stage runs, its group has the pidfile
