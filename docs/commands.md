@@ -2312,9 +2312,22 @@ and removes its pidfile. It never matches processes by name.
 **`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended, under
 the flock that starts take, and leaves the pidfile of a server a start is busy with; it never
-signals a process. `--json` prints the results of all three commands as structured data; for
-`start` it adds `started` (whether this call started the server) and `ready_after` (the
-seconds it took to answer, null when it was already running).
+signals a process. `--all` adds a line for every TCP listener a connection to loopback reaches
+(on 127.0.0.0/8, ::1, 0.0.0.0 or ::), by port and address, and then removes nothing:
+`4321 127.0.0.1 pid 777 node astro dev in /home/u/dev/appdock (kit dev web)`. The command line
+and directory are the lowest pid's of those that hold the socket, and the directory is shown
+as the nearest folder above it with `.git`, or as it is when there is none. The mark in
+parentheses is `kit dev NAME` when the process's group is that of a running dev server,
+`kit port lease` when the port has a `kit port` lease that has not ended, and `not kit`
+otherwise. A socket of another user's process has the pid `-` and neither command nor folder.
+On Linux kit reads `/proc/net/tcp` and `tcp6` and finds the pids through the `socket:[INODE]`
+links of its own processes' descriptors; on the Mac it runs `lsof`, which lists only the
+user's own sockets, and exits 3 without it (unverified on a Mac). `--json` prints the results
+of all three commands as structured data; for `start` it adds `started` (whether this call
+started the server) and `ready_after` (the seconds it took to answer, null when it was already
+running), and `ls --all` prints `{servers, listeners}` with `port`, `address`, `pid`,
+`command`, `worktree` and `kit` (null for `not kit`) for each listener, while plain `ls`
+keeps its array of servers.
 
 **`kit dev serve DIR --port P`** serves the folder DIR the way static hosting does, in the
 foreground until a signal. It is meant for `[dev] command` (`kit dev serve dist --port {port}`)

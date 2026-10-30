@@ -1,0 +1,268 @@
+//! The TCP listeners reachable on loopback, for `kit dev ls --all`: which process holds each,
+//! in which worktree, and whether kit started it. It only reads.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde::Serialize;
+
+use crate::output::short;
+use crate::slot::{self, now};
+
+#[derive(Serialize)]
+pub struct Listener {
+    pub port: u16,
+    pub address: IpAddr,
+    /// None for a socket of another user's process, whose descriptors kit may not read.
+    pub pid: Option<i32>,
+    pub command: Option<String>,
+    /// The nearest folder above the process's directory with `.git`, else that directory.
+    pub worktree: Option<PathBuf>,
+    /// `kit dev NAME` for a server kit started, `kit port lease` for a leased port, else None.
+    pub kit: Option<String>,
+}
+
+/// A listening socket: its port, address and the pids that hold it.
+struct Socket {
+    port: u16,
+    address: IpAddr,
+    pids: Vec<i32>,
+}
+
+/// The listeners on 127.0.0.0/8, ::1 and the wildcard addresses, by port and address. `dev`
+/// maps the process groups of running dev servers to their names.
+pub fn listeners(dev: &BTreeMap<i32, String>) -> Result<Vec<Listener>> {
+    let mut sockets = sockets()?;
+    sockets.retain(|socket| on_loopback(socket.address));
+    sockets.sort_by_key(|socket| (socket.port, socket.address));
+    // Sockets that share a port and address through SO_REUSEPORT make one listener.
+    sockets.dedup_by(|next, kept| {
+        let same = (next.port, next.address) == (kept.port, kept.address);
+        if same {
+            kept.pids.append(&mut next.pids);
+        }
+        same
+    });
+    // The lowest pid of a socket, usually the parent of the workers that share it.
+    let shown: Vec<i32> =
+        sockets.iter().filter_map(|socket| socket.pids.iter().min()).copied().collect();
+    let (commands, cwds) = (commands(&shown), cwds(&shown));
+    let lease_dir = slot::dir().ok();
+    let now = now();
+    let listeners = sockets.into_iter().map(|socket| {
+        let pid = socket.pids.iter().min().copied();
+        let started = socket.pids.iter().find_map(|&pid| {
+            // SAFETY: getpgid has no preconditions; it returns -1 for a pid that is gone.
+            dev.get(&unsafe { libc::getpgid(pid) })
+        });
+        let leased = || {
+            let path = lease_dir.as_ref()?.join(format!("port-{}.lock", socket.port));
+            let until = slot::holder(&path)?.until?;
+            (until > now).then(|| "kit port lease".to_owned())
+        };
+        Listener {
+            port: socket.port,
+            address: socket.address,
+            pid,
+            command: pid.and_then(|pid| commands.get(&pid).cloned()),
+            worktree: pid.and_then(|pid| cwds.get(&pid)).map(|cwd| worktree(cwd)),
+            kit: started.map(|name| format!("kit dev {name}")).or_else(leased),
+        }
+    });
+    Ok(listeners.collect())
+}
+
+/// One listener: `4321 127.0.0.1 pid 777 node astro dev in /home/u/dev/appdock (kit dev web)`.
+pub fn line(listener: &Listener) -> String {
+    let pid = listener.pid.map_or("-".into(), |pid| pid.to_string());
+    let mut line = format!("{} {} pid {pid}", listener.port, listener.address);
+    if let Some(command) = &listener.command {
+        line.push_str(&format!(" {command}"));
+    }
+    if let Some(worktree) = &listener.worktree {
+        line.push_str(&format!(" in {}", worktree.display()));
+    }
+    match &listener.kit {
+        Some(kit) => line.push_str(&format!(" ({kit})")),
+        None => line.push_str(" (not kit)"),
+    }
+    line
+}
+
+/// Whether a connection to loopback reaches a listener on `address`.
+fn on_loopback(address: IpAddr) -> bool {
+    let address = address.to_canonical();
+    address.is_loopback() || address.is_unspecified()
+}
+
+/// The nearest folder at or above `cwd` with `.git`, or `cwd` when there is none.
+fn worktree(cwd: &Path) -> PathBuf {
+    let found = cwd.ancestors().find(|dir| dir.join(".git").symlink_metadata().is_ok());
+    found.unwrap_or(cwd).to_owned()
+}
+
+/// The listening TCP sockets from `/proc/net/tcp` and `tcp6` (state 0A), with the pids of kit's
+/// user whose descriptors hold them: `/proc/PID/fd/N` links to `socket:[INODE]`.
+#[cfg(target_os = "linux")]
+fn sockets() -> Result<Vec<Socket>> {
+    use anyhow::Context;
+    use std::fs;
+
+    let mut found: Vec<(u64, Socket)> = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        // A kernel without IPv6 has no tcp6.
+        let Ok(text) = fs::read_to_string(table) else { continue };
+        found.extend(text.lines().skip(1).filter_map(parse_tcp));
+    }
+    let mut owners: BTreeMap<u64, Vec<i32>> =
+        found.iter().map(|(inode, _)| (*inode, Vec::new())).collect();
+    for entry in fs::read_dir("/proc").context("reading /proc")?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
+            continue;
+        };
+        // Other users' descriptors are closed to kit.
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else { continue };
+        for fd in fds.flatten() {
+            let Ok(link) = fs::read_link(fd.path()) else { continue };
+            let link = link.to_string_lossy();
+            let inode = link.strip_prefix("socket:[").and_then(|rest| rest.strip_suffix(']'));
+            let pids = inode.and_then(|inode| owners.get_mut(&inode.parse().ok()?));
+            if let Some(pids) = pids
+                && !pids.contains(&pid)
+            {
+                pids.push(pid);
+            }
+        }
+    }
+    let sockets = found.into_iter().map(|(inode, socket)| Socket {
+        pids: owners.remove(&inode).unwrap_or_default(),
+        ..socket
+    });
+    Ok(sockets.collect())
+}
+
+/// A listening socket's inode, port and address from a line of `/proc/net/tcp{,6}`:
+/// `0: 0100007F:10E1 00000000:0000 0A … inode …`. The address is in words of 4 bytes, each
+/// printed as a number in the machine's byte order.
+#[cfg(target_os = "linux")]
+fn parse_tcp(line: &str) -> Option<(u64, Socket)> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.get(3) != Some(&"0A") {
+        return None;
+    }
+    let (address, port) = fields.get(1)?.split_once(':')?;
+    let mut bytes = Vec::with_capacity(16);
+    for word in 0..address.len() / 8 {
+        let word = u32::from_str_radix(address.get(word * 8..word * 8 + 8)?, 16).ok()?;
+        bytes.extend_from_slice(&word.to_ne_bytes());
+    }
+    let address = match bytes.len() {
+        4 => IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?),
+        16 => IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?),
+        _ => return None,
+    };
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let inode = fields.get(9)?.parse().ok()?;
+    Some((inode, Socket { port, address, pids: Vec::new() }))
+}
+
+/// The listening TCP sockets from lsof, which shows a user only their own processes' sockets.
+/// Unverified on a Mac.
+#[cfg(target_os = "macos")]
+fn sockets() -> Result<Vec<Socket>> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    crate::dev::need("lsof")?;
+    // `p` starts a process, `t` is IPv4 or IPv6, `n` the address: `127.0.0.1:4321`,
+    // `[::1]:4321` or `*:4321`.
+    let text = lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-Fptn"])?;
+    let mut sockets = Vec::new();
+    let (mut pid, mut v6) = (0, false);
+    for line in text.lines() {
+        let (field, value) = line.split_at(line.len().min(1));
+        match field {
+            "p" => pid = value.parse().unwrap_or(0),
+            "t" => v6 = value == "IPv6",
+            "n" => {
+                let Some((host, port)) = value.rsplit_once(':') else { continue };
+                let address = match host.trim_start_matches('[').trim_end_matches(']') {
+                    "*" if v6 => IpAddr::from(Ipv6Addr::UNSPECIFIED),
+                    "*" => IpAddr::from(Ipv4Addr::UNSPECIFIED),
+                    host => match host.parse() {
+                        Ok(address) => address,
+                        Err(_) => continue,
+                    },
+                };
+                let Ok(port) = port.parse() else { continue };
+                sockets.push(Socket { port, address, pids: vec![pid] });
+            }
+            _ => {}
+        }
+    }
+    Ok(sockets)
+}
+
+/// The output of lsof with `args`; it exits 1 when it finds nothing.
+#[cfg(target_os = "macos")]
+fn lsof(args: &[&str]) -> Result<String> {
+    use anyhow::{Context, bail};
+    use std::process::{Command, Stdio};
+
+    let output = Command::new("lsof")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("running lsof")?;
+    if !output.status.success() && !output.stdout.is_empty() {
+        bail!("lsof: {}", output.status);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The command lines of processes `pids`.
+#[cfg(target_os = "linux")]
+fn commands(pids: &[i32]) -> BTreeMap<i32, String> {
+    let command = |&pid: &i32| {
+        let command = crate::process::cmdline(pid)?;
+        Some((pid, short(&String::from_utf8_lossy(&command))))
+    };
+    pids.iter().filter_map(command).collect()
+}
+
+/// The command lines of processes `pids`, from ps.
+#[cfg(target_os = "macos")]
+fn commands(pids: &[i32]) -> BTreeMap<i32, String> {
+    let all = crate::process::listing(crate::process::user()).unwrap_or_default();
+    let all = all.into_iter().filter(|listed| pids.contains(&listed.pid));
+    all.map(|listed| (listed.pid, short(&String::from_utf8_lossy(&listed.command)))).collect()
+}
+
+/// The directories of processes `pids`.
+#[cfg(target_os = "linux")]
+fn cwds(pids: &[i32]) -> BTreeMap<i32, PathBuf> {
+    let cwd = |&pid: &i32| Some((pid, std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?));
+    pids.iter().filter_map(cwd).collect()
+}
+
+/// The directories of processes `pids`, from one lsof. Unverified on a Mac.
+#[cfg(target_os = "macos")]
+fn cwds(pids: &[i32]) -> BTreeMap<i32, PathBuf> {
+    let mut cwds = BTreeMap::new();
+    if pids.is_empty() {
+        return cwds;
+    }
+    let list: Vec<String> = pids.iter().map(i32::to_string).collect();
+    let Ok(text) = lsof(&["-a", "-d", "cwd", "-p", &list.join(","), "-Fn"]) else { return cwds };
+    let mut pid = 0;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix('p') {
+            pid = value.parse().unwrap_or(0);
+        } else if let Some(path) = line.strip_prefix('n') {
+            cwds.insert(pid, PathBuf::from(path));
+        }
+    }
+    cwds
+}

@@ -19,7 +19,7 @@ use crate::Ctx;
 use crate::output::{deadline, missing, print_json, usage};
 use crate::process::{self, Record};
 use crate::project::{Project, root_hash, state_dir};
-use crate::{page, serve, shell, slot, tools, wait};
+use crate::{listen, page, serve, shell, slot, tools, wait};
 
 /// The name of the server `[dev]` describes, or kit guesses.
 pub const DEFAULT: &str = "web";
@@ -61,7 +61,12 @@ pub enum Command {
         name: Option<String>,
     },
     /// List the dev servers of every worktree.
-    Ls,
+    Ls {
+        /// Also list every TCP listener reachable on loopback, with its pid, worktree and
+        /// whether kit started it; changes nothing.
+        #[arg(long)]
+        all: bool,
+    },
     /// Serve a folder as static hosting does, in the foreground; meant for [dev] command.
     Serve(serve::Args),
 }
@@ -93,7 +98,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Start(args) => start(ctx, args),
         Command::Stop { name } => stop(ctx, name.as_deref()),
-        Command::Ls => ls(ctx),
+        Command::Ls { all } => ls(ctx, all),
         Command::Serve(args) => serve::run(args),
     }
 }
@@ -470,12 +475,18 @@ fn stop(ctx: &Ctx, name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Lists the servers of every worktree and removes the pidfiles of those that ended.
-fn ls(ctx: &Ctx) -> Result<()> {
+/// Lists the servers of every worktree and removes the pidfiles of those that ended; with
+/// `all` it lists the loopback listeners too and removes nothing.
+fn ls(ctx: &Ctx, all: bool) -> Result<()> {
     let mut servers = Vec::new();
+    // The process groups of the running servers, to tell the listeners kit started.
+    let mut groups = BTreeMap::new();
     for key in process::list(PREFIX)? {
         let Some(record) = process::read(&key)? else { continue };
         if !record.running() {
+            if all {
+                continue;
+            }
             // Only under the lock that starts hold, and only the record seen to have ended, so
             // a start that replaces it meanwhile keeps its server and its pidfile.
             if let Some(_lock) = try_lock(&key)? {
@@ -485,10 +496,18 @@ fn ls(ctx: &Ctx) -> Result<()> {
         }
         // The root hash is 16 hex digits and a dash.
         let name = key.get(PREFIX.len() + 17..).unwrap_or(&key);
+        groups.insert(record.pgid, name.to_owned());
         servers.push(server(name, &record));
     }
+    let listeners = if all { Some(listen::listeners(&groups)?) } else { None };
     if ctx.json {
-        return print_json(&servers);
+        return match listeners {
+            Some(listeners) => print_json(&serde_json::json!({
+                "servers": servers,
+                "listeners": listeners,
+            })),
+            None => print_json(&servers),
+        };
     }
     if servers.is_empty() {
         println!("no dev servers");
@@ -503,6 +522,13 @@ fn ls(ctx: &Ctx) -> Result<()> {
             server.pid,
             server.log.display()
         );
+    }
+    match listeners {
+        Some(listeners) if listeners.is_empty() => println!("no listeners on loopback"),
+        Some(listeners) => {
+            listeners.iter().for_each(|listener| println!("{}", listen::line(listener)))
+        }
+        None => {}
     }
     Ok(())
 }
@@ -648,7 +674,7 @@ fn guess(root: &Path) -> Result<String> {
     ))
 }
 
-fn need(program: &str) -> Result<()> {
+pub fn need(program: &str) -> Result<()> {
     match tools::on_path(program) {
         Some(_) => Ok(()),
         None => Err(missing(format!("{program} is not on PATH"))),
