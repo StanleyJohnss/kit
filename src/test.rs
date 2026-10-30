@@ -6,6 +6,7 @@ use std::ffi::{CString, OsString};
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{self, AssertUnwindSafe};
@@ -86,6 +87,7 @@ struct Stage {
     #[serde(default)]
     env: BTreeMap<String, String>,
     home: Option<Home>,
+    lock: Option<Lock>,
     /// Stages that run first in the same run and must pass.
     #[serde(default)]
     needs: Vec<String>,
@@ -99,6 +101,13 @@ struct Stage {
 #[serde(rename_all = "lowercase")]
 enum Home {
     Temp,
+}
+
+/// `lock = "project"`: one such stage at a time across the repository's worktrees.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Lock {
+    Project,
 }
 
 impl Stage {
@@ -363,6 +372,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
     }
     let stages = with_needs(all, &stages);
+    // The project lock's key: the git directory all worktrees share, or the root without git.
+    let lock_key = match stages.iter().any(|stage| stage.lock.is_some()) {
+        true if project.git => Some(checks::repository_hash(root)?),
+        true => Some(hash.clone()),
+        false => None,
+    };
     // The commit and tree the stages start on, for the repository's record of runs.
     let before = if project.git { checks::state(root).ok() } else { None };
 
@@ -388,6 +403,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut done: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
     let mut started_at = vec![false; stages.len()];
     let mut running: u64 = 0;
+    // Whether a `lock = "project"` stage of this run is running: another one would only wait for
+    // the lock while taking a job and its own timeout.
+    let mut locked = false;
     let mut error = None;
     let mut stop = false;
     let (send, receive) = mpsc::channel();
@@ -422,18 +440,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     done[index] = Some(result);
                     continue;
                 }
-                if waiting || running >= args.jobs {
+                if waiting || running >= args.jobs || (locked && stage.lock.is_some()) {
                     continue;
                 }
                 started_at[index] = true;
                 running += 1;
+                locked |= stage.lock.is_some();
                 let log = dir.join(format!("{}.log", stage.name));
                 let key = format!("{pids}{}-{}", std::process::id(), stage.name);
                 let timeout = Duration::from_secs(stage.timeout.unwrap_or(args.timeout));
                 let send = send.clone();
+                let lock_key = lock_key.as_deref();
                 scope.spawn(move || {
                     // A panic still reports, or the loop would wait for this stage forever.
-                    let stage_run = || run_stage(stage, root, &log, &key, timeout);
+                    let stage_run = || run_stage(stage, root, &log, &key, lock_key, timeout);
                     let outcome = panic::catch_unwind(AssertUnwindSafe(stage_run))
                         .unwrap_or_else(|_| Err(anyhow!("the stage's thread panicked")));
                     let _ = send.send((index, log, outcome));
@@ -444,6 +464,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
             let Ok((index, log, outcome)) = receive.recv() else { break };
             running -= 1;
+            locked &= stages[index].lock.is_none();
             let result = match outcome {
                 Ok(result) => result,
                 Err(stage_error) => {
@@ -773,13 +794,15 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     String::from_utf8(output.stdout).context("git printed a path that is not UTF-8")
 }
 
-/// Runs one stage under its slots with its output in `log` and its pidfile under `key`, and
-/// ends its whole process group.
+/// Runs one stage under its slots, and with `lock = "project"` under the project lock named by
+/// `lock_key`, with its output in `log` and its pidfile under `key`, and ends its whole process
+/// group.
 fn run_stage(
     stage: &Stage,
     root: &Path,
     log: &Path,
     key: &str,
+    lock_key: Option<&str>,
     timeout: Duration,
 ) -> Result<StageResult> {
     let result = |status, seconds, note| StageResult {
@@ -792,18 +815,33 @@ fn run_stage(
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
-    let _slots = match slot::test(stage.weight, timeout) {
+    // The project lock first, then the machine's slots in the time left: one wait, one deadline.
+    let slots = || -> Result<_> {
+        let project = match (&stage.lock, lock_key) {
+            (Some(Lock::Project), Some(lock_key)) => Some(slot::project(lock_key, timeout)?),
+            _ => None,
+        };
+        let slots = slot::test(stage.weight, timeout.saturating_sub(waited.elapsed()))?;
+        Ok((project, slots))
+    };
+    let (project_slot, _slots) = match slots() {
         Ok(slots) => slots,
         Err(error) => {
-            let _ = writeln!(&file, "kit: {error:#}");
-            if !error.is::<slot::Busy>() {
+            let Some(busy) = error.downcast_ref::<slot::Busy>() else {
+                let _ = writeln!(&file, "kit: {error:#}");
                 return Err(error);
-            }
+            };
+            // The whole wait, the project lock's and the slots', not the slots' share of it.
             let seconds = waited.elapsed().as_secs_f64();
-            let busy = result("failed", seconds, Some(format!("{error:#}")));
+            let note = format!("{} stayed busy for {seconds:.0}s", busy.what);
+            let _ = writeln!(&file, "kit: {note}");
+            let busy = result("failed", seconds, Some(note));
             return Ok(StageResult { recorded: Some("not run"), ..busy });
         }
     };
+    // The stage's processes inherit the project lock, so it outlives a kit killed with SIGKILL
+    // for as long as they run, until the next run in the worktree stops them.
+    let keep = project_slot.as_ref().map(|slot| slot.file().as_raw_fd());
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
@@ -832,16 +870,22 @@ fn run_stage(
     }
     let started = Instant::now();
     let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command)];
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
-        .envs(env)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file.try_clone()?)
-        .process_group(0)
-        .spawn()
-        .context("starting sh")?;
+    let mut sh = Command::new(&command[0]);
+    sh.args(&command[1..]).envs(env).current_dir(root).stdin(Stdio::null());
+    sh.stdout(file.try_clone()?).stderr(file.try_clone()?);
+    process::own_group(&mut sh);
+    if let Some(fd) = keep {
+        // Cleared in the child only, so the stages that other threads start at the same time
+        // do not inherit the lock.
+        // SAFETY: fcntl is async-signal-safe, and `fd` stays open in kit until the stage ends.
+        unsafe {
+            sh.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+    }
+    let mut child = sh.spawn().context("starting sh")?;
     let pid = child.id() as libc::pid_t;
     if let Err(error) = process::register(key, pid, &command, root, log, None) {
         // register killed the group.
