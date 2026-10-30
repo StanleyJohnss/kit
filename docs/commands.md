@@ -1020,11 +1020,15 @@ Sources:
 
 ## kit film — video from an HTML scene
 
-The scene contract of the four project renderers stays:
+FILM is the film's directory (with `scene.html`), a scene's HTML file, or the `http://` or
+`https://` URL of a page that draws frames, such as a dev server's route. The scene contract
+of the four project renderers stays the default:
 
 - `window.renderFrame(t)` draws the frame at `t` seconds as a pure function of time, and may
-  return a promise; `window.assetsReady` is a promise kit awaits once; the frame is the box of
-  `#stage`, which for `render` must sit on whole pixels and have the film's size;
+  return a promise; `window.assetsReady` is a promise kit awaits, once for a file scene and for
+  a URL on each pass of its wait, so a route that sets it only after its stage and
+  `renderFrame` exist may not be waited on; the frame is the box of `#stage`, which for
+  `render` must sit on whole pixels and have the film's size;
 - `film.json` next to the scene sets `width`, `height`, `duration`, `fps` (30 by default) and
   `scale` (1), and reaches the scene as `window.FILM` before its own scripts run;
 - `window.CUES`, read once the assets are ready, lists the sound effects as
@@ -1046,20 +1050,44 @@ The scene contract of the four project renderers stays:
 `--param KEY=VALUE` sets a dotted path such as `music.bpm=148` (the value is JSON when it parses,
 else text), `--fps` sets `FILM.fps`. A scene without film.json gets its size and length from
 `--param width=1920 --param height=1080 --param duration=30`. `--scale` draws at that device
-pixel ratio. A missing scene, a film.json that is not an object and a film without width,
-height or duration exit with 2.
+pixel ratio. A missing scene, a film.json that is not an object, a film with only one of width
+and height, and a film without a duration exit with 2.
+
+Three flags fit a page with a contract of its own, such as folio's dev route
+`/render/<id>/`; they work for files too:
+
+- `--seek EXPR` draws the frame: a JavaScript expression with `t` in seconds that may give a
+  promise, by default `window.renderFrame(t)`; folio's is
+  `window.__octavoRender.seek(t * 1000)`;
+- `--stage CSS` names the element each frame captures, by default `#stage`;
+- `--duration EXPR` gives the length in seconds once the page has loaded, such as
+  `window.__octavoRender.duration / 1000`, instead of film.json's or `--param`'s.
+
+Within `--timeout` after the load kit waits for `assetsReady`, the stage with a size,
+`window.renderFrame` when `--seek` is not given, and `--duration`'s finite number over 0. A
+URL's page is asked again every 50 ms until all are there, each pass awaiting the
+`assetsReady` there is then, so a route that builds its stage after it loads works; a file scene
+fails at once on what is missing. Past the timeout kit exits with 1 and names what was missing.
+Without width and height from film.json or `--param`, the page loads at 1920x1080, the film
+takes the size of the stage's box, the view takes that size, and the stage must keep it and lie
+inside the view (exit 2 otherwise). `render` measures the size and length in one tab first, so
+it checks them and opens at most a tab per frame; the other commands measure in their one tab.
+A URL has no film.json, so `FILM` holds the flags alone and the music comes from `--music` or
+`--param music.file=…`; its NAME is the words of the URL's path, such as `render-abc` for
+`/render/abc/`, with a hash of the query and the fragment when it has either
+(`render-abc-1f2e3d4c`), and the music and sfx.json are looked up from the current directory.
 
 **`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--jobs N] [--scale S] [--param K=V]
-[--no-captions] [--music F | --no-music]`**, where FILM is the film's directory (with
-`scene.html`) or a scene's HTML file, renders the film with its soundtrack:
+[--seek EXPR] [--stage CSS] [--duration EXPR] [--no-captions] [--music F | --no-music]`**
+renders the film with its soundtrack:
 
 ```
 $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
 /tmp/kit/film/mac-demo.mp4 1920x1080 1.2 MB
 ```
 
-- for each frame `i` of `round(duration × fps)` it calls `renderFrame(i / fps)`, waits for the
-  images still loading and takes a JPEG q95 screenshot of `#stage`;
+- for each frame `i` of `round(duration × fps)` it runs `--seek` with `t = i / fps`, waits for
+  the images still loading and takes a JPEG q95 screenshot of the stage;
 - the frames go through a pipe to `ffmpeg -f image2pipe -c:v mjpeg -i -` and libx264 with
   `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -fps_mode cfr -movflags +faststart`;
   `scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709`
@@ -1109,16 +1137,20 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   keeps no state rendered byte-identical. The page errors of all tabs are printed once each;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
   directory, or `DIR-STEM` when FILM is an HTML file other than `scene.html`, STEM being its
-  name without `.html`, so the scenes of one directory get files of their own; `--out` must end
+  name without `.html`, so the scenes of one directory get files of their own, or a URL's path
+  words; `--out` must end
   in `.mp4`, and the path is printed absolute. Every 300 frames kit prints the progress to stderr;
-- missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
+- missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a stage
   whose box is not the film's width and height, exit with 2. The page's errors are printed as
   warnings after the file.
 
 **`kit film stills FILM --at T1,T2… | --every S [--sheet] [--out DIR]`** takes the same scene
 flags and saves PNG frames, `still-T.png` with T to two decimals, in `film/NAME/` of kit's
 output directory or in `--out DIR`, NAME as for `render`; the paths are printed absolute.
-`--every S` takes a frame every S seconds from 0 to the end.
+`--every S` takes a frame every S seconds from 0 to the end, the end `--duration` reads from
+the page when it is given. For folio's dev route:
+`kit film stills http://localhost:3100/render/ID/ --seek 'window.__octavoRender.seek(t * 1000)'
+--stage '[data-scene-stage]' --duration 'window.__octavoRender.duration / 1000' --at 0,1 --sheet`.
 `--sheet` also lays them out on `sheet.png`, each under its time, through `kit img sheet`'s
 code, scaled to at most 480 pixels wide. A call takes 200 stills at most, and two times that
 give the same file name, such as 0.501 and 0.504, or 0 and -0, exit with 2. Stills do not
@@ -1360,7 +1392,8 @@ Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stay
 is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
 `kit test` recorded (see `kit test`).
 
-**`kit pr open --body-file F [--base main] [--title T] [--checks]`** opens the current branch's PR:
+**`kit pr open --body-file F [--base main] [--title T] [--checks] [--template]`** opens the
+current branch's PR:
 
 - fetches the base and takes the title from the subject of the branch's first commit after
   `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
@@ -1368,12 +1401,39 @@ is no CI, so the evidence of checks goes into the PR body: `--checks` builds it 
 - pushes the branch with `git push -u origin BRANCH`;
 - looks through every page of open PRs for one from this repository with the same head and
   base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
+- with `--template`, fills Gitea's PR template with the body file (below), and without it warns
+  when a template exists and the file has none of its `##` headings (Checks counts as shared
+  with `--checks`);
 - with `--checks`, puts into the body a `## Checks` section for the local HEAD (below);
 - prints the number, what it did, the URL and the local head SHA:
 
 ```
 #12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
 ```
+
+`--template` reads the template at `origin/BASE`, the first file present in Gitea's order:
+`PULL_REQUEST_TEMPLATE` and then `pull_request_template`, each with `.md`, `.yaml` and `.yml`, at
+the root, then in `.gitea/`, then in `.github/` (Gitea itself takes them from the default
+branch). A directory or submodule at one of those paths does not count. No template exits 2,
+and so does one kit cannot fill: a `.yaml` or `.yml` form or a symlink. Without `--template` the
+lookup is only advice: kit skips a form or a symlink silently, a git error reading the template
+prints a warning, and the PR goes ahead either way. kit leaves out a YAML front matter as Gitea
+does: from a first line of three or more `-`s after spaces only to the next such line. Gitea
+strips it only when the lines between parse as the template's YAML mapping; kit has no YAML
+parser and strips it only when each of those lines is blank, a `#` comment, a top-level `key:`
+or `key: value` (the key of letters, digits, `_` and `-`) or indented with a space, and at least
+one is a `key:` line. A top-level `- ` line, as in a checklist, keeps the text. The template and
+the file are cut into sections at the `#` and `##`
+headings outside code fences and HTML comments, as the Checks section is (below). Each `##`
+section of the template becomes the file's first section
+of the same title in any case, heading included, and the file's text before its first heading,
+when not blank, takes the place of the template's. The file's other sections follow at the end,
+after a blank line. Each template section the file lacks stays as it is, with
+`kit: warning: no "## X" section in F: the template's stays`, except Checks with `--checks`,
+which fills it next. Text from the file loses its trailing blank lines and takes the line ending
+of the heading it replaces, or else of the template's last line; the template's other bytes stay.
+`kit pr update N --body-file F --template` does the same with the template at the PR's base,
+or the one `--base` names.
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed or failed on the head SHA in a run with a clean tree, its
@@ -1383,8 +1443,9 @@ it last had there (`skipped`, `interrupted`, or `not run`, also when no run list
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
 machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
-Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence,
-is replaced up to the next `#` heading of level 1 or 2; a heading underlined with `=` or `-`
+Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence
+and an HTML comment (from a line that starts with `<!--` to the first `-->`), is replaced up to
+the next `#` heading of level 1 or 2 outside them; a heading underlined with `=` or `-`
 does not end it. The rest of the body stays byte for byte. kit takes as the Checks heading
 `##`, a space or tab, then `Checks` in any case, with closing `#`s or not (`## checks`,
 `##  Checks ##`). Without one the section goes at the end, after a blank line. The section and
@@ -1402,8 +1463,8 @@ line.
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks |
---from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
+**`kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B |
+--checks | --from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
 overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
 exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
 `--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
