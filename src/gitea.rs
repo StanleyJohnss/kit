@@ -226,6 +226,7 @@ fn said(stderr: &str) -> String {
 /// A comment on an issue or a pull request: Gitea keeps both under `issues/N/comments`.
 #[derive(Deserialize, Serialize)]
 pub struct Comment {
+    id: u64,
     html_url: String,
     #[serde(default)]
     body: String,
@@ -260,6 +261,33 @@ pub fn comment(repo: &Repo, number: u64, text: &str) -> Result<Done> {
     let comment = repo.send("POST", &comments_path(number), &json!({ "body": text }))?;
     let url = comment["html_url"].as_str().context("reading the new comment")?;
     Ok(Done { number, action: "commented", url: url.to_owned(), detail: None })
+}
+
+/// Adds a comment to `number`, or with `edit` replaces the text of that comment, which must be
+/// on `number`.
+pub fn comment_or_edit(repo: &Repo, number: u64, edit: Option<u64>, text: &str) -> Result<Done> {
+    let Some(id) = edit else { return comment(repo, number, text) };
+    let endpoint = format!("repos/{{owner}}/{{repo}}/issues/comments/{id}");
+    let comment = repo.get(&endpoint)?;
+    if commented_on(&comment) != Some(number) {
+        return Err(usage(format!(
+            "comment {id} is not on #{number}: {}",
+            comment["html_url"].as_str().unwrap_or("Gitea gave no URL")
+        )));
+    }
+    let comment = repo.send("PATCH", &endpoint, &json!({ "body": text }))?;
+    let url = comment["html_url"].as_str().context("reading the edited comment")?;
+    Ok(Done { number, action: "edited", url: url.to_owned(), detail: None })
+}
+
+/// The issue or pull request a comment is on: Gitea fills `issue_url` for an issue and
+/// `pull_request_url` for a pull request, each ending in the number.
+fn commented_on(comment: &Value) -> Option<u64> {
+    ["issue_url", "pull_request_url"]
+        .iter()
+        .filter_map(|key| comment[key].as_str())
+        .find(|url| !url.is_empty())
+        .and_then(|url| url.rsplit('/').next()?.parse().ok())
 }
 
 /// What a write did: one line, or one object with `--json`.

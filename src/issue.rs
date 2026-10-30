@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::gitea::{
-    Done, Repo, User, comment, comments, git, minute, print_comments, read_text, replace_once,
+    Done, Repo, User, comment, comment_or_edit, comments, git, minute, print_comments, read_text,
+    replace_once,
 };
 use crate::output::{print_json, usage};
 use crate::slot;
@@ -26,6 +27,9 @@ pub enum Command {
         /// Only issues with this label.
         #[arg(long, value_name = "NAME")]
         label: Option<String>,
+        /// Only issues whose title, body or comments contain this text.
+        #[arg(long, value_name = "TEXT")]
+        query: Option<String>,
     },
     /// Print an issue's state, title, URL and body, and with --comments its comments.
     Show {
@@ -33,11 +37,14 @@ pub enum Command {
         #[arg(long)]
         comments: bool,
     },
-    /// Add a comment with this file's text.
+    /// Add a comment with this file's text, or with --edit replace a comment's text.
     Comment {
         number: u64,
-        #[arg(long, value_name = "FILE")]
-        file: PathBuf,
+        #[arg(long, value_name = "FILE", alias = "file")]
+        body_file: PathBuf,
+        /// The comment to edit: the number after #issuecomment- in its URL.
+        #[arg(long, value_name = "ID")]
+        edit: Option<u64>,
     },
     /// Change one place in the body, guarded by the content_version kit reads first.
     Edit(EditArgs),
@@ -45,7 +52,7 @@ pub enum Command {
     Close {
         number: u64,
         /// Comment with this file's text before closing.
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", alias = "body-file")]
         comment: Option<PathBuf>,
     },
     /// Open an issue.
@@ -162,13 +169,15 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         _ => Repo::find(ctx)?,
     };
     match command {
-        Command::Ls { state, label } => list(ctx, &repo, state, label.as_deref()),
+        Command::Ls { state, label, query } => {
+            list(ctx, &repo, state, label.as_deref(), query.as_deref())
+        }
         Command::File(args) => file(ctx, &repo, args),
         Command::Show { number, comments } => show(ctx, &repo, number, comments),
-        Command::Comment { number, file } => {
-            let text = read_text(&file)?;
+        Command::Comment { number, body_file, edit } => {
+            let text = read_text(&body_file)?;
             read(&repo, number)?;
-            comment(&repo, number, &text)?.print(ctx.json)
+            comment_or_edit(&repo, number, edit, &text)?.print(ctx.json)
         }
         Command::Edit(args) => edit(ctx, &repo, args),
         Command::Close { number, comment: file } => {
@@ -223,7 +232,13 @@ fn done(issue: &Issue, action: &'static str, detail: Option<String>) -> Done {
     Done { number: issue.number, action, url: issue.html_url.clone(), detail }
 }
 
-fn list(ctx: &Ctx, repo: &Repo, state: State, label: Option<&str>) -> Result<()> {
+fn list(
+    ctx: &Ctx,
+    repo: &Repo,
+    state: State,
+    label: Option<&str>,
+    query: Option<&str>,
+) -> Result<()> {
     let mut endpoint =
         format!("repos/{{owner}}/{{repo}}/issues?state={}&type=issues", state.query());
     if let Some(name) = label {
@@ -233,6 +248,9 @@ fn list(ctx: &Ctx, repo: &Repo, state: State, label: Option<&str>) -> Result<()>
         };
         endpoint
             .push_str(&format!("&labels={}", utf8_percent_encode(&label.name, NON_ALPHANUMERIC)));
+    }
+    if let Some(text) = query {
+        endpoint.push_str(&format!("&q={}", utf8_percent_encode(text, NON_ALPHANUMERIC)));
     }
     let mut issues: Vec<Listed> = repo.pages(&endpoint)?;
     issues.retain(|issue| issue.pull_request.is_none());
