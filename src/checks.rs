@@ -102,9 +102,14 @@ impl Write for Fnv {
 
 /// The repository's record file, keyed by the git directory its worktrees share.
 fn store(root: &Path) -> Result<PathBuf> {
+    Ok(state_dir()?.join("test").join(format!("runs-{}.jsonl", repository_hash(root)?)))
+}
+
+/// The hash of the git directory that the worktrees of `root`'s repository share.
+pub fn repository_hash(root: &Path) -> Result<String> {
     let common = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     let common = fs::canonicalize(&common).unwrap_or_else(|_| common.into());
-    Ok(state_dir()?.join("test").join(format!("runs-{}.jsonl", root_hash(&common))))
+    Ok(root_hash(&common))
 }
 
 /// How large the record grows before `append` drops its older half.
