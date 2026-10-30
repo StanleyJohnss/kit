@@ -298,9 +298,11 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
 const SUDO: &str = "sudo -n -- ";
 
 /// Whether `sudo -n` exited `code` because it needs a password, with `last` its output's last
-/// line. sudo's message is matched in English only.
+/// line: sudo's `a password is required` or sudo-rs's `interactive authentication is required`,
+/// matched in English only.
 fn sudo_refused(code: i32, last: Option<&str>) -> bool {
-    code == 1 && last.is_some_and(|line| line.trim_end() == "sudo: a password is required")
+    let refusals = ["sudo: a password is required", "sudo: interactive authentication is required"];
+    code == 1 && last.is_some_and(|line| refusals.contains(&line.trim_end()))
 }
 
 fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
