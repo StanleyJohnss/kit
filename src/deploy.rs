@@ -847,12 +847,12 @@ fn transaction(
     let mut unwritten = None;
     // `after` runs on the host under `timeout`, or with no bound where the host lacks it.
     let ready_by = later(timeout + AFTER_GRACE + CALL);
-    let ready = |run: &Run| run.ended() || run.value("ready").is_some();
+    let ready = |run: &Run| run.done().is_some() || run.value("ready").is_some();
     let polled = remote.poll(id, &mut run, ready_by, 1, &ready, &show);
     // The host waits for the verdict from `ready`, which came no later than kit saw it.
     let ready_seen = Instant::now();
     let verdict = match polled {
-        Polled::Reached if run.ended() => None,
+        Polled::Reached if run.done().is_some() => None,
         Polled::Reached => Some(match &target.health {
             None => "ok",
             Some((url, check)) => match remote.health(check, timeout) {
@@ -910,11 +910,14 @@ fn transaction(
             }
         }
     }
-    if !run.ended() && !remote.hurried() {
+    // A run that looks gone may only have stalled, so kit asks until the last line or the
+    // deadline.
+    if run.done().is_none() && !remote.hurried() {
         // The host may wait for a verdict that never came, then run `after` again.
         let wait = timeout + remote.margin;
         let done_by = later(wait + timeout + AFTER_GRACE + CALL);
-        let polled = remote.poll(id, &mut run, done_by, 2, &Run::ended, &show);
+        let done = |run: &Run| run.done().is_some();
+        let polled = remote.poll(id, &mut run, done_by, 2, &done, &show);
         if let Polled::TimedOut(Some(error)) = polled {
             outcome.fail(format!("asking the host failed: {error}"));
         }
@@ -922,7 +925,7 @@ fn transaction(
     if run.ended() {
         remote.keep_output(id);
     }
-    settle(remote, &run, reason, written, timeout, outcome);
+    settle(remote, id, &run, reason, written, timeout, outcome);
     // ssh may have dropped after the host took the verdict: its state says.
     if let Some((word, error)) = unwritten
         && run.value("verdict") != Some(word)
@@ -934,6 +937,7 @@ fn transaction(
 /// Fills in `outcome` from the transaction's state: its last line is the truth kit reports.
 fn settle(
     remote: &Remote,
+    id: &str,
     run: &Run,
     reason: Option<String>,
     written: Option<&str>,
@@ -967,7 +971,10 @@ fn settle(
                  then kit deploy unlock"
             )
         } else {
-            format!("{left}; kit stopped waiting: see kit deploy list")
+            format!(
+                "{left}; kit stopped waiting: see kit deploy list, and its output in {}",
+                remote.output(id)
+            )
         });
         return;
     };
@@ -1087,16 +1094,31 @@ impl Remote<'_> {
         kill_at: u32,
         bound: Option<Duration>,
     ) -> Result<(Option<i32>, u64, String)> {
+        self.exchange(action, args, input, None, kill_at, bound)
+    }
+
+    /// `call`, with the stdout going to `output` when given, as it is, rather than returned.
+    fn exchange(
+        &self,
+        action: &str,
+        args: &[&str],
+        input: Option<ChildStdout>,
+        output: Option<File>,
+        kill_at: u32,
+        bound: Option<Duration>,
+    ) -> Result<(Option<i32>, u64, String)> {
         let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
-        let mut child = self.spawn(action, args, stdin, Stdio::piped())?;
+        let stdout = output.map_or(Stdio::piped(), Stdio::from);
+        let mut child = self.spawn(action, args, stdin, stdout)?;
         let writer = input.zip(child.stdin.take()).map(|(mut input, mut stdin)| {
             thread::spawn(move || io::copy(&mut input, &mut stdin).unwrap_or(0))
         });
-        let mut stdout = child.stdout.take().context("ssh without stdout")?;
-        let reader = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stdout.read_to_end(&mut bytes);
-            bytes
+        let reader = child.stdout.take().map(|mut stdout| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = stdout.read_to_end(&mut bytes);
+                bytes
+            })
         });
         let code = match self.finish(&mut child, kill_at, bound.map(later))? {
             Waited::Exited(status) => status.code(),
@@ -1104,7 +1126,7 @@ impl Remote<'_> {
             Waited::Interrupted(_) | Waited::TimedOut => return Ok((None, 0, String::new())),
         };
         let bytes = writer.map_or(0, |writer| writer.join().unwrap_or(0));
-        let stdout = reader.join().unwrap_or_default();
+        let stdout = reader.map_or(Vec::new(), |reader| reader.join().unwrap_or_default());
         Ok((code, bytes, String::from_utf8_lossy(&stdout).into_owned()))
     }
 
@@ -1253,7 +1275,9 @@ impl Remote<'_> {
             Ok(_) => Started::Yes,
             Err(asking) => Started::Unknown(format!(
                 "{error:#}; kit cannot tell whether the switch to {release} started ({asking:#}): \
-                 see kit deploy list, then kit deploy unlock, which refuses while the switch runs"
+                 see kit deploy list, then kit deploy unlock, which refuses while the switch \
+                 runs, and its output, if it started, in {}",
+                self.output(id)
             )),
         }
     }
@@ -1315,9 +1339,14 @@ impl Remote<'_> {
                 run.lines = lines;
             }
             // `run none`: the state is gone, which only another run removes. `run unknown`: it
-            // has no heartbeat, which only a removal takes once the transaction started.
+            // has no heartbeat, which only a removal takes once the transaction started. Each
+            // answer replaces the last: a stale heartbeat may come from a host that stalled, as
+            // when it was suspended, and beats again. `run none` comes at once, so kit waits.
             let ended = ["run gone", "run none", "run unknown"];
-            run.gone |= stdout.lines().any(|line| ended.contains(&line));
+            run.gone = stdout.lines().any(|line| ended.contains(&line));
+            if run.gone {
+                self.pause(kill_at);
+            }
         }
     }
 
@@ -1325,29 +1354,31 @@ impl Remote<'_> {
     /// when that fails, says where the output stays.
     fn keep_output(&self, id: &str) {
         let Some(log) = self.log else { return };
-        let fetched = if self.hurried() {
-            Err(anyhow!("not fetched after a second signal"))
-        } else {
-            append(log).map_err(anyhow::Error::from).and_then(|(file, _)| {
-                let mut ssh = self.spawn("output", &[id], Stdio::null(), Stdio::from(file))?;
-                match self.finish(&mut ssh, 2, Some(later(CALL)))? {
-                    Waited::Exited(status) if status.success() => Ok(()),
-                    Waited::Exited(status) => match status.code() {
-                        Some(code) => bail!("output exited with {code}"),
-                        None => bail!("output ended by a signal"),
-                    },
-                    Waited::Interrupted(signal) => bail!("interrupted by {signal}"),
-                    Waited::TimedOut => bail!("output took over {}s", CALL.as_secs()),
-                }
-            })
-        };
-        if let Err(error) = fetched {
-            let (host, base) = (&self.target.host, &self.target.base);
-            self.warn(&format!(
-                "the switch's output stays in {host}:{base}/runs/{id}.out until the next deploy: \
-                 {error:#}"
-            ));
+        let path = self.output(id);
+        if self.hurried() {
+            self.warn(&format!("after a second signal the switch's output stays in {path}"));
+            return;
         }
+        let called = append(log)
+            .map_err(anyhow::Error::from)
+            .and_then(|(file, _)| self.exchange("output", &[id], None, Some(file), 2, Some(CALL)));
+        let checked = match called {
+            // The host's answer for a missing file.
+            Ok((Some(3), ..)) => {
+                self.warn(&format!("the switch's output is gone: a later run removed {path}"));
+                return;
+            }
+            Ok((code, ..)) => self.check("output", code),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = checked {
+            self.warn(&format!("the switch's output stays in {path}: {error:#}"));
+        }
+    }
+
+    /// Where the transaction `id` keeps its output on the host, until a later run removes it.
+    fn output(&self, id: &str) -> String {
+        format!("{}:{}/runs/{id}.out", self.target.host, self.target.base)
     }
 
     /// Writes kit's verdict on the transaction `id`: `ok` or `abort`.

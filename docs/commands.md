@@ -2186,16 +2186,20 @@ removed old release 20261027T110312Z-0c9a7e1
    those of one that still runs. Its heartbeat, `runs/ID.beat`, holds the host's time: it is
    written before the switch, and the call that starts the transaction returns only once it is
    there, then a loop beside the transaction rewrites it every 2 seconds until the transaction
-   ends. A transaction runs while its state has no final line and its heartbeat is less than
-   10 seconds old; one whose heartbeat went stale without the final line ended without a
-   result, killed or with the host rebooted. The transaction holds the lock until it ends:
-   while it runs, a deploy or rollback stops with the heartbeat's path and `deploy unlock`
-   refuses. A state without a heartbeat, which a start call stopped before the first beat
-   leaves, stops neither. The heartbeat follows the wall clock, so a clock that jumps can
-   mislead it: one set forward 10 seconds or more makes a running transaction look ended until
-   its next beat, and one set back makes an ended one look running for as long as it went
-   back; remove `runs/ID.beat` by hand once no switch runs, then run `deploy unlock`. The
-   transaction:
+   ends; when the first beat cannot be written, the start fails and leaves no state. A
+   transaction runs while its state has no final line and its heartbeat is less than 30
+   seconds old; one whose heartbeat went stale without the final line ended without a result,
+   killed or with the host rebooted. The transaction holds the lock until it ends: while it
+   runs, a deploy or rollback stops with the heartbeat's path and `deploy unlock` refuses. A
+   state without a heartbeat, which a start call stopped before the first beat leaves, stops
+   neither. A host that stalls for 30 seconds or more, suspended or starved under load, makes
+   a transaction that goes on afterwards look ended meanwhile: a deploy's lock error and
+   `deploy unlock` then treat it as ended, so an unlock removes its lock, but kit, which
+   follows it, waits for its final line until its own deadline. The heartbeat follows the wall
+   clock, so a clock that jumps misleads it too: one set forward 30 seconds or more makes a
+   running transaction look ended until its next beat, and one set back makes an ended one
+   look running for as long as it went back; remove `runs/ID.beat` by hand once no switch
+   runs, then run `deploy unlock`. The transaction:
    - makes `current.next`, a relative link to the release, and renames it over `current`
      (`mv -Tf`, `mv -hf` on macOS): a reader sees the old release or the new one. A `current`
      that is a directory rather than a link stops it, and the release is removed, so a
@@ -2228,12 +2232,17 @@ removed old release 20261027T110312Z-0c9a7e1
      nothing to go back to: the release stays live. An `abort` written before the switch
      leaves `current` alone and removes the release;
    - in every case lets the lock go and writes the final line, `done`, with the outcome and the
-     release live at the end.
+     release live at the end. A lock that is no longer this deploy's, another deploy's after
+     someone ran `deploy unlock`, stays, and kit says so without naming `deploy unlock`.
 5. kit follows the state with short calls, each waiting on the host up to 10 seconds for a new
    line, and prints the switch, quoting the last line the host recorded for a failed `after`.
-   Once the transaction has ended, kit appends `runs/ID.out` to its log byte for byte, with one
-   call; when that call fails, kit warns that the output stays in `runs/ID.out` on the host
-   until the next deploy, on stderr and in the log. Once the host is
+   A stale heartbeat does not end the following: kit asks until the final line or its
+   deadline, writes its verdict when the host gets ready, and reports a transaction that ended
+   without a result only when its heartbeat is still stale at the end. Once the transaction has
+   ended, kit appends `runs/ID.out` to its log byte for byte, with one call; when that call
+   fails, kit warns that the output stays in `runs/ID.out` on the host until the next deploy,
+   on stderr and in the log, and when kit stops following without it, its message names that
+   file. Once the host is
    ready, the health URL must answer with a 2xx status, asked every 200 ms through the proxy
    until `--timeout`, as `kit wait` does; kit then writes `ok`, or `abort` when the check
    failed, and `ok` without a `health` URL; a write that fails is tried again every second
@@ -2284,8 +2293,8 @@ call that starts the transaction fails, ssh dropping among the causes, kit asks 
 state whether it started, and takes it as not started only when the host has no state for
 it; when it cannot tell, a state without a heartbeat among the causes, kit says so, leaves the
 release and names `deploy list` and `deploy unlock`. When the transaction's heartbeat goes
-stale without its final line, killed or with the host rebooted, kit says so within about 10
-seconds and names `deploy list` and `deploy unlock`. `rollback` without RELEASE picks the
+stale without its final line, killed or with the host rebooted, kit says so once its wait for
+the final line runs out, and names `deploy list` and `deploy unlock`. `rollback` without RELEASE picks the
 release that was live before the live one was deployed, or, when that one is gone, the newest
 release older than the live one. It runs the same transaction with that release: a failed
 `after` or health check, or a signal, switches back to the release that was live and keeps the

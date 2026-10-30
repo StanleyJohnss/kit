@@ -390,9 +390,9 @@ status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after 
         echo "run none"
         exit 0
     fi
+    # Also while the beat is stale: a host that stalled may go on, and kit keeps asking.
     end=$(($(date +%s) + $2))
-    while now=$(date +%s) && [ "$now" -lt "$end" ] && [ "$(lines "$state")" -le "$3" ] &&
-        beating "$1" "$now"; do
+    while [ "$(date +%s)" -lt "$end" ] && [ "$(lines "$state")" -le "$3" ]; do
         sleep 0.2 2>/dev/null || sleep 1
     done
     # Asked before the state is read, so a transaction that ended has written all of it.
@@ -411,7 +411,8 @@ status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after 
         echo "run unknown"
     fi
     ;;
-output) # ID: the transaction's output.
+output) # ID: the transaction's output; exits 3 when it is gone, which a later run removes.
+    if [ ! -f "$runs/$1.out" ]; then exit 3; fi
     cat -- "$runs/$1.out"
     ;;
 verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
