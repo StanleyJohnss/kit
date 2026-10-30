@@ -2272,6 +2272,60 @@ The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
 rules of its own, in a separate box PR.
 
+## kit init — a new project
+
+**`kit init NAME [--dir DIR] [--public]`** starts a project: the folder `~/dev/NAME` (or DIR),
+a git repository on `main`, a first commit, a Gitea repository of the selfhost login's user as
+its origin, and NAME's line in `~/.local/share/claude-launchers/projects`. NAME is up to 100
+ASCII letters, digits, `-`, `_` and `.`, starts with a letter, digit or `_`, and does not end
+with `.git`, `.wiki`, `.rss` or `.atom`. The repository is private unless `--public`.
+
+kit checks everything that can refuse before it writes anything; each refusal exits 2:
+
+- a bad NAME;
+- DIR is a file, or lies inside another git repository (DIR itself or its nearest existing
+  parent is checked with `git rev-parse --show-toplevel`);
+- DIR is a repository whose HEAD is not `main`;
+- Gitea already has OWNER/NAME with commits that local `main` lacks (the head of its default
+  branch is not an ancestor of `main`): clone it instead;
+- DIR's origin is neither the repository's `ssh_url` nor its `clone_url`, or DIR has an origin
+  and Gitea has no OWNER/NAME.
+
+Without tea kit exits 3; a tea without the selfhost login fails with what tea said. The owner
+is the login of `GET user`.
+
+Then come the steps, one line each, `created`, `added` or `exists` for what was already there,
+so a rerun finishes a run that stopped halfway and a folder with files and no origin gets the
+rest:
+
+```
+created /home/me/dev/folio
+created git repository, branch main
+created AGENTS.md
+created CLAUDE.md
+created kit.toml
+created .gitignore
+committed 92e3e4a44f4915ddd26e097987c94d684794d998
+created owner/folio http://gitea.example.com:3030/owner/folio
+added origin ssh://git@gitea.example.com:2222/owner/folio.git
+pushed main 92e3e4a44f4915ddd26e097987c94d684794d998
+added folio to /home/me/.local/share/claude-launchers/projects
+```
+
+- The folder and `git init -b main`, unless DIR is a repository already.
+- AGENTS.md (`# NAME`, that Codex and Claude Code read it, a pointer to `kit`), CLAUDE.md
+  (`@AGENTS.md`), kit.toml (a header comment only) and .gitignore (`.claude/` and `runtime/`).
+  A file that exists is never overwritten; an existing .gitignore only gets the two lines it
+  lacks, with or without their slashes, appended (`added .gitignore: runtime/`).
+- A commit `Start NAME: AGENTS.md, CLAUDE.md, .gitignore, kit.toml` of those four files, the
+  ones kit wrote now and the ones still untracked, when they hold staged changes. Other staged
+  files stay out of it.
+- `POST user/repos` unless Gitea has OWNER/NAME; origin set to its `ssh_url` unless DIR has
+  one; `git push -u origin main`.
+- NAME appended to the launchers' list unless a line holds it.
+
+`--json` prints the steps as an array of `{action, what}` at the end.
+
 ## kit dev, kit wait — local runs
 
 **`kit dev start [NAME]`** starts the project's dev server on a free port, waits until it

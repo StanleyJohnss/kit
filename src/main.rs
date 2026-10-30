@@ -9,6 +9,7 @@ mod film;
 mod gallery;
 mod gitea;
 mod img;
+mod init;
 mod issue;
 mod listen;
 mod markdown;
@@ -96,6 +97,9 @@ enum Command {
     /// merged.
     #[command(subcommand)]
     Task(task::Command),
+    /// Start a project: a folder in ~/dev, a Gitea repository as its origin, a first commit and
+    /// its line in the launchers' list.
+    Init(init::Args),
     /// Run a script on a host over ssh, read a journal, container log, file, directory or the
     /// disks there, or copy files to it.
     #[command(subcommand)]
@@ -148,6 +152,7 @@ fn main() -> ExitCode {
         Command::Pr(command) => pr::run(&ctx, command),
         Command::Film(command) => film::run(&ctx, command),
         Command::Task(command) => task::run(&ctx, command),
+        Command::Init(args) => init::run(&ctx, args),
         Command::Ssh(command) => ssh::run(&ctx, command),
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
@@ -193,6 +198,7 @@ impl Ctx {
                 Command::Doctor | Command::Sessions(_) => {}
                 Command::Pr(_)
                 | Command::Issue(_)
+                | Command::Init(_)
                 | Command::Replace(_)
                 | Command::Img(_)
                 | Command::Gallery(_)

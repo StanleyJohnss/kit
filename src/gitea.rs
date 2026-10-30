@@ -48,7 +48,7 @@ impl Repo {
     }
 
     /// `slug` through tea run in `root`; exits 3 without tea.
-    fn new(slug: String, root: PathBuf) -> Result<Repo> {
+    pub(crate) fn new(slug: String, root: PathBuf) -> Result<Repo> {
         let tea = tools::on_path("tea").ok_or_else(|| {
             missing("tea is not on PATH: install it and set up the selfhost login (kit doctor)")
         })?;
@@ -57,6 +57,15 @@ impl Repo {
 
     pub fn get(&self, endpoint: &str) -> Result<Value> {
         self.call("GET", endpoint, None)
+    }
+
+    /// A GET that answers None where Gitea says 404.
+    pub fn lookup(&self, endpoint: &str) -> Result<Option<Value>> {
+        match self.get(endpoint) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.downcast_ref::<Status>().is_some_and(|s| s.code == 404) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn send(&self, method: &str, endpoint: &str, body: &Value) -> Result<Value> {
@@ -102,10 +111,11 @@ impl Repo {
         match status {
             Some((code, reason)) if code >= 400 => {
                 let value = value.unwrap_or_default();
-                match value["message"].as_str().filter(|message| !message.is_empty()) {
-                    Some(message) => bail!("{method} {endpoint}: {code} {reason}: {message}"),
-                    None => bail!("{method} {endpoint}: {code} {reason}"),
-                }
+                let text = match value["message"].as_str().filter(|message| !message.is_empty()) {
+                    Some(message) => format!("{method} {endpoint}: {code} {reason}: {message}"),
+                    None => format!("{method} {endpoint}: {code} {reason}"),
+                };
+                Err(Status { code, text }.into())
             }
             Some(_) if exit.success() => {
                 if let Some(error) = written {
@@ -185,17 +195,34 @@ struct Answer {
     written: Option<std::io::Error>,
 }
 
-/// The slug `--repo NAME` names: `OWNER/REPO`, or `REPO` under the owner of `origin`. Each part
-/// is ASCII letters, digits, `-`, `_` and `.`, and not dots alone: `..` would put a path
-/// segment into the endpoint.
+/// An HTTP error status Gitea answered with.
+#[derive(Debug)]
+pub struct Status {
+    pub code: u16,
+    text: String,
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Status {}
+
+/// Whether `part` may be an owner or a repository name: ASCII letters, digits, `-`, `_` and
+/// `.`, and not dots alone, since `..` would put a path segment into the endpoint.
+pub fn name_part(part: &str) -> bool {
+    part.chars().any(|c| c != '.')
+        && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The slug `--repo NAME` names: `OWNER/REPO`, or `REPO` under the owner of `origin`, each
+/// part passing `name_part`.
 fn slug(name: &str, origin: Option<&str>) -> Result<String> {
-    let part = |part: &str| {
-        part.chars().any(|c| c != '.')
-            && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
     match name.split_once('/') {
-        Some((owner, repo)) if part(owner) && part(repo) => Ok(name.to_owned()),
-        None if part(name) => {
+        Some((owner, repo)) if name_part(owner) && name_part(repo) => Ok(name.to_owned()),
+        None if name_part(name) => {
             let owner = origin.and_then(|slug| slug.split_once('/')).ok_or_else(|| {
                 usage(format!("--repo {name}: no origin to take the owner from; give OWNER/REPO"))
             })?;
