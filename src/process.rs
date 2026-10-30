@@ -367,27 +367,42 @@ pub enum End {
     Interrupted,
 }
 
-/// Waits for the group's leader, `child`, until `deadline` or a signal, then ends what is left
-/// of its process group: with SIGKILL after the leader exited, else as `stop_group` does, or
-/// with SIGKILL at once when `at_once`. Returns how the wait ended, the leader's status and the
-/// seconds until then.
+/// How `finish` ends a process group.
+pub enum Stop {
+    /// SIGKILL to the group at once on a timeout, a signal or an error. A leader that exits by
+    /// itself is only reaped: what it left in its group goes on, as the ProxyCommand that ssh's
+    /// ControlMaster still uses.
+    Kill,
+    /// After the leader exits, SIGKILL to what it left behind; on a timeout, a signal or an
+    /// error, `stop_group`.
+    Grace,
+}
+
+/// Waits for the group's leader, `child`, until `deadline` or a signal, then ends its process
+/// group as `stop` says. Returns how the wait ended, the leader's status and the seconds until
+/// then; when the wait failed, its error.
 pub fn finish(
     child: &mut Child,
     started: Instant,
     deadline: Instant,
-    at_once: bool,
+    stop: Stop,
 ) -> Result<(End, ExitStatus, f64)> {
     let pid = child.id() as libc::pid_t;
     let end = wait(pid, deadline);
     let seconds = started.elapsed().as_secs_f64();
-    let status = if at_once || matches!(end, Ok(End::Exited)) {
-        // Not reaped yet, the leader still names its group: end it with what is left in it.
-        signal_group(pid, libc::SIGKILL);
-        child.wait().with_context(|| format!("waiting for pid {pid}"))?
-    } else {
-        stop_group(child)?
+    let exited = matches!(end, Ok(End::Exited));
+    let status = match (stop, exited) {
+        (Stop::Grace, false) => stop_group(child),
+        (Stop::Kill, true) => child.wait().with_context(|| format!("waiting for pid {pid}")),
+        // Not reaped yet, the leader still names its group: end the group, what the leader
+        // left behind with it.
+        (Stop::Grace, true) | (Stop::Kill, false) => {
+            signal_group(pid, libc::SIGKILL);
+            child.wait().with_context(|| format!("waiting for pid {pid}"))
+        }
     };
-    Ok((end?, status, seconds))
+    let end = end?;
+    Ok((end, status?, seconds))
 }
 
 /// Ends the process group `child` leads: SIGTERM and 5 s for its cleanup, then SIGKILL to what

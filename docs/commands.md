@@ -2092,9 +2092,7 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
 ```
 
 - ssh runs in a process group of its own. After `--timeout` seconds, or on Ctrl-C, SIGTERM or
-  SIGHUP, kit kills the group at once with SIGKILL, ssh and a `ProxyCommand` it started
-  together. When ssh exits by itself, kit kills what is left of its group with SIGKILL too, so
-  a `ProxyCommand` does not outlive it. The
+  SIGHUP, kit kills the group with SIGKILL, ssh and a `ProxyCommand` it started together. The
   script on the host gets no signal (sshd sends SIGHUP only with a terminal): it goes on to its
   remaining lines and runs until it ends or writes to the closed connection, so check the host
   before running a `--write` script again. A timeout exits 1 with `ssh stopped after Ns`; a

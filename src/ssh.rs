@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::Ctx;
 use crate::capture::{interrupted, open_out, read_capped, signalled};
 use crate::output::{missing, print_json, size, usage};
-use crate::process::End;
+use crate::process::{End, Stop};
 use crate::project::{stamp, words};
 use crate::shell::quote;
 use crate::{process, tools};
@@ -374,10 +374,10 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let writer = thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
-    // finish kills ssh's whole group at once on a timeout or signal, kills what ssh left in it
-    // (a ProxyCommand) when ssh exits by itself, and does so before it reaps ssh, whose pid
-    // names the group until then.
-    let finished = process::finish(&mut child, start, deadline, true);
+    // On a timeout or signal finish kills ssh's whole group at once, a ProxyCommand with it,
+    // before it reaps ssh, whose pid names the group until then. An ssh that exits by itself
+    // leaves its group alone: a ControlMaster it started still uses the ProxyCommand.
+    let finished = process::finish(&mut child, start, deadline, Stop::Kill);
     // From here a signal stops kit at once, also while it reads a long log; one that came
     // before still counts, also when finish failed.
     drop(signals);
@@ -388,7 +388,9 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let (end, exit, seconds) = finished?;
     let status = match end {
         End::Exited => Some(exit),
-        End::TimedOut | End::Interrupted => None,
+        End::TimedOut => None,
+        // The signal check above has exited already.
+        End::Interrupted => interrupted(&path, process::interrupted()),
     };
     let _ = writer.join();
     let (lines, shown) = read_capped(&path, job.lines)?;
