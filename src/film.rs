@@ -219,7 +219,7 @@ struct Scene {
 const MEASURE_VIEW: (u32, u32) = (1920, 1080);
 
 /// A URL film's name: the words of its path, else of its host, and a hash of the query when it
-/// has one, so that `?id=1` and `?id=2` get files of their own.
+/// has one, and of the fragment, so that `?id=1` and `?id=2` get files of their own.
 fn url_name(url: &url::Url) -> String {
     let mut name = project::words(url.path());
     if name.is_empty() {
@@ -228,11 +228,14 @@ fn url_name(url: &url::Url) -> String {
     if name.is_empty() {
         name = "film".to_owned();
     }
-    match url.query() {
-        Some(query) if !query.is_empty() => {
-            format!("{name}-{:08x}", crate::dev::fnv1a(query.as_bytes()) as u32)
+    // A hash router keeps the route in the fragment: `#/render/a` and `#/render/b` differ.
+    let (query, fragment) = (url.query().unwrap_or(""), url.fragment().unwrap_or(""));
+    match (query, fragment) {
+        ("", "") => name,
+        _ => {
+            let hash = crate::dev::fnv1a(format!("{query}#{fragment}").as_bytes()) as u32;
+            format!("{name}-{hash:08x}")
         }
-        _ => name,
     }
 }
 
@@ -497,11 +500,18 @@ struct Visit<T> {
 /// kit's own, so it sees the page's globals alone, and kit's settings as one JSON object.
 const READY: &str = "async (duration, kit) => {
   const deadline = Date.now() + kit.ms;
-  const bounded = (promise, what) => Promise.race([promise, new Promise((_, fail) => setTimeout(
-    () => fail(new Error(`${what} did not settle in ${kit.ms / 1000} s`)),
-    Math.max(0, deadline - Date.now())))]);
-  await bounded(window.assetsReady, 'window.assetsReady');
+  const bounded = (promise, what) => {
+    let timer;
+    const late = new Promise((_, fail) => {
+      timer = setTimeout(() => fail(new Error(`${what} did not settle in ${kit.ms / 1000} s`)),
+        Math.max(0, deadline - Date.now()));
+    });
+    return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+  };
   for (;;) {
+    // A route may set assetsReady after it loads, or replace it: each one set is awaited.
+    const assets = window.assetsReady;
+    await bounded(assets, 'window.assetsReady');
     let missing = null, seconds = null;
     const stage = document.querySelector(kit.stage);
     const box = stage && stage.getBoundingClientRect();
@@ -512,6 +522,7 @@ const READY: &str = "async (duration, kit) => {
       try { seconds = await bounded(duration(), '--duration'); } catch (error) { missing = `--duration failed: ${error}`; }
       if (!missing && !(Number.isFinite(seconds) && seconds > 0)) missing = `--duration gave ${seconds}`;
     }
+    if (!missing && kit.poll && window.assetsReady !== assets) missing = 'window.assetsReady changed';
     if (!missing) {
       window.__kitReady = true;
       return [[box.x + scrollX, box.y + scrollY, box.width, box.height], seconds];
