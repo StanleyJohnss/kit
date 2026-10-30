@@ -1,10 +1,11 @@
 //! `kit issue`: list, show, comment on, edit, close, open and file Gitea issues.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ use crate::gitea::{
     Done, Repo, User, comment, comments, git, minute, print_comments, read_text, replace_once,
 };
 use crate::output::{print_json, usage};
+use crate::slot;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -93,6 +95,14 @@ pub struct FileArgs {
     /// Open the issue even when similar ones are open.
     #[arg(long)]
     new: bool,
+    /// Seconds to wait while another kit issue file for the same repository runs.
+    #[arg(
+        long,
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u64).range(1..),
+        conflicts_with = "to"
+    )]
+    timeout: u64,
 }
 
 #[derive(clap::Args)]
@@ -345,10 +355,6 @@ fn checkbox(line: &str) -> Option<usize> {
     (spaces > 0 && boxed && after).then(|| line.len() - rest.len())
 }
 
-/// The most title words kit searches for, longest first: one search each, since Gitea matches
-/// a query of several words only as a phrase.
-const SEARCH_WORDS: usize = 6;
-
 /// Words too common to tell two titles apart.
 const STOP_WORDS: &[&str] = &[
     "and", "are", "but", "can", "does", "doesn", "for", "from", "has", "have", "into", "its",
@@ -365,20 +371,38 @@ struct Candidate {
     /// The shared words over the words of the shorter title.
     #[serde(default)]
     overlap: f64,
+    #[serde(default, skip_serializing)]
+    pull_request: Option<Value>,
 }
 
 fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
-    if args.title.trim().is_empty() {
+    // One line with single spaces, for the issue, the search and the bold line of --to alike.
+    let title = args.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
         return Err(usage("--title is empty"));
     }
     let text = read_text(&args.body_file)?;
     let body = format!("{}\n\n---\n{}\n", text.trim_end(), footer(ctx));
     if let Some(number) = args.to {
         read(repo, number)?;
+        let body = format!("**{}**\n\n{body}", escape(&title));
         return comment(repo, number, &body)?.print(ctx.json);
     }
+    let _lock =
+        slot::issue_file(&repo.slug, Duration::from_secs(args.timeout)).map_err(|error| {
+            if error.is::<slot::Busy>() {
+                anyhow!(
+                    "another kit issue file for {} is still running after {}s; nothing was filed: \
+                 rerun the same command, not with --new",
+                    repo.slug,
+                    args.timeout
+                )
+            } else {
+                error
+            }
+        })?;
     if !args.new {
-        let similar = similar(repo, &args.title)?;
+        let similar = similar(repo, &title)?;
         if !similar.is_empty() {
             if ctx.json {
                 print_json(&similar)?;
@@ -395,7 +419,7 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
             );
         }
     }
-    let mut new = json!({ "title": args.title, "body": body });
+    let mut new = json!({ "title": title, "body": body });
     let mut warning = None;
     if let Some(name) = &args.label {
         match find_label(repo, name)? {
@@ -421,6 +445,18 @@ fn footer(ctx: &Ctx) -> String {
     }
 }
 
+/// `text` with Markdown's inline marks escaped, so a title shows as typed inside `**`.
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '|' | '&') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 /// The lowercase words of a title, without short and common ones.
 fn title_words(title: &str) -> BTreeSet<String> {
     title
@@ -430,26 +466,16 @@ fn title_words(title: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Open issues found by the title's words whose titles are similar, most similar first. Two
-/// titles are similar when they share at least half the words of the shorter one, and at least
-/// two words unless it has one.
+/// The open issues whose titles are similar, most similar first. Every open issue is listed:
+/// the listing reads the database, while a search would miss issues the indexer has not taken
+/// yet. Two titles are similar when they share at least half the words of the shorter one, and
+/// at least two words unless it has one.
 fn similar(repo: &Repo, title: &str) -> Result<Vec<Candidate>> {
     let words = title_words(title);
-    let mut longest: Vec<&String> = words.iter().collect();
-    longest.sort_by_key(|word| Reverse(word.chars().count()));
-    let mut found = BTreeMap::new();
-    for word in longest.into_iter().take(SEARCH_WORDS) {
-        let query = utf8_percent_encode(word, NON_ALPHANUMERIC);
-        let endpoint =
-            format!("repos/{{owner}}/{{repo}}/issues?state=open&type=issues&q={query}&limit=50");
-        let list: Vec<Candidate> =
-            serde_json::from_value(repo.get(&endpoint)?).context("reading the search results")?;
-        for issue in list {
-            found.entry(issue.number).or_insert(issue);
-        }
-    }
-    let mut similar: Vec<Candidate> = found
-        .into_values()
+    let open: Vec<Candidate> = repo.pages("repos/{owner}/{repo}/issues?state=open&type=issues")?;
+    let mut similar: Vec<Candidate> = open
+        .into_iter()
+        .filter(|issue| issue.pull_request.is_none())
         .filter_map(|mut issue| {
             let theirs = title_words(&issue.title);
             let shared = words.intersection(&theirs).count();

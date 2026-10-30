@@ -9,7 +9,7 @@ use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::str::Chars;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::SystemTime;
 
@@ -17,7 +17,7 @@ use anyhow::Result;
 use memchr::memmem::{self, Finder};
 use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::project::home;
@@ -128,12 +128,22 @@ fn walk(
     }
 }
 
+/// The project to read, and whether a line of it was read. The reader looks for one only
+/// until it is found, so the flag lives here rather than in `pick`.
+pub struct Only {
+    pub project: String,
+    pub found: AtomicBool,
+}
+
 /// Reads the sources on every core and returns what `pick` keeps of their items. With a
 /// needle, only the lines that hold its longest piece, as is or with `\uXXXX` escapes, are
-/// parsed. A file that cannot be read gets a warning on stderr.
+/// parsed. With `only`, a Codex file of another session project is left at its `session_meta`
+/// line, and `found` is set by the first line whose own working directory is the project's,
+/// whether or not it holds the needle. A file that cannot be read gets a warning on stderr.
 pub fn scan<'a, T: Send>(
     sources: &'a [Source],
     needle: Option<&str>,
+    only: Option<&Only>,
     pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
 ) -> Vec<T> {
     // A transcript stores `"`, `\` and control characters escaped, once or twice (Codex keeps
@@ -174,7 +184,7 @@ pub fn scan<'a, T: Send>(
                 let mut kept = Vec::new();
                 while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut keep = |item| kept.extend(pick(source, item));
-                    if let Err(error) = read(source, &finders, &home, &mut keep) {
+                    if let Err(error) = read(source, &finders, &home, only, &mut keep) {
                         eprintln!("kit: {}: {error}", source.path.display());
                     }
                 }
@@ -192,10 +202,17 @@ struct Meta {
     project: String,
 }
 
+/// A Claude line's top-level working directory, read without building the rest.
+#[derive(Deserialize)]
+struct Cwd {
+    cwd: Option<String>,
+}
+
 fn read(
     source: &Source,
     finders: &[Finder],
     home: &str,
+    only: Option<&Only>,
     emit: &mut impl FnMut(Item),
 ) -> io::Result<()> {
     let file = File::open(&source.path)?;
@@ -205,16 +222,26 @@ fn read(
     } else {
         Box::new(BufReader::with_capacity(1 << 20, file))
     };
+    let is_codex = source.kind == Kind::Codex;
+    // A Claude line of the project holds its name in its `cwd`; other lines are left unparsed.
+    let named = only.filter(|_| !is_codex).map(|only| Finder::new(only.project.as_bytes()));
     let mut meta = Meta::default();
     let mut line = Vec::new();
     while {
         line.clear();
         reader.read_until(b'\n', &mut line)? > 0
     } {
-        if skipped(&line) {
+        if skipped(&line) || named.as_ref().is_some_and(|name| name.find(&line).is_none()) {
             continue;
         }
-        let wanted = source.kind == Kind::Codex
+        // A Claude session moves between folders, so each line counts by its own one.
+        if let Some(only) = only.filter(|only| !is_codex && !only.found.load(Ordering::Relaxed)) {
+            let cwd = serde_json::from_slice::<Cwd>(&line).ok().and_then(|line| line.cwd);
+            if cwd.is_some_and(|cwd| !cwd.is_empty() && project(&cwd, home) == only.project) {
+                only.found.store(true, Ordering::Relaxed);
+            }
+        }
+        let wanted = is_codex
             && meta.session.is_empty()
             && memmem::find(&line, b"\"type\":\"session_meta\"").is_some();
         let found = finders.is_empty() || finders.iter().any(|finder| finder.find(&line).is_some());
@@ -222,9 +249,18 @@ fn read(
             continue;
         }
         let Ok(value) = serde_json::from_slice::<Value>(&line) else { continue };
-        match source.kind {
-            Kind::Claude => claude(&value, home, emit),
-            Kind::Codex => codex(&value, &mut meta, home, emit),
+        if !is_codex {
+            claude(&value, home, emit);
+            continue;
+        }
+        let first = meta.session.is_empty() && value["type"] == "session_meta";
+        codex(&value, &mut meta, home, emit);
+        // A Codex session keeps its working directory; one without is no project's.
+        if let Some(only) = only.filter(|_| first) {
+            if only.project != meta.project {
+                return Ok(());
+            }
+            only.found.store(true, Ordering::Relaxed);
         }
     }
     Ok(())
@@ -289,10 +325,15 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
     if line["isMeta"] == true || line["isCompactSummary"] == true {
         return;
     }
+    // A line with no working directory is no project's.
+    let cwd = text(&line["cwd"]);
+    if cwd.is_empty() {
+        return;
+    }
     let uuid = text(&line["uuid"]);
     let at = Line {
         time: text(&line["timestamp"]),
-        project: project(text(&line["cwd"]), home),
+        project: project(cwd, home),
         session: text(&line["sessionId"]),
     };
     let item =

@@ -348,7 +348,7 @@ pub fn signal_group(pgid: i32, signal: i32) {
     }
 }
 
-/// How long a group `stop_group` or `stop_orphans` ends gets between SIGTERM and SIGKILL.
+/// How long a group `stop_orphans` ends gets between SIGTERM and SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 
 /// Stops the groups that a run kit was killed in left behind without a chance to end them:
@@ -413,31 +413,44 @@ pub fn finish(
     Ok((end, status?, seconds))
 }
 
-/// Ends the process group `child` leads: SIGTERM and 5 s for its cleanup, then SIGKILL to what
-/// is left. Returns the leader's status.
+/// How long a group `stop_group` ends gets after SIGINT before SIGTERM.
+const INT_GRACE: Duration = Duration::from_secs(3);
+
+/// How long a group `stop_group` ends gets after SIGTERM before SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Ends the process group `child` leads: SIGINT, as a Ctrl-C would send, SIGTERM at 3 s and
+/// SIGKILL to what is left at 5 s. SIGTERM still follows because a non-interactive sh
+/// ignores SIGINT in its `&` jobs. Returns the leader's status.
 pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
     let pid = child.id() as libc::pid_t;
-    signal_group(pid, libc::SIGTERM);
-    let grace = Instant::now() + GRACE;
     let mut status = None;
-    while Instant::now() < grace {
-        // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
-        if status.is_none() {
-            match exited(pid) {
-                // Reaped, the leader leaves its group, and no new process takes the group's id
-                // while the group has members, so -pid still names only this group.
-                Ok(true) => match child.wait() {
-                    Ok(exit) => status = Some(exit),
-                    Err(_) => break,
-                },
-                Ok(false) => {}
-                Err(_) => break,
+    'stop: for (signal, grace) in [(libc::SIGINT, INT_GRACE), (libc::SIGTERM, TERM_GRACE)] {
+        signal_group(pid, signal);
+        let grace = Instant::now() + grace;
+        loop {
+            // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
+            if status.is_none() {
+                match exited(pid) {
+                    // Reaped, the leader leaves its group, and no new process takes the group's
+                    // id while the group has members, so -pid still names only this group.
+                    Ok(true) => match child.wait() {
+                        Ok(exit) => status = Some(exit),
+                        Err(_) => break 'stop,
+                    },
+                    Ok(false) => {}
+                    Err(_) => break 'stop,
+                }
             }
+            if status.is_some() && !group_signalled(pid) {
+                break 'stop;
+            }
+            // Checked last, so the next signal follows a check that the group is still there.
+            if Instant::now() >= grace {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
         }
-        if status.is_some() && !group_signalled(pid) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
     }
     // Unless it is reaped above, the leader still names its group.
     if status.is_none() || group_signalled(pid) {
