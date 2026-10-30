@@ -1318,6 +1318,8 @@ tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's option
 left out. `--title` and `--base` combine with each other and with either of the other two.
 `--checks` puts the `## Checks` section for the head Gitea reports into the body, the new one
 when `--body-file` or `--replace` gives it, and combines with every option but `--from-base`.
+`--json` prints the updated PR's fields as `kit pr show --json` does, line counts and `draft`
+included.
 
 `--from-base` merges the base into the PR's branch on the server, Gitea's
 `pulls/N/update?style=merge` (`POST pulls/N/update` ran 40 times on box), after the other
@@ -1351,14 +1353,36 @@ $ kit pr ls --state all
 #62 kit40-deploy-features -> main kit deploy: lock the host, build before the upload, share files between releases, stop after on the host  unknown 2026-10-29 19:52
 ```
 
-**`kit pr show [N] [--comments]`** prints one line: the state (`open mergeable`, `open not
-mergeable`, `merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the head branch
-and SHA, the base branch and SHA, the URL. With `--json` it prints those fields with Gitea's
-names. Without N it shows the PR of the current branch, found as `kit task land` finds it: the
-open PR from the branch in this repository, or else the most recently updated one in any
-state. A detached HEAD and a branch with no PR exit 2. `--comments` prints each comment under a
-line with its author, time and URL, as `kit issue show --comments` does; `--json` adds them as
-`comments`.
+**`kit pr show [N] [--body] [--comments]`** prints one line: the state (`open mergeable`,
+`open not mergeable`, `merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the
+head branch and SHA, the base branch and SHA, the line counts as `+A -D in N files` (`in 1
+file`), the URL.
+With `--json` it prints those fields with Gitea's names, and the title, `draft`, `additions`,
+`deletions` and `changed_files`. Without N it shows the PR of the current branch, found as
+`kit task land` finds it: the open PR from the branch in this repository, or else the most
+recently updated one in any state. A detached HEAD and a branch with no PR exit 2. About 1,100
+`GET pulls/N` calls ended in jq to read these fields or the body.
+
+An open PR that is not mergeable gets the reason after the state: `open not mergeable:
+conflicts in a.rs, b.rs`, or `open not mergeable: no conflict here, Gitea may still be
+checking` (Gitea reports not mergeable while it checks). A draft or WIP PR, which Gitea reports
+not mergeable either way, shows `open draft`, with `: conflicts in …` or `: no conflict here`.
+kit predicts the merge of the head and base SHAs Gitea reports with `git merge-tree`, as `kit
+task sync --check` does, which writes only objects; `--json` adds the files as `conflicts`.
+`pr show` fetches nothing: when either commit is not in the local repository it prints the
+plain state and, on stderr, ``kit: warning: run `git fetch origin` to see which files
+conflict``. When git cannot predict the merge (git older than 2.38) it prints a warning on
+stderr and the plain state.
+
+`--body` prints the PR's description under the line after a blank line, as `kit issue show`
+does, and `--json` adds it as `body`. `--comments` prints each comment under a line with its
+author, time and URL, after the body, as `kit issue show --comments` does; `--json` adds them
+as `comments`.
+
+```
+$ kit pr show 128
+#128 open not mergeable: conflicts in src/page/clock.rs, src/probe.rs  head scratch-task-gitea-06-conflict f165f8af89236c56ba662d84c30f3583e1a93621  base main 03da8e501a6543b1ba1a702edc94f919d4f79349  +2 -1 in 2 files  http://gitea.example.com:3030/owner/toolkit/pulls/128
+```
 
 **`kit pr comment N --file F`** adds a comment with the file's text and prints `#N commented
 URL`. Agents read and posted PR comments through `issues/N/comments` ~100 times on the Mac and
