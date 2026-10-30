@@ -2222,8 +2222,9 @@ removed old release 20261027T110312Z-0c9a7e1
      its service manager, such as `systemctl restart app`, rather than with `&` from `after`.
      The state records the exit code of `after` and the last line of its own output that is
      not blank, found in that output's last 4 KiB, so what a server an earlier `after` started
-     prints stays out of it; that output goes to `runs/ID.out` once `after` ends. A failed
-     switch records the last line of its error;
+     prints stays out of it. That output stays in `runs/ID.after` (`runs/ID.back-after` for
+     the release switched back to) until the next deploy, so what a process `after` started
+     prints later reaches kit's log too. A failed switch records the last line of its error;
    - once `after` passed, records `ready` and waits up to `--timeout` + 60 seconds for kit's
      verdict, the file `runs/ID.verdict`;
    - on `ok`, keeps the release and removes the releases older than the newest `keep`, never

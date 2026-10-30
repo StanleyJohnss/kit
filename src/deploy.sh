@@ -198,20 +198,19 @@ transact() {
     }
     # Runs `after` and records `$1 CODE LAST`: its exit code and the last line of its output,
     # read from the output's last 4 KiB at most, so a long output costs no more. The output
-    # goes to ID.$1 first, so what a server an earlier `after` started prints stays out of
-    # LAST, then into the transaction's output. Sets code.
+    # goes to ID.$1, which stays with the run's other files, so what a server an earlier
+    # `after` started prints stays out of LAST, and what one this `after` started prints later
+    # still reaches `output`. Sets code.
     step() {
         if [ -n "$command" ]; then say "== kit deploy after $(live)"; fi
         part=$runs/$id.$1
         after "$seconds" "$command" >"$part" 2>&1
         code=$?
-        cat -- "$part" 2>/dev/null
         # 0 when something removed it: an error in $((...)) would end the transaction.
         size=$(($(wc -c 2>/dev/null <"$part" || echo 0)))
         from=0
         if [ "$size" -gt 4096 ]; then from=$((size - 4096)); fi
         said=$(tail -c "+$((from + 1))" "$part" 2>/dev/null | lastline)
-        rm -f -- "$part"
         note "$1 $code${said:+ $said}"
     }
     discard() {
@@ -419,9 +418,20 @@ status) # ID SECONDS SEEN: the state once it has more than SEEN lines, or after 
         echo "run unknown"
     fi
     ;;
-output) # ID: the transaction's output; exits 3 when it is gone, which a later run removes.
+output) # ID: the transaction's output, then each `after`'s as it is now, which a process it
+    # started may still add to; exits 3 when it is gone, which a later run removes.
     if [ ! -f "$runs/$1.out" ]; then exit 3; fi
     cat -- "$runs/$1.out"
+    last=$runs/$1.out
+    for step in after back-after; do
+        part=$runs/$1.$step
+        if [ ! -f "$part" ]; then continue; fi
+        # A header on a line of its own, whatever the output before it ends with.
+        if [ -n "$(tail -c 1 "$last")" ]; then echo; fi
+        say "== kit deploy $step output"
+        cat -- "$part"
+        last=$part
+    done
     ;;
 verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     printf '%s\n' "$2" >"$runs/$1.verdict.next"

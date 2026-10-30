@@ -1371,18 +1371,19 @@ impl Remote<'_> {
         let called = append(log)
             .map_err(anyhow::Error::from)
             .and_then(|(file, _)| self.exchange("output", &[id], None, Some(file), 2, Some(CALL)));
-        let checked = match called {
+        // Not `check`, which would quote the transaction's own output, the call's last lines.
+        let error = match called {
+            Ok((Some(0), ..)) => return,
             // The host's answer for a missing file.
             Ok((Some(3), ..)) => {
                 self.warn(&format!("the switch's output is gone: a later run removed {path}"));
                 return;
             }
-            Ok((code, ..)) => self.check("output", code),
-            Err(error) => Err(error),
+            Ok((Some(code), ..)) => format!("output exited with {code}"),
+            Ok((None, ..)) => "output got no answer".to_owned(),
+            Err(error) => format!("{error:#}"),
         };
-        if let Err(error) = checked {
-            self.warn(&format!("the switch's output stays in {path}: {error:#}"));
-        }
+        self.warn(&format!("the switch's output stays in {path}: {error}"));
     }
 
     /// Where the transaction `id` keeps its output on the host, until a later run removes it.
