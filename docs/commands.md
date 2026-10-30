@@ -1545,11 +1545,14 @@ with a line break exit with 2, and so does a `--timeout` too large for the clock
 
 ## kit site check — site checks
 
-`kit site check [TARGET] [--live URL] [--width W,...] [--reduced-motion] [--timeout 30]` opens
-every page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
-`tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else
-1440, 390 and 360; a width outside 1 to 10000 and an empty `widths` exit 2. A phone-only site,
-such as box's Mini App, takes its own width:
+`kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--width W,...]
+[--reduced-motion] [--timeout 30]` opens every page of a site at each width and checks it the way
+`~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts` do. The widths are `--width`, else
+`widths` in `[site]` of `kit.toml`, else 1440, 390 and 360, each once in its first order; a
+width outside 1 to 10000 and an empty `widths` exit 2, and so does `--width` without TARGET or
+`--serve`. A width under 600 emulates a phone: isMobile and touch at device pixel ratio 2, so a
+page without a viewport meta tag lays out 980 pixels wide. A phone-only site, such as box's Mini
+App, takes its own width:
 
 ```toml
 [site]
@@ -1557,9 +1560,15 @@ widths = [393]
 dashes = false
 ```
 
-TARGET is a site such as `localhost:4321` or `https://example.com`. `--live` checks a production
-site over HTTP as well, or alone without TARGET. The pages are, in order:
+TARGET is a site such as `localhost:4321` or `https://example.com`. `--serve[=NAME]` checks the
+project's dev server NAME of `[dev.servers]` (`web`, the `[dev]` command, by default) in its
+place, as in `kit shot`: the one this worktree runs, or one kit starts and stops after the
+results have printed. `--live` checks a production site over HTTP as well, or alone. The pages
+are, in order:
 
+- `--page PATH`, repeated for more pages, on TARGET, the dev server and `--live` alike: a path
+  such as `/account/?state=trial`, or a URL on the site's origin; a URL on another host, or any
+  URL with `--serve`, exits 2 before a server starts or a page loads;
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
   with their production host replaced by TARGET's; a gzipped sitemap is read unpacked, and a
@@ -1597,14 +1606,16 @@ kit: problems on 4 of 22 pages
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
   renamed;
-- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at the first width, one line
-  per rule: the first element, how many more there are, and what is wrong with the first.
+- `axe RULE`: a violation of axe-core's WCAG 2.2 A and AA rules at each width, one line per
+  rule: the first element, how many more there are, and what is wrong with the first. A line
+  every width found prints once as it is; one that only some widths found names them after the
+  rule, as `axe target-size (390,360): …`.
   axe-core 4.13.0 is embedded in the binary (`vendor/axe-core/`) and runs in the page and its same-origin
   frames. Like `~/dev/appdock/scripts/axe.mjs`, it leaves out `[role=img]` mockups and
   sandboxed frames, where axe cannot run and would hold the audit up. A page that is not HTML,
   such as a feed, is not audited;
-- `axe failed`: the audit itself failed, such as when the page's own axe-core is running; the
-  width's other checks stand;
+- `axe failed`: the audit itself failed, such as when the page's own axe-core is running, with
+  the widths as an `axe` line; the width's other checks stand;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
   `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
@@ -1648,8 +1659,8 @@ kit: problems on 3 of 5 pages
   that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
   sitemaps are checked in its report. Without a `Sitemap:` line, a usual path that does not
   load at all is reported with its error;
-- every page, from `[page] pages`, else the sitemap, else URL alone, must answer 200 without a
-  redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
+- every page, from `--page`, else `[page] pages`, else the sitemap, else URL alone, must
+  answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
   may say `noindex` or `none`; with `indexable = false` one of them must. Its
   `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
   once.

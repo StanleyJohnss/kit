@@ -6,6 +6,7 @@
 
 mod live;
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,7 +17,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{missing, print_json, short, usage};
 use crate::page::{self, Load, Stop, evaluate};
-use crate::{probe, slot, tools};
+use crate::{dev, probe, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, dashes}` that returns `Checked`.
 const CHECKS: &str = include_str!("site.js");
@@ -44,9 +45,11 @@ const AUDIT: &str = r#"(async () => {
   });
 })()"#;
 
-/// Desktop and the two phone widths the projects' tests use. axe audits the first width only:
-/// the others would repeat most of its findings.
+/// Desktop and the two phone widths the projects' tests use.
 const WIDTHS: [u32; 3] = [1440, 390, 360];
+
+/// Widths under this emulate a phone, isMobile and touch, as the projects' phone runs do.
+const PHONE: u32 = 600;
 
 /// The problems a page prints; `--json` has all of them.
 const SHOWN: usize = 20;
@@ -64,18 +67,27 @@ pub enum Command {
 #[derive(clap::Args)]
 pub struct Args {
     /// The site, such as localhost:4321 or https://example.com; optional with --live.
-    #[arg(required_unless_present = "live")]
+    #[arg(required_unless_present_any = ["live", "serve"], conflicts_with = "serve")]
     target: Option<String>,
+    /// Check the project's dev server NAME of [dev.servers], web by default, in place of
+    /// TARGET: the one this worktree runs, or one kit dev starts and kit stops after the run.
+    #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = dev::DEFAULT)]
+    serve: Option<String>,
     /// A production site, such as https://example.com, to check over HTTP: redirects, TLS,
     /// robots.txt, the sitemap, noindex and Open Graph images.
     #[arg(long, value_name = "URL")]
     live: Option<String>,
+    /// A page to check, a path or a URL on the site, in place of [page] pages and the sitemap;
+    /// repeat it for more pages.
+    #[arg(long, value_name = "PATH")]
+    page: Vec<String>,
     /// Emulate prefers-reduced-motion: reduce in the browser. --reduced-motion=false turns off
     /// kit.toml's [page] reduced_motion.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
     reduced_motion: Option<bool>,
-    /// Viewport widths, comma-separated, axe at the first [default: [site] widths, else
+    /// Viewport widths, comma-separated, a phone under 600 [default: [site] widths, else
     /// 1440,390,360].
     #[arg(long, value_delimiter = ',')]
     width: Vec<u32>,
@@ -97,7 +109,7 @@ pub struct SiteConfig {
     /// Whether em and en dashes in the visible text are problems; `false` for sites that use
     /// them on purpose, in ranges and Russian punctuation.
     dashes: Option<bool>,
-    /// The widths to check, axe at the first.
+    /// The widths to check.
     #[serde(default, deserialize_with = "crate::shot::non_empty")]
     widths: Option<Vec<u32>>,
 }
@@ -129,30 +141,54 @@ impl Report {
 }
 
 pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
-    let base = args.target.as_deref().map(site_url).transpose()?;
+    let target = args.target.as_deref().map(site_url).transpose()?;
     let live = args.live.as_deref().map(|live| {
         let url = Url::parse(live).ok().filter(|url| url.scheme() == "https");
         url.ok_or_else(|| usage(format!("--live {live}: not an https:// URL")))
     });
     let live = live.transpose()?;
+    if !args.width.is_empty() && target.is_none() && args.serve.is_none() {
+        return Err(usage("--width goes with TARGET or --serve"));
+    }
     let config = ctx.project.as_ref().map(|project| &project.config);
     let listed = config.map_or(&[][..], |config| &config.page.pages);
+    let widths = Some(args.width).filter(|widths| !widths.is_empty());
+    let widths = widths.or_else(|| config.and_then(|config| config.site.widths.clone()));
+    let widths = distinct(widths.unwrap_or_else(|| WIDTHS.to_vec()));
+    browser::check_sizes(&widths, 900)?;
+    // Every page is checked before a server starts or a page loads.
+    let target_pages = target.as_ref().map(|base| pages_on(base, &args.page, listed));
+    let target_pages = target_pages.transpose()?;
+    let live_pages = live.as_ref().map(|live| pages_on(live, &args.page, listed)).transpose()?;
+    if args.serve.is_some() {
+        for page in &args.page {
+            dev::stand_in(page)
+                .map_err(|_| usage(format!("--page {page}: with --serve a path such as /a/")))?;
+        }
+    }
     let timeout = Duration::from_secs(args.timeout);
+    // Kept until the results have printed, when a server kit started stops.
+    let served = args.serve.as_deref().map(|name| dev::serve(ctx, name, "/")).transpose()?;
+    let base = match &served {
+        Some(served) => {
+            let base = Url::parse(&served.url)?;
+            let pages = pages_on(&base, &args.page, listed)?;
+            Some((base, pages))
+        }
+        None => target.zip(target_pages),
+    };
     let mut groups = Vec::new();
-    if let Some(base) = base {
-        let widths = Some(args.width).filter(|widths| !widths.is_empty());
-        let widths = widths.or_else(|| config.and_then(|config| config.site.widths.clone()));
-        let widths = widths.unwrap_or_else(|| WIDTHS.to_vec());
-        browser::check_sizes(&widths, 900)?;
+    if let Some((base, listed)) = base {
         let reports = browse(ctx, &base, listed, &widths, timeout, args.reduced_motion)?;
         groups.push((base, reports));
     }
-    if let Some(live) = live {
+    if let Some((live, listed)) = live.zip(live_pages) {
         let indexable = config.and_then(|config| config.site.indexable).unwrap_or(true);
-        let reports = live::check(&live, listed, indexable, timeout)?;
+        let reports = live::check(&live, &listed, indexable, timeout)?;
         groups.push((live, reports));
     }
     print(ctx.json, &groups)?;
+    drop(served);
     let reports = groups.iter().flat_map(|(_, reports)| reports);
     let failing = reports.clone().filter(|report| !report.problems.is_empty()).count();
     if failing > 0 {
@@ -168,11 +204,36 @@ fn site_url(target: &str) -> Result<Url> {
     url.ok_or_else(|| usage(format!("{target}: not an http:// or https:// URL")))
 }
 
+/// The widths in their first order, each once.
+fn distinct(mut widths: Vec<u32>) -> Vec<u32> {
+    let mut seen = HashSet::new();
+    widths.retain(|&width| seen.insert(width));
+    widths
+}
+
+/// The pages `--page` names on `base`, else `[page] pages` there; none leaves the sitemap.
+/// A `--page` is a path on the site, or a URL on its origin whose path is joined to `base`, so
+/// that a user name and password in `base` stay.
+fn pages_on(base: &Url, given: &[String], listed: &[String]) -> Result<Vec<Url>> {
+    if given.is_empty() {
+        return joined(base, listed);
+    }
+    let on = |page: &String| {
+        let url = Url::parse(page).ok().filter(|url| url.origin() == base.origin());
+        let path = url.as_ref().map_or(page.as_str(), |url| &url[url::Position::BeforePath..]);
+        page::on_site(base, path).ok_or_else(|| {
+            let site = base.origin().ascii_serialization();
+            usage(format!("--page {page}: not a path or a URL on {site}"))
+        })
+    };
+    given.iter().map(on).collect()
+}
+
 /// Every page of the site at `base` in the browser, at each width.
 fn browse(
     ctx: &Ctx,
     base: &Url,
-    listed: &[String],
+    listed: Vec<Url>,
     widths: &[u32],
     timeout: Duration,
     reduced_motion: Option<bool>,
@@ -193,32 +254,27 @@ fn browse(
     let reports = page::run(&chromium.path, timeout, async |browser| {
         let mut reports = Vec::new();
         for url in &urls {
-            let load = Load {
+            let mut load = Load {
                 url: url.to_string(),
                 wait_for: None,
                 settle: page::SETTLE,
                 timeout,
                 setup: setup.clone(),
             };
-            let mut audited = load.clone();
-            audited.setup.scripts.push(AXE.to_owned());
+            load.setup.scripts.push(AXE.to_owned());
             let mut report = Report::new(bare(url).as_str());
-            for (index, &width) in widths.iter().enumerate() {
-                let view = View::new(width, 900, None, false, false);
-                let audit = index == 0;
-                let load = if audit { &audited } else { &load };
-                let visit = page::visit(browser, load, view, async |page| {
+            // Each axe line with the widths that found it, and the widths audited.
+            let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
+            for &width in widths {
+                let view = View::new(width, 900, None, width < PHONE, false);
+                let visit = page::visit(browser, &load, view, async |page| {
                     let checked: Checked = evaluate(page, script.clone()).await?;
                     let overflow = probe::overflow(page).await?;
                     // A failed audit, such as the page's own axe-core already running, is one
                     // problem and keeps what the width found.
-                    let axe: Vec<String> = if audit {
-                        match evaluate(page, AUDIT.to_owned()).await {
-                            Err(Stop::Failed(error)) => vec![format!("axe failed: {error:#}")],
-                            axe => axe?,
-                        }
-                    } else {
-                        vec![]
+                    let axe: Vec<String> = match evaluate(page, AUDIT.to_owned()).await {
+                        Err(Stop::Failed(error)) => vec![format!("axe failed: {error:#}")],
+                        axe => axe?,
                     };
                     Ok((checked, overflow, axe))
                 });
@@ -244,12 +300,23 @@ fn browse(
                     !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
                 });
                 let found = overflow.map(|line| format!("{width} {line}"));
-                for problem in errors.chain(checked.problems).chain(found).chain(axe) {
+                for problem in errors.chain(checked.problems).chain(found) {
                     once(&mut report.problems, problem);
                 }
                 for warning in visit.warnings {
                     once(&mut report.warnings, warning);
                 }
+                audited.push(width);
+                for line in axe {
+                    match found_axe.iter_mut().find(|(found, _)| *found == line) {
+                        Some((_, at)) if at.last() != Some(&width) => at.push(width),
+                        Some(_) => {}
+                        None => found_axe.push((line, vec![width])),
+                    }
+                }
+            }
+            for (line, at) in found_axe {
+                once(&mut report.problems, at_widths(line, &at, &audited));
             }
             reports.push(report);
         }
@@ -257,6 +324,19 @@ fn browse(
     })?;
     drop(slot);
     Ok(reports)
+}
+
+/// An axe line as it is when every audited width found it, else with the widths that did after
+/// its rule: `axe target-size (390,360): …`.
+fn at_widths(line: String, at: &[u32], audited: &[u32]) -> String {
+    if at == audited {
+        return line;
+    }
+    let at = at.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    match line.split_once(": ") {
+        Some((rule, rest)) => format!("{rule} ({at}): {rest}"),
+        None => format!("{line} ({at})"),
+    }
 }
 
 fn once(list: &mut Vec<String>, item: String) {
@@ -267,9 +347,9 @@ fn once(list: &mut Vec<String>, item: String) {
 
 /// The pages to check: `[page] pages`, else the sitemap's pages moved onto `base`, else `base`
 /// alone.
-fn pages(base: &Url, listed: &[String], timeout: Duration) -> Result<Vec<Url>> {
+fn pages(base: &Url, listed: Vec<Url>, timeout: Duration) -> Result<Vec<Url>> {
     if !listed.is_empty() {
-        return joined(base, listed);
+        return Ok(listed);
     }
     let client = http(timeout).build()?;
     let fetch = |url: &Url| -> Result<Option<String>> {
@@ -399,4 +479,14 @@ fn print(json: bool, groups: &[(Url, Vec<Report>)]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_widths_load_once() {
+        assert_eq!(distinct(vec![390, 1440, 390, 360, 1440]), [390, 1440, 360]);
+    }
 }

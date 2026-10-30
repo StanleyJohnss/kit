@@ -19,7 +19,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use url::Url;
 
-use super::{Report, SITEMAPS, joined, locs, moved};
+use super::{Report, SITEMAPS, locs, moved};
 
 /// Redirects from http:// or the www twin to the site; a longer chain is a problem.
 const MOST_HOPS: usize = 2;
@@ -49,7 +49,7 @@ struct Live {
 /// host.
 pub fn check(
     site: &Url,
-    listed: &[String],
+    listed: &[Url],
     indexable: bool,
     timeout: Duration,
 ) -> Result<Vec<Report>> {
@@ -90,7 +90,7 @@ fn on_host(url: &str, host: &str) -> bool {
     url.scheme() == "https" && name.trim_start_matches('[').trim_end_matches(']') == host
 }
 
-fn reports(live: &Live, site: &Url, listed: &[String], indexable: bool) -> Result<Vec<Report>> {
+fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<Vec<Report>> {
     let mut reports: Vec<Report> = live.entries().iter().map(|from| live.entry(from)).collect();
     let (robots, named) = live.robots(indexable);
     // Nothing else answers when robots.txt did not load.
@@ -127,7 +127,7 @@ fn reports(live: &Live, site: &Url, listed: &[String], indexable: bool) -> Resul
     let mut urls = match listed.is_empty() {
         // A loc that is not a URL is reported with the sitemap as off the site.
         true => pages.iter().filter_map(|loc| moved(site, loc).ok()).collect(),
-        false => joined(site, listed)?,
+        false => listed.to_vec(),
     };
     if urls.is_empty() {
         urls.push(site.clone());
