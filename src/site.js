@@ -174,9 +174,10 @@
   }
 
   // The smoke checks of an HTML page: one rendered h1 outside [role=img] mockups (a
-  // screen-reader h1 counts, a form's hidden states do not), a description, and images whose
-  // current source failed to load, which kit's FAILED_IMAGES script records: an SVG with only a
-  // viewBox loads with no natural width. A path stands for a URL on this origin.
+  // screen-reader h1 counts, a form's hidden states do not), a description, and images with a
+  // source that finished with no natural width. An SVG with only a viewBox loads that way, so
+  // one counts only when kit's FAILED_IMAGES script saw its load fail. A path stands for a URL
+  // on this origin.
   const html = ['text/html', 'application/xhtml+xml'].includes(document.contentType);
   const shortened = (href) => {
     const url = URL.parse(href);
@@ -195,8 +196,11 @@
   if (html && !skip.includes('description') && !description) problems.push('description: none');
   if (html && !skip.includes('images')) {
     const failed = globalThis[Symbol.for('kit.failed-images')];
+    const svg = (src) => /^data:image\/svg/i.test(src) || /\.svg$/i.test(URL.parse(src)?.pathname ?? '');
     for (const image of document.images) {
-      if (!failed?.has(image) || !image.complete || image.naturalWidth > 0) continue;
+      const src = image.currentSrc;
+      if (!src || !image.complete || image.naturalWidth > 0) continue;
+      if (svg(src) && !failed?.has(image)) continue;
       problems.push(`img: ${name(image)} ${shortened(image.currentSrc)} did not load`);
     }
   }

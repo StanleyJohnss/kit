@@ -235,12 +235,14 @@ struct Checked {
 }
 
 /// What a page's widths give to fetch after the browser run: each link with the first link
-/// to it, the Open Graph image, the URLs the page answered 2xx at, which resolve, and where
-/// it ended up, after a redirect to another origin too.
+/// to it, the Open Graph image, the origins the page names as its production site, the URLs
+/// it answered at with 2xx or an unknown status, which resolve, and where it ended up, after
+/// a redirect to another origin too.
 #[derive(Default)]
 struct Found {
     links: Vec<(String, String)>,
     og: Option<String>,
+    home: Vec<String>,
     loaded: Vec<String>,
     at: Option<Url>,
 }
@@ -541,8 +543,8 @@ fn browse(
 ) -> Result<Vec<Report>> {
     let Browsing { widths, chromium, setup, script, timeout, skip, hatch } = browsing;
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
-    // The production site's origins: --live's and those the pages name.
-    let mut home: Vec<String> =
+    // The production site's origin of --live, beside those each page names.
+    let live: Vec<String> =
         live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
     let slot = slot::browser(timeout)?;
     let (mut reports, found) = page::run(&chromium.path, timeout, async |browser| {
@@ -558,7 +560,7 @@ fn browse(
             };
             load.setup.scripts.extend([AXE.to_owned(), FAILED_IMAGES.to_owned()]);
             let mut report = Report::new(bare(url).as_str());
-            let mut found = Found::default();
+            let mut found = Found { home: live.clone(), ..Found::default() };
             // Each axe line with the widths that found it, and the widths audited.
             let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
             // The viewport tag is asked about once, at the first phone width.
@@ -604,12 +606,14 @@ fn browse(
                     }
                 }
                 found.og = found.og.or(checked.og.take());
-                found.at = found.at.take().or_else(|| Url::parse(&checked.url).ok());
-                for origin in checked.home.drain(..) {
-                    once(&mut home, origin);
+                if found.at.is_none() {
+                    found.at = Url::parse(&checked.url).ok();
                 }
-                // A page that answered 404 is no link that resolves.
-                if (200..300).contains(&checked.status) {
+                for origin in checked.home.drain(..) {
+                    once(&mut found.home, origin);
+                }
+                // A page that answered 404 is no link that resolves; status 0 is unknown.
+                if checked.status == 0 || (200..300).contains(&checked.status) {
                     once(&mut found.loaded, report.url.clone());
                     once(&mut found.loaded, checked.url.clone());
                 }
@@ -662,7 +666,7 @@ fn browse(
         anyhow::Ok((reports, founds))
     })??;
     drop(slot);
-    fetched(base, &mut reports, found, &home, &skip, &setup, timeout)?;
+    fetched(base, &mut reports, found, &skip, &setup, timeout)?;
     if let Some(first) = reports.first_mut() {
         first.warnings.extend(notes);
     }
@@ -697,7 +701,7 @@ fn at_widths(line: String, at: &[u32], audited: &[u32]) -> String {
 /// What each request after the browser run asks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Fetch {
-    /// A link must resolve: HEAD, or GET when HEAD answers an error.
+    /// A link must resolve: HEAD, or GET when HEAD answers 4xx or 501.
     Link,
     /// An Open Graph image must load as an image.
     Image,
@@ -707,54 +711,61 @@ enum Fetch {
 
 /// The checks over HTTP once the browser is done, FETCHES requests at a time: each distinct
 /// link the pages did not load, on the origin each page has, as a problem of each page that
-/// has it; each Open Graph image, moved onto the page's origin when it is on an origin of
-/// `home`, the production site, as a sitemap's URLs are; and a made-up page on `base`, whose
-/// report goes
-/// last. Requests to `base`'s origin carry its user name and password and the `[page]`
-/// cookies.
+/// has it; each Open Graph image; and a made-up page on `base`, whose report goes last. An
+/// image on the page's production site (the origins of its canonical link, og:url and
+/// --live), or on any origin when the page names none, moves onto the origin the page has, as
+/// a sitemap's URLs do. Requests to `base`'s origin and to those the pages ended at carry
+/// `base`'s user name and password and the `[page]` cookies.
 fn fetched(
     base: &Url,
     reports: &mut Vec<Report>,
     found: Vec<Found>,
-    home: &[String],
     skip: &[Smoke],
     setup: &Setup,
     timeout: Duration,
 ) -> Result<()> {
     let loaded: HashSet<&str> =
         found.iter().flat_map(|found| found.loaded.iter().map(String::as_str)).collect();
-    // A URL with base's user name and password when it is on base's origin.
+    let own: HashSet<url::Origin> =
+        found.iter().filter_map(|found| found.at.as_ref()).map(Url::origin).collect();
+    let own = |url: &Url| url.origin() == base.origin() || own.contains(&url.origin());
+    // A URL with base's user name and password when it is on the site's own origins.
     let on_site = |href: &str| {
         let mut url = Url::parse(href).ok()?;
-        if url.origin() == base.origin() {
+        if own(&url) {
             let _ = url.set_username(base.username());
             let _ = url.set_password(base.password());
         }
         Some(url)
     };
-    // A production image goes onto the origin the page has, base's unless it redirected away.
-    let image = |found: &Found, og: &str| {
-        let url = on_site(og)?;
-        let site = found.at.as_ref().filter(|at| at.origin() != base.origin()).unwrap_or(base);
-        let production = home.contains(&url.origin().ascii_serialization());
-        match production && url.origin() != site.origin() {
-            true => moved(site, og).ok(),
-            false => Some(url),
-        }
-    };
+    // Each page's Open Graph image as it is fetched, or the value that is not a URL.
+    let images: Vec<Option<Result<Url, &str>>> = found
+        .iter()
+        .map(|found| {
+            let og = found.og.as_deref().filter(|og| !og.is_empty())?;
+            let Some(url) = on_site(og) else { return Some(Err(og)) };
+            let site = found.at.as_ref().filter(|at| at.origin() != base.origin()).unwrap_or(base);
+            let home = &found.home;
+            let production = home.is_empty() || home.contains(&url.origin().ascii_serialization());
+            Some(match production && url.origin() != site.origin() {
+                true => moved(site, og).ok().and_then(|url| on_site(url.as_str())).ok_or(og),
+                false => Ok(url),
+            })
+        })
+        .collect();
     let (mut jobs, mut seen) = (Vec::new(), HashSet::new());
     let mut add = |url: Url, fetch| {
         if seen.insert((url.clone(), fetch)) {
             jobs.push((url, fetch));
         }
     };
-    for found in &found {
+    for (found, image) in found.iter().zip(&images) {
         let links = found.links.iter().filter(|(href, _)| !loaded.contains(href.as_str()));
         for url in links.filter_map(|(href, _)| on_site(href)) {
             add(url, Fetch::Link);
         }
-        if let Some(og) = found.og.as_deref().and_then(|og| image(found, og)) {
-            add(og, Fetch::Image);
+        if let Some(Ok(url)) = image {
+            add(url.clone(), Fetch::Image);
         }
     }
     if !skip.contains(&Smoke::NotFound) {
@@ -767,8 +778,7 @@ fn fetched(
     let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
     let client = http(timeout, setup.locale.as_ref())?.build()?;
     let answers = parallel(&jobs, |(url, fetch)| {
-        let cookies = cookies.as_ref().filter(|_| url.origin() == base.origin());
-        ask(&client, url, *fetch, cookies)
+        ask(&client, url, *fetch, cookies.as_ref().filter(|_| own(url)))
     });
     if process::interrupted() != 0 {
         bail!("interrupted");
@@ -780,7 +790,7 @@ fn fetched(
         true => url[url::Position::BeforePath..].to_owned(),
         false => bare(url).to_string(),
     };
-    for (report, found) in reports.iter_mut().zip(&found) {
+    for ((report, found), image) in reports.iter_mut().zip(&found).zip(&images) {
         for (href, link) in &found.links {
             let Some(url) = on_site(href).filter(|_| !loaded.contains(href.as_str())) else {
                 continue;
@@ -789,17 +799,17 @@ fn fetched(
                 report.problems.push(format!("link: {link} -> {}: {problem}", shown(&url)));
             }
         }
-        match found.og.as_deref() {
-            Some("") => report.problems.push("og:image: none".into()),
-            Some(og) => match image(found, og) {
-                None => report.problems.push(format!("og:image {og}: not a URL")),
-                Some(url) => {
-                    if let Some((_, Some(problem))) = answer(&url, Fetch::Image) {
-                        report.problems.push(format!("og:image {}: {problem}", shown(&url)));
-                    }
-                }
-            },
+        match image {
+            None if found.og.as_deref() == Some("") => {
+                report.problems.push("og:image: none".into())
+            }
             None => {}
+            Some(Err(og)) => report.problems.push(format!("og:image {og}: not a URL")),
+            Some(Ok(url)) => {
+                if let Some((_, Some(problem))) = answer(url, Fetch::Image) {
+                    report.problems.push(format!("og:image {}: {problem}", shown(url)));
+                }
+            }
         }
     }
     if let Some((url, _)) = jobs.iter().find(|(_, fetch)| *fetch == Fetch::Missing) {
@@ -829,20 +839,21 @@ fn ask(
         // reqwest's errors name the URL with its password.
         request.send().map_err(reqwest::Error::without_url)
     };
-    // Some servers refuse HEAD or answer it wrongly, so GET's answer counts after an error.
+    // Some servers refuse HEAD or answer it wrongly, so GET's answer counts after a 4xx or a
+    // 501; another 5xx is the retry's.
     let attempt = || match fetch {
-        Fetch::Link => send(Method::HEAD).and_then(|response| match response.status() {
-            status if status.is_client_error() || status.is_server_error() => send(Method::GET),
+        Fetch::Link => send(Method::HEAD).and_then(|response| match response.status().as_u16() {
+            400..=499 | 501 => send(Method::GET),
             _ => Ok(response),
         }),
         Fetch::Image | Fetch::Missing => send(Method::GET),
     };
     // A busy site, such as astro.build's on-demand pages 8 at a time, answers some with a
-    // passing 500, so a server error or a refused connection is asked once more; a request
-    // that timed out has had its time.
+    // passing 500 or drops a connection, so a server error or a failed request is asked once
+    // more; a request that timed out has had its time.
     let response = match attempt() {
         Ok(response) if response.status().is_server_error() => attempt(),
-        Err(error) if error.is_connect() && !error.is_timeout() => attempt(),
+        Err(error) if !error.is_timeout() => attempt(),
         response => response,
     };
     let response = match response {
