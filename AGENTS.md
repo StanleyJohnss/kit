@@ -99,14 +99,22 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
    `kit replace`, which edits the files its PATHs name.
 7. **Images inside the binary:** the `image` crate, `resvg` for SVG. Pillow, ImageMagick, sharp
    and `sips` are not needed.
-8. **The only external dependencies are Chromium and ffmpeg**, besides git, tea and ssh.
-   Chromium is driven over CDP with `chromiumoxide` 0.9.1. The binary is looked up in order:
-   - `KIT_CHROMIUM`;
-   - the Playwright cache: on Linux `~/.cache/ms-playwright/chromium_headless_shell-*` (box has
-     1243 and 1248), on the Mac `~/Library/Caches/ms-playwright/`;
-   - the system Chrome.
+8. **The only external dependencies are two browser engines and ffmpeg**, besides git, tea
+   and ssh. Chromium is the default engine and WebKit the second; Safari and Firefox stay out
+   (the owner's decision of 2026-10-30: Safari runs only on Apple systems, and box works
+   without the Mac).
+   - Chromium is driven over CDP with `chromiumoxide` 0.9.1 and shared per machine (rule 10).
+     The binary is looked up in order: `KIT_CHROMIUM`; the Playwright cache, on Linux
+     `~/.cache/ms-playwright/chromium_headless_shell-*` (box has 1243 and 1248), on the Mac
+     `~/Library/Caches/ms-playwright/`; the system Chrome.
+   - WebKit is Playwright's build, driven over its inspector pipe (JSON messages ending in a NUL
+     byte on fds 3 and 4). The Mac build has no debugging port, so every call starts its own
+     WebKit and stops it; there is no keeper. The build is looked up in order: `KIT_WEBKIT`
+     (the build's `pw_run.sh`); the newest complete `webkit-*` in the Playwright cache (box
+     has 2359, the Mac 2336).
 
-   `kit doctor` reports what it found and what is missing.
+   Both caches honour `PLAYWRIGHT_BROWSERS_PATH`. `kit doctor` reports what it found and what
+   is missing.
 9. **The box proxy.** All traffic goes through `HTTPS_PROXY`. Chromium did not pick it up by
    itself (36 scripts set the proxy by hand), so `kit` passes `--proxy-server` from the
    variable, and Chromium bypasses localhost on its own. The HTTP client (`reqwest`) reads the

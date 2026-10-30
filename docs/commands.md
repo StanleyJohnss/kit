@@ -90,11 +90,17 @@ come from the transcript study described there.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
   cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
+- Chromium is `KIT_CHROMIUM`, else the newest Playwright build (the headless shell first),
+  else the system Chrome. WebKit is `KIT_WEBKIT`, a build's `pw_run.sh`, else the newest
+  complete `webkit-<build>` in the Playwright cache: `PLAYWRIGHT_BROWSERS_PATH`, else
+  `~/.cache/ms-playwright` on Linux and `~/Library/Caches/ms-playwright` on the Mac. A
+  `KIT_CHROMIUM` or `KIT_WEBKIT` that is not an executable file counts as missing.
 
 ## kit doctor
 
-One line per program (Chromium, ffmpeg, ffprobe, tea, git): version, path and, for Chromium,
-where the path came from. Then the project (name, root, Gitea slug, `kit.toml`), the output
+One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git): version, path and, for
+Chromium and WebKit, where the path came from. WebKit's version is the build number from its
+directory's name, because running `pw_run.sh` starts a browser. Then the project (name, root, Gitea slug, `kit.toml`), the output
 directory and why it was chosen, the state directory and the proxy. A missing program gets a
 line with what to install, and the command exits with 3.
 

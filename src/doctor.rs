@@ -47,12 +47,15 @@ struct ProjectInfo {
 
 pub fn run(ctx: &Ctx) -> Result<()> {
     let chromium = tools::chromium().map(|found| (found.path, Some(found.source)));
+    let webkit = tools::webkit().map(|found| (found.path, Some(found.source)));
+    // WebKit's version comes from its build directory's name (None): running it starts a browser.
     let probes = [
-        ("chromium", chromium, "--version"),
-        ("ffmpeg", program("ffmpeg"), "-version"),
-        ("ffprobe", program("ffprobe"), "-version"),
-        ("tea", program("tea"), "--version"),
-        ("git", program("git"), "--version"),
+        ("chromium", chromium, Some("--version")),
+        ("webkit", webkit, None),
+        ("ffmpeg", program("ffmpeg"), Some("-version")),
+        ("ffprobe", program("ffprobe"), Some("-version")),
+        ("tea", program("tea"), Some("--version")),
+        ("git", program("git"), Some("--version")),
     ];
     // Each version probe may take up to its 5-second limit, so they run side by side.
     let tools = thread::scope(|scope| {
@@ -125,12 +128,15 @@ pub fn install_hint(name: &str) -> String {
 fn tool(
     name: &'static str,
     found: Result<(PathBuf, Option<String>), String>,
-    version_arg: &str,
+    version_arg: Option<&str>,
 ) -> Tool {
     match found {
         Ok((path, source)) => Tool {
             name,
-            version: tools::version(&path, version_arg),
+            version: match version_arg {
+                Some(arg) => tools::version(&path, arg),
+                None => tools::webkit_build(&path),
+            },
             path: Some(path),
             source,
             missing: None,
