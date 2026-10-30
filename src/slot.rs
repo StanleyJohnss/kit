@@ -30,11 +30,15 @@ impl Slot {
 
 /// The slots stayed busy until the timeout: the one error a test stage reports as its failure.
 #[derive(Debug)]
-pub struct Busy(String);
+pub struct Busy {
+    /// What stayed busy, such as `1 of 4 test slots`.
+    pub what: String,
+    seconds: u64,
+}
 
 impl fmt::Display for Busy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{} stayed busy for {}s", self.what, self.seconds)
     }
 }
 
@@ -118,9 +122,46 @@ pub fn test(count: usize, timeout: Duration) -> Result<Slot> {
     acquire("test", capacity, count.min(capacity), timeout)
 }
 
+/// The one slot of a test stage with `lock = "project"` in the repository that `key` names, so
+/// such stages in its worktrees run one at a time.
+pub fn project(key: &str, timeout: Duration) -> Result<Slot> {
+    acquire(&format!("test-project-{key}"), 1, 1, timeout).map_err(|error| {
+        match error.downcast::<Busy>() {
+            Ok(busy) => {
+                let what = "the project's test lock (lock = \"project\"), held by another run in \
+                            one of its worktrees,"
+                    .to_owned();
+                Busy { what, ..busy }.into()
+            }
+            Err(error) => error,
+        }
+    })
+}
+
 /// The one `kit replace` slot of this user, held from reading the files to renaming over them.
 pub fn replace(timeout: Duration) -> Result<Slot> {
     acquire("replace", 1, 1, timeout)
+}
+
+/// The `kit issue file` slot of this user for the repository `slug`, held from listing the open
+/// issues to creating the new one, so two runs cannot both find none similar and both create.
+pub fn issue_file(slug: &str, timeout: Duration) -> Result<Slot> {
+    acquire(&format!("issue-file-{}", lock_name(slug)), 1, 1, timeout)
+}
+
+/// `slug` as a file name: lower case, as Gitea compares names; `/` as `--`, which a Gitea owner
+/// can neither contain nor end before; any other byte outside `[a-z0-9._-]` as `%XX`. Two slugs
+/// of one repository give one name, and two repositories never share one.
+fn lock_name(slug: &str) -> String {
+    let mut name = String::new();
+    for byte in slug.to_lowercase().bytes() {
+        match byte {
+            b'/' => name.push_str("--"),
+            b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => name.push(byte as char),
+            _ => name.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    name
 }
 
 /// The number of slots in `variable`, by default half the cores and at least 2.
@@ -165,8 +206,8 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
             }
         }
         if Instant::now() >= deadline {
-            let busy = format!("{count} of {capacity} {kind} slots stayed busy");
-            return Err(Busy(format!("{busy} for {}s", timeout.as_secs())).into());
+            let what = format!("{count} of {capacity} {kind} slots");
+            return Err(Busy { what, seconds: timeout.as_secs() }.into());
         }
         // A wait under a second, such as for the turn between a run's own parallel stages, says
         // nothing.

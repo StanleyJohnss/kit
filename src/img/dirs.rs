@@ -123,7 +123,7 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
             false => rel_a.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         };
         let path = base.join(rel_a).with_file_name(format!("{name}-diff.png"));
-        jobs.push(Job { input: a, path, format: Format::Png, rows: None, warnings: Vec::new() });
+        jobs.push(Job::new(a, path, Format::Png));
         others.push(b);
     }
     check_paths(&jobs, &others.iter().collect::<Vec<_>>(), false)?;

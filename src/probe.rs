@@ -21,8 +21,13 @@ use crate::project::default_out;
 use crate::shot::url_stem;
 use crate::{dev, img, slot, tools};
 
-/// The measurements: a function of `{selects, styles}` that returns a `Report`.
+/// The measurements: a function of `{selects, styles, crops}` and `SRONLY` that returns a
+/// `Report`.
 const PROBE: &str = include_str!("probe.js");
+
+/// Whether an element is the box of screen-reader text, a function that probe.js and site.js
+/// take.
+pub const SRONLY: &str = include_str!("sronly.js");
 
 /// The findings of one kind a width prints; `--json` has all of them.
 const SHOWN: usize = 10;
@@ -206,8 +211,11 @@ struct Probe {
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
-    let widths =
+    let mut widths =
         if args.width.is_empty() { vec![360, 390, 768, 1024, 1440] } else { args.width.clone() };
+    // A width given twice is measured once, in its first place.
+    let mut seen = HashSet::new();
+    widths.retain(|&width| seen.insert(width));
     browser::check_sizes(&widths, args.height)?;
     let styles: Vec<String> = (args.style.iter().map(|name| name.trim()))
         .filter(|name| !name.is_empty())
@@ -219,7 +227,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // A served page is on localhost, as the stand-in is, before the server starts.
     let path = args.target.as_deref().unwrap_or("/");
     let target = match &args.serve {
-        Some(_) => dev::stand_in(path)?,
+        Some(name) => {
+            dev::served_project(ctx, name)?;
+            dev::stand_in(path)?
+        }
         None => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
     // They may exit 2, so before --out is made and the server starts.
@@ -231,7 +242,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             if out.exists() && !out.is_dir() {
                 return Err(usage(format!("--out {}: not a directory", out.display())));
             }
-            fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
+            fs::create_dir_all(&out)
+                .map_err(|error| usage(format!("--out {}: {error}", out.display())))?;
             Some(out)
         }
         (None, true) => Some(default_out(ctx.project.as_ref(), "probe")?),
@@ -249,7 +261,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let options = serde_json::json!({ "selects": args.select, "styles": styles, "crops": shown });
-    let script = format!("({PROBE})({options})");
+    let script = format!("({PROBE})({options}, {SRONLY})");
     let stem = url_stem(&load.url);
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
@@ -257,7 +269,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);
-            // The visit's own deadline, which its work does not see.
+            // The visit's own deadline, which its work does not see. page::visit shares one
+            // deadline over all its attempts by design (page::retry), so the crops of an attempt
+            // after a reload get what the earlier attempts left, as the page load does.
             let deadline = Instant::now() + load.timeout;
             let visit = page::visit(browser, &load, view, async |page| {
                 let mut report = match evaluate(page, script.clone()).await? {
@@ -298,8 +312,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
 /// Saves a crop of each finding the text output shows, in the order of its lines, as
 /// `STEM-N.png`, keeps its path in the finding and returns the warnings: crops of an earlier
-/// run it could not remove, and the first crop that failed, after which it takes no more, as
-/// a renderer that hangs would make each of them wait for the CDP request timeout.
+/// run it could not remove, after which it takes none, and the first crop that failed, after
+/// which it takes no more, as a renderer that hangs would make each of them wait for the CDP
+/// request timeout.
 async fn take_crops(
     page: &Page,
     report: &mut Report,
@@ -307,10 +322,17 @@ async fn take_crops(
     stem: &Path,
     deadline: Instant,
 ) -> Result<Vec<String>, Stop> {
-    // The crops an earlier run left for the stem go first, so none of them looks current.
-    let mut warnings: Vec<String> =
-        remove_crops(stem).err().map(|error| format!("{error:#}")).into_iter().collect();
+    // The crops an earlier run left for the stem go first, so none of them looks current; when
+    // one stays, the width gets no new ones to mix with the old.
+    if let Err(error) = remove_crops(stem) {
+        return Ok(vec![format!("no crops at {}px: {error:#}", view.width)]);
+    }
     let [page_width, page_height, left, top] = report.frame;
+    // The overflow line is a finding even when no culprit the page shows has an area.
+    let mut shown = usize::from(
+        (report.overflow > 0 || !report.culprits.is_empty())
+            && report.culprits.iter().all(|found| found.area.is_none()),
+    );
     let mut spots: Vec<(Option<Area>, &str, &mut Option<String>)> = Vec::new();
     // probe.js gives an area only to the first culprit the page shows: what overflow-x on html
     // and body cuts off may lie wholly past the edge.
@@ -330,6 +352,8 @@ async fn take_crops(
         spots.extend(found.map(|found| (found.area, &*found.element, &mut found.crop)));
     }
     // A box that its containers hide wholly gets none, as one wholly outside the page.
+    shown += spots.len();
+    let mut warnings = Vec::new();
     let mut clips = Vec::new();
     for (area, element, crop) in spots {
         let Some(area) = area else { continue };
@@ -343,7 +367,6 @@ async fn take_crops(
             && bottom <= top + f64::from(view.height);
         clips.push((clip, fits, element, crop));
     }
-    let total = clips.len();
     for (index, (clip, fits, element, crop)) in clips.into_iter().enumerate() {
         let path = PathBuf::from(format!("{}-{}.png", stem.display(), index + 1));
         // A crop that fails costs the pictures, not the width's measurements.
@@ -357,9 +380,10 @@ async fn take_crops(
         match saved {
             Ok(()) => *crop = Some(path.display().to_string()),
             Err(error) => {
-                let missed = total - index;
+                // The crops saved so far are `index`; every other finding shown has none.
+                let missed = shown - index;
                 warnings.push(format!(
-                    "no crop for {missed} of {total} findings at {}px, from {element} on: {error:#}",
+                    "no crop for {missed} of {shown} findings at {}px, from {element} on: {error:#}",
                     view.width
                 ));
                 break;
@@ -379,7 +403,8 @@ fn save(path: &Path, png: &[u8]) -> Result<()> {
     })
 }
 
-/// Removes the files `STEM-N.png` in the stem's directory.
+/// Removes the files `STEM-N.png` in the stem's directory, and the `STEM-N.png.part` a run
+/// killed while it wrote one left.
 fn remove_crops(stem: &Path) -> Result<()> {
     let (Some(dir), Some(name)) = (stem.parent(), stem.file_name().and_then(|name| name.to_str()))
     else {
@@ -389,15 +414,22 @@ fn remove_crops(stem: &Path) -> Result<()> {
     for entry in entries {
         let entry = entry?;
         let file = entry.file_name();
-        let number = file
-            .to_str()
-            .and_then(|file| file.strip_prefix(name)?.strip_prefix('-')?.strip_suffix(".png"));
+        let number = file.to_str().and_then(|file| {
+            let file = file.strip_prefix(name)?.strip_prefix('-')?;
+            file.strip_suffix(".png").or_else(|| file.strip_suffix(".png.part"))
+        });
         let crop = number.is_some_and(|number| {
             !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
         });
         if crop && entry.file_type()?.is_file() {
             let path = entry.path();
-            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            // A concurrent run may have renamed or removed it first.
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error).with_context(|| format!("removing {}", path.display()));
+                }
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -435,7 +467,7 @@ async fn capture(page: &Page, clip: Viewport, fits: bool) -> Result<Vec<u8>, Sto
 /// The overflow line `kit probe` prints for the page as it is now; None without overflow.
 pub async fn overflow(page: &Page) -> Result<Option<String>, Stop> {
     let options = serde_json::json!({ "selects": [], "styles": [] });
-    match evaluate(page, format!("({PROBE})({options})")).await? {
+    match evaluate(page, format!("({PROBE})({options}, {SRONLY})")).await? {
         Answer::Report(report) => Ok(report.overflow()),
         Answer::Invalid { invalid } => Err(Stop::Failed(anyhow!(invalid))),
     }
