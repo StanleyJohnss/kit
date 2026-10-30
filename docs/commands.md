@@ -2143,7 +2143,7 @@ agents wrote, the second half of the adoption check:
   committed script with the same name (`scripts/shot.mjs`) counts as well.
 - `--json` prints `scripts` (`name`, `files`, `runs`, `example`), `files`, `runs` and `rest`.
 
-`cmds` and `scripts` parse every line. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
+`cmds` and `scripts` parse every line of the scope. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.
 
 The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
@@ -2153,7 +2153,10 @@ folder reached through symlinks read once (box's `~/.claude-2/projects` is a sym
 (box has no `.zst` files, the Mac has). The files are read on every core, largest first, and a
 line is parsed only when it holds the longest piece of the pattern without `"`, `\` and control
 characters, which JSON escapes, as is or with each character outside ASCII as a `\uXXXX`
-escape. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
+escape. With a project, a Claude line is parsed only when it also holds the project's name,
+which its `cwd` does when it is the project's: its top-level `cwd` is read until an entry of the
+project is found, and its other fields only when the pattern is there too. A Codex file is read
+to its `session_meta` line, and further only when that names the project. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
 box 7.5 GB and 153 MB. Token usage is left out: box has it (`claude-usage`, usage in
 `box-info`), design rule 14.
 

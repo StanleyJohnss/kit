@@ -223,13 +223,15 @@ fn read(
         Box::new(BufReader::with_capacity(1 << 20, file))
     };
     let is_codex = source.kind == Kind::Codex;
+    // A Claude line of the project holds its name in its `cwd`; other lines are left unparsed.
+    let named = only.filter(|_| !is_codex).map(|only| Finder::new(only.project.as_bytes()));
     let mut meta = Meta::default();
     let mut line = Vec::new();
     while {
         line.clear();
         reader.read_until(b'\n', &mut line)? > 0
     } {
-        if skipped(&line) {
+        if skipped(&line) || named.as_ref().is_some_and(|name| name.find(&line).is_none()) {
             continue;
         }
         // A Claude session moves between folders, so each line counts by its own one.
@@ -323,10 +325,15 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
     if line["isMeta"] == true || line["isCompactSummary"] == true {
         return;
     }
+    // A line with no working directory is no project's.
+    let cwd = text(&line["cwd"]);
+    if cwd.is_empty() {
+        return;
+    }
     let uuid = text(&line["uuid"]);
     let at = Line {
         time: text(&line["timestamp"]),
-        project: project(text(&line["cwd"]), home),
+        project: project(cwd, home),
         session: text(&line["sessionId"]),
     };
     let item =
