@@ -1697,10 +1697,14 @@ seconds (30 by default):
   file has no lines. The first check reads the whole file, a later one only what it gained,
   and the whole file again when it shrank, another file took its name or the first or last 64
   bytes the checks read changed, as when a log is cut and written again past its old end; a
-  rewrite that keeps both goes unseen. A line still unfinished at a check is kept for the next
-  one up to its last 64 KiB, so a regular expression may miss a match that spans more of a
-  longer line, and `^` does not match where the kept part starts. A marker that was already
-  there before the wait ends it at once;
+  rewrite that keeps both goes unseen. A header rewritten in place has the whole file read
+  again once per change, so a log that rewrites its header on every write is read whole at
+  every check. A check reads for at most 5 seconds, in 1 MiB chunks, and the next one goes on
+  where it stopped without the 200 ms pause, though never twice in a row, so a huge log takes
+  several checks. A line still unfinished at a check is kept for the next one up to its last
+  64 KiB, so a regular expression may miss a match that spans more of a longer line, and `^`
+  does not match where the kept part starts; such a line prints with `…` in front. A marker
+  that was already there before the wait ends it at once;
 - `--pid N`: the process has exited; a zombie counts as exited.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
@@ -1717,12 +1721,15 @@ The line names the marker found, with its line number and text; kit exits with 0
 marker, so the agent reads which one it was. On timeout it exits with 1 and names the last thing
 it saw: the status that came back, the connection error, a missing file, a process still
 running, or for markers all of them with the bytes read and the last line that was not blank
-(`no "ready in" or /(?i)\berror\b/ in 114 B, last line: compiling module 6`). When the
-deadline cuts the last request short and it times out, kit names what the attempt before it
-saw. `--json` prints
-`target`, `ready`, `seconds` and `last` in both cases. `--status` without `--url` and
-`--contains` or `--match` without `--file`, a `--match` that does not parse and a `--contains`
-with a line break exit with 2, and so does a `--timeout` too large for the clock.
+(`no "ready in" or /(?i)\berror\b/ in 114 B, last line: compiling module 6`), with `so far`
+after the size when part of the file was left unread. When the deadline cuts the last
+request short and it times out, kit names what the attempt before it saw. `--json` prints
+`target`, `ready`, `seconds` and `last` in both cases, and `marker`, `kind` and `line`: the
+marker found (the text as given, or `/REGEX/`), `text` or `regex`, and its line number, all
+null when no marker ended the wait. `--status` without `--url` and `--contains` or `--match`
+without `--file`, a `--match` that does not parse (kit prints the last line of the parser's
+error, such as `error: unclosed group`) and a `--contains` with a line break exit with 2, and
+so does a `--timeout` too large for the clock.
 
 ## kit site check — site checks
 
