@@ -76,8 +76,10 @@ come from the transcript study described there.
       targets only (so not on `kit render`'s templates). A string is a path, relative to the
       target, or a URL that kit opens and waits for until the network is idle, without
       `--wait-for`, `--wait-js` or `--settle`, as acme Studio's `"/?studio=reset"`; kit
-      follows up to three navigations the page starts by itself, and its load warnings and
-      page errors print after `[page] setup: PATH:`. A table
+      follows up to three navigations the page starts by itself and reads the status of the
+      page it lands on. Its load warnings and page errors print as warnings after
+      `[page] setup: PATH:`, and `kit site check` counts them as warnings, not problems of the
+      target. A table
       `{ request = "/api/v1/session/locale", method = "PATCH", body = "…", headers = { … } }`
       is a `fetch` kit runs in the page opened before it, to a path relative to the target,
       with the browser's cookies (`credentials: "include"`); `method` is `GET` by default. A
@@ -87,13 +89,15 @@ come from the transcript study described there.
       request, which has no page to run in, exit 2 before the browser starts. A page or
       request answered outside 200 to 299 fails the capture with exit 1,
       `[page] setup: /reset: the server answered 500`, and so do a page that does not load or
-      keeps navigating and a request without an answer within `--timeout`. The target then
-      opens with a new navigation, even when it differs from the last setup page only by its
-      `#fragment`. `kit shot` runs the list before each capture's target, and with `--steps`
-      once per tab before the first `open`; `kit probe` and `kit site check`, `--serve`
-      included, before each page and width. When the dev server reloads the page and kit
-      starts over in a fresh tab, the list runs again, unless it holds a request other than
-      `GET`: kit sends such a request once and fails the capture instead.
+      is still busy at `--timeout`, and a request without an answer within it
+      (`no answer within --timeout 30s`). A page still navigating after three navigations is
+      a reload. The target then opens with a new navigation, even when it differs from the
+      last setup page only by its `#fragment`. `kit shot` runs the list before each capture's
+      target, and with `--steps` once per tab before the first `open`; `kit probe` and
+      `kit site check`, `--serve` included, before each page and width. When the page
+      reloads and kit starts over in a fresh tab, up to three attempts, the list runs again,
+      unless an attempt already sent a request other than `GET`, `HEAD` or `OPTIONS`: kit
+      sends such a request once and fails the capture instead.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab

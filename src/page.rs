@@ -654,10 +654,9 @@ pub async fn visit<'a, T>(
     let browser = browser.into();
     let prelude = Prelude::new(&load.url, load.timeout, &load.setup)?;
     retry(browser, view, &load.setup, deadline, async |page| {
-        let (warnings, errors) = prelude.run(page, deadline).await?;
+        let warnings = prelude.run(page, deadline).await?;
         let mut visit = open(page, load, deadline, &work).await?;
         visit.warnings.splice(0..0, warnings);
-        visit.errors.splice(0..0, errors);
         Ok(visit)
     })
     .await
@@ -669,16 +668,22 @@ pub struct Prelude {
     /// The target, which the entries' paths are relative to.
     target: String,
     entries: Vec<(String, Entry)>,
-    /// Whether an attempt ran the entries already.
-    ran: Cell<bool>,
+    /// `--timeout`, for messages.
+    timeout: Duration,
+    /// The entry of a request that an attempt sent and that is not safe to send again.
+    sent: Cell<Option<usize>>,
 }
 
 enum Entry {
     /// A page, opened and waited for as one without its wait-for, wait-js and pause.
     Visit(Box<Load>),
-    /// A `fetch` from the page opened before it: the URL, the method and the init object.
-    Request(String, String, serde_json::Value),
+    /// A `fetch` from the page opened before it: the URL, the init object and whether it is
+    /// safe to send again (GET, HEAD and OPTIONS).
+    Request(String, serde_json::Value, bool),
 }
+
+/// The navigations a setup page may start by itself that kit follows.
+const FOLLOWS: usize = 3;
 
 /// The status of the navigation the document shows; 0 when it has none, as a cached one.
 const STATUS: &str = "performance.getEntriesByType('navigation')[0]?.responseStatus || 0";
@@ -687,17 +692,23 @@ impl Prelude {
     /// The setup's entries, resolved against `target`, which open their pages within
     /// `timeout`; none when the target is not http or https.
     pub fn new(target: &str, timeout: Duration, setup: &Setup) -> Result<Prelude> {
-        let mut entries = Vec::new();
+        let mut prelude = Prelude {
+            target: target.to_owned(),
+            entries: Vec::new(),
+            timeout,
+            sent: Cell::new(None),
+        };
         let base = url::Url::parse(target).ok();
-        let base = base.filter(|base| matches!(base.scheme(), "http" | "https"));
+        let Some(base) = base.filter(|base| matches!(base.scheme(), "http" | "https")) else {
+            return Ok(prelude);
+        };
         let pages = Setup { freeze_scripts: false, before: Vec::new(), ..setup.clone() };
-        for entry in base.iter().flat_map(|_| &setup.before) {
+        for entry in &setup.before {
             let label = entry.label();
             let (Before::Visit(path) | Before::Request(Request { request: path, .. })) = entry;
-            let joined = base.as_ref().map(|base| base.join(path));
-            let Some(Ok(url)) = joined else {
-                return Err(usage(format!("[page] setup: {label}: not a path or URL")));
-            };
+            let url = base
+                .join(path)
+                .map_err(|error| usage(format!("[page] setup: {label}: {error}")))?;
             let entry = match entry {
                 Before::Visit(_) => Entry::Visit(Box::new(Load {
                     url: url.into(),
@@ -714,56 +725,58 @@ impl Prelude {
                         "headers": headers,
                         "credentials": "include",
                     });
-                    Entry::Request(url.into(), method.clone(), init)
+                    let safe = ["GET", "HEAD", "OPTIONS"]
+                        .iter()
+                        .any(|safe| method.eq_ignore_ascii_case(safe));
+                    Entry::Request(url.into(), init, safe)
                 }
             };
-            entries.push((label, entry));
+            prelude.entries.push((label, entry));
         }
-        Ok(Prelude { target: target.to_owned(), entries, ran: Cell::new(false) })
+        Ok(prelude)
     }
 
     /// Runs the entries in `page` and returns the warnings and the page errors of the pages
     /// they opened, each after the entry. An answer outside 200 to 299, a page that does not
-    /// load and a request without an answer by `deadline` fail, naming the entry. A request
-    /// other than GET is sent once: an attempt after the one that sent it fails instead.
-    pub async fn run(
-        &self,
-        page: &Page,
-        deadline: Instant,
-    ) -> Result<(Vec<String>, Vec<String>), Stop> {
-        if self.ran.replace(true) {
-            let changes = |(_, entry): &&(String, Entry)| matches!(entry, Entry::Request(_, method, _) if !method.eq_ignore_ascii_case("GET"));
-            if let Some((label, _)) = self.entries.iter().find(changes) {
-                return Err(Stop::Failed(anyhow!(
-                    "[page] setup: {label}: the page reloaded, and kit does not send this \
-                     request again"
-                )));
-            }
+    /// load and a request without an answer by `deadline` fail, naming the entry; a page that
+    /// keeps navigating is a reload, which starts the visit over. A request other than GET,
+    /// HEAD and OPTIONS is sent once: an attempt after the one that sent it fails instead.
+    pub async fn run(&self, page: &Page, deadline: Instant) -> Result<Vec<String>, Stop> {
+        if let Some(sent) = self.sent.get() {
+            let label = &self.entries[sent].0;
+            return Err(Stop::Failed(anyhow!(
+                "[page] setup: {label}: the page reloaded, and kit does not send this request \
+                 again"
+            )));
         }
-        let (mut warnings, mut errors) = (Vec::new(), Vec::new());
-        for (label, entry) in &self.entries {
+        let mut warnings = Vec::new();
+        for (index, (label, entry)) in self.entries.iter().enumerate() {
             let prefix = format!("[page] setup: {label}");
             let fail = |error: anyhow::Error| Stop::Failed(error.context(prefix.clone()));
             let status = match entry {
                 Entry::Visit(load) => {
                     let work =
                         async |page: &Page, watch: &Watch| settled(page, watch, deadline).await;
-                    match open(page, load, deadline, &work).await {
+                    match open_with(page, load, deadline, &work, true).await {
+                        // A page that never went idle leaves the target no time.
+                        Ok(_) if Instant::now() >= deadline => {
+                            let seconds = self.timeout.as_secs();
+                            return Err(fail(anyhow!("still busy after --timeout {seconds}s")));
+                        }
                         Ok(visit) => {
                             let prefixed = |text: &String| format!("{prefix}: {text}");
                             warnings.extend(visit.warnings.iter().map(prefixed));
-                            errors.extend(visit.errors.iter().map(prefixed));
+                            warnings.extend(visit.errors.iter().map(prefixed));
                             visit.value
                         }
-                        Err(Stop::Failed(error) | Stop::Reloaded(Some(error))) => {
-                            return Err(fail(error));
-                        }
-                        Err(Stop::Reloaded(None)) => {
-                            return Err(fail(anyhow!("the page kept navigating after it loaded")));
+                        Err(Stop::Failed(error)) => return Err(fail(error)),
+                        Err(Stop::Reloaded(cause)) => {
+                            let cause = cause.map(|cause| cause.context(prefix.clone()));
+                            return Err(Stop::Reloaded(cause));
                         }
                     }
                 }
-                Entry::Request(url, _, init) => {
+                Entry::Request(url, init, safe) => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     let (url, ms) =
                         (serde_json::Value::from(url.as_str()), left.as_millis().max(1));
@@ -776,10 +789,13 @@ impl Prelude {
   }},
 )"
                     );
+                    if !safe {
+                        self.sent.set(Some(index));
+                    }
                     match evaluate::<i32>(page, script).await {
                         Ok(-1) => {
-                            let seconds = left.as_secs();
-                            return Err(fail(anyhow!("no answer in {seconds}s")));
+                            let seconds = self.timeout.as_secs();
+                            return Err(fail(anyhow!("no answer within --timeout {seconds}s")));
                         }
                         Ok(status) => status,
                         Err(Stop::Failed(error)) => return Err(fail(error)),
@@ -799,29 +815,43 @@ impl Prelude {
                 page.goto("about:blank", deadline).await.map_err(Stop::Failed)?;
             }
         }
-        Ok((warnings, errors))
+        Ok(warnings)
     }
 }
 
 /// The status of the page a setup entry opened, once the navigations it started by itself,
-/// up to three, have been followed to a ready document.
+/// up to `FOLLOWS`, have been followed to a ready document; one still going after them is a
+/// reload.
 async fn settled(page: &Page, watch: &Watch, deadline: Instant) -> Result<i32, Stop> {
-    for _ in 0..3 {
+    let mut follows = 0;
+    loop {
         match evaluate::<i32>(page, STATUS.into()).await {
-            Ok(status) if watch.pending().is_none() => return Ok(status),
-            Ok(_) => {}
-            // The navigation's events may come after the error.
-            Err(Stop::Reloaded(_)) => {
-                let until = Instant::now() + Duration::from_millis(500);
-                while watch.pending().is_none() && Instant::now() < until {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+            // The frame may show a new document before its events reach kit.
+            Ok(status) if watch.pending().is_none() => {
+                let shown = page.shown(deadline).await.and_then(Result::ok);
+                let document = watch.document.lock().unwrap().0.clone();
+                if shown.map(|shown| shown.document) == document {
+                    return Ok(status);
                 }
             }
+            Ok(_) | Err(Stop::Reloaded(_)) => {}
             Err(stop) => return Err(stop),
         }
-        watch.follow(page, deadline).await?;
+        if follows == FOLLOWS {
+            let error = anyhow!("the page went on navigating after {FOLLOWS} navigations");
+            return Err(Stop::Reloaded(Some(error)));
+        }
+        follows += 1;
+        // The navigation's events may come after the error.
+        let until = Instant::now() + Duration::from_millis(500);
+        while watch.pending().is_none() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        match watch.follow(page, deadline).await {
+            Ok(_) | Err(Stop::Reloaded(_)) => {}
+            Err(stop) => return Err(stop),
+        }
     }
-    Err(Stop::Reloaded(None))
 }
 
 /// Runs `work` in a fresh tab emulated as `view` with `setup`, and starts over in a new tab, up
@@ -968,6 +998,18 @@ pub async fn open<T>(
     deadline: Instant,
     work: &impl AsyncFn(&Page, &Watch) -> Result<T, Stop>,
 ) -> Result<Visit<T>, Stop> {
+    open_with(page, load, deadline, work, false).await
+}
+
+/// `open`, where with `follows` a navigation while the page gets ready still runs `work`,
+/// which follows it, as a setup page's does.
+async fn open_with<T>(
+    page: &Page,
+    load: &Load,
+    deadline: Instant,
+    work: &impl AsyncFn(&Page, &Watch) -> Result<T, Stop>,
+    follows: bool,
+) -> Result<Visit<T>, Stop> {
     let cdp = page.cdp()?;
     let frame = cdp.mainframe().await?.context("the page has no main frame")?;
     let loads = Arc::new(Mutex::new(Loads::default()));
@@ -1039,6 +1081,7 @@ pub async fn open<T>(
     };
     let value = match ready {
         Ok(()) => work(page, &watch).await,
+        Err(Stop::Reloaded(_)) if follows => work(page, &watch).await,
         Err(stop) => Err(stop),
     };
     // The document the frame shows now decides whether a reload replaced the one that went

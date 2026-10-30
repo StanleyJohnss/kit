@@ -767,8 +767,8 @@ async fn run_view(
         notes.borrow_mut().clear();
         // The fresh tab has none of the mid-run clock steps' scripts.
         run.clock.take();
-        let (warnings, errors) = prelude.run(tab, deadline).await?;
-        notes.borrow_mut().extend(warnings.into_iter().chain(errors));
+        let warnings = prelude.run(tab, (Instant::now() + timeout).min(deadline)).await?;
+        notes.borrow_mut().extend(warnings);
         for stage in &run.steps.stages {
             let load = Load {
                 url: stage.url.clone(),
