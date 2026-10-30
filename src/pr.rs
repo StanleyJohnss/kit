@@ -488,14 +488,18 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();
     }
+    // Before the PATCH, so a failed fetch changes nothing on the server; against the base the
+    // PR will have.
+    let up_to_date = match args.from_base {
+        true => has_base(repo, &pr, args.base.as_deref().unwrap_or(&pr.base.name))?,
+        false => true,
+    };
     let mut pr = if change == json!({}) { pr } else { patch(repo, &pr, change)? };
     // With --from-base: the new head, or None when the branch had the base's head already.
     let mut updated = None;
-    if args.from_base
-        && let Some(new) = from_base(repo, &pr)?
-    {
-        updated = Some(new.head.sha.clone());
-        pr = new;
+    if !up_to_date {
+        pr = from_base(repo, &pr)?;
+        updated = Some(pr.head.sha.clone());
     }
     if ctx.json {
         let mut value = serde_json::to_value(&pr)?;
@@ -512,18 +516,23 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     Done { number: pr.number, action: "updated", url: pr.html_url, detail }.print(false)
 }
 
-/// Merges the base into the open PR's branch on the server, Gitea's update, and reads the PR
-/// again; None when git, after a fetch, finds the base's head in the PR's head already (Gitea
-/// recomputes `merge_base` in the background, so it can lag). A conflict exits 1 with the hint
-/// to merge with `kit task sync`.
-fn from_base(repo: &Repo, pr: &Pull) -> Result<Option<Pull>> {
-    let (root, number) = (&repo.root, pr.number);
-    fetch(root, &pr.base.name)?;
-    git(root, &["fetch", "-q", "origin", &format!("refs/pull/{number}/head")])?;
-    // A SHA the fetch did not bring, after a push in between, fails the check: Gitea decides.
-    if git(root, &["merge-base", "--is-ancestor", &pr.base.sha, &pr.head.sha]).is_ok() {
-        return Ok(None);
+/// Whether the PR's head has the head of `base` already, by git after fetching both branches:
+/// Gitea recomputes `merge_base` in the background, so it can lag. A branch head other than the
+/// one the API reported, after a push in between, counts as not, and Gitea's update decides.
+fn has_base(repo: &Repo, pr: &Pull, base: &str) -> Result<bool> {
+    let root = &repo.root;
+    let base = fetch(root, base)?;
+    let head = fetch(root, pr.head.branch())?;
+    if git(root, &["rev-parse", &head])? != pr.head.sha {
+        return Ok(false);
     }
+    Ok(git(root, &["merge-base", "--is-ancestor", &base, &pr.head.sha]).is_ok())
+}
+
+/// Merges the base into the open PR's branch on the server, Gitea's update, and reads the PR
+/// again. A conflict exits 1 with the hint to merge with `kit task sync`.
+fn from_base(repo: &Repo, pr: &Pull) -> Result<Pull> {
+    let number = pr.number;
     let endpoint = format!("{}/update?style=merge", path(number));
     if let Err(error) = repo.send("POST", &endpoint, &json!({})) {
         if error.to_string().contains(": 409 ") {
@@ -536,7 +545,7 @@ fn from_base(repo: &Repo, pr: &Pull) -> Result<Option<Pull>> {
         }
         return Err(error);
     }
-    read(repo, number).map(Some)
+    read(repo, number)
 }
 
 #[derive(Serialize)]
@@ -564,10 +573,8 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     same_head(&typed, &pr.head.sha).map_err(|error| anyhow!("#{number}: {error}"))?;
     // The head kit will merge: the SHA typed, or the update's merge commit on top of it.
     let mut head = typed.clone();
-    if args.update
-        && let Some(updated) = from_base(repo, &pr)?
-    {
-        pr = updated;
+    if args.update && !has_base(repo, &pr, &pr.base.name)? {
+        pr = from_base(repo, &pr)?;
         if pr.head.sha != typed {
             let commit =
                 repo.get(&format!("repos/{{owner}}/{{repo}}/git/commits/{}", pr.head.sha))?;

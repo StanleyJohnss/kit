@@ -603,9 +603,9 @@ async fn capture(
     files: &mut Vec<FileResult>,
 ) -> Result<()> {
     let visit = page::visit(browser, load, view, async |page| {
-        let _: bool = evaluate(page, HIDE_CARET.into()).await?;
+        let _: bool = evaluate(page, hide_caret()).await?;
         let options = serde_json::to_string(&plan.prepare).unwrap_or_default();
-        let script = format!("({PREPARE})({options}, {FULL_PAGE_SIZE})");
+        let script = format!("({PREPARE})({options}, {FULL_PAGE_SIZE}, {OPEN_ROOTS})");
         if let Some(selector) = evaluate::<Option<String>>(page, script).await? {
             let error = format!("--hide or [page] hide {selector}: not a CSS selector");
             return Err(Stop::Failed(usage(error)));
@@ -723,25 +723,43 @@ fn sent_format(plan: &Plan) -> Format {
     if plan.slice.is_some() || plan.look { Format::Png } else { plan.format }
 }
 
-/// What Playwright does before a screenshot: a style without the text caret in the document,
-/// its shadow roots and the frames kit can reach.
-const HIDE_CARET: &str = "(() => {
-  const hide = (root) => {
-    const document = root.ownerDocument || root;
-    const style = document.createElement('style');
-    style.textContent = '*:not(#kit-caret.kit-caret) { caret-color: transparent !important; }';
-    (root.head || root.documentElement || root).appendChild(style);
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (node.shadowRoot) hide(node.shadowRoot);
-      try {
-        if (node.contentDocument) hide(node.contentDocument);
-      } catch {}
+/// The script that hides the text caret before a capture, as Playwright does, in the document,
+/// its open shadow roots and the same-origin frames kit can reach.
+fn hide_caret() -> String {
+    format!("({HIDE_CARET})({OPEN_ROOTS})")
+}
+
+/// The caret rule is a constructed sheet: a page CSP without 'unsafe-inline' refuses a
+/// `<style>` element and logs the refusal as a console error, and a CSP does not govern a
+/// constructed sheet. A sheet cannot be adopted by another document, so each frame's document
+/// gets its own, made by its own window.
+const HIDE_CARET: &str = "(openRoots) => {
+  const hide = (document) => {
+    const sheet = new document.defaultView.CSSStyleSheet();
+    sheet.replaceSync('*:not(#kit-caret.kit-caret) { caret-color: transparent !important; }');
+    for (const root of openRoots(document)) {
+      root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+      for (const frame of root.querySelectorAll('iframe, frame, object')) {
+        try {
+          if (frame.contentDocument) hide(frame.contentDocument);
+        } catch {}
+      }
     }
   };
   hide(document);
   return true;
-})()";
+}";
+
+/// A document and its open shadow roots, nested ones included.
+const OPEN_ROOTS: &str = "(document) => {
+  const roots = [document];
+  for (let index = 0; index < roots.length; index++) {
+    for (const element of roots[index].querySelectorAll('*')) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+    }
+  }
+  return roots;
+}";
 
 /// The captures of one view: the matches of `--selector`, the `--clip` box, the whole page or
 /// the viewport.
@@ -885,9 +903,9 @@ pub async fn element_clip(
 }
 
 /// `--hide`, the `[page]` hide list and `--unstick`, given the page's size, in the document and
-/// its open shadow roots; it returns the first selector the browser does not parse, or null. A
-/// hidden element keeps its space (`visibility: hidden`). Sticky elements become static. Fixed
-/// ones in the viewport become absolute with their size, without transitions, as far from the
+/// its open shadow roots (`OPEN_ROOTS`); it returns the first selector the browser does not
+/// parse, or null. A hidden element keeps its space (`visibility: hidden`). Sticky elements
+/// become static. Fixed ones in the viewport become absolute with their size, without transitions, as far from the
 /// left of the page as from the left of the viewport and at the same distance from the top of
 /// the page as from the top of the viewport, or from the bottom when their middle is below the
 /// middle of the viewport: a full-height sidebar stays at the top. A fixed element with a size
@@ -895,13 +913,8 @@ pub async fn element_clip(
 /// it would enlarge the page, and left fixed it would be painted under the first viewport of a
 /// capture beyond it. A fixed element with no size, such as a wrapper of toasts, is moved like
 /// the others.
-const PREPARE: &str = "(options, [, pageHeight]) => {
-  const roots = [document];
-  for (let index = 0; index < roots.length; index++) {
-    for (const element of roots[index].querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-    }
-  }
+const PREPARE: &str = "(options, [, pageHeight], openRoots) => {
+  const roots = openRoots(document);
   if (options.hide.length) {
     const sheet = new CSSStyleSheet();
     for (const selector of options.hide) {

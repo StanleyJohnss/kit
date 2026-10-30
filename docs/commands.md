@@ -90,13 +90,21 @@ come from the transcript study described there.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
   cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
+- Chromium is `KIT_CHROMIUM`, else the newest Playwright build (the headless shell first),
+  else the system Chrome. WebKit is `KIT_WEBKIT`, a build's `pw_run.sh`, else the newest
+  complete `webkit-<build>` in the Playwright cache: `PLAYWRIGHT_BROWSERS_PATH`, else
+  `~/.cache/ms-playwright` on Linux and `~/Library/Caches/ms-playwright` on the Mac. A
+  `KIT_CHROMIUM` or `KIT_WEBKIT` that is not an executable file counts as missing.
 
 ## kit doctor
 
-One line per program (Chromium, ffmpeg, ffprobe, tea, git): version, path and, for Chromium,
-where the path came from. Then the project (name, root, Gitea slug, `kit.toml`), the output
-directory and why it was chosen, the state directory and the proxy. A missing program gets a
-line with what to install, and the command exits with 3.
+One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git): version, path and, for
+Chromium and WebKit, where the path came from. WebKit's version is the build number from its
+directory's name, because running `pw_run.sh` starts a browser. Then the project (name, root,
+Gitea slug, `kit.toml`), the output directory and why it was chosen, the state directory and
+the proxy. A missing program gets a line with what to install, and the command exits with 3.
+WebKit is optional: a missing WebKit gets `missing (optional)` and `"optional": true` in
+`--json` but no exit 3; a command that needs it exits 3 itself.
 
 ## kit shot — screenshots
 
@@ -235,7 +243,8 @@ Flags, with what agents used in ~480 scratch scripts:
   every animation to MS milliseconds from its start, so two captures with the same `--at` are
   identical; a scroll-driven animation keeps its scroll position. With `--selector` the
   animations stop before kit scrolls to the match and measures it. The text caret is always
-  hidden.
+  hidden, also on pages whose CSP refuses inline styles: kit adds a constructed stylesheet,
+  which a CSP does not govern.
 - `--wait-for CSS` waits until an element is visible: a box that is not empty and no
   `visibility: hidden`.
 - `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
@@ -516,10 +525,24 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
   text of open shadow roots follows the element's own in both forms, not where its host
   stands (`Total due 12 €` for `Total <x-price> due` with `12 €` in its shadow root), and a
   hidden `in` element has none. FAIL prints the first 120 characters of the text searched.
-- `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
-  `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
-  a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the
-  whole URL as it is (`**/checkout?step=*`). FAIL prints the URL.
+- `expect-url = "GLOB"`: the page's whole URL matches GLOB as Playwright's `page.route` and
+  `waitForURL` read it. `*` matches within a path segment, `**` across `/`, `**/` any number
+  of whole segments and `{a,b}` either word; `\` escapes the next character, and `?` and the
+  rest are literal. A GLOB that starts with `*` or names an about:, data:, chrome:, edge: or
+  file: scheme stays as it is (`**/checkout?step=*`); any other is resolved against the target
+  with its glob characters kept and its literal text, inside `{a b,c}` and `\ ` too,
+  percent-encoded as the browser does, so `expect-url = "#/settings"` checks a hash route,
+  `./*/edit` a page under the target's folder and `/search?q=hello world` the encoded URL. An
+  escaped `\?` still starts the query. Only GLOB's own text is a glob: braces or backslashes in
+  the target's URL match themselves. These exit 2:
+  - a nested or unmatched brace;
+  - a GLOB the target cannot resolve, such as any relative GLOB on `about:blank`, where
+    Playwright would match the text as it is;
+  - a `{…}` group or escape that reaches from the host into the path, or holds `?` or `#` in
+    the path or `#` in the query;
+  - non-ASCII text in a host with glob characters (write it in punycode).
+
+  FAIL prints the URL.
 - `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included, as in
   Playwright's `toHaveCount`. FAIL prints the count.
 - `expect-focus = "CSS"`: the focused element matches, looking through open shadow roots and
@@ -1222,9 +1245,11 @@ when `--body-file` or `--replace` gives it, and combines with every option but `
 
 `--from-base` merges the base into the PR's branch on the server, Gitea's
 `pulls/N/update?style=merge` (`POST pulls/N/update` ran 40 times on box), after the other
-options' changes. A PR that is not open exits 1 before any change. kit fetches the base and
-`refs/pull/N/head` and asks git whether the base's head is in the PR's head, since Gitea
-recomputes the PR's merge base in the background; when it is, nothing changes and kit prints
+options' changes. A PR that is not open exits 1 before any change. Also before any change,
+kit fetches the base (the one `--base` names, if given) and the PR's head branch and asks git
+whether the base's head is in the head the API reported, since Gitea recomputes the PR's merge
+base in the background; a head branch that moved since counts as behind, and Gitea's update
+decides. When the base's head is there, the update is skipped and kit prints
 `#N updated URL up to date`, otherwise it reads the PR again after the update and prints
 `#N updated URL head SHA`. `--json` adds `updated_head`, the new head SHA or `null` when up to
 date. A conflict (Gitea's 409) exits 1 with the hint to merge in the task's worktree with
@@ -1323,6 +1348,52 @@ bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
 /home/me/dev/app/.claude/worktrees/demo ag/demo
 ```
 
+**`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
+worktree `.claude/worktrees/NAME` or by default the current one. On box agents merged origin/main
+into task branches by hand 354 times and worked through conflicts in 368 commands; marker greps,
+`resolve.py` and `git merge-tree` ran ~530 times. It
+
+- refuses with exit 2 on a detached HEAD, on origin's default branch, when a merge is already
+  in progress, or when NAME has no worktree; with tracked changes (`git diff HEAD`) it exits 1
+  listing them, and never stashes;
+- reads origin's default branch from `git ls-remote --symref origin HEAD`, as `start` does,
+  fetches it and merges the fetched commit with `git merge --no-edit` and git's usual message (`Merge remote-tracking branch 'origin/main' into feat/x`); a branch
+  without commits of its own fast-forwards. It never rebases, since the branch is published,
+  and never pushes;
+- prints `up to date` when the branch has every commit already, or one line with the count of
+  commits merged and of files the merge changed;
+- on conflicts leaves the merge in progress to resolve, prints one line per unmerged file with
+  the line ranges of its conflict markers (as long as the file's `conflict-marker-size`
+  attribute, 7 by default), or the kind of conflict where it has none
+  (`deleted by them`, `added by us`, a binary file's `both modified`), and exits 1;
+- `--json` prints `branch`, `onto`, the full `sha`, `commits`, `files` and `conflicts` (`path`,
+  `kind`, `lines` as `[start, end]` pairs).
+
+```
+merged origin/main 3f2a9c1 into feat/x: 12 commits, 30 files
+conflict src/app.rs: 40-52, 300-310
+conflict docs/old.md: deleted by them
+```
+
+**`kit task sync --check [BRANCH...] [--onto REF]`** predicts the same merge without making it:
+for the current branch, or each BRANCH, `git merge-tree --write-tree` (git 2.38+) merges it with
+origin's default branch, fetched, or REF. BRANCH is a branch, any commit, or a task NAME: a
+BRANCH that names no commit stands for `branch_prefix` + NAME, the prefix taken as `start`
+takes it (the `kit.toml` around the current directory, else origin's). `origin/X` as REF is fetched
+first, and `origin/HEAD` is origin's default branch; a branch origin lacks exits 2, a fetch that
+fails otherwise (network, access) exits 1 with git's error. It writes only objects, so the
+worktree, the index, HEAD and the branches stay as they were. It prints one line per branch:
+the conflicted files, `clean` with how many commits it is behind, or `error:` with git's one-line
+reason for a branch git refuses to merge (unrelated histories), and goes on with the others.
+It exits 1 when any branch conflicts or fails; an unknown BRANCH or REF exits 2, a git older
+than 2.38 exits 1 once, naming the version it needs. `--json` prints an array of
+`branch`, `onto`, `behind`, `conflicts` and `error`.
+
+```
+feat/x clean, 3 behind origin/main
+feat/y conflicts with origin/main: src/app.rs, docs/old.md
+```
+
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
 checked out in `.claude/worktrees/NAME`, or on a detached HEAD the `branch_prefix` of that
 worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current
@@ -1369,9 +1440,10 @@ deleted runtime/kit-pr/
 
 **`kit task land NAME --drop`** removes a task whose work was dropped (an option the owner
 turned down, a PR closed unmerged), unmerged as it is. It throws work away, so run it only after
-the owner chose to drop that work. The task's branch is PREFIX+NAME, with the `branch_prefix`
-of the worktree's `kit.toml`, else the one `land` falls back to, whatever the worktree has
-checked out. It
+the owner chose to drop that work. The task's branch is PREFIX+NAME as `start` named it, by
+the `kit.toml` around the current directory, else origin's, whatever the worktree has checked
+out or its own `kit.toml` says. Before it closes or deletes anything it decides what refuses
+and what stays; a worktree whose folder is gone holds nothing to lose. It
 
 - refuses, deleting nothing, as `land` does when the current directory is inside the task's
   worktree or the branch is origin's default branch or the main checkout's (exit 2), when the
@@ -1383,8 +1455,8 @@ checked out. It
 - deletes the remote branch at the SHA `git ls-remote` showed, with `--force-with-lease`, so a
   push in between keeps it;
 - removes the task's worktree with `git worktree remove`, without `--force`; a detached HEAD
-  goes only when it is in the local branch or the remote tip it deleted, and the line names
-  its SHA; any other detached HEAD keeps the worktree, and with it `runtime/NAME/`, since it
+  goes only when it is in the local branch or the remote tip it deletes (fetched first when it
+  is not here), and the line names its SHA; any other detached HEAD keeps the worktree, and with it `runtime/NAME/`, since it
   may hold a later task with the same name;
 - deletes the local branch with `git branch -D`;
 - keeps another worktree with the branch checked out, and then the local branch and

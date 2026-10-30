@@ -3,18 +3,18 @@
 //! matching names, which killed the agent's own shell.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::project::state_dir;
@@ -224,6 +224,14 @@ fn group_exists(pgid: i32) -> bool {
     pgid > 1 && exists(-pgid)
 }
 
+/// Whether kit can still signal a process in the group `pgid`: unlike `group_exists`, a group
+/// left only with processes kit may not signal, such as sudo's, counts as gone, since kit
+/// cannot end them anyway.
+fn group_signalled(pgid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists and may be signalled.
+    pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0
+}
+
 /// Signal 0 to a pid, or to a group as a negative number: whether it exists.
 fn exists(target: i32) -> bool {
     // SAFETY: signal 0 only checks that the target exists and may be signalled.
@@ -330,6 +338,140 @@ pub fn signal_group(pgid: i32, signal: i32) {
         // SAFETY: kill has no memory effects; a group that is gone gives ESRCH.
         unsafe { libc::kill(-pgid, signal) };
     }
+}
+
+/// How long a group `stop_group` or `stop_orphans` ends gets between SIGTERM and SIGKILL.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// Stops the groups that a run kit was killed in left behind without a chance to end them:
+/// their pidfiles, `<prefix><kit pid>-<name>`, name a kit that is gone.
+pub fn stop_orphans(prefix: &str) -> Result<()> {
+    for name in list(prefix)? {
+        let kit = name[prefix.len()..].split('-').next().and_then(|pid| pid.parse().ok());
+        if kit.is_some_and(|pid| !alive(pid))
+            && let Some(record) = stop(&name, GRACE)?
+        {
+            let _ = writeln!(io::stderr(), "kit: stopped {name}, pid {}", record.pid);
+        }
+    }
+    Ok(())
+}
+
+/// How `finish` stopped waiting for a group's leader.
+pub enum End {
+    /// The leader exited.
+    Exited,
+    /// The deadline passed.
+    TimedOut,
+    /// kit caught a signal.
+    Interrupted,
+}
+
+/// How `finish` ends a process group.
+pub enum Stop {
+    /// SIGKILL to the group at once on a timeout, a signal or an error. A leader that exits by
+    /// itself is only reaped: what it left in its group goes on, as the ProxyCommand that ssh's
+    /// ControlMaster still uses.
+    Kill,
+    /// After the leader exits, SIGKILL to what it left behind; on a timeout, a signal or an
+    /// error, `stop_group`.
+    Grace,
+}
+
+/// Waits for the group's leader, `child`, until `deadline` or a signal, then ends its process
+/// group as `stop` says. Returns how the wait ended, the leader's status and the seconds until
+/// then; when the wait failed, its error.
+pub fn finish(
+    child: &mut Child,
+    started: Instant,
+    deadline: Instant,
+    stop: Stop,
+) -> Result<(End, ExitStatus, f64)> {
+    let pid = child.id() as libc::pid_t;
+    let end = wait(pid, deadline);
+    let seconds = started.elapsed().as_secs_f64();
+    let exited = matches!(end, Ok(End::Exited));
+    let status = match (stop, exited) {
+        (Stop::Grace, false) => stop_group(child),
+        (Stop::Kill, true) => child.wait().with_context(|| format!("waiting for pid {pid}")),
+        // Not reaped yet, the leader still names its group: end the group, what the leader
+        // left behind with it.
+        (Stop::Grace, true) | (Stop::Kill, false) => {
+            signal_group(pid, libc::SIGKILL);
+            child.wait().with_context(|| format!("waiting for pid {pid}"))
+        }
+    };
+    let end = end?;
+    Ok((end, status?, seconds))
+}
+
+/// Ends the process group `child` leads: SIGTERM and 5 s for its cleanup, then SIGKILL to what
+/// is left. Returns the leader's status.
+pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
+    let pid = child.id() as libc::pid_t;
+    signal_group(pid, libc::SIGTERM);
+    let grace = Instant::now() + GRACE;
+    let mut status = None;
+    while Instant::now() < grace {
+        // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
+        if status.is_none() {
+            match exited(pid) {
+                // Reaped, the leader leaves its group, and no new process takes the group's id
+                // while the group has members, so -pid still names only this group.
+                Ok(true) => match child.wait() {
+                    Ok(exit) => status = Some(exit),
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+        if status.is_some() && !group_signalled(pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Unless it is reaped above, the leader still names its group.
+    if status.is_none() || group_signalled(pid) {
+        signal_group(pid, libc::SIGKILL);
+    }
+    match status {
+        Some(status) => Ok(status),
+        None => child.wait().context("waiting for a process group's leader"),
+    }
+}
+
+/// Waits until the process exits, `deadline` passes or kit gets a signal.
+fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
+    loop {
+        if exited(pid)? {
+            return Ok(End::Exited);
+        }
+        if interrupted() != 0 {
+            return Ok(End::Interrupted);
+        }
+        if Instant::now() >= deadline {
+            return Ok(End::TimedOut);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether the process has exited, without reaping it: until it is reaped its pid, the id of
+/// its process group, cannot pass to another process.
+fn exited(pid: libc::pid_t) -> Result<bool> {
+    // SAFETY: waitid writes only into `info`; a zeroed siginfo_t is valid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(anyhow!(error).context(format!("waiting for pid {pid}")));
+    }
+    // SAFETY: waitid filled in the pid of an exited child, or left it zero.
+    Ok(unsafe { info.si_pid() } != 0)
 }
 
 /// The pidfile of `name`, which must stay a plain file name inside the pids directory.
