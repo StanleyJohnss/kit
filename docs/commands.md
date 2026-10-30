@@ -141,7 +141,8 @@ come from the transcript study described there.
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
     `dashes`, whether it reports dashes, `widths`, the widths it checks, `indexable`,
-    whether search engines may index the live site (by default `true`), and
+    whether search engines may index the live site (by default `true`), `skip`, the browser
+    checks it leaves out, `script`, a project's own check run in each page, and
     `[[site.expect]]`, the status and headers paths of the live site must answer;
   - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
     `kit task`;
@@ -2527,7 +2528,35 @@ seconds (30 by default):
   `BatchMode=yes` unless `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` names another). A
   git call that takes longer than 15 seconds or the time left is stopped with its process
   group. A failed call shows git's first error line, and so does a stopped one before git
-  ever answered; after an answer, a stopped call leaves the last answer as what kit saw.
+  ever answered; after an answer, a stopped call leaves the last answer as what kit saw;
+- `--host ALIAS` with `--url`, `--port`, `--file` (with its markers, `--nonempty` and
+  `--tail`), `--pid` or `--gone`: the same check runs on the host (an alias from
+  `~/.ssh/config`, or `USER@HOST`) every 2 seconds, as POSIX sh that kit builds and quotes and
+  feeds to `sh -s` over ssh, as `kit ssh read` does; it only reads. Each ssh call runs with
+  `BatchMode=yes` in a process group of its own, is bounded by the time left and connects
+  within `ConnectTimeout` of at most 10 seconds; after an answer, none starts with less than
+  a second left. The checks share one connection: the first ssh starts a master
+  (`ControlMaster=auto`, its socket in `/tmp/kit-UID-ssh/`, one per wait) that ends when the
+  wait does (`ssh -O exit`, stopped after 5 seconds), or 10 seconds after its last check. A
+  check cut short by the time left or a signal kills its ssh alone, so the master and its
+  ProxyCommand stay; an ssh killed by a signal kit did not send is one failed check. The
+  checks write no pidfile: the wait first stops the ssh of reads a killed kit left.
+  The host needs curl for `--url` (sent as given, with `-g`; a request takes at most 5
+  seconds), bash's `/dev/tcp` or `nc -z` for `--port` (its 127.0.0.1 or ::1; nc also when
+  bash was built without `/dev/tcp`), awk, `tail`, `head`, `wc` and `cksum` for markers,
+  `tail` and `cut` for `--tail`, and `pgrep` with `-a`, `-f` and `-u` for `--gone`; a host
+  without one exits 3. `--file` alone tests `-e` and `-s`; the size it prints comes from
+  `stat -c`, and markers fall back to `wc -c` without it. There `--match` and `--gone` are
+  POSIX extended regular expressions (awk's and `pgrep -f`'s), and a pattern the host rejects
+  exits 2. A line ends at `\n` (a `\r` before it is dropped); a check reads at most 64 MiB,
+  and the next one goes on at once; a file that shrank, got another inode, or whose 64 bytes
+  before where the last check stopped changed is read again from its start. `--tail` prints
+  at most 2 KiB of each line. `--gone` matches the ssh user's processes, without the check's
+  own shell and its parent, sshd's session. What ssh says when it fails, such as a refused
+  connection, is what kit saw, and the wait goes on. `--until`, `--changed`, `--ref` and
+  `--quiet` with `--host` exit 2, and so does an alias that is empty, starts with `-` or holds
+  whitespace.
+  The line and `target` in `--json` start with `ALIAS: `, and `--json` adds `host`.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:
@@ -2551,6 +2580,8 @@ $ kit wait --gone 'sleep 30' --timeout 40
 /sleep 30/ no process matches /sleep 30/ after 27.1s
 $ kit wait --timeout 60 --until -- sh -c 'curl -fsS localhost:8080/health'
 sh -c curl -fsS localhost:8080/health exit 0 on run 3, last line: ok after 2.2s
+$ kit wait --host web --url http://127.0.0.1:8080/health --timeout 60
+web: http://127.0.0.1:8080/health answered 200 OK after 4.1s
 ```
 
 The line names the marker found, with its line number and text; kit exits with 0 for any
@@ -2694,11 +2725,18 @@ when the dev server reloads the page). The problems, one line each, after the pa
 /integrations/ duplicate: p.int-text "Route AppDock app requests for approval." 2 times
 / forbidden "beta": p "This is a beta release of the dashboard …"
 / anchor: a "Pricing" -> #pricing: no such element
+/ h1: 2 (h1.hero "Ship apps to every device", h1.x "Pricing")
+/about/ description: none
+/ img: img.logo /a/logo.png did not load
+/ link: a "Docs" -> /docs/old/: status 404
+/blog/ og:image /og/blog.png: status 404
+/ script: no pricing table
 / 360 overflow 28px: div +28
 / console error: analytics failed to load
 / axe color-contrast: main > p and 2 more: Element has insufficient color contrast of 1.91 (…
 /gone.html status 404
 /about.html no problems
+/kit-no-such-page-5f3a91c2 status 200, not 404
 kit: problems on 4 of 22 pages
 ```
 
@@ -2744,10 +2782,76 @@ kit: problems on 4 of 22 pages
 - `axe failed`: the audit itself failed, such as when the page's own axe-core is running, one
   line per message with the widths it failed at, as `axe failed (390): …`; the width's other
   checks stand;
+- `h1: none`, and `h1: N (h1.hero "…", h1.x "…")` with the first three when there are more:
+  an HTML page must render one h1 outside `[role=img]` mockups. A screen-reader h1 counts, an
+  h1 in a hidden box (a form's other states) does not;
+- `description: none`: an HTML page without `<meta name="description">` with content;
+- `img: img.logo /a/logo.png did not load`: an image whose current source fired an error
+  event and shows nothing. An SVG with only a `viewBox`, which loads with no natural width, an
+  image without a source and a lazy image that has not started loading are left out. A URL on
+  the page's origin prints as its path. On a page that replaced kit's record of failed loads,
+  a non-SVG image that finished with no natural width counts instead;
+- `link: a "Docs" -> /docs/old/: status 404`: a link (`a` or `area`, outside `[role=img]`
+  mockups, hidden or not) to the page's own origin, without its fragment, that does not
+  resolve, on each page that has it. After the browser run kit asks each distinct link once
+  over HTTP, 8 at a time, following redirects: HEAD, and GET after a HEAD that failed (a
+  timeout too) or answered 4xx or 5xx, since some servers refuse, mishandle or hang on HEAD;
+  the last answer must be 2xx. The pages the
+  browser opened with 2xx or a status it does not know, and the URLs they ended at, count as
+  links that resolve; a listed page that answered 404 or failed to open does not, so the pages
+  that link to it say so too. A page that redirected to another origin has its links checked
+  there, and they print as full URLs. A failed request prints `did not load: …`;
+- `og:image: none` and `og:image /og/card.png: status 404`, or `text/html, not an image`: an
+  HTML page's `<meta property="og:image">` must name an image that loads with an `image/*`
+  type. An image on the page's production site, the origin of `--live` or of that page's
+  `<link rel="canonical">` or `og:url`, has its path and query moved onto the origin the page
+  has, TARGET's unless it redirected, as a sitemap's URLs are, so the card a local build will
+  publish is checked there; so does an image on any origin when the page names no production
+  site and there is no `--live`. Otherwise an image on another origin, such as a CDN, is
+  fetched as it is. Each image is fetched once. An image that is not an http(s) URL, such as
+  a `data:` URL, gets `og:image data:image/png;base64,…: not an http(s) URL`, the value cut
+  to 60 characters;
+- the link, image and 404 requests send TARGET's user name and password to TARGET's origin
+  and to the same host and port upgraded from http to https, never to another host or port
+  and never from https down to http. They send `[page] cookies` where the browser would:
+  to TARGET's host at any scheme and port, and, when TARGET is https or a loopback host
+  (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
+  replayed for these requests, so a link that needs the login a setup step makes gets the
+  answer a guest gets. A GET that answers 5xx or 429, or fails to connect or send other than
+  by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
+  after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1
+  second;
+- `script: TEXT` and `script error: …`: what `[site] script` found, below;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
   `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
   `script failed: ...` when a check's script threw.
+
+After the pages, kit asks TARGET for `/kit-no-such-page-` and 8 random hex digits, which must
+answer 404 after redirects: a site that answers every path with 200, as a single-page app's
+fallback does, gets the report `/kit-no-such-page-5f3a91c2 status 200, not 404`. The report
+prints and counts as a page, with `no problems` when the site answers 404.
+
+`skip` in `[site]` leaves out the checks it names: `h1`, `description`, `images`, `links`,
+`404` and `og-image`; another name exits 2. `--live` keeps its own Open Graph check.
+
+`script` in `[site]` is a project's own check without a scratch script: the body of an async
+function, as a steps file's `js`, run in each page at each width after kit's checks, with
+`kit` holding the view (`scheme`, `width`, `height`, `mobile`). It returns the page's
+problems: a string, an array of them, or nothing (`null`, `undefined`, an empty array);
+each becomes a `script: TEXT` line, and empty strings and `null` items are left out. A script
+that throws gives `script error: TypeError: …` on that page. kit compiles it on the blank
+page first, so a syntax error exits 2 before a server starts, and so does an empty script:
+
+```toml
+[site]
+skip = ["og-image"]
+script = """
+const price = document.querySelector('[data-price]');
+if (location.pathname === '/pricing/' && !price) return 'no price on the pricing page';
+return kit.mobile && document.querySelector('.desktop-menu:not([hidden])') ? 'desktop menu on a phone' : [];
+"""
+```
 
 The text checks read the visible text of the document: text inside `[role=img]` mockups,
 `[inert]` and `aria-hidden` boxes, hidden text, text in a box under 2 px and screen-reader
@@ -2766,7 +2870,9 @@ bounds the browser slot, each sitemap and each page load.
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
 The certificate is checked on every request: an expired one, or one for another host, shows as
-`did not load`. The results come after TARGET's, one per URL, with paths on URL:
+`did not load`. Redirects are followed by hand, 10 at most: a longer chain is `did not load:
+more than 10 redirects`, and a redirect without a `Location` header `did not load: status 301
+at URL without a Location`. The results come after TARGET's, one per URL, with paths on URL:
 
 ```
 $ kit site check --live https://verifio.example
@@ -2886,6 +2992,53 @@ http://kit.test/ note: origin kit.test at 127.0.0.1
 / no problems
 kit: problems on 1 of 4 pages
 ```
+
+### kit site status — a status sweep over URLs
+
+`kit site status URL... [--resolve HOST:IP] [--cacert FILE] [--header 'Name: value']...
+[--method GET|HEAD] [--expect 200,410] [--timeout 10]` asks each URL once, follows its
+redirects and prints one line per URL in the order given, 8 URLs at a time, in place of a
+`curl -w` loop with `openssl` and `dig` beside it:
+
+```
+$ kit site status https://example.com http://astro.build https://expired.badssl.com/
+https://example.com/ 200 0.37s cert 2026-12-25 (56 days) 172.66.147.243
+http://astro.build/ 301 -> https://astro.build/ 200 0.59s cert 2027-01-16 (77 days) 104.18.0.156
+https://expired.badssl.com/ did not load: error sending request for url (https://expired.badssl.com/): …
+kit: 1 of 3 URLs did not load or answered 400 or above
+```
+
+A URL is `http://` or `https://`, or a host and port such as `localhost:4321/x`, which gets
+`http://`; anything else exits 2. The line holds each redirect's status and the URL it leads
+to, up to 10 redirects, then the final status, the seconds until its headers arrived, the
+final host's certificate over https with its expiry day and the days left, and the final
+host's IP. The certificate is that of the final host and port. The IP is the pinned one of
+`--resolve`, else the first address the local resolver gives within `--timeout`, looked up
+once per host name in a sweep: through the proxy, the proxy resolves the name for itself and
+may reach another address. A URL that does not load prints the redirects it followed, then
+`did not load:` and why: the request's error, `more than 10 redirects`, or `status 301 at URL
+without a Location`; `--json` keeps those redirects in `hops`. The requests are those of
+`kit site check --live`: its client and user agent, the platform's certificate check, so an
+expired certificate or one for another host does not load, and no body read. Each URL gets a
+client of its own that opens a connection with a full handshake for each request, so each
+certificate is known to belong to its host and port. `--method HEAD` sends HEAD to every hop.
+`--timeout` bounds each request and each address lookup; a lookup that timed out leaves the
+IP out for every URL that ends on the host.
+
+Redirects are always followed, so `--expect` lists final statuses, such as `200,410` for a
+sweep where removed pages must answer 410; a 301 never ends a chain. A URL that did not load,
+and a final status outside `--expect` (any status below 400 without it), exit 1 after every
+line has printed. A certificate that expires within 14 days, on the final host or a host a
+redirect passed through, is a `warning:` line after the first URL that reached that host and
+port, which leaves the exit code alone.
+`--resolve`, `--cacert` and `--header` work as in origin mode: HOST is one of the URLs' hosts,
+a bare IP pins the first URL's host, and the headers go to `https://` URLs on HOST, else on
+the first URL's host. `--json` prints an array with one object per URL: `url`, `status`, `hops`
+(`[{status, url}]`, each redirect and the URL that gave it), `final`, `seconds`,
+`certificate` (`{expires, days}`), `ip` and `error`, each `null` when it is unknown, and
+`certificates` (`[{host, expires, days}]`), the certificate of each https host the URL and
+its redirects reached, HOST:PORT on a port other than 443. A user name and password in a URL
+stay out of the output.
 
 ## kit run — builds and tests with their whole output
 

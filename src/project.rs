@@ -435,6 +435,14 @@ fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `/tmp/kit-<uid>-ssh`, private to this user, for ssh's control sockets: a socket's path must
+/// stay under 104 bytes, which the Mac's temporary directory leaves too little room for.
+pub fn socket_dir() -> Result<PathBuf> {
+    let dir = PathBuf::from(format!("/tmp/kit-{}-ssh", uid()));
+    private_dir(&dir)?;
+    Ok(dir)
+}
+
 pub fn uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }

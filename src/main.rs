@@ -104,7 +104,8 @@ enum Command {
     /// Run read-only SQL with psql, locally or in a docker container.
     #[command(subcommand)]
     Db(db::Command),
-    /// Site checks: every page's response, errors, sideways overflow and text.
+    /// Site checks: every page's response, errors, sideways overflow and text; a status sweep
+    /// over URLs.
     #[command(subcommand)]
     Site(site::Command),
     /// Gitea issues: show, comment, edit, close, open and file.
