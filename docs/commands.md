@@ -1679,31 +1679,36 @@ test it before the merge, without touching the task's branch or worktree: acme's
 REF (taken as `sync --check` takes it) into the current worktree's HEAD with
 `git merge-tree --write-tree`, commits the merged tree with `git commit-tree` (two parents, no
 ref, kit's identity, no signature) and checks the commit out on a detached HEAD at
-`candidate/NAME` in kit's output directory (`runtime/kit/candidate/NAME` of the current
-worktree, or `$CLAUDE_JOB_DIR/tmp/kit/candidate/NAME` in a job), with the `[task]` sparse
-patterns and bootstrap commands of the `kit.toml` around the current directory, as `start` uses
-them. NAME is by default the current branch without its `branch_prefix`, after its last `/`
-(`feat/x` gives `x`); on a detached HEAD it is required. It
+`<state>/candidate/HASH/NAME`, where `<state>` is kit's state directory and HASH that of the
+main checkout's path: outside every worktree, one folder per repository, the same path from
+any of its worktrees and jobs. It uses the `[task]` sparse patterns and bootstrap commands of
+the `kit.toml` around the current directory, as `start` does. NAME is by default the current
+branch without its `branch_prefix`, after its last `/` (`feat/x` gives `x`); on a detached HEAD
+it is required. It
 
-- takes HEAD only, and warns on stderr when the worktree has uncommitted changes;
+- takes HEAD only, and warns on stderr when `git status --porcelain` lists changes or untracked
+  files;
 - on conflicts, or a merge git refuses (unrelated histories), prints the line `sync --check`
   prints (`--json`: its object), builds nothing and exits 1; a previous candidate stays as it
   was;
 - replaces kit's previous candidate at the same path, a detached worktree of this repository,
-  with `git worktree remove --force --force`, changes and all; a folder there that is no
-  worktree of this repository, or one with a branch checked out, exits 2;
+  with `git worktree remove`; it refuses with exit 2, removing nothing, when that candidate has
+  changes or untracked files (it lists them) or holds the current directory, or when the folder
+  there is no worktree of this repository or has a branch checked out;
 - a failing bootstrap command exits 1 and leaves the candidate in place;
 - prints the path, the branch and HEAD, REF and its commit, and the merged tree; `--json` has
   `path`, `branch`, the full `head`, `onto`, `onto_sha`, `tree` and `commit`.
 
 ```
-/home/me/dev/app/runtime/kit/candidate/x candidate of feat/x a2afc32 + origin/main 546495d: tree 8ce96e8
+/home/me/.local/state/kit/candidate/3f9c0a1e2b4d5c6f/x candidate of feat/x a2afc32 + origin/main 546495d: tree 8ce96e8
 ```
 
-`kit task land NAME` and `--drop` remove the task's candidates, the detached worktrees of the
-repository at `kit/candidate/NAME` (or `kit-UID/candidate/NAME` in the temporary directory) in
-any output directory, with `--force --force`, before the task's worktree, and print a
-`deleted candidate PATH` line for each; one that holds the current directory is kept.
+`kit task land NAME` and `--drop` remove the task's candidate, the detached worktree at that
+path for NAME, with `git worktree remove`, when they remove the task's worktree or it has none,
+and print `deleted candidate PATH`. land keeps it with a `kept` line when the task's worktree
+stays, when it holds the current directory or when it has changes or untracked files
+(`kept candidate PATH: uncommitted changes`); `--drop` refuses, deleting nothing, when the
+candidate has changes or untracked files, as for the task's worktree.
 
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
 checked out in the task's worktree, or on a detached HEAD the `branch_prefix` of that

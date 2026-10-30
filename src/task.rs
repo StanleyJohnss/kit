@@ -18,7 +18,7 @@ use crate::merge;
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
 use crate::process;
-use crate::project::{self, default_out, root_hash, state_dir};
+use crate::project::{self, root_hash, state_dir};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -54,8 +54,8 @@ pub enum Command {
         #[arg(long, value_name = "REF", requires = "check")]
         onto: Option<String>,
     },
-    /// Merge origin's default branch, or REF, into HEAD in a detached worktree under kit's
-    /// output directory, candidate/NAME, without changing a branch.
+    /// Merge origin's default branch, or REF, into HEAD in a detached worktree at
+    /// <state>/candidate/HASH/NAME, without changing a branch.
     Candidate {
         /// The folder's name; by default the current branch without its branch_prefix.
         name: Option<String>,
@@ -181,13 +181,16 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 }
 
 /// A task: its name and branch, the main checkout, the path of its worktree, and the folder of
-/// `[task] worktrees` all tasks share.
+/// `[task] worktrees` all tasks share, and the path of its candidate.
 struct Task {
     root: PathBuf,
     name: String,
     branch: String,
     home: PathBuf,
     shared: PathBuf,
+    /// `kit task candidate`'s worktree: `<state>/candidate/HASH/NAME`, HASH that of the main
+    /// checkout, outside every worktree and one folder per repository.
+    candidate: PathBuf,
 }
 
 impl Task {
@@ -217,7 +220,8 @@ impl Task {
             let worktrees = format!("[task] worktrees = {template:?}");
             return Err(usage(format!("{worktrees} puts {name} at the main checkout or above")));
         }
-        Ok(Task { root: main.path, name: name.to_owned(), branch, home, shared })
+        let candidate = state_dir()?.join("candidate").join(root_hash(&main.path)).join(name);
+        Ok(Task { root: main.path, name: name.to_owned(), branch, home, shared, candidate })
     }
 
     /// The path of the task's worktree, by `[task] worktrees` of the kit.toml around the current
@@ -857,8 +861,6 @@ fn land(
         }
         Some(sha) => step("kept", remote, Some(format!("at {sha}, past the merged head"))),
     });
-    // Before the task's worktree, whose runtime/kit/ may hold the candidate.
-    steps.extend(remove_candidates(task, cwd));
 
     // A worktree that stays may hold a later task with the same name, which owns runtime/NAME/.
     let worktree_stays = match own {
@@ -880,6 +882,7 @@ fn land(
         }
     };
     kept_elsewhere(&mut steps, branch, &others);
+    steps.extend(remove_candidate(task, cwd, worktree_stays));
 
     let local = format!("branch {branch}");
     let reference = format!("refs/heads/{branch}");
@@ -922,13 +925,11 @@ fn discard(
     // Everything that refuses or keeps is decided before the PR closes or a branch goes. A
     // worktree whose folder was deleted by hand holds nothing to lose.
     let present = own.as_ref().filter(|own| fs::symlink_metadata(&own.path).is_ok());
-    if let Some(worktree) = present {
-        let status = git(&worktree.path, &["status", "--porcelain", "--untracked-files=all"])?;
+    let candidate = task_candidate(task)?;
+    for path in present.iter().map(|own| &own.path).chain(candidate.as_ref().map(|c| &c.path)) {
+        let status = changes(path)?;
         if !status.is_empty() {
-            bail!(
-                "{} has changes or untracked files: nothing deleted\n{status}",
-                worktree.path.display()
-            );
+            bail!("{} has changes or untracked files: nothing deleted\n{status}", path.display());
         }
     }
     let remote_tip = remote_sha(root, branch)?;
@@ -951,7 +952,6 @@ fn discard(
         None => step("skipped", remote, Some("not on origin".into())),
         Some(sha) => delete_remote(root, branch, sha, format!("{remote} at {sha}")),
     });
-    steps.extend(remove_candidates(task, cwd));
 
     let worktree_stays = match own {
         None => {
@@ -980,6 +980,7 @@ fn discard(
         }
     };
     kept_elsewhere(&mut steps, branch, &others);
+    steps.extend(remove_candidate(task, cwd, worktree_stays));
 
     let reference = format!("refs/heads/{branch}");
     steps.push(match git(root, &["rev-parse", "--verify", "-q", &reference]) {
@@ -1197,14 +1198,18 @@ impl Checked {
     }
 }
 
+/// The full SHA of the commit `name` gives in the repository at `dir`; exit 2 when it names none.
+fn commit(dir: &Path, name: &str) -> Result<String> {
+    let spec = format!("{name}^{{commit}}");
+    git(dir, &["rev-parse", "--verify", "-q", "--end-of-options", &spec])
+        .map_err(|_| usage(format!("{name}: no such branch or commit")))
+}
+
 /// The ref `--onto` names and its commit: origin's default branch, fetched, without one or for
 /// `origin/HEAD`; `origin/X` fetched (exit 2 when origin has no X); else any commit (exit 2 when
 /// it names none).
 fn onto_commit(dir: &Path, onto: Option<&str>) -> Result<(String, String)> {
-    let commit = |name: &str| {
-        git(dir, &["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")])
-            .map_err(|_| usage(format!("{name}: no such branch or commit")))
-    };
+    let commit = |name: &str| commit(dir, name);
     Ok(match onto.map(|name| (name, name.strip_prefix("origin/"))) {
         None | Some((_, Some("HEAD"))) => {
             let remote = fetch(dir, &default_branch(dir)?)?;
@@ -1228,10 +1233,7 @@ fn check(
     branches: &[String],
     onto: Option<&str>,
 ) -> Result<Vec<Checked>> {
-    let commit = |name: &str| {
-        git(dir, &["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")])
-            .map_err(|_| usage(format!("{name}: no such branch or commit")))
-    };
+    let commit = |name: &str| commit(dir, name);
     let (onto, target) = onto_commit(dir, onto)?;
     let mut prefix = None;
     let mut names = Vec::new();
@@ -1287,11 +1289,12 @@ struct Candidate {
 }
 
 /// Merges `onto`, origin's default branch by default, into HEAD with `git merge-tree`, commits
-/// the tree with no ref pointing at it and checks it out, detached, at `candidate/NAME` in
-/// kit's output directory, replacing kit's previous candidate there. Conflicts print as
-/// `sync --check` prints them and exit 1.
+/// the tree with no ref pointing at it and checks it out, detached, at the task's candidate
+/// path, replacing kit's previous candidate there. Conflicts print as `sync --check` prints
+/// them and exit 1.
 fn candidate(ctx: &Ctx, name: Option<&str>, onto: Option<&str>) -> Result<()> {
-    let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+    let project = ctx.project.as_ref().filter(|project| project.git);
+    let project = project.ok_or_else(|| usage("not in a git repository"))?;
     let (root, config) = (&project.root, &project.config.task);
     let branch = current_branch(root);
     let name = match (name, &branch) {
@@ -1302,11 +1305,23 @@ fn candidate(ctx: &Ctx, name: Option<&str>, onto: Option<&str>) -> Result<()> {
         }
         (None, None) => return Err(usage("HEAD is detached: give the candidate a NAME")),
     };
-    branch_name(root, "", &name)?;
+    let task = Task::new(root, config, &name)?;
+    let path = &task.candidate;
+    let cwd = std::env::current_dir().context("reading the current directory")?;
+    if resolved(&cwd).starts_with(resolved(path)) {
+        return Err(usage(format!(
+            "the current directory is inside the candidate {}",
+            path.display()
+        )));
+    }
+    if resolved(path).starts_with(resolved(root))
+        || resolved(path).starts_with(resolved(&task.root))
+    {
+        return Err(usage(format!("{}: kit's state directory is in the worktree", path.display())));
+    }
     let branch = branch.unwrap_or_else(|| "HEAD".into());
-    let head = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let changed = git(root, &["diff", "--name-only", "HEAD", "--"])?;
-    if !changed.is_empty() {
+    let head = commit(root, "HEAD")?;
+    if !git(root, &["status", "--porcelain"])?.is_empty() {
         eprintln!("kit: warning: the candidate has HEAD only, without uncommitted changes");
     }
     let (onto, onto_sha) = onto_commit(root, onto)?;
@@ -1342,29 +1357,16 @@ fn candidate(ctx: &Ctx, name: Option<&str>, onto: Option<&str>) -> Result<()> {
     commit_tree.extend(["-m", &message]);
     let commit = git(root, &commit_tree)?;
 
-    let path = default_out(Some(project), "candidate")?.join(&name);
+    replace_candidate(root, path, &cwd)?;
     let path_text = path.to_string_lossy();
-    match worktrees(root)?.into_iter().skip(1).find(|worktree| worktree.at(&path)) {
-        // Only kit's own previous candidate goes, whatever it holds.
-        Some(Worktree { branch: None, path: old, .. }) => {
-            git(root, &["worktree", "remove", "--force", "--force", &old.to_string_lossy()])?;
-        }
-        Some(Worktree { branch: Some(other), .. }) => {
-            return Err(usage(format!("{path_text} has {other} checked out, not a candidate")));
-        }
-        None if fs::symlink_metadata(&path).is_ok() => {
-            return Err(usage(format!("{path_text} exists and is no worktree of this repository")));
-        }
-        None => {}
-    }
     let mut add = vec!["worktree", "add", "-q", "--detach"];
     if !config.sparse.is_empty() {
         add.push("--no-checkout");
     }
     add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
-    let prepared = sparse_checkout(&path, &commit, &config.sparse)
-        .and_then(|_| bootstrap(&path, &config.bootstrap, None));
+    let prepared = sparse_checkout(path, &commit, &config.sparse)
+        .and_then(|_| bootstrap(path, &config.bootstrap, None));
     if let Err(error) = prepared {
         bail!("{error:#}; the candidate stays at {path_text}");
     }
@@ -1378,38 +1380,77 @@ fn candidate(ctx: &Ctx, name: Option<&str>, onto: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Whether `path` is where `kit task candidate` puts the candidate NAME:
-/// `…/kit/candidate/NAME`, or `…/kit-UID/candidate/NAME` in the temporary directory.
-fn is_candidate(path: &Path, name: &str) -> bool {
-    let parts: Vec<_> = path.iter().rev().take(3).map(|part| part.to_string_lossy()).collect();
-    matches!(parts.as_slice(), [last, parent, base]
-        if last == name && parent == "candidate" && (base == "kit" || base.starts_with("kit-")))
+/// The changes and untracked files of the worktree at `path`, as `git status --porcelain`
+/// lists them; none when its folder is gone.
+fn changes(path: &Path) -> Result<String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => git(path, &["status", "--porcelain", "--untracked-files=all"]),
+        Err(_) => Ok(String::new()),
+    }
 }
 
-/// Removes the task's candidates, the detached worktrees of this repository at
-/// `…/kit/candidate/NAME` in any output directory, changes and all; one holding `cwd` stays.
-fn remove_candidates(task: &Task, cwd: &Path) -> Vec<Step> {
-    let list = match worktrees(&task.root) {
-        Ok(list) => list,
-        Err(error) => return vec![step("kept", "candidates", Some(format!("{error:#}")))],
-    };
-    let mut steps = Vec::new();
-    for worktree in list.into_iter().skip(1) {
-        if worktree.branch.is_some() || !is_candidate(&worktree.path, &task.name) {
-            continue;
+/// Removes kit's previous candidate at `path`, a detached worktree of the repository at `root`,
+/// so a new one can go there. Exits 2, removing nothing, when the folder there is no worktree of
+/// the repository, has a branch checked out, holds `cwd`, or has changes or untracked files.
+fn replace_candidate(root: &Path, path: &Path, cwd: &Path) -> Result<()> {
+    let text = path.display();
+    let Some(old) = worktrees(root)?.into_iter().skip(1).find(|worktree| worktree.at(path)) else {
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(usage(format!("{text} exists and is no worktree of this repository")));
         }
-        let path = worktree.path.to_string_lossy();
-        let what = format!("candidate {path}");
-        steps.push(if resolved(cwd).starts_with(resolved(&worktree.path)) {
-            step("kept", what, Some("the current directory is inside it".into()))
-        } else {
-            match git(&task.root, &["worktree", "remove", "--force", "--force", &path]) {
-                Ok(_) => step("deleted", what, None),
-                Err(error) => step("kept", what, Some(error.to_string())),
-            }
-        });
+        return Ok(());
+    };
+    if let Some(branch) = &old.branch {
+        return Err(usage(format!("{text} has {branch} checked out, not a candidate")));
     }
-    steps
+    if resolved(cwd).starts_with(resolved(&old.path)) {
+        return Err(usage(format!("the current directory is inside the candidate {text}")));
+    }
+    let status = changes(&old.path)?;
+    if !status.is_empty() {
+        return Err(usage(format!(
+            "the candidate {text} has changes or untracked files; keep what you need and remove \
+             it with git worktree remove --force:\n{status}"
+        )));
+    }
+    git(root, &["worktree", "remove", &old.path.to_string_lossy()]).map(drop)
+}
+
+/// The task's candidate, the detached worktree git lists at its candidate path.
+fn task_candidate(task: &Task) -> Result<Option<Worktree>> {
+    let list = worktrees(&task.root)?.into_iter().skip(1);
+    Ok(list
+        .filter(|worktree| worktree.branch.is_none())
+        .find(|worktree| worktree.at(&task.candidate)))
+}
+
+/// Removes the task's candidate along with its worktree: one that stays with the task's
+/// worktree (`worktree_stays`), holds `cwd` or has changes or untracked files is kept.
+fn remove_candidate(task: &Task, cwd: &Path, worktree_stays: bool) -> Option<Step> {
+    let candidate = match task_candidate(task) {
+        Ok(candidate) => candidate?,
+        Err(error) => {
+            let what = format!("candidate {}", task.candidate.display());
+            return Some(step("kept", what, Some(format!("{error:#}"))));
+        }
+    };
+    let path = candidate.path.to_string_lossy();
+    let what = format!("candidate {path}");
+    let reason = if worktree_stays {
+        "the task's worktree stays".to_owned()
+    } else if resolved(cwd).starts_with(resolved(&candidate.path)) {
+        "the current directory is inside it".to_owned()
+    } else {
+        match changes(&candidate.path) {
+            Ok(status) if !status.is_empty() => "uncommitted changes".to_owned(),
+            Err(error) => format!("{error:#}"),
+            Ok(_) => match git(&task.root, &["worktree", "remove", &path]) {
+                Ok(_) => return Some(step("deleted", what, None)),
+                Err(error) => error.to_string(),
+            },
+        }
+    };
+    Some(step("kept", what, Some(reason)))
 }
 
 #[cfg(test)]
@@ -1521,24 +1562,48 @@ mod tests {
     }
 
     #[test]
-    fn land_removes_the_candidate_and_no_other_worktree() {
+    fn candidate_replaces_and_lands_only_its_own() {
         let fixture = fixture("cand", true);
-        let root = &fixture.task.root;
-        // In the task's own output directory, as `candidate` run there puts it.
-        let own = fixture.worktree.join("runtime/kit/candidate/t1");
-        let (other, plain) = (root.join("runtime/kit/candidate/t2"), fixture.dir.join("t1"));
-        for path in [&own, &other, &plain] {
-            run(root, &["worktree", "add", "-q", "--detach", path.to_str().unwrap(), "main"]);
+        let (root, dir) = (&fixture.task.root, &fixture.dir);
+        let path = dir.join("state/candidate/t1");
+        let (text, plain) = (path.to_str().unwrap(), dir.join("plain"));
+        let usage = |error: anyhow::Error| {
+            matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_)))
+        };
+        // A folder that is no worktree, or a worktree with a branch, is not kit's candidate.
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("keep"), "x").unwrap();
+        assert!(usage(replace_candidate(root, &path, dir).unwrap_err()));
+        assert!(path.join("keep").exists());
+        fs::remove_dir_all(&path).unwrap();
+        run(root, &["worktree", "add", "-q", "-b", "other", text, "main"]);
+        assert!(usage(replace_candidate(root, &path, dir).unwrap_err()));
+        run(root, &["worktree", "remove", text]);
+        // The previous candidate goes, another detached worktree stays.
+        for each in [text, plain.to_str().unwrap()] {
+            run(root, &["worktree", "add", "-q", "--detach", each, "main"]);
         }
-        fs::write(own.join("edited"), "x").unwrap();
-        let real = fs::canonicalize(&own).unwrap();
-        let steps = fixture.land(true).unwrap();
-        assert_eq!(Fixture::actions(&steps), ["deleted"; 5]);
-        assert_eq!(steps[1].what, format!("candidate {}", real.display()));
-        assert!(!own.exists() && !fixture.worktree.exists());
-        assert!(other.join("work").exists() && plain.join("work").exists());
-        let list = run(root, &["worktree", "list"]);
-        assert!(list.contains("candidate/t2") && !list.contains("candidate/t1"));
+        replace_candidate(root, &path, dir).unwrap();
+        assert!(!path.exists() && plain.join("work").exists());
+        // land keeps a candidate with changes, and removes it without them.
+        run(root, &["worktree", "add", "-q", "--detach", text, "main"]);
+        fs::write(path.join("edited"), "x").unwrap();
+        let task = Task {
+            candidate: path.clone(),
+            ..Task::new(root, &TaskConfig::default(), "t1").unwrap()
+        };
+        let steps = fixture.land_as(&task, true).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["deleted", "deleted", "kept", "deleted", "deleted"]);
+        let what = format!("candidate {}", fs::canonicalize(&path).unwrap().display());
+        assert_eq!(
+            (&steps[2].what, steps[2].reason.as_deref()),
+            (&what, Some("uncommitted changes"))
+        );
+        assert!(usage(replace_candidate(root, &path, dir).unwrap_err()));
+        fs::remove_file(path.join("edited")).unwrap();
+        let removed = remove_candidate(&task, dir, false).unwrap();
+        assert_eq!((removed.action, removed.what), ("deleted", what));
+        assert!(!path.exists() && plain.join("work").exists());
     }
 
     #[test]
