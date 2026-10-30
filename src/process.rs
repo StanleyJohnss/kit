@@ -124,17 +124,15 @@ pub fn read(name: &str) -> Result<Option<Record>> {
     Ok(Some(record))
 }
 
-/// Stops the process group of the pidfile under `name`: SIGTERM, then SIGKILL after `grace`.
-/// Removes the pidfile and returns what it recorded, or None when there was none.
+/// Stops the process group of the pidfile under `name` as `ask_to_end` does, SIGINT, then
+/// SIGTERM, then SIGKILL after `grace`. Removes the pidfile and returns what it recorded, or
+/// None when there was none.
 pub fn stop(name: &str, grace: Duration) -> Result<Option<Record>> {
     let Some(record) = read(name)? else { return Ok(None) };
-    if record.running() {
-        signal_group(record.pgid, libc::SIGTERM);
-        if !record.gone_within(grace) {
-            signal_group(record.pgid, libc::SIGKILL);
-            if !record.gone_within(Duration::from_secs(2)) {
-                bail!("process group {} survived SIGKILL", record.pgid);
-            }
+    if record.running() && !ask_to_end(record.pgid, grace, || Ok(record.gone())) {
+        signal_group(record.pgid, libc::SIGKILL);
+        if !record.gone_within(Duration::from_secs(2)) {
+            bail!("process group {} survived SIGKILL", record.pgid);
         }
     }
     let path = pidfile(name)?;
@@ -196,13 +194,18 @@ impl Record {
             .is_some_and(|info| !info.zombie && (self.started == 0 || info.started == self.started))
     }
 
+    /// Whether the group has ended, reaping the leader if kit is its parent.
+    fn gone(&self) -> bool {
+        // SAFETY: WNOHANG returns at once, with ECHILD when the process is not kit's child.
+        unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), libc::WNOHANG) };
+        !group_exists(self.pgid)
+    }
+
     /// Waits up to `limit` for the group to end, reaping the leader if kit is its parent.
     fn gone_within(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         loop {
-            // SAFETY: WNOHANG returns at once, with ECHILD when the process is not kit's child.
-            unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), libc::WNOHANG) };
-            if !group_exists(self.pgid) {
+            if self.gone() {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -348,9 +351,37 @@ pub fn signal_group(pgid: i32, signal: i32) {
     }
 }
 
-/// How long a group `stop_group` ends gets after SIGINT and after SIGTERM, and one
-/// `stop_orphans` ends between SIGTERM and SIGKILL.
+/// How long a group `stop_group` or `stop_orphans` ends gets for its cleanup before SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
+
+/// The part of a grace between SIGINT and SIGTERM: 3 s of `GRACE`, leaving 2 s before SIGKILL.
+const INT_PART: f64 = 0.6;
+
+/// Asks the process group `pgid` to end: SIGINT, as a Ctrl-C would send, then SIGTERM after
+/// `INT_PART` of `grace`. SIGTERM still follows because a non-interactive sh ignores SIGINT in
+/// its `&` jobs. Returns true once `ended` says the group is gone. Returns false when `grace`
+/// runs out, `ended` fails or kit catches a second signal; the caller then sends SIGKILL.
+/// `ended` runs right before SIGTERM, so SIGTERM never reaches a group id that passed on.
+fn ask_to_end(pgid: i32, grace: Duration, mut ended: impl FnMut() -> Result<bool>) -> bool {
+    let int = grace.mul_f64(INT_PART);
+    for (signal, wait) in [(libc::SIGINT, int), (libc::SIGTERM, grace.saturating_sub(int))] {
+        signal_group(pgid, signal);
+        let deadline = Instant::now() + wait;
+        loop {
+            match ended() {
+                Ok(true) => return true,
+                Ok(false) if caught_count() > 1 => return false,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    false
+}
 
 /// Stops the groups that a run kit was killed in left behind without a chance to end them:
 /// their pidfiles, `<prefix><kit pid>-<name>`, name a kit that is gone.
@@ -414,35 +445,24 @@ pub fn finish(
     Ok((end, status?, seconds))
 }
 
-/// Ends the process group `child` leads: SIGINT, as a Ctrl-C would send, then SIGTERM 5 s later
-/// and SIGKILL to what is left 5 s after that. SIGTERM still follows SIGINT because a
-/// non-interactive sh ignores SIGINT in its `&` jobs. Returns the leader's status.
+/// Ends the process group `child` leads as `ask_to_end` does, SIGINT, SIGTERM 3 s later, then
+/// SIGKILL to what is left 2 s after that. Returns the leader's status.
 pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
     let pid = child.id() as libc::pid_t;
     let mut status = None;
-    'stop: for signal in [libc::SIGINT, libc::SIGTERM] {
-        signal_group(pid, signal);
-        let grace = Instant::now() + GRACE;
-        while Instant::now() < grace {
-            // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
-            if status.is_none() {
-                match exited(pid) {
-                    // Reaped, the leader leaves its group, and no new process takes the group's
-                    // id while the group has members, so -pid still names only this group.
-                    Ok(true) => match child.wait() {
-                        Ok(exit) => status = Some(exit),
-                        Err(_) => break 'stop,
-                    },
-                    Ok(false) => {}
-                    Err(_) => break 'stop,
-                }
+    // The leader is reaped only after the first signal. An error leaves it unreaped, so the
+    // group gets SIGKILL below.
+    ask_to_end(pid, GRACE, || {
+        if status.is_none() {
+            if !exited(pid)? {
+                return Ok(false);
             }
-            if status.is_some() && !group_signalled(pid) {
-                break 'stop;
-            }
-            thread::sleep(Duration::from_millis(50));
+            // Reaped, the leader leaves its group, and no new process takes the group's id
+            // while the group has members, so -pid names only this group while it is signalled.
+            status = Some(child.wait()?);
         }
-    }
+        Ok(!group_signalled(pid))
+    });
     // Unless it is reaped above, the leader still names its group.
     if status.is_none() || group_signalled(pid) {
         signal_group(pid, libc::SIGKILL);
