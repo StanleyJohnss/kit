@@ -2850,7 +2850,7 @@ a name kit gives, `YYYYMMDDTHHMMSSZ-SHA`: `list`, `rollback` and pruning see no 
 ```toml
 [deploy]
 host = "web"                    # an alias from ~/.ssh/config, or USER@HOST
-path = "/srv/app"               # holds releases/, shared/, runs/, current and deploy.lock
+path = "/srv/app"               # holds releases/, shared/, runs/, current, history, deploy.lock
 paths = ["server", "package.json"]  # the paths of the commit to publish; all of it by default
 build = "pnpm build"            # run locally in the project root before the upload
 # publish = "dist"              # instead of paths: this directory's files make the release
@@ -3059,17 +3059,19 @@ stale without its final line, killed or with the host rebooted, kit says so once
 the final line runs out, or at once when the host knows it ended, and names `deploy list`
 and `deploy unlock`. Each switch the host keeps writes `history` in the host's directory, in
 one rename: the releases that went live and were not rolled back from, oldest first, one per
-line, the last the release kit left live, without the releases that are gone. A deploy appends
-its release; a rollback cuts the lines after RELEASE, or appends it when the history lacks it.
-A history whose last line is not the release that was live, as when there is none, or after a
-switch by hand or by an older kit, starts again from the switch: the release that was live and
-the new one for a deploy, RELEASE alone for a rollback. A switch back leaves it as it was.
-`rollback` without RELEASE picks the release before the live one in the history, when its last
-line is the live one; else the one live before the live one was deployed
-(`releases/LIVE.previous`), as on a host an older kit deployed to. When neither names a
-release that exists, it fails with `HOST: no record of the release before LIVE: name one (kit
-deploy list)`: kit never picks by name, since the newest older release may be the one rolled
-back from. So two bare rollbacks walk two releases back. It runs the same transaction with that
+line, the last the release kit left live, without the releases that are gone. A history whose
+last line is not the release that was live, as when there is none or the host cannot read it,
+or after a switch by hand or by an older kit, starts again from the chain of
+`releases/NAME.previous` back from the release that was live. Then a deploy appends its
+release; a rollback drops the last line, the release rolled back from, and cuts the lines
+after RELEASE, or appends RELEASE when the history lacks it. A switch back leaves the history
+as it was. `rollback` without RELEASE picks the line before the live one in the history, when
+its last line is the live one; else the one live before the live one was deployed
+(`releases/LIVE.previous`), the line before it once the chain restarts the history. When that
+names no release that exists, it fails with `HOST: no record of the release before LIVE: name
+one (kit deploy list)`, or `HOST: nothing is live: name a release (kit deploy list)`: kit never
+picks by name, since the newest older release may be the one rolled back from. So each bare
+rollback goes one release further back. It runs the same transaction with that
 release: a failed
 `after` or health check, or a signal, switches back to the release that was live and keeps the
 one it tried, and exits 1, or 128 + the signal. Every call is `ssh -o BatchMode=yes -o

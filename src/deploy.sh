@@ -290,36 +290,51 @@ known() {
 
 # BASE/history holds the releases that went live and were not rolled back from, oldest first,
 # one per line: its last line is the release kit last left live, and the line before it the one
-# a bare rollback goes back to. Sets hist, space-joined (names have no spaces), to the history
-# after the switch from $previous to $release that kit kept. A deploy appends RELEASE when the
-# last line is $previous, and a rollback then cuts the lines after RELEASE, or appends it when
-# the history lacks it. A history that is not in step, as with no file or after a switch by hand
-# or by an older kit, starts again: `previous RELEASE` for a deploy, RELEASE for a rollback.
+# a bare rollback goes back to. Prints the lines that name a release that exists; a history
+# that cannot be read counts as none.
+recorded() {
+    if [ ! -f "$base/history" ]; then return 0; fi
+    if [ ! -r "$base/history" ]; then
+        say "kit: $base/history cannot be read; taken as none" >&2
+        return 0
+    fi
+    while IFS= read -r name || [ -n "$name" ]; do
+        if known "$name"; then say "$name"; fi
+    done <"$base/history"
+}
+
+# Sets hist, space-joined (names have no spaces), to the history after the switch from
+# $previous to $release that kit kept. A history whose last line is not $previous, as with no
+# file, or after a switch by hand or by an older kit, starts again from the chain of
+# releases/NAME.previous back from $previous. Then a deploy appends RELEASE; a rollback drops
+# the last line, the release rolled back from, and cuts the lines after RELEASE, or appends it
+# when the history lacks it.
 chronicle() {
     hist= last=
-    if [ -f "$base/history" ]; then
-        while IFS= read -r name || [ -n "$name" ]; do
-            if known "$name"; then hist="$hist $name" last=$name; fi
-        done <"$base/history"
-    fi
+    for name in $(recorded); do hist="$hist $name" last=$name; done
     if [ "$last" != "$previous" ]; then
-        hist=$release
-        if [ "$mode" = deploy ] && known "$previous"; then hist="$previous $release"; fi
-    elif [ "$mode" = deploy ]; then
-        hist="$hist $release"
-    else
-        case "$hist " in
-        *" $release "*)
-            cut=
-            for name in $hist; do
-                cut="$cut $name"
-                if [ "$name" = "$release" ]; then break; fi
-            done
-            hist=$cut
-            ;;
-        *) hist="$hist $release" ;;
-        esac
+        hist= name=$previous
+        while known "$name"; do
+            case " $hist " in *" $name "*) break ;; esac
+            hist=" $name$hist"
+            older=
+            if [ -f "$base/releases/$name.previous" ]; then
+                read -r older <"$base/releases/$name.previous" || :
+            fi
+            name=$older
+        done
     fi
+    if [ "$mode" = deploy ]; then
+        hist="$hist $release"
+        return 0
+    fi
+    cut=
+    for name in $hist; do
+        if [ "$name" = "$previous" ]; then break; fi
+        cut="$cut $name"
+        if [ "$name" = "$release" ]; then break; fi
+    done
+    case "$cut " in *" $release "*) hist=$cut ;; *) hist="$cut $release" ;; esac
 }
 
 # Writes hist to BASE/history in one rename, without the releases a prune removed.
@@ -341,13 +356,14 @@ prune() {
     back=
     for name in $hist; do back="$name $back"; done
     picked=" " count=0
-    for name in "$release" "$previous" $back $newest; do
+    for name in "$release" "$previous"; do
         case $picked in *" $name "*) continue ;; esac
-        if [ "$name" != "$release" ] && [ "$name" != "$previous" ] &&
-            [ "$count" -ge "$keep" ]; then
-            break
-        fi
         if known "$name"; then picked="$picked$name " count=$((count + 1)); fi
+    done
+    for name in $back $newest; do
+        if [ "$count" -ge "$keep" ]; then break; fi
+        case $picked in *" $name "*) continue ;; esac
+        picked="$picked$name " count=$((count + 1))
     done
     for dir in "$base"/releases/*; do
         name=${dir##*/}
@@ -571,11 +587,7 @@ list) # The live release, the history and every release kit named, one per line 
     if [ -n "$current" ] && [ -f "$base/releases/$current.previous" ]; then
         say "before $(cat "$base/releases/$current.previous")"
     fi
-    if [ -f "$base/history" ]; then
-        while IFS= read -r name || [ -n "$name" ]; do
-            if known "$name"; then say "history $name"; fi
-        done <"$base/history"
-    fi
+    for name in $(recorded); do say "history $name"; done
     for dir in "$base"/releases/*; do
         if named "$dir"; then say "release ${dir##*/}"; fi
     done
