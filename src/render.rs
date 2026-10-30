@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::dom::Rgba;
 use chromiumoxide::cdp::browser_protocol::emulation::SetDefaultBackgroundColorOverrideParams;
 use chromiumoxide::cdp::browser_protocol::page::{
@@ -21,7 +20,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_json, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::page::{self, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, words};
 use crate::shot::{Scheme, element_clip};
 use crate::{slot, tools};
@@ -688,7 +687,7 @@ async fn capture(
     };
     let css = (clip.width as u32, clip.height as u32);
     let clear = Rgba { r: 0, g: 0, b: 0, a: Some(0.0) };
-    page.execute(SetDefaultBackgroundColorOverrideParams { color: Some(clear) }).await?;
+    page.cdp()?.execute(SetDefaultBackgroundColorOverrideParams { color: Some(clear) }).await?;
     let (format, quality) = match format {
         Format::Webp(Some(quality)) => (CaptureScreenshotFormat::Webp, Some(i64::from(quality))),
         _ => (CaptureScreenshotFormat::Png, None),
@@ -700,7 +699,7 @@ async fn capture(
         capture_beyond_viewport: Some(!fits),
         ..Default::default()
     };
-    let data = page.execute(params).await?.result.data;
+    let data = page.cdp()?.execute(params).await?.result.data;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;

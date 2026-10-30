@@ -10,14 +10,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotParams, Viewport};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{missing, print_json, short, usage};
-use crate::page::{self, Load, Stop, evaluate};
+use crate::page::{self, Load, Page, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::url_stem;
 use crate::{dev, img, slot, tools};
@@ -256,7 +255,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let stem = url_stem(&load.url);
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
-    let (probes, failure) = browser::run(&chromium.path, load.timeout, &[], async |browser| {
+    let (probes, failure) = page::run(&chromium.path, load.timeout, async |browser| {
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);
@@ -443,7 +442,7 @@ async fn capture(page: &Page, clip: Viewport, fits: bool) -> Result<Vec<u8>, Sto
         capture_beyond_viewport: Some(!fits),
         ..Default::default()
     };
-    let data = page.execute(params).await?.result.data;
+    let data = page.cdp()?.execute(params).await?.result.data;
     base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the crop: {error}")))

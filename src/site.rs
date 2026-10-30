@@ -191,7 +191,7 @@ fn browse(
     let setup = page::setup(ctx.project.as_ref(), reduced_motion);
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
-    let reports = browser::run(&chromium.path, timeout, &[], async |browser| {
+    let reports = page::run(&chromium.path, timeout, async |browser| {
         let mut reports = Vec::new();
         for url in &urls {
             let load = Load {
