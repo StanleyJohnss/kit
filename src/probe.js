@@ -25,8 +25,9 @@
   };
   const matches = query('--select', selects);
   if (matches.invalid) return matches;
-  const contrastMatches = query('--contrast', contrasts);
-  if (contrastMatches.invalid) return contrastMatches;
+  // The --contrast selectors match in open shadow roots too, once all() can look there.
+  const parsed = query('--contrast', contrasts);
+  if (parsed.invalid) return parsed;
 
   const root = document.documentElement;
   const body = document.body;
@@ -395,9 +396,45 @@
     }
     return false;
   };
+  // Tiny text, at a phone's width: shown text drawn under 12 px, one finding per box, taken in
+  // the clipped text pass. The drawn size is the computed font-size scaled by the transforms and
+  // scale of the box and the boxes around it. Text inside an <svg>, which its viewBox scales,
+  // is left out.
+  const tiny = [];
+  const small = new Set();
+  const scales = new Map();
+  const scaleOf = (element) => {
+    if (!element) return 1;
+    if (!scales.has(element)) {
+      const style = getComputedStyle(element);
+      let own = 1;
+      if (style.transform !== 'none') {
+        const matrix = new DOMMatrixReadOnly(style.transform);
+        own = Math.hypot(matrix.a, matrix.b);
+      }
+      if (style.scale !== 'none') own *= parseFloat(style.scale);
+      scales.set(element, own * scaleOf(up(element)));
+    }
+    return scales.get(element);
+  };
+  const noteTiny = (node, parent) => {
+    if (!phone || !parent || small.has(parent) || parent instanceof SVGElement) return;
+    const size = parseFloat(getComputedStyle(parent).fontSize) * scaleOf(parent);
+    if (!(size < 12) || !rectsOf(node).length || !shown(parent)) return;
+    if (pictured(parent) || unread(node)) return;
+    small.add(parent);
+    tiny.push({
+      element: name(parent),
+      text: snippet(node.data),
+      size: round(size),
+      spot: () => area(parent, parent.getBoundingClientRect()),
+    });
+  };
+
   const reported = new Set();
   for (const node of texts(body || root)) {
     const parent = boxOf(node);
+    noteTiny(node, parent);
     const box = parent && clipper(parent);
     if (!box || reported.has(box)) continue;
     const style = getComputedStyle(box);
@@ -487,30 +524,60 @@
     }
   }
 
-  // Notes at a phone's width. Tap targets under 24×24 CSS px (WCAG 2.5.8) are shown interactive
-  // elements, except an inline one inside a run of text: its lines hold words outside any
-  // target. Tiny text is shown text under 12 px, one finding per box.
+  // Tap targets under 24×24 CSS px (WCAG 2.5.8), at a phone's width: shown interactive
+  // elements, except an inline one inside a run of text, whose lines hold words outside any
+  // target. A checkbox or radio button takes in the boxes of its labels.
   const targets = [];
-  const tiny = [];
   const interactive =
     'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], ' +
     '[role=link], [role=checkbox], [role=tab], [role=menuitem]';
   const target = (element) =>
     element.matches(interactive) || parseInt(element.getAttribute('tabindex'), 10) >= 0;
+  // The rects of the words in a block outside any target, once per block.
+  const words = new Map();
+  const wordsOf = (block) => {
+    if (!words.has(block)) {
+      const rects = [];
+      for (const node of texts(block)) {
+        let inside = false;
+        for (let at = up(node); at && at !== block && !inside; at = up(at)) inside = target(at);
+        if (inside) continue;
+        for (const match of node.data.matchAll(/[\p{L}\p{N}]+/gu)) {
+          rects.push(...rectsOf(node, match.index, match.index + match[0].length));
+        }
+      }
+      words.set(block, rects);
+    }
+    return words.get(block);
+  };
+  // Whether two rects sit on one line: the middle of each is within the other's height.
+  const level = (a, b) => {
+    const [middleA, middleB] = [(a.top + a.bottom) / 2, (b.top + b.bottom) / 2];
+    return (middleA > b.top && middleA < b.bottom) || (middleB > a.top && middleB < a.bottom);
+  };
   const inRun = (element) => {
     if (getComputedStyle(element).display !== 'inline') return false;
-    const block = blockOf(element);
-    return texts(block).some((node) => {
-      if (!/[\p{L}\p{N}]/u.test(node.data) || !rectsOf(node).length) return false;
-      for (let at = up(node); at && at !== block; at = up(at)) if (target(at)) return false;
-      return true;
-    });
+    const lines = [...element.getClientRects()];
+    return wordsOf(blockOf(element)).some((word) => lines.some((line) => level(word, line)));
+  };
+  // The box a target takes: a checkbox's or radio button's with its shown labels'.
+  const reach = (element) => {
+    const box = element.getBoundingClientRect();
+    if (!['checkbox', 'radio'].includes(element.type) || !element.labels) return box;
+    let [left, top, right, bottom] = [box.left, box.top, box.right, box.bottom];
+    for (const label of element.labels) {
+      const rect = label.getBoundingClientRect();
+      if (!shown(label) || rect.width === 0 || rect.height === 0) continue;
+      [left, top] = [Math.min(left, rect.left), Math.min(top, rect.top)];
+      [right, bottom] = [Math.max(right, rect.right), Math.max(bottom, rect.bottom)];
+    }
+    return new DOMRect(left, top, right - left, bottom - top);
   };
   if (phone) {
     for (const element of all(`${interactive}, [tabindex]`)) {
       if (!target(element) || !shown(element) || pictured(element)) continue;
       if (sronly(element) || unread(element)) continue;
-      const box = element.getBoundingClientRect();
+      const box = reach(element);
       if (box.width === 0 || box.height === 0 || (box.width >= 24 && box.height >= 24)) continue;
       if (inRun(element)) continue;
       targets.push({
@@ -521,51 +588,67 @@
         spot: () => area(element, box),
       });
     }
-    const small = new Set();
-    for (const node of texts(body || root)) {
-      const parent = boxOf(node);
-      if (!parent || small.has(parent) || !rectsOf(node).length) continue;
-      const size = parseFloat(getComputedStyle(parent).fontSize);
-      if (!(size < 12) || !shown(parent) || pictured(parent) || unread(node)) continue;
-      small.add(parent);
-      tiny.push({
-        element: name(parent),
-        text: snippet(node.data),
-        size: round(size),
-        spot: () => area(parent, parent.getBoundingClientRect()),
-      });
-    }
   }
 
-  // --contrast: the shown text inside the matches, [role=img] included, against the background
-  // colours of its box and the boxes around it blended down to white, one finding per box. Text
-  // over a background image or gradient, or drawn with a transparent colour (a gradient clipped
-  // to the text), is counted, not measured. Colours go through a canvas, which reads any colour
-  // space as sRGB bytes.
+  // --contrast: the shown text inside the matches, [role=img] included, one finding per box
+  // over all the selectors. The text's colour (an SVG text's fill) and the background colours of
+  // its box and the boxes around it are painted over the canvas colour, each box's opacity
+  // fading what it holds, and so is the background alone. Text over a background image or
+  // gradient, drawn with a transparent colour (a gradient clipped to the text) or with what is
+  // not a plain colour (an SVG fill of a gradient) is counted, not measured. Colours go through
+  // a canvas, which reads any colour space as sRGB bytes; null is one it rejects.
   const paint = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
   const colors = new Map();
   const rgba = (color) => {
     if (!colors.has(color)) {
-      paint.clearRect(0, 0, 1, 1);
+      paint.fillStyle = '#000';
       paint.fillStyle = color;
-      paint.fillRect(0, 0, 1, 1);
-      const [r, g, b, a] = paint.getImageData(0, 0, 1, 1).data;
-      colors.set(color, [r, g, b, a / 255]);
+      const first = paint.fillStyle;
+      paint.fillStyle = '#fff';
+      paint.fillStyle = color;
+      let value = null;
+      if (paint.fillStyle === first) {
+        paint.clearRect(0, 0, 1, 1);
+        paint.fillRect(0, 0, 1, 1);
+        const [r, g, b, a] = paint.getImageData(0, 0, 1, 1).data;
+        value = [r, g, b, a / 255];
+      }
+      colors.set(color, value);
     }
     return colors.get(color);
   };
   const over = ([r, g, b, a], under) => [r, g, b].map((value, index) => value * a + under[index] * (1 - a));
-  const backdrop = (element) => {
+  // The canvas colour: white, or dark under color-scheme: dark, from the Canvas system colour.
+  let canvas = [255, 255, 255];
+  if (contrasts.length) {
+    const probe = document.createElement('div');
+    probe.style.cssText = 'display: none; background-color: Canvas';
+    root.append(probe);
+    canvas = rgba(getComputedStyle(probe).backgroundColor) ?? canvas;
+    probe.remove();
+  }
+  // The background layers of a box and the boxes around it, outermost first; null over a
+  // background image, or a colour the canvas rejects, below which no layer is opaque.
+  const layersOf = (element) => {
     const layers = [];
+    let opaque = false;
     for (let node = element; node; node = up(node)) {
       const style = getComputedStyle(node);
       if (style.display === 'contents') continue;
-      if (style.backgroundImage !== 'none') return null;
+      if (style.backgroundImage !== 'none' && !opaque) return null;
       const color = rgba(style.backgroundColor);
-      if (color[3] > 0) layers.push(color);
-      if (color[3] === 1) break;
+      if (!color && !opaque) return null;
+      layers.unshift({ color: color ?? [0, 0, 0, 0], opacity: parseFloat(style.opacity) });
+      opaque ||= color?.[3] === 1;
     }
-    return layers.reverse().reduce((under, color) => over(color, under), [255, 255, 255]);
+    return layers;
+  };
+  // The colour of the text, `ink`, or of the background alone without it, as drawn.
+  const composite = (layers, ink, under = canvas, index = 0) => {
+    if (index === layers.length) return ink ? over(ink, under) : under;
+    const { color, opacity } = layers[index];
+    const inside = composite(layers, ink, over(color, under), index + 1);
+    return inside.map((value, channel) => under[channel] + (value - under[channel]) * opacity);
   };
   const luminance = (rgb) => {
     const [r, g, b] = rgb.map((value) => {
@@ -574,23 +657,26 @@
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
-  const contrast = contrastMatches.map(([selector, elements]) => {
+  const seen = new Set();
+  const contrast = contrasts.map((selector) => {
+    const elements = all(selector);
     const low = [];
     let unmeasured = 0;
-    const seen = new Set();
     for (const node of elements.flatMap(texts)) {
       const parent = boxOf(node);
       if (!parent || seen.has(parent) || !rectsOf(node).length || !shown(parent)) continue;
       if (unread(node) || within(parent, '[inert]')) continue;
       seen.add(parent);
       const style = getComputedStyle(parent);
-      const under = backdrop(parent);
-      const ink = rgba(style.webkitTextFillColor || style.color);
-      if (!under || ink[3] === 0) {
+      const svg = parent instanceof SVGElement;
+      let ink = rgba(svg ? style.fill : style.webkitTextFillColor || style.color);
+      if (ink && svg) ink = [...ink.slice(0, 3), ink[3] * parseFloat(style.fillOpacity)];
+      const layers = layersOf(parent);
+      if (!layers || !ink || ink[3] === 0) {
         unmeasured++;
         continue;
       }
-      const [text, back] = [luminance(over(ink, under)), luminance(under)];
+      const [text, back] = [luminance(composite(layers, ink)), luminance(composite(layers, null))];
       const ratio = (Math.max(text, back) + 0.05) / (Math.min(text, back) + 0.05);
       const size = parseFloat(style.fontSize);
       const needs = size >= 24 || (size >= 18.66 && parseInt(style.fontWeight, 10) >= 700) ? 3 : 4.5;

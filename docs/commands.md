@@ -791,14 +791,17 @@ Flags:
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--contrast CSS`, repeated for more selectors: the contrast of the shown text inside the
-  elements that match, text inside `[role=img]` included, which axe skips: mockups drawn in
-  HTML. Each box's text colour is measured against its background: the background colours of
-  the box and the boxes around it, blended down to white. The ratio is WCAG's, and below
-  4.5:1, or 3:1 for text of 24 px and more or bold text of 18.66 px and more, is a problem.
-  Text over a background image or gradient, or drawn with a transparent colour (a gradient
-  clipped to the text), is not measured, and one note counts it. A box drawn over the text's
-  background without being its ancestor, as a positioned badge over a sibling's picture, is
-  not seen.
+  elements that match, in open shadow roots too, text inside `[role=img]` included, which axe
+  skips: mockups drawn in HTML. Each box's text colour (an SVG text's `fill` and
+  `fill-opacity`) is measured against its background: the background colours of the box and
+  the boxes around it painted over the canvas colour, which is white, or dark under
+  `color-scheme: dark`, with each box's `opacity` fading what it holds. The ratio is WCAG's,
+  and below 4.5:1, or 3:1 for text of 24 px and more or bold text of 18.66 px and more, is a
+  problem. Text over a background image or gradient, drawn with a transparent colour (a
+  gradient clipped to the text) or with a fill that is not a plain colour (an SVG gradient),
+  is not measured, and one note counts it. Each box counts once over all the selectors. A box
+  drawn over the text's background without being its ancestor, as a positioned badge over a
+  sibling's picture or an SVG shape under SVG text, is not seen.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
 - `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`
@@ -891,14 +894,17 @@ Notes leave the exit code alone:
   minimum, with its text or `aria-label` and its size: `a[href]`, `button`, `input` but a
   hidden one, `select`, `textarea`, `summary`, `[role=button]`, `[role=link]`,
   `[role=checkbox]`, `[role=tab]`, `[role=menuitem]` and any element with a `tabindex` of 0 or
-  more. An inline target inside a run of text is left out, as WCAG's exception has it: a link
-  in a sentence, whose lines hold words outside any target. A row of links with only `·` or
-  `|` between them is not such a run. The spacing exception (a small target with 24 px free
+  more. A checkbox or radio button takes in the boxes of its labels, the `<label>` around it
+  and those whose `for` names it. An inline target inside a run of text is left out, as
+  WCAG's exception has it: a link in a sentence, whose own lines hold words outside any
+  target. A row of links with only `·` or `|` between them is not such a run, nor is a link
+  on a line of its own after a `<br>`. The spacing exception (a small target with 24 px free
   around it) is not checked.
-- tiny text, at widths under 600: shown text whose computed `font-size` is under 12 px, one
-  line per box.
-- contrast: how many texts inside the `--contrast` matches were not measured, being over a
-  background image or gradient.
+- tiny text, at widths under 600: shown text drawn under 12 px, one line per box: the
+  computed `font-size` times the `transform` and `scale` of the box and the boxes around it.
+  Text inside an `<svg>`, which its `viewBox` scales, is left out.
+- contrast: how many texts inside the `--contrast` matches were not measured
+  (`contrast: 1 text not measured (background image, gradient or transparent text)`).
 
 The checks follow the page as drawn, open shadow roots and slots included. The text checks,
 the tap targets among them, leave out what is inside `[role=img]` (mockups drawn in HTML) and

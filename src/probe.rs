@@ -215,7 +215,7 @@ struct Tiny {
 }
 
 /// The text inside the elements a `--contrast` selector matches: the boxes whose contrast is
-/// low, and how many boxes sit over a background image or gradient.
+/// low, and how many boxes it could not measure.
 #[derive(Deserialize, Serialize)]
 struct Contrast {
     selector: String,
@@ -648,7 +648,7 @@ impl Report {
         if unmeasured > 0 {
             let texts = if unmeasured == 1 { "text" } else { "texts" };
             lines.push(format!(
-                "contrast: {unmeasured} {texts} over a background image or gradient not measured"
+                "contrast: {unmeasured} {texts} not measured (background image, gradient or transparent text)"
             ));
         }
         for selected in &self.selected {
