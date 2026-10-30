@@ -645,7 +645,14 @@ fn template_load(
         values.into_iter().map(|(key, value)| (key, value.into())).collect();
     let mut setup = setup.clone();
     setup.scripts.push(format!("window.KIT_PARAMS = {};", serde_json::Value::from(object)));
-    Ok(Load { url: url.into(), wait_for: None, settle: page::SETTLE, timeout, setup })
+    Ok(Load {
+        url: url.into(),
+        wait_for: None,
+        wait_js: None,
+        settle: page::SETTLE,
+        timeout,
+        setup,
+    })
 }
 
 /// Waits for `window.ready` (a promise, or a function that returns one) and the fonts it adds,

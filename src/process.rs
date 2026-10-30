@@ -410,6 +410,13 @@ fn writer_alive(pid: i32, name: &str) -> bool {
     writer_alive_since(pid, written)
 }
 
+/// Whether process `pid`, which wrote `file`, still runs: a process with that pid that started
+/// after the file was last written only reuses the pid of a writer that is gone.
+pub fn wrote(pid: i32, file: &Path) -> bool {
+    let written = fs::metadata(file).ok().and_then(|meta| meta.modified().ok());
+    writer_alive_since(pid, written)
+}
+
 /// Whether the kit `pid` that wrote a file at `written` still runs, as `writer_alive` tells;
 /// without a time, whether the pid runs.
 pub fn writer_alive_since(pid: i32, written: Option<SystemTime>) -> bool {
@@ -447,6 +454,9 @@ pub enum Stop {
     /// A leader that exits by itself is only reaped: what it left in its group goes on, as an
     /// sccache server a build started. On a timeout, a signal or an error, `stop_group`.
     Leave,
+    /// SIGKILL to the group at once on a timeout, a signal or an error, and to what the leader
+    /// left behind after it exits, so a check that runs again and again leaves nothing running.
+    Sweep,
 }
 
 /// Waits for the group's leader, `child`, until `deadline` or a signal, then ends its process
@@ -469,7 +479,7 @@ pub fn finish(
         }
         // Not reaped yet, the leader still names its group: end the group, what the leader
         // left behind with it.
-        (Stop::Grace, true) | (Stop::Kill, false) => {
+        (Stop::Grace | Stop::Sweep, true) | (Stop::Kill | Stop::Sweep, false) => {
             signal_group(pid, libc::SIGKILL);
             child.wait().with_context(|| format!("waiting for pid {pid}"))
         }
@@ -630,6 +640,126 @@ fn save_at(path: &Path, record: &Record) -> Result<()> {
     fs::write(&temp, serde_json::to_string_pretty(record)?)
         .with_context(|| format!("writing {}", temp.display()))?;
     fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))
+}
+
+/// A process of the user: its pid and its command line with the arguments joined by spaces,
+/// empty for a zombie on Linux.
+pub struct Listed {
+    pub pid: i32,
+    pub command: Vec<u8>,
+}
+
+/// The parent and the real user of process `pid`, from `/proc/PID/status`: `/proc/PID` itself
+/// belongs to root for a process that is not dumpable, such as ssh-agent.
+#[cfg(target_os = "linux")]
+fn status(pid: i32) -> Option<(i32, u32)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let value = |key: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(key))?;
+        line.split_whitespace().next()?.parse::<i64>().ok()
+    };
+    Some((i32::try_from(value("PPid:")?).ok()?, u32::try_from(value("Uid:")?).ok()?))
+}
+
+/// The processes of `user` from `/proc`; one that exits meanwhile is left out. Only theirs have
+/// their command line read.
+#[cfg(target_os = "linux")]
+pub fn listing(user: u32) -> Result<Vec<Listed>> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir("/proc").context("reading /proc")?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        if status(pid).is_none_or(|(_, uid)| uid != user) {
+            continue;
+        }
+        let Ok(mut command) = fs::read(entry.path().join("cmdline")) else { continue };
+        while command.last() == Some(&0) {
+            command.pop();
+        }
+        command.iter_mut().filter(|byte| **byte == 0).for_each(|byte| *byte = b' ');
+        all.push(Listed { pid, command });
+    }
+    Ok(all)
+}
+
+/// kit's own pid and its ancestors, so a check of the processes leaves out the shell that runs
+/// kit.
+#[cfg(target_os = "linux")]
+pub fn lineage() -> Vec<i32> {
+    let mut chain = vec![std::process::id() as i32];
+    while chain.len() < 256 {
+        match status(chain[chain.len() - 1]) {
+            Some((parent, _)) if parent > 0 && !chain.contains(&parent) => chain.push(parent),
+            _ => break,
+        }
+    }
+    chain
+}
+
+/// Every process of the machine from `ps`, which every Mac has, as pid, parent, user and
+/// command line; ps itself is left out. `ww` keeps the command line whole without a terminal.
+#[cfg(target_os = "macos")]
+fn ps() -> Result<Vec<(i32, i32, u32, Vec<u8>)>> {
+    let child = Command::new("ps")
+        .args(["-axww", "-o", "pid=,ppid=,uid=,command="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("starting ps")?;
+    let ps = child.id() as i32;
+    let output = child.wait_with_output().context("running ps")?;
+    if !output.status.success() {
+        bail!("ps: {}", output.status);
+    }
+    // The next field of `line` and the rest after it.
+    fn field(line: &[u8]) -> Option<(&[u8], &[u8])> {
+        let line = line.trim_ascii_start();
+        let end = line.iter().position(u8::is_ascii_whitespace).unwrap_or(line.len());
+        (end > 0).then(|| (&line[..end], &line[end..]))
+    }
+    fn number<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
+        std::str::from_utf8(field).ok()?.parse().ok()
+    }
+    let parse = |line: &[u8]| {
+        let (pid, rest) = field(line)?;
+        let (ppid, rest) = field(rest)?;
+        let (uid, rest) = field(rest)?;
+        Some((number(pid)?, number(ppid)?, number(uid)?, rest.trim_ascii().to_vec()))
+    };
+    let lines = output.stdout.split(|&byte| byte == b'\n');
+    Ok(lines.filter_map(parse).filter(|(pid, ..)| *pid != ps).collect())
+}
+
+/// The processes of `user` from `ps`.
+#[cfg(target_os = "macos")]
+pub fn listing(user: u32) -> Result<Vec<Listed>> {
+    let all = ps()?.into_iter().filter(|(_, _, uid, _)| *uid == user);
+    Ok(all.map(|(pid, _, _, command)| Listed { pid, command }).collect())
+}
+
+/// kit's own pid and its ancestors, so a check of the processes leaves out the shell that runs
+/// kit; only kit itself when ps fails.
+#[cfg(target_os = "macos")]
+pub fn lineage() -> Vec<i32> {
+    let all = ps().unwrap_or_default();
+    let mut chain = vec![std::process::id() as i32];
+    while chain.len() < 256 {
+        let last = chain[chain.len() - 1];
+        let parent = all.iter().find(|(pid, ..)| *pid == last).map(|(_, ppid, ..)| *ppid);
+        match parent {
+            Some(parent) if parent > 0 && !chain.contains(&parent) => chain.push(parent),
+            _ => break,
+        }
+    }
+    chain
+}
+
+/// The real user id kit runs as.
+pub fn user() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
 }
 
 /// The time since a start recorded in clock ticks since boot.
