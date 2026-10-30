@@ -140,7 +140,8 @@ come from the transcript study described there.
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
     `dashes`, whether it reports dashes, `widths`, the widths it checks, `indexable`,
-    whether search engines may index the live site (by default `true`), and
+    whether search engines may index the live site (by default `true`), `skip`, the browser
+    checks it leaves out, `script`, a project's own check run in each page, and
     `[[site.expect]]`, the status and headers paths of the live site must answer;
   - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
     `kit task`;
@@ -2723,11 +2724,18 @@ when the dev server reloads the page). The problems, one line each, after the pa
 /integrations/ duplicate: p.int-text "Route AppDock app requests for approval." 2 times
 / forbidden "beta": p "This is a beta release of the dashboard …"
 / anchor: a "Pricing" -> #pricing: no such element
+/ h1: 2 (h1.hero "Ship apps to every device", h1.x "Pricing")
+/about/ description: none
+/ img: img.logo /a/logo.png did not load
+/ link: a "Docs" -> /docs/old/: status 404
+/blog/ og:image /og/blog.png: status 404
+/ script: no pricing table
 / 360 overflow 28px: div +28
 / console error: analytics failed to load
 / axe color-contrast: main > p and 2 more: Element has insufficient color contrast of 1.91 (…
 /gone.html status 404
 /about.html no problems
+/kit-no-such-page-5f3a91c2 status 200, not 404
 kit: problems on 4 of 22 pages
 ```
 
@@ -2773,10 +2781,76 @@ kit: problems on 4 of 22 pages
 - `axe failed`: the audit itself failed, such as when the page's own axe-core is running, one
   line per message with the widths it failed at, as `axe failed (390): …`; the width's other
   checks stand;
+- `h1: none`, and `h1: N (h1.hero "…", h1.x "…")` with the first three when there are more:
+  an HTML page must render one h1 outside `[role=img]` mockups. A screen-reader h1 counts, an
+  h1 in a hidden box (a form's other states) does not;
+- `description: none`: an HTML page without `<meta name="description">` with content;
+- `img: img.logo /a/logo.png did not load`: an image whose current source fired an error
+  event and shows nothing. An SVG with only a `viewBox`, which loads with no natural width, an
+  image without a source and a lazy image that has not started loading are left out. A URL on
+  the page's origin prints as its path. On a page that replaced kit's record of failed loads,
+  a non-SVG image that finished with no natural width counts instead;
+- `link: a "Docs" -> /docs/old/: status 404`: a link (`a` or `area`, outside `[role=img]`
+  mockups, hidden or not) to the page's own origin, without its fragment, that does not
+  resolve, on each page that has it. After the browser run kit asks each distinct link once
+  over HTTP, 8 at a time, following redirects: HEAD, and GET after a HEAD that failed (a
+  timeout too) or answered 4xx or 5xx, since some servers refuse, mishandle or hang on HEAD;
+  the last answer must be 2xx. The pages the
+  browser opened with 2xx or a status it does not know, and the URLs they ended at, count as
+  links that resolve; a listed page that answered 404 or failed to open does not, so the pages
+  that link to it say so too. A page that redirected to another origin has its links checked
+  there, and they print as full URLs. A failed request prints `did not load: …`;
+- `og:image: none` and `og:image /og/card.png: status 404`, or `text/html, not an image`: an
+  HTML page's `<meta property="og:image">` must name an image that loads with an `image/*`
+  type. An image on the page's production site, the origin of `--live` or of that page's
+  `<link rel="canonical">` or `og:url`, has its path and query moved onto the origin the page
+  has, TARGET's unless it redirected, as a sitemap's URLs are, so the card a local build will
+  publish is checked there; so does an image on any origin when the page names no production
+  site and there is no `--live`. Otherwise an image on another origin, such as a CDN, is
+  fetched as it is. Each image is fetched once. An image that is not an http(s) URL, such as
+  a `data:` URL, gets `og:image data:image/png;base64,…: not an http(s) URL`, the value cut
+  to 60 characters;
+- the link, image and 404 requests send TARGET's user name and password to TARGET's origin
+  and to the same host and port upgraded from http to https, never to another host or port
+  and never from https down to http. They send `[page] cookies` where the browser would:
+  to TARGET's host at any scheme and port, and, when TARGET is https or a loopback host
+  (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
+  replayed for these requests, so a link that needs the login a setup step makes gets the
+  answer a guest gets. A GET that answers 5xx or 429, or fails to connect or send other than
+  by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
+  after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1
+  second;
+- `script: TEXT` and `script error: …`: what `[site] script` found, below;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
   `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
   `script failed: ...` when a check's script threw.
+
+After the pages, kit asks TARGET for `/kit-no-such-page-` and 8 random hex digits, which must
+answer 404 after redirects: a site that answers every path with 200, as a single-page app's
+fallback does, gets the report `/kit-no-such-page-5f3a91c2 status 200, not 404`. The report
+prints and counts as a page, with `no problems` when the site answers 404.
+
+`skip` in `[site]` leaves out the checks it names: `h1`, `description`, `images`, `links`,
+`404` and `og-image`; another name exits 2. `--live` keeps its own Open Graph check.
+
+`script` in `[site]` is a project's own check without a scratch script: the body of an async
+function, as a steps file's `js`, run in each page at each width after kit's checks, with
+`kit` holding the view (`scheme`, `width`, `height`, `mobile`). It returns the page's
+problems: a string, an array of them, or nothing (`null`, `undefined`, an empty array);
+each becomes a `script: TEXT` line, and empty strings and `null` items are left out. A script
+that throws gives `script error: TypeError: …` on that page. kit compiles it on the blank
+page first, so a syntax error exits 2 before a server starts, and so does an empty script:
+
+```toml
+[site]
+skip = ["og-image"]
+script = """
+const price = document.querySelector('[data-price]');
+if (location.pathname === '/pricing/' && !price) return 'no price on the pricing page';
+return kit.mobile && document.querySelector('.desktop-menu:not([hidden])') ? 'desktop menu on a phone' : [];
+"""
+```
 
 The text checks read the visible text of the document: text inside `[role=img]` mockups,
 `[inert]` and `aria-hidden` boxes, hidden text, text in a box under 2 px and screen-reader
