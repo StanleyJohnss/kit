@@ -437,7 +437,7 @@ pub fn finish(
     stop: Stop,
 ) -> Result<(End, ExitStatus, f64)> {
     let pid = child.id() as libc::pid_t;
-    let end = wait(pid, deadline);
+    let end = wait(pid, Some(deadline));
     let seconds = started.elapsed().as_secs_f64();
     let exited = matches!(end, Ok(End::Exited));
     let status = match (stop, exited) {
@@ -505,8 +505,9 @@ pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
     }
 }
 
-/// Waits until the process exits, `deadline` passes or kit gets a signal.
-fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
+/// Waits until the process, kit's child, exits, `deadline` passes or kit gets a signal, without
+/// reaping it. Without a deadline only an exit or a signal ends the wait.
+pub(crate) fn wait(pid: libc::pid_t, deadline: Option<Instant>) -> Result<End> {
     loop {
         if exited(pid)? {
             return Ok(End::Exited);
@@ -514,7 +515,7 @@ fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
         if interrupted() != 0 {
             return Ok(End::Interrupted);
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(End::TimedOut);
         }
         thread::sleep(Duration::from_millis(50));

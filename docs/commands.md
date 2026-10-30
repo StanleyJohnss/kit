@@ -238,7 +238,10 @@ bootstrap, kit sends that group SIGINT, as a Ctrl-C would send, SIGTERM at 3 s a
 5 s, so a cleanup has to fit in those 3 s or handle SIGTERM too; in that window bash, the
 Mac's sh, may run the rest of a bootstrap command when a child ends after cleaning up on
 SIGINT. A kit that dies otherwise, as by SIGKILL, closes a pipe the group's leader reads, and
-the leader then kills the group with SIGKILL. A signal between two commands starts no further
+the leader then kills the group with SIGKILL. The group's pidfile,
+`<state>/pids/bootstrap-<kit pid>.json`, outlives a killed kit, and the next `--compare` run
+stops a group whose kit is gone before it sweeps, for when the leader is gone too and its
+group still runs. A signal between two commands starts no further
 one. The server's log and start lock in kit's state directory go with the worktree. When the
 server fails to start there, kit stops what it left running first; when that stop fails, they
 stay with it and kit says so. This worktree's files and checkout stay as they were. A run

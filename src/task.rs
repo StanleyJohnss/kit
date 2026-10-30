@@ -6,8 +6,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -459,13 +457,10 @@ fn sparse_checkout(path: &Path, target: &str, patterns: &[String]) -> Result<()>
 /// Runs the `[task] bootstrap` commands in the worktree at `path`, their output on stderr so
 /// stdout keeps kit's lines. With `group`, the process group of a temporary worktree, each runs
 /// in it, where what it leaves running stays until kit ends the group with the worktree, also
-/// on a signal, as a Ctrl-C reaches only kit then.
+/// on a signal, as a Ctrl-C reaches only kit then; a signal between two commands starts no
+/// further one. The caller checks for a signal before the first.
 fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()> {
-    let interrupted = || group.is_some() && process::interrupted() != 0;
     for command in commands {
-        if interrupted() {
-            bail!("bootstrap: interrupted");
-        }
         eprintln!("kit: {command}");
         let mut shell = Process::new("sh");
         shell.args(["-c", command]).current_dir(path).stdin(Stdio::null());
@@ -475,21 +470,16 @@ fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()>
         }
         let mut child = shell.spawn().with_context(|| format!("starting {command}"))?;
         let waiting = || format!("waiting for bootstrap `{command}`");
-        let status = match group {
-            None => child.wait().with_context(waiting)?,
-            Some(_) => loop {
-                if let Some(status) = child.try_wait().with_context(waiting)? {
-                    break status;
-                }
-                if interrupted() {
-                    end_group();
-                    let _ = child.wait();
-                    bail!("bootstrap `{command}`: interrupted");
-                }
-                thread::sleep(Duration::from_millis(50));
-            },
-        };
-        if interrupted() {
+        if group.is_some() {
+            let pid = i32::try_from(child.id())?;
+            if let process::End::Interrupted = process::wait(pid, None).with_context(waiting)? {
+                end_group();
+                let _ = child.wait();
+                bail!("bootstrap `{command}`: interrupted");
+            }
+        }
+        let status = child.wait().with_context(waiting)?;
+        if group.is_some() && process::interrupted() != 0 {
             bail!("bootstrap `{command}`: interrupted");
         }
         if !status.success() {
@@ -505,24 +495,47 @@ fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()>
 /// keeps the group's id from passing to another process.
 static GROUP: Mutex<Option<Child>> = Mutex::new(None);
 
-/// Starts the bootstrap's process group and returns its id.
-fn start_group() -> Result<i32> {
+/// The pidfile of a run's bootstrap group is `bootstrap-<kit pid>`, so a later run stops the
+/// group of a killed one whose leader is gone too.
+const GROUP_PREFIX: &str = "bootstrap-";
+
+fn group_name() -> String {
+    format!("{GROUP_PREFIX}{}", std::process::id())
+}
+
+/// Starts the bootstrap's process group for the worktree at `path`, records it in a pidfile and
+/// returns its id. A run has one group: a second one exits 1.
+fn start_group(path: &Path) -> Result<i32> {
+    let mut group = GROUP.lock().unwrap_or_else(PoisonError::into_inner);
+    if group.is_some() {
+        bail!("the bootstrap's process group already runs");
+    }
+    let script = "cat >/dev/null; kill -9 0";
     let mut sentinel = Process::new("sh");
-    sentinel.args(["-c", "cat >/dev/null; kill -9 0"]);
+    sentinel.args(["-c", script]);
     sentinel.stdin(Stdio::piped()).stdout(Stdio::null()).process_group(0);
-    let leader = sentinel.spawn().context("starting the bootstrap's process group")?;
+    let mut leader = sentinel.spawn().context("starting the bootstrap's process group")?;
     let pgid = i32::try_from(leader.id())?;
-    *GROUP.lock().unwrap_or_else(PoisonError::into_inner) = Some(leader);
+    let command = ["sh", "-c", script].map(str::to_owned);
+    // On an error the group is killed already; reaping its leader is left.
+    if let Err(error) =
+        process::register(&group_name(), pgid, &command, path, Path::new("/dev/null"), None)
+    {
+        let _ = leader.wait();
+        return Err(error);
+    }
+    *group = Some(leader);
     Ok(pgid)
 }
 
 /// Ends the bootstrap's process group, every command's leftovers with it: SIGINT, SIGTERM at 3 s,
-/// then SIGKILL to what is left at 5 s.
+/// then SIGKILL to what is left at 5 s. Its pidfile goes once the group has ended.
 fn end_group() {
     let leader = GROUP.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(mut leader) = leader
-        && let Err(error) = process::stop_group(&mut leader)
-    {
+    let Some(mut leader) = leader else { return };
+    let pid = leader.id() as i32;
+    let ended = process::stop_group(&mut leader).and_then(|_| process::forget(&group_name(), pid));
+    if let Err(error) = ended {
         let _ = writeln!(
             std::io::stderr(),
             "kit: warning: ending the bootstrap's processes: {error:#}"
@@ -551,6 +564,8 @@ pub fn temporary(root: &Path, commit: &str, config: &TaskConfig) -> Result<Tempo
     let dir = path.parent().context("a worktree without a folder")?.to_owned();
     let dir = dir.as_path();
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // What killed runs' bootstraps left running stops before their folders go.
+    process::stop_orphans(GROUP_PREFIX)?;
     sweep_temporary(dir, root, crate::dev::stop_in);
     let lock_path = path.with_extension("lock");
     // A sweep may remove the lock file between its opening and its lock: then it takes another.
@@ -673,8 +688,15 @@ fn add_temporary(
     if path.exists() {
         bail!("{} exists: remove it with git worktree remove --force", path.display());
     }
-    // Registered before git makes anything, so an interrupted add is removed too.
-    *temporary_lock() = Some((path.clone(), root.to_owned()));
+    {
+        // A run has one: a second would leave the first's worktree and group to nobody.
+        let mut temporary = temporary_lock();
+        if let Some((held, _)) = temporary.as_ref() {
+            bail!("this run has a temporary worktree already, {}", held.display());
+        }
+        // Registered before git makes anything, so an interrupted add is removed too.
+        *temporary = Some((path.clone(), root.to_owned()));
+    }
     let worktree = Temporary { path, lock: None };
     let path_text = worktree.path.to_string_lossy();
     let mut add = vec!["worktree", "add", "-q", "--detach"];
@@ -688,7 +710,7 @@ fn add_temporary(
         bail!("interrupted");
     }
     if !config.bootstrap.is_empty() {
-        bootstrap(&worktree.path, &config.bootstrap, Some(start_group()?))?;
+        bootstrap(&worktree.path, &config.bootstrap, Some(start_group(&worktree.path)?))?;
     }
     Ok(worktree)
 }
