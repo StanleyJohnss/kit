@@ -29,8 +29,8 @@ come from the transcript study described there.
   `kit film`. Keys:
   - `name`: the project name, for the consent key among others;
   - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
-    included), `kit probe`, `kit site check` and `kit render` put in place before the page's
-    scripts run:
+    included), `kit probe` and `kit site check` put in place before the page's scripts run
+    (`kit render` takes none of it, since a template is not one of the project's pages):
     - `consent`, the cookie consent item in `localStorage`, so the cookie banner stays hidden:
       by default `<project>:consent` = `essential`, `false` turns it off, and a table such as
       `{ key = "cookie-consent", value = "accepted" }` sets another item;
@@ -44,9 +44,7 @@ come from the transcript study described there.
       that start with `__Http-` or `__Host-Http-` are HttpOnly, so the page's scripts don't
       see them;
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
-      `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
-      `kit render` has no such flag and follows the key, so a template's
-      `prefers-reduced-motion` rules apply under it;
+      `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off;
     - `clock`, the moment the page's `Date` stands at, as Playwright's `clock.setFixedTime`
       fixes it: `2026-09-14`, `2026-09-14T12:00`, `2026-09-14T12:00:30.5` or the same with `Z`
       or an offset such as `+03:00`. A time without an offset, and a date alone at midnight,
@@ -75,10 +73,9 @@ come from the transcript study described there.
       reads `localStorage.theme`, so `init = "localStorage.setItem('theme', kit.scheme)"`
       makes `kit shot … --scheme dark` show its dark theme. `init_file`, a path from the
       project root, holds the script instead; both, or a file kit cannot read, exit 2. An
-      exception in it is a page error. `kit render` leaves it out, since a template is not one
-      of the project's pages;
+      exception in it is a page error;
     - `setup`, a list run in the target's fresh tab before the target, on http and https
-      targets only (so not on `kit render`'s templates). A string is a path, relative to the
+      targets only. A string is a path, relative to the
       target, or a URL that kit opens and waits for until the network is idle, without
       `--wait-for`, `--wait-js` or `--settle`, as acme Studio's `"/?studio=reset"`; kit
       follows up to three navigations the page starts by itself and reads the status of the
@@ -1185,14 +1182,20 @@ public/og/pricing.png 1200x630 182 KB
 public/og/blog/first-post.png 1200x630 179 KB
 ```
 
-- **HTML.** kit serves the template's project on 127.0.0.1, from a server inside the command
-  that stops with it, and Chromium opens the template there with the parameters in its query
-  string and in `window.KIT_PARAMS`. The server serves the root of the project the template
-  lies in, so `../../assets/…` links resolve and the template can read its linked
-  stylesheets' rules and fetch its sibling files; a template in no project, or in a dot
-  folder, gets only its own folder. Dot paths such as `.env` and `.git` are not served. A page
-  on `http://` cannot load `file://` URLs, so a template that links files by an absolute
-  `file://` URL loses them; link them by a relative path. It waits for the network to go
+- **HTML.** kit serves the template's repository on 127.0.0.1, from a server inside the
+  command that stops with it, and Chromium opens the template there with the parameters in
+  its query string and in `window.KIT_PARAMS`. The server serves the repository's root, so
+  `../../assets/…` and `../../packages/…` links resolve, symlinks inside the repository
+  included, and the template can read its linked stylesheets' rules and fetch its sibling
+  files; outside a repository it serves the template's folder. The URL keeps the template's
+  own path, so a symlinked template finds its links next to the link; a link to a file
+  outside what kit serves exits 2. Paths with a part that starts with `.`, such as `.env` and
+  `.git`, are not served, except the template's own folder and file. An HTML page gets a
+  UTF-8 charset only when it is valid UTF-8, so a page in another encoding keeps its
+  `<meta charset>`. A template the server answers outside 200 to 299 exits 1
+  (`the template answered 404`). A page on `http://` cannot load `file://` URLs, so a
+  template that links files by an absolute `file://` URL loses them; link them by a relative
+  path. It waits for the network to go
   quiet, then for fonts, `window.ready` (a promise, or a function kit calls with the
   parameters) and the fonts it adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
   or a short `--timeout` has used the time up. Fonts still loading are a warning, and so is
@@ -1200,9 +1203,9 @@ public/og/blog/first-post.png 1200x630 179 KB
   `window.ready` that rejects or does not settle, for a headline longer than the card holds,
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
-  light,dark` renders each scheme once, the dark one as `NAME-dark`. The template gets the
-  `[page]` setup of `kit.toml`, `clock`, `timezone` and `locale` included, with no flags of
-  its own.
+  light,dark` renders each scheme once, the dark one as `NAME-dark`. The template gets none
+  of `kit.toml`'s `[page]` settings (consent, `storage`, `cookies`, `reduced_motion`,
+  `clock`, `timezone`, `locale`, `init`, `setup`): it opens with the browser's defaults.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
   XML; values are not searched for placeholders again, and a `{{K}}` left without a value
@@ -1227,8 +1230,8 @@ public/og/blog/first-post.png 1200x630 179 KB
 - `--format png|png8|jpeg[:Q]|webp[:Q]`, or the extension of `--out`, picks the format.
   `png8` is a PNG of 256 colours that NeuQuant picks, with Floyd-Steinberg dithering. `webp`
   is lossless, and `webp:Q` lossy at quality Q, which Chromium encodes for an HTML template
-  and ffmpeg's libwebp for an SVG one: without it, an asked-for `webp:Q` exits with 3 and the
-  `card` preset writes lossless WebP with a warning. JPEG has no transparency, so
+  and ffmpeg's libwebp for an SVG one: without it, `--format webp:Q` exits with 3 and the
+  `card` preset, also with a `.webp` `--out`, writes lossless WebP with a warning. JPEG has no transparency, so
   transparent pixels go on white; PNG and WebP keep them.
 - Files go to `render/` in the output directory, named after the template (`render` when its
   name has no letters, digits or underscores) and, with `--param`, a hash of the parameters'

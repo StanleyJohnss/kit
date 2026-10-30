@@ -259,11 +259,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         return Err(usage("--sizes, --bg and --pad are for --preset icons"));
     }
     // Chromium encodes an HTML template's lossy WebP; ffmpeg encodes an SVG's. Without it the
-    // card preset's own lossy WebP falls back to lossless, and a format asked for exits 3.
+    // card preset's own lossy WebP falls back to lossless, and a --format asked for exits 3.
     let mut notes = Vec::new();
     if let (Format::Webp(Some(_)), true) = (format, svg) {
         match img::webp_ffmpeg() {
-            Err(_) if args.format.is_none() && named.is_none() => {
+            Err(_) if args.format.is_none() => {
                 notes.push("lossless WebP: no ffmpeg with libwebp for lossy".to_owned());
                 format = Format::Webp(None);
             }
@@ -644,12 +644,10 @@ fn capture_html(
     }
     let selector = args.selector.as_deref().or(preset.selector);
     let timeout = Duration::from_secs(args.timeout);
-    let mut setup = page::setup(ctx.project.as_ref(), None, &page::clock::Time::default())?;
-    // `[page] init` and `[page] setup` are for the project's pages, which a template is not.
-    setup.init = None;
-    setup.before.clear();
+    // The [page] settings are for the project's pages, which a template is not.
+    let setup = page::setup(None, None, &page::clock::Time::default())?;
     let chromium = tools::chromium().map_err(missing)?;
-    let url = served(&args.template)?;
+    let url = served(ctx, &args.template)?;
     let slot = slot::browser(timeout)?;
     let drawn = browser::run(&chromium.path, timeout, &[], async |browser| {
         let mut drawn = Vec::new();
@@ -686,23 +684,34 @@ fn capture_html(
     drawn
 }
 
-/// The template's URL on kit's server in this process, on 127.0.0.1. The server serves the root
-/// of the template's own project, so links to `../` resolve and its stylesheets are same-origin,
-/// or the template's folder when it lies in a dot folder, which the server leaves out, or in no
-/// project. A page on http:// cannot load `file://` URLs, which file:// pages could.
-fn served(template: &Path) -> Result<url::Url> {
-    let file = template.canonicalize().with_context(|| template.display().to_string())?;
-    let folder = file.parent().unwrap_or(Path::new("/")).to_path_buf();
-    let project = Project::find(&folder).and_then(|project| project.root.canonicalize().ok());
-    let dotted = |root: &PathBuf| {
-        let inner = file.strip_prefix(root).map(|path| path.parent().unwrap_or(path));
-        inner.is_ok_and(|inner| inner.iter().any(|part| part.as_encoded_bytes().starts_with(b".")))
+/// The template's URL on kit's server in this process, on 127.0.0.1. The server serves the
+/// repository the template lies in, so links to `../` resolve and its stylesheets are
+/// same-origin, or the template's folder outside a repository. The URL keeps the template's own
+/// name, so a symlinked template finds its links next to the link. A page on http:// cannot
+/// load `file://` URLs, which file:// pages could.
+fn served(ctx: &Ctx, template: &Path) -> Result<url::Url> {
+    let unread = |error: std::io::Error| usage(format!("{}: {error}", template.display()));
+    let file = absolute(&std::env::current_dir()?.join(template));
+    let real = file.canonicalize().map_err(unread)?;
+    let folder = file.parent().unwrap_or(Path::new("/")).canonicalize().map_err(unread)?;
+    let link = folder.join(file.file_name().unwrap_or_default());
+    let top =
+        |project: &Project| project.worktree.as_deref().and_then(|top| top.canonicalize().ok());
+    let holds = |top: &PathBuf| folder.starts_with(top);
+    let repo = match ctx.project.as_ref().and_then(top).filter(holds) {
+        Some(top) => Some(top),
+        None => Project::find(&folder).as_ref().and_then(top).filter(holds),
     };
-    let root = project.filter(|root| file.starts_with(root) && !dotted(root)).unwrap_or(folder);
-    // An empty stylesheet: the server splices nothing into the template.
-    let port = serve::styled(&root, String::new())?;
+    let root = repo.unwrap_or_else(|| folder.clone());
+    if !real.starts_with(&root) {
+        let (template, root) = (template.display(), root.display());
+        return Err(usage(format!("{template} is a link out of {root}, which kit serves")));
+    }
+    let page = link.strip_prefix(&root).unwrap_or(&link).to_path_buf();
+    let parts: Vec<String> = page.iter().map(|part| part.to_string_lossy().into_owned()).collect();
+    let options = serve::Options { css: None, hide_dotfiles: true, quiet: true, page: Some(page) };
+    let port = serve::styled(&root, options)?;
     let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/"))?;
-    let parts = file.strip_prefix(&root).unwrap_or(&file).iter().map(|it| it.to_string_lossy());
     let no_path = || anyhow!("{}: no path", file.display());
     url.path_segments_mut().map_err(|()| no_path())?.clear().extend(parts);
     Ok(url)
@@ -749,6 +758,10 @@ async fn capture(
     // A page that never goes idle has used the timeout up; window.ready still gets 5 s, as
     // fonts do.
     let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
+    let status = evaluate::<i64>(page, STATUS.into()).await?;
+    if status != 0 && !(200..300).contains(&status) {
+        return Err(Stop::Failed(anyhow!("the template answered {status}")));
+    }
     let wait = left();
     let ready = evaluate::<bool>(page, READY.into());
     match tokio::time::timeout(wait, ready).await {
@@ -793,6 +806,9 @@ async fn capture(
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
     Ok((bytes, css, warnings))
 }
+
+/// The HTTP status of the template's document; 0 when the browser has none.
+const STATUS: &str = "performance.getEntriesByType('navigation')[0]?.responseStatus || 0";
 
 const READY: &str = "(async () => {
   window.KIT_LOADING = new Set([...document.fonts].filter(font => font.status === 'loading'));
