@@ -1212,10 +1212,13 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   4-minute track takes about 1 s.
 
 The film commands share a Chromium started with the switches of `kit shot` plus
-`--allow-file-access-from-files` and `--font-render-hinting=none`, as the Sundial and
-polyshop renderers start theirs: a scene can read its sibling files, and text is drawn as in
-their frames. ratecard's renderer passes only the first, so its glyph edges may differ by a hair
-from kit's.
+`--allow-file-access-from-files` and `--font-render-hinting=none`. Every project renderer
+(Sundial, polyshop, ratecard) passes the first, so a scene can read its sibling files; only
+Sundial and polyshop pass the second, so ratecard's frames differ by a hair at glyph edges
+from its own renderer's. In chrome-headless-shell on Linux a Sundial still matches render.mjs's
+pixel for pixel; with system Chrome's new headless mode or on the Mac text may still be drawn
+differently. `kit shot`, `kit probe` and `kit render` keep hinting, so `kit img diff` between a
+film still and a shot of the same HTML shows differences at text edges.
 
 Sources:
 

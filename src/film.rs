@@ -155,10 +155,12 @@ const MAX_STILLS: usize = 200;
 /// Shows the frames rendered so far after every this many.
 const PROGRESS: usize = 300;
 
-/// Chromium switches on top of `kit shot`'s, as the Sundial and polyshop renderers pass them:
-/// scenes read their sibling files with XHR and fetch, and glyphs are drawn without hinting, so
-/// frames match those renderers' pixel for pixel.
-pub const SWITCHES: [&str; 2] = ["allow-file-access-from-files", "font-render-hinting=none"];
+/// Chromium switches on top of `kit shot`'s. Every project renderer (Sundial, polyshop,
+/// ratecard) passes the first, so scenes read their sibling files with XHR and fetch; only
+/// Sundial and polyshop pass the second, so ratecard's frames differ slightly from its own
+/// renderer's. Unhinted glyphs match Sundial's frames pixel for pixel in chrome-headless-shell
+/// on Linux; system Chrome's new headless mode or the Mac may still draw text differently.
+pub(crate) const SWITCHES: [&str; 2] = ["allow-file-access-from-files", "font-render-hinting=none"];
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
