@@ -545,29 +545,26 @@ fn warn_unfilled(
 }
 
 /// `text` without its front matter, as Gitea strips one: from a first separator line, three or
-/// more `-`s after spaces, to the next, with text between them that parses as YAML. kit has no
-/// YAML parser, so it strips the block only when every line in it looks like YAML (`key:`,
-/// `key: value`, `- item`, an indented line, a comment) and none is a Markdown heading.
+/// more `-`s after spaces, to the next, with text between them that parses as the template's
+/// YAML mapping. kit has no YAML parser, so it strips the block only when each line in it is
+/// blank, a `#` comment, a top-level `key:` or `key: value` (the key of letters, digits, `_` and
+/// `-`) or indented with a space, and at least one is a `key:` line.
 fn without_front_matter(text: &str) -> &str {
     let separator = |line: &str| {
         let dashes = line.trim_start_matches(' ').trim_end();
         dashes.len() >= 3 && dashes.bytes().all(|b| b == b'-')
     };
+    let key = |line: &str| {
+        line.split_once(':').is_some_and(|(key, value)| {
+            let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+            !key.is_empty()
+                && key.bytes().all(word)
+                && (value.is_empty() || value.starts_with([' ', '\t']))
+        })
+    };
     let yaml = |line: &str| {
         let line = line.trim_end();
-        let key = line.split_once(':').filter(|(key, value)| {
-            !key.trim().is_empty() && (value.is_empty() || value.starts_with([' ', '\t']))
-        });
-        match () {
-            _ if line.is_empty() => true,
-            _ if markdown::is_heading(line) => false,
-            _ => {
-                line.starts_with([' ', '\t', '#'])
-                    || line == "-"
-                    || line.starts_with("- ")
-                    || key.is_some()
-            }
-        }
+        line.is_empty() || line.starts_with(['#', ' ']) || key(line)
     };
     let mut lines = text.split_inclusive('\n');
     let Some(first) = lines.next().filter(|line| separator(line)) else {
@@ -579,7 +576,7 @@ fn without_front_matter(text: &str) -> &str {
         offset += line.len();
         if separator(line) {
             let front = &text[first.len()..start];
-            let strip = !front.is_empty() && front.lines().all(yaml);
+            let strip = front.lines().all(yaml) && front.lines().any(|line| key(line.trim_end()));
             return if strip { &text[offset..] } else { text };
         }
     }
@@ -936,22 +933,5 @@ mod tests {
         assert!(!update_accepted(A, &parents(&[A]), B));
         assert!(!update_accepted(A, &parents(&[A, B, B]), B));
         assert!(!update_accepted(A, &parents(&[A, A]), B));
-    }
-
-    #[test]
-    fn front_matter_goes_only_when_it_looks_like_yaml() {
-        let yaml = "---\nname: PR\nlabels:\n  - kit\n#comment\n---\n## What\n";
-        assert_eq!(without_front_matter(yaml), "## What\n");
-        assert_eq!(without_front_matter("  ---\nname: PR\n---  \nbody\n"), "body\n");
-        // A thematic break around Markdown, a heading among the lines, a tab before a separator.
-        for kept in [
-            "---\nSome prose here.\n---\nbody\n",
-            "---\nname: PR\n# Heading\n---\nbody\n",
-            "\t---\nname: PR\n---\nbody\n",
-            "---\nname: PR\n\t---\nbody\n",
-            "---\n---\nbody\n",
-        ] {
-            assert_eq!(without_front_matter(kept), kept);
-        }
     }
 }

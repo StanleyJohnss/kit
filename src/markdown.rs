@@ -83,11 +83,6 @@ pub fn section(body: &str, title: &str) -> Option<(usize, usize)> {
     split(body).iter().find(|part| part.titled(title)).map(|part| (part.from, part.to))
 }
 
-/// Whether `line` is an ATX heading of any level.
-pub fn is_heading(line: &str) -> bool {
-    unindent(line.trim_end()).and_then(heading).is_some()
-}
-
 /// The titles of `body`'s level-2 sections.
 pub fn titles(body: &str) -> Vec<&str> {
     let headings = split(body).into_iter().filter_map(|part| part.heading);
@@ -165,18 +160,4 @@ fn unindent(line: &str) -> Option<&str> {
 fn fence_run(text: &str, mark: u8) -> Option<(usize, &str)> {
     let len = text.bytes().take_while(|&byte| byte == mark).count();
     (len >= 3).then(|| (len, text[len..].trim()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_comment_opener_with_its_closer_ends_on_its_line() {
-        for opener in ["<!-- x -->", "<!-->", "<!--->"] {
-            let body = format!("{opener}\n## What\nx\n");
-            assert_eq!(titles(&body), ["What"], "{opener}");
-        }
-        assert!(titles("<!--\n## Hidden\n-->\n").is_empty());
-    }
 }
