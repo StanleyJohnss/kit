@@ -19,7 +19,9 @@ pub struct Route {
     pattern: regex::Regex,
     reply: Option<Reply>,
     delay: Option<Duration>,
-    tally: Mutex<Tally>,
+    /// What it did, and the attempt that counts: `rewind` starts another, and the hits of a
+    /// page that got the route in an earlier one no longer count.
+    tally: Mutex<(Tally, u64)>,
 }
 
 /// What a route did: whether a page got it, and how many requests it answered or delayed.
@@ -43,16 +45,34 @@ impl Route {
 
     /// What the route did so far.
     pub fn tally(&self) -> Tally {
-        *self.tally.lock().unwrap()
+        self.tally.lock().unwrap().0
     }
 
-    /// Sets what the route did back to `tally`, as when an attempt kit started over is dropped.
+    /// Sets what the route did back to `tally` and starts another attempt, as when kit drops
+    /// an attempt and starts over.
     pub fn rewind(&self, tally: Tally) {
-        *self.tally.lock().unwrap() = tally;
+        let mut state = self.tally.lock().unwrap();
+        *state = (tally, state.1 + 1);
     }
 
-    fn hit(&self) {
-        self.tally.lock().unwrap().hits += 1;
+    fn attempt(&self) -> u64 {
+        self.tally.lock().unwrap().1
+    }
+
+    /// Notes that a page of `attempt` got the route.
+    fn ran(&self, attempt: u64) {
+        let mut state = self.tally.lock().unwrap();
+        if state.1 == attempt {
+            state.0.ran = true;
+        }
+    }
+
+    /// Counts a request a page of `attempt` answered or delayed with the route.
+    fn hit(&self, attempt: u64) {
+        let mut state = self.tally.lock().unwrap();
+        if state.1 == attempt {
+            state.0.hits += 1;
+        }
     }
 }
 
@@ -103,14 +123,18 @@ pub struct Preflight {
 }
 
 impl Preflight {
-    /// Playwright's answer to every preflight while routes are on (crNetworkManager): a 204
-    /// that allows what the preflight asks, so a route answers the request after it.
+    /// Playwright's answer to a routed preflight (crNetworkManager): a 204 that allows what the
+    /// preflight asks, so a route answers the request after it. Without an Origin it allows any,
+    /// which CORS refuses together with credentials, so it allows none then.
     fn reply(&self) -> Reply {
-        let mut headers = vec![
-            ("Access-Control-Allow-Origin".into(), self.origin.clone().unwrap_or("*".into())),
-            ("Access-Control-Allow-Methods".into(), self.method.clone()),
-            ("Access-Control-Allow-Credentials".into(), "true".into()),
-        ];
+        let mut headers = vec![("Access-Control-Allow-Methods".into(), self.method.clone())];
+        match &self.origin {
+            Some(origin) => headers.extend([
+                ("Access-Control-Allow-Origin".into(), origin.clone()),
+                ("Access-Control-Allow-Credentials".into(), "true".into()),
+            ]),
+            None => headers.push(("Access-Control-Allow-Origin".into(), "*".into())),
+        }
         if let Some(asked) = &self.headers {
             headers.push(("Access-Control-Allow-Headers".into(), asked.clone()));
         }
@@ -142,19 +166,25 @@ pub struct Routing {
 
 #[derive(Default)]
 struct Shared {
-    /// The routes in the order the page got them; the last that matches answers.
-    routes: Vec<Arc<Route>>,
+    /// The routes in the order the page got them, each with the attempt it counts for; the
+    /// last that matches answers.
+    routes: Vec<(Arc<Route>, u64)>,
     /// The bookkeeping of the open in progress, which a delayed request stays out of.
     net: Weak<Mutex<Net>>,
 }
 
 impl Routing {
-    /// Adds a route and returns whether nothing answers the page's requests yet, so the engine
-    /// has to start pausing them.
-    pub fn add(&self, route: Arc<Route>) -> bool {
-        route.tally.lock().unwrap().ran = true;
-        self.shared.lock().unwrap().routes.push(route);
+    /// Whether nothing answers the page's requests yet, so the engine has to start pausing
+    /// them before a route is added.
+    pub fn idle(&self) -> bool {
         self.answering.lock().unwrap().is_none()
+    }
+
+    /// Adds a route, once the engine pauses the page's requests, and notes that it ran.
+    pub fn add(&self, route: Arc<Route>) {
+        let attempt = route.attempt();
+        route.ran(attempt);
+        self.shared.lock().unwrap().routes.push((route, attempt));
     }
 
     /// Takes the open whose network idle a delayed request must not hold up.
@@ -170,11 +200,12 @@ impl Routing {
 }
 
 /// The answer loop: every paused request gets an answer, each in a task of its own, so a delay
-/// holds up no other request. As in Playwright, a CORS preflight gets a 204 that allows it,
-/// and a request without the id `Net` counts it by goes on unrouted. A delayed request is out
-/// of network idle's count until its delay ends. A route counts a hit once it delays a request,
-/// or else once the engine took its answer; an answer the engine refuses, because the page
-/// closed or dropped the request, changes nothing.
+/// holds up no other request. A CORS preflight whose URL a route matches gets a 204 that allows
+/// it, as in Playwright, so the route answers the request after it; any other preflight, and
+/// a request without the id `Net` counts it by, go on unrouted. A delayed request is out of
+/// network idle's count until its delay ends. A route counts a hit for the attempt that gave
+/// the page the route, once it delays a request, or else once the engine took its answer; an
+/// answer the engine refuses, because the page closed or dropped the request, changes nothing.
 async fn answer(
     mut paused: UnboundedReceiver<Paused>,
     answers: Answers,
@@ -184,38 +215,41 @@ async fn answer(
     while let Some(request) = paused.recv().await {
         while answering.try_join_next().is_some() {}
         let answers = answers.clone();
-        if let Some(preflight) = &request.preflight {
-            let reply = preflight.reply();
-            answering.spawn(async move { drop(answers.answer(&request, Some(&reply)).await) });
-            continue;
-        }
-        let (route, net) = {
+        let (found, net) = {
             let shared = shared.lock().unwrap();
-            let found =
-                shared.routes.iter().rev().find(|route| route.pattern.is_match(&request.url));
-            (found.filter(|_| request.request.is_some()).cloned(), shared.net.clone())
+            let mut routes = shared.routes.iter().rev();
+            let found = routes.find(|(route, _)| route.pattern.is_match(&request.url));
+            (found.cloned(), shared.net.clone())
         };
-        let Some(route) = route else {
-            answering.spawn(async move { drop(answers.answer(&request, None).await) });
-            continue;
+        let (route, attempt, id) = match (found, &request.preflight, request.request.clone()) {
+            (Some(_), Some(preflight), _) => {
+                let reply = preflight.reply();
+                answering.spawn(async move { drop(answers.answer(&request, Some(&reply)).await) });
+                continue;
+            }
+            (Some((route, attempt)), None, Some(id)) => (route, attempt, id),
+            _ => {
+                answering.spawn(async move { drop(answers.answer(&request, None).await) });
+                continue;
+            }
         };
-        let held = route.delay.and(request.request.clone());
-        if let Some(id) = &held {
-            route.hit();
+        let held = route.delay.is_some();
+        if held {
+            route.hit(attempt);
             if let Some(net) = net.upgrade() {
-                net.lock().unwrap().hold(id);
+                net.lock().unwrap().hold(&id);
             }
         }
         answering.spawn(async move {
             if let Some(delay) = route.delay {
                 tokio::time::sleep(delay).await;
-            }
-            if let (Some(id), Some(net)) = (&held, net.upgrade()) {
-                net.lock().unwrap().release(id);
+                if let Some(net) = net.upgrade() {
+                    net.lock().unwrap().release(&id);
+                }
             }
             let answered = answers.answer(&request, route.reply.as_ref()).await;
-            if answered.is_ok() && held.is_none() {
-                route.hit();
+            if answered.is_ok() && !held {
+                route.hit(attempt);
             }
         });
     }

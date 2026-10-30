@@ -725,17 +725,17 @@ impl Page {
     /// across its documents; of the page's routes the newest that matches answers. The first
     /// route makes the engine pause every request of the page.
     pub async fn route(&self, route: Arc<Route>) -> Result<(), Stop> {
-        if !self.routes.add(route) {
-            return Ok(());
+        if self.routes.idle() {
+            let (sender, paused) = tokio::sync::mpsc::unbounded_channel();
+            let (answers, pausing) = match &self.driver {
+                Driver::Chromium(tab) => {
+                    let (answers, pausing) = tab.intercept(sender).await?;
+                    (route::Answers::Chromium(answers), pausing)
+                }
+            };
+            self.routes.serve(paused, answers, pausing);
         }
-        let (sender, paused) = tokio::sync::mpsc::unbounded_channel();
-        let (answers, pausing) = match &self.driver {
-            Driver::Chromium(tab) => {
-                let (answers, pausing) = tab.intercept(sender).await?;
-                (route::Answers::Chromium(answers), pausing)
-            }
-        };
-        self.routes.serve(paused, answers, pausing);
+        self.routes.add(route);
         Ok(())
     }
 }

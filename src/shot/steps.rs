@@ -647,9 +647,9 @@ impl Answer {
         if !(200..=599).contains(&status) {
             return Err(format!("status {status}: not an HTTP status from 200 to 599"));
         }
-        // The rules origin.rs checks headers by: a token as the name, visible ASCII, spaces and
-        // tabs in the value.
-        let invalid = |value: &str| HeaderValue::from_str(value).is_err();
+        // HTTP's rules, as reqwest checks them: a token as the name, and a value of any bytes
+        // but control characters other than tab, so UTF-8 text passes.
+        let invalid = |value: &str| HeaderValue::from_bytes(value.as_bytes()).is_err();
         let mut headers = Vec::new();
         for (name, value) in self.headers.unwrap_or_default() {
             if HeaderName::from_bytes(name.as_bytes()).is_err() {
