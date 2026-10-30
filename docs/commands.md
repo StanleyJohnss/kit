@@ -1359,13 +1359,17 @@ current branch's PR:
 #12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
 ```
 
-`--template` reads the template at `origin/BASE`, the first path present in Gitea's order:
+`--template` reads the template at `origin/BASE`, the first file present in Gitea's order:
 `PULL_REQUEST_TEMPLATE` and then `pull_request_template`, each with `.md`, `.yaml` and `.yml`, at
 the root, then in `.gitea/`, then in `.github/` (Gitea itself takes them from the default
-branch). No template exits 2, and so does one kit cannot fill: a `.yaml` or `.yml` form, a
-symlink, or something other than a file. kit leaves out a YAML front matter, from a first line
-of three or more `-`s to the next such line, as Gitea does; unlike Gitea it does not check that
-the lines between are YAML. The template and the file are cut into sections at the `#` and `##`
+branch). A directory or submodule at one of those paths does not count. No template exits 2,
+and so does one kit cannot fill: a `.yaml` or `.yml` form or a symlink. Without `--template` the
+lookup is only advice: a template kit cannot read prints a warning, and the PR goes ahead. kit
+leaves out a YAML front matter as Gitea does: from a first line of three or more `-`s after
+spaces only to the next such line. Gitea strips it only when the lines between parse as YAML;
+kit has no YAML parser and strips it only when each of those lines looks like YAML (`key:`,
+`key: value`, `- item`, an indented line, a `#comment`) and none is a Markdown heading. The
+template and the file are cut into sections at the `#` and `##`
 headings outside code fences and HTML comments, as the Checks section is (below). Each `##`
 section of the template becomes the file's first section
 of the same title in any case, heading included, and the file's text before its first heading,

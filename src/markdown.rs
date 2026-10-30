@@ -57,8 +57,9 @@ fn split(body: &str) -> Vec<Part<'_>> {
             }
         } else if comment {
             comment = !line.contains("-->");
-        } else if let Some(open) = text.and_then(|text| text.strip_prefix("<!--")) {
-            comment = !open.contains("-->");
+        } else if let Some(text) = text.filter(|text| text.starts_with("<!--")) {
+            // `<!-->` and `<!--->` close on their own line too.
+            comment = !text.contains("-->");
         } else if let Some(text) = text {
             fence = b"`~".iter().copied().find_map(|mark| {
                 let (len, info) = fence_run(text, mark)?;
@@ -80,6 +81,11 @@ fn split(body: &str) -> Vec<Part<'_>> {
 /// the next `#` heading of level 1 or 2, or to the end.
 pub fn section(body: &str, title: &str) -> Option<(usize, usize)> {
     split(body).iter().find(|part| part.titled(title)).map(|part| (part.from, part.to))
+}
+
+/// Whether `line` is an ATX heading of any level.
+pub fn is_heading(line: &str) -> bool {
+    unindent(line.trim_end()).and_then(heading).is_some()
 }
 
 /// The titles of `body`'s level-2 sections.
@@ -159,4 +165,18 @@ fn unindent(line: &str) -> Option<&str> {
 fn fence_run(text: &str, mark: u8) -> Option<(usize, &str)> {
     let len = text.bytes().take_while(|&byte| byte == mark).count();
     (len >= 3).then(|| (len, text[len..].trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_comment_opener_with_its_closer_ends_on_its_line() {
+        for opener in ["<!-- x -->", "<!-->", "<!--->"] {
+            let body = format!("{opener}\n## What\nx\n");
+            assert_eq!(titles(&body), ["What"], "{opener}");
+        }
+        assert!(titles("<!--\n## Hidden\n-->\n").is_empty());
+    }
 }

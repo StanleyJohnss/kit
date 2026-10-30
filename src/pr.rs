@@ -1,5 +1,6 @@
 //! `kit pr`: open, update, list, show, comment on and merge pull requests on Gitea.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -416,22 +417,11 @@ fn open(
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
     if with_template {
         body = fill_template(root, &remote_base, base, body_file, &body, with_checks_section)?;
-    } else if let Some(template) = find_template(root, &remote_base)?
-        && template.refusal().is_none()
+    } else if let Err(error) =
+        warn_unfilled(root, &remote_base, body_file, &body, with_checks_section)
     {
-        let text = template.text(root)?;
-        let (wanted, given) = (markdown::titles(&text), markdown::titles(&body));
-        // --checks fills the Checks section below.
-        let shared = |title: &&str| {
-            (with_checks_section && title.eq_ignore_ascii_case("checks"))
-                || given.iter().any(|own| own.eq_ignore_ascii_case(title))
-        };
-        if !wanted.is_empty() && !wanted.iter().any(shared) {
-            let (file, path) = (body_file.display(), template.path);
-            eprintln!(
-                "kit: warning: {file} has none of the sections of {path}: --template fills it"
-            );
-        }
+        // Only advice: a template kit cannot read does not stop the PR.
+        eprintln!("kit: warning: cannot read the PR template: {error:#}");
     }
     // Before the push, so records kit cannot read stop it before anything changes.
     if with_checks_section {
@@ -483,22 +473,22 @@ const TEMPLATES: &[&str] = &[
     ".github/pull_request_template.yml",
 ];
 
-/// A PR template's tree entry, as `git ls-tree` lists it.
+/// A PR template's blob, as `git ls-tree` lists it.
 struct Template {
     path: &'static str,
-    mode: String,
-    kind: String,
+    symlink: bool,
     object: String,
 }
 
 impl Template {
-    /// Why `--template` cannot fill it: a symlink, something other than a file, or a form.
+    /// Why `--template` cannot fill it: a symlink or a form.
     fn refusal(&self) -> Option<&'static str> {
-        match () {
-            _ if self.mode == "120000" => Some("a symlink"),
-            _ if self.kind != "blob" => Some("not a file"),
-            _ if !self.path.ends_with(".md") => Some("a form, not Markdown"),
-            _ => None,
+        if self.symlink {
+            Some("a symlink")
+        } else if !self.path.ends_with(".md") {
+            Some("a form, not Markdown")
+        } else {
+            None
         }
     }
 
@@ -509,29 +499,76 @@ impl Template {
     }
 }
 
-/// The PR template in `remote_base`, a fetched branch: the first of TEMPLATES there.
+/// The PR template in `remote_base`, a fetched branch: the first of TEMPLATES that is a blob
+/// there. A directory or a submodule at a path is no template, as for Gitea's `HasFile`.
 fn find_template(root: &Path, remote_base: &str) -> Result<Option<Template>> {
     let mut args = vec!["ls-tree", remote_base, "--"];
     args.extend(TEMPLATES);
     let listed = git(root, &args)?;
-    let entry = |path: &str| {
-        listed.lines().find_map(|line| {
-            let (meta, name) = line.split_once('\t')?;
-            let mut meta = meta.split(' ').map(str::to_owned);
-            (name == path).then(|| Some((meta.next()?, meta.next()?, meta.next()?)))?
-        })
-    };
+    let mut blobs = HashMap::new();
+    for line in listed.lines() {
+        let Some((meta, name)) = line.split_once('\t') else { continue };
+        if let [mode, "blob", object] = meta.split(' ').collect::<Vec<_>>()[..] {
+            blobs.insert(name, (mode, object));
+        }
+    }
     Ok(TEMPLATES.iter().find_map(|&path| {
-        let (mode, kind, object) = entry(path)?;
-        Some(Template { path, mode, kind, object })
+        let &(mode, object) = blobs.get(path)?;
+        Some(Template { path, symlink: mode == "120000", object: object.to_owned() })
     }))
 }
 
-/// `text` without a front matter as Gitea finds one: from a first line of three or more `-`s,
-/// spaces around them allowed, to the next such line, with lines between them. Gitea also
-/// keeps the text when the lines between are not YAML, which kit does not check.
+/// Warns when `remote_base` has a Markdown PR template and `body` has none of its sections, with
+/// Checks counted as shared when `--checks` fills it.
+fn warn_unfilled(
+    root: &Path,
+    remote_base: &str,
+    file: &Path,
+    body: &str,
+    with_checks_section: bool,
+) -> Result<()> {
+    let Some(template) = find_template(root, remote_base)? else { return Ok(()) };
+    if template.refusal().is_some() {
+        return Ok(());
+    }
+    let text = template.text(root)?;
+    let (wanted, given) = (markdown::titles(&text), markdown::titles(body));
+    let shared = |title: &&str| {
+        (with_checks_section && title.eq_ignore_ascii_case("checks"))
+            || given.iter().any(|own| own.eq_ignore_ascii_case(title))
+    };
+    if !wanted.is_empty() && !wanted.iter().any(shared) {
+        let (file, path) = (file.display(), template.path);
+        eprintln!("kit: warning: {file} has none of the sections of {path}: --template fills it");
+    }
+    Ok(())
+}
+
+/// `text` without its front matter, as Gitea strips one: from a first separator line, three or
+/// more `-`s after spaces, to the next, with text between them that parses as YAML. kit has no
+/// YAML parser, so it strips the block only when every line in it looks like YAML (`key:`,
+/// `key: value`, `- item`, an indented line, a comment) and none is a Markdown heading.
 fn without_front_matter(text: &str) -> &str {
-    let separator = |line: &str| line.trim().len() >= 3 && line.trim().bytes().all(|b| b == b'-');
+    let separator = |line: &str| {
+        let dashes = line.trim_start_matches(' ').trim_end();
+        dashes.len() >= 3 && dashes.bytes().all(|b| b == b'-')
+    };
+    let yaml = |line: &str| {
+        let line = line.trim_end();
+        let key = line.split_once(':').filter(|(key, value)| {
+            !key.trim().is_empty() && (value.is_empty() || value.starts_with([' ', '\t']))
+        });
+        match () {
+            _ if line.is_empty() => true,
+            _ if markdown::is_heading(line) => false,
+            _ => {
+                line.starts_with([' ', '\t', '#'])
+                    || line == "-"
+                    || line.starts_with("- ")
+                    || key.is_some()
+            }
+        }
+    };
     let mut lines = text.split_inclusive('\n');
     let Some(first) = lines.next().filter(|line| separator(line)) else {
         return text;
@@ -541,7 +578,9 @@ fn without_front_matter(text: &str) -> &str {
         let start = offset;
         offset += line.len();
         if separator(line) {
-            return if start > first.len() { &text[offset..] } else { text };
+            let front = &text[first.len()..start];
+            let strip = !front.is_empty() && front.lines().all(yaml);
+            return if strip { &text[offset..] } else { text };
         }
     }
     text
@@ -559,8 +598,10 @@ fn fill_template(
     with_checks_section: bool,
 ) -> Result<String> {
     let Some(template) = find_template(root, remote_base)? else {
-        let names = TEMPLATES.join(", ");
-        return Err(usage(format!("origin/{base} has no PR template: kit looks for {names}")));
+        return Err(usage(format!(
+            "origin/{base} has no PR template: kit looks for PULL_REQUEST_TEMPLATE and \
+             pull_request_template (.md, .yaml, .yml) at the root, in .gitea/ and in .github/"
+        )));
     };
     if let Some(why) = template.refusal() {
         return Err(usage(format!("{} at origin/{base} is {why}", template.path)));
@@ -895,5 +936,22 @@ mod tests {
         assert!(!update_accepted(A, &parents(&[A]), B));
         assert!(!update_accepted(A, &parents(&[A, B, B]), B));
         assert!(!update_accepted(A, &parents(&[A, A]), B));
+    }
+
+    #[test]
+    fn front_matter_goes_only_when_it_looks_like_yaml() {
+        let yaml = "---\nname: PR\nlabels:\n  - kit\n#comment\n---\n## What\n";
+        assert_eq!(without_front_matter(yaml), "## What\n");
+        assert_eq!(without_front_matter("  ---\nname: PR\n---  \nbody\n"), "body\n");
+        // A thematic break around Markdown, a heading among the lines, a tab before a separator.
+        for kept in [
+            "---\nSome prose here.\n---\nbody\n",
+            "---\nname: PR\n# Heading\n---\nbody\n",
+            "\t---\nname: PR\n---\nbody\n",
+            "---\nname: PR\n\t---\nbody\n",
+            "---\n---\nbody\n",
+        ] {
+            assert_eq!(without_front_matter(kept), kept);
+        }
     }
 }
