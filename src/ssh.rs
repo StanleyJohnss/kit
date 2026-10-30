@@ -2,7 +2,8 @@
 //! stdin, saves the whole output to a file and prints its first and last lines. `--write`
 //! marks a run that changes the host, so a reader of the command line can tell it from a read.
 //! `kit ssh read`: reads a unit's journal, a container's log or a file on a host the same way,
-//! with a remote command kit builds and quotes itself.
+//! or lists a directory, the disks and the memory, with a remote command kit builds and quotes
+//! itself.
 
 use std::fs;
 use std::io::Write;
@@ -23,10 +24,12 @@ use crate::shell::quote;
 use crate::{process, tools};
 
 #[derive(clap::Subcommand)]
+#[allow(clippy::large_enum_variant, reason = "parsed once per run")]
 pub enum Command {
     /// Run a bash or Python script on a host and save its output; reads unless --write.
     Run(RunArgs),
-    /// Print the last lines of a unit's journal, a docker container's log or a file on a host.
+    /// Print the last lines of a unit's journal, a docker container's log or a file on a host,
+    /// or list a directory, the disks and the memory there.
     Read(ReadArgs),
 }
 
@@ -52,7 +55,7 @@ pub struct RunArgs {
 }
 
 #[derive(clap::Args)]
-#[command(group = clap::ArgGroup::new("source").required(true).args(["unit", "container", "file"]))]
+#[command(group = clap::ArgGroup::new("source").required(true).args(["unit", "container", "file", "ls", "disk"]))]
 pub struct ReadArgs {
     /// The host: an alias from ~/.ssh/config, or USER@HOST.
     alias: String,
@@ -65,22 +68,38 @@ pub struct ReadArgs {
     /// Read this docker container's log, stdout and stderr.
     #[arg(long, value_name = "NAME")]
     container: Option<String>,
-    /// Read this file; a relative path or one starting with ~/ is in the home directory.
+    /// Read this file, or with --grep every file under this directory; a relative path or one
+    /// starting with ~/ is in the home directory.
     #[arg(long, value_name = "PATH")]
     file: Option<String>,
+    /// List this file, or the entries of this directory: mode, owner, size, time and name.
+    #[arg(long, value_name = "PATH")]
+    ls: Option<String>,
+    /// Levels of a directory that --ls lists [default: 1].
+    // clap takes `requires` on a member of the required group as met by any other member.
+    #[arg(long, value_name = "N", conflicts_with_all = ["unit", "container", "file", "disk"],
+        value_parser = clap::value_parser!(u64).range(1..=10))]
+    depth: Option<u64>,
+    /// Print each filesystem's size, use and free space, and the memory; with PATH, the sizes
+    /// of PATH and of the directories in it, biggest first.
+    #[arg(long, value_name = "PATH", num_args = 0..=1)]
+    disk: Option<Option<String>>,
     /// Lines from this time: 15m, 2h, 1d ago, or YYYY-MM-DD[ HH:MM[:SS]] on the host's clock.
-    #[arg(long, value_name = "TIME", value_parser = parse_time, conflicts_with = "file")]
+    #[arg(long, value_name = "TIME", value_parser = parse_time,
+        conflicts_with_all = ["file", "ls", "disk"])]
     since: Option<Time>,
     /// Lines before this time, in the same forms as --since.
-    #[arg(long, value_name = "TIME", value_parser = parse_time, conflicts_with = "file")]
+    #[arg(long, value_name = "TIME", value_parser = parse_time,
+        conflicts_with_all = ["file", "ls", "disk"])]
     until: Option<Time>,
     /// Keep the lines that match this regular expression: extended for grep, PCRE for a journal.
-    #[arg(long, value_name = "REGEX")]
+    #[arg(long, value_name = "REGEX", conflicts_with_all = ["ls", "disk"])]
     grep: Option<String>,
     /// Match --grep regardless of case.
     #[arg(short = 'i', long, requires = "grep")]
     ignore_case: bool,
-    /// Keep the last N lines, after --grep; entries for a journal.
+    /// Keep the last N lines, after --grep; entries for a journal, the first N matches under a
+    /// directory, the N biggest sizes for --disk PATH.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=10_000))]
     lines: u64,
     /// Save the output to this file [default: ssh/ALIAS-TIME.log in kit's output directory].
@@ -225,6 +244,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         write: args.write,
         timeout: args.timeout,
         lines: args.lines,
+        directory: None,
     };
     execute(ctx, job, out.as_deref())
 }
@@ -233,12 +253,22 @@ fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
     if !host_name(&args.alias) {
         return Err(usage(format!("{:?}: not a host", args.alias)));
     }
-    let named = [("--unit", &args.unit), ("--container", &args.container), ("--file", &args.file)];
-    if let Some((flag, _)) = named.iter().find(|(_, value)| value.as_deref() == Some("")) {
+    let named = [
+        ("--unit", args.unit.as_deref()),
+        ("--container", args.container.as_deref()),
+        ("--file", args.file.as_deref()),
+        ("--ls", args.ls.as_deref()),
+        ("--disk", args.disk.as_ref().and_then(Option::as_deref)),
+    ];
+    if let Some((flag, _)) = named.iter().find(|(_, value)| *value == Some("")) {
         return Err(usage(format!("{flag}: empty")));
     }
     let command = remote_command(&args);
     let out = args.out.clone();
+    // `--file` exits 64 for a directory, which has no last lines.
+    let directory = args.file.as_ref().filter(|_| args.grep.is_none()).map(|path| {
+        format!("--file {path} is a directory; use --ls {path}, or --grep to search its files")
+    });
     let job = Job {
         host: args.alias,
         script: None,
@@ -249,6 +279,7 @@ fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
         timeout: args.timeout,
         // Room for a journal's boot lines and the errors the host prints besides the N lines.
         lines: args.lines + 20,
+        directory,
     };
     execute(ctx, job, out.as_deref())
 }
@@ -258,11 +289,18 @@ fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
 /// shell reads it back as it was given. A filter that matches nothing exits 0; an error, such
 /// as a missing file or container or a bad pattern, keeps its code.
 fn remote_command(args: &ReadArgs) -> String {
-    match (&args.unit, &args.container, &args.file) {
-        (Some(unit), _, _) => journal(args, unit),
-        (_, Some(name), _) => container(args, name),
-        (_, _, Some(path)) => file(args, path),
-        (None, None, None) => unreachable!("clap requires --unit, --container or --file"),
+    if let Some(unit) = &args.unit {
+        journal(args, unit)
+    } else if let Some(name) = &args.container {
+        container(args, name)
+    } else if let Some(path) = &args.file {
+        file(args, path)
+    } else if let Some(path) = &args.ls {
+        ls(args, path)
+    } else if let Some(path) = &args.disk {
+        disk(args, path.as_deref())
+    } else {
+        unreachable!("clap requires --unit, --container, --file, --ls or --disk")
     }
 }
 
@@ -352,19 +390,107 @@ fn container(args: &ReadArgs, name: &str) -> String {
     )
 }
 
-/// `--file`: the file's last lines through tail.
-fn file(args: &ReadArgs, path: &str) -> String {
-    let lines = args.lines;
-    // The local shell expands an unquoted ~ to the local home; a quoted one is the host's.
-    let path = match path.strip_prefix('~') {
+/// PATH as one word for the host's shell. The local shell expands an unquoted ~ to the local
+/// home; a quoted one is the host's, so a leading ~ becomes `"$HOME"`.
+fn remote_path(path: &str) -> String {
+    match path.strip_prefix('~') {
         Some("") => "\"$HOME\"".to_string(),
         Some(rest) if rest.starts_with('/') => format!("\"$HOME\"{}", quote(rest)),
         _ => quote(path),
-    };
-    match grep(args) {
-        Some(grep) => last_matches(None, &format!("{grep} -- {path}"), lines),
-        None => format!("tail -n {lines} -- {path}"),
     }
+}
+
+/// Runs `command` with its output through `filter`, and turns the `PROGRAM: ...: Permission
+/// denied` lines it writes to stderr into one `(N entries unreadable)` line after the output:
+/// a user other than root meets them in any system directory. Any other error line is printed
+/// and keeps the command's exit code; otherwise the script exits 0 when the code matches
+/// `fine`, a `case` pattern, or when every error was such a line. As in `last_matches`, the
+/// command's stderr and code reach `$( )` through fd 3, and the output leaves through fd 4.
+fn unreadable(program: &str, command: &str, filter: &str, fine: &str) -> String {
+    format!(
+        r#"exec 4>&1
+s=$( {{ {{ {{ {command}
+}} 2>&3; echo kit:status=$? >&3; }} | {filter} >&4; }} 3>&1 )
+n=0 other= status=0
+while IFS= read -r x; do
+case $x in
+kit:status=*) status=${{x#kit:status=}} ;;
+'{program}: '*': Permission denied') n=$((n + 1)) ;;
+?*) printf '%s\n' "$x" >&2; other=1 ;;
+esac
+done <<EOF
+$s
+EOF
+[ $n = 0 ] || echo "($n entries unreadable)"
+[ -n "$other" ] && exit $status
+case $status in {fine}) exit 0 ;; esac
+[ $n = 0 ] || exit 0
+exit $status"#
+    )
+}
+
+/// An awk function `h` that prints a size in KiB as `512K`, `4.2M` or `394G`.
+const HUMAN: &str = r#"function h(k, u) { u = "KMGTP"; while (k >= 1024 && length(u) > 1) { k /= 1024; u = substr(u, 2) } return sprintf(k < 10 && u != "KMGTP" ? "%.1f" : "%.0f", k) substr(u, 1, 1) }"#;
+
+/// `--file`: the file's last lines through tail. With `--grep` a directory's files are searched
+/// with `grep -r`, binary ones skipped, and the first N matches printed as `path:line: text`; a
+/// directory without `--grep` exits 64, which kit turns into a usage error.
+fn file(args: &ReadArgs, path: &str) -> String {
+    let lines = args.lines;
+    let path = remote_path(path);
+    let Some(grep) = grep(args) else {
+        return format!(
+            "if [ -d {path} ]; then printf 'kit: %s is a directory\\n' {path} >&2; exit 64; fi\n\
+             tail -n {lines} -- {path}"
+        );
+    };
+    // awk quits after N matches, so grep may die of SIGPIPE: 141.
+    let filter = format!(
+        r#"awk 'NR > {lines} {{ more = 1; exit }} {{ sub(/:[0-9]+:/, "& "); print }} END {{ if (more) print "(more matches; the first {lines} shown)" }}'"#
+    );
+    let search = format!("{} -- {path}", grep.replacen("grep ", "grep -rnI ", 1));
+    format!(
+        "if [ -d {path} ]; then\n{}\nfi\n{}",
+        unreadable("grep", &search, &filter, "0|1|141"),
+        last_matches(None, &format!("{grep} -- {path}"), lines)
+    )
+}
+
+/// `--ls`: a file's own line, or a directory's entries down to `--depth` levels sorted by name,
+/// as `MODE USER:GROUP BYTES YYYY-MM-DD HH:MM NAME [-> TARGET]`. GNU stat quotes names unless
+/// QUOTING_STYLE says otherwise; BusyBox quotes only a link and its target, which sed undoes.
+fn ls(args: &ReadArgs, path: &str) -> String {
+    let path = remote_path(path);
+    let depth = args.depth.unwrap_or(1);
+    let stat = "stat -c '%A %U:%G %s %y %N'";
+    let command = format!(
+        "export QUOTING_STYLE=literal\n\
+         if [ -d {path} ]; then\n\
+         cd -- {path} && find . -mindepth 1 -maxdepth {depth} -exec {stat} {{}} +\n\
+         else {stat} -- {path}; fi"
+    );
+    let filter = r#"sed -E -e "s/ '(.*)' -> '(.*)'\$/ \1 -> \2/" -e 's/ ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}):[0-9.]+ [-+][0-9]{4} (\.\/)?/ \1 /' | LC_ALL=C sort -k 6"#;
+    unreadable("find", &command, filter, "0")
+}
+
+/// `--disk`: a line `MOUNT SIZE USED FREE USE% TYPE` for each filesystem, without those that
+/// live in memory or the kernel and without a second mount of the same source, then the memory
+/// and swap. `--disk PATH`: the N biggest of PATH and the directories in it, on its filesystem.
+fn disk(args: &ReadArgs, path: Option<&str>) -> String {
+    let Some(path) = path else {
+        let skip = "tmpfs|devtmpfs|overlay|squashfs|proc|sysfs|cgroup.*|devpts|efivarfs|ramfs|nsfs";
+        let filter = format!(
+            r#"{{ awk '{HUMAN} NR > 1 && $2 !~ /^({skip})$/ && !seen[$1]++ {{ m = $7; for (i = 8; i <= NF; i++) m = m " " $i; print m, h($3), h($4), h($5), $6, $2 }}'
+awk '{HUMAN} /^MemTotal:/ {{ t = $2 }} /^MemAvailable:/ {{ a = $2 }} /^SwapTotal:/ {{ st = $2 }} /^SwapFree:/ {{ sf = $2 }} END {{ printf "memory %s, %s used, %s available; swap %s, %s used\n", h(t), h(t - a), h(a), h(st), h(st - sf) }}' /proc/meminfo; }}"#
+        );
+        return unreadable("df", "df -PTk", &filter, "0");
+    };
+    let path = remote_path(path);
+    let filter = format!(
+        r#"sort -rn | head -n {} | awk '{HUMAN} {{ k = $1; sub(/^[0-9]+\t/, ""); print h(k), $0 }}'"#,
+        args.lines
+    );
+    unreadable("du", &format!("du -x -k -d 1 -- {path}"), &filter, "0")
 }
 
 /// What kit runs on a host: the input it feeds to `interpreter` through stdin.
@@ -379,6 +505,9 @@ struct Job {
     write: bool,
     timeout: u64,
     lines: u64,
+    /// For `--file` without `--grep`: the usage error kit gives when the command exits 64, as it
+    /// does for a directory.
+    directory: Option<String>,
 }
 
 /// Runs the job over ssh, saves its output to `--out` or a new log, prints the output's first
@@ -461,6 +590,9 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
             outcome.host,
             job.timeout
         ),
+        (_, Some(64)) if job.directory.is_some() => {
+            Err(usage(format!("{}: {}", outcome.host, job.directory.unwrap_or_default())))
+        }
         (_, Some(255)) => {
             bail!(
                 "{}: ssh exited with 255: no connection or login, or the {what}'s 255",

@@ -2948,11 +2948,12 @@ passes no `--write` for a script that writes misleads them. Read-Only Inspection
 allowed server work in the session, and it excludes a script that prints database rows, logs,
 mail or other user data, which kit would keep in its log on box.
 
-**`ssh read ALIAS (--unit U [--user] | --container C | --file PATH) [--since T] [--until T]
-[--grep REGEX] [-i] [--lines 50] [--out F] [--timeout 60]`** prints the last lines of a
-systemd unit's journal, a docker container's log or a file on a host. kit builds the remote
-command and quotes every value itself, so a pattern or path with spaces and quotes needs no
-quoting of its own:
+**`ssh read ALIAS (--unit U [--user] | --container C | --file PATH | --ls PATH [--depth N] |
+--disk [PATH]) [--since T] [--until T] [--grep REGEX] [-i] [--lines 50] [--out F]
+[--timeout 60]`** prints the last lines of a systemd unit's journal, a docker container's log
+or a file on a host, searches the files under a directory, lists a directory, or prints the
+disks and memory. kit builds the remote command and quotes every value itself, so a pattern
+or path with spaces and quotes needs no quoting of its own:
 
 - `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
   -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep`
@@ -2965,14 +2966,36 @@ quoting of its own:
   and stderr together. With `--grep` kit checks the container exists, then keeps the last N
   lines of `docker logs` through `grep -E`, which reads the whole log since `--since`.
 - `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
-  path, or one starting with `~/`, is in the ssh user's home directory.
+  path, or one starting with `~/`, is in the ssh user's home directory; the same holds for
+  `--ls` and `--disk`. A directory with `--grep` runs `grep -rnIE -e REGEX -- DIR`, which
+  skips binary files, and prints the first N matches, not the last, as `path:line: text`,
+  then `(more matches; the first N shown)` when there were more. A directory without
+  `--grep` prints `kit: PATH is a directory` and exits 2.
+- `--ls PATH` prints a file's own line, or the entries of a directory (or of the one a link
+  points to) down to `--depth` levels (1 to 10, default 1), sorted by name with `LC_ALL=C`:
+  `-rw-r--r-- root:root 13 2026-10-30 18:42 hostname`, mode, owner and group, bytes,
+  modification time to the minute, the path below PATH, and `-> TARGET` for a link. It runs
+  `find . -mindepth 1 -maxdepth N -exec stat -c '%A %U:%G %s %y %N' {} +` in the directory.
+  A missing path fails with the host's message.
+- `--disk` prints a line `MOUNT SIZE USED FREE USE% TYPE` from `df -PTk` for each
+  filesystem, sizes in K, M, G and T, leaving out tmpfs, devtmpfs, overlay, squashfs, proc,
+  sysfs, cgroup, devpts, efivarfs, ramfs and nsfs and a second mount of the same source, then
+  `memory TOTAL, USED used, AVAIL available; swap TOTAL, USED used` from `/proc/meminfo`.
+  `--disk PATH` prints the sizes of PATH and of the directories in it, biggest first, the
+  first `--lines` of them, from `du -x -k -d 1`, which stays on PATH's filesystem.
+- `--grep`, the directory listing and `--disk` meet entries the ssh user cannot read. kit
+  counts grep's, find's, du's and df's `Permission denied` errors into one
+  `(N entries unreadable)` line after the output and exits 0 for them; any other error is
+  printed and keeps its exit code.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
   `2026-02-30` or `24:00`, a date before 1970-01-02 (on a host east of UTC an earlier date can
-  fall before the epoch), and either with `--file`, exit 2. `-i` matches `--grep` regardless
-  of case. A filter that matches nothing exits 0; a missing container or file fails with the
-  host's message and its exit code (grep's 2 for a missing file with `--grep`). With `--grep`
-  the exit code is grep's error, else that of a failing `docker logs`, else that of `tail`.
+  fall before the epoch), and either with `--file`, `--ls` or `--disk`, exit 2, as do
+  `--grep` with `--ls` or `--disk` and `--depth` without `--ls`. `-i` matches `--grep`
+  regardless of case. A filter that matches nothing exits 0; a missing container or file
+  fails with the host's message and its exit code (grep's 2 for a missing file with
+  `--grep`). With `--grep` the exit code is grep's error, else that of a failing
+  `docker logs`, else that of `tail`.
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
 `--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
@@ -2987,6 +3010,10 @@ $ kit ssh read web --unit nginx --since 2h --grep "upstream timed out" -i --line
 2026-10-29T13:02:11+02:00 web nginx[811]: upstream timed out (110) while reading response
 2026-10-29T14:15:40+02:00 web nginx[811]: upstream timed out (110) while reading response
 web read exit 0 after 0.4s: 2 lines, 180 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261029-141616.log
+$ kit ssh read web --disk
+/ 492G 209G 258G 45% ext4
+memory 7.8G, 1.5G used, 6.3G available; swap 4.0G, 588M used
+web read exit 0 after 0.9s: 2 lines, 87 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-204728.log
 ```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
