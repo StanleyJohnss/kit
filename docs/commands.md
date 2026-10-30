@@ -1682,12 +1682,13 @@ seconds (30 by default):
   earliest line first, then the order `--contains` before `--match`. A line ends at `\n`,
   `\r\n` or `\r`, and the unfinished last line counts once it holds a character, so an empty
   file has no lines. The first check reads the whole file, a later one only what it gained,
-  and the whole file again when it shrank, another file took its name or the first or last 64
-  bytes the checks read changed, as when a log is cut and written again past its old end; a
-  rewrite that keeps both goes unseen. A file whose first 64 bytes change while the last ones
-  stay, as a header rewritten in place, is read again once, and after that only the last bytes
-  show a rewrite. A check reads for at most 5 seconds, in 1 MiB chunks, and the next one goes
-  on where it stopped, so the first checks of a huge log can take several polls. A line still
+  and the whole file again when it shrank, another file took its name or the last 64 bytes the
+  checks read changed, as when a log is cut and written again past its old end. When only the
+  first 64 bytes changed, as a header rewritten in place, kit searches again the whole lines
+  in the first 64 KiB it read and goes on from where it stopped. A rewrite that keeps the last
+  64 bytes is taken for such a header, and other changes before them go unseen. A check reads
+  for at most 5 seconds, in 1 MiB chunks, and the next one goes on at once where it stopped,
+  so a huge log takes several checks. A line still
   unfinished at a check is kept for the next one up to its last 64 KiB, so a regular
   expression may miss a match that spans more of a longer line, and `^` does not match where
   the kept part starts; such a line prints with `…` in front. A marker that was already there
@@ -1709,11 +1710,11 @@ marker, so the agent reads which one it was. On timeout it exits with 1 and name
 it saw: the status that came back, the connection error, a missing file, a process still
 running, or for markers all of them with the bytes read and the last line that was not blank
 (`no "ready in" or /(?i)\berror\b/ in 114 B, last line: compiling module 6`), with `so far`
-after the size when the deadline came before the end of the file. When the deadline cuts the
+after the size when the deadline left part of the file unread. When the deadline cuts the
 last request short and it times out, kit names what the attempt before it saw. `--json`
 prints `target`, `ready`, `seconds` and `last` in both cases, and `marker` and `line`: the
-marker found, its text or `/REGEX/` as given, and its line number, both null when no marker
-ended the wait. `--status` without `--url` and `--contains` or `--match` without `--file`, a
+marker found, named as in the line (`"TEXT"` in quotes or `/REGEX/`), and its line number,
+both null when no marker ended the wait. `--status` without `--url` and `--contains` or `--match` without `--file`, a
 `--match` that does not parse (kit prints the last line of the parser's error, such as
 `error: unclosed group`) and a `--contains` with a line break exit with 2, and so does a
 `--timeout` too large for the clock.

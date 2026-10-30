@@ -85,16 +85,16 @@ pub enum Marker {
 }
 
 /// How far the checks have read a file: its inode, the bytes read, the first and the last of
-/// them, whether the first ones change in place, the line they ended in the middle of and
-/// whether its start was cut off, the count of whole lines, the last line that was not blank
-/// and the marker found.
+/// them, whether the last check stopped before the end, the line they ended in the middle of
+/// and whether its start was cut off, the count of whole lines, the last line that was not
+/// blank and the marker found.
 #[derive(Default)]
 pub struct Scan {
     inode: u64,
     read: u64,
     head: Vec<u8>,
     tail: Vec<u8>,
-    head_moves: bool,
+    more: bool,
     cut: bool,
     partial: Vec<u8>,
     lines: usize,
@@ -116,7 +116,7 @@ struct Outcome {
     seconds: f64,
     /// What made the target ready, or the last thing kit saw before it gave up.
     last: String,
-    /// The marker found, its text or `/regex/` as given, and its line number.
+    /// The marker found as the text line names it, `"text"` or `/regex/`, and its line number.
     marker: Option<String>,
     line: Option<usize>,
 }
@@ -213,16 +213,18 @@ impl Target {
         }
     }
 
-    /// The marker a wait for markers found, as given, with its line number.
+    /// The marker a wait for markers found, named as in its text line, with its line number.
     fn found(&self) -> Option<(String, usize)> {
         let Target::File { markers, scan, .. } = self else { return None };
         let scan = scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let hit = scan.found.as_ref()?;
-        let marker = match &markers[hit.marker] {
-            Marker::Text(text) => text.clone(),
-            Marker::Regex(regex) => format!("/{regex}/"),
-        };
-        Some((marker, hit.line))
+        Some((markers[hit.marker].name(), hit.line))
+    }
+
+    /// Whether the last check of a file stopped for time before reading all of it.
+    fn more(&self) -> bool {
+        let Target::File { scan, .. } = self else { return false };
+        scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).more
     }
 
     /// Checks every `POLL` until the target is ready or `deadline` passes. Returns what made it
@@ -243,7 +245,10 @@ impl Target {
                 }
                 Err(seen) => {
                     before = Some(seen);
-                    thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+                    // A file read only in part is read on at once.
+                    if !self.more() {
+                        thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+                    }
                 }
             }
         }
@@ -333,81 +338,108 @@ impl Marker {
 
 impl Scan {
     /// Reads what `path` gained since the last call, or all of it when it shrank, another file
-    /// took its name or the first or last bytes read changed, and looks for the markers line by
-    /// line, a line ending at \n, \r\n or \r, the unfinished last line included. It reads no
-    /// further chunk once `until` passes; the next call goes on from there. Ok holds the first
-    /// marker found or what kit saw instead; Err is an I/O error.
+    /// took its name or the bytes before where the last check stopped changed, and looks for the
+    /// markers line by line, a line ending at \n, \r\n or \r, the unfinished last line included.
+    /// It reads no further chunk once `until` passes; the next call goes on from there. Ok holds
+    /// the first marker found or what kit saw instead; Err is an I/O error.
     fn read_on(
         &mut self,
         path: &Path,
         markers: &[Marker],
         until: Instant,
     ) -> io::Result<Result<String, String>> {
+        self.more = false;
         let mut file = File::open(path)?;
         let meta = file.metadata()?;
-        // A log cut and written again past its old end between two checks keeps its inode and
-        // grows, but holds other bytes at its start, as a restarted server's new banner, or
-        // where the last check stopped.
         let holds = |bytes: &[u8], at: u64| {
             let mut seen = vec![0; bytes.len()];
             file.read_exact_at(&mut seen, at).is_ok() && seen == bytes
         };
-        let same = meta.ino() == self.inode;
+        // A log cut and written again past its old end between two checks keeps its inode and
+        // grows, but holds other bytes where the last check stopped.
         let tail = meta.len() >= self.read && holds(&self.tail, self.read - self.tail.len() as u64);
-        if !same || !tail || !(self.head_moves || holds(&self.head, 0)) {
-            // A file that rewrites its first bytes in place, as a header, is read again once;
-            // after that only its tail shows a rewrite.
-            let head_moves = same && (tail || self.head_moves);
-            *self = Scan { inode: meta.ino(), head_moves, ..Scan::default() };
-        }
-        file.seek(SeekFrom::Start(self.read))?;
-        self.feed(&mut file, markers, until)
-    }
-
-    /// Reads `reader` to its end, a chunk at a time, while `until` has not passed, and looks
-    /// for the markers in what it gained.
-    fn feed(
-        &mut self,
-        reader: &mut impl Read,
-        markers: &[Marker],
-        until: Instant,
-    ) -> io::Result<Result<String, String>> {
-        let stopped = loop {
-            // A read that fails partway leaves `partial` as it was, and the next check reads
-            // again from the same place.
-            let mut new = Vec::new();
-            let gained = (&mut *reader).take(CHUNK).read_to_end(&mut new)?;
-            self.read += gained as u64;
-            // The head holds the first bytes of the file, and so all it read until it is full.
-            let more = SIGN.saturating_sub(self.head.len()).min(new.len());
-            self.head.extend_from_slice(&new[..more]);
-            let keep = SIGN.saturating_sub(new.len()).min(self.tail.len());
-            self.tail.drain(..self.tail.len() - keep);
-            self.tail.extend_from_slice(&new[new.len().saturating_sub(SIGN)..]);
-            self.partial.extend_from_slice(&new);
-            if let Some(hit) = self.scan(markers) {
-                let marker = &markers[hit.marker];
-                let how = if matches!(marker, Marker::Text(_)) { "contains" } else { "matches" };
-                let found = format!("{how} {} on line {}: {}", marker.name(), hit.line, hit.text);
-                self.found = Some(hit);
+        if meta.ino() != self.inode || !tail {
+            *self = Scan { inode: meta.ino(), ..Scan::default() };
+        } else if !holds(&self.head, 0) {
+            // Other first bytes with the same tail are a header rewritten in place: its lines
+            // are searched again, not the whole file.
+            if let Some(found) = self.rehead(&file, markers)? {
                 return Ok(Ok(found));
             }
-            if gained < CHUNK as usize {
-                break false;
-            }
-            if Instant::now() >= until {
-                break true;
-            }
-        };
+        }
+        file.seek(SeekFrom::Start(self.read))?;
+        if let Some(found) = self.feed(&mut file, markers, until)? {
+            return Ok(Ok(found));
+        }
+        self.more = self.read < meta.len();
         let names: Vec<String> = markers.iter().map(Marker::name).collect();
         let mut seen = format!("no {} in {}", names.join(" or "), size(self.read));
-        if stopped {
+        if self.more {
             seen += " so far";
         }
         if !self.last.is_empty() {
             seen += &format!(", last line: {}", self.last);
         }
         Ok(Err(seen))
+    }
+
+    /// Searches the whole lines in the first LINE bytes the checks read again and takes the
+    /// file's first bytes as the head.
+    fn rehead(&mut self, file: &File, markers: &[Marker]) -> io::Result<Option<String>> {
+        let mut start = vec![0; self.read.min(LINE as u64) as usize];
+        file.read_exact_at(&mut start, 0)?;
+        self.head = start[..SIGN.min(start.len())].to_vec();
+        if (start.len() as u64) < self.read {
+            let end = start.iter().rposition(|&byte| byte == b'\n' || byte == b'\r');
+            start.truncate(end.map_or(0, |end| end + 1));
+        }
+        let mut again = Scan { partial: start, ..Scan::default() };
+        Ok(again.scan(markers).map(|hit| self.hit(markers, hit)))
+    }
+
+    /// Reads `reader` to its end, a chunk at a time, while `until` has not passed, and returns
+    /// the first marker found in what it gained.
+    fn feed(
+        &mut self,
+        reader: &mut impl Read,
+        markers: &[Marker],
+        until: Instant,
+    ) -> io::Result<Option<String>> {
+        loop {
+            // A read that fails partway leaves `partial` as it was, and the next check reads
+            // again from the same place.
+            let before = self.partial.len();
+            let gained = match (&mut *reader).take(CHUNK).read_to_end(&mut self.partial) {
+                Ok(gained) => gained,
+                Err(error) => {
+                    self.partial.truncate(before);
+                    return Err(error);
+                }
+            };
+            self.read += gained as u64;
+            let new = &self.partial[before..];
+            // The head holds the first bytes of the file, and so all it read until it is full.
+            let more = SIGN.saturating_sub(self.head.len()).min(new.len());
+            self.head.extend_from_slice(&new[..more]);
+            let keep = SIGN.saturating_sub(new.len()).min(self.tail.len());
+            self.tail.drain(..self.tail.len() - keep);
+            self.tail.extend_from_slice(&new[new.len().saturating_sub(SIGN)..]);
+            if let Some(hit) = self.scan(markers) {
+                return Ok(Some(self.hit(markers, hit)));
+            }
+            if gained < CHUNK as usize || Instant::now() >= until {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Keeps the marker found and names it with its line.
+    fn hit(&mut self, markers: &[Marker], hit: Hit) -> String {
+        let marker = &markers[hit.marker];
+        let how = if matches!(marker, Marker::Text(_)) { "contains" } else { "matches" };
+        let found = format!("{how} {} on line {}: {}", marker.name(), hit.line, hit.text);
+        self.found = Some(hit);
+        found
     }
 
     /// Looks for the markers in the lines of `partial`, keeps the unfinished last line there, up
@@ -462,11 +494,12 @@ impl Scan {
 }
 
 /// A line of the file as one line of output. A line whose start was cut off starts with `…`,
-/// without the rest of a character the cut split.
+/// without the byte kept before it or the rest of a character the cut split.
 fn text(line: &[u8], cut: bool) -> String {
     if !cut {
         return short(String::from_utf8_lossy(line).trim());
     }
+    let line = line.get(1..).unwrap_or_default();
     let start = line.iter().position(|&byte| byte & 0xC0 != 0x80).unwrap_or(line.len());
     short(&format!("…{}", String::from_utf8_lossy(&line[start..]).trim()))
 }
@@ -499,6 +532,6 @@ mod tests {
         let mut scan = Scan::default();
         assert!(scan.feed(&mut Failing(b"rea"), &markers, until).is_err());
         let found = scan.feed(&mut &b"ready\n"[..], &markers, until).unwrap();
-        assert_eq!(found.as_deref(), Ok("matches /^ready$/ on line 1: ready"));
+        assert_eq!(found.as_deref(), Some("matches /^ready$/ on line 1: ready"));
     }
 }
