@@ -1263,10 +1263,15 @@ newest result, with the seconds, the UTC time and the machine, and each stage th
 `kit test --all` runs, by the kit.toml of those runs, without such a result, with the status
 it last had there (`skipped`, `interrupted`, or `not run`, also when no run lists it). Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
-says so. A
-`## Checks` heading already in the body, outside a code fence, is replaced up to the next
-heading of level 1 or 2; the rest of the body stays byte for byte. Without one the section goes
-at the end, after a blank line.
+says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
+machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
+Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence,
+is replaced up to the next `#` heading of level 1 or 2; a heading underlined with `=` or `-`
+does not end it. The rest of the body stays byte for byte. kit takes as the Checks heading
+`##`, a space or tab, then `Checks` in any case, with closing `#`s or not (`## checks`,
+`##  Checks ##`). Without one the section goes at the end, after a blank line. The section and
+that blank line take the line ending of the heading they replace, or else of the body's last
+line.
 
 ```
 ## Checks
@@ -1356,7 +1361,10 @@ number exits 2.
   recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
   `--all` runs is `ok`, and no stage's newest result is a failure. A subset run
   (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
-  section of the SHA shows the same newest results and the required stages without one;
+  section of the SHA shows the same newest results and the required stages without one. With
+  `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
+  merge commit Gitea's update makes was never tested, and kit accepts it only as a merge of
+  FULLSHA and the base's head;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
@@ -2381,8 +2389,9 @@ removed old release 20261027T110312Z-0c9a7e1
 ```
 
 1. kit takes the host's lock: it makes the directory `deploy.lock` and writes into it which
-   machine, pid and time hold it. A lock that exists stops the deploy, or a rollback, with that
-   line, and only `deploy list` runs past it. Under the lock kit removes the
+   machine, pid and time hold it. The host answers which release is live, read under the lock
+   it took, or when it refuses the lock. A lock that exists stops the deploy, or a rollback,
+   with that line, and only `deploy list` runs past it. Under the lock kit removes the
    `releases/*.partial` directories that an interrupted upload or a failed removal left; one
    it cannot remove stays, with a warning in the log, and the deploy goes on. Until the switch
    starts (step 4), kit lets the lock go when the deploy ends, also after a failure or a
@@ -2527,9 +2536,29 @@ removed 20261029T181147Z-891cc13
 kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runtime/kit/deploy/web-20261029-201147-deploy.log
 ```
 
-When switching back, `after` for the release switched back to, a removal or the unlock fails
-on the host, kit still prints the outcome, and the error says which release is live. When the
-call that starts the transaction fails, ssh dropping among the causes, kit asks the host's
+Every failure after kit reached the host ends with the outcome, also in `--json`, and a last
+line that says which release is live. One before the switch, under the lock, a failed build,
+upload or start, or a `rollback` that finds no release older than the live one, is the
+`failure`; `current` is unchanged, `previous` and `live` name the release the host answered was
+live when kit took the lock, and the last line is the failure and that release:
+
+```
+$ kit deploy        # exit 1
+kit: build exited with 3: broken; 20261029T141616Z-442bf4d is live; log in runtime/kit/deploy/web-20261029-201147-deploy.log
+```
+
+It says `current is unchanged` instead when nothing is live. A lock call that fails, refused
+because another deploy, rollback or switch holds the lock, or with no answer, as when ssh
+cannot reach the host, gives `"settled": false` and `"live": null`, since whoever holds the
+lock may change what is live: `previous` and the last line name the release the host answered
+was live (`NAME was live when kit asked`), or the line says `kit cannot tell what is live`.
+A signal that came meanwhile puts `interrupted by SIGNAL` before the failure, and kit exits
+with 128 + the signal. Bad
+settings exit 2 and a missing program 3, without the outcome; so does `rollback RELEASE` with
+a RELEASE the host lacks. When switching back, `after` for the release switched back to, a
+removal or the unlock fails on the host, kit still prints the outcome, and the error says
+which release is live. When the call that starts the transaction fails after ssh started,
+ssh dropping among the causes, kit asks the host's
 state whether it started, and takes it as not started only when the host has no state for
 it; when it cannot tell, a state without a heartbeat among the causes, kit says so, leaves the
 release and names `deploy list` and `deploy unlock`. When the transaction's heartbeat goes
@@ -2560,12 +2589,14 @@ limit besides ssh's keepalives, a poll of the state ends after 70 seconds, and e
 call after 60. The build's output, the host's stderr, the transaction's output with `after`'s
 among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
-second run in the same second, and an error quotes its last line. `--json` prints `release`,
-`bytes`, `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell),
-`rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`,
-`interrupted` (the signal's name, or null), `settled` (false when kit left the transaction to
-the host) and `log`; for `rollback`, `release`, `previous`, `health`, `failure`, `live`,
-`rolled_back`, `error`, `interrupted`, `settled` and `log`; for `list`, `live` and `releases`;
-for `unlock`, `unlocked`. Settings missing or wrong exit 2.
+second run in the same second, and an error quotes its last line. `--json` prints, also when
+the deploy fails before the switch, `release` (null before kit named one), `bytes`,
+`uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell, or nothing
+is live), `rolled_back`, `removed` (the old releases, or the failed one after a switch back),
+`error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
+transaction to the host, or the lock call failed) and `log`; for `rollback`, `release`
+(null when it picked none), `previous`, `health`, `failure`, `live`, `rolled_back`, `error`,
+`interrupted`, `settled` and `log`; for `list`, `live` and `releases`; for `unlock`,
+`unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
