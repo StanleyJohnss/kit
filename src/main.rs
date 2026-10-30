@@ -89,7 +89,8 @@ enum Command {
     /// merged.
     #[command(subcommand)]
     Task(task::Command),
-    /// Run a script on a host over ssh, or read a journal, container log or file there.
+    /// Run a script on a host over ssh, or read a journal, container log, file, directory or
+    /// the disks there.
     #[command(subcommand)]
     Ssh(ssh::Command),
     /// Site checks: every page's response, errors, sideways overflow and text.
