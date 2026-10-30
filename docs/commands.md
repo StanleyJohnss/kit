@@ -207,14 +207,14 @@ come from the transcript study described there.
 
 ## kit doctor
 
-One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git): version, path and, for
+One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git, psql, docker): version, path and, for
 Chromium and WebKit, where the path came from. WebKit's version is the build number from its
 directory's name, because running `pw_run.sh` starts a browser. Then the project (name, root,
 Gitea slug, `kit.toml`; `sub-project of TOPLEVEL` and `sub_project_of` in `--json` for a
 sub-project), the output directory and why it was chosen, the state directory and
 the proxy. A missing program gets a line with what to install, and the command exits with 3.
-WebKit is optional: a missing WebKit gets `missing (optional)` and `"optional": true` in
-`--json` but no exit 3; a command that needs it exits 3 itself.
+WebKit, psql and docker are optional: a missing one gets `missing (optional)` and
+`"optional": true` in `--json` but no exit 3; a command that needs it exits 3 itself.
 
 ## kit shot — screenshots
 
@@ -3933,30 +3933,47 @@ docker container, saves its whole output and prints its first and last lines, as
 does.
 
 - `[db]` in `kit.toml` gives `container`, `database` and `user`; each flag overrides its key.
-  With neither a key nor one of the three flags kit exits 2. `--container C` runs
-  `docker exec -i C psql ...`, without it kit runs the `psql` on PATH, with the `PG*`
-  variables of kit's environment. psql or docker missing exits 3, and so does a container
-  without psql. The database and the role go into psql's connection string quoted, so a name
-  with spaces or quotes stays a name.
+  With neither a key nor one of the three flags kit exits 2, and so does an empty value or a
+  container name that starts with `-`, naming the flag or the key (`kit.toml: [db] database`).
+  `--container C` runs `docker exec -i C timeout -s INT -k 5 SECONDS psql ...`, without it kit
+  runs the `psql` on PATH, with the `PG*` variables of kit's environment. kit needs psql 12 or
+  newer, and `timeout` in a container: it asks `psql --version` first (in the container
+  `docker exec C timeout 30 psql --version`) and exits 3 when psql or docker is missing, too
+  old, or the container or its `timeout` is not there. `kit doctor` lists psql and docker. The
+  database and the role go into psql's connection string quoted, so a name with spaces or
+  quotes stays a name.
 - psql runs with no `~/.psqlrc` and no password prompt (`-X -w`), prints rows unaligned with
   tabs between the fields and no row count, and stops at the first error. The connection makes
   every transaction read-only by default, sets `statement_timeout` to `--timeout` and keeps `\`
-  literal in plain strings; the SQL runs between `BEGIN READ ONLY` and `ROLLBACK`, each sent
-  with its own `-c`, so psql reads none of it as a backslash command. An `INSERT`, `UPDATE`,
-  `DELETE`, DDL, `nextval` or a function that writes fails with
-  `ERROR:  cannot execute DELETE in a read-only transaction`, and whatever ran is rolled back.
-- Before psql starts, kit reads the SQL the way PostgreSQL does, skipping strings (`'...'`,
-  `E'...'`, `$tag$...$tag$`) and comments (`--`, nested `/* */`), and exits 2 on what would
-  end the transaction, make it writable or act outside it: a statement that starts with
-  `BEGIN`, `START`, `COMMIT`, `ROLLBACK`, `END`, `ABORT`, `PREPARE TRANSACTION`, `LOCK`,
-  `ANALYZE`, `VACUUM`, `CLUSTER`, `REINDEX`, `CHECKPOINT` or `LOAD`; `READ WRITE`;
-  `transaction_read_only`, `default_transaction_read_only`, `SESSION CHARACTERISTICS` and
-  `set_config` outside a `SHOW`; a `COPY` that writes anywhere but `TO STDOUT`; the functions
-  that signal backends, reload the configuration, switch the WAL, manage replication slots
-  and origins or backups, reset statistics, or reach files or other servers (`lo_export`,
-  `pg_file_*`, `dblink*`); a `U&"..."` identifier; SQL that starts with `\`. A double-quoted
-  identifier counts as the word it spells. This guards against mistakes, not against a
-  determined query: the boundary is a role that may only read.
+  literal in plain strings. psql reads the SQL from stdin, so it has no size limit, between a
+  `BEGIN READ ONLY` and a `ROLLBACK`. An `INSERT`, `UPDATE`, `DELETE`, DDL, `nextval` or a
+  function that writes fails with `ERROR:  cannot execute DELETE in a read-only transaction`,
+  and whatever ran is rolled back. A `SAVEPOINT` after the SQL fails when the SQL left the
+  transaction; kit then exits 1 with `the SQL left kit's read-only transaction, so what it ran
+  after that ran outside it`.
+- Before psql starts, kit reads the SQL the way PostgreSQL and psql do, skipping strings
+  (`'...'`, `E'...'`, each with the strings it continues into across a newline, and
+  `$tag$...$tag$`) and comments (`--`, nested `/* */`), and exits 2 on what would end the
+  transaction, make it writable, lift its timeouts, run SQL kit cannot read or act outside the
+  transaction:
+  - a statement that starts with `BEGIN`, `START`, `COMMIT`, `ROLLBACK`, `END`, `ABORT`,
+    `PREPARE TRANSACTION`, `DO`, `CALL`, `LOCK`, `ANALYZE`, `VACUUM`, `CLUSTER`, `REINDEX`,
+    `CHECKPOINT` or `LOAD`, and a `COPY` that writes anywhere but `TO STDOUT`;
+  - `READ WRITE`, `SESSION CHARACTERISTICS` and `EXECUTE`;
+  - outside a `SHOW`: `transaction_read_only`, `default_transaction_read_only`,
+    `statement_timeout`, `transaction_timeout`, `idle_in_transaction_session_timeout` and
+    `set_config`;
+  - the functions that run SQL text (`query_to_xml` and its kin, `cursor_to_xml`, `ts_stat`,
+    every `dblink*`) and those, named one by one, that signal backends, reload the
+    configuration, rotate the log, switch or replay the WAL, manage replication slots and
+    origins or backups, reset statistics (`pg_stat_statements_reset` too), or write files
+    (`lo_export`, adminpack's `pg_file_*`);
+  - a `\` outside a string, which psql runs as its own command, a psql variable such as
+    `:name`, which psql would replace, and a `U&"..."` identifier.
+
+  A double-quoted identifier counts as the word it spells. This guards against mistakes, not
+  against a determined query, and the savepoint only reports what already ran: the boundary is
+  a role that may only read.
 - The output, stdout and stderr in order, goes to `--out F`, a new file, else
   `db/CONTAINER-YYYYMMDD-HHMMSS[-N].log` (`db/local-…` without a container) in kit's output
   directory. kit prints all the lines when there are at most `--lines`, else the first half and
@@ -3970,16 +3987,17 @@ id
 2
 postgres read exit 0 after 0.1s: 3 lines, 7 B in $CLAUDE_JOB_DIR/tmp/kit/db/kit-pg-20261030-233250.log
 $ kit db query --container kit-pg --user postgres --sql 'COMMIT; DELETE FROM t'
-kit: kit runs only reads: COMMIT would end the read-only transaction or act outside it
+kit: kit runs only reads: COMMIT could end the read-only transaction, act outside it or run SQL kit cannot read
 ```
 
-- psql runs in a process group of its own with a pidfile, as `kit run`'s program does. After
-  `--timeout` seconds, or on Ctrl-C, SIGTERM or SIGHUP, kit sends it SIGINT, on which psql
-  cancels the query on the server, then SIGTERM and SIGKILL. A docker client stopped so leaves
-  psql in the container to the server's `statement_timeout`, which ends the query by the same
-  time.
-- The exit code is 0 when psql exits 0, else 1 with `kit: postgres: psql exited with 1` (or
-  `docker exited with 1`, also for a container that does not exist) on stderr; a timeout
-  prints `stopped after 60s` in the summary and exits 1. `--json` prints `database`, `user`,
+- `--timeout` bounds each statement on the server and the whole run. Locally psql runs in a
+  process group of its own with a pidfile, as `kit run`'s program does; after `--timeout`
+  seconds, or on Ctrl-C, SIGTERM or SIGHUP, kit sends it SIGINT, on which psql cancels the
+  query on the server, then SIGTERM and SIGKILL. In a container `timeout` sends psql SIGINT
+  after `--timeout` seconds and SIGKILL 5 s later, and kit stops docker itself 10 s after
+  that.
+- The exit code is 0 when psql exits 0, else 1 with `kit: postgres: psql exited with 3` (or
+  `docker exited with 3`) on stderr; a run that reached `--timeout` prints
+  `stopped after 60s` in the summary and exits 1. `--json` prints `database`, `user`,
   `container`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes` and the `shown`
   lines.
