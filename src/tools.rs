@@ -1,4 +1,4 @@
-//! The external programs kit runs (Chromium, ffmpeg, ffprobe, tea, git) and the proxy.
+//! The external programs kit runs (Chromium, WebKit, ffmpeg, ffprobe, tea, git) and the proxy.
 
 use std::cmp::Reverse;
 use std::env;
@@ -73,34 +73,62 @@ pub fn chromium() -> Result<Found, String> {
         })
 }
 
-fn playwright_chromium() -> Option<Found> {
-    let cache = match env::var_os("PLAYWRIGHT_BROWSERS_PATH").filter(|dir| !dir.is_empty()) {
-        Some(dir) if dir != "0" => PathBuf::from(dir),
-        _ if MAC => home().ok()?.join("Library/Caches/ms-playwright"),
-        _ => home().ok()?.join(".cache/ms-playwright"),
-    };
-    let entries: Vec<_> = fs::read_dir(&cache).ok()?.flatten().collect();
-    for (prefix, binaries) in
-        [("chromium_headless_shell-", SHELL_BINARIES), ("chromium-", CHROMIUM_BINARIES)]
-    {
-        let mut builds: Vec<(u32, PathBuf)> = entries
-            .iter()
-            .filter_map(|entry| {
-                let build = entry.file_name().to_str()?.strip_prefix(prefix)?.parse().ok()?;
-                let dir = entry.path();
-                dir.join("INSTALLATION_COMPLETE").exists().then_some((build, dir))
-            })
-            .collect();
-        builds.sort_by_key(|(build, _)| Reverse(*build));
-        for (build, dir) in builds {
-            if let Some(path) =
-                binaries.iter().map(|binary| dir.join(binary)).find(|path| is_executable(path))
-            {
-                return Some(Found { path, source: format!("Playwright {prefix}{build}") });
-            }
+/// WebKit from `KIT_WEBKIT`, else the newest Playwright build. The path is the build's
+/// `pw_run.sh`, which sets up the libraries and starts the browser.
+pub fn webkit() -> Result<Found, String> {
+    if let Some(path) = env::var_os("KIT_WEBKIT").filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        if !is_executable(&path) {
+            return Err(format!("KIT_WEBKIT={} is not an executable file", path.display()));
         }
+        return Ok(Found { path, source: "KIT_WEBKIT".into() });
     }
-    None
+    playwright_build("webkit-", &["pw_run.sh"])
+        .ok_or_else(|| "no WebKit: run `npx playwright install webkit` or set KIT_WEBKIT".into())
+}
+
+/// The build number of a WebKit `pw_run.sh` from its directory's name, `webkit-<build>`, after
+/// symlinks are resolved. Running the script would start a browser.
+pub fn webkit_build(path: &Path) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    let dir = path.parent()?.file_name()?.to_str()?;
+    let build: u32 = dir.strip_prefix("webkit-")?.parse().ok()?;
+    Some(build.to_string())
+}
+
+/// The Playwright browser cache: `PLAYWRIGHT_BROWSERS_PATH`, else the platform's default.
+fn playwright_cache() -> Option<PathBuf> {
+    match env::var_os("PLAYWRIGHT_BROWSERS_PATH").filter(|dir| !dir.is_empty()) {
+        Some(dir) if dir != "0" => Some(PathBuf::from(dir)),
+        _ if MAC => Some(home().ok()?.join("Library/Caches/ms-playwright")),
+        _ => Some(home().ok()?.join(".cache/ms-playwright")),
+    }
+}
+
+fn playwright_chromium() -> Option<Found> {
+    [("chromium_headless_shell-", SHELL_BINARIES), ("chromium-", CHROMIUM_BINARIES)]
+        .into_iter()
+        .find_map(|(prefix, binaries)| playwright_build(prefix, binaries))
+}
+
+/// The first executable of `binaries` in the newest complete `<prefix><build>` directory of the
+/// Playwright cache that has one.
+fn playwright_build(prefix: &str, binaries: &[&str]) -> Option<Found> {
+    let mut builds: Vec<(u32, PathBuf)> = fs::read_dir(playwright_cache()?)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let build = entry.file_name().to_str()?.strip_prefix(prefix)?.parse().ok()?;
+            let dir = entry.path();
+            dir.join("INSTALLATION_COMPLETE").exists().then_some((build, dir))
+        })
+        .collect();
+    builds.sort_by_key(|(build, _)| Reverse(*build));
+    builds.into_iter().find_map(|(build, dir)| {
+        let path =
+            binaries.iter().map(|binary| dir.join(binary)).find(|path| is_executable(path))?;
+        Some(Found { path, source: format!("Playwright {prefix}{build}") })
+    })
 }
 
 /// `path` as an ffmpeg URL, so that a name starting with `-` or holding a colon stays a file.
