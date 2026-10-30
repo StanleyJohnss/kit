@@ -25,6 +25,7 @@ use crate::{Ctx, doctor, film};
 
 mod dirs;
 mod sheet;
+mod stats;
 mod svg;
 
 pub use sheet::{Capture, SheetArgs, capture_sheet, draw_sheet};
@@ -49,6 +50,8 @@ pub enum Command {
     Convert(ConvertArgs),
     /// Lay images out in a grid, each under its label.
     Sheet(SheetArgs),
+    /// Print the content box, coverage, mean luma and main colours of images, and pixels.
+    Stats(stats::StatsArgs),
 }
 
 #[derive(clap::Args)]
@@ -253,7 +256,15 @@ impl Format {
 
 /// Parses `X,Y,W,H`.
 pub fn four<T: FromStr>(text: &str) -> Result<[T; 4], String> {
-    let wrong = || format!("{text}: use X,Y,W,H");
+    numbers(text)
+}
+
+/// Parses N comma-separated numbers: `X,Y`, or `X,Y,W,H` for four.
+pub fn numbers<T: FromStr, const N: usize>(text: &str) -> Result<[T; N], String> {
+    let form = ["X", "Y", "W", "H"]
+        .get(..N)
+        .map_or_else(|| format!("{N} numbers"), |names| names.join(","));
+    let wrong = || format!("{text}: use {form}");
     let parts: Vec<T> = text
         .split(',')
         .map(|part| part.trim().parse().map_err(|_| wrong()))
@@ -293,6 +304,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Diff(args) => diff(ctx, args),
         Command::Convert(args) => convert(ctx, args),
         Command::Sheet(args) => sheet::sheet(ctx, args),
+        Command::Stats(args) => stats::stats(ctx, args),
     }
 }
 
