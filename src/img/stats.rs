@@ -18,9 +18,8 @@ pub struct StatsArgs {
     /// Content is the pixels whose alpha, 0 to 255, is above this.
     #[arg(long, default_value_t = 0, conflicts_with = "bg")]
     alpha: u8,
-    /// Content is the pixels that, laid over this colour, differ from it by more than 24 in a
-    /// channel:
-    /// #rgb, #rrggbb, #rrggbbaa, white or black.
+    /// Content is the pixels that, laid over this opaque colour, differ from it by more than 24
+    /// in a channel: #rgb, #rrggbb, white or black.
     #[arg(long, value_parser = color)]
     bg: Option<Rgba<u8>>,
     /// Also print the pixel at this point; repeat for more.
@@ -62,6 +61,9 @@ struct Point {
 }
 
 pub fn stats(ctx: &Ctx, args: StatsArgs) -> Result<()> {
+    if args.bg.is_some_and(|bg| bg[3] < u8::MAX) {
+        return Err(usage("--bg takes an opaque colour"));
+    }
     // Every file's header and every point are checked before anything is printed; a file that
     // fails to decode stops the run after the lines of the files before it.
     let inputs: Vec<Input> =
@@ -85,31 +87,27 @@ pub fn stats(ctx: &Ctx, args: StatsArgs) -> Result<()> {
     if ctx.json { print_json(&all) } else { Ok(()) }
 }
 
-/// A pixel laid over `bg`, its colour premultiplied by its alpha.
-fn over(pixel: &Rgba<u8>, bg: &Rgba<u8>) -> [u8; 4] {
-    let (alpha, bg_alpha) = (u32::from(pixel[3]), u32::from(bg[3]));
-    let rest = 255 - alpha;
-    let mut out = [0u8; 4];
-    for channel in 0..3 {
-        let top = u32::from(pixel[channel]) * alpha;
-        let under = u32::from(bg[channel]) * bg_alpha * rest / 255;
-        out[channel] = ((top + under + 127) / 255) as u8;
-    }
-    out[3] = (alpha + (bg_alpha * rest + 127) / 255) as u8;
-    out
+/// A pixel laid over the opaque `bg`.
+fn over(pixel: &Rgba<u8>, bg: &Rgba<u8>) -> [u8; 3] {
+    let alpha = u32::from(pixel[3]);
+    [0, 1, 2].map(|channel| {
+        let (top, under) = (u32::from(pixel[channel]), u32::from(bg[channel]));
+        ((top * alpha + under * (255 - alpha) + 127) / 255) as u8
+    })
 }
 
 fn measure(input: &Input, args: &StatsArgs) -> Result<Stats> {
     let image = input.load()?.into_rgba8();
     let (width, height) = image.dimensions();
-    // With --bg, a pixel is content when, laid over the colour, it differs from the colour.
-    let bg = args.bg.map(|bg| (bg, over(&Rgba([0, 0, 0, 0]), &bg)));
-    let content = |pixel: &Rgba<u8>| match &bg {
-        Some((bg, plain)) => {
+    // The colour of a content pixel as it is counted: with --bg, laid over the colour, and
+    // content when it then differs from it.
+    let content = |pixel: &Rgba<u8>| match &args.bg {
+        Some(bg) => {
             let shown = over(pixel, bg);
-            shown.iter().zip(plain).any(|(&p, &q)| p.abs_diff(q) > THRESHOLD)
+            let differs = shown.iter().zip(&bg.0).any(|(&p, &q)| p.abs_diff(q) > THRESHOLD);
+            differs.then_some(shown)
         }
-        None => pixel[3] > args.alpha,
+        None => (pixel[3] > args.alpha).then(|| [pixel[0], pixel[1], pixel[2]]),
     };
     let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
     let mut covered = 0u64;
@@ -121,9 +119,9 @@ fn measure(input: &Input, args: &StatsArgs) -> Result<Stats> {
         for (sum, channel) in sums.iter_mut().zip([r, g, b]) {
             *sum += u64::from(channel);
         }
-        if !content(pixel) {
+        let Some([r, g, b]) = content(pixel) else {
             continue;
-        }
+        };
         covered += 1;
         (left, top) = (left.min(x), top.min(y));
         (right, bottom) = (right.max(x), bottom.max(y));
@@ -195,7 +193,7 @@ fn print_stats(stats: &Stats) {
 /// `<0.01%` (as `kit img diff` writes it), with two decimals below 0.1, and as `>99.9%`.
 fn percent(share: f64) -> String {
     match share {
-        0.0 => "0%".to_owned(),
+        0.0 => "0.0%".to_owned(),
         share if share < 0.01 => "<0.01%".to_owned(),
         share if share < 0.1 => format!("{share:.2}%"),
         share if share > 99.9 && share < 100.0 => ">99.9%".to_owned(),

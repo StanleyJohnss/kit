@@ -963,14 +963,15 @@ transcripts hold 957 more inline Pillow snippets.
   `box X,Y,W,H` around the content (`box none` when there is none), the content's `coverage` of
   the image, the mean luma `yavg` and `colors`, the `--colors` (5) most common colours of the
   content with their share of it. Content is the pixels with alpha above `--alpha` (0), or
-  with `--bg` the pixels that, laid over that colour, differ from it by more than 24 in a
-  channel, so `--bg white` gives a dark logo's box on a transparent PNG. `yavg` is the mean of 0.299 R +
-  0.587 G + 0.114 B with alpha ignored, as ffmpeg's `format=gray,signalstats` YAVG that folio's
-  `normalize.sh` reads, and comes within 0.5 of it. A colour is the mean of the pixels that
-  share their top 5 bits in each channel. A share never rounds to 0% or 100%: it shows as
-  `<0.01%` or `>99.9%`. Each `--at X,Y` adds a line `X,Y #rrggbbaa` under the
-  file's; a point outside any of the images exits with 2 before anything is printed. `--json`
-  prints the same fields for each file.
+  with `--bg` the pixels that, laid over that opaque colour, differ from it by more than 24 in
+  a channel, so `--bg white` gives a dark logo's box on a transparent PNG; their colours are
+  then counted as they show over it, and a `--bg` that is not opaque exits with 2. `yavg` is
+  the mean of 0.299 R + 0.587 G + 0.114 B with alpha ignored, as ffmpeg's
+  `format=gray,signalstats` YAVG that folio's `normalize.sh` reads, and comes within 0.5 of it.
+  A colour is the mean of the pixels that share their top 5 bits in each channel. A share
+  never rounds to 0% or 100%: it shows as `<0.01%` or `>99.9%`. Each `--at X,Y` adds a line
+  `X,Y #rrggbbaa` under the file's; a point outside any of the images exits with 2 before
+  anything is printed. `--json` prints the same fields for each file.
 
 An SVG input is drawn through `resvg` at the size it declares, rounded to whole pixels, and
 `zoom` and `sheet` draw it at their size, in the shape it declares, rather than scale a smaller
