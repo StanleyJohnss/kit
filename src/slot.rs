@@ -57,6 +57,27 @@ pub fn browsers(count: usize, timeout: Duration) -> Result<(usize, Slot)> {
     Ok((count, acquire("browser", capacity, count, timeout)?))
 }
 
+/// `count` of the machine's browser slots when they are free at once, else None: a command that
+/// can also work in one tab takes them only when it keeps no other kit run waiting.
+pub fn browsers_now(count: usize) -> Result<Option<Slot>> {
+    let capacity = capacity("KIT_BROWSER_SLOTS")?;
+    if count > capacity {
+        return Ok(None);
+    }
+    let dir = state_dir()?.join("slots");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Only the holder of the turn takes slots, as in `acquire`.
+    let Some(_turn) = try_lock(&dir.join("browser-turn.lock"))? else { return Ok(None) };
+    let mut locks = Vec::new();
+    for index in 0..capacity {
+        if locks.len() == count {
+            break;
+        }
+        locks.extend(try_lock(&dir.join(format!("browser-{index}.lock")))?);
+    }
+    Ok((locks.len() == count).then_some(Slot { locks }))
+}
+
 /// A free loopback port, locked against other kit calls on this machine while the slot is
 /// held: a server binds its port only once it runs, so a probe alone would let two calls in
 /// different worktrees pick the same port.
@@ -100,7 +121,7 @@ fn sweep_ports(dir: &Path) -> Result<()> {
 }
 
 /// Whether `file` is still the file at `path`.
-fn still_at(file: &File, path: &Path) -> bool {
+pub fn still_at(file: &File, path: &Path) -> bool {
     match (file.metadata(), fs::metadata(path)) {
         (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
         _ => false,
