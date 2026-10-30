@@ -2765,7 +2765,9 @@ bounds the browser slot, each sitemap and each page load.
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
 The certificate is checked on every request: an expired one, or one for another host, shows as
-`did not load`. The results come after TARGET's, one per URL, with paths on URL:
+`did not load`. Redirects are followed by hand, 10 at most: a longer chain is `did not load:
+more than 10 redirects`, and a redirect without a `Location` header `did not load: status 301
+at URL without a Location`. The results come after TARGET's, one per URL, with paths on URL:
 
 ```
 $ kit site check --live https://verifio.example
@@ -2913,8 +2915,10 @@ may reach another address. A URL that does not load prints the redirects it foll
 without a Location`; `--json` keeps those redirects in `hops`. The requests are those of
 `kit site check --live`: its client and user agent, the platform's certificate check, so an
 expired certificate or one for another host does not load, and no body read. Each URL gets a
-client of its own, so each certificate is known to belong to its host and port. `--method
-HEAD` sends HEAD to every hop. `--timeout` bounds each request and each address lookup.
+client of its own that opens a connection with a full handshake for each request, so each
+certificate is known to belong to its host and port. `--method HEAD` sends HEAD to every hop.
+`--timeout` bounds each request and each address lookup; a lookup that timed out is asked
+again by the next URL that ends on the host.
 
 Redirects are always followed, so `--expect` lists final statuses, such as `200,410` for a
 sweep where removed pages must answer 410; a 301 never ends a chain. A URL that did not load,
@@ -2926,8 +2930,10 @@ port, which leaves the exit code alone.
 a bare IP pins the first URL's host, and the headers go to `https://` URLs on HOST, else on
 the first URL's host. `--json` prints an array with one object per URL: `url`, `status`, `hops`
 (`[{status, url}]`, each redirect and the URL that gave it), `final`, `seconds`,
-`certificate` (`{expires, days}`), `ip` and `error`, each `null` when it is unknown. A user
-name and password in a URL stay out of the output.
+`certificate` (`{expires, days}`), `ip` and `error`, each `null` when it is unknown, and
+`certificates` (`[{host, expires, days}]`), the certificate of each https host the URL and
+its redirects reached, HOST:PORT on a port other than 443. A user name and password in a URL
+stay out of the output.
 
 ## kit run — builds and tests with their whole output
 

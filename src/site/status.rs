@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -19,12 +19,19 @@ use crate::output::{print_json, short};
 use crate::process;
 
 #[derive(clap::Args)]
+#[command(mut_arg("resolve", |arg| arg.help(
+    "Reach HOST, one of the URLs' hosts, directly at IP, such as example.com:203.0.113.7, or \
+     the first URL's host with a bare IP; SNI, the certificate and Host stay the host's. IP \
+     must be loopback or one NO_PROXY covers"
+)))]
+#[command(mut_arg("header", |arg| arg.help(
+    "A header sent to https:// URLs on --resolve's host, else on the first URL's host, as \
+     'Name: value'; repeat it for more"
+)))]
 pub struct Args {
     /// The URLs, such as https://example.com or localhost:4321/x; http:// and https:// only.
     #[arg(required = true, value_name = "URL")]
     urls: Vec<String>,
-    /// Origin mode for one host: --resolve's HOST, one of the URLs' hosts, else the first
-    /// URL's host.
     #[command(flatten)]
     origin: origin::Args,
     /// The method of every request, redirects included.
@@ -60,9 +67,16 @@ struct Status {
     /// The URL asked last: the final one, or the one that did not load.
     #[serde(skip)]
     reached: String,
-    /// The certificate of each https host and port the redirects reached, in order.
-    #[serde(skip)]
-    certificates: Vec<(String, Certificate)>,
+    /// The certificate of each https host and port the URL and its redirects reached, in order.
+    certificates: Vec<HostCertificate>,
+}
+
+/// A certificate and the host it was checked for, with the port when it is not 443.
+#[derive(Serialize)]
+struct HostCertificate {
+    host: String,
+    #[serde(flatten)]
+    certificate: Certificate,
 }
 
 /// A redirect: its status and the URL that gave it.
@@ -90,7 +104,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let (trust, timeout) = (origin.verifier()?, Duration::from_secs(args.timeout));
     // Each URL gets a client of its own, so a certificate is known to belong to the request
     // that checked it; one built here fails before any request.
-    live::client(&origin, &trust, timeout, None)?;
+    live::client(&origin, &trust, timeout, None, true)?;
     let method = Method::from_bytes(args.method.to_ascii_uppercase().as_bytes())?;
     let addresses = Addresses::default();
     let sweep = Sweep { origin: &origin, trust, method, timeout, addresses };
@@ -117,8 +131,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Each host name's address, looked up once however many URLs end on it.
-type Addresses = Mutex<HashMap<String, Arc<OnceLock<Option<IpAddr>>>>>;
+/// Each host name's address once a lookup finished in time, none when it does not resolve.
+type Addresses = Mutex<HashMap<String, Arc<Mutex<Option<Option<IpAddr>>>>>>;
 
 /// What each request needs.
 struct Sweep<'a> {
@@ -143,27 +157,31 @@ impl Sweep<'_> {
             reached: bare(url).into(),
             certificates: vec![],
         };
-        let (client, certificates) =
-            match live::client(self.origin, &self.trust, self.timeout, None) {
-                Ok(built) => built,
-                Err(error) => {
-                    status.error = Some(format!("{error:#}"));
-                    return status;
-                }
-            };
-        // One request at a time: a certificate checked during a request is its host's and
-        // port's, and a request without one reused a connection of an earlier hop.
-        let mut seen = Vec::new();
-        let mut asked = |url: &Url| {
-            let Some((expires, days)) = certificates.take_last() else { return };
-            let host = host_port(url);
-            if url.scheme() == "https" && !seen.iter().any(|(had, _)| *had == host) {
-                seen.push((host, Certificate { expires, days }));
+        let started = Instant::now();
+        let seconds = || (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        let built = live::client(self.origin, &self.trust, self.timeout, None, true);
+        let (client, certificates) = match built {
+            Ok(built) => built,
+            Err(error) => {
+                status.error = Some(format!("did not load: {error:#}"));
+                status.seconds = seconds();
+                return status;
             }
         };
-        let started = Instant::now();
+        // One request at a time, each on a connection of its own: the certificate checked
+        // during a request for its host is that host's and port's.
+        let mut seen: Vec<HostCertificate> = Vec::new();
+        let mut asked = |url: &Url| {
+            let name = url.host_str().unwrap_or_default();
+            let name = name.trim_start_matches('[').trim_end_matches(']');
+            let Some((expires, days)) = certificates.take_last(name) else { return };
+            let host = host_port(url);
+            if url.scheme() == "https" && !seen.iter().any(|had| had.host == host) {
+                seen.push(HostCertificate { host, certificate: Certificate { expires, days } });
+            }
+        };
         let followed = live::follow(&client, self.origin, &self.method, url, &mut asked);
-        status.seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        status.seconds = seconds();
         let hops = |hops: Hops| {
             let hops = hops.into_iter().map(|(status, url)| Hop { status, url: bare(&url).into() });
             hops.collect()
@@ -180,9 +198,9 @@ impl Sweep<'_> {
         };
         status.status = Some(code);
         status.hops = hops(followed);
-        let found = seen.iter().find(|(host, _)| *host == host_port(&end));
-        status.certificate =
-            found.filter(|_| end.scheme() == "https").map(|(_, cert)| cert.clone());
+        let found = seen.iter().find(|had| had.host == host_port(&end));
+        let found = found.filter(|_| end.scheme() == "https");
+        status.certificate = found.map(|had| had.certificate.clone());
         status.certificates = seen;
         status.ip = match end.host() {
             Some(Host::Ipv4(ip)) => Some(ip.into()),
@@ -199,13 +217,19 @@ impl Sweep<'_> {
     }
 
     /// The first address the local resolver gives `name`, asked once per sweep: another URL
-    /// that ends on it waits for the first lookup.
+    /// that ends on it waits for the lookup, and after one that timed out it asks again.
     fn address(&self, name: &str) -> Option<IpAddr> {
-        let once = {
+        let slot = {
             let mut addresses = self.addresses.lock().unwrap_or_else(|poison| poison.into_inner());
             addresses.entry(name.to_ascii_lowercase()).or_default().clone()
         };
-        *once.get_or_init(|| live::address(name, self.timeout))
+        let mut slot = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(found) = *slot {
+            return found;
+        }
+        let found = live::address(name, self.timeout).ok()?;
+        *slot = Some(found);
+        found
     }
 }
 
@@ -240,9 +264,8 @@ fn print(status: &Status, warned: &mut HashSet<String>) {
         None => line += &format!(" {}", short(status.error.as_deref().unwrap_or_default())),
     }
     println!("{line}");
-    let soon =
-        status.certificates.iter().filter(|(_, certificate)| certificate.days < EXPIRING_DAYS);
-    for (host, Certificate { expires, days }) in soon {
+    let soon = status.certificates.iter().filter(|had| had.certificate.days < EXPIRING_DAYS);
+    for HostCertificate { host, certificate: Certificate { expires, days } } in soon {
         if warned.insert(host.clone()) {
             let url = &status.url;
             println!("{url} warning: certificate for {host} expires on {expires}, in {days} days");

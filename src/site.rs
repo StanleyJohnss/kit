@@ -90,9 +90,18 @@ pub enum Command {
 }
 
 #[derive(clap::Args)]
-#[command(mut_arg("resolve", |arg| arg.requires("live")))]
-#[command(mut_arg("cacert", |arg| arg.requires("live")))]
-#[command(mut_arg("header", |arg| arg.requires("live")))]
+#[command(mut_arg("resolve", |arg| arg.requires("live").help(
+    "Reach --live's host directly at IP, the origin behind its CDN, such as \
+     example.com:203.0.113.7, example.com:[2001:db8::7] or the bare IP; SNI, the certificate \
+     and Host stay the host's. IP must be loopback or one NO_PROXY covers"
+)))]
+#[command(mut_arg("cacert", |arg| arg.requires("live").help(
+    "A PEM file of CA certificates trusted beside the platform's for --live, such as a \
+     Cloudflare Origin CA"
+)))]
+#[command(mut_arg("header", |arg| arg.requires("live").help(
+    "A header sent to --live's host only, as 'Name: value'; repeat it for more"
+)))]
 pub struct Args {
     /// The site, such as localhost:4321 or https://example.com; optional with --live.
     #[arg(required_unless_present_any = ["live", "serve"], conflicts_with = "serve")]

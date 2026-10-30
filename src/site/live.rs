@@ -89,7 +89,7 @@ pub fn check<'a>(
     timeout: Duration,
     locale: Option<&crate::page::Locale>,
 ) -> Result<Vec<Report>> {
-    let (client, certificates) = client(origin, &origin.verifier()?, timeout, locale)?;
+    let (client, certificates) = client(origin, &origin.verifier()?, timeout, locale, false)?;
     let rules = &settings.expect;
     let indexable = settings.indexable.unwrap_or(true);
     let live = Live { client, site: site.clone(), timeout, most, origin, rules };
@@ -113,14 +113,20 @@ pub fn check<'a>(
 }
 
 /// A client that follows no redirects, through origin mode's pin, and the certificates it
-/// checks. `trust` is `Origin::verifier()`'s, built once for every client of a run.
+/// checks. `trust` is `Origin::verifier()`'s, built once for every client of a run. A `fresh`
+/// client opens a connection, with a full handshake, for each request, so every request's
+/// certificate is checked.
 pub(super) fn client(
     origin: &Origin,
     trust: &Trust,
     timeout: Duration,
     locale: Option<&crate::page::Locale>,
+    fresh: bool,
 ) -> Result<(Client, Arc<Certificates>)> {
-    let builder = super::http(timeout, locale)?.redirect(Policy::none());
+    let mut builder = super::http(timeout, locale)?.redirect(Policy::none());
+    if fresh {
+        builder = builder.pool_max_idle_per_host(0);
+    }
     let builder = origin.client(builder)?;
     // The platform's verifier, as reqwest's own, with --cacert's roots: a certificate that is
     // expired or for another host fails the request.
@@ -134,7 +140,9 @@ pub(super) fn client(
         .with_no_client_auth();
     // A resumed session skips the check, and rustls keys sessions by name alone, so another
     // port of a host could pass without its certificate seen.
-    tls.resumption = rustls::client::Resumption::disabled();
+    if fresh {
+        tls.resumption = rustls::client::Resumption::disabled();
+    }
     Ok((builder.tls_backend_preconfigured(tls).build()?, certificates))
 }
 
@@ -654,8 +662,8 @@ pub(super) struct Certificates {
     platform: Arc<rustls_platform_verifier::Verifier>,
     /// Each host, the Unix time its certificate expires and that day as YYYY-MM-DD.
     expiry: Mutex<HashMap<String, (u64, String)>>,
-    /// The expiry of the certificate checked last, until `take_last`.
-    last: Mutex<Option<(u64, String)>>,
+    /// The host of the certificate checked last and its expiry, until `take_last`.
+    last: Mutex<Option<(String, (u64, String))>>,
 }
 
 /// The platform's verifier with --cacert's roots, and its crypto provider.
@@ -663,15 +671,14 @@ pub(super) type Trust =
     (Arc<rustls_platform_verifier::Verifier>, Arc<rustls::crypto::CryptoProvider>);
 
 impl Certificates {
-    /// The day HOST's certificate expires, as YYYY-MM-DD, and the whole days left until then,
-    /// once a request has checked it.
     /// The day the certificate checked since the last call expires, as YYYY-MM-DD, and the
-    /// whole days left until then. A client that sends one request at a time learns this way
-    /// which request opened a connection and so which host and port the certificate is for;
-    /// none means the request reused a connection.
-    pub(super) fn take_last(&self) -> Option<(String, u64)> {
+    /// whole days left until then, when it was HOST's (an IPv6 address without brackets). A
+    /// client that sends one request at a time on a connection of its own learns this way the
+    /// certificate of each request's host and port.
+    pub(super) fn take_last(&self, host: &str) -> Option<(String, u64)> {
         let mut last = self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        last.take().map(|(expires, date)| (date, days_left(expires)))
+        let (name, (expires, date)) = last.take()?;
+        name.eq_ignore_ascii_case(host).then(|| (date, days_left(expires)))
     }
 }
 
@@ -692,10 +699,12 @@ impl ServerCertVerifier for Certificates {
             now,
         )?;
         if let Some(expires) = not_after(end_entity) {
+            let name = server_name.to_str().into_owned();
             let mut expiry = self.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            expiry.insert(server_name.to_str().into_owned(), expires.clone());
+            expiry.insert(name.clone(), expires.clone());
             drop(expiry);
-            *self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(expires);
+            let mut last = self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *last = Some((name, expires));
         }
         Ok(verified)
     }
@@ -769,19 +778,23 @@ fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 
 /// Whether `name` resolves within `timeout`.
 fn resolves(name: &str, timeout: Duration) -> bool {
-    address(name, timeout).is_some()
+    matches!(address(name, timeout), Ok(Some(_)))
 }
 
-/// The first address the local resolver gives `name` within `timeout`. getaddrinfo has no
-/// timeout of its own, so it runs on a thread that is left behind when it takes too long.
-pub(super) fn address(name: &str, timeout: Duration) -> Option<IpAddr> {
+/// The first address the local resolver gives `name`, none when it does not resolve, or an
+/// error when the lookup took longer than `timeout`. getaddrinfo has no timeout of its own, so
+/// it runs on a thread that is left behind when it takes too long.
+pub(super) fn address(
+    name: &str,
+    timeout: Duration,
+) -> Result<Option<IpAddr>, mpsc::RecvTimeoutError> {
     let (send, receive) = mpsc::channel();
     let name = name.to_owned();
     thread::spawn(move || {
         let mut found = (name.as_str(), 443).to_socket_addrs().ok();
         send.send(found.as_mut().and_then(Iterator::next).map(|address| address.ip()))
     });
-    receive.recv_timeout(timeout).ok().flatten()
+    receive.recv_timeout(timeout)
 }
 
 /// The `content` of the first `<meta>` whose attribute `key` is `value` in any case, with its
