@@ -70,18 +70,25 @@ pub struct ProbeArgs {
 }
 
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("shape").required(true).args(["profile", "size"])))]
 pub struct WebArgs {
     video: PathBuf,
     /// 16x9 (1920x1080, crf 26), 9x16 (1080x1920, crf 24) or clip (720x1280, crf 26).
     #[arg(long)]
-    profile: Profile,
-    /// x264 quality from 0 to 51, lower is better [default: the profile's].
+    profile: Option<Profile>,
+    /// Any size instead of a profile, such as 1280x720, with even sides up to 4096 and crf 26.
+    #[arg(long, value_name = "WxH", value_parser = web_size)]
+    size: Option<(u32, u32)>,
+    /// x264 quality from 0 to 51, lower is better [default: the profile's, 26 with --size].
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=51))]
     crf: Option<u8>,
     /// Also save the frame at this many seconds as a JPEG poster next to the MP4.
     #[arg(long, value_name = "SECONDS")]
     poster: Option<f64>,
-    /// The MP4 [default: kit's output directory, film/NAME-PROFILE.mp4].
+    /// The poster's path, a .jpg or .jpeg [default: the MP4's with the extension .jpg].
+    #[arg(long, value_name = "F", requires = "poster")]
+    poster_out: Option<PathBuf>,
+    /// The MP4 [default: kit's output directory, film/NAME-PROFILE.mp4 or NAME-WxH.mp4].
     #[arg(long)]
     out: Option<PathBuf>,
     /// Seconds to wait for a video slot.
@@ -107,6 +114,24 @@ impl Profile {
             Profile::Tall => ("9x16", 1080, 1920, 24),
             Profile::Clip => ("clip", 720, 1280, 26),
         }
+    }
+}
+
+/// `--size WxH`: libx264's yuv420p needs even sides, and 4096 bounds a site's video.
+fn web_size(value: &str) -> Result<(u32, u32), String> {
+    // Plain digits only: u32's parser also takes "+1280" and "01280".
+    let digits = |side: &str| {
+        !side.is_empty()
+            && side.bytes().all(|b| b.is_ascii_digit())
+            && (side == "0" || !side.starts_with('0'))
+    };
+    let Some((w, h)) = value.split_once('x').filter(|(w, h)| digits(w) && digits(h)) else {
+        return Err("expected WxH, such as 1280x720".into());
+    };
+    let side = |side: &str| side.parse().ok().filter(|&side: &u32| (2..=4096).contains(&side));
+    match (side(w), side(h)) {
+        (Some(w), Some(h)) if w % 2 == 0 && h % 2 == 0 => Ok((w, h)),
+        _ => Err("each side must be even and from 2 to 4096".into()),
     }
 }
 
@@ -321,15 +346,28 @@ fn print_report(report: &Report) {
 pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let ffmpeg = program("ffmpeg")?;
     let media = media(&args.video, None)?;
-    let (name, width, height, crf) = args.profile.spec();
+    let (name, width, height, crf) = match (args.size, args.profile) {
+        (Some((width, height)), _) => (format!("{width}x{height}"), width, height, 26),
+        (None, profile) => {
+            let (name, width, height, crf) =
+                profile.expect("clap requires --profile or --size").spec();
+            (name.to_string(), width, height, crf)
+        }
+    };
     if u64::from(media.width) * u64::from(height) != u64::from(media.height) * u64::from(width) {
         let (w, h) = (media.width, media.height);
-        return Err(usage(format!("a {w}x{h} video: the {name} profile takes {width}:{height}")));
+        let shape = if args.size.is_some() { "--size" } else { "--profile" };
+        return Err(usage(format!("a {w}x{h} video: {shape} {name} takes {width}:{height}")));
     }
     if let Some(t) = args.poster
         && !(t >= 0.0 && t < media.duration)
     {
         return Err(usage(format!("--poster {t}: the video lasts {:.2}s", media.duration)));
+    }
+    if let Some(poster) = &args.poster_out
+        && !matches!(Format::of_path(poster).ok().flatten(), Some(Format::Jpeg(_)))
+    {
+        return Err(usage(format!("--poster-out {}: the poster is a .jpg", poster.display())));
     }
     let out = match args.out {
         Some(out) if out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) => out,
@@ -339,6 +377,8 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         None => default_out(ctx.project.as_ref(), "film")?
             .join(format!("{}-{name}.mp4", stem(&args.video, None))),
     };
+    let poster = args.poster.map(|_| args.poster_out.unwrap_or_else(|| out.with_extension("jpg")));
+    check_outputs(&args.video, &out, poster.as_deref())?;
     // The poster is a JPEG and stays full range; the video is converted to the limited range,
     // which ffmpeg 9 does not do by itself for a full-range source, and to the BT.709 matrix
     // players assume for HD. An untagged video is taken as BT.709 already, so it only gets the
@@ -356,9 +396,14 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     };
     let flags: &[&str] = if wide { &[] } else { &BT709 };
     let crf = args.crf.unwrap_or(crf).to_string();
+    // Both files are staged before the encode, so a poster that cannot be written fails first,
+    // and committed after both are written, so the poster reads the input even when the MP4
+    // replaces it.
+    let staged_out = stage(&out)?;
+    let staged_poster = poster.as_deref().map(stage).transpose()?;
     // Held through the poster too, a frame next to the encode.
     let (threads, _video) = slot::video(Duration::from_secs(args.timeout))?;
-    let bytes = write_with(&ffmpeg, &out, None, |command| {
+    write_staged(&ffmpeg, &staged_out, &out, None, |command| {
         limit_threads(command, threads).arg("-i").arg(url(&args.video));
         command.args(["-vf", &video_scale]).args(flags);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
@@ -373,17 +418,47 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     if media.width < width {
         warnings.push(format!("upscaled from {}x{}", media.width, media.height));
     }
-    let mut files = vec![FileResult { path: out.clone(), width, height, bytes, warnings }];
-    if let Some(t) = args.poster {
-        let path = out.with_extension("jpg");
-        let bytes = write_with(&ffmpeg, &path, None, |command| {
+    if let (Some(t), Some(staged), Some(path)) = (args.poster, &staged_poster, &poster) {
+        write_staged(&ffmpeg, staged, path, None, |command| {
             limit_threads(command, threads).args(["-ss", &media.seek(t), "-i"]);
             command.arg(url(&args.video));
             command.args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-f", "mjpeg"]);
         })?;
+    }
+    let bytes = staged_out.commit()?;
+    let mut files = vec![FileResult { path: out, width, height, bytes, warnings }];
+    if let (Some(staged), Some(path)) = (staged_poster, poster) {
+        let bytes = staged.commit()?;
         files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
     }
     print_files(ctx.json, &files)
+}
+
+/// Refuses, before a slow encode, an output path that is a directory, which a rename cannot
+/// replace, and a poster that would land on the input or the MP4. The MP4 may replace the
+/// input, as it is renamed over it once the poster is written. A file is the same through a
+/// symlink or a hard link; one not written yet is compared by where a write would land.
+fn check_outputs(input: &Path, out: &Path, poster: Option<&Path>) -> Result<()> {
+    let outputs = [Some(("the MP4", out)), poster.map(|poster| ("the poster", poster))];
+    for (what, path) in outputs.into_iter().flatten() {
+        if img::link_target(path)?.is_dir() {
+            return Err(usage(format!("{}: {what} path is a directory", path.display())));
+        }
+    }
+    let Some(poster) = poster else { return Ok(()) };
+    let place = |path: &Path| -> Option<PathBuf> {
+        let target = img::link_target(path).ok()?;
+        Some(fs::canonicalize(img::parent(&target)).ok()?.join(target.file_name()?))
+    };
+    let same = |a: &Path, b: &Path| {
+        img::same_file(a, b) || place(a).is_some_and(|place_a| place(b) == Some(place_a))
+    };
+    for (what, path) in [("the input", input), ("the MP4", out)] {
+        if same(poster, path) {
+            return Err(usage(format!("{}: the poster would overwrite {what}", poster.display())));
+        }
+    }
+    Ok(())
 }
 
 /// How long web and probe wait for a video slot by default, and render at least: the command
@@ -602,8 +677,25 @@ pub(crate) fn write_with(
     input: Option<Vec<u8>>,
     args: impl FnOnce(&mut Process),
 ) -> Result<u64> {
-    // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
-    let staged = img::stage(out, |_| Ok(()))?;
+    let staged = stage(out)?;
+    write_staged(ffmpeg, &staged, out, input, args)?;
+    staged.commit()
+}
+
+/// The new file of kit's own `write_with` writes, so ffmpeg's -y cannot follow a symlink
+/// planted at the name.
+fn stage(out: &Path) -> Result<img::Staged> {
+    img::stage(out, |_| Ok(()))
+}
+
+/// The ffmpeg half of `write_with`, into a file staged for `out` and left to commit.
+fn write_staged(
+    ffmpeg: &Path,
+    staged: &img::Staged,
+    out: &Path,
+    input: Option<Vec<u8>>,
+    args: impl FnOnce(&mut Process),
+) -> Result<()> {
     let mut command = Process::new(ffmpeg);
     command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
     args(&mut command);
@@ -611,8 +703,7 @@ pub(crate) fn write_with(
     if fs::metadata(staged.temp())?.len() == 0 {
         bail!("ffmpeg wrote nothing for {}", out.display());
     }
-    staged.keep_mode()?;
-    staged.commit()
+    staged.keep_mode()
 }
 
 /// The first video stream, the length and the first audio stream, from ffprobe. A file that is

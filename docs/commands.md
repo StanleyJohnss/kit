@@ -1294,33 +1294,43 @@ Black and frozen spans, the loudness and the range warning are facts for the age
 since a fade from black or a held title card is often intended, so they do not change the exit
 code.
 
-**`kit film web MP4 --profile 16x9|9x16|clip [--crf N] [--poster T] [--out F.mp4]
-[--timeout S]`** encodes the video for a site, the step `site-files.sh` repeats in Sundial and
-polyshop:
+**`kit film web MP4 --profile 16x9|9x16|clip | --size WxH [--crf N] [--poster T
+[--poster-out F.jpg]] [--out F.mp4] [--timeout S]`** encodes the video for a site, the step
+`site-files.sh` repeats in Sundial and polyshop:
 
 ```
-$ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
-/tmp/kit/film/mac-demo-16x9.mp4 1920x1080 536 KB
-/tmp/kit/film/mac-demo-16x9.jpg 1920x1080 155 KB
+$ kit film web /tmp/kit/film/mac-demo.mp4 --size 1280x720 --poster 1.5 --poster-out site/hero-poster.jpg
+/tmp/kit/film/mac-demo-1280x720.mp4 1280x720 313 KB
+site/hero-poster.jpg 1280x720 87 KB
 ```
 
-- the profiles are 16x9 at 1920×1080 and crf 26, 9x16 at 1080×1920 and crf 24, and clip at
-  720×1280 and crf 26; `--crf` overrides the profile's;
+- it takes exactly one of `--profile` and `--size`. The profiles are 16x9 at 1920×1080 and
+  crf 26, 9x16 at 1080×1920 and crf 24, and clip at 720×1280 and crf 26; `--size WxH` gives
+  any size with even sides up to 4096, such as Sundial's 1280x720, at crf 26; `--crf`
+  overrides either;
 - the video goes through `scale=W:H:flags=lanczos` with `render`'s conversion to
   limited-range BT.709 and its color flags, libx264 `-preset slow -pix_fmt yuv420p -movflags
   +faststart` and AAC 128k, so a full-range or BT.601 source comes out as limited-range
   BT.709. An untagged source is taken as BT.709 and only gets the tags. A BT.2020 or HDR (PQ,
   HLG) source is scaled with its own matrix and tags and a warning, as kit does not tone-map;
 - `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
-  through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
-- a video whose aspect ratio is not the profile's, a poster time at or past the end and an
-  `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
+  or to `--poster-out F`, through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of
+  `look`;
+- a video whose aspect ratio is not the profile's or the size's, an odd or malformed size, a
+  poster time at or past the end, `--poster-out` without `--poster` or without `.jpg` or
+  `.jpeg`, and an `--out` without `.mp4` exit with 2. So do, before the encode, an MP4 or
+  poster path that is a directory, and a poster that is the input or the MP4 (through a
+  symlink or a hard link, or where a write through the user's symlink would land). The MP4
+  may be the input: both files are staged before the encode, which fails first when a
+  directory cannot take them, and renamed into place after both are written. A smaller
+  video is scaled up with a warning;
 - the encode and the poster run in a video slot, the decoder, the filters and libx264 at the
   slot's threads; kit waits for the slot up to `--timeout` seconds (600 by default) and exits
   with 1 when it stays busy;
-- the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
-  written to a new hidden file and renamed over it when ffmpeg succeeds and wrote something,
-  as `kit img` writes: through the user's own symlink, keeping an existing file's permissions.
+- the default output is `film/NAME-PROFILE.mp4` or `film/NAME-WxH.mp4` in kit's output
+  directory. Each file is written to a new hidden file and renamed over it when ffmpeg
+  succeeds and wrote something, as `kit img` writes: through the user's own symlink, keeping
+  an existing file's permissions.
 
 **`kit film sound FILM [--out F.m4a | --measure]`** takes the scene flags and `--music F |
 --no-music`, opens the scene for its cues and mixes the soundtrack alone into `film/NAME.m4a` of
