@@ -76,7 +76,8 @@ come from the transcript study described there.
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
     whether search engines may index the live site (by default `true`);
-  - `[task]`: the branch prefix, sparse patterns and bootstrap of `kit task`;
+  - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
+    `kit task`;
   - `[test.NAME]`: the stages of `kit test`.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
@@ -1522,39 +1523,60 @@ number exits 2.
 
 28 PRs needed several attempts.
 
-A task is NAME (letters, digits, `.`, `_`, `-`) on the branch PREFIX+NAME in the worktree
-`.claude/worktrees/NAME` of the main checkout. `[task]` in `kit.toml` sets it up:
+A task is NAME (letters, digits, `.`, `_`, `-`) on the branch PREFIX+NAME in its worktree,
+`.claude/worktrees/NAME` of the main checkout unless `[task] worktrees` names another.
+`[task]` in `kit.toml` sets it up:
 
 ```toml
 [task]
 branch_prefix = "agent/"        # default: none
 sparse = ["/src/", "/*.toml"]   # git sparse-checkout set --no-cone; default: everything
 bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
+worktrees = "~/.codex/worktrees/{name}/app"   # default: ".claude/worktrees"
 ```
 
-**`kit task start NAME`**
+`worktrees` is relative to the main checkout, absolute or under `~/`; `{name}` in it stands for
+NAME, and without one the worktree is `DIR/NAME`. It counts only in the `kit.toml` around the
+current directory: a checkout without one uses `.claude/worktrees`, even when origin's
+`kit.toml` sets another. `sync` and `land` look for the task's worktree there, so land keeps the
+worktree of a task started before the setting changed. A path at the main checkout or above it
+exits 2; paths are compared with symbolic links resolved. When land or `--drop` removes the
+worktree, it also removes the folders of the path below the first part with `{name}` that this
+leaves empty, such as `t1/` of `~/.codex/worktrees/t1/app`, unless the current directory is in
+one.
 
-- refuses with exit 2 when git does not ignore `.claude/` (with the hint to add it to
-  `.gitignore`), when the worktree directory or the branch exists;
+**`kit task start NAME [--from REF] [--sparse PATTERN]...`**
+
+- refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore
+  it (with the hint to add its first folder, such as `.claude/`, to `.gitignore`), when the
+  worktree directory or the branch exists; it checks the worktree before it reaches origin,
+  and the branch too with a `kit.toml`;
 - reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
-  sets it when it pushes);
-- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, since the
-  checkout may predate it (box's main checkout named a task `kit-adoption` instead of
-  `feat/kit-adoption`), and the defaults when origin has none either;
-- with `sparse`, adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone`
-  with the patterns and then checks the branch out, as acme needs; when either fails, it
-  removes the new worktree and branch, so a rerun can start afresh, and exits 1;
+  sets it when it pushes); git creates the folders above the worktree;
+- with `--from REF`, branches from REF instead: `origin/X` is fetched first (exit 2 when origin
+  answers without a branch X), `origin/HEAD` is origin's default branch, anything else is a
+  local branch, a tag or a SHA (exit 2 when it names no commit);
+- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, except
+  `worktrees`, with `--from` too, since the checkout may predate it (box's main checkout named
+  a task `kit-adoption` instead of `feat/kit-adoption`), and the defaults when origin has none
+  either;
+- with `sparse` or `--sparse` patterns (the option adds to the setting, for this worktree
+  only), adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone` with the
+  patterns and then checks the branch out, as acme needs; when either fails, it removes the new
+  worktree and branch, so a rerun can start afresh, and exits 1;
 - runs the `bootstrap` commands with their output on stderr; a failing one exits 1 and leaves
   the worktree in place;
-- prints the path and the branch (`--json` adds the base and the head SHA):
+- prints the path and the branch, and with `--from` the base and its short SHA (`--json` has
+  the base, REF or origin's default branch, and the head SHA):
 
 ```
 /home/me/dev/app/.claude/worktrees/demo ag/demo
+/home/me/dev/app/.claude/worktrees/fix ag/fix from origin/release f3ca107
 ```
 
 **`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
-worktree `.claude/worktrees/NAME` or by default the current one. On box agents merged origin/main
+task's worktree or by default the current one. On box agents merged origin/main
 into task branches by hand 354 times and worked through conflicts in 368 commands; marker greps,
 `resolve.py` and `git merge-tree` ran ~530 times. It
 
@@ -1600,9 +1622,10 @@ feat/y conflicts with origin/main: src/app.rs, docs/old.md
 ```
 
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
-checked out in `.claude/worktrees/NAME`, or on a detached HEAD the `branch_prefix` of that
-worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current
-directory count, or origin's when that directory has none, as in `start`, because a main
+checked out in the task's worktree, or on a detached HEAD the `branch_prefix` of that
+worktree's `kit.toml` (only that key is read) plus NAME; only without those does the `kit.toml`
+around the current directory count, or origin's when that directory has none, as in `start`,
+because a main
 checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
 `feat/NAME`. land finds the open PR from the branch in this repository, or else the most
 recently updated one in any state, and
@@ -1615,7 +1638,7 @@ recently updated one in any state, and
   deletion failed because the server had already deleted it), and only at the PR's merged head
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
-- removes the task's worktree `.claude/worktrees/NAME` (a detached HEAD too), and no other,
+- removes the task's worktree (a detached HEAD too), and no other,
   only when its HEAD, as git records it, is in the PR's head; one whose folder was deleted by
   hand, which `git worktree list` shows as prunable, is the task's too and loses only git's
   entry, so the worktree of a later task with the same name
@@ -2267,7 +2290,7 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 
 ## kit sessions — transcripts
 
-`kit sessions` only reads: it searches and counts the transcripts of Claude Code and Codex.
+`kit sessions` only reads: it searches, counts and shows the transcripts of Claude Code and Codex.
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
@@ -2418,6 +2441,54 @@ agents wrote, the second half of the adoption check:
   when it names it twice. A file name run from two folders counts each command once, and a
   committed script with the same name (`scripts/shot.mjs`) counts as well.
 - `--json` prints `scripts` (`name`, `files`, `runs`, `example`), `files`, `runs` and `rest`.
+
+```
+$ kit sessions show 8d41f0a7 --from 763 --tail 3
+session 8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913, project toolkit, 774 entries: /Users/me/.claude/projects/-Users-me-dev-toolkit--claude-worktrees-orchestrator/8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913.jsonl
+#763 2026-10-30 15:42:57 command/Bash
+  git merge-base origin/main origin/ssh-run-04
+#764 2026-10-30 15:42:57 output
+  The file /Users/me/.claude/jobs/8d41f0a7/tmp/leftovers.md has been updated successfully. (file state is current in your context — no need to Read it back)
+#765 2026-10-30 15:42:57 command/Bash
+  git status -sb
+762 earlier entries: --from 760
+9 later entries: --from 766
+```
+
+**`sessions show SESSION [--tail 50 | --from N|TIME | --entry N] [--in PART,...] [--subagents]`**
+prints one transcript's entries in file order, so an agent reads a session without a parser of
+its own:
+
+- SESSION is a session id or a prefix of it (a Claude file's name, the uuid at the end of a
+  Codex `rollout-<time>-<uuid>`), a subagent's `agent-<id>` or a prefix of it, or the path of a
+  `.jsonl` or `.jsonl.zst` file (Codex's when its name starts with `rollout-`, it is compressed
+  or its first line is a `session_meta`). kit looks for it by file name among the sources below
+  without reading them, in every project: `--project` does not apply. A whole id wins over the
+  longer ids it starts. No file, several, or a folder exits 2; several are listed, five at most.
+  A file that cannot be read exits 1 with the error.
+- The entries are the ones `grep` searches, numbered from 1 in file order. Each prints a header,
+  `#57 2026-10-29 11:37:02 command/Bash` (the UTC time to the second and the role as `grep`
+  prints it, `error` for an output that reports a failure), then its text indented two spaces
+  with control characters other than newline and tab removed. An output shows its first and
+  last 10 lines, any other entry its first 40, and a line such as `… 340 lines cut: --entry 57`
+  stands for the rest. A line longer than 300 characters is cut with `…`, and `… lines cut at
+  300 characters: --entry 57` follows when no lines were cut.
+- The first line names the session, a subagent's `agent-<id>` after its parent session, the
+  project, the entries and the file. By default the last
+  50 entries print, `--tail N` sets how many. `--from` starts at an entry's number or at a UTC
+  time as `grep` prints it (`2026-10-29 11:37`, with a space or `T`, to the hour, minute or
+  second) and prints `--tail` entries from there. `--in` keeps only some parts, numbered as
+  before. The last lines count the entries left out before and after, with the `--from` that
+  shows them. `--entry N` prints one entry whole and takes no `--tail`, `--from` or `--in`.
+- `--subagents` lists a Claude session's subagents instead: one line per file under
+  `<session>/subagents/` (workflows' folders included) in the order they started, with its id,
+  the `agentType` and `description` of its `agent-<id>.meta.json`, its entries and its first
+  prompt, ~100 characters each. A Codex session has none.
+- `--json` prints `session`, `agent` (`null` for a session), `project`, `file`, `total` and
+  `entries` (`n`, `time`, `role`,
+  `tool`, `key`, `error` and the whole `text`), with `earlier` and `later`; with `--subagents`,
+  `subagents` (`id`, `type`, `description`, `entries`, `prompt`, `file`) in place of the
+  entries.
 
 `cmds` and `scripts` parse every line of the scope. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.
