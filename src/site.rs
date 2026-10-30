@@ -319,6 +319,7 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>) -> Result<Vec<Report
             let mut load = Load {
                 url: url.to_string(),
                 wait_for: None,
+                wait_js: None,
                 settle: page::SETTLE,
                 timeout,
                 setup: setup.clone(),
