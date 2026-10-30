@@ -28,7 +28,7 @@ use crate::project::{OutBase, default_out, out_base, root_hash, stamp, state_dir
 use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
-#[command(group = clap::ArgGroup::new("pick").required(true).args(["changed", "all", "rerun_failed"]))]
+#[command(group = clap::ArgGroup::new("pick").args(["changed", "all", "rerun_failed"]))]
 pub struct Args {
     /// Run the stages whose paths match the files changed since the merge base with origin's
     /// default branch, uncommitted and untracked files included.
@@ -40,7 +40,7 @@ pub struct Args {
     /// Run the stages that failed in this worktree's last run.
     #[arg(long)]
     rerun_failed: bool,
-    /// Only the stages of this profile.
+    /// Only the stages of this profile; alone, every stage of it.
     #[arg(long)]
     profile: Option<String>,
     /// Compare with REF instead of origin's default branch.
@@ -55,9 +55,29 @@ pub struct Args {
     /// The directory for the runs' logs [default: test/ in kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Seconds a stage may wait for its slots, and then seconds it may run.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
-    timeout: u64,
+    /// Seconds a stage may wait for its slots, and then seconds it may run, also over a stage's
+    /// own `timeout` [default: 600].
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
+}
+
+/// What a stage runs without `--timeout` and its own `timeout`.
+const TIMEOUT: u64 = 600;
+
+impl Args {
+    /// How the run picks its stages: `--profile` alone runs every stage of the profile.
+    fn pick(&self) -> &'static str {
+        match (self.changed, self.rerun_failed) {
+            (true, _) => "changed",
+            (_, true) => "rerun-failed",
+            _ => "all",
+        }
+    }
+
+    /// An explicit `--timeout` wins over the stage's `timeout`.
+    fn timeout(&self, stage: &Stage) -> u64 {
+        self.timeout.or(stage.timeout).unwrap_or(TIMEOUT)
+    }
 }
 
 /// `[test.NAME]` in kit.toml: the stages in the order of the file.
@@ -81,7 +101,7 @@ struct Stage {
     /// How many of the machine's test slots the stage takes.
     #[serde(default = "one")]
     weight: usize,
-    /// Seconds the stage may wait for its slots and then run, instead of `--timeout`.
+    /// Seconds the stage may wait for its slots and then run, unless `--timeout` is given.
     timeout: Option<u64>,
     /// Added to the stage's environment; `{port}` in a value is the stage's port.
     #[serde(default)]
@@ -296,6 +316,9 @@ fn record(
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
+    if !(args.changed || args.all || args.rerun_failed) && args.profile.is_none() {
+        return Err(usage("pick stages: --changed, --all, --rerun-failed or --profile P"));
+    }
     let project = ctx.project.as_ref().ok_or_else(|| {
         usage("kit test needs a project: a git checkout or a directory with kit.toml")
     })?;
@@ -320,14 +343,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     {
         return Err(usage(format!("no stage has the profile {profile}")));
     }
-    if Instant::now().checked_add(Duration::from_secs(args.timeout)).is_none() {
-        return Err(usage(format!("--timeout {}: too long", args.timeout)));
+    let too_long = |secs| Instant::now().checked_add(Duration::from_secs(secs)).is_none();
+    if let Some(secs) = args.timeout.filter(|&secs| too_long(secs)) {
+        return Err(usage(format!("--timeout {secs}: too long")));
     }
-    if let Some(stage) = all.iter().find(|stage| {
-        stage
-            .timeout
-            .is_some_and(|secs| Instant::now().checked_add(Duration::from_secs(secs)).is_none())
-    }) {
+    if let Some(stage) = all.iter().find(|stage| too_long(args.timeout(stage))) {
         return Err(usage(format!("stage {}: timeout too long", stage.name)));
     }
     let keep = keep()?;
@@ -348,8 +368,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if stages.is_empty() {
         return nothing("every stage is manual: pick them with --profile".to_owned());
     }
+    // What every stage gets before its own `env`: how the run picked it, and the base it compared.
+    let mut vars = vec![("KIT_TEST_MODE".to_owned(), OsString::from(args.pick()))];
     if args.changed {
         let (base, files) = changed(root, args.base.as_deref())?;
+        vars.push(("KIT_TEST_BASE".to_owned(), base.clone().into()));
         if files.is_empty() {
             return nothing(format!("no changes against {base}"));
         }
@@ -422,24 +445,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 if started_at[index] {
                     continue;
                 }
-                // The stages it needs come earlier in run order, so they are in `done` or running.
-                let mut waiting = false;
-                let mut failed_need = None;
-                for need in &stage.needs {
-                    let need_index = stages.iter().position(|s| s.name == *need);
-                    match need_index.and_then(|i| done[i].as_ref()) {
-                        Some(result) if result.status == "ok" => {}
-                        Some(_) => failed_need = failed_need.or(Some(need)),
-                        None => waiting = true,
-                    }
-                }
-                if let Some(need) = failed_need {
+                if let Some(need) = failed_need(stage, &stages, &done) {
                     started_at[index] = true;
                     let result = skipped(stage, Some(format!("needs {need}")));
                     show(&result);
                     done[index] = Some(result);
                     continue;
                 }
+                // The stages it needs come earlier in run order, so they are in `done` or running.
+                let waiting =
+                    stage.needs.iter().any(|need| result_of(need, &stages, &done).is_none());
                 if waiting || running >= args.jobs || (locked && stage.lock.is_some()) {
                     continue;
                 }
@@ -448,12 +463,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 locked |= stage.lock.is_some();
                 let log = dir.join(format!("{}.log", stage.name));
                 let key = format!("{pids}{}-{}", std::process::id(), stage.name);
-                let timeout = Duration::from_secs(stage.timeout.unwrap_or(args.timeout));
+                let timeout = Duration::from_secs(args.timeout(stage));
                 let send = send.clone();
-                let lock_key = lock_key.as_deref();
+                let (lock_key, vars) = (lock_key.as_deref(), &vars);
                 scope.spawn(move || {
                     // A panic still reports, or the loop would wait for this stage forever.
-                    let stage_run = || run_stage(stage, root, &log, &key, lock_key, timeout);
+                    let stage_run = || run_stage(stage, root, &log, &key, lock_key, vars, timeout);
                     let outcome = panic::catch_unwind(AssertUnwindSafe(stage_run))
                         .unwrap_or_else(|_| Err(anyhow!("the stage's thread panicked")));
                     let _ = send.send((index, log, outcome));
@@ -486,11 +501,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             done[index] = Some(result);
         }
     });
-    // After a failure the stages not started print skipped; after an error the run just ends.
+    // After a failure the stages not started print skipped, with the need that did not pass;
+    // after an error the run just ends.
     if stop && error.is_none() {
         for (index, &stage) in stages.iter().enumerate() {
             if done[index].is_none() {
-                let result = skipped(stage, None);
+                let need = failed_need(stage, &stages, &done);
+                let result = skipped(stage, need.map(|need| format!("needs {need}")));
                 show(&result);
                 done[index] = Some(result);
             }
@@ -543,6 +560,25 @@ fn with_needs<'a>(all: &'a [Stage], chosen: &[&'a Stage]) -> Vec<&'a Stage> {
     all.iter().filter(|stage| picked.contains(&stage.name.as_str())).collect()
 }
 
+/// The result of the stage `name` of the run, once it has ended.
+fn result_of<'a>(
+    name: &str,
+    stages: &[&Stage],
+    done: &'a [Option<StageResult>],
+) -> Option<&'a StageResult> {
+    stages.iter().position(|stage| stage.name == name).and_then(|index| done[index].as_ref())
+}
+
+/// The first stage `stage` needs that has ended without passing.
+fn failed_need<'a>(
+    stage: &'a Stage,
+    stages: &[&Stage],
+    done: &[Option<StageResult>],
+) -> Option<&'a str> {
+    let failed = |need: &&String| result_of(need, stages, done).is_some_and(|r| r.status != "ok");
+    stage.needs.iter().find(failed).map(String::as_str)
+}
+
 /// `base` itself, or with `shared`, when other worktrees put their runs there too, a folder of
 /// the worktree's own in it, since `prune` keeps the newest runs of a folder.
 fn own_dir(base: PathBuf, shared: bool, root: &Path, name: &str) -> PathBuf {
@@ -570,13 +606,8 @@ fn remember(
         Ok(after) if after.0 == head && after.1 == tree => tree,
         _ => "dirty, changed during the run".to_owned(),
     };
-    let pick = match (args.changed, args.all) {
-        (true, _) => "changed",
-        (_, true) => "all",
-        _ => "rerun-failed",
-    };
     let selection = checks::Selection {
-        pick: pick.to_owned(),
+        pick: args.pick().to_owned(),
         profile: args.profile.clone(),
         base: args.base.clone(),
     };
@@ -795,14 +826,15 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// Runs one stage under its slots, and with `lock = "project"` under the project lock named by
-/// `lock_key`, with its output in `log` and its pidfile under `key`, and ends its whole process
-/// group.
+/// `lock_key`, with `vars` and then its own `env` added to its environment, its output in `log`
+/// and its pidfile under `key`, and ends its whole process group.
 fn run_stage(
     stage: &Stage,
     root: &Path,
     log: &Path,
     key: &str,
     lock_key: Option<&str>,
+    vars: &[(String, OsString)],
     timeout: Duration,
 ) -> Result<StageResult> {
     let result = |status, seconds, note| StageResult {
@@ -858,15 +890,28 @@ fn run_stage(
         Some(Home::Temp) => Some(TempHome::new(&stage.name)?),
         None => None,
     };
-    let mut env: Vec<(String, OsString)> =
-        stage.env.iter().map(|(key, value)| (key.clone(), fill(value).into())).collect();
+    // The last value of a name wins, so the stage's own env over `vars`.
+    let mut env = vars.to_vec();
+    env.extend(stage.env.iter().map(|(key, value)| (key.clone(), fill(value).into())));
     if let Some(port) = &port {
         let _ = writeln!(&file, "kit: KIT_TEST_PORT={port}");
         env.push(("KIT_TEST_PORT".to_owned(), port.into()));
     }
     if let Some(home) = &home {
-        let _ = writeln!(&file, "kit: HOME={}", home.0.display());
         env.push(("HOME".to_owned(), home.0.clone().into()));
+        // The XDG directories in the new HOME too, unless the stage's env sets them.
+        let mut xdg = Vec::new();
+        for (name, dir) in XDG {
+            if !stage.env.contains_key(name) {
+                env.push((name.to_owned(), home.0.join(dir).into()));
+                xdg.push(name);
+            }
+        }
+        let xdg = match xdg.is_empty() {
+            true => String::new(),
+            false => format!(", {} under it", xdg.join(", ")),
+        };
+        let _ = writeln!(&file, "kit: HOME={}{xdg}", home.0.display());
     }
     let started = Instant::now();
     let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command)];
@@ -912,6 +957,14 @@ fn run_stage(
         End::Exited => result("failed", seconds, Some(what)),
     })
 }
+
+/// The XDG base directories a temporary HOME gets, at their default places in it.
+const XDG: [(&str, &str); 4] = [
+    ("XDG_CONFIG_HOME", ".config"),
+    ("XDG_CACHE_HOME", ".cache"),
+    ("XDG_DATA_HOME", ".local/share"),
+    ("XDG_STATE_HOME", ".local/state"),
+];
 
 /// A stage's temporary HOME, removed when dropped.
 struct TempHome(PathBuf);
