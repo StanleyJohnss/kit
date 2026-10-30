@@ -3314,9 +3314,9 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   signal exits 128 + the signal. Once ssh has ended, kit puts the signals' handlers back, so a
   signal during the reading of a long log stops kit at once. On Linux ssh also dies with kit,
   so a kit killed with SIGKILL leaves no ssh behind. On the Mac such an ssh keeps running.
-  For `ssh read` and `ssh run` without `--write` it has a pidfile `ssh-<kit pid>-<ssh pid>`
-  in kit's state directory, and the next `kit ssh run` or `kit ssh read` that finds one whose
-  kit is gone sends that ssh process alone SIGTERM, then SIGKILL after 5 s, and prints
+  For `ssh read`, `ssh diff` and `ssh run` without `--write` it has a pidfile
+  `ssh-<kit pid>-<ssh pid>` in kit's state directory, and the next `kit ssh run`,
+  `kit ssh read` or `kit ssh diff` that finds one whose kit is gone sends that ssh process alone SIGTERM, then SIGKILL after 5 s, and prints
   `kit: stopped ssh-…, pid N`; a ControlMaster or `ProxyCommand` in its group goes on. When
   that ssh has already ended (always on Linux), or kit could not record its start time, kit
   only removes the pidfile. The script on the host gets no signal from this either and runs
@@ -3541,29 +3541,36 @@ on the host, so auto mode can take it for a read.
 
 - LOCAL is a file or directory of the working tree; in a directory kit takes the regular files
   below it, leaving out `.git` and links. A LOCAL that does not exist but has a `:` is
-  `REF:PATH`, a path of the commit or tree REF relative to the project root, `HEAD:` for the
-  whole tree: kit lists its blobs with `git ls-tree -r -z --full-tree`, leaving out links and
-  submodules, and hashes their content from one `git cat-file --batch`. A REF git does not
-  know, a PATH not in it and a LOCAL that is missing exit 2.
+  `REF:PATH`, a path of the commit or tree REF relative to the repository root, also from a
+  sub-project, `HEAD:` for the whole tree. kit reads it from
+  `git --literal-pathspecs archive --format=tar REF -- PATH`, as `kit deploy` ships it:
+  `export-ignore`, `export-subst` and the `eol` attributes apply, and links and submodules
+  are left out. A REF git does not know, a PATH not in it or with `..`, a file PATH that
+  `export-ignore` leaves out, and a LOCAL that is missing exit 2.
 - REMOTE is a path on the host; a relative path, or one starting with `~/`, is in the ssh
   user's home directory. kit runs a POSIX sh script through `ssh -o BatchMode=yes -T`, so a
-  host without bash runs it too: for a directory `cd REMOTE && find . -type f -exec sha256sum
-  {} +`, which also leaves links out, for a file `sha256sum < REMOTE`. A REMOTE that is
-  missing makes every local file `missing on host`; one that is neither a file nor a
-  directory, and a file against a directory either way, exit 1.
+  host without bash runs it too. It only reads and tests each entry itself: for a directory
+  it walks `find . -name .git -prune -o \( -type d -o -type f \)`, so it also leaves out
+  `.git` and links, hashes the readable files with one `sha256sum` per batch of find, and
+  reports each directory the ssh user may not list or search and each file it may not read;
+  for a file it runs `sha256sum < REMOTE`. The answer is NUL-separated records, so any byte
+  in a name comes through, and paths are compared as bytes. A REMOTE that is missing makes
+  every local file `missing on host`; a REMOTE below a directory the user may not search, or
+  one it may not read, makes them `unreadable on host`. A REMOTE that is neither a file nor a
+  directory, a file against a directory either way, and a host without `sha256sum` exit 1.
 - kit prints the files that are not the same, sorted by path, as `differs PATH`,
   `missing on host PATH`, `only on host PATH` and `unreadable on host PATH`, the first
-  `--lines` of them, then `(M more; the first N shown)`, then a summary line. A file or
-  directory the ssh user may not read is `unreadable on host` (find's and sha256sum's
-  `Permission denied` in English, GNU's and BusyBox's), and so are the local files below an
-  unreadable directory. A name with a newline or another control character is printed
-  quoted.
+  `--lines` of them, then `(M more; the first N shown)`, then a summary line. The local files
+  below an unreadable directory are `unreadable on host`, and so is the directory when no
+  local file is below it. A name that is not UTF-8 or holds a newline or another control
+  character is printed quoted, with `\xNN` and `\n` escapes.
 - The exit code is 0 when every file is the same, else 1. `--json` prints `host`, `remote`,
   `local`, the counts `same`, `differ`, `missing`, `only_on_host` and `unreadable`, `seconds`
-  and `files`, every file with its `path` and `status` (`same`, `differs`, `missing`,
-  `only-on-host`, `unreadable`). `--timeout` bounds the ssh call; a timeout or a signal kills
-  ssh's process group as `ssh run` does. When ssh exits 255, kit prints ssh's error lines
-  before `no connection or login`.
+  and `files`, every file with its `path` (bytes that are not UTF-8 replaced) and `status`
+  (`same`, `differs`, `missing`, `only-on-host`, `unreadable`). `--timeout` bounds the ssh
+  call; a timeout or a signal kills ssh's process group, and its pidfile lets the next
+  `kit ssh run`, `read` or `diff` stop an ssh a killed kit left, as for `ssh read`. When ssh exits 255, kit
+  prints ssh's error lines before `no connection or login`.
 
 ```
 $ kit ssh diff web /srv/app/current/server HEAD:server
