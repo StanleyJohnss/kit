@@ -14,10 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::gitea::{Repo, fetch, git};
+use crate::merge;
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
+use crate::process;
 use crate::project::{self, root_hash, state_dir};
-use crate::{process, test};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -25,6 +26,19 @@ pub enum Command {
     Start { name: String },
     /// After the task's PR merged, delete its branches, its worktree and runtime/NAME/.
     Land { name: String },
+    /// Merge origin's default branch into the task's branch; with --check, only predict it.
+    Sync {
+        /// The task whose worktree to sync, the current worktree by default; with --check, the
+        /// branches or task names to check, the current branch by default.
+        #[arg(value_name = "NAME|BRANCH")]
+        targets: Vec<String>,
+        /// Change nothing: say whether each branch merges cleanly.
+        #[arg(long)]
+        check: bool,
+        /// With --check, the ref to merge into instead of origin's default branch.
+        #[arg(long, value_name = "REF", requires = "check")]
+        onto: Option<String>,
+    },
 }
 
 /// `[task]` in kit.toml.
@@ -65,6 +79,75 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             match steps.iter().filter(|step| step.action == "kept").count() {
                 0 => Ok(()),
                 kept => bail!("{kept} kept: the task is not fully landed"),
+            }
+        }
+        Command::Sync { targets, check: true, onto } => {
+            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let config = project.config_path.is_some().then_some(&project.config.task);
+            let checked = check(&project.root, config, &targets, onto.as_deref())?;
+            if ctx.json {
+                print_json(&checked)?;
+            } else {
+                for each in &checked {
+                    let (branch, onto) = (&each.branch, &each.onto);
+                    match (&each.error, each.conflicts.as_slice()) {
+                        (Some(error), _) => println!("{branch} error: {error}"),
+                        (None, []) => println!("{branch} clean, {} behind {onto}", each.behind),
+                        (None, files) => {
+                            println!("{branch} conflicts with {onto}: {}", files.join(", "))
+                        }
+                    }
+                }
+            }
+            let failed = |each: &&Checked| each.error.is_some() || !each.conflicts.is_empty();
+            match checked.iter().filter(failed).count() {
+                0 => Ok(()),
+                n => bail!("{n} of {} branches do not merge cleanly", checked.len()),
+            }
+        }
+        Command::Sync { targets, check: false, .. } => {
+            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let dir = match targets.as_slice() {
+                [] => project.root.clone(),
+                [name] => {
+                    let home = Task::new(&project.root, &project.config.task, name)?.home();
+                    let mut linked = worktrees(&project.root)?.into_iter().skip(1);
+                    if !home.is_dir() || !linked.any(|worktree| worktree.at(&home)) {
+                        return Err(usage(format!("{}: no worktree of {name}", home.display())));
+                    }
+                    home
+                }
+                _ => return Err(usage("sync takes one NAME; give several branches to --check")),
+            };
+            let synced = sync(&dir)?;
+            let onto = format!("{} {}", synced.onto, short(&synced.sha));
+            if ctx.json {
+                print_json(&synced)?;
+            } else if synced.commits == 0 {
+                println!("{} up to date with {onto}", synced.branch);
+            } else if synced.conflicts.is_empty() {
+                let (commits, files) = (synced.commits, synced.files);
+                println!("merged {onto} into {}: {commits} commits, {files} files", synced.branch);
+            } else {
+                for conflict in &synced.conflicts {
+                    let ranges: Vec<String> = conflict
+                        .lines
+                        .iter()
+                        .map(|(start, end)| format!("{start}-{end}"))
+                        .collect();
+                    match ranges.is_empty() {
+                        true => println!("conflict {}: {}", conflict.path, conflict.kind),
+                        false => println!("conflict {}: {}", conflict.path, ranges.join(", ")),
+                    }
+                }
+            }
+            match synced.conflicts.len() {
+                0 => Ok(()),
+                n => bail!(
+                    "merging {onto} into {}: {n} files conflict; resolve them and commit, or \
+                     git merge --abort",
+                    synced.branch
+                ),
             }
         }
     }
@@ -280,7 +363,7 @@ fn start_group() -> Result<i32> {
 fn end_group() {
     let leader = GROUP.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(mut leader) = leader
-        && let Err(error) = test::stop_group(&mut leader)
+        && let Err(error) = process::stop_group(&mut leader)
     {
         let _ = writeln!(
             std::io::stderr(),
@@ -619,6 +702,208 @@ fn land(
     Ok(steps)
 }
 
+/// What `task sync` did: `commits` of `onto` at `sha` merged into `branch`, changing `files`, or
+/// the files left in conflict.
+#[derive(Serialize)]
+struct Synced {
+    branch: String,
+    onto: String,
+    sha: String,
+    commits: u64,
+    files: usize,
+    conflicts: Vec<Conflict>,
+}
+
+/// An unmerged file: how it conflicts and the lines of its conflict markers.
+#[derive(Serialize)]
+struct Conflict {
+    path: String,
+    kind: &'static str,
+    lines: Vec<(usize, usize)>,
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+fn current_branch(dir: &Path) -> Option<String> {
+    git(dir, &["symbolic-ref", "-q", "--short", "HEAD"]).ok()
+}
+
+/// Merges origin's default branch, fetched, into the branch of the worktree at `dir`. It never
+/// stashes, rebases or pushes; a conflict leaves the merge in progress.
+fn sync(dir: &Path) -> Result<Synced> {
+    let branch = current_branch(dir)
+        .ok_or_else(|| usage(format!("{}: HEAD is detached, not on a branch", dir.display())))?;
+    if git(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+        return Err(usage(format!(
+            "{}: a merge is in progress; finish it with git commit or git merge --abort",
+            dir.display()
+        )));
+    }
+    let base = default_branch(dir)?;
+    if branch == base {
+        return Err(usage(format!("{branch} is origin's default branch, not a task")));
+    }
+    let changed = git(dir, &["diff", "--name-only", "HEAD", "--"])?;
+    if !changed.is_empty() {
+        bail!(
+            "{branch} has uncommitted changes; commit them first, sync never stashes:\n{changed}"
+        );
+    }
+    let remote = fetch(dir, &base)?;
+    let sha = git(dir, &["rev-parse", &remote])?;
+    let commits = merge::behind(dir, "HEAD", &sha)?;
+    let onto = format!("origin/{base}");
+    let mut synced = Synced { branch, onto, sha, commits, files: 0, conflicts: Vec::new() };
+    if commits == 0 {
+        return Ok(synced);
+    }
+    let old = git(dir, &["rev-parse", "HEAD"])?;
+    // The SHA counted above, with the message `git merge origin/main` writes.
+    let message = format!("Merge remote-tracking branch '{}' into {}", synced.onto, synced.branch);
+    if let Err(error) = git(dir, &["merge", "-q", "--no-edit", "-m", &message, &synced.sha]) {
+        // A merge git refused to start, or one that stopped on something other than a
+        // conflict (a hook), is git's error.
+        if git(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_err() {
+            return Err(error);
+        }
+        synced.conflicts = conflicts(dir)?;
+        if synced.conflicts.is_empty() {
+            return Err(error.context("the merge is in progress"));
+        }
+        return Ok(synced);
+    }
+    synced.files = git(dir, &["diff", "--name-only", &old, "HEAD", "--"])?.lines().count();
+    Ok(synced)
+}
+
+/// The unmerged files of the merge in progress at `dir`, from the stages the index holds.
+fn conflicts(dir: &Path) -> Result<Vec<Conflict>> {
+    let mut stages: Vec<(String, [bool; 3])> = Vec::new();
+    for entry in git(dir, &["ls-files", "-u", "-z"])?.split('\0') {
+        // `MODE SHA STAGE\tPATH`
+        let Some((meta, path)) = entry.split_once('\t') else { continue };
+        let Some(stage) = meta.rsplit(' ').next().and_then(|s| s.parse::<usize>().ok()) else {
+            continue;
+        };
+        if !(1..=3).contains(&stage) {
+            continue;
+        }
+        match stages.last_mut() {
+            Some((last, held)) if last == path => held[stage - 1] = true,
+            _ => {
+                let mut held = [false; 3];
+                held[stage - 1] = true;
+                stages.push((path.to_owned(), held));
+            }
+        }
+    }
+    Ok(stages
+        .into_iter()
+        .map(|(path, held)| {
+            let kind = match held {
+                [true, true, true] => "both modified",
+                [false, true, true] => "both added",
+                [true, true, false] => "deleted by them",
+                [true, false, true] => "deleted by us",
+                [false, true, false] => "added by us",
+                [false, false, true] => "added by them",
+                _ => "both deleted",
+            };
+            // Only a file both sides changed has markers; a binary one has none either.
+            let lines = match held[1] && held[2] {
+                true => merge::markers(dir, &path),
+                false => Vec::new(),
+            };
+            Conflict { path, kind, lines }
+        })
+        .collect())
+}
+
+/// What `task sync --check` predicts for one branch, or why it could not.
+#[derive(Serialize)]
+struct Checked {
+    branch: String,
+    onto: String,
+    behind: u64,
+    conflicts: Vec<String>,
+    error: Option<String>,
+}
+
+/// Predicts with `git merge-tree` whether each of `branches`, the current one by default, merges
+/// cleanly into `onto`, origin's default branch by default; only remote-tracking refs and
+/// objects change. A NAME that is no commit stands for the task's branch, with the
+/// `branch_prefix` of `config`, or of origin's kit.toml without one, as `start` takes it.
+fn check(
+    dir: &Path,
+    config: Option<&TaskConfig>,
+    branches: &[String],
+    onto: Option<&str>,
+) -> Result<Vec<Checked>> {
+    let commit = |name: &str| {
+        git(dir, &["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")])
+            .map_err(|_| usage(format!("{name}: no such branch or commit")))
+    };
+    let (onto, target) = match onto.map(|name| (name, name.strip_prefix("origin/"))) {
+        None | Some((_, Some("HEAD"))) => {
+            let remote = fetch(dir, &default_branch(dir)?)?;
+            (remote.trim_start_matches("refs/remotes/").to_owned(), commit(&remote)?)
+        }
+        Some((name, Some(branch))) => {
+            let remote = fetch(dir, branch).map_err(|error| {
+                // Only origin answering without the branch is a bad --onto; a network or
+                // access failure is git's error.
+                let head = format!("refs/heads/{branch}");
+                match git(dir, &["ls-remote", "--heads", "origin", &head]) {
+                    Ok(list) if list.is_empty() => usage(format!("--onto {name}: not on origin")),
+                    _ => error,
+                }
+            })?;
+            (name.to_owned(), commit(&remote)?)
+        }
+        Some((name, None)) => (name.to_owned(), commit(name)?),
+    };
+    let mut prefix = None;
+    let mut names = Vec::new();
+    for name in branches {
+        if commit(name).is_ok() {
+            names.push(name.clone());
+            continue;
+        }
+        if prefix.is_none() {
+            prefix = Some(match config {
+                Some(config) => config.branch_prefix.clone(),
+                None => remote_config(dir, &fetch(dir, &default_branch(dir)?)?)?.branch_prefix,
+            });
+        }
+        let task = format!("refs/heads/{}{name}", prefix.as_deref().unwrap_or_default());
+        names.push(match commit(&task) {
+            Ok(_) => task.trim_start_matches("refs/heads/").to_owned(),
+            Err(_) => name.clone(),
+        });
+    }
+    if names.is_empty() {
+        names.push(current_branch(dir).unwrap_or_else(|| "HEAD".into()));
+    }
+    let commits = names.iter().map(|branch| commit(branch)).collect::<Result<Vec<_>>>()?;
+    let mut checked = Vec::new();
+    for (branch, sha) in names.into_iter().zip(commits) {
+        let onto = onto.clone();
+        // A merge git refuses, such as of unrelated histories, fails this branch only.
+        checked.push(match merge::predict(dir, &sha, &target)? {
+            Ok(prediction) => {
+                let behind = merge::behind(dir, &sha, &target)?;
+                Checked { branch, onto, behind, conflicts: prediction.conflicts, error: None }
+            }
+            Err(error) => {
+                Checked { branch, onto, behind: 0, conflicts: Vec::new(), error: Some(error) }
+            }
+        });
+    }
+    Ok(checked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,5 +1169,62 @@ mod tests {
         let result = land(&fixture.task, &inside, |_| panic!("looked up the PR"));
         assert!(result.is_err());
         assert!(fixture.worktree.exists() && fixture.branches().1.contains("refs/heads/t1"));
+    }
+
+    /// The task `t1` one commit behind origin's main, which wrote `file`; the clone's config
+    /// has the identity sync's merge commit needs.
+    fn behind(label: &str, file: &str, text: &str) -> Fixture {
+        let fixture = fixture(label, false);
+        let root = &fixture.task.root;
+        run(root, &["config", "user.name", "kit"]);
+        run(root, &["config", "user.email", "kit@localhost"]);
+        run(root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join(file), text).unwrap();
+        run(root, &["add", file]);
+        run(root, &["commit", "-q", "-m", "main"]);
+        run(root, &["push", "-q", "origin", "main"]);
+        fixture
+    }
+
+    #[test]
+    fn sync_merges_origin_without_pushing() {
+        let fixture = behind("sync", "other", "main\n");
+        let synced = sync(&fixture.worktree).unwrap();
+        assert_eq!((synced.commits, synced.files, synced.conflicts.len()), (1, 1, 0));
+        assert_eq!(run(&fixture.worktree, &["rev-parse", "HEAD^2"]), synced.sha);
+        let remote = run(&fixture.task.root, &["ls-remote", "--heads", "origin", "t1"]);
+        assert!(remote.starts_with(&fixture.head));
+        assert_eq!(sync(&fixture.worktree).unwrap().commits, 0);
+    }
+
+    #[test]
+    fn sync_refuses_uncommitted_changes() {
+        let fixture = behind("dirty-sync", "other", "main\n");
+        fs::write(fixture.worktree.join("work"), "draft\n").unwrap();
+        let Err(error) = sync(&fixture.worktree) else { panic!("synced with changes") };
+        assert!(error.to_string().ends_with("\nwork"));
+        assert_eq!(run(&fixture.worktree, &["rev-parse", "HEAD"]), fixture.head);
+        assert_eq!(fs::read_to_string(fixture.worktree.join("work")).unwrap(), "draft\n");
+    }
+
+    #[test]
+    fn conflict_is_predicted_then_left_to_resolve() {
+        let fixture = behind("conflict", "work", "a\nmain\n");
+        let dir = &fixture.worktree;
+        let state = || {
+            let args: [&[&str]; 3] = [&["rev-parse", "HEAD"], &["status", "-s"], &["for-each-ref"]];
+            args.map(|args| run(dir, args))
+        };
+        let before = state();
+        let checked = check(dir, Some(&TaskConfig::default()), &[], None).unwrap();
+        assert_eq!((checked[0].branch.as_str(), checked[0].behind), ("t1", 1));
+        assert_eq!(checked[0].conflicts, ["work"]);
+        assert_eq!(state(), before);
+        let synced = sync(dir).unwrap();
+        let conflict = &synced.conflicts[0];
+        assert_eq!((conflict.path.as_str(), conflict.kind), ("work", "both added"));
+        assert_eq!((conflict.lines.len(), conflict.lines[0].0), (1, 1));
+        assert!(run(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).len() == 40);
+        assert!(sync(dir).is_err());
     }
 }
