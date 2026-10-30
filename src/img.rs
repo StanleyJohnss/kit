@@ -24,6 +24,7 @@ use crate::project::{default_out, uid};
 use crate::{Ctx, doctor, film};
 
 mod dirs;
+mod level;
 mod sheet;
 mod stats;
 mod svg;
@@ -52,6 +53,8 @@ pub enum Command {
     Sheet(SheetArgs),
     /// Print the content box, coverage, mean luma and main colours of images, and pixels.
     Stats(stats::StatsArgs),
+    /// Bring images to a mean luma: blend darker ones toward a colour, darken lighter ones.
+    Level(level::LevelArgs),
 }
 
 #[derive(clap::Args)]
@@ -305,6 +308,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Convert(args) => convert(ctx, args),
         Command::Sheet(args) => sheet::sheet(ctx, args),
         Command::Stats(args) => stats::stats(ctx, args),
+        Command::Level(args) => level::level(ctx, args),
     }
 }
 
