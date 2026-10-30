@@ -141,19 +141,12 @@ pub fn project(key: &str, timeout: Duration) -> Result<Slot> {
 /// One of the machine's video slots, for an x264 encode or a full decoding pass:
 /// `KIT_VIDEO_SLOTS`, by default an eighth of the cores and at least 1. A command that also
 /// draws in the browser takes it before its browser slots, so no two commands each hold a slot
-/// the other waits for.
-pub fn video(timeout: Duration) -> Result<Slot> {
-    acquire("video", video_capacity()?, 1, timeout)
-}
-
-/// The threads an ffmpeg in a video slot may use (`-threads`): the cores shared among the
-/// video slots and at least 1, so the slots together do not take more than the machine.
-pub fn video_threads() -> usize {
-    (cores() / video_capacity().unwrap_or(1)).max(1)
-}
-
-fn video_capacity() -> Result<usize> {
-    capacity_or("KIT_VIDEO_SLOTS", (cores() / 8).max(1))
+/// the other waits for. Gives the threads the ffmpeg in the slot may use: the cores shared among
+/// the video slots and at least 1, so the slots together do not take more than the machine.
+pub fn video(timeout: Duration) -> Result<(usize, Slot)> {
+    let capacity = capacity_or("KIT_VIDEO_SLOTS", (cores() / 8).max(1))?;
+    let threads = (cores() / capacity).max(1);
+    Ok((threads, acquire("video", capacity, 1, timeout)?))
 }
 
 /// The one `kit replace` slot of this user, held from reading the files to renaming over them.

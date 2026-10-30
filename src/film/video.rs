@@ -64,7 +64,8 @@ pub struct ProbeArgs {
     #[arg(long, value_delimiter = ',')]
     sources: Vec<PathBuf>,
     /// Seconds to wait for a video slot for the decoding pass.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = VIDEO_WAIT.as_secs())]
+    #[arg(value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 }
 
@@ -84,7 +85,8 @@ pub struct WebArgs {
     #[arg(long)]
     out: Option<PathBuf>,
     /// Seconds to wait for a video slot.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = VIDEO_WAIT.as_secs())]
+    #[arg(value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 }
 
@@ -243,10 +245,10 @@ pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
     let media = media(&args.video, None)?;
     let sources =
         (!args.sources.is_empty()).then(|| sources(&args.video, &args.sources)).transpose()?;
-    let threads = slot::video_threads().to_string();
+    let (threads, video) = slot::video(Duration::from_secs(args.timeout))?;
     let mut command = Process::new(&ffmpeg);
     command.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info"]);
-    command.args(["-threads", &threads, "-i"]).arg(url(&args.video));
+    limit_threads(&mut command, threads).arg("-i").arg(url(&args.video));
     // A black frame is one with 98% of its pixels under 10% brightness; a freeze lasts a second.
     // One white frame after the last ends a black or frozen span that runs to the end, at the
     // end of the last frame: at the end of the stream blackdetect ends a span at its start.
@@ -254,7 +256,6 @@ pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
     if media.audio.is_some() {
         command.args(["-af", "ebur128=peak=true:framelog=quiet"]);
     }
-    let video = slot::video(Duration::from_secs(args.timeout))?;
     let log = run(command.args(["-f", "null", "-"]), None)?.stderr;
     drop(video);
     let log = String::from_utf8_lossy(&log);
@@ -355,14 +356,13 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     };
     let flags: &[&str] = if wide { &[] } else { &BT709 };
     let crf = args.crf.unwrap_or(crf).to_string();
-    let threads = slot::video_threads().to_string();
     // Held through the poster too, a frame next to the encode.
-    let _video = slot::video(Duration::from_secs(args.timeout))?;
+    let (threads, _video) = slot::video(Duration::from_secs(args.timeout))?;
     let bytes = write_with(&ffmpeg, &out, None, |command| {
-        command.args(["-threads", &threads, "-i"]).arg(url(&args.video));
+        limit_threads(command, threads).arg("-i").arg(url(&args.video));
         command.args(["-vf", &video_scale]).args(flags);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
-        command.args(["-threads", &threads]);
+        command.args(["-threads", &threads.to_string()]);
         command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
     })?;
     let mut warnings = Vec::new();
@@ -377,12 +377,24 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     if let Some(t) = args.poster {
         let path = out.with_extension("jpg");
         let bytes = write_with(&ffmpeg, &path, None, |command| {
-            command.args(["-ss", &media.seek(t), "-i"]).arg(url(&args.video));
+            limit_threads(command, threads).args(["-ss", &media.seek(t), "-i"]);
+            command.arg(url(&args.video));
             command.args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-f", "mjpeg"]);
         })?;
         files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
     }
     print_files(ctx.json, &files)
+}
+
+/// How long web and probe wait for a video slot by default, and render at least: the command
+/// ahead may encode for minutes.
+pub(crate) const VIDEO_WAIT: Duration = Duration::from_secs(600);
+
+/// Caps an ffmpeg in a video slot at the slot's `threads`: the filters', and the decoder's of
+/// the input that follows. An encoder takes its own `-threads` after the input.
+pub(crate) fn limit_threads(command: &mut Process, threads: usize) -> &mut Process {
+    let threads = threads.to_string();
+    command.args(["-filter_threads", &threads, "-threads", &threads])
 }
 
 pub(crate) fn program(name: &str) -> Result<PathBuf> {

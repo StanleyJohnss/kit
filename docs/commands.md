@@ -122,11 +122,12 @@ come from the transcript study described there.
   least 2. A command that waits for a slot says so on stderr and gives up after its
   `--timeout`, exiting with 1.
 - `kit film render`, `film web` and `film probe` take one of the machine's video slots,
-  `<state>/slots/video-N.lock`, for their x264 encode or full decoding pass, and give ffmpeg
-  `-threads` of the cores divided by the slots. There are `KIT_VIDEO_SLOTS` slots, by default an
-  eighth of the cores and at least 1 (box: 2 slots of 8 threads). `render` takes its video slot
-  before its browser slots, so no two commands hold one kind and wait for the other. `film look`,
-  `music` and `sound` take none: they decode a frame or only audio.
+  `<state>/slots/video-N.lock`, for their x264 encode or full decoding pass, and cap ffmpeg's
+  decoder, filters (`-filter_threads`) and encoder at `-threads` of the cores divided by the
+  slots. There are `KIT_VIDEO_SLOTS` slots, by default an eighth of the cores and at least 1
+  (box: 2 slots of 8 threads). `render` takes its video slot before its browser slots, so no
+  two commands hold one kind and wait for the other. `film look`, `music` and `sound` take
+  none: they decode a frame or only audio.
 - Chromium gets the proxy from the proxy variables without a user name and password, which it
   cannot use. On Ctrl-C, SIGTERM or SIGHUP a command disposes its browser contexts and exits
   with 128 + the signal.
@@ -1077,9 +1078,11 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   with SIGKILL leaves the hidden file behind, since ffmpeg then sees the end of its input and
   finishes it;
 - the render takes a video slot before its browser slots and holds it until the soundtrack is
-  in, since ffmpeg encodes on after the last frame; libx264 gets `-threads` of the cores
-  divided by the video slots. `--timeout` (60 s by default) bounds the wait for each slot as
-  well as the scene's load, and a slot that stays busy exits with 1;
+  in, since ffmpeg encodes on after the last frame; the frames' decoder, the filters and
+  libx264 get the slot's threads. It waits for the video slot up to `--timeout` or 600 s,
+  whichever is longer, since the render ahead may encode for minutes; `--timeout` (60 s by
+  default) bounds the wait for the browser slots and the scene's load. A slot that stays busy
+  exits with 1;
 - the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
   so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
   more ffmpeg run copies the video and the soundtrack into the MP4:
@@ -1213,7 +1216,7 @@ frozen: none
   black frames; `freezedetect=d=1` the spans where the picture stands still for a second or
   more. `tpad=stop=1:color=white` before them adds a white frame after the last, so a black or
   frozen span that runs to the end ends at the end of the last frame. The pass runs in a video
-  slot with `-threads` of the cores divided by the slots, waiting for the slot up to
+  slot with the decoder and the filters at the slot's threads, waiting for the slot up to
   `--timeout` seconds (600 by default) and exiting with 1 when it stays busy;
 - a warning line when the video is full range (`yuvj420p` or `color_range=pc`), as
   `kit film render` wrote with ffmpeg 7 and later before #41: players that ignore the flag show
@@ -1249,9 +1252,9 @@ $ kit film web /tmp/kit/film/mac-demo.mp4 --profile 16x9 --poster 1.5
   through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of `look`;
 - a video whose aspect ratio is not the profile's, a poster time at or past the end and an
   `--out` without `.mp4` exit with 2; a smaller video is scaled up with a warning;
-- the encode and the poster run in a video slot, the decoder and libx264 with `-threads` of
-  the cores divided by the slots; kit waits for the slot up to `--timeout` seconds (600 by
-  default) and exits with 1 when it stays busy;
+- the encode and the poster run in a video slot, the decoder, the filters and libx264 at the
+  slot's threads; kit waits for the slot up to `--timeout` seconds (600 by default) and exits
+  with 1 when it stays busy;
 - the default output is `film/NAME-PROFILE.mp4` in kit's output directory. Each file is
   written to a new hidden file and renamed over it when ffmpeg succeeds and wrote something,
   as `kit img` writes: through the user's own symlink, keeping an existing file's permissions.

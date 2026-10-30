@@ -431,8 +431,8 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     };
     let out = img::shown(&out)?;
     // The video slot before the browser's, held until the soundtrack is in: ffmpeg encodes on
-    // after the last frame.
-    let _video = slot::video(scene.timeout)?;
+    // after the last frame. The wait is web's and probe's at least.
+    let (threads, _video) = slot::video(scene.timeout.max(video::VIDEO_WAIT))?;
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let total = (scene.duration * f64::from(fps)).round().max(1.0) as usize;
     let jobs = usize::from(args.jobs).min(total);
@@ -456,7 +456,7 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             mix.write(&ffmpeg, &audio.0).await?;
             Some(audio)
         };
-        let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, &out)?;
+        let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, threads, &out)?;
         let tabs = Tabs { scene: &scene, browser, jobs, total, fps };
         let warnings = tabs.draw(page, &stage, &mut encoder).await?;
         encoder.end_input();
@@ -651,12 +651,20 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn start(ffmpeg: &Path, scene: &Scene, fps: u32, crf: u8, out: &Path) -> Result<Encoder> {
+    /// `threads` caps the decoding of the frames, the filters and libx264: the video slot's.
+    fn start(
+        ffmpeg: &Path,
+        scene: &Scene,
+        fps: u32,
+        crf: u8,
+        threads: usize,
+        out: &Path,
+    ) -> Result<Encoder> {
         let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         // A new file of kit's own, so ffmpeg's -y cannot follow a symlink planted at the name.
         let (temp, _) = img::temp_file(dir)?;
-        let child = Self::spawn(ffmpeg, scene, fps, crf, &temp);
+        let child = Self::spawn(ffmpeg, scene, fps, crf, threads, &temp);
         if child.is_err() {
             let _ = fs::remove_file(&temp);
         }
@@ -666,10 +674,18 @@ impl Encoder {
         Ok(encoder)
     }
 
-    fn spawn(ffmpeg: &Path, scene: &Scene, fps: u32, crf: u8, temp: &Path) -> Result<Child> {
+    fn spawn(
+        ffmpeg: &Path,
+        scene: &Scene,
+        fps: u32,
+        crf: u8,
+        threads: usize,
+        temp: &Path,
+    ) -> Result<Child> {
         let fps = fps.to_string();
         let mut command = Process::new(ffmpeg);
         command.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+        video::limit_threads(&mut command, threads);
         command.args(["-f", "image2pipe", "-framerate", &fps, "-c:v", "mjpeg", "-i", "-"]);
         // Frames drawn at a higher pixel ratio are scaled down to the film's size. The JPEG
         // frames are full range, which ffmpeg 9 keeps in the H.264 stream (6.1 converted them),
@@ -682,7 +698,7 @@ impl Encoder {
         };
         command.args(["-vf", &scale]).args(BT709);
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string()]);
-        command.args(["-threads", &slot::video_threads().to_string()]);
+        command.args(["-threads", &threads.to_string()]);
         command.args(["-pix_fmt", "yuv420p", "-profile:v", "high", "-fps_mode", "cfr"]);
         command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(tools::ffmpeg_url(temp));
         command.stdin(Stdio::piped()).stdout(Stdio::null());
