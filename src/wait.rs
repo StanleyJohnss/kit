@@ -664,7 +664,9 @@ impl GitRef {
         let now = match self.read(limit, seen.from.is_some()) {
             Ok(now) => now,
             // A call cut short after an answer keeps that answer as the last thing seen.
-            Err(error) if error == NO_ANSWER && seen.from.is_some() => return Err(error),
+            Err(error) if error == NO_ANSWER && seen.from.is_some() => {
+                return Err(seen.last.clone());
+            }
             Err(error) => {
                 seen.last = error.clone();
                 return Err(error);
@@ -723,8 +725,9 @@ impl GitRef {
         let until = Instant::now() + limit;
         let mut exited = None;
         let status = loop {
-            gather(&mut out_pipe, &mut out);
-            gather(&mut err_pipe, &mut err);
+            let stop = exited.map_or(until, |(_, at)| at + GRACE);
+            gather(&mut out_pipe, &mut out, stop);
+            gather(&mut err_pipe, &mut err, stop);
             match exited {
                 Some((status, at)) => {
                     let closed = out_pipe.is_none() && err_pipe.is_none();
@@ -739,15 +742,13 @@ impl GitRef {
                     }
                     Ok(None) if Instant::now() < until => {}
                     // Only a git not yet reaped holds its group id, so only then is it signalled.
-                    result => {
+                    Ok(None) => {
                         process::signal_group(child.id() as i32, libc::SIGKILL);
                         let _ = child.wait();
-                        if let Err(error) = result {
-                            return Err(format!("git: {error}"));
-                        }
-                        gather(&mut err_pipe, &mut err);
+                        gather(&mut err_pipe, &mut err, Instant::now());
                         break None;
                     }
+                    Err(error) => return Err(format!("git: {error}")),
                 },
             }
             thread::sleep(Duration::from_millis(20));
@@ -788,12 +789,18 @@ fn nonblocking(fd: RawFd) {
     }
 }
 
-/// Moves what a non-blocking `pipe` holds now into `bytes`, and drops it at its end.
-fn gather(pipe: &mut Option<impl Read>, bytes: &mut Vec<u8>) {
+/// Moves what a non-blocking `pipe` holds now into `bytes`, a chunk at least and no more once
+/// `stop` has passed, so a writer that floods it cannot hold kit; drops the pipe at its end.
+fn gather(pipe: &mut Option<impl Read>, bytes: &mut Vec<u8>, stop: Instant) {
     let mut chunk = [0; 4096];
     while let Some(reader) = pipe {
         match reader.read(&mut chunk) {
-            Ok(read @ 1..) => bytes.extend_from_slice(&chunk[..read]),
+            Ok(read @ 1..) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                if Instant::now() >= stop {
+                    return;
+                }
+            }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) if error.kind() == ErrorKind::WouldBlock => return,
             _ => *pipe = None,
