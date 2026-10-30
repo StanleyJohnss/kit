@@ -3764,6 +3764,8 @@ shared = [".env", "data"]       # links in each release to the same paths in sha
 keep = 5                        # releases kept, the default
 after = "systemctl reload app"  # run on the host in current after a switch
 health = "https://app.example/health"
+# health_resolve = "127.0.0.1"  # check on the host, app.example pinned to this IP as the host sees it
+# health_cacert = "origin-ca.pem"  # CA file beside the platform's; pinned, curl may trust it alone
 ```
 
 ```
@@ -3890,8 +3892,35 @@ removed old release 20261027T110312Z-0c9a7e1
    one call; when that call fails, kit warns that the output stays in `runs/ID.out`, `.after`
    and `.back-after` on the host until a later deploy, on stderr and in the log, and when kit
    stops following without it, its message names those files. Once the host is
-   ready, the health URL must answer with a 2xx status, asked every 200 ms through the proxy
-   until `--timeout`, as `kit wait` does; kit then writes `ok`, or `abort` when the check
+   ready, the health URL must answer with a 2xx status, asked every 200 ms until `--timeout`,
+   following redirects. Without `health_resolve`, kit asks it from its own machine through
+   the proxy, as `kit wait` does; `health_cacert` (a PEM file, relative to the project root,
+   under `~/` or absolute) then adds its CA certificates to the platform's, such as a
+   Cloudflare Origin CA. `health_resolve` (an IPv4 or IPv6 address, IPv6 bare or in
+   brackets) checks an origin behind a CDN: a proxy picks the address by the host's name,
+   and from box it covers every public IP, so the deploy host asks instead, over ssh, with
+   `curl --connect-to HOST::IP:` (IP for HOST on any port); an ssh call that fails is tried
+   again after 200 ms, doubling up to 2 s, until `--timeout`. The IP is the origin as the host sees it: `127.0.0.1`
+   is the host's own server. An answer counts only from IP on the port of the URL it came
+   from: a proxy that the host's environment sets, which curl follows, or a redirect to
+   another host fails the check at once, `curl reached 127.0.0.1 port 3128, not the pinned
+   IP (a proxy on the host, or a redirect to another host)`, and the host switches back as
+   for any failed check: redirects must stay on the pinned host. With `health_cacert` too, kit sends the CA file to the host, which
+   keeps it in a temporary file for curl's `--cacert` until the check ends. Some curl builds
+   (OpenSSL's among them) then trust that file alone instead of the default bundle, so it
+   must hold every root the pinned host's chain needs. The
+   line, the log and `health` in `--json` then start with
+   `origin HOST at IP (on the host)`:
+   `https://app.example/health: origin app.example at 127.0.0.1 (on the host): answered 200`.
+   A host without curl 7.49 or newer, the first with `--connect-to`, refuses a pinned deploy
+   or rollback at the lock call (step 1), before the build, and kit exits 3 with
+   `health_resolve needs curl 7.49 or newer on the host, …; it has curl 7.29`. When kit.toml is
+   read, a `health` that is not an http(s) URL, a `health_resolve` that is not an IP or whose
+   URL has an IP for a host, either key without `health` and `health_cacert` with an
+   `http://` URL exit 2; a CA file that cannot be read, holds no certificate or a bad one
+   exits 2 when a deploy or rollback starts, before any step, and `deploy list` and
+   `deploy unlock` never read it. kit then
+   writes `ok`, or `abort` when the check
    failed, and `ok` without a `health` URL; a write that fails is tried again every second
    while the host waits for it, and one whose connection dropped after the host took it
    counts as written. Then kit waits for the final line and prints what the host did: the
@@ -3996,6 +4025,7 @@ needs:
   uses `mv -h`;
 - `setsid` (util-linux, BusyBox) or perl when `after` is set, to stop `after` past
   `--timeout`;
+- curl 7.49 or newer when `health_resolve` is set, to ask the pinned health URL;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with
   `KillUserProcesses=yes` kills the transaction with the session, and kit then reports that it
   ended without a result.
