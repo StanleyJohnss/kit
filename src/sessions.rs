@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +19,7 @@ use crate::Ctx;
 use crate::output::{print_json, usage};
 use crate::project::{absolute, home};
 use crate::shell;
-use crate::transcripts::{self, Item, Role};
+use crate::transcripts::{self, Item, Only, Role};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -38,6 +39,9 @@ pub struct CountArgs {
     /// How many rows to print.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..))]
     limit: u64,
+    /// Read every project, not only the one around the current directory.
+    #[arg(long)]
+    all: bool,
 }
 
 #[derive(clap::Args)]
@@ -63,6 +67,9 @@ pub struct GrepArgs {
     /// How many matches to print.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..))]
     limit: u64,
+    /// Read every project, not only the one around the current directory.
+    #[arg(long)]
+    all: bool,
 }
 
 #[derive(Serialize)]
@@ -89,29 +96,77 @@ struct Kept<'a> {
 
 /// `project` is the global `--project`: a project's name, or a folder whose project kit finds.
 /// A folder is named by the rule transcripts are, from the project's root or else the folder.
+/// Without it the scope is the project around the current directory, or every project outside
+/// one or with `--all`.
 pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
-    let project = match project {
-        Some(value) if value.is_dir() => {
-            let root = match &ctx.project {
-                Some(found) => found.root.clone(),
-                None => absolute(&env::current_dir()?.join(value)),
-            };
-            let home = home()?.to_string_lossy().into_owned();
-            Some(transcripts::project(&root.to_string_lossy(), &home))
-        }
-        Some(value) => Some(value.to_string_lossy().into_owned()),
-        None => None,
+    let all = match &command {
+        Command::Grep(args) => args.all,
+        Command::Cmds(args) => args.count.all,
+        Command::Scripts(args) => args.all,
     };
+    let named = |root: &Path| -> Result<String> {
+        let home = home()?.to_string_lossy().into_owned();
+        Ok(transcripts::project(&root.to_string_lossy(), &home))
+    };
+    let name = match project {
+        Some(_) if all => return Err(usage("--all and --project exclude each other")),
+        Some(value) if value.is_dir() => Some(match &ctx.project {
+            Some(found) => named(&found.root)?,
+            None => named(&absolute(&env::current_dir()?.join(value)))?,
+        }),
+        Some(value) => Some(value.to_string_lossy().into_owned()),
+        None if all => None,
+        None => ctx.project.as_ref().map(|found| named(&found.root)).transpose()?,
+    };
+    let scope = Scope(name.map(|project| Only { project, found: AtomicBool::new(false) }));
     match command {
-        Command::Grep(args) => grep(ctx, args, project),
-        Command::Cmds(args) => cmds(ctx, args, project),
-        Command::Scripts(args) => scripts(ctx, args, project),
+        Command::Grep(args) => grep(ctx, args, &scope),
+        Command::Cmds(args) => cmds(ctx, args, &scope),
+        Command::Scripts(args) => scripts(ctx, args, &scope),
     }
 }
 
-/// Whether an item belongs to the project and is not older than `--since`.
-fn wanted(item: &Item, project: Option<&String>, since: Option<u64>) -> bool {
-    project.is_none_or(|name| *name == item.project)
+/// The project whose entries are read, or every project.
+struct Scope(Option<Only>);
+
+impl Scope {
+    fn only(&self) -> Option<&Only> {
+        self.0.as_ref()
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.only().map(|only| only.project.as_str())
+    }
+
+    /// Whether the files read held an entry of the project; None for every project.
+    fn seen(&self) -> Option<bool> {
+        self.only().map(|only| only.found.load(Ordering::Relaxed))
+    }
+
+    /// The end of a summary line: `1390 files read, project toolkit; --all for every project`.
+    fn read(&self, files: usize) -> String {
+        match self.name() {
+            Some(name) => format!("{files} files read, project {name}; --all for every project"),
+            None => format!("{files} files read, all projects"),
+        }
+    }
+
+    /// The line for no results. A project with no entry at all is another machine's, since
+    /// each machine keeps only its own transcripts, or a mistyped name.
+    fn none(&self, what: &str, files: usize) -> String {
+        match self.name() {
+            Some(name) if self.seen() == Some(false) => format!(
+                "no entries of project {name} in {files} files read on this machine \
+                 (transcripts are per machine; check the name)"
+            ),
+            _ => format!("no {what} in {}", self.read(files)),
+        }
+    }
+}
+
+/// Whether an item belongs to the scope and is not older than `--since`.
+fn wanted(item: &Item, scope: &Scope, since: Option<u64>) -> bool {
+    scope.name().is_none_or(|name| name == item.project)
         && since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since))
 }
 
@@ -163,11 +218,11 @@ struct Stats {
 /// A call's error and output size count for every command of the call. A program is split by
 /// subcommand when at least two in three of its commands have one. With `--match` it counts
 /// the commands the regex finds instead, per day and project.
-fn cmds(ctx: &Ctx, args: CmdsArgs, project: Option<String>) -> Result<()> {
+fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     let CmdsArgs { count: args, matching } = args;
     let sources = sources(args.since)?;
-    let pieces = transcripts::scan(&sources, None, |_, item| {
-        if !wanted(&item, project.as_ref(), args.since) {
+    let pieces = transcripts::scan(&sources, None, scope.only(), |_, item| {
+        if !wanted(&item, scope, args.since) {
             return None;
         }
         match item.role {
@@ -216,7 +271,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, project: Option<String>) -> Result<()> {
         }
     }
     if matching.is_some() {
-        return matched(ctx, &found, &results, args.limit, sources.len());
+        return matched(ctx, &found, &results, args.limit, sources.len(), scope);
     }
     let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
@@ -250,12 +305,13 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, project: Option<String>) -> Result<()> {
     let total = rows.iter().map(|row| row.count).sum::<u64>();
     let (rows, rest) = limit(rows, args.limit);
     if ctx.json {
-        return print_json(
-            &json!({ "commands": rows, "calls": calls.len(), "total": total, "rest": rest }),
-        );
+        return print_json(&json!({
+            "commands": rows, "calls": calls.len(), "total": total, "rest": rest,
+            "project": scope.name(), "seen": scope.seen(), "read": sources.len()
+        }));
     }
     if rows.is_empty() {
-        println!("no shell commands in {} files", sources.len());
+        println!("{}", scope.none("shell commands", sources.len()));
         return Ok(());
     }
     println!("{:>8} {:>7} {:>10}  command", "count", "errors", "avg bytes");
@@ -264,7 +320,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, project: Option<String>) -> Result<()> {
         println!("{:>8} {errors:>6.1}% {:>10}  {}", row.count, row.bytes / row.count, row.command);
     }
     let more = if rest > 0 { format!("; {rest} more rows, raise --limit") } else { String::new() };
-    println!("{total} commands in {} calls, {} files{more}", calls.len(), sources.len());
+    println!("{total} commands in {} calls, {}{more}", calls.len(), scope.read(sources.len()));
     Ok(())
 }
 
@@ -276,6 +332,7 @@ fn matched(
     results: &HashMap<String, (bool, usize)>,
     rows: u64,
     files: usize,
+    scope: &Scope,
 ) -> Result<()> {
     let mut days: HashMap<(&str, &str), Day> = HashMap::new();
     for (key, call) in found {
@@ -312,11 +369,12 @@ fn matched(
     let (days, rest) = limit(days, rows);
     if ctx.json {
         return print_json(&json!({
-            "days": days, "examples": examples, "calls": found.len(), "total": total, "rest": rest
+            "days": days, "examples": examples, "calls": found.len(), "total": total, "rest": rest,
+            "project": scope.name(), "seen": scope.seen(), "read": files
         }));
     }
     if days.is_empty() {
-        println!("no matching commands in {files} files");
+        println!("{}", scope.none("matching commands", files));
         return Ok(());
     }
     println!("{:<10} {:>7} {:>7}  project", "day", "count", "errors");
@@ -330,7 +388,7 @@ fn matched(
         println!("{time} {} {session}: {}", example.project, example.command);
     }
     let more = if rest > 0 { format!("; {rest} more rows, raise --limit") } else { String::new() };
-    println!("{total} commands in {} calls, {files} files{more}", found.len());
+    println!("{total} commands in {} calls, {}{more}", found.len(), scope.read(files));
     Ok(())
 }
 
@@ -373,10 +431,10 @@ const SCRIPTS: [&str; 11] =
 /// `*** Add File:` into a scratch folder. A file counts once per agent; its runs are the
 /// agent's shell commands that name its file name, one that writes or patches a script of
 /// that name only when it names it twice.
-fn scripts(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
+fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
     let sources = sources(args.since)?;
-    let found = transcripts::scan(&sources, None, |source, item| {
-        if item.role != Role::Command || !wanted(&item, project.as_ref(), args.since) {
+    let found = transcripts::scan(&sources, None, scope.only(), |source, item| {
+        if !wanted(&item, scope, args.since) || item.role != Role::Command {
             return None;
         }
         let mut writes = Vec::new();
@@ -469,10 +527,13 @@ fn scripts(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
         rows.iter().fold((0, 0), |(files, runs), row| (files + row.files, runs + row.runs));
     let (rows, rest) = limit(rows, args.limit);
     if ctx.json {
-        return print_json(&json!({ "scripts": rows, "files": files, "runs": runs, "rest": rest }));
+        return print_json(&json!({
+            "scripts": rows, "files": files, "runs": runs, "rest": rest,
+            "project": scope.name(), "seen": scope.seen(), "read": sources.len()
+        }));
     }
     if rows.is_empty() {
-        println!("no scratch scripts in {} files", sources.len());
+        println!("{}", scope.none("scratch scripts", sources.len()));
         return Ok(());
     }
     println!("{:>6} {:>6}  name  newest", "files", "runs");
@@ -480,7 +541,7 @@ fn scripts(ctx: &Ctx, args: CountArgs, project: Option<String>) -> Result<()> {
         println!("{:>6} {:>6}  {}  {}", row.files, row.runs, row.name, row.example);
     }
     let more = if rest > 0 { format!("; {rest} more names, raise --limit") } else { String::new() };
-    println!("{files} scripts run {runs} times, {} files{more}", sources.len());
+    println!("{files} scripts run {runs} times, {}{more}", scope.read(sources.len()));
     Ok(())
 }
 
@@ -571,16 +632,16 @@ fn name(file: &str) -> String {
     if name.is_empty() { stem.to_owned() } else { name.to_owned() }
 }
 
-fn grep(ctx: &Ctx, args: GrepArgs, project: Option<String>) -> Result<()> {
+fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     if args.pattern.is_empty() {
         return Err(usage("the pattern is empty"));
     }
     let sources = sources(args.since)?;
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     let found = Mutex::new(Kept { best: HashMap::new(), top: BTreeMap::new() });
-    transcripts::scan(&sources, Some(&args.pattern), |source, item| {
+    transcripts::scan(&sources, Some(&args.pattern), scope.only(), |source, item| {
         if !args.parts.is_empty() && !args.parts.contains(&item.role)
-            || !wanted(&item, project.as_ref(), args.since)
+            || !wanted(&item, scope, args.since)
         {
             return None::<()>;
         }
@@ -622,7 +683,10 @@ fn grep(ctx: &Ctx, args: GrepArgs, project: Option<String>) -> Result<()> {
     let rest = best.len() - top.len();
     let matches = top.into_values().collect::<Vec<_>>();
     if ctx.json {
-        return print_json(&json!({ "matches": matches, "rest": rest }));
+        return print_json(&json!({
+            "matches": matches, "rest": rest,
+            "project": scope.name(), "seen": scope.seen(), "read": sources.len()
+        }));
     }
     for found in &matches {
         let time = found.time.get(..16).unwrap_or(&found.time).replacen('T', " ", 1);
@@ -633,13 +697,15 @@ fn grep(ctx: &Ctx, args: GrepArgs, project: Option<String>) -> Result<()> {
         };
         println!("{time} {} {session} {role}: {}", found.project, found.fragment);
     }
-    match (matches.is_empty(), rest) {
-        (true, _) => println!("no matches in {} files", sources.len()),
-        (false, 0) => {}
-        (false, rest) => {
-            println!("{rest} more: narrow with --since, --project or --in, or raise --limit")
-        }
+    if matches.is_empty() {
+        println!("{}", scope.none("matches", sources.len()));
+        return Ok(());
     }
+    let more = match rest {
+        0 => String::new(),
+        rest => format!("; {rest} more: narrow with --since, --project or --in, or raise --limit"),
+    };
+    println!("{} matches in {}{more}", matches.len(), scope.read(sources.len()));
     Ok(())
 }
 
@@ -680,19 +746,24 @@ fn since(value: &str) -> Result<u64, String> {
     let ago = |count: &str, unit: u64| {
         Some(now.saturating_sub(count.parse::<u64>().ok()?.checked_mul(unit)?))
     };
-    let date = |value: &str| {
-        let digit =
-            |(at, c): (usize, u8)| if at == 4 || at == 7 { c == b'-' } else { c.is_ascii_digit() };
-        (value.len() == 10 && value.bytes().enumerate().all(digit))
-            .then(|| seconds(&format!("{value}T00:00:00")))
-            .flatten()
-    };
     let start = match (value.strip_suffix('d'), value.strip_suffix('h')) {
         (Some(days), _) => ago(days, 86_400),
         (_, Some(hours)) => ago(hours, 3_600),
         _ => date(value),
     };
     start.ok_or_else(|| format!("expected 14d, 12h or a date such as 2026-10-20, got {value}"))
+}
+
+/// Whether a value has the shape of a date, `YYYY-MM-DD`, a real date or not.
+pub(crate) fn date_like(value: &str) -> bool {
+    let digit =
+        |(at, c): (usize, u8)| if at == 4 || at == 7 { c == b'-' } else { c.is_ascii_digit() };
+    value.len() == 10 && value.bytes().enumerate().all(digit)
+}
+
+/// The Unix time of the UTC midnight that starts a real date such as `2026-10-20`, from 1970 on.
+pub(crate) fn date(value: &str) -> Option<u64> {
+    date_like(value).then(|| seconds(&format!("{value}T00:00:00"))).flatten()
 }
 
 /// The Unix time of a UTC timestamp such as `2026-10-28T21:57:45.864Z`.

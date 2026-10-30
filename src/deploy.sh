@@ -439,9 +439,12 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     mv -f -- "$runs/$1.verdict.next" "$runs/$1.verdict"
     ;;
 lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time changes the host,
-    # and removes the .partial directories that an interrupted upload or removal left.
+    # and removes the .partial directories that an interrupted upload or removal left. Answers
+    # `live NAME`, under the lock when it takes it, and also when it refuses it, when whoever
+    # holds the lock may still change it.
     mkdir -p "$base/releases"
     if ! error=$(mkdir -- "$base/deploy.lock" 2>&1); then
+        say "live $(live)"
         if [ -d "$base/deploy.lock" ]; then
             owner=$(cat "$base/deploy.lock/owner" 2>/dev/null) || owner=
             if beat=$(switching); then
@@ -458,6 +461,7 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
         rm -rf -- "$base/deploy.lock"
         exit 1
     fi
+    say "live $(live)"
     # A leftover that cannot go, such as files the app wrote as another user, must not stop
     # every deploy and rollback: `list` skips it.
     rm -rf -- "$base"/releases/*.partial || say "kit: a releases/*.partial stays; remove it on the host" >&2
