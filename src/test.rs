@@ -22,6 +22,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
+use crate::capture::{self, ErrorLine};
 use crate::output::{print_json, usage};
 use crate::process::End;
 use crate::project::{OutBase, default_out, out_base, root_hash, stamp, state_dir, words};
@@ -274,6 +275,9 @@ struct StageResult {
     /// slots stayed busy.
     #[serde(skip)]
     recorded: Option<&'static str>,
+    /// A failed stage's first error lines in its log.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<ErrorLine>,
 }
 
 /// What `--rerun-failed` reads: a worktree's last run and the stages that failed or were
@@ -495,10 +499,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     let note = Some(format!("{stage_error:#}"));
                     error.get_or_insert(stage_error);
                     let name = stages[index].name.clone();
+                    // Not printed: the run ends with the error.
+                    let errors = Vec::new();
                     let log = Some(log);
                     let recorded = (process::interrupted() != 0).then_some("interrupted");
                     let (status, seconds) = ("failed", 0.0);
-                    let failed = StageResult { name, status, seconds, log, note, recorded };
+                    let failed = StageResult { name, status, seconds, log, note, recorded, errors };
                     done[index] = Some(failed);
                     continue;
                 }
@@ -669,12 +675,15 @@ fn print_stage(result: &StageResult) {
         line.push_str(note);
     }
     println!("{line}");
+    for error in &result.errors {
+        println!("  {}: {}", error.line, error.text);
+    }
     let _ = io::stdout().flush();
 }
 
 fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
     let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
-    StageResult { name, status: "skipped", seconds, log: None, note, recorded }
+    StageResult { name, status: "skipped", seconds, log: None, note, recorded, errors: Vec::new() }
 }
 
 /// How many run directories `prune` keeps: `KIT_TEST_KEEP`, by default 20.
@@ -859,6 +868,7 @@ fn run_stage(
         log: Some(log.to_owned()),
         note,
         recorded: None,
+        errors: Vec::new(),
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
@@ -966,13 +976,14 @@ fn run_stage(
         (End::Exited, None, signal) => format!("signal {}", signal.unwrap_or_default()),
     };
     let _ = writeln!(&file, "\nkit: {what} after {seconds:.1}s");
+    // The first error lines of the log, none when it can't be read.
+    let errors = || capture::error_lines(log, 10).unwrap_or_default();
+    let failed = |note| StageResult { errors: errors(), ..result("failed", seconds, note) };
     Ok(match end {
         End::Interrupted => bail!("interrupted"),
-        End::TimedOut => {
-            result("failed", seconds, Some(format!("timed out after {}s", timeout.as_secs())))
-        }
+        End::TimedOut => failed(Some(format!("timed out after {}s", timeout.as_secs()))),
         End::Exited if what == "exit 0" => result("ok", seconds, None),
-        End::Exited => result("failed", seconds, Some(what)),
+        End::Exited => failed(Some(what)),
     })
 }
 
@@ -1114,6 +1125,7 @@ mod tests {
             log: None,
             note: None,
             recorded: Some("interrupted"),
+            errors: Vec::new(),
         };
         let runs = stage_runs(&picked, &[cut]);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
