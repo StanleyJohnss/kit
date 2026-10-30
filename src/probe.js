@@ -1,9 +1,9 @@
 // kit probe's measurements of the page as it is now, a function of the --select selectors, the
-// --style properties and how many findings of a kind get a --crops picture (none by default).
-// The checks follow the page as drawn, open shadow roots and slots included. The text checks
-// skip text inside [role=img] and [inert], which is a picture or out of use, hidden text, and
-// text in a clipped box under 2 px, which is for screen readers.
-(({ selects, styles, crops = 0 }) => {
+// --style properties and how many findings of a kind get a --crops picture (none by default),
+// and of sronly.js's test. The checks follow the page as drawn, open shadow roots and slots
+// included. The text checks skip text inside [role=img] and [inert], which is a picture or out
+// of use, hidden text, and text in an sr-only box, which is for screen readers.
+(({ selects, styles, crops = 0 }, sronly) => {
   // Flags the page cannot use fail before any measuring.
   for (const property of styles) {
     if (!property.startsWith('--') && !CSS.supports(property, 'inherit')) {
@@ -99,10 +99,6 @@
   };
   const pictured = (element) => within(element, '[role=img], [inert]');
   const breaks = (element) => tree(element).some((node) => node.localName === 'br');
-  const tiny = (element) => {
-    const box = element.getBoundingClientRect();
-    return box.width < 2 || box.height < 2;
-  };
   const shown = (element) =>
     element.checkVisibility({
       opacityProperty: true,
@@ -110,11 +106,6 @@
       checkOpacity: true,
       checkVisibilityCSS: true,
     });
-  const clips = (style) =>
-    style.overflowX !== 'visible' ||
-    style.overflowY !== 'visible' ||
-    style.clip !== 'auto' ||
-    style.clipPath !== 'none';
   // A box that clips its content sideways. Overflow does not apply to an inline box, and an <svg>
   // clips what it draws.
   const clipping = (element, style) =>
@@ -172,10 +163,10 @@
     while (element && getComputedStyle(element).display === 'contents') element = up(element);
     return element;
   };
-  // Screen-reader text: a clipped box under 2 px on the way up to `top`.
+  // Screen-reader text: an sr-only box (sronly.js) on the way up to `top`.
   const unread = (node, top) => {
     for (let element = up(node); element; element = up(element)) {
-      if (tiny(element) && clips(getComputedStyle(element))) return true;
+      if (sronly(element)) return true;
       if (element === top) break;
     }
     return false;
@@ -245,35 +236,92 @@
       const style = getComputedStyle(node);
       if (style.display === 'none' || style.position === 'fixed') continue;
       const held = absolute(style) ? (kept.get(anchorOf(node)) ?? false) : inside;
-      if (!held) {
-        const box = node.getBoundingClientRect();
-        if (box.width > 0 && box.height > 0 && past(box) > 0.5) {
-          beyond.push({ node, rect: box });
-          continue;
-        }
+      const box = held ? null : node.getBoundingClientRect();
+      if (box && box.width > 0 && box.height > 0 && past(box) > 0.5) {
+        beyond.push({ node, rect: box });
+        continue;
       }
-      walk(node, held || (node !== body && clipping(node, style)));
+      const count = beyond.length;
+      const holds = node !== body && clipping(node, style);
+      walk(node, held || holds);
+      if (held || holds || beyond.length > count || !(node instanceof HTMLElement)) continue;
+      // What runs past the edge from a box inside it with no child past it is its ::before or
+      // ::after, which no walk reaches: the box's scroll extent, towards the end of its own
+      // direction, tells, and the box gets the crop. An SVG element's scroll extent is not its
+      // drawing's.
+      const extent = extentOf(node, box, style);
+      if (past(extent) > 0.5) {
+        const pseudos = pseudosOf(node);
+        // With both drawn, the one past the edge is the one whose removal brings the extent
+        // back; when neither alone does, both are named.
+        const alone = (pseudo) => !passesWithout(node, pseudo, box, style);
+        const passing = pseudos.length > 1 ? pseudos.filter(alone) : pseudos;
+        const named = passing.length ? passing : pseudos;
+        // Whether the pseudo-element past the edge shows content, for what overflow-x on html
+        // and body cuts off: an empty string or a hidden one is decoration.
+        const says = named.length
+          ? named.some((pseudo) => {
+              const look = getComputedStyle(node, pseudo);
+              return look.visibility !== 'hidden' && /[^"\s]/.test(look.content);
+            })
+          : undefined;
+        beyond.push({ node, pseudo: named.join('/'), says, rect: extent, box });
+      }
     }
+  };
+  // An element's scroll extent from its own box. Scroll sizes are whole pixels, measured from
+  // the box's edges snapped to pixels, so the start is snapped too: what passes the edge by
+  // more than half a pixel, and so scrolls the page by 1 px, shows past it by 1 px.
+  const extentOf = (node, box, style) => {
+    const start = Math.round(box.left) + node.clientLeft;
+    return style.direction === 'rtl'
+      ? new DOMRect(start + node.clientWidth - node.scrollWidth, box.top, node.scrollWidth, box.height)
+      : new DOMRect(box.left, box.top, start + node.scrollWidth - box.left, box.height);
+  };
+  // The pseudo-elements of an element that make a box.
+  const pseudosOf = (node) =>
+    ['::before', '::after'].filter((pseudo) => {
+      const look = getComputedStyle(node, pseudo);
+      return !['none', 'normal'].includes(look.content) && look.display !== 'none';
+    });
+  // Whether the element's extent still passes the edge without one of its pseudo-elements, for a
+  // moment and for the element alone: a constructed stylesheet, which no mutation observer
+  // sees, hides it by the element's path. In a shadow root, which the path does not reach, it
+  // answers yes.
+  const passesWithout = (node, pseudo, box, style) => {
+    if (node.getRootNode() !== document) return true;
+    let path = '';
+    for (let element = node; element !== root; element = element.parentElement) {
+      path = ` > :nth-child(${[...element.parentElement.children].indexOf(element) + 1})${path}`;
+    }
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`:root${path}${pseudo} { display: none !important; }`);
+    const sheets = [...document.adoptedStyleSheets];
+    document.adoptedStyleSheets = [...sheets, sheet];
+    const passes = past(extentOf(node, box, style)) > 0.5;
+    document.adoptedStyleSheets = sheets;
+    return passes;
   };
   if (overflow > 0 || cutOff) walk(root, false);
   // What body cuts off matters when it is content: a visible box that holds text or media, not
-  // decoration.
+  // decoration. A pseudo-element counts by its own content, not its box's.
   const media =
     'img:not([alt=""]), video, iframe, input, select, textarea, button, [role=img], svg[aria-label]';
-  const content = ({ node, text }) =>
+  const content = ({ node, text, says }) =>
     shown(node) &&
     !within(node, '[aria-hidden=true]') &&
     (text !== undefined ||
-      /\S/.test(readable(node)) ||
-      tree(node).some((item) => item.nodeType === Node.ELEMENT_NODE && item.matches(media)));
+      (says ??
+        (/\S/.test(readable(node)) ||
+          tree(node).some((item) => item.nodeType === Node.ELEMENT_NODE && item.matches(media)))));
   const culprits = (overflow > 0 ? beyond : beyond.filter(content))
-    .map(({ node, text, rect }) => ({
-      element: name(node),
+    .map(({ node, pseudo = '', text, rect, box = rect }) => ({
+      element: name(node) + pseudo,
       text,
       x: round(rect.left),
       width: round(rect.width),
       out: round(past(rect)),
-      spot: () => area(node, rect, (rtl ? 0 : width) + scrollX),
+      spot: () => area(node, box, (rtl ? 0 : width) + scrollX),
     }))
     .sort((a, b) => b.out - a.out);
 
@@ -344,7 +392,7 @@
     const box = parent && clipper(parent);
     if (!box || reported.has(box)) continue;
     const style = getComputedStyle(box);
-    if (!['hidden', 'clip'].includes(style.overflowX) || tiny(box)) continue;
+    if (!['hidden', 'clip'].includes(style.overflowX) || sronly(box)) continue;
     const left = box.getBoundingClientRect().left + box.clientLeft;
     const right = left + box.clientWidth;
     let cut = 0;
@@ -450,9 +498,9 @@
   // The page's size and scroll, where --crops are taken. The body's own scroll size counts
   // what overflow-x on html and body cuts off, which no capture shows.
   const frame = [root.scrollWidth, root.scrollHeight, scrollX, scrollY];
-  // The areas of the first `crops` findings of a kind, and of the first culprit the page shows,
-  // which the overflow line gets: what overflow-x on html and body cuts off may lie wholly past
-  // the edge.
+  // The areas of the first `crops` findings of a kind, and of the first of the first `crops`
+  // culprits that the page shows, which the overflow line gets: what overflow-x on html and body
+  // cuts off may lie wholly past the edge, and a translated box above the page.
   const place = (found, count) => {
     found.forEach((item, index) => {
       if (index < count) item.area = item.spot();
@@ -461,11 +509,14 @@
   };
   for (const found of [clipped, ellipsis, wraps, orphans]) place(found, crops);
   for (const { elements } of selected) place(elements, crops);
-  let placed = !crops;
+  const inPage = (start, size, end) => start < end && start + size > 0;
+  let tries = crops;
   for (const item of culprits) {
-    const spot = placed ? null : item.spot();
+    const spot = tries-- > 0 ? item.spot() : null;
     delete item.spot;
-    if (spot && spot.x < frame[0] && spot.x + spot.width > 0) [item.area, placed] = [spot, true];
+    if (spot && inPage(spot.x, spot.width, frame[0]) && inPage(spot.y, spot.height, frame[1])) {
+      [item.area, tries] = [spot, 0];
+    }
   }
   return { overflow, culprits, clipped, ellipsis, wraps, orphans, selected, frame };
 })
