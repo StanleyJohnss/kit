@@ -6,11 +6,12 @@ use std::ffi::{CString, OsString};
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::output::{print_json, usage};
+use crate::process::End;
 use crate::project::{OutBase, default_out, out_base, root_hash, stamp, state_dir, words};
 use crate::{checks, process, slot};
 
@@ -85,6 +87,7 @@ struct Stage {
     #[serde(default)]
     env: BTreeMap<String, String>,
     home: Option<Home>,
+    lock: Option<Lock>,
     /// Stages that run first in the same run and must pass.
     #[serde(default)]
     needs: Vec<String>,
@@ -98,6 +101,13 @@ struct Stage {
 #[serde(rename_all = "lowercase")]
 enum Home {
     Temp,
+}
+
+/// `lock = "project"`: one such stage at a time across the repository's worktrees.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Lock {
+    Project,
 }
 
 impl Stage {
@@ -325,7 +335,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let state = state_dir()?.join("test").join(format!("{hash}.json"));
     // Before the stage selection, so a run that has nothing to do also cleans up.
     let pids = format!("test-{hash}-");
-    stop_orphans(&pids)?;
+    process::stop_orphans(&pids)?;
     let nothing = |message: String| {
         if ctx.json {
             print_json(&Report { run: None, stages: Vec::new() })
@@ -362,6 +372,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
     }
     let stages = with_needs(all, &stages);
+    // The project lock's key: the git directory all worktrees share, or the root without git.
+    let lock_key = match stages.iter().any(|stage| stage.lock.is_some()) {
+        true if project.git => Some(checks::repository_hash(root)?),
+        true => Some(hash.clone()),
+        false => None,
+    };
     // The commit and tree the stages start on, for the repository's record of runs.
     let before = if project.git { checks::state(root).ok() } else { None };
 
@@ -387,6 +403,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut done: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
     let mut started_at = vec![false; stages.len()];
     let mut running: u64 = 0;
+    // Whether a `lock = "project"` stage of this run is running: another one would only wait for
+    // the lock while taking a job and its own timeout.
+    let mut locked = false;
     let mut error = None;
     let mut stop = false;
     let (send, receive) = mpsc::channel();
@@ -421,18 +440,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     done[index] = Some(result);
                     continue;
                 }
-                if waiting || running >= args.jobs {
+                if waiting || running >= args.jobs || (locked && stage.lock.is_some()) {
                     continue;
                 }
                 started_at[index] = true;
                 running += 1;
+                locked |= stage.lock.is_some();
                 let log = dir.join(format!("{}.log", stage.name));
                 let key = format!("{pids}{}-{}", std::process::id(), stage.name);
                 let timeout = Duration::from_secs(stage.timeout.unwrap_or(args.timeout));
                 let send = send.clone();
+                let lock_key = lock_key.as_deref();
                 scope.spawn(move || {
                     // A panic still reports, or the loop would wait for this stage forever.
-                    let stage_run = || run_stage(stage, root, &log, &key, timeout);
+                    let stage_run = || run_stage(stage, root, &log, &key, lock_key, timeout);
                     let outcome = panic::catch_unwind(AssertUnwindSafe(stage_run))
                         .unwrap_or_else(|_| Err(anyhow!("the stage's thread panicked")));
                     let _ = send.send((index, log, outcome));
@@ -443,6 +464,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
             let Ok((index, log, outcome)) = receive.recv() else { break };
             running -= 1;
+            locked &= stages[index].lock.is_none();
             let result = match outcome {
                 Ok(result) => result,
                 Err(stage_error) => {
@@ -772,30 +794,15 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     String::from_utf8(output.stdout).context("git printed a path that is not UTF-8")
 }
 
-/// How long a stage's group gets between SIGTERM and SIGKILL.
-const GRACE: Duration = Duration::from_secs(5);
-
-/// Stops the stage groups that a run in this worktree left behind when it was killed without
-/// a chance to end them: their pidfiles, `<prefix><kit pid>-<stage>`, name a kit that is gone.
-fn stop_orphans(prefix: &str) -> Result<()> {
-    for name in process::list(prefix)? {
-        let kit = name[prefix.len()..].split('-').next().and_then(|pid| pid.parse().ok());
-        if kit.is_some_and(|pid| !process::alive(pid))
-            && let Some(record) = process::stop(&name, GRACE)?
-        {
-            let _ = writeln!(io::stderr(), "kit: stopped {name}, pid {}", record.pid);
-        }
-    }
-    Ok(())
-}
-
-/// Runs one stage under its slots with its output in `log` and its pidfile under `key`, and
-/// ends its whole process group.
+/// Runs one stage under its slots, and with `lock = "project"` under the project lock named by
+/// `lock_key`, with its output in `log` and its pidfile under `key`, and ends its whole process
+/// group.
 fn run_stage(
     stage: &Stage,
     root: &Path,
     log: &Path,
     key: &str,
+    lock_key: Option<&str>,
     timeout: Duration,
 ) -> Result<StageResult> {
     let result = |status, seconds, note| StageResult {
@@ -808,18 +815,33 @@ fn run_stage(
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
-    let _slots = match slot::test(stage.weight, timeout) {
+    // The project lock first, then the machine's slots in the time left: one wait, one deadline.
+    let slots = || -> Result<_> {
+        let project = match (&stage.lock, lock_key) {
+            (Some(Lock::Project), Some(lock_key)) => Some(slot::project(lock_key, timeout)?),
+            _ => None,
+        };
+        let slots = slot::test(stage.weight, timeout.saturating_sub(waited.elapsed()))?;
+        Ok((project, slots))
+    };
+    let (project_slot, _slots) = match slots() {
         Ok(slots) => slots,
         Err(error) => {
-            let _ = writeln!(&file, "kit: {error:#}");
-            if !error.is::<slot::Busy>() {
+            let Some(busy) = error.downcast_ref::<slot::Busy>() else {
+                let _ = writeln!(&file, "kit: {error:#}");
                 return Err(error);
-            }
+            };
+            // The whole wait, the project lock's and the slots', not the slots' share of it.
             let seconds = waited.elapsed().as_secs_f64();
-            let busy = result("failed", seconds, Some(format!("{error:#}")));
+            let note = format!("{} stayed busy for {seconds:.0}s", busy.what);
+            let _ = writeln!(&file, "kit: {note}");
+            let busy = result("failed", seconds, Some(note));
             return Ok(StageResult { recorded: Some("not run"), ..busy });
         }
     };
+    // The stage's processes inherit the project lock, so it outlives a kit killed with SIGKILL
+    // for as long as they run, until the next run in the worktree stops them.
+    let keep = project_slot.as_ref().map(|slot| slot.file().as_raw_fd());
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
@@ -848,23 +870,29 @@ fn run_stage(
     }
     let started = Instant::now();
     let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command)];
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
-        .envs(env)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file.try_clone()?)
-        .process_group(0)
-        .spawn()
-        .context("starting sh")?;
+    let mut sh = Command::new(&command[0]);
+    sh.args(&command[1..]).envs(env).current_dir(root).stdin(Stdio::null());
+    sh.stdout(file.try_clone()?).stderr(file.try_clone()?);
+    process::own_group(&mut sh);
+    if let Some(fd) = keep {
+        // Cleared in the child only, so the stages that other threads start at the same time
+        // do not inherit the lock.
+        // SAFETY: fcntl is async-signal-safe, and `fd` stays open in kit until the stage ends.
+        unsafe {
+            sh.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+    }
+    let mut child = sh.spawn().context("starting sh")?;
     let pid = child.id() as libc::pid_t;
     if let Err(error) = process::register(key, pid, &command, root, log, None) {
         // register killed the group.
         let _ = child.wait();
         return Err(error);
     }
-    let finished = finish(&mut child, started, started + timeout);
+    let finished = process::finish(&mut child, started, started + timeout, process::Stop::Grace);
     let forgotten = process::forget(key, pid);
     let (end, status, seconds) = finished?;
     forgotten?;
@@ -929,111 +957,6 @@ fn writable(dir: &Path) {
             writable(&entry.path());
         }
     }
-}
-
-enum End {
-    Exited,
-    TimedOut,
-    Interrupted,
-}
-
-/// Waits for the stage's shell until `deadline` or a signal, then ends what is left of its
-/// process group. Returns how the wait ended, the shell's status and the seconds until then.
-fn finish(
-    child: &mut Child,
-    started: Instant,
-    deadline: Instant,
-) -> Result<(End, ExitStatus, f64)> {
-    let pid = child.id() as libc::pid_t;
-    let end = wait(pid, deadline);
-    let seconds = started.elapsed().as_secs_f64();
-    let status = match end {
-        Ok(End::Exited) => {
-            // Not reaped yet, the shell still names its group: end what it left behind.
-            // SAFETY: kill takes plain integers and touches no memory of ours.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-            child.wait().context("waiting for the stage")?
-        }
-        _ => stop_group(child)?,
-    };
-    Ok((end?, status, seconds))
-}
-
-/// Ends the process group `child` leads: SIGTERM and 5 s for its cleanup, then SIGKILL to what
-/// is left. Returns the leader's status.
-pub(crate) fn stop_group(child: &mut Child) -> Result<ExitStatus> {
-    let pid = child.id() as libc::pid_t;
-    // SAFETY: kill takes plain integers and touches no memory of ours.
-    unsafe { libc::kill(-pid, libc::SIGTERM) };
-    let grace = Instant::now() + GRACE;
-    let mut status = None;
-    while Instant::now() < grace {
-        // An error leaves the loop with the leader unreaped, so the group gets SIGKILL below.
-        if status.is_none() {
-            match exited(pid) {
-                // Reaped, the leader leaves its group, and no new process takes the group's id
-                // while the group has members, so -pid still names only this group.
-                Ok(true) => match child.wait() {
-                    Ok(exit) => status = Some(exit),
-                    Err(_) => break,
-                },
-                Ok(false) => {}
-                Err(_) => break,
-            }
-        }
-        if status.is_some() && !group_alive(pid) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    // Unless it is reaped above, the leader still names its group.
-    if status.is_none() || group_alive(pid) {
-        // SAFETY: as above.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    match status {
-        Some(status) => Ok(status),
-        None => child.wait().context("waiting for a process group's leader"),
-    }
-}
-
-/// Waits until the stage's shell exits, `deadline` passes or kit gets a signal.
-fn wait(pid: libc::pid_t, deadline: Instant) -> Result<End> {
-    loop {
-        if exited(pid)? {
-            return Ok(End::Exited);
-        }
-        if process::interrupted() != 0 {
-            return Ok(End::Interrupted);
-        }
-        if Instant::now() >= deadline {
-            return Ok(End::TimedOut);
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Whether the process has exited, without reaping it: until it is reaped its pid, the id of
-/// its process group, cannot pass to another process.
-fn exited(pid: libc::pid_t) -> Result<bool> {
-    // SAFETY: waitid writes only into `info`; a zeroed siginfo_t is valid.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-    if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() == ErrorKind::Interrupted {
-            return Ok(false);
-        }
-        return Err(anyhow!(error).context("waiting for the stage"));
-    }
-    // SAFETY: waitid filled in the pid of an exited child, or left it zero.
-    Ok(unsafe { info.si_pid() } != 0)
-}
-
-/// Whether a process is left in the group `pgid`.
-fn group_alive(pgid: libc::pid_t) -> bool {
-    // SAFETY: kill with signal 0 only checks that the group exists.
-    unsafe { libc::kill(-pgid, 0) == 0 }
 }
 
 #[cfg(test)]

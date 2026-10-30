@@ -13,18 +13,38 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
-use crate::gitea::{Repo, fetch, git};
+use crate::gitea::{Done, Repo, fetch, git};
+use crate::merge;
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
+use crate::process;
 use crate::project::{self, root_hash, state_dir};
-use crate::{process, test};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Create the worktree .claude/worktrees/NAME on a new branch from origin's default branch.
     Start { name: String },
     /// After the task's PR merged, delete its branches, its worktree and runtime/NAME/.
-    Land { name: String },
+    Land {
+        name: String,
+        /// Throw the task's work away unmerged: close its open PR, delete its branches, its
+        /// worktree and runtime/NAME/. Only after the owner chose to drop that work.
+        #[arg(long)]
+        drop: bool,
+    },
+    /// Merge origin's default branch into the task's branch; with --check, only predict it.
+    Sync {
+        /// The task whose worktree to sync, the current worktree by default; with --check, the
+        /// branches or task names to check, the current branch by default.
+        #[arg(value_name = "NAME|BRANCH")]
+        targets: Vec<String>,
+        /// Change nothing: say whether each branch merges cleanly.
+        #[arg(long)]
+        check: bool,
+        /// With --check, the ref to merge into instead of origin's default branch.
+        #[arg(long, value_name = "REF", requires = "check")]
+        onto: Option<String>,
+    },
 }
 
 /// `[task]` in kit.toml.
@@ -45,13 +65,19 @@ pub struct TaskConfig {
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Start { name } => start(ctx, &name),
-        Command::Land { name } => {
+        Command::Land { name, drop } => {
             let repo = Repo::find(ctx)?;
             let project = ctx.project.as_ref().context("no project")?;
             let task = Task::new(&repo.root, &project.config.task, &name)?;
-            let task = task.checked_out(project.config_path.is_some())?;
+            let has_config = project.config_path.is_some();
+            // A drop deletes unmerged work, so it takes only the branch start named.
+            let task = if drop { task.started(has_config)? } else { task.checked_out(has_config)? };
             let cwd = std::env::current_dir().context("reading the current directory")?;
-            let steps = land(&task, &cwd, |branch| pr::latest(&repo, branch))?;
+            let steps = if drop {
+                discard(&task, &cwd, |branch| pr::close_open(&repo, branch))?
+            } else {
+                land(&task, &cwd, |branch| pr::latest(&repo, branch))?
+            };
             if ctx.json {
                 print_json(&steps)?;
             } else {
@@ -64,7 +90,77 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             }
             match steps.iter().filter(|step| step.action == "kept").count() {
                 0 => Ok(()),
+                kept if drop => bail!("{kept} kept: the task is not fully dropped"),
                 kept => bail!("{kept} kept: the task is not fully landed"),
+            }
+        }
+        Command::Sync { targets, check: true, onto } => {
+            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let config = project.config_path.is_some().then_some(&project.config.task);
+            let checked = check(&project.root, config, &targets, onto.as_deref())?;
+            if ctx.json {
+                print_json(&checked)?;
+            } else {
+                for each in &checked {
+                    let (branch, onto) = (&each.branch, &each.onto);
+                    match (&each.error, each.conflicts.as_slice()) {
+                        (Some(error), _) => println!("{branch} error: {error}"),
+                        (None, []) => println!("{branch} clean, {} behind {onto}", each.behind),
+                        (None, files) => {
+                            println!("{branch} conflicts with {onto}: {}", files.join(", "))
+                        }
+                    }
+                }
+            }
+            let failed = |each: &&Checked| each.error.is_some() || !each.conflicts.is_empty();
+            match checked.iter().filter(failed).count() {
+                0 => Ok(()),
+                n => bail!("{n} of {} branches do not merge cleanly", checked.len()),
+            }
+        }
+        Command::Sync { targets, check: false, .. } => {
+            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let dir = match targets.as_slice() {
+                [] => project.root.clone(),
+                [name] => {
+                    let home = Task::new(&project.root, &project.config.task, name)?.home();
+                    let mut linked = worktrees(&project.root)?.into_iter().skip(1);
+                    if !home.is_dir() || !linked.any(|worktree| worktree.at(&home)) {
+                        return Err(usage(format!("{}: no worktree of {name}", home.display())));
+                    }
+                    home
+                }
+                _ => return Err(usage("sync takes one NAME; give several branches to --check")),
+            };
+            let synced = sync(&dir)?;
+            let onto = format!("{} {}", synced.onto, short(&synced.sha));
+            if ctx.json {
+                print_json(&synced)?;
+            } else if synced.commits == 0 {
+                println!("{} up to date with {onto}", synced.branch);
+            } else if synced.conflicts.is_empty() {
+                let (commits, files) = (synced.commits, synced.files);
+                println!("merged {onto} into {}: {commits} commits, {files} files", synced.branch);
+            } else {
+                for conflict in &synced.conflicts {
+                    let ranges: Vec<String> = conflict
+                        .lines
+                        .iter()
+                        .map(|(start, end)| format!("{start}-{end}"))
+                        .collect();
+                    match ranges.is_empty() {
+                        true => println!("conflict {}: {}", conflict.path, conflict.kind),
+                        false => println!("conflict {}: {}", conflict.path, ranges.join(", ")),
+                    }
+                }
+            }
+            match synced.conflicts.len() {
+                0 => Ok(()),
+                n => bail!(
+                    "merging {onto} into {}: {n} files conflict; resolve them and commit, or \
+                     git merge --abort",
+                    synced.branch
+                ),
             }
         }
     }
@@ -101,9 +197,7 @@ impl Task {
     /// the task itself adds, so its settings count only without those, and a checkout without
     /// kit.toml (`has_config` false) takes origin's, as `start` did.
     fn checked_out(self, has_config: bool) -> Result<Task> {
-        let home = self.home();
-        let mut linked = worktrees(&self.root)?.into_iter().skip(1);
-        if let Some(worktree) = linked.find(|worktree| worktree.at(&home)) {
+        if let Some(worktree) = self.worktree()? {
             if let Some(branch) = worktree.branch {
                 return Ok(Task { branch, ..self });
             }
@@ -114,11 +208,23 @@ impl Task {
                 return Task::new(&self.root, &config.task, &self.name);
             }
         }
+        self.started(has_config)
+    }
+
+    /// The task as `start` named it, whatever its worktree has checked out: by the kit.toml
+    /// around the current directory (`has_config`), else by origin's.
+    fn started(self, has_config: bool) -> Result<Task> {
         if has_config {
             return Ok(self);
         }
         let remote = fetch(&self.root, &default_branch(&self.root)?)?;
         Task::new(&self.root, &remote_config(&self.root, &remote)?, &self.name)
+    }
+
+    /// The linked worktree at `.claude/worktrees/NAME`, if git lists one.
+    fn worktree(&self) -> Result<Option<Worktree>> {
+        let home = self.home();
+        Ok(worktrees(&self.root)?.into_iter().skip(1).find(|worktree| worktree.at(&home)))
     }
 }
 
@@ -257,19 +363,18 @@ fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()>
     Ok(())
 }
 
-/// The leader of the process group the temporary worktree's bootstrap commands run in: a `cat`
-/// on a pipe kit holds, so it ends with kit. Unreaped until kit ends the group, it keeps the
-/// group's id from passing to another process.
+/// The leader of the process group the temporary worktree's bootstrap commands run in: a shell
+/// reading a pipe kit holds, which kills its whole group once the pipe closes, so the group
+/// ends with kit also when kit is killed with SIGKILL. Unreaped until kit ends the group, it
+/// keeps the group's id from passing to another process.
 static GROUP: Mutex<Option<Child>> = Mutex::new(None);
 
 /// Starts the bootstrap's process group and returns its id.
 fn start_group() -> Result<i32> {
-    let leader = Process::new("cat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .context("starting the bootstrap's process group")?;
+    let mut sentinel = Process::new("sh");
+    sentinel.args(["-c", "cat >/dev/null; kill -9 0"]);
+    sentinel.stdin(Stdio::piped()).stdout(Stdio::null()).process_group(0);
+    let leader = sentinel.spawn().context("starting the bootstrap's process group")?;
     let pgid = i32::try_from(leader.id())?;
     *GROUP.lock().unwrap_or_else(PoisonError::into_inner) = Some(leader);
     Ok(pgid)
@@ -280,7 +385,7 @@ fn start_group() -> Result<i32> {
 fn end_group() {
     let leader = GROUP.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(mut leader) = leader
-        && let Err(error) = test::stop_group(&mut leader)
+        && let Err(error) = process::stop_group(&mut leader)
     {
         let _ = writeln!(
             std::io::stderr(),
@@ -489,15 +594,16 @@ fn remove_worktree(root: &Path, worktree: &Worktree, pr: &Landing) -> Result<(),
     git(root, &["worktree", "remove", &path]).map(drop).map_err(|error| error.to_string())
 }
 
-/// Deletes what the merged task left: the remote branch, the worktree, the local branch and
-/// `runtime/NAME/`, each only when nothing in it is lost. `lookup` finds the branch's PR.
-fn land(
-    task: &Task,
-    cwd: &Path,
-    lookup: impl FnOnce(&str) -> Result<Option<Landing>>,
-) -> Result<Vec<Step>> {
+/// `path` with symbolic links resolved, when it exists.
+fn real(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The task's own worktree and the paths of the other worktrees with its branch checked out,
+/// after the checks `land` and `--drop` make before anything else: exit 2 when `cwd` is inside
+/// the task's worktree, or when the branch is origin's default branch or the main checkout's.
+fn guard(task: &Task, cwd: &Path) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
     let (root, branch) = (&task.root, task.branch.as_str());
-    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let home = task.home();
     // Only the linked worktree at the task's path is removed, even on a detached HEAD; another
     // one with the task's branch checked out stays, and keeps the branch.
@@ -526,6 +632,47 @@ fn land(
             "{branch} is origin's default branch or the main checkout's branch, not a task"
         )));
     }
+    Ok((own, others))
+}
+
+/// The SHA of `branch` on origin, by `git ls-remote`; none when origin has no such branch.
+fn remote_sha(root: &Path, branch: &str) -> Result<Option<String>> {
+    let reference = format!("refs/heads/{branch}");
+    let heads = git(root, &["ls-remote", "--heads", "origin", &reference])?;
+    Ok(heads.lines().find_map(|line| {
+        let (sha, name) = line.split_once('\t')?;
+        (name == reference).then(|| sha.to_owned())
+    }))
+}
+
+/// Deletes `branch` on origin at `sha` only: the lease refuses a push that landed on the branch
+/// after ls-remote. `what` names it in the step.
+fn delete_remote(root: &Path, branch: &str, sha: &str, what: String) -> Step {
+    let lease = format!("--force-with-lease=refs/heads/{branch}:{sha}");
+    match git(root, &["push", "-q", "origin", &lease, "--delete", branch]) {
+        Ok(_) => step("deleted", what, None),
+        Err(error) => step("kept", what, Some(error.to_string())),
+    }
+}
+
+/// A `kept` step for each other worktree with `branch` checked out.
+fn kept_elsewhere(steps: &mut Vec<Step>, branch: &str, others: &[PathBuf]) {
+    for path in others {
+        let reason = format!("{branch} is checked out there");
+        steps.push(step("kept", path.display().to_string(), Some(reason)));
+    }
+}
+
+/// Deletes what the merged task left: the remote branch, the worktree, the local branch and
+/// `runtime/NAME/`, each only when nothing in it is lost. `lookup` finds the branch's PR.
+fn land(
+    task: &Task,
+    cwd: &Path,
+    lookup: impl FnOnce(&str) -> Result<Option<Landing>>,
+) -> Result<Vec<Step>> {
+    let (root, branch) = (&task.root, task.branch.as_str());
+    let home = task.home();
+    let (own, others) = guard(task, cwd)?;
     let pr = lookup(branch)?.ok_or_else(|| anyhow!("{branch} has no PR"))?;
     if !pr.merged {
         bail!("#{} from {branch} is {}, not merged: nothing deleted", pr.number, pr.state);
@@ -536,21 +683,11 @@ fn land(
     let mut steps = Vec::new();
 
     let remote = format!("origin/{branch}");
-    let heads = git(root, &["ls-remote", "--heads", "origin", &format!("refs/heads/{branch}")])?;
-    let sha = heads.lines().find_map(|line| {
-        let (sha, name) = line.split_once('\t')?;
-        (name == format!("refs/heads/{branch}")).then(|| sha.to_owned())
-    });
-    steps.push(match sha {
+    steps.push(match remote_sha(root, branch)? {
         None => step("skipped", remote, Some("not on origin".into())),
         // The head the PR merged, or a commit in the base: deleting it loses nothing.
         Some(sha) if sha == pr.head_sha || in_base(&sha) => {
-            // The lease refuses a push that landed on the branch after ls-remote.
-            let lease = format!("--force-with-lease=refs/heads/{branch}:{sha}");
-            match git(root, &["push", "-q", "origin", &lease, "--delete", branch]) {
-                Ok(_) => step("deleted", remote, None),
-                Err(error) => step("kept", remote, Some(error.to_string())),
-            }
+            delete_remote(root, branch, &sha, remote)
         }
         Some(sha) => step("kept", remote, Some(format!("at {sha}, past the merged head"))),
     });
@@ -571,10 +708,7 @@ fn land(
             stays
         }
     };
-    for path in &others {
-        let reason = format!("{branch} is checked out there");
-        steps.push(step("kept", path.display().to_string(), Some(reason)));
-    }
+    kept_elsewhere(&mut steps, branch, &others);
 
     let local = format!("branch {branch}");
     let reference = format!("refs/heads/{branch}");
@@ -590,11 +724,140 @@ fn land(
             Err(error) => step("kept", local, Some(error.to_string())),
         }
     });
+    steps.push(remove_runtime(task, cwd, worktree_stays, &others));
+    Ok(steps)
+}
 
+/// Deletes a task whose work was dropped, unmerged: closes its open PR through `close`, then
+/// deletes the remote branch, the worktree, the local branch and `runtime/NAME/`, naming the
+/// branches' tips so they can be restored. A worktree with changes or untracked files refuses
+/// it before anything goes.
+fn discard(
+    task: &Task,
+    cwd: &Path,
+    close: impl FnOnce(&str) -> Result<Option<Done>>,
+) -> Result<Vec<Step>> {
+    let (root, branch) = (&task.root, task.branch.as_str());
+    let (own, others) = guard(task, cwd)?;
+    // Another branch in the task's worktree is another task's work, whatever its PR.
+    if let Some(Worktree { path, branch: Some(other), .. }) = &own
+        && other != branch
+    {
+        return Err(usage(format!(
+            "{} has {other} checked out, not the task's branch {branch}: nothing deleted",
+            path.display()
+        )));
+    }
+    // Everything that refuses or keeps is decided before the PR closes or a branch goes. A
+    // worktree whose folder was deleted by hand holds nothing to lose.
+    let present = own.as_ref().filter(|own| fs::symlink_metadata(&own.path).is_ok());
+    if let Some(worktree) = present {
+        let status = git(&worktree.path, &["status", "--porcelain", "--untracked-files=all"])?;
+        if !status.is_empty() {
+            bail!(
+                "{} has changes or untracked files: nothing deleted\n{status}",
+                worktree.path.display()
+            );
+        }
+    }
+    let remote_tip = remote_sha(root, branch)?;
+    let worktree_kept = match present {
+        Some(worktree) if worktree.branch.is_none() => {
+            outside_tips(root, branch, worktree.head.as_deref(), remote_tip.as_deref())?
+        }
+        _ => None,
+    };
+
+    let mut steps = Vec::new();
+    steps.push(match close(branch)? {
+        Some(done) => step("closed", format!("#{} {}", done.number, done.url), None),
+        None => step("skipped", format!("PR of {branch}"), Some("none open".into())),
+    });
+
+    // From here on an error keeps the item, so the lines above still print.
+    let remote = format!("origin/{branch}");
+    steps.push(match &remote_tip {
+        None => step("skipped", remote, Some("not on origin".into())),
+        Some(sha) => delete_remote(root, branch, sha, format!("{remote} at {sha}")),
+    });
+
+    let worktree_stays = match own {
+        None => {
+            steps.push(step("skipped", task.home().display().to_string(), Some("none".into())));
+            false
+        }
+        Some(worktree) => {
+            let path = worktree.path.to_string_lossy();
+            let what = match &worktree.head {
+                Some(head) if worktree.branch.is_none() => format!("{path} at {head}"),
+                _ => path.to_string(),
+            };
+            let removed = match worktree_kept {
+                Some(reason) => Err(reason),
+                None => git(root, &["worktree", "remove", &path]).map_err(|e| e.to_string()),
+            };
+            let (removed, stays) = match removed {
+                Ok(_) => (step("deleted", what, None), false),
+                Err(reason) => (step("kept", what, Some(reason)), true),
+            };
+            steps.push(removed);
+            stays
+        }
+    };
+    kept_elsewhere(&mut steps, branch, &others);
+
+    let reference = format!("refs/heads/{branch}");
+    steps.push(match git(root, &["rev-parse", "--verify", "-q", &reference]) {
+        Err(_) => step("skipped", format!("branch {branch}"), Some("none".into())),
+        Ok(sha) => {
+            let local = format!("branch {branch} at {sha}");
+            if let Some(path) = others.first() {
+                step("kept", local, Some(format!("checked out in {}", path.display())))
+            } else {
+                match git(root, &["branch", "-q", "-D", branch]) {
+                    Ok(_) => step("deleted", local, None),
+                    Err(error) => step("kept", local, Some(error.to_string())),
+                }
+            }
+        }
+    });
+    steps.push(remove_runtime(task, cwd, worktree_stays, &others));
+    Ok(steps)
+}
+
+/// Why the task's worktree on a detached `head` stays in a drop: the HEAD is in neither the
+/// local branch nor origin's tip, which the drop prints and which would restore it, so it may
+/// hold a later task with the same name. None when it is in one of them.
+fn outside_tips(
+    root: &Path,
+    branch: &str,
+    head: Option<&str>,
+    remote_tip: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(head) = head else { return Ok(Some("git lists no HEAD for it".into())) };
+    let mut tips = vec![format!("refs/heads/{branch}")];
+    if let Some(sha) = remote_tip {
+        // The tip ls-remote showed may not be here yet.
+        if git(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_err() {
+            git(root, &["fetch", "-q", "origin", &format!("refs/heads/{branch}")])?;
+        }
+        tips.push(sha.to_owned());
+    }
+    let inside =
+        tips.iter().any(|tip| git(root, &["merge-base", "--is-ancestor", head, tip]).is_ok());
+    Ok((!inside).then(|| format!("HEAD {head} is not in {branch} or origin/{branch}")))
+}
+
+/// Removes `runtime/NAME/` when it exists, git ignores it and nothing keeps it: the task's
+/// worktree staying (`worktree_stays`; it may hold a later task with the same name, which owns
+/// the folder), another worktree with the branch, the current directory inside it, a symbolic
+/// link, or kit's own output directory.
+fn remove_runtime(task: &Task, cwd: &Path, worktree_stays: bool, others: &[PathBuf]) -> Step {
+    let (root, branch) = (&task.root, &task.branch);
     let relative = format!("runtime/{}/", task.name);
     let runtime = root.join(&relative);
     let link = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
-    steps.push(if fs::symlink_metadata(&runtime).is_err() {
+    if fs::symlink_metadata(&runtime).is_err() {
         step("skipped", relative, Some("none".into()))
     } else if same(&runtime, &root.join("runtime/kit")) {
         // By file: on macOS, which ignores case, runtime/KIT/ is runtime/kit/.
@@ -615,8 +878,209 @@ fn land(
             Ok(()) => step("deleted", relative, None),
             Err(error) => step("kept", relative, Some(error.to_string())),
         }
-    });
-    Ok(steps)
+    }
+}
+
+/// What `task sync` did: `commits` of `onto` at `sha` merged into `branch`, changing `files`, or
+/// the files left in conflict.
+#[derive(Serialize)]
+struct Synced {
+    branch: String,
+    onto: String,
+    sha: String,
+    commits: u64,
+    files: usize,
+    conflicts: Vec<Conflict>,
+}
+
+/// An unmerged file: how it conflicts and the lines of its conflict markers.
+#[derive(Serialize)]
+struct Conflict {
+    path: String,
+    kind: &'static str,
+    lines: Vec<(usize, usize)>,
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+fn current_branch(dir: &Path) -> Option<String> {
+    git(dir, &["symbolic-ref", "-q", "--short", "HEAD"]).ok()
+}
+
+/// Merges origin's default branch, fetched, into the branch of the worktree at `dir`. It never
+/// stashes, rebases or pushes; a conflict leaves the merge in progress.
+fn sync(dir: &Path) -> Result<Synced> {
+    let branch = current_branch(dir)
+        .ok_or_else(|| usage(format!("{}: HEAD is detached, not on a branch", dir.display())))?;
+    if git(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+        return Err(usage(format!(
+            "{}: a merge is in progress; finish it with git commit or git merge --abort",
+            dir.display()
+        )));
+    }
+    let base = default_branch(dir)?;
+    if branch == base {
+        return Err(usage(format!("{branch} is origin's default branch, not a task")));
+    }
+    let changed = git(dir, &["diff", "--name-only", "HEAD", "--"])?;
+    if !changed.is_empty() {
+        bail!(
+            "{branch} has uncommitted changes; commit them first, sync never stashes:\n{changed}"
+        );
+    }
+    let remote = fetch(dir, &base)?;
+    let sha = git(dir, &["rev-parse", &remote])?;
+    let commits = merge::behind(dir, "HEAD", &sha)?;
+    let onto = format!("origin/{base}");
+    let mut synced = Synced { branch, onto, sha, commits, files: 0, conflicts: Vec::new() };
+    if commits == 0 {
+        return Ok(synced);
+    }
+    let old = git(dir, &["rev-parse", "HEAD"])?;
+    // The SHA counted above, with the message `git merge origin/main` writes.
+    let message = format!("Merge remote-tracking branch '{}' into {}", synced.onto, synced.branch);
+    if let Err(error) = git(dir, &["merge", "-q", "--no-edit", "-m", &message, &synced.sha]) {
+        // A merge git refused to start, or one that stopped on something other than a
+        // conflict (a hook), is git's error.
+        if git(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_err() {
+            return Err(error);
+        }
+        synced.conflicts = conflicts(dir)?;
+        if synced.conflicts.is_empty() {
+            return Err(error.context("the merge is in progress"));
+        }
+        return Ok(synced);
+    }
+    synced.files = git(dir, &["diff", "--name-only", &old, "HEAD", "--"])?.lines().count();
+    Ok(synced)
+}
+
+/// The unmerged files of the merge in progress at `dir`, from the stages the index holds.
+fn conflicts(dir: &Path) -> Result<Vec<Conflict>> {
+    let mut stages: Vec<(String, [bool; 3])> = Vec::new();
+    for entry in git(dir, &["ls-files", "-u", "-z"])?.split('\0') {
+        // `MODE SHA STAGE\tPATH`
+        let Some((meta, path)) = entry.split_once('\t') else { continue };
+        let Some(stage) = meta.rsplit(' ').next().and_then(|s| s.parse::<usize>().ok()) else {
+            continue;
+        };
+        if !(1..=3).contains(&stage) {
+            continue;
+        }
+        match stages.last_mut() {
+            Some((last, held)) if last == path => held[stage - 1] = true,
+            _ => {
+                let mut held = [false; 3];
+                held[stage - 1] = true;
+                stages.push((path.to_owned(), held));
+            }
+        }
+    }
+    Ok(stages
+        .into_iter()
+        .map(|(path, held)| {
+            let kind = match held {
+                [true, true, true] => "both modified",
+                [false, true, true] => "both added",
+                [true, true, false] => "deleted by them",
+                [true, false, true] => "deleted by us",
+                [false, true, false] => "added by us",
+                [false, false, true] => "added by them",
+                _ => "both deleted",
+            };
+            // Only a file both sides changed has markers; a binary one has none either.
+            let lines = match held[1] && held[2] {
+                true => merge::markers(dir, &path),
+                false => Vec::new(),
+            };
+            Conflict { path, kind, lines }
+        })
+        .collect())
+}
+
+/// What `task sync --check` predicts for one branch, or why it could not.
+#[derive(Serialize)]
+struct Checked {
+    branch: String,
+    onto: String,
+    behind: u64,
+    conflicts: Vec<String>,
+    error: Option<String>,
+}
+
+/// Predicts with `git merge-tree` whether each of `branches`, the current one by default, merges
+/// cleanly into `onto`, origin's default branch by default; only remote-tracking refs and
+/// objects change. A NAME that is no commit stands for the task's branch, with the
+/// `branch_prefix` of `config`, or of origin's kit.toml without one, as `start` takes it.
+fn check(
+    dir: &Path,
+    config: Option<&TaskConfig>,
+    branches: &[String],
+    onto: Option<&str>,
+) -> Result<Vec<Checked>> {
+    let commit = |name: &str| {
+        git(dir, &["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")])
+            .map_err(|_| usage(format!("{name}: no such branch or commit")))
+    };
+    let (onto, target) = match onto.map(|name| (name, name.strip_prefix("origin/"))) {
+        None | Some((_, Some("HEAD"))) => {
+            let remote = fetch(dir, &default_branch(dir)?)?;
+            (remote.trim_start_matches("refs/remotes/").to_owned(), commit(&remote)?)
+        }
+        Some((name, Some(branch))) => {
+            let remote = fetch(dir, branch).map_err(|error| {
+                // Only origin answering without the branch is a bad --onto; a network or
+                // access failure is git's error.
+                let head = format!("refs/heads/{branch}");
+                match git(dir, &["ls-remote", "--heads", "origin", &head]) {
+                    Ok(list) if list.is_empty() => usage(format!("--onto {name}: not on origin")),
+                    _ => error,
+                }
+            })?;
+            (name.to_owned(), commit(&remote)?)
+        }
+        Some((name, None)) => (name.to_owned(), commit(name)?),
+    };
+    let mut prefix = None;
+    let mut names = Vec::new();
+    for name in branches {
+        if commit(name).is_ok() {
+            names.push(name.clone());
+            continue;
+        }
+        if prefix.is_none() {
+            prefix = Some(match config {
+                Some(config) => config.branch_prefix.clone(),
+                None => remote_config(dir, &fetch(dir, &default_branch(dir)?)?)?.branch_prefix,
+            });
+        }
+        let task = format!("refs/heads/{}{name}", prefix.as_deref().unwrap_or_default());
+        names.push(match commit(&task) {
+            Ok(_) => task.trim_start_matches("refs/heads/").to_owned(),
+            Err(_) => name.clone(),
+        });
+    }
+    if names.is_empty() {
+        names.push(current_branch(dir).unwrap_or_else(|| "HEAD".into()));
+    }
+    let commits = names.iter().map(|branch| commit(branch)).collect::<Result<Vec<_>>>()?;
+    let mut checked = Vec::new();
+    for (branch, sha) in names.into_iter().zip(commits) {
+        let onto = onto.clone();
+        // A merge git refuses, such as of unrelated histories, fails this branch only.
+        checked.push(match merge::predict(dir, &sha, &target)? {
+            Ok(prediction) => {
+                let behind = merge::behind(dir, &sha, &target)?;
+                Checked { branch, onto, behind, conflicts: prediction.conflicts, error: None }
+            }
+            Err(error) => {
+                Checked { branch, onto, behind: 0, conflicts: Vec::new(), error: Some(error) }
+            }
+        });
+    }
+    Ok(checked)
 }
 
 #[cfg(test)]
@@ -877,6 +1341,71 @@ mod tests {
         assert!(!run(&fixture.task.root, &["worktree", "list"]).contains("t1"));
     }
 
+    /// A closed PR, as `pr::close_open` reports it.
+    fn closed(_: &str) -> Result<Option<Done>> {
+        Ok(Some(Done { number: 7, action: "closed", url: "pulls/7".into(), detail: None }))
+    }
+
+    #[test]
+    fn drop_deletes_the_unmerged_task() {
+        let fixture = fixture("drop", false);
+        let steps = discard(&fixture.task, &fixture.dir, closed).unwrap();
+        assert_eq!(
+            Fixture::actions(&steps),
+            ["closed", "deleted", "deleted", "deleted", "deleted"]
+        );
+        assert_eq!(steps[0].what, "#7 pulls/7");
+        let head = &fixture.head;
+        assert_eq!(steps[1].what, format!("origin/t1 at {head}"));
+        assert_eq!(steps[3].what, format!("branch t1 at {head}"));
+        let (local, remote) = fixture.branches();
+        assert!(local.is_empty() && !remote.contains("t1"));
+        assert!(!fixture.worktree.exists() && !fixture.task.root.join("runtime/t1").exists());
+    }
+
+    #[test]
+    fn drop_refuses_untracked_file() {
+        let fixture = fixture("drop-untracked", false);
+        fs::create_dir_all(fixture.worktree.join("new")).unwrap();
+        fs::write(fixture.worktree.join("new/draft"), "unsaved").unwrap();
+        let result = discard(&fixture.task, &fixture.dir, |_| panic!("closed the PR"));
+        assert!(format!("{:#}", result.err().unwrap()).contains("new/draft"));
+        let (local, remote) = fixture.branches();
+        assert!(!local.is_empty() && remote.contains("refs/heads/t1"));
+        assert!(fixture.worktree.join("new/draft").exists());
+        assert!(fixture.task.root.join("runtime/t1/log").exists());
+    }
+
+    #[test]
+    fn drop_refuses_what_is_not_the_task() {
+        let fixture = fixture("drop-base", false);
+        let root = &fixture.task.root;
+        let task = Task::new(root, &TaskConfig::default(), "main").unwrap();
+        assert!(discard(&task, &fixture.dir, |_| panic!("closed the PR")).is_err());
+        assert!(fixture.branches().1.contains("refs/heads/main"));
+        // Another task's branch in the task's worktree.
+        run(&fixture.worktree, &["checkout", "-q", "-b", "other"]);
+        let task = Task::new(root, &TaskConfig::default(), "t1").unwrap().started(true);
+        let result = discard(&task.unwrap(), &fixture.dir, |_| panic!("closed the PR"));
+        assert!(format!("{:#}", result.err().unwrap()).contains("other"));
+        assert!(fixture.worktree.exists() && !run(root, &["branch", "--list", "other"]).is_empty());
+        assert!(fixture.branches().1.contains("refs/heads/t1"));
+        // The task's kit.toml, even a broken one, does not rename what start named.
+        fs::write(fixture.worktree.join("kit.toml"), "[task]\nbranch_prefix = 1\n").unwrap();
+        let task = Task::new(root, &TaskConfig::default(), "t1").unwrap().started(true);
+        assert_eq!(task.unwrap().branch, "t1");
+    }
+
+    #[test]
+    fn drop_keeps_a_detached_worktree_with_other_work() {
+        let fixture = fixture("drop-detached", false);
+        run(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        run(&fixture.worktree, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        let steps = discard(&fixture.task, &fixture.dir, closed).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["closed", "deleted", "kept", "deleted", "kept"]);
+        assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
+    }
+
     #[test]
     fn cwd_inside_the_worktree_refuses() {
         let fixture = fixture("inside", true);
@@ -884,5 +1413,62 @@ mod tests {
         let result = land(&fixture.task, &inside, |_| panic!("looked up the PR"));
         assert!(result.is_err());
         assert!(fixture.worktree.exists() && fixture.branches().1.contains("refs/heads/t1"));
+    }
+
+    /// The task `t1` one commit behind origin's main, which wrote `file`; the clone's config
+    /// has the identity sync's merge commit needs.
+    fn behind(label: &str, file: &str, text: &str) -> Fixture {
+        let fixture = fixture(label, false);
+        let root = &fixture.task.root;
+        run(root, &["config", "user.name", "kit"]);
+        run(root, &["config", "user.email", "kit@localhost"]);
+        run(root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join(file), text).unwrap();
+        run(root, &["add", file]);
+        run(root, &["commit", "-q", "-m", "main"]);
+        run(root, &["push", "-q", "origin", "main"]);
+        fixture
+    }
+
+    #[test]
+    fn sync_merges_origin_without_pushing() {
+        let fixture = behind("sync", "other", "main\n");
+        let synced = sync(&fixture.worktree).unwrap();
+        assert_eq!((synced.commits, synced.files, synced.conflicts.len()), (1, 1, 0));
+        assert_eq!(run(&fixture.worktree, &["rev-parse", "HEAD^2"]), synced.sha);
+        let remote = run(&fixture.task.root, &["ls-remote", "--heads", "origin", "t1"]);
+        assert!(remote.starts_with(&fixture.head));
+        assert_eq!(sync(&fixture.worktree).unwrap().commits, 0);
+    }
+
+    #[test]
+    fn sync_refuses_uncommitted_changes() {
+        let fixture = behind("dirty-sync", "other", "main\n");
+        fs::write(fixture.worktree.join("work"), "draft\n").unwrap();
+        let Err(error) = sync(&fixture.worktree) else { panic!("synced with changes") };
+        assert!(error.to_string().ends_with("\nwork"));
+        assert_eq!(run(&fixture.worktree, &["rev-parse", "HEAD"]), fixture.head);
+        assert_eq!(fs::read_to_string(fixture.worktree.join("work")).unwrap(), "draft\n");
+    }
+
+    #[test]
+    fn conflict_is_predicted_then_left_to_resolve() {
+        let fixture = behind("conflict", "work", "a\nmain\n");
+        let dir = &fixture.worktree;
+        let state = || {
+            let args: [&[&str]; 3] = [&["rev-parse", "HEAD"], &["status", "-s"], &["for-each-ref"]];
+            args.map(|args| run(dir, args))
+        };
+        let before = state();
+        let checked = check(dir, Some(&TaskConfig::default()), &[], None).unwrap();
+        assert_eq!((checked[0].branch.as_str(), checked[0].behind), ("t1", 1));
+        assert_eq!(checked[0].conflicts, ["work"]);
+        assert_eq!(state(), before);
+        let synced = sync(dir).unwrap();
+        let conflict = &synced.conflicts[0];
+        assert_eq!((conflict.path.as_str(), conflict.kind), ("work", "both added"));
+        assert_eq!((conflict.lines.len(), conflict.lines[0].0), (1, 1));
+        assert!(run(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).len() == 40);
+        assert!(sync(dir).is_err());
     }
 }

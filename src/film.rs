@@ -8,7 +8,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{Child, Command as Process, Stdio};
@@ -679,10 +678,8 @@ impl Encoder {
         command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf.to_string()]);
         command.args(["-pix_fmt", "yuv420p", "-profile:v", "high", "-fps_mode", "cfr"]);
         command.args(["-movflags", "+faststart", "-f", "mp4"]).arg(tools::ffmpeg_url(temp));
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .process_group(0)
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        process::own_group(&mut command)
             .spawn()
             .with_context(|| format!("starting {}", ffmpeg.display()))
     }
