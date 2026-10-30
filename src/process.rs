@@ -518,6 +518,9 @@ pub enum Stop {
     /// SIGKILL to the group at once on a timeout, a signal or an error, and to what the leader
     /// left behind after it exits, so a check that runs again and again leaves nothing running.
     Sweep,
+    /// SIGKILL to the leader alone on a timeout, a signal or an error, and nothing else in its
+    /// group, as the ControlMaster an ssh forked and its ProxyCommand, which later ssh calls use.
+    Leader,
 }
 
 /// Waits for the group's leader, `child`, until `deadline` or a signal, then ends its process
@@ -535,7 +538,13 @@ pub fn finish(
     let exited = matches!(end, Ok(End::Exited));
     let status = match (stop, exited) {
         (Stop::Grace | Stop::Leave, false) => stop_group(child),
-        (Stop::Kill | Stop::Leave, true) => {
+        (Stop::Kill | Stop::Leave | Stop::Leader, true) => {
+            child.wait().with_context(|| format!("waiting for pid {pid}"))
+        }
+        // Not reaped yet, the pid is still the leader's.
+        (Stop::Leader, false) => {
+            // SAFETY: kill has no memory effects.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
             child.wait().with_context(|| format!("waiting for pid {pid}"))
         }
         // Not reaped yet, the leader still names its group: end the group, what the leader
