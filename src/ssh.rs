@@ -15,9 +15,9 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::capture::{interrupted, open_out, read_capped, signalled};
+use crate::capture::{ended, open_out, read_capped, settle, signalled};
 use crate::output::{missing, print_json, size, usage};
-use crate::process::{End, Stop};
+use crate::process::Stop;
 use crate::project::{stamp, words};
 use crate::shell::quote;
 use crate::{process, tools};
@@ -378,20 +378,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     // before it reaps ssh, whose pid names the group until then. An ssh that exits by itself
     // leaves its group alone: a ControlMaster it started still uses the ProxyCommand.
     let finished = process::finish(&mut child, start, deadline, Stop::Kill);
-    // From here a signal stops kit at once, also while it reads a long log; one that came
-    // before still counts, also when finish failed.
-    drop(signals);
-    let signal = process::interrupted();
-    if signal != 0 {
-        interrupted(&path, signal);
-    }
-    let (end, exit, seconds) = finished?;
-    let status = match end {
-        End::Exited => Some(exit),
-        End::TimedOut => None,
-        // The signal check above has exited already.
-        End::Interrupted => interrupted(&path, process::interrupted()),
-    };
+    let (status, seconds) = settle(&path, signals, finished)?;
     let _ = writer.join();
     let (lines, shown) = read_capped(&path, job.lines)?;
     let outcome = Outcome {
@@ -415,11 +402,8 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
             println!("{line}");
         }
         let mode = if outcome.write { "write" } else { "read" };
-        let ended = match (status, outcome.exit) {
-            (None, _) => format!("ssh stopped after {}s", job.timeout),
-            (_, Some(code)) => format!("exit {code} after {seconds:.1}s"),
-            (Some(status), None) => format!("{} after {seconds:.1}s", signalled(status)),
-        };
+        let ended = ended(status, seconds, job.timeout);
+        let ended = if status.is_none() { format!("ssh {ended}") } else { ended };
         println!(
             "{} {mode} {ended}: {} lines, {} in {}",
             outcome.host,
