@@ -1,11 +1,12 @@
 // kit probe's measurements of the page as it is now, a function of the --select selectors, the
 // --style properties, the --contrast selectors, whether the width is a phone's (for the tap
-// target and tiny text notes) and how many findings of a kind get a --crops picture (none by
-// default), and of sronly.js's test. The checks follow the page as drawn, open shadow roots and
-// slots included. The text checks skip text inside [role=img] and [inert], which is a picture or
-// out of use, hidden text, and text in an sr-only box, which is for screen readers; --contrast
-// measures the text inside [role=img] too.
-(({ selects, styles, contrasts = [], phone = false, crops = 0 }, sronly) => {
+// target and tiny text notes), how many findings of a kind get a --crops picture (none by
+// default) and the --ax selector, which only has to parse here, and of sronly.js's test. The
+// checks follow the page as drawn, open shadow roots and slots included. The text checks skip
+// text inside [role=img] and [inert], which is a picture or out of use, hidden text, and text in
+// an sr-only box, which is for screen readers; --contrast measures the text inside [role=img]
+// too.
+(({ selects, styles, contrasts = [], phone = false, crops = 0, ax = null }, sronly) => {
   // Flags the page cannot use fail before any measuring.
   for (const property of styles) {
     if (!property.startsWith('--') && !CSS.supports(property, 'inherit')) {
@@ -28,6 +29,8 @@
   // The --contrast selectors match in open shadow roots too, once all() can look there.
   const parsed = query('--contrast', contrasts);
   if (parsed.invalid) return parsed;
+  const axed = query('--ax', ax ? [ax] : []);
+  if (axed.invalid) return axed;
 
   const root = document.documentElement;
   const body = document.body;

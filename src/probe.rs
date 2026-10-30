@@ -2,8 +2,8 @@
 //! overflow with the elements that cause it, clipped text, buttons whose label wraps and, with
 //! `--contrast`, text of low contrast; notes are text cut with an ellipsis, headings that end
 //! with one word and, at a phone's width, small tap targets and tiny text. `--select` adds the
-//! boxes and computed styles of the elements it names. `--crops` saves a picture of each
-//! finding.
+//! boxes and computed styles of the elements it names, `--ax` the accessibility tree.
+//! `--crops` saves a picture of each finding.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -23,7 +23,9 @@ use crate::project::default_out;
 use crate::shot::url_stem;
 use crate::{dev, img, slot, tools};
 
-/// The measurements: a function of `{selects, styles, contrasts, phone, crops}` and `SRONLY`
+mod ax;
+
+/// The measurements: a function of `{selects, styles, contrasts, phone, crops, ax}` and `SRONLY`
 /// that returns a `Report`.
 const PROBE: &str = include_str!("probe.js");
 
@@ -76,6 +78,11 @@ pub struct Args {
     /// included; repeat it for more selectors.
     #[arg(long, value_name = "CSS")]
     contrast: Vec<String>,
+    /// Print the accessibility tree of the page, or with --ax=CSS of the first element that
+    /// matches.
+    #[arg(long, value_name = "CSS", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = "")]
+    ax: Option<String>,
     /// Wait until an element that matches a CSS selector is visible.
     #[arg(long, value_name = "CSS")]
     wait_for: Option<String>,
@@ -116,6 +123,12 @@ struct Report {
     /// One check per `--contrast` selector.
     contrast: Vec<Contrast>,
     selected: Vec<Selected>,
+    /// The `--ax` tree; none when its selector matches nothing.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    ax: Option<Vec<ax::Node>>,
+    /// The `--ax` selector that matches nothing.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    ax_unmatched: Option<String>,
     /// The page's width and height and its scroll, x and y.
     #[serde(skip_serializing)]
     frame: [f64; 4],
@@ -340,6 +353,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 "contrasts": args.contrast,
                 "phone": width < browser::PHONE,
                 "crops": shown,
+                "ax": args.ax,
             });
             let script = format!("({PROBE})({options}, {SRONLY})");
             // The visit's own deadline, which its work does not see. page::visit shares one
@@ -351,6 +365,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     Answer::Report(report) => *report,
                     Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
                 };
+                if let Some(selector) = &args.ax {
+                    match ax::tree(page, selector).await? {
+                        Some(tree) => report.ax = Some(tree),
+                        None => report.ax_unmatched = Some(selector.clone()),
+                    }
+                }
                 let mut failed = Vec::new();
                 if let Some(dir) = &crops {
                     let stem = dir.join(format!("{stem}-{width}"));
@@ -562,6 +582,7 @@ impl Report {
             + self.contrast.iter().map(|check| check.low.len()).sum::<usize>()
             + self.selected.iter().filter(|selected| selected.elements.is_empty()).count()
             + self.contrast.iter().filter(|check| check.matched == 0).count()
+            + usize::from(self.ax_unmatched.is_some())
     }
 
     /// The overflow line: how far the page scrolls sideways, or that overflow-x on html and
@@ -616,6 +637,9 @@ impl Report {
         }
         for check in self.contrast.iter().filter(|check| check.matched == 0) {
             lines.push(format!("contrast {}: no element matches", check.selector));
+        }
+        if let Some(selector) = &self.ax_unmatched {
+            lines.push(format!("ax {selector}: no element matches"));
         }
         if self.problems() == 0 {
             lines.push("no problems".into());
@@ -696,15 +720,34 @@ fn capped(lines: &mut Vec<String>, kind: &str, found: impl ExactSizeIterator<Ite
     }
 }
 
-/// One line per finding, each after its width, and each page warning once; or JSON.
+/// One line per finding, each after its width, then the `--ax` tree, and each page warning
+/// once; or JSON.
 fn print(json: bool, probes: &[Probe], styles: &[String]) -> Result<()> {
     if json {
         return print_json(&probes);
     }
     let mut warned = HashSet::new();
+    // The widths whose tree printed whole, with the tree.
+    let mut trees: Vec<(u32, &Vec<ax::Node>)> = Vec::new();
     for probe in probes {
+        let width = probe.width;
         for line in probe.report.lines(styles) {
-            println!("{} {line}", probe.width);
+            println!("{width} {line}");
+        }
+        if let Some(tree) = &probe.report.ax {
+            if let Some((earlier, _)) = trees.iter().find(|(_, earlier)| *earlier == tree) {
+                println!("{width} ax: as at {earlier}");
+            } else {
+                trees.push((width, tree));
+                for node in tree.iter().take(ax::SHOWN) {
+                    println!("{width} ax: {}", node.line());
+                }
+                if tree.is_empty() {
+                    println!("{width} ax: no nodes");
+                } else if tree.len() > ax::SHOWN {
+                    println!("{width} ax: {} more nodes", tree.len() - ax::SHOWN);
+                }
+            }
         }
         for warning in &probe.warnings {
             if warned.insert(warning) {
