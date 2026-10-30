@@ -1171,21 +1171,25 @@ pixel ratio other than 1, the `<img width height>` to show it at.
 
 ```
 $ kit render design/og/og.html --preset og --param 'headline=Pricing for teams and enterprises' --param image=../../public/images/art/feathers-1600.webp
-…/kit/render/og.png 1200x630 231 KB
+…/kit/render/og-971afc17.png 1200x630 231 KB
 $ kit render lockup.html --preset email --param name=AppDock
-…/kit/render/lockup.png 276x100 5 KB  <img width="138" height="50">
-…/kit/render/lockup-dark.png 276x100 4 KB  <img width="138" height="50">
+…/kit/render/lockup-43a01af0.png 276x100 5 KB  <img width="138" height="50">
+…/kit/render/lockup-43a01af0-dark.png 276x100 4 KB  <img width="138" height="50">
 $ kit render design/og/og.html --preset og --batch cards.json --out public/og
 public/og/pricing.png 1200x630 182 KB
 public/og/blog/first-post.png 1200x630 179 KB
 ```
 
-- **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
-  string and in `window.KIT_PARAMS`, with `kit film`'s switches: the template can read its
-  sibling files with XHR and `fetch` and the rules of its linked stylesheets, and text is
-  drawn unhinted, as Sundial's renderer draws it. Fonts and scripts from sibling folders load
-  either way. It waits for the network to go quiet, then for fonts, `window.ready` (a promise, or a function kit calls with the parameters) and the fonts it
-  adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
+- **HTML.** kit serves the template's project on 127.0.0.1, from a server inside the command
+  that stops with it, and Chromium opens the template there with the parameters in its query
+  string and in `window.KIT_PARAMS`. The server serves the root of the project the template
+  lies in, so `../../assets/…` links resolve and the template can read its linked
+  stylesheets' rules and fetch its sibling files; a template in no project, or in a dot
+  folder, gets only its own folder. Dot paths such as `.env` and `.git` are not served. A page
+  on `http://` cannot load `file://` URLs, so a template that links files by an absolute
+  `file://` URL loses them; link them by a relative path. It waits for the network to go
+  quiet, then for fonts, `window.ready` (a promise, or a function kit calls with the
+  parameters) and the fonts it adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
   or a short `--timeout` has used the time up. Fonts still loading are a warning, and so is
   a page that stopped answering after the capture, so that a reload could not be ruled out. A
   `window.ready` that rejects or does not settle, for a headline longer than the card holds,
@@ -1218,7 +1222,8 @@ public/og/blog/first-post.png 1200x630 179 KB
 - `--format png|png8|jpeg[:Q]|webp[:Q]`, or the extension of `--out`, picks the format.
   `png8` is a PNG of 256 colours that NeuQuant picks, with Floyd-Steinberg dithering. `webp`
   is lossless, and `webp:Q` lossy at quality Q, which Chromium encodes for an HTML template
-  and ffmpeg's libwebp for an SVG one (exit 3 without it). JPEG has no transparency, so
+  and ffmpeg's libwebp for an SVG one: without it, an asked-for `webp:Q` exits with 3 and the
+  `card` preset writes lossless WebP with a warning. JPEG has no transparency, so
   transparent pixels go on white; PNG and WebP keep them.
 - Files go to `render/` in the output directory, named after the template (`render` when its
   name has no letters, digits or underscores) and, with `--param`, a hash of the parameters'
@@ -1242,14 +1247,16 @@ Presets set defaults that the flags override:
   sharp, so art cards keep under 250 KB (a 1200×630 gradient: 180 KB, 320 KB in full colour);
   `--format png` gives full colour and `--format jpeg:90` Sundial's JPEG.
 - `card` writes lossy WebP at quality 86, as the projects' cards were, from an HTML or an SVG
-  template.
+  template; from an SVG without ffmpeg's libwebp it writes lossless WebP and warns.
 - `icons` draws a square SVG, such as `favicon.svg`, at each side of `--sizes`, by default
   16,32,180,1024, and `--out` is their directory. The 180 px icon is `apple-touch-icon.png`,
   16, 32 and 48 are `favicon-N.png`, and the others `icon-N.png`. `--bg COLOR` (as in
   `kit img`) fills the square behind the mark, and `--pad RATIO`, from 0 up to but not
   including 0.5, leaves that share of the side on each edge, so the mark takes (1 − 2·pad) of
-  it, centred: acme-dashboard's icons are `--sizes 180,192,512 --bg '#121314' --pad 0.19`
-  (mark 0.62) and its maskable one `--sizes 512 --pad 0.25` (mark 0.5). An SVG with a
+  it, centred. The names depend on the side alone, so icons of one side with other settings
+  need their own `--out`: acme-dashboard's icons are `--sizes 180,192,512 --bg '#121314'
+  --pad 0.19 --out icons` (mark 0.62), and its maskable one `--sizes 512 --bg '#121314'
+  --pad 0.25 --out icons/maskable` (mark 0.5). An SVG with a
   `prefers-color-scheme` rule, or a `dark:` parameter, also gets the dark set,
   `favicon-16-dark.png` and so on. It warns once about an SVG that is not square and, unless
   an opaque `--bg` or JPEG fills them, about transparent pixels in the 180 px icon, which iOS

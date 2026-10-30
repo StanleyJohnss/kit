@@ -18,13 +18,12 @@ use serde::Serialize;
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::film::SWITCHES;
 use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_json, usage};
 use crate::page::{self, Load, Page, Setup, Stop, evaluate};
-use crate::project::{absolute, default_out, words};
+use crate::project::{Project, absolute, default_out, words};
 use crate::shot::{Scheme, element_clip};
-use crate::{slot, tools};
+use crate::{serve, slot, tools};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -252,16 +251,24 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let dpr = args.dpr.unwrap_or(preset.dpr);
     browser::check_dpr(Some(dpr))?;
     let named = args.out.as_deref().map(Format::of_path).transpose()?.flatten();
-    let format = Format::choose(args.format, named, preset.format)?;
+    let mut format = Format::choose(args.format, named, preset.format)?;
     let max_kb = args.max_kb.unwrap_or(preset.max_kb);
     if args.preset != Some(Preset::Icons)
         && (!args.sizes.is_empty() || args.bg.is_some() || args.pad.is_some())
     {
         return Err(usage("--sizes, --bg and --pad are for --preset icons"));
     }
-    // Chromium encodes an HTML template's lossy WebP; ffmpeg encodes an SVG's.
+    // Chromium encodes an HTML template's lossy WebP; ffmpeg encodes an SVG's. Without it the
+    // card preset's own lossy WebP falls back to lossless, and a format asked for exits 3.
+    let mut notes = Vec::new();
     if let (Format::Webp(Some(_)), true) = (format, svg) {
-        img::webp_ffmpeg()?;
+        match img::webp_ffmpeg() {
+            Err(_) if args.format.is_none() && named.is_none() => {
+                notes.push("lossless WebP: no ffmpeg with libwebp for lossy".to_owned());
+                format = Format::Webp(None);
+            }
+            found => _ = found?,
+        }
     }
     let jobs = match &args.batch {
         Some(_) if args.preset == Some(Preset::Icons) => {
@@ -344,6 +351,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
         };
         file.warnings = drawn.warnings;
+        file.warnings.extend(notes.iter().cloned());
         if args.preset == Some(Preset::Og) && (file.width, file.height) != (1200, 630) {
             file.warnings.push("a link preview is 1200x630".into());
         }
@@ -635,22 +643,22 @@ fn capture_html(
         return Err(usage("--param dark:K=V needs the dark scheme: add dark to --scheme"));
     }
     let selector = args.selector.as_deref().or(preset.selector);
-    let file = absolute(&std::env::current_dir()?.join(&args.template));
     let timeout = Duration::from_secs(args.timeout);
     let mut setup = page::setup(ctx.project.as_ref(), None, &page::clock::Time::default())?;
-    // `[page] init` is the project's pages' script, which a template is not; `[page] setup`
-    // skips file:// targets by itself.
+    // `[page] init` and `[page] setup` are for the project's pages, which a template is not.
     setup.init = None;
+    setup.before.clear();
     let chromium = tools::chromium().map_err(missing)?;
+    let url = served(&args.template)?;
     let slot = slot::browser(timeout)?;
-    let drawn = browser::run(&chromium.path, timeout, &SWITCHES, async |browser| {
+    let drawn = browser::run(&chromium.path, timeout, &[], async |browser| {
         let mut drawn = Vec::new();
         for job in jobs {
             let made = async || {
                 let mut made = Vec::new();
                 for &scheme in &schemes {
                     let dark = scheme == Scheme::Dark;
-                    let load = template_load(&setup, &file, &job.params, dark, timeout)?;
+                    let load = template_load(&setup, &url, &job.params, dark, timeout)?;
                     let view = View::new(width, height, Some(dpr), false, dark);
                     // The visit's own deadline: window.ready gets what the load leaves of it.
                     let deadline = Instant::now() + timeout;
@@ -678,17 +686,38 @@ fn capture_html(
     drawn
 }
 
+/// The template's URL on kit's server in this process, on 127.0.0.1. The server serves the root
+/// of the template's own project, so links to `../` resolve and its stylesheets are same-origin,
+/// or the template's folder when it lies in a dot folder, which the server leaves out, or in no
+/// project. A page on http:// cannot load `file://` URLs, which file:// pages could.
+fn served(template: &Path) -> Result<url::Url> {
+    let file = template.canonicalize().with_context(|| template.display().to_string())?;
+    let folder = file.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let project = Project::find(&folder).and_then(|project| project.root.canonicalize().ok());
+    let dotted = |root: &PathBuf| {
+        let inner = file.strip_prefix(root).map(|path| path.parent().unwrap_or(path));
+        inner.is_ok_and(|inner| inner.iter().any(|part| part.as_encoded_bytes().starts_with(b".")))
+    };
+    let root = project.filter(|root| file.starts_with(root) && !dotted(root)).unwrap_or(folder);
+    // An empty stylesheet: the server splices nothing into the template.
+    let port = serve::styled(&root, String::new())?;
+    let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/"))?;
+    let parts = file.strip_prefix(&root).unwrap_or(&file).iter().map(|it| it.to_string_lossy());
+    let no_path = || anyhow!("{}: no path", file.display());
+    url.path_segments_mut().map_err(|()| no_path())?.clear().extend(parts);
+    Ok(url)
+}
+
 /// How the template opens with the parameters of one version.
 fn template_load(
     setup: &Setup,
-    file: &Path,
+    url: &url::Url,
     params: &[Param],
     dark: bool,
     timeout: Duration,
 ) -> Result<Load> {
     let values = values(params, dark);
-    let mut url = url::Url::from_file_path(file)
-        .map_err(|()| anyhow!("{}: cannot open it as a file:// URL", file.display()))?;
+    let mut url = url.clone();
     if !values.is_empty() {
         url.query_pairs_mut().extend_pairs(&values);
     }

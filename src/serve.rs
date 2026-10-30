@@ -71,9 +71,9 @@ pub fn run(args: Args) -> Result<()> {
 /// The stylesheets `kit shot --css` has spliced into each HTML page served in this process.
 static STYLE: OnceLock<String> = OnceLock::new();
 
-/// `kit shot --css`: serves `root` on 127.0.0.1 on a free port, on threads of this process that
-/// end with it, without logging, and splices `css` into each HTML page when it is requested.
-/// Returns the port.
+/// `kit shot --css` and `kit render`: serves `root` on 127.0.0.1 on a free port, on threads of
+/// this process that end with it, without logging or dot paths, and splices `css`, unless it is
+/// empty, into each HTML page when it is requested. Returns the port.
 pub fn styled(root: &Path, css: String) -> Result<u16> {
     let root = fs::canonicalize(root).with_context(|| format!("serving {}", root.display()))?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("listening on 127.0.0.1")?;
@@ -300,7 +300,7 @@ fn respond(root: &Path, request: &Request) -> Response {
     if decoded.contains(&0) || decoded.split(|&byte| byte == b'/').any(|part| part == b"..") {
         return Response::plain(400);
     }
-    // A project's `.env`, `.git` and other dotfiles stay out of `kit shot --css`'s pages.
+    // A project's `.env`, `.git` and other dotfiles stay out of `kit shot --css` and `kit render`.
     if STYLE.get().is_some()
         && decoded.split(|&byte| byte == b'/').any(|part| part.starts_with(b"."))
     {
@@ -355,7 +355,7 @@ fn file(path: &Path, status: u16, range: Option<&str>) -> Option<Response> {
     // A page read as it is now, whole, with the stylesheets in it. A page in another encoding
     // gets no charset, so its own `<meta charset>` or byte order mark decides; a UTF-8 page
     // without one would otherwise be read as windows-1252, where file:// guessed right.
-    if let Some(css) = STYLE.get().filter(|_| crate::css::html(path)) {
+    if let Some(css) = STYLE.get().filter(|css| !css.is_empty() && crate::css::html(path)) {
         let page = fs::read(path).ok()?;
         let utf8 = std::str::from_utf8(&page).is_ok();
         let body = Body::Bytes(crate::css::splice_bytes(&page, css));
