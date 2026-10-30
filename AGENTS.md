@@ -196,12 +196,14 @@ taken on 2026-10-29 before the global rules, the kit skill and the projects' `ki
 agents to kit. It leaves out the toolkit project, whose own development was nearly all of kit's
 use then (864 of box's 889 kit calls).
 
-Repeat it on 2026-11-12 or later on the Mac and on box, with `--since 14d`:
+Repeat it on 2026-11-12 or later on the Mac and on box, with `--since 14d` and `--all`, since
+`kit sessions` reads only the current project's transcripts by default:
 
-- a `kit sessions cmds --match REGEX --since 14d --json` row is the sum of `count` over the
-  `days` whose `project` is not `toolkit`;
-- a script row is the `files` of the names in `kit sessions scripts --since 14d --json` that
-  have a word (split at `-`, `_` and `.`) of the group, minus the same for `--project toolkit`.
+- a `kit sessions cmds --match REGEX --since 14d --all --json` row is the sum of `count` over
+  the `days` whose `project` is not `toolkit`;
+- a script row is the `files` of the names in `kit sessions scripts --since 14d --all --json`
+  that have a word (split at `-`, `_` and `.`) of the group, minus the same for
+  `--project toolkit` (without `--all`).
 
 Rows as `REGEX` or script group: Mac, box.
 
