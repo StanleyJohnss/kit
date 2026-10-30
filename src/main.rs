@@ -1,6 +1,7 @@
 mod browser;
 mod capture;
 mod checks;
+mod css;
 mod deploy;
 mod dev;
 mod doctor;
