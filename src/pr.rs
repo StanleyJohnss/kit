@@ -14,7 +14,7 @@ use crate::gitea::{
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
-use crate::{Ctx, checks, merge};
+use crate::{Ctx, checks, markdown, merge};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -416,11 +416,18 @@ fn open(
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
     if with_template {
         body = fill_template(root, &remote_base, base, body_file, &body, with_checks_section)?;
-    } else if let Some((path, template)) = find_template(root, &remote_base) {
-        let (wanted, given) = (checks::titles(&template), checks::titles(&body));
-        let shared = |title: &&str| given.iter().any(|own| own.eq_ignore_ascii_case(title));
+    } else if let Some(template) = find_template(root, &remote_base)?
+        && template.refusal().is_none()
+    {
+        let text = template.text(root)?;
+        let (wanted, given) = (markdown::titles(&text), markdown::titles(&body));
+        // --checks fills the Checks section below.
+        let shared = |title: &&str| {
+            (with_checks_section && title.eq_ignore_ascii_case("checks"))
+                || given.iter().any(|own| own.eq_ignore_ascii_case(title))
+        };
         if !wanted.is_empty() && !wanted.iter().any(shared) {
-            let file = body_file.display();
+            let (file, path) = (body_file.display(), template.path);
             eprintln!(
                 "kit: warning: {file} has none of the sections of {path}: --template fills it"
             );
@@ -453,28 +460,96 @@ fn open(
     Ok(())
 }
 
-/// The paths of Gitea's PR template, in the order kit looks for one.
+/// The paths Gitea reads its PR template from, in its order (`pullRequestTemplateCandidates`
+/// in routers/web/repo/pull.go): the first one present is the template.
 const TEMPLATES: &[&str] = &[
-    ".gitea/PULL_REQUEST_TEMPLATE.md",
-    ".gitea/pull_request_template.md",
     "PULL_REQUEST_TEMPLATE.md",
+    "PULL_REQUEST_TEMPLATE.yaml",
+    "PULL_REQUEST_TEMPLATE.yml",
     "pull_request_template.md",
+    "pull_request_template.yaml",
+    "pull_request_template.yml",
+    ".gitea/PULL_REQUEST_TEMPLATE.md",
+    ".gitea/PULL_REQUEST_TEMPLATE.yaml",
+    ".gitea/PULL_REQUEST_TEMPLATE.yml",
+    ".gitea/pull_request_template.md",
+    ".gitea/pull_request_template.yaml",
+    ".gitea/pull_request_template.yml",
     ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/PULL_REQUEST_TEMPLATE.yaml",
+    ".github/PULL_REQUEST_TEMPLATE.yml",
     ".github/pull_request_template.md",
-    "docs/PULL_REQUEST_TEMPLATE.md",
-    "docs/pull_request_template.md",
+    ".github/pull_request_template.yaml",
+    ".github/pull_request_template.yml",
 ];
 
-/// The path and text of the first PR template in `remote_base`, a fetched branch.
-fn find_template(root: &Path, remote_base: &str) -> Option<(&'static str, String)> {
-    TEMPLATES.iter().find_map(|&path| {
-        Some((path, git_raw(root, &["show", &format!("{remote_base}:{path}")]).ok()?))
-    })
+/// A PR template's tree entry, as `git ls-tree` lists it.
+struct Template {
+    path: &'static str,
+    mode: String,
+    kind: String,
+    object: String,
+}
+
+impl Template {
+    /// Why `--template` cannot fill it: a symlink, something other than a file, or a form.
+    fn refusal(&self) -> Option<&'static str> {
+        match () {
+            _ if self.mode == "120000" => Some("a symlink"),
+            _ if self.kind != "blob" => Some("not a file"),
+            _ if !self.path.ends_with(".md") => Some("a form, not Markdown"),
+            _ => None,
+        }
+    }
+
+    /// Its text without the YAML front matter Gitea leaves out of the PR body.
+    fn text(&self, root: &Path) -> Result<String> {
+        let text = git_raw(root, &["cat-file", "blob", &self.object])?;
+        Ok(without_front_matter(&text).to_owned())
+    }
+}
+
+/// The PR template in `remote_base`, a fetched branch: the first of TEMPLATES there.
+fn find_template(root: &Path, remote_base: &str) -> Result<Option<Template>> {
+    let mut args = vec!["ls-tree", remote_base, "--"];
+    args.extend(TEMPLATES);
+    let listed = git(root, &args)?;
+    let entry = |path: &str| {
+        listed.lines().find_map(|line| {
+            let (meta, name) = line.split_once('\t')?;
+            let mut meta = meta.split(' ').map(str::to_owned);
+            (name == path).then(|| Some((meta.next()?, meta.next()?, meta.next()?)))?
+        })
+    };
+    Ok(TEMPLATES.iter().find_map(|&path| {
+        let (mode, kind, object) = entry(path)?;
+        Some(Template { path, mode, kind, object })
+    }))
+}
+
+/// `text` without a front matter as Gitea finds one: from a first line of three or more `-`s,
+/// spaces around them allowed, to the next such line, with lines between them. Gitea also
+/// keeps the text when the lines between are not YAML, which kit does not check.
+fn without_front_matter(text: &str) -> &str {
+    let separator = |line: &str| line.trim().len() >= 3 && line.trim().bytes().all(|b| b == b'-');
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next().filter(|line| separator(line)) else {
+        return text;
+    };
+    let mut offset = first.len();
+    for line in lines {
+        let start = offset;
+        offset += line.len();
+        if separator(line) {
+            return if start > first.len() { &text[offset..] } else { text };
+        }
+    }
+    text
 }
 
 /// Gitea's PR template at `remote_base`, origin's fetched `base`, filled with `body`'s sections,
 /// with a warning for each template section `body` lacks, but Checks with `--checks`; exit 2
-/// when there is no template.
+/// when there is no template or kit cannot fill it.
 fn fill_template(
     root: &Path,
     remote_base: &str,
@@ -483,11 +558,14 @@ fn fill_template(
     body: &str,
     with_checks_section: bool,
 ) -> Result<String> {
-    let Some((_, template)) = find_template(root, remote_base) else {
+    let Some(template) = find_template(root, remote_base)? else {
         let names = TEMPLATES.join(", ");
         return Err(usage(format!("origin/{base} has no PR template: kit looks for {names}")));
     };
-    let (filled, missing) = checks::fill(&template, body);
+    if let Some(why) = template.refusal() {
+        return Err(usage(format!("{} at origin/{base} is {why}", template.path)));
+    }
+    let (filled, missing) = markdown::fill(&template.text(root)?, body);
     for title in missing {
         if !(with_checks_section && title.eq_ignore_ascii_case("checks")) {
             let file = file.display();

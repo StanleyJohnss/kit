@@ -1349,7 +1349,8 @@ current branch's PR:
 - looks through every page of open PRs for one from this repository with the same head and
   base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
 - with `--template`, fills Gitea's PR template with the body file (below), and without it warns
-  when a template exists and the file has none of its `##` headings;
+  when a template exists and the file has none of its `##` headings (Checks counts as shared
+  with `--checks`);
 - with `--checks`, puts into the body a `## Checks` section for the local HEAD (below);
 - prints the number, what it did, the URL and the local head SHA:
 
@@ -1357,11 +1358,15 @@ current branch's PR:
 #12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
 ```
 
-`--template` reads the template at `origin/BASE` with `git show`, the first of
-`.gitea/PULL_REQUEST_TEMPLATE.md`, `.gitea/pull_request_template.md`, `PULL_REQUEST_TEMPLATE.md`,
-`pull_request_template.md`, and the same two names in `.github/` and `docs/`; without one it
-exits 2. Both are cut into sections at the `#` and `##` headings outside code fences, as the
-Checks section is (below). Each `##` section of the template becomes the file's first section
+`--template` reads the template at `origin/BASE`, the first path present in Gitea's order:
+`PULL_REQUEST_TEMPLATE` and then `pull_request_template`, each with `.md`, `.yaml` and `.yml`, at
+the root, then in `.gitea/`, then in `.github/` (Gitea itself takes them from the default
+branch). No template exits 2, and so does one kit cannot fill: a `.yaml` or `.yml` form, a
+symlink, or something other than a file. kit leaves out a YAML front matter, from a first line
+of three or more `-`s to the next such line, as Gitea does; unlike Gitea it does not check that
+the lines between are YAML. The template and the file are cut into sections at the `#` and `##`
+headings outside code fences and HTML comments, as the Checks section is (below). Each `##`
+section of the template becomes the file's first section
 of the same title in any case, heading included, and the file's text before its first heading,
 when not blank, takes the place of the template's. The file's other sections follow at the end,
 after a blank line. Each template section the file lacks stays as it is, with
@@ -1379,8 +1384,9 @@ it last had there (`skipped`, `interrupted`, or `not run`, also when no run list
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
 machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
-Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence,
-is replaced up to the next `#` heading of level 1 or 2; a heading underlined with `=` or `-`
+Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence
+and an HTML comment (from a line that starts with `<!--` to the first `-->`), is replaced up to
+the next `#` heading of level 1 or 2 outside them; a heading underlined with `=` or `-`
 does not end it. The rest of the body stays byte for byte. kit takes as the Checks heading
 `##`, a space or tab, then `Checks` in any case, with closing `#`s or not (`## checks`,
 `##  Checks ##`). Without one the section goes at the end, after a blank line. The section and

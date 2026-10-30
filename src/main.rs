@@ -9,6 +9,7 @@ mod gallery;
 mod gitea;
 mod img;
 mod issue;
+mod markdown;
 mod merge;
 mod output;
 mod page;

@@ -331,6 +331,8 @@ const OPTIONS: &[&str] = &[
     "--base",
     "--body-file",
     "--template",
+    "--checks",
+    "--from-base",
     "--title",
     "--replace",
     "--tick",
