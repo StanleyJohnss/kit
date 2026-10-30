@@ -708,7 +708,7 @@ fn at_widths(line: String, at: &[u32], audited: &[u32]) -> String {
 /// What each request after the browser run asks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Fetch {
-    /// A link must resolve: HEAD, or GET when HEAD answers 4xx or 501.
+    /// A link must resolve: HEAD, or GET when HEAD answers 4xx or 5xx.
     Link,
     /// An Open Graph image must load as an image.
     Image,
@@ -721,8 +721,8 @@ enum Fetch {
 /// has it; each Open Graph image; and a made-up page on `base`, whose report goes last. An
 /// image on the page's production site (the origins of its canonical link, og:url and
 /// --live), or on any origin when the page names none, moves onto the origin the page has, as
-/// a sitemap's URLs do. Requests to `base`'s origin and to those the pages ended at carry
-/// `base`'s user name and password and the `[page]` cookies.
+/// a sitemap's URLs do. Only requests to `base`'s own origin (scheme, host and port) carry its
+/// user name and password and the `[page]` cookies.
 fn fetched(
     base: &Url,
     reports: &mut Vec<Report>,
@@ -733,29 +733,33 @@ fn fetched(
 ) -> Result<()> {
     let loaded: HashSet<&str> =
         found.iter().flat_map(|found| found.loaded.iter().map(String::as_str)).collect();
-    let own: HashSet<url::Origin> =
-        found.iter().filter_map(|found| found.at.as_ref()).map(Url::origin).collect();
-    let own = |url: &Url| url.origin() == base.origin() || own.contains(&url.origin());
-    // A URL with base's user name and password when it is on the site's own origins.
+    let on_own_origin = |url: &Url| url.origin() == base.origin();
+    // A URL with base's user name and password when it is on base's origin.
     let on_site = |href: &str| {
         let mut url = Url::parse(href).ok()?;
-        if own(&url) {
+        if on_own_origin(&url) {
             let _ = url.set_username(base.username());
             let _ = url.set_password(base.password());
         }
         Some(url)
     };
-    // Each page's Open Graph image as it is fetched, or the value that is not a URL.
-    let images: Vec<Option<Result<Url, &str>>> = found
+    // Each page's Open Graph image as it is fetched, or its problem when it cannot be.
+    let images: Vec<Option<Result<Url, String>>> = found
         .iter()
         .map(|found| {
             let og = found.og.as_deref().filter(|og| !og.is_empty())?;
-            let Some(url) = on_site(og) else { return Some(Err(og)) };
+            let not_url = || format!("og:image {og}: not a URL");
+            let Some(url) = on_site(og) else { return Some(Err(not_url())) };
+            if !matches!(url.scheme(), "http" | "https") {
+                return Some(Err("og:image: not an http(s) URL".to_owned()));
+            }
             let site = found.at.as_ref().filter(|at| at.origin() != base.origin()).unwrap_or(base);
             let home = &found.home;
             let production = home.is_empty() || home.contains(&url.origin().ascii_serialization());
             Some(match production && url.origin() != site.origin() {
-                true => moved(site, og).ok().and_then(|url| on_site(url.as_str())).ok_or(og),
+                true => {
+                    moved(site, og).ok().and_then(|url| on_site(url.as_str())).ok_or_else(not_url)
+                }
                 false => Ok(url),
             })
         })
@@ -785,7 +789,7 @@ fn fetched(
     let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
     let client = http(timeout, setup.locale.as_ref())?.build()?;
     let answers = parallel(&jobs, |(url, fetch)| {
-        ask(&client, url, *fetch, cookies.as_ref().filter(|_| own(url)))
+        ask(&client, url, *fetch, cookies.as_ref().filter(|_| on_own_origin(url)))
     });
     if process::interrupted() != 0 {
         bail!("interrupted");
@@ -811,7 +815,7 @@ fn fetched(
                 report.problems.push("og:image: none".into())
             }
             None => {}
-            Some(Err(og)) => report.problems.push(format!("og:image {og}: not a URL")),
+            Some(Err(problem)) => report.problems.push(problem.clone()),
             Some(Ok(url)) => {
                 if let Some((_, Some(problem))) = answer(url, Fetch::Image) {
                     report.problems.push(format!("og:image {}: {problem}", shown(url)));
@@ -846,22 +850,30 @@ fn ask(
         // reqwest's errors name the URL with its password.
         request.send().map_err(reqwest::Error::without_url)
     };
-    // Some servers refuse HEAD or answer it wrongly, so GET's answer counts after a 4xx or a
-    // 501; another 5xx is the retry's.
-    let attempt = || match fetch {
-        Fetch::Link => send(Method::HEAD).and_then(|response| match response.status().as_u16() {
-            400..=499 | 501 => send(Method::GET),
-            _ => Ok(response),
-        }),
-        Fetch::Image | Fetch::Missing => send(Method::GET),
-    };
     // A busy site, such as astro.build's on-demand pages 8 at a time, answers some with a
-    // passing 500 or drops a connection, so a server error or a failed request is asked once
-    // more; a request that timed out has had its time.
-    let response = match attempt() {
-        Ok(response) if response.status().is_server_error() => attempt(),
-        Err(error) if !error.is_timeout() => attempt(),
+    // passing 500 or drops a connection, so GET asks once more after a server error or a
+    // transient failure; a request that timed out has had its time.
+    let transient = |error: &reqwest::Error| {
+        (error.is_connect() || error.is_request())
+            && !(error.is_timeout() || error.is_redirect() || error.is_builder())
+    };
+    let get = || match send(Method::GET) {
+        Ok(response) if response.status().is_server_error() => send(Method::GET),
+        Err(error) if transient(&error) => send(Method::GET),
         response => response,
+    };
+    // Some servers refuse HEAD or answer it wrongly, so GET's answer counts after an error.
+    let response = match fetch {
+        Fetch::Link => match send(Method::HEAD) {
+            Ok(response)
+                if response.status().is_success() || response.status().is_redirection() =>
+            {
+                Ok(response)
+            }
+            Err(error) if !transient(&error) => Err(error),
+            _ => get(),
+        },
+        Fetch::Image | Fetch::Missing => get(),
     };
     let response = match response {
         Ok(response) => response,

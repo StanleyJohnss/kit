@@ -2755,15 +2755,14 @@ kit: problems on 4 of 22 pages
   an HTML page must render one h1 outside `[role=img]` mockups. A screen-reader h1 counts, an
   h1 in a hidden box (a form's other states) does not;
 - `description: none`: an HTML page without `<meta name="description">` with content;
-- `img: img.logo /a/logo.png did not load`: an image with a source that finished with no
-  natural width. An SVG (a `.svg` path or an SVG data URL) with only a `viewBox` loads that
-  way, so one counts only when its load fired an error event. An image without a source and a
-  lazy image that has not started loading are left out. A URL on the page's origin prints as
-  its path;
+- `img: img.logo /a/logo.png did not load`: an image whose current source fired an error
+  event and shows nothing. An SVG with only a `viewBox`, which loads with no natural width, an
+  image without a source and a lazy image that has not started loading are left out. A URL on
+  the page's origin prints as its path;
 - `link: a "Docs" -> /docs/old/: status 404`: a link (`a` or `area`, outside `[role=img]`
   mockups, hidden or not) to the page's own origin, without its fragment, that does not
   resolve, on each page that has it. After the browser run kit asks each distinct link once
-  over HTTP, 8 at a time, following redirects: HEAD, and GET when HEAD answers 4xx or 501,
+  over HTTP, 8 at a time, following redirects: HEAD, and GET when HEAD answers 4xx or 5xx,
   since some servers refuse or mishandle HEAD; the last answer must be 2xx. The pages the
   browser opened with 2xx or a status it does not know, and the URLs they ended at, count as
   links that resolve; a listed page that answered 404 or failed to open does not, so the pages
@@ -2776,12 +2775,14 @@ kit: problems on 4 of 22 pages
   has, TARGET's unless it redirected, as a sitemap's URLs are, so the card a local build will
   publish is checked there; so does an image on any origin when the page names no production
   site and there is no `--live`. Otherwise an image on another origin, such as a CDN, is
-  fetched as it is. Each image is fetched once;
-- the link, image and 404 requests send `[page] cookies` and TARGET's user name and password to
-  TARGET's origin and to the origins its pages redirected to; `[page] setup` is not replayed
-  for them, so a link that needs the login a setup step makes gets the answer a guest gets.
-  A 5xx answer and a request that failed in any way but a timeout, such as a refused or reset
-  connection, are asked a second time, since a busy site fails some of 8 requests at once;
+  fetched as it is. Each image is fetched once. An image that is not an http(s) URL, such as
+  a `data:` URL, gets `og:image: not an http(s) URL`;
+- the link, image and 404 requests send `[page] cookies` and TARGET's user name and password
+  only to TARGET's own origin, its scheme, host and port: a page that redirected to another
+  host, or from https to http, has its links and image checked without them. `[page] setup`
+  is not replayed for these requests, so a link that needs the login a setup step makes gets
+  the answer a guest gets. A GET that answers 5xx, or fails to connect or send other than by
+  a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
 - `script: TEXT` and `script error: …`: what `[site] script` found, below;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
