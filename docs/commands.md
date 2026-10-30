@@ -137,8 +137,9 @@ come from the transcript study described there.
   - `[deploy]`: the host, directory and checks of `kit deploy`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
-    `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
-    whether search engines may index the live site (by default `true`);
+    `dashes`, whether it reports dashes, `widths`, the widths it checks, `indexable`,
+    whether search engines may index the live site (by default `true`), and
+    `[[site.expect]]`, the status and headers paths of the live site must answer;
   - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
     `kit task`;
   - `[test.NAME]`: the stages of `kit test`;
@@ -2671,7 +2672,9 @@ output. Each problem prints once per page, 20 at most, and a page without proble
 `no problems`. Warnings (a busy network, fonts still loading, a page that stopped answering
 after the checks, so that a reload could not be ruled out) print as `warning:` lines and
 leave the exit code alone. Problems on any page exit 1. `--json` prints an array with one
-object per page: `url`, `status`, `problems`, `warnings` and, when there are any, `notes`; `status` is left out when the page
+object per page: `url`, `status`, `problems`, `warnings`, when there are any `notes`, and
+for a `[[site.expect]]` rule `rule: true` and, other than GET, its `method`; `status` is
+left out when the page
 did not load at its first width or the browser does not know it, as for `file://`. `--timeout`
 bounds the browser slot, each sitemap and each page load.
 
@@ -2710,7 +2713,50 @@ kit: problems on 3 of 5 pages
   alone, must answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
   may say `noindex` or `none`; with `indexable = false` one of them must. Its
   `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
-  once.
+  once;
+- each `[[site.expect]]` rule of `kit.toml`, after the pages, one after another in the
+  file's order, since a POST or a rate limit may change what the next rule meets: its `path` on URL (a query allowed) is asked once with its `method` (`GET`, the
+  default, `HEAD`, `POST` with an empty body, or `OPTIONS`, in any case), through origin
+  mode's pin and headers, and no redirect is followed, so a 301 and its `Location` can be
+  checked too. The answer must have `status`, when the rule gives one; each header of
+  `headers` must be present and hold every token of its value. Tokens are the parts between
+  commas and semicolons, trimmed and in any case, and their order does not matter; several
+  lines of one header, such as two `Set-Cookie`, are joined with `, ` first. So
+  `max-age=31536000` matches `max-age=31536000; includeSubDomains`, `private, no-store`
+  matches `no-store, private` and `text/html` matches `text/html; charset=utf-8`, but
+  `max-age=3` does not match `max-age=31536000`. An empty value asks only that the header be
+  present. Each header of `absent` must be missing. A rule prints and counts as a report of its own, its method first when it is not
+  GET: `/login status 200, expected 401`, `/login header cache-control "public", expected
+  "no-store"`, `/x header x-powered-by present`, `HEAD /app/ header
+  strict-transport-security missing, expected "max-age=31536000"`. When robots.txt does not
+  load, neither the pages nor the rules are asked, and its report has the warning
+  `N pages and M rules not checked (robots.txt did not load)`, counting the pages of
+  `--page` or `[page] pages`; a sitemap's pages are unknown then.
+
+Each rule is checked when `kit.toml` is read, so a mistake exits 2 before any request, with
+`[[site.expect]] PATH:` before the reason: an unknown key or method, a `path` that does not
+start with `/`, holds a `#` or a control character, or names a host (`//host`, `/\host`), a
+`status` outside 100 to 599, a name that is not a header name or a value that is not a
+string, a header both in `headers` and `absent`, and a rule that checks nothing. A
+`status` alone checks a 403, 404 or 405; acme's gated app must refuse a guest uncached,
+vaultly's security.txt must be plain text, and the site must keep HSTS for a year:
+
+```toml
+[[site.expect]]
+path = "/app/"
+status = 401
+headers = { "cache-control" = "no-store" }
+
+[[site.expect]]
+path = "/.well-known/security.txt"
+status = 200
+headers = { "content-type" = "text/plain" }
+absent = ["x-powered-by"]
+
+[[site.expect]]
+path = "/"
+headers = { "strict-transport-security" = "max-age=31536000" }
+```
 
 A certificate that expires within 14 days is a warning, which leaves the exit code alone, on the
 first report of an `https://` URL on its host: the www twin's on its own line, URL's host's on
