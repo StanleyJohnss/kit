@@ -8,6 +8,7 @@ mod live;
 
 use std::collections::HashSet;
 use std::io::Read;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,7 +21,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{Fail, missing, print_json, short, usage};
 use crate::page::{self, Load, Setup, Stop, evaluate};
-use crate::{dev, probe, process, slot, tools};
+use crate::{dev, origin, probe, process, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, allow, exclude, dashes}` and
 /// `probe::SRONLY` that returns `Checked`, or `{invalid}` for a setting it cannot use.
@@ -98,6 +99,18 @@ pub struct Args {
     /// robots.txt, the sitemap, noindex and Open Graph images.
     #[arg(long, value_name = "URL")]
     live: Option<String>,
+    /// Reach --live's host directly at IP, the origin behind its CDN, such as
+    /// example.com:203.0.113.7, example.com:[2001:db8::7] or the bare IP; SNI, the certificate
+    /// and Host stay the host's. IP must be loopback or one NO_PROXY covers.
+    #[arg(long, value_name = "HOST:IP", requires = "live")]
+    resolve: Option<String>,
+    /// A PEM file of CA certificates trusted beside the platform's for --live, such as a
+    /// Cloudflare Origin CA.
+    #[arg(long, value_name = "FILE", requires = "live")]
+    cacert: Option<PathBuf>,
+    /// A header sent to --live's host only, as 'Name: value'; repeat it for more.
+    #[arg(long, value_name = "HEADER", requires = "live")]
+    header: Vec<String>,
     /// A page to check, a path or a URL on the site, in place of [page] pages and the sitemap;
     /// repeat it for more pages.
     #[arg(long, value_name = "PATH")]
@@ -175,11 +188,14 @@ struct Report {
     status: Option<u16>,
     problems: Vec<String>,
     warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
 }
 
 impl Report {
     fn new(url: &str) -> Report {
-        Report { url: url.to_owned(), status: None, problems: vec![], warnings: vec![] }
+        let (problems, warnings, notes) = (vec![], vec![], vec![]);
+        Report { url: url.to_owned(), status: None, problems, warnings, notes }
     }
 }
 
@@ -190,6 +206,11 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         url.ok_or_else(|| usage(format!("--live {live}: not an https:// URL")))
     });
     let live = live.transpose()?;
+    let origin = live.as_ref().map(|live| {
+        let cacert = args.cacert.as_deref();
+        origin::Origin::parse(live, args.resolve.as_deref(), cacert, &args.header)
+    });
+    let origin = origin.transpose()?;
     let browsed = target.is_some() || args.serve.is_some();
     if !args.width.is_empty() && !browsed {
         return Err(usage("--width goes with TARGET or --serve"));
@@ -249,14 +270,15 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         groups.push((base, reports));
     }
     drop(served);
-    if let Some((live, listed)) = live.zip(live_pages) {
+    if let Some(((live, listed), origin)) = live.zip(live_pages).zip(origin) {
         // A signal caught while the server ran ends the run before and between live checks.
         if process::interrupted() != 0 {
             bail!("interrupted");
         }
         let indexable = config.and_then(|config| config.site.indexable).unwrap_or(true);
         let most = most(live::MAX_PAGES);
-        let reports = live::check(&live, &listed, most, indexable, timeout, locale.as_ref())?;
+        let locale = locale.as_ref();
+        let reports = live::check(&live, &origin, &listed, most, indexable, timeout, locale)?;
         groups.push((live, reports));
     }
     print(ctx.json, &groups)?;
@@ -731,6 +753,9 @@ fn print(json: bool, groups: &[(Url, Vec<Report>)]) -> Result<()> {
         }
         for warning in &report.warnings {
             println!("{page} warning: {}", short(warning));
+        }
+        for note in &report.notes {
+            println!("{page} note: {note}");
         }
     }
     Ok(())

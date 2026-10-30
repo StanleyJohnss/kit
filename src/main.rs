@@ -12,6 +12,7 @@ mod img;
 mod issue;
 mod markdown;
 mod merge;
+mod origin;
 mod output;
 mod page;
 mod pr;
@@ -92,8 +93,8 @@ enum Command {
     /// merged.
     #[command(subcommand)]
     Task(task::Command),
-    /// Run a script on a host over ssh, or read a journal, container log, file, directory or
-    /// the disks there.
+    /// Run a script on a host over ssh, read a journal, container log, file, directory or the
+    /// disks there, or copy files to it.
     #[command(subcommand)]
     Ssh(ssh::Command),
     /// Site checks: every page's response, errors, sideways overflow and text.
