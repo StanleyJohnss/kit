@@ -28,6 +28,8 @@ use crate::browser::{self, Tab, View};
 use crate::output::usage;
 use crate::project::{Project, absolute};
 
+pub mod glob;
+
 /// The pause once fonts have loaded, unless a command is told otherwise.
 pub const SETTLE: Duration = Duration::from_millis(400);
 
