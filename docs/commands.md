@@ -3066,15 +3066,18 @@ passes no `--write` for a script that writes misleads them. Read-Only Inspection
 allowed server work in the session, and it excludes a script that prints database rows, logs,
 mail or other user data, which kit would keep in its log on box.
 
-**`ssh read ALIAS (--unit U [--user] | --container C | --file PATH | --ls PATH [--depth N] |
---disk[=PATH]) [--since T] [--until T] [--grep REGEX] [-i] [--lines 50] [--out F]
-[--timeout 60]`** prints the last lines of a systemd unit's journal, a docker container's log
-or a file on a host, searches the files under a directory, lists a directory, or prints the
-disks and memory. kit builds the remote command and quotes every value itself, so a pattern
-or path with spaces and quotes needs no quoting of its own:
+**`ssh read ALIAS (--unit U [--user] | --status U... [--user] | --container C | --file PATH |
+--ls PATH [--depth N] | --disk[=PATH] | --ps | --containers) [--since T] [--until T]
+[--grep REGEX] [-i] [--lines N] [--out F] [--timeout 60]`** prints the last lines of a
+systemd unit's journal, a docker container's log or a file on a host, searches the files
+under a directory, lists a directory, or prints the disks and memory, the state of units, the
+processes or the docker containers. kit builds the remote command and quotes every value
+itself, so a pattern or path with spaces and quotes needs no quoting of its own. `--lines`
+is 50, or 5 journal entries for each `--status` unit:
 
 - `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
-  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep`
+  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`, and is taken only
+  with `--unit` or `--status`. With `--grep`
   journalctl keeps the N newest entries that match `--grep=REGEX` (PCRE) and stops there,
   newest first with `-r`, since journalctl 255 prints `-n` with `-g` that way anyway, and kit
   turns them back to oldest first, without the `-- Boot ID --` lines; N counts entries, so an
@@ -3116,19 +3119,39 @@ or path with spaces and quotes needs no quoting of its own:
   `kit: PATH: Permission denied`, and exits 1; a PATH gone by the end of the walk prints
   `kit: PATH: No such file or directory` and exits 1. Any other error, also of awk, sed or sort that
   shape the output, is printed and exits 1.
+- `--status U`, repeated for more units, prints a line for each unit from `systemctl [--user]
+  show`: `nginx active (running) since 2026-10-30 09:00:01 MSK, pid 811, 42M, 0 restarts`,
+  the ActiveState and SubState, since when (the time it became active, or inactive for an
+  inactive or failed unit, on the host's clock), the main pid, the memory, the restarts and a
+  LoadState other than `loaded` (`masked`), each part only when systemd has it; a unit systemd
+  does not know prints `nosuch not-found`. Under each known unit come its last N journal
+  entries (`journalctl --no-pager -o short-iso [--user] --unit=U -n N`, N 5 unless `--lines`
+  is given), indented by two spaces. When a unit is not active, kit exits 1 with
+  `HOST: not active: a, b`; a failing systemctl or journalctl prints its error and exits 1.
+- `--ps` lists the processes busiest first, from
+  `ps -ww -eo pid,ppid,user,pcpu,pmem,etime,args --sort=-pcpu,-rss`, without kit's own shell
+  and what it started, with each command cut to 200 characters: the header, then the first N
+  rows, then `(M more; the first N shown)` when there were more. `--grep` keeps the rows
+  whose command matches the extended regular expression (awk's). It needs the procps `ps`:
+  on another, such as BusyBox's, it prints `kit: --ps needs the procps ps` and exits 1.
+- `--containers` lists the docker containers, running or not, newest first, from
+  `docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.RunningFor}}'`:
+  the header `NAMES STATUS IMAGE CREATED` and the first N rows, with `--grep` those whose name
+  matches, then `(M more; the first N shown)`.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
   `2026-02-30` or `24:00`, a date before 1970-01-02 (on a host east of UTC an earlier date can
-  fall before the epoch), and either with `--file`, `--ls` or `--disk`, exit 2, as do
-  `--grep` with `--ls` or `--disk` and `--depth` without `--ls`. `-i` matches `--grep`
+  fall before the epoch), and either with `--status`, `--file`, `--ls`, `--disk`, `--ps` or
+  `--containers`, exit 2, as do `--grep` with `--status`, `--ls` or `--disk`, `--user` without
+  `--unit` or `--status`, and `--depth` without `--ls`. `-i` matches `--grep`
   regardless of case. A filter that matches nothing exits 0; a missing container or file
   fails with the host's message and its exit code (grep's 2 for a missing file with
   `--grep`). With `--grep` the exit code is grep's error, else that of a failing
   `docker logs`, else that of `tail`.
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
-`--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
-before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
+`--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors),
+for `--status` (N + 2) × units + 20, before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
 `sh -s` reading kit's own command in POSIX sh, so a host without bash, such as Alpine's
 BusyBox, runs it too. The command only reads, so auto mode can take `ssh read` for a
 read; what it reads stays in kit's log on box, so logs that hold user data on the owner's
@@ -3143,6 +3166,17 @@ $ kit ssh read web --disk
 / 492G 209G 258G 45% ext4
 memory 7.8G, 1.5G used, 6.3G available; swap 4.0G, 588M used
 web read exit 0 after 0.9s: 2 lines, 87 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-204728.log
+$ kit ssh read web --status ssh --status nosuch --lines 1
+ssh active (running) since 2026-10-15 06:39:53 MSK, pid 381473, 22M, 0 restarts
+  2026-10-30T22:28:48+0300 web sshd[1245126]: pam_unix(sshd:session): session opened for user deploy(uid=1000) by (uid=0)
+nosuch not-found
+web read exit 1 after 0.9s: 3 lines, 230 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212847.log
+kit: web: not active: nosuch
+$ kit ssh read web --ps --grep 'sshd: '
+    PID    PPID USER     %CPU %MEM     ELAPSED COMMAND
+    107       1 root      0.0  0.0       00:00 sshd: deploy [priv]
+    113     107 deploy    0.0  0.0       00:00 sshd: deploy@notty
+web read exit 0 after 0.2s: 3 lines, 182 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212827.log
 ```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new

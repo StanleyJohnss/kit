@@ -2,8 +2,8 @@
 //! stdin, saves the whole output to a file and prints its first and last lines. `--write`
 //! marks a run that changes the host, so a reader of the command line can tell it from a read.
 //! `kit ssh read`: reads a unit's journal, a container's log or a file on a host the same way,
-//! or lists a directory, the disks and the memory, with a remote command kit builds and quotes
-//! itself.
+//! or lists a directory, the disks and the memory, units' states, the processes or the docker
+//! containers, with a remote command kit builds and quotes itself.
 
 use std::fs;
 use std::io::Write;
@@ -32,7 +32,8 @@ pub enum Command {
     /// Run a bash or Python script on a host and save its output; reads unless --write.
     Run(RunArgs),
     /// Print the last lines of a unit's journal, a docker container's log or a file on a host,
-    /// or list a directory, the disks and the memory there.
+    /// or list a directory, the disks and the memory, units' states, the processes or the
+    /// docker containers there.
     Read(ReadArgs),
 }
 
@@ -58,15 +59,20 @@ pub struct RunArgs {
 }
 
 #[derive(clap::Args)]
-#[command(group = clap::ArgGroup::new("source").required(true).args(["unit", "container", "file", "ls", "disk"]))]
+#[command(group = clap::ArgGroup::new("source").required(true).args(["unit", "status", "container", "file", "ls", "disk", "ps", "containers"]))]
 pub struct ReadArgs {
     /// The host: an alias from ~/.ssh/config, or USER@HOST.
     alias: String,
     /// Read this systemd unit's journal.
     #[arg(long, value_name = "UNIT")]
     unit: Option<String>,
-    /// The unit is the ssh user's own (journalctl --user).
-    #[arg(long, requires = "unit")]
+    /// Print the state, pid, memory and restarts of this systemd unit and its last journal
+    /// entries; repeat it for more units.
+    #[arg(long, value_name = "UNIT")]
+    status: Vec<String>,
+    /// The units of --unit or --status are the ssh user's own (systemctl --user).
+    // `requires` would be met by any member of the group (see --depth).
+    #[arg(long, conflicts_with_all = ["container", "file", "ls", "disk", "ps", "containers"])]
     user: bool,
     /// Read this docker container's log, stdout and stderr.
     #[arg(long, value_name = "NAME")]
@@ -80,37 +86,55 @@ pub struct ReadArgs {
     ls: Option<String>,
     /// Levels of a directory that --ls lists [default: 1].
     // clap takes `requires` on a member of the required group as met by any other member.
-    #[arg(long, value_name = "N", conflicts_with_all = ["unit", "container", "file", "disk"],
+    #[arg(long, value_name = "N",
+        conflicts_with_all = ["unit", "status", "container", "file", "disk", "ps", "containers"],
         value_parser = clap::value_parser!(u64).range(1..=10))]
     depth: Option<u64>,
     /// Print each filesystem's size, use and free space, and the memory; --disk=PATH prints
     /// the sizes of PATH and of the directories in it, biggest first. PATH needs the `=`.
     #[arg(long, value_name = "PATH", num_args = 0..=1, require_equals = true)]
     disk: Option<Option<String>>,
+    /// List the processes, busiest first: pid, parent, user, CPU and memory share, elapsed time
+    /// and command; with --grep only those whose command matches.
+    #[arg(long)]
+    ps: bool,
+    /// List the docker containers, running or not: name, status, image and age; with --grep
+    /// only those whose name matches.
+    #[arg(long)]
+    containers: bool,
     /// Lines from this time: 15m, 2h, 1d ago, or YYYY-MM-DD[ HH:MM[:SS]] on the host's clock.
     #[arg(long, value_name = "TIME", value_parser = parse_time,
-        conflicts_with_all = ["file", "ls", "disk"])]
+        conflicts_with_all = ["status", "file", "ls", "disk", "ps", "containers"])]
     since: Option<Time>,
     /// Lines before this time, in the same forms as --since.
     #[arg(long, value_name = "TIME", value_parser = parse_time,
-        conflicts_with_all = ["file", "ls", "disk"])]
+        conflicts_with_all = ["status", "file", "ls", "disk", "ps", "containers"])]
     until: Option<Time>,
-    /// Keep the lines that match this regular expression: extended for grep, PCRE for a journal.
-    #[arg(long, value_name = "REGEX", conflicts_with_all = ["ls", "disk"])]
+    /// Keep the lines that match this regular expression: extended for grep, --ps and
+    /// --containers, PCRE for a journal.
+    #[arg(long, value_name = "REGEX", conflicts_with_all = ["status", "ls", "disk"])]
     grep: Option<String>,
     /// Match --grep regardless of case.
     #[arg(short = 'i', long, requires = "grep")]
     ignore_case: bool,
     /// Keep the last N lines, after --grep; entries for a journal, the first N matches under a
-    /// directory, the N biggest sizes for --disk=PATH.
-    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=10_000))]
-    lines: u64,
+    /// directory, the N biggest sizes for --disk=PATH, the first N processes or containers
+    /// [default: 50; 5 journal entries for each --status unit].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    lines: Option<u64>,
     /// Save the output to this file [default: ssh/ALIAS-TIME.log in kit's output directory].
     #[arg(long, value_name = "FILE")]
     out: Option<PathBuf>,
     /// Seconds before kit stops ssh.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
+}
+
+impl ReadArgs {
+    /// `--lines`, or its default: 5 journal entries for each `--status` unit, 50 otherwise.
+    fn lines(&self) -> u64 {
+        self.lines.unwrap_or(if self.status.is_empty() { 50 } else { 5 })
+    }
 }
 
 /// A `--since` or `--until` time: an amount and a unit of s, m, h or d ago, or a date with an
@@ -251,7 +275,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     execute(ctx, job, out.as_deref())
 }
 
-fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
+fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
     if !host_name(&args.alias) {
         return Err(usage(format!("{:?}: not a host", args.alias)));
     }
@@ -265,31 +289,55 @@ fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
     if let Some((flag, _)) = named.iter().find(|(_, value)| *value == Some("")) {
         return Err(usage(format!("{flag}: empty")));
     }
+    if args.status.iter().any(String::is_empty) {
+        return Err(usage("--status: empty"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    args.status.retain(|unit| seen.insert(unit.clone()));
     let command = remote_command(&args);
     let out = args.out.clone();
     let host = args.alias.clone();
     let job = Job {
-        host: args.alias,
+        host: host.clone(),
         script: None,
         input: [b"{ ", command.as_bytes(), b"\n}\n"].concat(),
         command: Some(command),
         interpreter: "sh -s".to_string(),
         write: false,
         timeout: args.timeout,
-        // Room for a journal's boot lines and the errors the host prints besides the N lines.
-        lines: args.lines + 20,
+        // Room for a journal's boot lines and the errors the host prints besides the N lines;
+        // for --status a line and N entries for each unit.
+        lines: match args.status.len() as u64 {
+            0 => args.lines() + 20,
+            units => (args.lines() + 2) * units + 20,
+        },
     };
     let result = execute(ctx, job, out.as_deref());
+    let code = result.as_ref().err().and_then(exited);
     // `--file` without `--grep` exits 64 for a directory, which has no last lines.
-    match (&args.file, &args.grep) {
-        (Some(path), None) if result.as_ref().is_err_and(|error| exited(error) == Some(64)) => {
-            Err(usage(format!(
-                "{host}: --file {path} is a directory; use --ls {path}, or --grep to search its \
-                 files"
-            )))
-        }
-        _ => result,
+    if let (Some(path), None, Some((64, _))) = (&args.file, &args.grep, code) {
+        return Err(usage(format!(
+            "{host}: --file {path} is a directory; use --ls {path}, or --grep to search its files"
+        )));
     }
+    // `--status` exits 1 when a unit is not active, and the unit's line says which.
+    if let Some((1, output)) = code
+        && !args.status.is_empty()
+        && let Ok(text) = fs::read_to_string(output)
+    {
+        let down: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(unit, state)| {
+                args.status.iter().any(|name| name == unit) && !state.starts_with("active ")
+            })
+            .map(|(unit, _)| unit)
+            .collect();
+        if !down.is_empty() {
+            bail!("{host}: not active: {}", down.join(", "));
+        }
+    }
+    result
 }
 
 /// The POSIX sh commands that print the last lines, so a host without bash, such as Alpine's
@@ -299,6 +347,8 @@ fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
 fn remote_command(args: &ReadArgs) -> String {
     if let Some(unit) = &args.unit {
         journal(args, unit)
+    } else if !args.status.is_empty() {
+        status(args)
     } else if let Some(name) = &args.container {
         container(args, name)
     } else if let Some(path) = &args.file {
@@ -307,8 +357,19 @@ fn remote_command(args: &ReadArgs) -> String {
         ls(args, path)
     } else if let Some(path) = &args.disk {
         disk(args, path.as_deref())
+    } else if args.ps {
+        // BusyBox ps takes none of these options and prints its whole usage.
+        let ps = "ps -ww -eo pid,ppid,user,pcpu,pmem,etime,args --sort=-pcpu,-rss";
+        format!(
+            "case $(ps -V 2>&1) in *procps*) ;; *) echo 'kit: --ps needs the procps ps' >&2; \
+             exit 1 ;; esac\n{}",
+            rows(args, PS, ps)
+        )
+    } else if args.containers {
+        let format = r"table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.RunningFor}}";
+        rows(args, "key = $1", &format!("docker ps -a --format {}", quote(format)))
     } else {
-        unreachable!("clap requires --unit, --container, --file, --ls or --disk")
+        unreachable!("clap requires a source: --unit, --status, --container, --file, --ls, ...")
     }
 }
 
@@ -381,7 +442,7 @@ fn last_matches(source: Option<&str>, grep: &str, lines: u64) -> String {
 
 /// `--unit`: the unit's journal through journalctl.
 fn journal(args: &ReadArgs, unit: &str) -> String {
-    let lines = args.lines;
+    let lines = args.lines();
     let user = if args.user { " --user" } else { "" };
     let since = times(args, Time::journal);
     let journal = format!("journalctl --no-pager -o short-iso{user} --unit={}{since}", quote(unit));
@@ -414,7 +475,7 @@ fn journal(args: &ReadArgs, unit: &str) -> String {
 
 /// `--container`: the container's log, stdout and stderr, through docker logs.
 fn container(args: &ReadArgs, name: &str) -> String {
-    let lines = args.lines;
+    let lines = args.lines();
     let name = quote(name);
     let since = times(args, Time::docker);
     let Some(options) = grep(args) else {
@@ -511,7 +572,7 @@ const HUMAN: &str = r#"function h(k, u, r) { u = "KMGTP"; for (;;) { r = sprintf
 /// with `grep -r`, binary ones skipped, and the first N matches printed as `path:line: text`; a
 /// directory without `--grep` exits 64, which kit turns into a usage error.
 fn file(args: &ReadArgs, path: &str) -> String {
-    let lines = args.lines;
+    let lines = args.lines();
     let path = remote_path(path);
     let Some(options) = grep(args) else {
         return format!(
@@ -572,12 +633,86 @@ awk '{HUMAN} /^MemTotal:/ {{ t = $2 }} /^MemAvailable:/ {{ a = $2 }} /^SwapTotal
     // awk reads on past the first N, so sort ends by itself.
     let filter = format!(
         r#"awk '{HUMAN} NR <= {} {{ k = $1; sub(/^[0-9]+\t/, ""); print h(k), $0 }}'"#,
-        args.lines
+        args.lines()
     );
     let filters = [("o", "sort -rn"), ("a", filter.as_str())];
     // -H follows PATH when it is a link, as --ls does.
     let du = format!("du -H -x -k -d 1 -- {path}");
     unreadable(Some(&path), &["du"], &du, &filters, "0", "")
+}
+
+/// `--status`: for each unit a line from `systemctl show`, `UNIT ACTIVE (SUB) since TIME, pid
+/// P, MEMORY, N restarts, LOAD` with the parts systemd knows and a LoadState other than
+/// `loaded`, or `UNIT not-found`, then its last journal entries, indented. Exits 1 when a unit
+/// is not active or systemctl or journalctl failed.
+fn status(args: &ReadArgs) -> String {
+    let user = if args.user { " --user" } else { "" };
+    let units: Vec<String> = args.status.iter().map(|unit| quote(unit)).collect();
+    let properties = "LoadState,ActiveState,SubState,ActiveEnterTimestamp,InactiveEnterTimestamp,\
+                      MainPID,MemoryCurrent,NRestarts";
+    // systemd prints `[not set]` for a memory it does not count, older ones 2^64 - 1. The
+    // time is the host's, without the day of the week.
+    let line = format!(
+        r#"awk -F= '{HUMAN} {{ v[$1] = substr($0, length($1) + 2) }}
+END {{ u = ENVIRON["u"]; a = v["ActiveState"]
+if (v["LoadState"] == "not-found") {{ print u, "not-found"; exit 3 }}
+line = u " " a " (" v["SubState"] ")"
+t = a == "active" || a == "reloading" ? v["ActiveEnterTimestamp"] : a == "inactive" || a == "failed" ? v["InactiveEnterTimestamp"] : ""
+sub(/^[A-Z][a-z][a-z] /, "", t)
+if (t != "" && t != "n/a") line = line " since " t
+if (v["MainPID"] + 0 > 0) line = line ", pid " v["MainPID"]
+m = v["MemoryCurrent"]; if (m ~ /^[0-9]+$/ && length(m) < 19) line = line ", " h(m / 1024)
+r = v["NRestarts"]; if (r != "") line = line ", " r (r == 1 ? " restart" : " restarts")
+if (v["LoadState"] != "loaded") line = line ", " v["LoadState"]
+print line; if (a != "active") exit 1 }}'"#
+    );
+    format!(
+        "err= bad=\n\
+         for u in {}; do\n\
+         p=$(systemctl{user} show --no-pager -p {properties} -- \"$u\") || {{ err=1; continue; }}\n\
+         printf '%s\\n' \"$p\" | u=$u {line}\n\
+         case $? in 0) ;; 1) bad=1 ;; 3) bad=1; continue ;; *) err=1 ;; esac\n\
+         j=$(journalctl --no-pager -o short-iso{user} --unit=\"$u\" -n {} 2>&1) || err=1\n\
+         [ -z \"$j\" ] || printf '%s\\n' \"$j\" | sed 's/^/  /'\n\
+         done\n\
+         [ -z \"$err$bad\" ] || exit 1",
+        units.join(" "),
+        args.lines()
+    )
+}
+
+/// The awk lines of `--ps` that skip kit's own shell and the processes it started, and set
+/// `key`, the command that `--grep` matches, and `line`, the row with the command cut to 200
+/// characters. The rows come busiest first, so a parent may come after its child.
+const PS: &str = r#"p = $1; for (d = 0; d < 64 && p != "" && p != me; d++) p = up[p]
+if (p == me) skip = 1
+match(line, /^ *[0-9]+ +[0-9]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /)
+key = substr(line, RLENGTH + 1); line = substr(line, 1, RLENGTH) substr(key, 1, 200)"#;
+
+/// `--ps` and `--containers`: the header and the first N rows of `command`'s table whose `key`,
+/// which `select` sets, matches `--grep`, then `(M more; the first N shown)`.
+fn rows(args: &ReadArgs, select: &str, command: &str) -> String {
+    let lines = args.lines();
+    let pattern = quote(args.grep.as_deref().unwrap_or_default());
+    let case = u8::from(args.ignore_case);
+    // The pattern comes through the environment: awk -v would turn its backslashes into
+    // escapes.
+    let filter = format!(
+        r#"kit_re={pattern} awk -v me=$$ -v ic={case} 'NR == 1 {{ print; next }}
+{{ n++; row[n] = $0; up[$1] = $2 }}
+END {{ re = ENVIRON["kit_re"]
+for (i = 1; i <= n; i++) {{ $0 = row[i]; line = $0; key = ""; skip = 0
+{select}
+if (skip) continue
+if (re != "") {{ if (ic) {{ if (tolower(key) !~ tolower(re)) continue }} else if (key !~ re) continue }}
+if (++shown > {lines}) {{ more++; continue }}
+print line }}
+if (more) print "(" more " more; the first {lines} shown)" }}'"#
+    );
+    format!(
+        "{}for x in \"$a\" \"$p\"; do [ \"$x\" = 0 ] || exit ${{x:-1}}; done\nexit 0",
+        pipeline(&[("p", command), ("a", &filter)], "")
+    )
 }
 
 /// What kit runs on a host: the input it feeds to `interpreter` through stdin.
@@ -600,6 +735,7 @@ struct Exited {
     host: String,
     what: &'static str,
     code: i32,
+    output: PathBuf,
 }
 
 impl std::fmt::Display for Exited {
@@ -610,9 +746,9 @@ impl std::fmt::Display for Exited {
 
 impl std::error::Error for Exited {}
 
-/// The exit code of a script or command that `execute` failed for.
-fn exited(error: &anyhow::Error) -> Option<i32> {
-    error.downcast_ref::<Exited>().map(|exited| exited.code)
+/// The exit code and the output file of a script or command that `execute` failed for.
+fn exited(error: &anyhow::Error) -> Option<(i32, &Path)> {
+    error.downcast_ref::<Exited>().map(|exited| (exited.code, exited.output.as_path()))
 }
 
 /// Runs the job over ssh, saves its output to `--out` or a new log, prints the output's first
@@ -728,7 +864,9 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
                 outcome.host
             )
         }
-        (_, Some(code)) => Err(Exited { host: outcome.host, what, code }.into()),
+        (_, Some(code)) => {
+            Err(Exited { host: outcome.host, what, code, output: outcome.output }.into())
+        }
         (Some(status), None) => bail!("{}: ssh {}", outcome.host, signalled(status)),
     }
 }
