@@ -2917,8 +2917,8 @@ without a Location`; `--json` keeps those redirects in `hops`. The requests are 
 expired certificate or one for another host does not load, and no body read. Each URL gets a
 client of its own that opens a connection with a full handshake for each request, so each
 certificate is known to belong to its host and port. `--method HEAD` sends HEAD to every hop.
-`--timeout` bounds each request and each address lookup; a lookup that timed out is asked
-again by the next URL that ends on the host.
+`--timeout` bounds each request and each address lookup; a lookup that timed out leaves the
+IP out for every URL that ends on the host.
 
 Redirects are always followed, so `--expect` lists final statuses, such as `200,410` for a
 sweep where removed pages must answer 410; a 301 never ends a chain. A URL that did not load,

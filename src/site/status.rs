@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -131,8 +131,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Each host name's address once a lookup finished in time, none when it does not resolve.
-type Addresses = Mutex<HashMap<String, Arc<Mutex<Option<Option<IpAddr>>>>>>;
+/// Each host name's address, none when it does not resolve or its lookup timed out.
+type Addresses = Mutex<HashMap<String, Arc<OnceLock<Option<IpAddr>>>>>;
 
 /// What each request needs.
 struct Sweep<'a> {
@@ -157,17 +157,18 @@ impl Sweep<'_> {
             reached: bare(url).into(),
             certificates: vec![],
         };
-        let started = Instant::now();
-        let seconds = || (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        let seconds = |started: Instant| (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        let building = Instant::now();
         let built = live::client(self.origin, &self.trust, self.timeout, None, true);
         let (client, certificates) = match built {
             Ok(built) => built,
             Err(error) => {
                 status.error = Some(format!("did not load: {error:#}"));
-                status.seconds = seconds();
+                status.seconds = seconds(building);
                 return status;
             }
         };
+        let started = Instant::now();
         // One request at a time, each on a connection of its own: the certificate checked
         // during a request for its host is that host's and port's.
         let mut seen: Vec<HostCertificate> = Vec::new();
@@ -181,7 +182,7 @@ impl Sweep<'_> {
             }
         };
         let followed = live::follow(&client, self.origin, &self.method, url, &mut asked);
-        status.seconds = seconds();
+        status.seconds = seconds(started);
         let hops = |hops: Hops| {
             let hops = hops.into_iter().map(|(status, url)| Hop { status, url: bare(&url).into() });
             hops.collect()
@@ -217,19 +218,14 @@ impl Sweep<'_> {
     }
 
     /// The first address the local resolver gives `name`, asked once per sweep: another URL
-    /// that ends on it waits for the lookup, and after one that timed out it asks again.
+    /// that ends on it waits for the lookup and takes its answer. A lookup that timed out
+    /// counts as none, so a hanging resolver costs one timeout per host.
     fn address(&self, name: &str) -> Option<IpAddr> {
         let slot = {
             let mut addresses = self.addresses.lock().unwrap_or_else(|poison| poison.into_inner());
             addresses.entry(name.to_ascii_lowercase()).or_default().clone()
         };
-        let mut slot = slot.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(found) = *slot {
-            return found;
-        }
-        let found = live::address(name, self.timeout).ok()?;
-        *slot = Some(found);
-        found
+        *slot.get_or_init(|| live::address(name, self.timeout).ok().flatten())
     }
 }
 
