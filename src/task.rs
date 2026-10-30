@@ -547,14 +547,30 @@ pub struct Temporary {
 /// while the worktree lives, so a sweep by another kit leaves it alone.
 pub fn temporary(root: &Path, commit: &str, config: &TaskConfig) -> Result<Temporary> {
     let path = temporary_path(root)?;
-    let dir = path.parent().context("a worktree without a folder")?;
+    let dir = path.parent().context("a worktree without a folder")?.to_owned();
+    let dir = dir.as_path();
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     sweep_temporary(dir, root, crate::dev::stop_in);
-    let lock = crate::slot::try_lock(&path.with_extension("lock"))?;
-    let lock = lock.with_context(|| format!("{} is locked by another run", path.display()))?;
-    let mut worktree = add_temporary(root, path, commit, config)?;
-    worktree.lock = Some(lock);
-    Ok(worktree)
+    let lock_path = path.with_extension("lock");
+    // A sweep may remove the lock file between its opening and its lock: then it takes another.
+    let lock = loop {
+        let lock = crate::slot::try_lock(&lock_path)?;
+        let lock = lock.with_context(|| format!("{} is locked by another run", path.display()))?;
+        if crate::slot::still_at(&lock, &lock_path) {
+            break lock;
+        }
+    };
+    match add_temporary(root, path, commit, config) {
+        Ok(mut worktree) => {
+            worktree.lock = Some(lock);
+            Ok(worktree)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&lock_path);
+            let _ = fs::remove_dir(dir);
+            Err(error)
+        }
+    }
 }
 
 /// Where `temporary` adds this run's worktree of `root`, `HASH-PID` under kit's state
@@ -580,72 +596,66 @@ fn temporary_pid(name: &str) -> Option<i32> {
 /// Removes the temporary worktrees in `dir` that a killed kit left: a folder whose pid does not
 /// run and whose lock kit takes at once, so a run in another PID namespace keeps its own. First
 /// `stop_in` stops the dev servers that run there, then the worktree goes from the repository
-/// its `.git` file names; a folder without one goes, and git in `root` prunes its entry.
+/// its `.git` file names; a folder without one goes, with `root`'s entry for it.
 fn sweep_temporary(dir: &Path, root: &Path, stop_in: impl Fn(&Path)) {
     let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        // The folder and its lock file, which a run killed before git added the folder leaves
-        // alone.
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let name = name.strip_suffix(".lock").unwrap_or(name);
-        if temporary_pid(name).is_none_or(process::alive) {
+    // A folder and its lock file count once; a run killed before git added the folder leaves
+    // the lock file alone.
+    let names: std::collections::BTreeSet<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            Some(name.strip_suffix(".lock").unwrap_or(&name).to_owned())
+        })
+        .collect();
+    for name in names {
+        if temporary_pid(&name).is_none_or(process::alive) {
             continue;
         }
-        let path = dir.join(name);
+        let path = dir.join(&name);
         let lock_path = path.with_extension("lock");
-        // An entry swept already, as a folder's after its lock file's.
-        if fs::symlink_metadata(&path).is_err() && fs::symlink_metadata(&lock_path).is_err() {
+        let Ok(Some(lock)) = crate::slot::try_lock(&lock_path) else { continue };
+        // A lock file another sweep removed meanwhile is not this folder's lock.
+        if !crate::slot::still_at(&lock, &lock_path) {
             continue;
         }
-        let Ok(Some(_lock)) = crate::slot::try_lock(&lock_path) else { continue };
-        if fs::symlink_metadata(&path).is_err() {
-            let _ = fs::remove_file(&lock_path);
-            continue;
-        }
-        stop_in(&path);
-        // `gitdir: REPO/.git/worktrees/NAME`, relative to the folder or absolute: git runs in
-        // REPO/.git, which works for a bare repository too.
-        let gitdir = fs::read_to_string(path.join(".git")).ok();
-        let gitdir = gitdir.as_deref().and_then(|text| text.trim().strip_prefix("gitdir: "));
-        let gitdir = gitdir.map(|gitdir| path.join(gitdir));
-        let common = gitdir.as_deref().and_then(|gitdir| gitdir.parent()?.parent());
-        let common = common.filter(|common| common.is_dir());
-        if !remove_temporary_folder(common, &path) {
-            continue;
-        }
-        if common.is_none() {
-            let _ = git(root, &["worktree", "prune"]);
+        if fs::symlink_metadata(&path).is_ok() {
+            stop_in(&path);
+            // `gitdir: REPO/.git/worktrees/NAME`, relative to the folder or absolute: git runs
+            // in REPO/.git, which works for a bare repository too.
+            let gitdir = fs::read_to_string(path.join(".git")).ok();
+            let gitdir = gitdir.as_deref().and_then(|text| text.trim().strip_prefix("gitdir: "));
+            let gitdir = gitdir.map(|gitdir| path.join(gitdir));
+            let common = gitdir.as_deref().and_then(|gitdir| gitdir.parent()?.parent());
+            let repo = common.filter(|common| common.is_dir()).unwrap_or(root);
+            if !remove_temporary_folder(repo, &path) {
+                continue;
+            }
+            let path = path.display();
+            let _ = writeln!(std::io::stderr(), "kit: removed {path}, left by a killed run");
         }
         let _ = fs::remove_file(&lock_path);
-        let path = path.display();
-        let _ = writeln!(std::io::stderr(), "kit: removed {path}, left by a killed run");
     }
 }
 
 /// Removes the worktree at `path` from the repository `repo` with `git worktree remove --force
 /// --force`, which also takes the lock an interrupted add leaves; when git cannot remove the
-/// folder, kit does and has git drop the entry. Without `repo` kit only removes the folder.
-/// Returns whether the folder is gone, after a warning when it is not.
-fn remove_temporary_folder(repo: Option<&Path>, path: &Path) -> bool {
+/// folder, kit does and has git drop the entry. Returns whether the folder is gone, after a
+/// warning when it is not.
+fn remove_temporary_folder(repo: &Path, path: &Path) -> bool {
     let path_text = path.to_string_lossy();
     let remove = ["worktree", "remove", "--force", "--force", &path_text];
-    let removed = repo.map(|repo| git(repo, &remove));
+    let removed = git(repo, &remove);
     if !path.exists() {
         return true;
     }
     match fs::remove_dir_all(path) {
         Ok(()) => {
-            if let Some(repo) = repo {
-                drop(git(repo, &remove));
-            }
+            drop(git(repo, &remove));
             true
         }
         Err(error) => {
-            let error = match removed {
-                Some(Err(removed)) => format!("{removed:#}"),
-                _ => error.to_string(),
-            };
+            let error = removed.err().map_or(error.to_string(), |error| format!("{error:#}"));
             let _ = writeln!(std::io::stderr(), "kit: warning: removing {path_text}: {error}");
             false
         }
@@ -695,7 +705,7 @@ pub fn remove_temporary() {
     // What the bootstrap left running goes first, so nothing writes into the folder.
     end_group();
     let Some((path, root)) = temporary_lock().take() else { return };
-    if remove_temporary_folder(Some(&root), &path) {
+    if remove_temporary_folder(&root, &path) {
         let _ = fs::remove_file(path.with_extension("lock"));
     }
     // The folder of temporary worktrees goes once it is empty.

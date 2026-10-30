@@ -267,10 +267,13 @@ struct Prepare {
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut plan = plan(ctx, args)?;
-    // A comparison draws in two tabs at once, so it takes two of the machine's browser slots
-    // when there are two, and shoots one side after the other on one.
-    let tabs = if plan.compare.is_some() { 2 } else { 1 };
-    let (tabs, slot) = slot::browsers(tabs, plan.load.timeout)?;
+    // A comparison draws in two tabs at once when two of the machine's browser slots are free
+    // right away; otherwise it waits for one, as other runs do, and shoots the sides in turn.
+    let two = if plan.compare.is_some() { slot::browsers_now(2)? } else { None };
+    let (tabs, slot) = match two {
+        Some(slot) => (2, slot),
+        None => (1, slot::browser(plan.load.timeout)?),
+    };
     if let Some(steps) = &plan.steps {
         let (entries, failure) = page::run(&plan.chromium, plan.load.timeout, {
             async |browser| steps::run(browser, &plan, steps).await
