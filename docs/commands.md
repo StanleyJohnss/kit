@@ -463,10 +463,10 @@ The actions:
   into view and neither covered by another element nor off the screen, as Playwright's click
   waits; a link that wraps onto two lines gets the middle of its first line. Enabled means
   that neither the element nor the button, checkbox or radio it sits in (across shadow roots)
-  is `:disabled`, and for a native control or an element with an interactive role (button,
-  checkbox, link, menuitem, option, radio, switch, tab, textbox, combobox), that neither it
-  nor an ancestor has `aria-disabled="true"` (a nearer `aria-disabled="false"` ends the
-  search).
+  is `:disabled`, and when one of them is a native control or has a role that Playwright lets
+  `aria-disabled` disable (button, link, checkbox, menuitem, option, tab, textbox, row, group
+  and the rest of its list), that neither the element nor an ancestor has
+  `aria-disabled="true"` (a nearer `aria-disabled="false"` ends the search).
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
   ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way, and
   does not wait for an enabled element.
@@ -482,9 +482,9 @@ The actions:
   enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an
   element with its role and `aria-checked`, or the label of such an input) only when its state
   differs and once it is enabled as `click` means it, and fail when the click did not change
-  it within the step's limit, so a page that sets `aria-checked` after a request passes; a
-  click that navigates, as on a
-  checkbox whose change submits its form, is done.
+  it within the step's `timeout = MS` from the click, 5 seconds by default, so a page that
+  sets `aria-checked` after a request passes; a click that navigates, as on a checkbox whose
+  change submits its form, is done.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such

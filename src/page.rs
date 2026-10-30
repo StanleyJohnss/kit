@@ -925,8 +925,9 @@ pub const SHOWN: &str = "  const shown = (node) => {
 /// matches first, as `querySelectorAll` gives them, then those in open shadow roots, as
 /// Playwright's CSS engine finds them: a descendant combinator and `>` go up the composed tree
 /// (`x-form button`), while `+` and `~` stay inside one tree. A selector kit cannot split
-/// gives the document's matches only.
+/// gives the document's matches only and sets `unsearched`, a note for the failure message.
 pub const DEEP: &str = r#"  const up = (node) => node.parentElement ?? node.parentNode?.host ?? null;
+  let unsearched = null;
   const deep = (css) => {
     const found = [...document.querySelectorAll(css)];
     // Each complex selector as its compounds, each with the combinator before it.
@@ -977,33 +978,48 @@ pub const DEEP: &str = r#"  const up = (node) => node.parentElement ?? node.pare
     }
     push();
     lists.push(steps);
-    const fits = (node, index, steps) => {
+    try {
+      for (const steps of lists) {
+        if (!steps.length) throw new Error('an empty selector in the list');
+        for (const step of steps) document.documentElement.matches(step.css);
+      }
+    } catch (error) {
+      unsearched = `kit could not split ${css} to search open shadow roots: ${error.message}`;
+      return found;
+    }
+    // Whether a node matches the compounds up to `index`, each answer kept for the call.
+    const memo = lists.map((steps) => steps.map(() => new Map()));
+    const fits = (node, index, list) => {
+      const seen = memo[list][index];
+      if (!seen.has(node)) seen.set(node, test(node, index, list));
+      return seen.get(node);
+    };
+    const test = (node, index, list) => {
+      const steps = lists[list];
       if (!node.matches(steps[index].css)) return false;
       if (index === 0) return true;
       const how = steps[index].how;
       if (how === '>' || how === '+') {
         const next = how === '>' ? up(node) : node.previousElementSibling;
-        return !!next && fits(next, index - 1, steps);
+        return !!next && fits(next, index - 1, list);
       }
       const next = how === '~' ? (at) => at.previousElementSibling : up;
       for (let at = next(node); at; at = next(at)) {
-        if (fits(at, index - 1, steps)) return true;
+        if (fits(at, index - 1, list)) return true;
       }
       return false;
     };
-    try {
-      const last = lists.map((steps) => steps[steps.length - 1].css).join(', ');
-      const walk = (root) => {
-        for (const node of root.querySelectorAll('*')) {
-          if (!node.shadowRoot) continue;
-          for (const match of node.shadowRoot.querySelectorAll(last)) {
-            if (lists.some((steps) => fits(match, steps.length - 1, steps))) found.push(match);
-          }
-          walk(node.shadowRoot);
+    const last = lists.map((steps) => steps[steps.length - 1].css).join(', ');
+    const walk = (root) => {
+      for (const node of root.querySelectorAll('*')) {
+        if (!node.shadowRoot) continue;
+        for (const match of node.shadowRoot.querySelectorAll(last)) {
+          if (lists.some((steps, list) => fits(match, steps.length - 1, list))) found.push(match);
         }
-      };
-      walk(document);
-    } catch {}
+        walk(node.shadowRoot);
+      }
+    };
+    walk(document);
     return found;
   };"#;
 
@@ -1021,18 +1037,21 @@ pub async fn wait_visible(
         "(() => {{
 {SHOWN}
 {DEEP}
-  return deep({quoted}).some(shown);
+  return [deep({quoted}).some(shown), unsearched];
 }})()"
     );
     loop {
         if watch.is_some_and(|watch| watch.pending().is_some()) {
             return Err(Stop::Reloaded(None));
         }
-        if evaluate::<bool>(page, script.clone()).await? {
+        let (visible, unsearched) =
+            evaluate::<(bool, Option<String>)>(page, script.clone()).await?;
+        if visible {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(Stop::Failed(anyhow!("{selector} did not become visible")));
+            let note = unsearched.map(|note| format!(" ({note})")).unwrap_or_default();
+            return Err(Stop::Failed(anyhow!("{selector} did not become visible{note}")));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
