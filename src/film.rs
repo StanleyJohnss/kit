@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, Viewport,
 };
@@ -31,7 +30,7 @@ use crate::Ctx;
 use crate::browser::{self, Browser, View};
 use crate::img::{self, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, short, size, usage};
-use crate::page::{self, Load, Setup, Stop, evaluate};
+use crate::page::{self, Load, Page, Setup, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
@@ -392,7 +391,7 @@ async fn frame(
         clip: Some(stage.clone()),
         ..Default::default()
     };
-    let data = page.execute(params).await?.result.data;
+    let data = page.cdp()?.execute(params).await?.result.data;
     base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the frame: {error}")))

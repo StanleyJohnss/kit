@@ -204,6 +204,7 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--dpr N`: by default 2 for widths under 600, else 1.
 - `--mobile`: isMobile and touch (47 scripts).
 - `--scheme light,dark`: `prefers-color-scheme` of each capture (31 scripts), light by default.
+  A width or scheme listed twice exits with 2, from the flags or from `kit.toml`.
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
@@ -302,8 +303,10 @@ Each capture:
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
-still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
-page with no document by the timeout, a page that failed to load (with Chromium's network error
+still busy at the timeout, fonts still loading then (kit gives them at least 5 seconds) and a
+page that stopped answering after the captures, so that a reload could not be ruled out. A
+page with no document by the timeout, a tab that stopped answering before the page opened
+(`URL stopped answering in Ns`), a page that failed to load (with Chromium's network error
 such as `net::ERR_EMPTY_RESPONSE`), a `--wait-for` element that does not show up, a
 `--selector` with no match or no size and a `--clip` box outside the page are errors: kit lists
 the captures already taken and exits with 1 (2 for a `--hide` selector the browser does not
@@ -331,7 +334,8 @@ preset too; `width` and `scheme` need at least one value.
 
 `kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
 checks and saves the captures the file names. The file is TOML: an optional `on-open` script
-and a list of `[[steps]]`, one action or check each. The example is the Mini App screens of a box review session (the
+and a list of `[[steps]]` (or `[[step]]`; a file with both is a TOML error), one action or
+check each. The example is the Mini App screens of a box review session (the
 scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
 
 ```toml
@@ -430,15 +434,15 @@ The actions:
   `chat-dark.png`, `chat-end-light.png` and so on.
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
-`timeout = MS` in a step that waits for an element, or in a check, sets its own limit. A
-mistake in the file exits with 2 before the browser starts and names the step, `miniapp.toml:
-step 4: one action per step, not click and shot`, or for a key TOML does not know its line; so
-do a key or combo `press` does not know, a blank `click-text` or `expect-text`, a `timeout` on
-`open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`, `viewport` or
-`scroll = "top"`/`"bottom"`, two captures that write one
-file, an `--out` file name and a target that is not a URL. A selector the browser cannot parse exits
-with 2 once the browser has started, before any step runs: `menu.toml: step 3: div!: not a
-valid CSS selector`. A file with no `shot` step writes
+`timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
+sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
+step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
+not know its line; so do a key or combo `press` does not know, a blank `click-text` or
+`expect-text`, a `timeout` on `open`, `wait = MS`, `js`, `shot`, `reload`, `back`, `forward`,
+`viewport`, `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one
+file, a `--timeout` too long for the stages, an `--out` file name and a target that is not a
+URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
+step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
@@ -507,9 +511,11 @@ what `wait = "CSS"` waits for: a box wider and taller than zero and no `visibili
 - `expect-hidden = "CSS"`: no match is visible, or there is none. FAIL names the visible one,
   `button.inner "Save" in the shadow root of x-form`.
 - `expect-text = "..."`, with `in = "CSS"` for the first match instead of the page: the visible
-  text contains the string, ignoring case and runs of spaces as `click-text` does. The text of
-  open shadow roots follows the element's own, and a hidden `in` element has none. FAIL prints
-  the first 120 characters of the text searched.
+  text contains the string, ignoring case and runs of spaces as `click-text` does; with
+  `exact = true` the whole visible text, runs of spaces as one and case kept, equals it. The
+  text of open shadow roots follows the element's own in both forms, not where its host
+  stands (`Total due 12 €` for `Total <x-price> due` with `12 €` in its shadow root), and a
+  hidden `in` element has none. FAIL prints the first 120 characters of the text searched.
 - `expect-url = "URL"`: the page's URL equals URL resolved against the target, so
   `expect-url = "#/settings"` checks a hash route. A URL with `*` is a glob: `*` matches within
   a path segment and `**` across `/`; a glob that starts with `*` or holds `://` matches the
@@ -589,6 +595,8 @@ Flags:
   other widths stay. Crops end at `--timeout`, and the first crop that fails ends them for its
   width: the lines from it on have no path, a warning says
   `no crop for 4 of 6 findings at 390px, from a.btn on: …`, and the width's measurements stay.
+  A page that stops answering after the crops keeps them too, with the warning `the page
+  stopped answering after kit's work, so a reload could not be ruled out`.
 
 Each finding is a line that starts with its width:
 
@@ -798,7 +806,8 @@ public/og/blog/first-post.png 1200x630 179 KB
   string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for fonts,
   `window.ready` (a promise, or a function kit calls with the parameters) and the fonts it
   adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
-  or a short `--timeout` has used the time up. Fonts still loading are a warning. A
+  or a short `--timeout` has used the time up. Fonts still loading are a warning, and so is
+  a page that stopped answering after the capture, so that a reload could not be ruled out. A
   `window.ready` that rejects or does not settle, for a headline longer than the card holds,
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
@@ -1644,14 +1653,15 @@ kit: problems on 4 of 22 pages
   width's other checks stand;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
-  `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
+  `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
   `script failed: ...` when a check's script threw.
 
 The text checks read the visible text of the document: text inside `[role=img]` mockups,
 `[inert]` and `aria-hidden` boxes and hidden text are left out. Unlike `kit probe`, they do not
 enter shadow roots. A user name and password in TARGET reach the browser and stay out of the
 output. Each problem prints once per page, 20 at most, and a page without problems prints
-`no problems`. Warnings (a busy network, fonts still loading) print as `warning:` lines and
+`no problems`. Warnings (a busy network, fonts still loading, a page that stopped answering
+after the checks, so that a reload could not be ruled out) print as `warning:` lines and
 leave the exit code alone. Problems on any page exit 1. `--json` prints an array with one
 object per page: `url`, `status`, `problems` and `warnings`; `status` is left out when the page
 did not load at its first width or the browser does not know it, as for `file://`. `--timeout`
