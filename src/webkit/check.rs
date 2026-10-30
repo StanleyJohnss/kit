@@ -1,76 +1,132 @@
-//! The hidden `kit webkit-check URL`: opens a page in WebKit and prints its title. It tries the
-//! WebKit transport until the page layer drives WebKit, and goes when `--engine` comes.
+//! The hidden `kit webkit-check URL...`: opens pages one after another in a WebKit tab emulated
+//! as the flags say, and prints each one's title and the value of `--js`. It tries the WebKit
+//! driver until the page layer drives WebKit, and goes when `--engine` comes.
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::Value;
 
 use super::Tab;
+use crate::browser::{self, View};
 use crate::output::{self, usage};
+use crate::page::{self, Stop, clock};
 use crate::{Ctx, slot, tools};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The page to open.
-    url: String,
-    /// Seconds the whole check may take: the browser slot, WebKit's start and the page's load.
+    /// The pages to open, one after another in the same tab.
+    #[arg(required = true)]
+    urls: Vec<String>,
+    #[arg(long, default_value_t = 1280)]
+    width: u32,
+    #[arg(long, default_value_t = 800)]
+    height: u32,
+    /// Device pixel ratio [default: 2 under 600 px wide, else 1].
+    #[arg(long)]
+    dpr: Option<f64>,
+    /// A phone: touch, a fixed layout and the iPhone's user agent.
+    #[arg(long)]
+    mobile: bool,
+    #[arg(long)]
+    dark: bool,
+    #[arg(long)]
+    reduced_motion: bool,
+    #[command(flatten)]
+    time: clock::Time,
+    /// An expression to evaluate in each page once it has loaded; its value prints as JSON.
+    #[arg(long, value_name = "EXPR")]
+    js: Option<String>,
+    /// Seconds the whole check may take: the browser slot, WebKit's start and the pages' loads.
     #[arg(long, default_value_t = 30, value_name = "SECONDS")]
     timeout: u64,
 }
 
 #[derive(Serialize)]
 struct Checked {
-    url: String,
-    title: String,
     webkit: String,
     answered_ms: u128,
+    pages: Vec<Opened>,
+}
+
+#[derive(Serialize)]
+struct Opened {
+    url: String,
+    title: String,
     loaded_ms: u128,
+    value: Option<Value>,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
-    url::Url::parse(&args.url).map_err(|error| usage(format!("{}: {error}", args.url)))?;
+    for url in &args.urls {
+        url::Url::parse(url).map_err(|error| usage(format!("{url}: {error}")))?;
+    }
+    browser::check_sizes(&[args.width], args.height)?;
+    let view = View::new(args.width, args.height, args.dpr, args.mobile, args.dark);
+    let setup = page::setup(None, Some(args.reduced_motion), &args.time)?;
     let found = tools::webkit().map_err(output::missing)?;
     let timeout = Duration::from_secs(args.timeout);
     let deadline = output::deadline(timeout)?;
     let _slot = slot::browser(timeout)?;
     let started = Instant::now();
     let left = deadline.saturating_duration_since(started);
-    let (title, answered, loaded) = super::run(&found, left, async |browser| {
+    let (answered, pages) = super::run(&found, left, async |browser| {
         let answered = started.elapsed();
-        let tab = browser.page().await?;
-        let opened = open(&tab, &args.url, deadline).await;
+        let tab = browser.page(view, &setup).await?;
+        let pages = open(&tab, &args, deadline).await;
         tab.close().await;
-        let (title, loaded) = opened?;
-        anyhow::Ok((title, answered, loaded))
+        anyhow::Ok((answered, pages?))
     })??;
     let checked = Checked {
-        url: args.url,
-        title,
         webkit: tools::webkit_build(&found.path).unwrap_or(found.source),
         answered_ms: answered.as_millis(),
-        loaded_ms: loaded.as_millis(),
+        pages,
     };
     if ctx.json {
         return output::print_json(&checked);
     }
-    println!(
-        "{} {:?}  WebKit {} answered in {} ms, loaded in {} ms",
-        checked.url, checked.title, checked.webkit, checked.answered_ms, checked.loaded_ms
-    );
+    println!("WebKit {} answered in {} ms", checked.webkit, checked.answered_ms);
+    for page in &checked.pages {
+        println!("{} {:?}  loaded in {} ms", page.url, page.title, page.loaded_ms);
+        if let Some(value) = &page.value {
+            println!("  {value}");
+        }
+    }
     Ok(())
 }
 
-/// Opens `url` in `tab` by `deadline` and gives the page's title and how long the page took to
-/// load.
-async fn open(tab: &Tab, url: &str, deadline: Instant) -> Result<(String, Duration)> {
-    let loading = Instant::now();
-    tab.goto(url, deadline).await?;
-    let loaded = loading.elapsed();
-    let (proxy, target) = (tab.proxy()?, tab.current().context("WebKit shows no page")?);
-    let title = json!({ "expression": "document.title", "returnByValue": true });
-    let title = tab.pipe.call_target(proxy, &target, "Runtime.evaluate", title, deadline).await?;
-    let title = title["result"]["value"].as_str().unwrap_or_default().to_owned();
-    Ok((title, loaded))
+/// Opens each URL by `deadline` and reads the URL the page shows, its title and `--js`.
+async fn open(tab: &Tab, args: &Args, deadline: Instant) -> Result<Vec<Opened>> {
+    let mut pages = Vec::new();
+    for url in &args.urls {
+        let loading = Instant::now();
+        tab.goto(url, deadline).await?;
+        let loaded_ms = loading.elapsed().as_millis();
+        let title = evaluate(tab, "document.title").await?;
+        let value = match &args.js {
+            Some(js) => Some(evaluate(tab, js).await?),
+            None => None,
+        };
+        // A navigation within the document answers before WebKit tells the new URL.
+        let shown = tab.shown(deadline).await.transpose().map_err(stopped)?;
+        pages.push(Opened {
+            url: shown.map_or_else(|| url.clone(), |shown| shown.url),
+            title: title.as_str().unwrap_or_default().to_owned(),
+            loaded_ms,
+            value,
+        });
+    }
+    Ok(pages)
+}
+
+async fn evaluate(tab: &Tab, expression: &str) -> Result<Value> {
+    tab.evaluate(expression.to_owned()).await.map_err(|(stop, _)| stopped(stop))
+}
+
+fn stopped(stop: Stop) -> anyhow::Error {
+    match stop {
+        Stop::Reloaded(_) => anyhow!("the page navigated while the script ran"),
+        Stop::Failed(error) => error,
+    }
 }
