@@ -12,7 +12,8 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
 };
 use chromiumoxide::cdp::browser_protocol::network::{CookieParam, SetCookiesParams};
 use chromiumoxide::cdp::browser_protocol::page::{
-    AddScriptToEvaluateOnNewDocumentParams, FontFamilies, GetFrameTreeParams, SetFontFamiliesParams,
+    AddScriptToEvaluateOnNewDocumentParams, FontFamilies, GetFrameTreeParams,
+    RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::error::CdpError;
@@ -140,6 +141,21 @@ impl Tab {
             .execute(SetCookiesParams::new(cookies))
             .await
             .map_err(|error| anyhow!("[page] cookies: {error}"))?;
+        Ok(())
+    }
+
+    /// Adds a script that runs before the page's own in every later document of the tab, and
+    /// returns its id for `remove_script`.
+    pub async fn add_script(&self, source: String) -> Result<String> {
+        let params = AddScriptToEvaluateOnNewDocumentParams::new(source);
+        let reply = self.page.execute(params).await?;
+        Ok(reply.result.identifier.inner().clone())
+    }
+
+    /// Removes a script `add_script` added, so later documents no longer run it.
+    pub async fn remove_script(&self, id: &str) -> Result<()> {
+        let params = RemoveScriptToEvaluateOnNewDocumentParams::new(ScriptIdentifier::new(id));
+        self.page.execute(params).await?;
         Ok(())
     }
 
