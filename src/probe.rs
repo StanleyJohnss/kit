@@ -1,7 +1,9 @@
 //! `kit probe`: layout measurements of a page at several widths. Problems are horizontal
-//! overflow with the elements that cause it, clipped text and buttons whose label wraps; notes
-//! are text cut with an ellipsis and headings that end with one word. `--select` adds the boxes
-//! and computed styles of the elements it names. `--crops` saves a picture of each finding.
+//! overflow with the elements that cause it, clipped text, buttons whose label wraps and, with
+//! `--contrast`, text of low contrast; notes are text cut with an ellipsis, headings that end
+//! with one word and, at a phone's width, small tap targets and tiny text. `--select` adds the
+//! boxes and computed styles of the elements it names. `--crops` saves a picture of each
+//! finding.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -21,8 +23,8 @@ use crate::project::default_out;
 use crate::shot::url_stem;
 use crate::{dev, img, slot, tools};
 
-/// The measurements: a function of `{selects, styles, crops}` and `SRONLY` that returns a
-/// `Report`.
+/// The measurements: a function of `{selects, styles, contrasts, phone, crops}` and `SRONLY`
+/// that returns a `Report`.
 const PROBE: &str = include_str!("probe.js");
 
 /// Whether an element is the box of screen-reader text, a function that probe.js and site.js
@@ -70,6 +72,10 @@ pub struct Args {
     /// Computed styles of the --select elements, comma-separated, such as font-size,padding.
     #[arg(long, value_delimiter = ',', value_name = "PROPERTY")]
     style: Vec<String>,
+    /// Check the contrast of the text inside the elements that match a CSS selector, [role=img]
+    /// included; repeat it for more selectors.
+    #[arg(long, value_name = "CSS")]
+    contrast: Vec<String>,
     /// Wait until an element that matches a CSS selector is visible.
     #[arg(long, value_name = "CSS")]
     wait_for: Option<String>,
@@ -103,6 +109,12 @@ struct Report {
     ellipsis: Vec<Cut>,
     wraps: Vec<Wrap>,
     orphans: Vec<Orphan>,
+    /// Tap targets under 24×24 CSS px, at a phone's width.
+    targets: Vec<Target>,
+    /// Text under 12 px, at a phone's width.
+    tiny: Vec<Tiny>,
+    /// One check per `--contrast` selector.
+    contrast: Vec<Contrast>,
     selected: Vec<Selected>,
     /// The page's width and height and its scroll, x and y.
     #[serde(skip_serializing)]
@@ -175,6 +187,57 @@ struct Orphan {
     crop: Option<String>,
 }
 
+/// An interactive element of `width`×`height` CSS px, with its text or label.
+#[derive(Deserialize, Serialize)]
+struct Target {
+    element: String,
+    text: String,
+    width: f64,
+    height: f64,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
+    /// The `--crops` picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<String>,
+}
+
+/// A box whose text has a computed font-size of `size` px.
+#[derive(Deserialize, Serialize)]
+struct Tiny {
+    element: String,
+    text: String,
+    size: f64,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
+    /// The `--crops` picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<String>,
+}
+
+/// The text inside the elements a `--contrast` selector matches: the boxes whose contrast is
+/// low, and how many boxes it could not measure.
+#[derive(Deserialize, Serialize)]
+struct Contrast {
+    selector: String,
+    matched: usize,
+    low: Vec<Low>,
+    unmeasured: usize,
+}
+
+/// A box whose text has a contrast of `ratio`:1 where it `needs` that much.
+#[derive(Deserialize, Serialize)]
+struct Low {
+    element: String,
+    text: String,
+    ratio: f64,
+    needs: f64,
+    #[serde(default, skip_serializing)]
+    area: Option<Area>,
+    /// The `--crops` picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Selected {
     selector: String,
@@ -201,7 +264,7 @@ struct Measured {
 #[serde(untagged)]
 enum Answer {
     Invalid { invalid: String },
-    Report(Report),
+    Report(Box<Report>),
 }
 
 /// One width: the report and the warnings about its page.
@@ -264,8 +327,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         setup,
     };
     let shown = if crops.is_some() { SHOWN } else { 0 };
-    let options = serde_json::json!({ "selects": args.select, "styles": styles, "crops": shown });
-    let script = format!("({PROBE})({options}, {SRONLY})");
     let stem = url_stem(&load.url);
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
@@ -273,13 +334,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);
+            let options = serde_json::json!({
+                "selects": args.select,
+                "styles": styles,
+                "contrasts": args.contrast,
+                "phone": width < browser::PHONE,
+                "crops": shown,
+            });
+            let script = format!("({PROBE})({options}, {SRONLY})");
             // The visit's own deadline, which its work does not see. page::visit shares one
             // deadline over all its attempts by design (page::retry), so the crops of an attempt
             // after a reload get what the earlier attempts left, as the page load does.
             let deadline = Instant::now() + load.timeout;
             let visit = page::visit(browser, &load, view, async |page| {
                 let mut report = match evaluate(page, script.clone()).await? {
-                    Answer::Report(report) => report,
+                    Answer::Report(report) => *report,
                     Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
                 };
                 let mut failed = Vec::new();
@@ -347,10 +416,16 @@ async fn take_crops(
     spots.extend(cuts.map(|cut| (cut.area, &*cut.element, &mut cut.crop)));
     let wraps = report.wraps.iter_mut().take(SHOWN);
     spots.extend(wraps.map(|wrap| (wrap.area, &*wrap.element, &mut wrap.crop)));
+    let low = report.contrast.iter_mut().flat_map(|check| &mut check.low).take(SHOWN);
+    spots.extend(low.map(|low| (low.area, &*low.element, &mut low.crop)));
     let cuts = report.ellipsis.iter_mut().take(SHOWN);
     spots.extend(cuts.map(|cut| (cut.area, &*cut.element, &mut cut.crop)));
     let orphans = report.orphans.iter_mut().take(SHOWN);
     spots.extend(orphans.map(|orphan| (orphan.area, &*orphan.element, &mut orphan.crop)));
+    let targets = report.targets.iter_mut().take(SHOWN);
+    spots.extend(targets.map(|target| (target.area, &*target.element, &mut target.crop)));
+    let tiny = report.tiny.iter_mut().take(SHOWN);
+    spots.extend(tiny.map(|tiny| (tiny.area, &*tiny.element, &mut tiny.crop)));
     for selected in &mut report.selected {
         let found = selected.elements.iter_mut().take(SHOWN);
         spots.extend(found.map(|found| (found.area, &*found.element, &mut found.crop)));
@@ -478,13 +553,15 @@ pub async fn overflow(page: &Page) -> Result<Option<String>, Stop> {
 }
 
 impl Report {
-    /// Overflow or content cut off at the edge, clipped text, wrapping buttons and selectors
-    /// that match nothing.
+    /// Overflow or content cut off at the edge, clipped text, wrapping buttons, text of low
+    /// contrast and selectors that match nothing.
     fn problems(&self) -> usize {
         usize::from(self.overflow > 0 || !self.culprits.is_empty())
             + self.clipped.len()
             + self.wraps.len()
+            + self.contrast.iter().map(|check| check.low.len()).sum::<usize>()
             + self.selected.iter().filter(|selected| selected.elements.is_empty()).count()
+            + self.contrast.iter().filter(|check| check.matched == 0).count()
     }
 
     /// The overflow line: how far the page scrolls sideways, or that overflow-x on html and
@@ -526,8 +603,19 @@ impl Report {
             with_crop(line, wrap.crop.as_ref())
         };
         capped(&mut lines, "wraps", self.wraps.iter().map(wrap));
+        let low: Vec<String> = (self.contrast.iter().flat_map(|check| &check.low))
+            .map(|low| {
+                let Low { element, text, ratio, needs, .. } = low;
+                let line = format!("contrast: {element} {text:?} {ratio}:1, needs {needs}:1");
+                with_crop(line, low.crop.as_ref())
+            })
+            .collect();
+        capped(&mut lines, "contrast", low.into_iter());
         for selected in self.selected.iter().filter(|selected| selected.elements.is_empty()) {
             lines.push(format!("{}: no element matches", selected.selector));
+        }
+        for check in self.contrast.iter().filter(|check| check.matched == 0) {
+            lines.push(format!("contrast {}: no element matches", check.selector));
         }
         if self.problems() == 0 {
             lines.push("no problems".into());
@@ -541,6 +629,28 @@ impl Report {
             )
         };
         capped(&mut lines, "orphan", self.orphans.iter().map(orphan));
+        let target = |target: &Target| {
+            let Target { element, text, width, height, .. } = target;
+            let line = if text.is_empty() {
+                format!("target: {element} {width}x{height}")
+            } else {
+                format!("target: {element} {text:?} {width}x{height}")
+            };
+            with_crop(line, target.crop.as_ref())
+        };
+        capped(&mut lines, "target", self.targets.iter().map(target));
+        let tiny = |tiny: &Tiny| {
+            let line = format!("tiny text: {} {:?} {}px", tiny.element, tiny.text, tiny.size);
+            with_crop(line, tiny.crop.as_ref())
+        };
+        capped(&mut lines, "tiny text", self.tiny.iter().map(tiny));
+        let unmeasured: usize = self.contrast.iter().map(|check| check.unmeasured).sum();
+        if unmeasured > 0 {
+            let texts = if unmeasured == 1 { "text" } else { "texts" };
+            lines.push(format!(
+                "contrast: {unmeasured} {texts} not measured (background image, gradient, transparent or non-plain fill)"
+            ));
+        }
         for selected in &self.selected {
             let measured = selected.elements.iter().map(|element| {
                 let mut line = format!(

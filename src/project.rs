@@ -18,6 +18,7 @@ use crate::dev::DevConfig;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
 use crate::site::SiteConfig;
+use crate::slots::SlotsConfig;
 use crate::task::TaskConfig;
 use crate::test::TestConfig;
 
@@ -41,6 +42,8 @@ pub struct Config {
     pub site: SiteConfig,
     #[serde(default)]
     pub test: TestConfig,
+    #[serde(default)]
+    pub slots: SlotsConfig,
 }
 
 pub struct Project {
