@@ -7,17 +7,14 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::{SUDO, host_name, remote_path, sudo_refused};
+use super::{SUDO, capture, host_name, remote_path, sudo_refused};
 use crate::Ctx;
-use crate::img::temp_file;
 use crate::output::{deadline, missing, print_json, size, usage};
-use crate::process::{self, End, Stop};
 use crate::shell::quote;
 use crate::tools;
 
@@ -362,40 +359,17 @@ impl Target<'_> {
     /// code, its stdout and stderr together, and the seconds it took.
     fn call(&self, at: &str, command: &str, input: File) -> Result<(i32, String, f64)> {
         let timeout = Duration::from_secs(self.timeout);
-        // A file rather than a pipe: a ControlMaster that ssh starts keeps its stderr open.
-        let (path, out) = temp_file(&std::env::temp_dir())?;
-        let reader = File::open(&path);
-        fs::remove_file(&path)?;
-        let reader = reader.with_context(|| format!("reading {}", path.display()))?;
-        let signals = process::Signals::catch();
-        let start = Instant::now();
-        let deadline = deadline(timeout)?;
-        let mut ssh = Process::new(self.ssh);
-        ssh.args(["-o", "BatchMode=yes", "-T", "--", self.host, command])
-            .stdin(Stdio::from(input))
-            .stdout(out.try_clone()?)
-            .stderr(out.try_clone()?);
-        // ssh runs in a group of its own, which kit kills with a ProxyCommand on a timeout or
-        // a signal.
-        let mut child = process::own_group(&mut ssh).spawn().context("starting ssh")?;
-        let finished = process::finish(&mut child, start, deadline, Stop::Kill);
-        drop(signals);
-        if process::interrupted() != 0 {
-            bail!("interrupted");
-        }
-        let (end, status, seconds) = finished?;
-        if matches!(end, End::TimedOut) {
+        let (status, output, seconds) = capture(self.ssh, self.host, &[], command, input, timeout)?;
+        let Some(status) = status else {
             bail!(
                 "{at}: ssh stopped after {}s; the file is replaced only if the host got it whole",
                 self.timeout
             );
-        }
-        let mut output = Vec::new();
-        reader.take(1 << 20).read_to_end(&mut output)?;
+        };
         let Some(code) = status.code() else {
             bail!("{at}: ssh {}", crate::capture::signalled(status));
         };
-        Ok((code, String::from_utf8_lossy(&output).into_owned(), seconds))
+        Ok((code, output, seconds))
     }
 }
 
@@ -418,6 +392,8 @@ fn sha256(file: &mut File) -> std::io::Result<(String, u64)> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::{Command as Process, Stdio};
+
     use super::*;
 
     /// A file whose content the host already has is reported unchanged before the script

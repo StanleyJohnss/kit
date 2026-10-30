@@ -8,10 +8,10 @@
 
 mod put;
 
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
+use std::process::{Command as Process, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,9 @@ use serde::Serialize;
 
 use crate::Ctx;
 use crate::capture::{ended, open_out, read_capped, settle, signalled};
+use crate::img::temp_file;
 use crate::output::{deadline, missing, print_json, size, usage};
-use crate::process::Stop;
+use crate::process::{End, Stop};
 use crate::project::{stamp, words};
 use crate::shell::quote;
 use crate::{process, tools};
@@ -255,6 +256,74 @@ pub fn host_name(host: &str) -> bool {
     !host.is_empty() && !host.starts_with('-') && !host.contains(char::is_whitespace)
 }
 
+/// POSIX sh commands as the input of `sh -s`, in a group, which sh parses whole before it runs
+/// any of it, so a command that reads stdin cannot eat the lines after it.
+fn grouped(command: &str) -> Vec<u8> {
+    [b"{ ", command.as_bytes(), b"\n}\n"].concat()
+}
+
+/// Runs `command`, POSIX sh that only reads, on `host` through `sh -s`, as `kit ssh read` runs
+/// the commands it builds, with ssh's `ConnectTimeout` at `connect` seconds; see `capture`.
+pub fn sh(
+    ssh: &Path,
+    host: &str,
+    command: &str,
+    connect: u64,
+    limit: Duration,
+) -> Result<(Option<ExitStatus>, String)> {
+    let (path, mut file) = temp_file(&std::env::temp_dir())?;
+    let input = File::open(&path);
+    fs::remove_file(&path)?;
+    let input = input.with_context(|| format!("reading {}", path.display()))?;
+    file.write_all(&grouped(command))?;
+    let options = ["-o".to_string(), format!("ConnectTimeout={connect}")];
+    let (status, output, _) = capture(ssh, host, &options, "sh -s", input, limit)?;
+    Ok((status, output))
+}
+
+/// Runs `command` on `host` over ssh with `input` on its stdin, `options` before the host:
+/// with BatchMode, so ssh fails at once where it would ask for a password or a new host key,
+/// and in a group of its own, which kit kills with a ProxyCommand in it when `limit` passes or
+/// on a signal, which then fails the call as `interrupted`. Returns ssh's status, None after
+/// the limit, its stdout and stderr together, at most 1 MiB, and the seconds it took.
+pub fn capture(
+    ssh: &Path,
+    host: &str,
+    options: &[String],
+    command: &str,
+    input: File,
+    limit: Duration,
+) -> Result<(Option<ExitStatus>, String, f64)> {
+    // A file rather than a pipe: a ControlMaster that ssh starts keeps its stderr open.
+    let (path, out) = temp_file(&std::env::temp_dir())?;
+    let reader = File::open(&path);
+    fs::remove_file(&path)?;
+    let reader = reader.with_context(|| format!("reading {}", path.display()))?;
+    let signals = process::Signals::catch();
+    let start = Instant::now();
+    let deadline = deadline(limit)?;
+    let mut ssh = Process::new(ssh);
+    ssh.args(["-o", "BatchMode=yes"])
+        .args(options)
+        .args(["-T", "--", host, command])
+        .stdin(Stdio::from(input))
+        .stdout(out.try_clone()?)
+        .stderr(out);
+    // ssh runs in a group of its own, which kit kills with a ProxyCommand on a timeout or a
+    // signal.
+    let mut child = process::own_group(&mut ssh).spawn().context("starting ssh")?;
+    let finished = process::finish(&mut child, start, deadline, Stop::Kill);
+    drop(signals);
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
+    let (end, status, seconds) = finished?;
+    let mut output = Vec::new();
+    reader.take(1 << 20).read_to_end(&mut output)?;
+    let status = (!matches!(end, End::TimedOut)).then_some(status);
+    Ok((status, String::from_utf8_lossy(&output).into_owned(), seconds))
+}
+
 fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     if !host_name(&args.alias) {
         return Err(usage(format!("{:?}: not a host", args.alias)));
@@ -337,7 +406,7 @@ fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
     let job = Job {
         host: host.clone(),
         script: None,
-        input: [b"{ ", command.as_bytes(), b"\n}\n"].concat(),
+        input: grouped(&command),
         command: Some(command),
         interpreter: "sh -s".to_string(),
         write: false,
@@ -528,7 +597,7 @@ fn container(args: &ReadArgs, name: &str) -> String {
 
 /// PATH as one word for the host's shell. The local shell expands an unquoted ~ to the local
 /// home; a quoted one is the host's, so a leading ~ becomes `"$HOME"`.
-fn remote_path(path: &str) -> String {
+pub fn remote_path(path: &str) -> String {
     match path.strip_prefix('~') {
         Some("") => "\"$HOME\"".to_string(),
         Some(rest) if rest.starts_with('/') => format!("\"$HOME\"{}", quote(rest)),

@@ -2426,7 +2426,25 @@ seconds (30 by default):
   `BatchMode=yes` unless `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` names another). A
   git call that takes longer than 15 seconds or the time left is stopped with its process
   group. A failed call shows git's first error line, and so does a stopped one before git
-  ever answered; after an answer, a stopped call leaves the last answer as what kit saw.
+  ever answered; after an answer, a stopped call leaves the last answer as what kit saw;
+- `--host ALIAS` with `--url`, `--port`, `--file` (with its markers, `--nonempty` and
+  `--tail`), `--pid` or `--gone`: the same check runs on the host (an alias from
+  `~/.ssh/config`, or `USER@HOST`) every 2 seconds, as POSIX sh that kit builds and quotes and
+  feeds to `sh -s` over ssh, as `kit ssh read` does; it only reads. Each ssh call runs with
+  `BatchMode=yes` in a process group of its own, is bounded by the time left and connects
+  within `ConnectTimeout` of at most 10 seconds; after an answer, none starts with less than
+  a second left.
+  The host needs curl for `--url` (a request takes at most 5 seconds), bash's `/dev/tcp` or
+  `nc -z` for `--port` (its 127.0.0.1 or ::1), `stat`, `tail`, `head` and awk for markers, and
+  `pgrep` for `--gone`; a host without one exits 3. There `--match` and `--gone` are POSIX
+  extended regular expressions (awk's and `pgrep -f`'s), and a pattern the host rejects
+  exits 2. A line ends at `\n` (a `\r` before it is dropped); a check reads at most 64 MiB,
+  and the next one goes on at once; a file that shrank or got another inode is read again
+  from its start. `--gone` matches the ssh user's processes, without the check's own shell
+  and its parent, sshd's session. What ssh says when it fails, such as a refused connection,
+  is what kit saw, and the wait goes on. `--until`, `--changed`, `--ref` and `--quiet` with
+  `--host` exit 2, and so does an alias that is empty, starts with `-` or holds whitespace.
+  The line and `target` in `--json` start with `ALIAS: `, and `--json` adds `host`.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:
@@ -2450,6 +2468,8 @@ $ kit wait --gone 'sleep 30' --timeout 40
 /sleep 30/ no process matches /sleep 30/ after 27.1s
 $ kit wait --timeout 60 --until -- sh -c 'curl -fsS localhost:8080/health'
 sh -c curl -fsS localhost:8080/health exit 0 on run 3, last line: ok after 2.2s
+$ kit wait --host web --url http://127.0.0.1:8080/health --timeout 60
+web: http://127.0.0.1:8080/health answered 200 OK after 4.1s
 ```
 
 The line names the marker found, with its line number and text; kit exits with 0 for any

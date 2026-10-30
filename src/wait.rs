@@ -2,7 +2,7 @@
 //! quiet, fills or changes, a process exits, no process matches, a git ref moves or a program
 //! succeeds, so agents need no `sleep` or `until` loop. Each check repeats every 200 ms until
 //! `--timeout`. A wait for markers in a file reads only what the file gained since the last
-//! check.
+//! check. `--host` runs the check on a host over ssh instead (see `host`).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -29,6 +29,8 @@ use crate::output::{Fail, deadline, missing, print_json, short, size, usage};
 use crate::process::{End, Stop};
 use crate::project::{default_out, new_log, stamp, words};
 use crate::{Ctx, dev, process, run, tools};
+
+mod host;
 
 pub const POLL: Duration = Duration::from_millis(200);
 
@@ -128,6 +130,10 @@ pub struct Args {
     /// The program --until runs, and its arguments.
     #[arg(last = true, requires = "until", value_name = "PROGRAM")]
     command: Vec<OsString>,
+    /// Run the check of --url, --port, --file, --pid or --gone on this host over ssh, an alias
+    /// from ~/.ssh/config or USER@HOST, every 2 seconds; it only reads.
+    #[arg(long, value_name = "ALIAS")]
+    host: Option<String>,
     /// Seconds to wait before giving up.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -159,6 +165,7 @@ pub enum Target {
         changes: Mutex<Vec<String>>,
     },
     Ref(GitRef),
+    Remote(host::Remote),
 }
 
 /// What `--changed` compares: a file's size, mtime in ns, inode and hash when it is 1 MiB or
@@ -255,6 +262,8 @@ struct Hit {
 #[derive(Serialize)]
 struct Outcome {
     target: String,
+    /// The host of `--host`, null without one.
+    host: Option<String>,
     ready: bool,
     seconds: f64,
     /// What made the target ready, or the last thing kit saw before it gave up.
@@ -287,6 +296,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     drop(signals);
     // A program that cannot start ends the wait with its own error, after the JSON.
     let mut fatal = None;
+    if let Target::Remote(remote) = &target {
+        fatal = lock(&remote.seen).fatal.take();
+    }
     if let Target::Until(until) = &target {
         let _ = fs::remove_file(&until.log);
         if process::interrupted() != 0 {
@@ -312,6 +324,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let outcome = Outcome {
         target: target.label(),
+        host: match &target {
+            Target::Remote(remote) => Some(remote.host.clone()),
+            _ => None,
+        },
         ready,
         seconds: start.elapsed().as_secs_f64(),
         last,
@@ -327,6 +343,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         },
         tail: match (&target, tail) {
             (Target::File { path, .. }, Some(lines)) => last_lines(path, lines),
+            (Target::Remote(remote), Some(_)) => lock(&remote.seen).tail.clone(),
             _ => Vec::new(),
         },
     };
@@ -351,7 +368,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 }
 
 impl Target {
-    fn new(ctx: &Ctx, args: Args) -> Result<Target> {
+    fn new(ctx: &Ctx, mut args: Args) -> Result<Target> {
         if args.status.is_some() && args.url.is_none() {
             return Err(usage("--status goes with --url"));
         }
@@ -366,6 +383,9 @@ impl Target {
             if given && args.file.is_none() {
                 return Err(usage(format!("{flag} goes with --file")));
             }
+        }
+        if let Some(host) = args.host.take() {
+            return host::Remote::new(host, args).map(Target::Remote);
         }
         if let Some(pattern) = args.gone {
             return Ok(Target::Gone(regex("--gone", &pattern)?, process::lineage()));
@@ -446,12 +466,18 @@ impl Target {
             Target::Ref(git_ref) => git_ref.name.clone(),
             Target::Gone(regex, _) => format!("/{regex}/"),
             Target::Until(until) => short(&until.words.join(" ")),
+            Target::Remote(remote) => remote.label(),
         }
     }
 
     /// The marker a wait for markers found, its text as given or `/regex/`, its kind and its
     /// line number.
     fn found(&self) -> Option<(String, &'static str, usize)> {
+        if let Target::Remote(remote) = self {
+            let (marker, line) = lock(&remote.seen).found?;
+            let (name, kind) = remote.marker(marker)?;
+            return Some((name, kind, line));
+        }
         let Target::File { markers, scan, .. } = self else { return None };
         let scan = lock(scan);
         let hit = scan.found.as_ref()?;
@@ -473,6 +499,12 @@ impl Target {
                 && until.stopped()
             {
                 return Err(lock(&until.seen).last.clone());
+            }
+            if let Target::Remote(remote) = self {
+                let seen = lock(&remote.seen);
+                if seen.fatal.is_some() {
+                    return Err(seen.last.clone());
+                }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             let (result, more) = self.probe(left);
@@ -533,6 +565,7 @@ impl Target {
             }
             Target::Ref(git_ref) => (git_ref.check(limit.min(GIT)), false),
             Target::Until(until) => (until.check(limit), false),
+            Target::Remote(remote) => (remote.check(limit), false),
             _ => (self.check(limit.min(ATTEMPT)), false),
         }
     }
@@ -616,6 +649,7 @@ impl Target {
                 }
             }
             Target::Until(until) => until.check(limit),
+            Target::Remote(remote) => remote.check(limit),
         }
     }
 }
