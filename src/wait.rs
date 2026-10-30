@@ -294,12 +294,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let start = Instant::now();
     let waited = deadline(timeout).map(|deadline| target.until(deadline));
     drop(signals);
-    if let Target::Remote(remote) = &target {
-        remote.close();
-    }
     // A program that cannot start ends the wait with its own error, after the JSON.
     let mut fatal = None;
     if let Target::Remote(remote) = &target {
+        remote.close();
         fatal = lock(&remote.seen).fatal.take();
     }
     if let Target::Until(until) = &target {
@@ -421,7 +419,8 @@ impl Target {
             return Ok(Target::Ref(GitRef { name, branch, root, ssh, seen: Mutex::default() }));
         }
         if let Some(url) = args.url {
-            return Target::url(url, Some(args.status.unwrap_or(200)), vec![]);
+            // Checked above, with --host as well.
+            return Target::client(url, Some(args.status.unwrap_or(200)), vec![]);
         }
         if let Some(port) = args.port {
             return Ok(Target::Port(port));
@@ -453,6 +452,15 @@ impl Target {
         if !http_url(&url) {
             return Err(usage(format!("--url {url}: not an http:// or https:// URL")));
         }
+        Target::client(url, status, roots)
+    }
+
+    /// `url` for a URL already checked.
+    fn client(
+        url: String,
+        status: Option<u16>,
+        roots: Vec<reqwest::Certificate>,
+    ) -> Result<Target> {
         // ring, a smaller build than reqwest's default provider, aws-lc.
         let _ = rustls::crypto::ring::default_provider().install_default();
         // reqwest takes the proxy from HTTPS_PROXY, HTTP_PROXY and ALL_PROXY, and leaves out

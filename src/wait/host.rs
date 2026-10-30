@@ -11,6 +11,7 @@ use anyhow::Result;
 
 use super::{ATTEMPT, Args, LINE, NO_ANSWER, lock};
 use crate::output::{missing, short, size, usage};
+use crate::process::{self, Stop};
 use crate::project::socket_dir;
 use crate::shell::quote;
 use crate::ssh::{self, remote_path};
@@ -21,6 +22,9 @@ const POLL: Duration = Duration::from_secs(2);
 
 /// The longest ssh may take to connect.
 const CONNECT: u64 = 10;
+
+/// The longest `ssh -O exit` may take to end the master.
+const CLOSE: Duration = Duration::from_secs(5);
 
 /// The most of a file one check reads for markers.
 const CHUNK: u64 = 64 << 20;
@@ -127,9 +131,13 @@ impl Remote {
             Check::Pid(args.pid.unwrap_or_default())
         };
         let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
+        // The checks write no pidfile, so the ssh of a killed kit is stopped here, once.
+        ssh::sweep()?;
         // One connection serves every check: the first ssh starts a master that the next ones
-        // use and that ends 10 seconds after the last, or at `close`.
-        let control = socket_dir().ok().map(|dir| dir.join("%C"));
+        // use and that ends 10 seconds after the last, or at `close`. The socket is this wait's
+        // own, so another wait for the host keeps its master.
+        let socket = format!("%C-{}", std::process::id());
+        let control = socket_dir().ok().map(|dir| dir.join(socket));
         Ok(Remote { ssh, host, check, tail: args.tail, control, seen: Mutex::default() })
     }
 
@@ -142,7 +150,8 @@ impl Remote {
             .collect()
     }
 
-    /// Ends the master connection the checks started, if one runs.
+    /// Ends the master connection the checks started, if one runs, in a group of its own
+    /// that kit kills after CLOSE.
     pub fn close(&self) {
         let Some(path) = &self.control else { return };
         let mut command = Command::new(&self.ssh);
@@ -152,7 +161,9 @@ impl Remote {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let _ = command.status();
+        let Ok(mut child) = process::own_group(&mut command).spawn() else { return };
+        let start = Instant::now();
+        let _ = process::finish(&mut child, start, start + CLOSE, Stop::Kill);
     }
 
     /// What kit waits for on the host, as a local wait names it.
@@ -187,8 +198,9 @@ impl Remote {
     /// Runs the check on the host once POLL at most, at once again after a marker search that
     /// left bytes unread, the ssh call bounded by `limit`, the time left; between calls, and
     /// with less than a second left, it gives what the last call saw. A call that the limit cut
-    /// short gives NO_ANSWER; a host without the tool a check needs, a pattern the host's tools
-    /// reject, a signal and an ssh killed by one end the wait with `fatal`.
+    /// short gives NO_ANSWER, and an ssh a signal killed is one failed check; a host without the
+    /// tool a check needs, a pattern the host's tools reject and a signal to kit end the wait
+    /// with `fatal`.
     pub fn check(&self, limit: Duration) -> Result<String, String> {
         let mut seen = lock(&self.seen);
         let now = Instant::now();
@@ -202,7 +214,12 @@ impl Remote {
         options
             .extend(["-o".into(), format!("ConnectTimeout={}", limit.as_secs().clamp(1, CONNECT))]);
         let result = ssh::sh(&self.ssh, &self.host, &options, &script, limit).and_then(|answer| {
-            answer.map(|(code, output)| self.read(&mut seen, code, &output)).transpose()
+            answer
+                .map(|answer| match answer {
+                    Ok((code, output)) => self.read(&mut seen, code, &output),
+                    Err(killed) => Ok(Err(killed)),
+                })
+                .transpose()
         });
         let result = match result {
             Ok(Some(result)) => result,
@@ -230,7 +247,7 @@ impl Remote {
                  {{ echo \"kit: {what} needs $x on the host\"; exit 69; }}; done\n"
             )
         };
-        match &self.check {
+        let script = match &self.check {
             Check::Url { url, status } => {
                 // A redirect status is the first answer, so curl follows none for it. -g sends
                 // {} and [] as given, which curl would expand.
@@ -254,7 +271,7 @@ impl Remote {
                  case $r in *refused*|*imed\\ out*|*nreachable*|*'assign requested'*|*'not supported'*) return 1 ;; esac\n\
                  fi\n\
                  if [ -n \"$n\" ]; then nc -z \"$1\" {port} >/dev/null 2>&1; return; fi\n\
-                 echo \"kit: --port needs nc on the host, as its bash cannot connect: $r\"; exit 69\n\
+                 printf '%s\\n' \"$r\"; echo 'kit: --port needs nc on the host, as its bash cannot connect'; exit 69\n\
                  }}\n\
                  for ip in 127.0.0.1 ::1; do t \"$ip\" && {{ echo \"kit:open $ip\"; exit 0; }}; done\n\
                  echo kit:closed"
@@ -286,7 +303,7 @@ impl Remote {
                     script += &need("tail cut", "--tail");
                     script += &format!(
                         "if [ -f \"$p\" ] && [ -r \"$p\" ]; then echo kit:tail; \
-                         tail -c {} -- \"$p\" | tail -n {lines} | LC_ALL=C cut -c 1-2048; fi\n",
+                         tail -c {} -- \"$p\" | tail -n {lines} | cut -c 1-2048; fi\n",
                         LINE as u64 * lines
                     );
                 }
@@ -307,7 +324,9 @@ impl Remote {
                 need("pgrep", "--gone"),
                 quote(pattern)
             ),
-        }
+        };
+        // Bytes rather than characters, and tools' messages in English, which kit reads.
+        format!("export LC_ALL=C\n{script}")
     }
 
     /// The marker search: from where the last check stopped, or from the start for a file that
@@ -323,8 +342,7 @@ impl Remote {
             env += &format!(" KIT_M{}={}", index + 1, quote(&format!("{kind}{marker}")));
         }
         format!(
-            "export LC_ALL=C\n\
-             k() {{ [ \"$1\" -gt 0 ] || {{ echo 0; return; }}; a=$(($1 > 64 ? $1 - 63 : 1))\n\
+            "k() {{ [ \"$1\" -gt 0 ] || {{ echo 0; return; }}; a=$(($1 > 64 ? $1 - 63 : 1))\n\
              tail -c +\"$a\" -- \"$p\" | head -c $(($1 - a + 1)) | cksum; }}\n\
              if [ ! -e \"$p\" ]; then echo kit:missing\n\
              elif [ -d \"$p\" ]; then echo kit:directory\n\
@@ -399,17 +417,16 @@ impl Remote {
                 let me: Vec<&str> =
                     value("kit:me ").map(|me| me.split(' ').collect()).unwrap_or_default();
                 let Some(exit) = value("kit:pgrep ") else { return Ok(Err(said.clone())) };
-                // procps's pgrep exits 2 after `regex error`, BusyBox's 1 after `bad regex`; one
-                // without -a, -f or -u names the option.
+                // A pgrep without -a, -f or -u names the option (`invalid`, `illegal` or
+                // `unrecognized option`); any other message is about the pattern, as procps's
+                // `regex error` (exit 2) and BusyBox's `bad regex` (exit 1).
                 if let Some(error) = lines.iter().find(|line| line.starts_with("pgrep: ")) {
-                    if error.contains("regex") {
-                        return Err(usage(format!("{}: --gone {pattern}: {error}", self.host)));
-                    }
                     if error.contains("option") {
                         let message =
                             format!("{}: --gone needs pgrep -a -f -u: {error}", self.host);
                         return Err(missing(message));
                     }
+                    return Err(usage(format!("{}: --gone {pattern}: {error}", self.host)));
                 }
                 if !matches!(exit, "0" | "1") {
                     return Ok(Err(format!("pgrep exited with {exit}")));

@@ -2534,8 +2534,11 @@ seconds (30 by default):
   `BatchMode=yes` in a process group of its own, is bounded by the time left and connects
   within `ConnectTimeout` of at most 10 seconds; after an answer, none starts with less than
   a second left. The checks share one connection: the first ssh starts a master
-  (`ControlMaster=auto`, its socket in `/tmp/kit-UID-ssh/`) that ends when the wait does, or
-  10 seconds after its last check.
+  (`ControlMaster=auto`, its socket in `/tmp/kit-UID-ssh/`, one per wait) that ends when the
+  wait does (`ssh -O exit`, stopped after 5 seconds), or 10 seconds after its last check. A
+  check cut short by the time left or a signal kills its ssh alone, so the master and its
+  ProxyCommand stay; an ssh killed by a signal kit did not send is one failed check. The
+  checks write no pidfile: the wait first stops the ssh of reads a killed kit left.
   The host needs curl for `--url` (sent as given, with `-g`; a request takes at most 5
   seconds), bash's `/dev/tcp` or `nc -z` for `--port` (its 127.0.0.1 or ::1; nc also when
   bash was built without `/dev/tcp`), awk, `tail`, `head`, `wc` and `cksum` for markers,
