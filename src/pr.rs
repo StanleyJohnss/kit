@@ -305,9 +305,9 @@ struct Opened {
     head_sha: String,
 }
 
-/// `body` with a new "## Checks" section from this repository's kit test runs on `sha`.
-fn with_checks(root: &Path, body: &str, sha: &str) -> Result<String> {
-    Ok(checks::put_section(body, &checks::section(&checks::load(root)?, sha)))
+/// `body` with a new "## Checks" section from `runs`, this machine's kit test runs, on `sha`.
+fn with_checks(runs: &[checks::Run], body: &str, sha: &str) -> String {
+    checks::put_section(body, &checks::section(runs, sha))
 }
 
 fn open(
@@ -340,8 +340,9 @@ fn open(
     let new_title = title.clone();
     let title = title.unwrap_or_else(|| first.to_owned());
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
+    // Before the push, so records kit cannot read stop it before anything changes.
     if with_checks_section {
-        body = with_checks(root, &body, &head_sha)?;
+        body = with_checks(&checks::load(root)?, &body, &head_sha);
     }
     git(root, &["push", "-q", "-u", "origin", &branch])?;
     let (pr, action) = match find_open(repo, &branch, base)? {
@@ -483,7 +484,7 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     }
     if args.checks {
         let body = change["body"].as_str().or(pr.body.as_deref()).unwrap_or_default();
-        change["body"] = with_checks(&repo.root, body, &pr.head.sha)?.into();
+        change["body"] = with_checks(&checks::load(&repo.root)?, body, &pr.head.sha).into();
     }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();
