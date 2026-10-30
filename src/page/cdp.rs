@@ -1,8 +1,9 @@
 //! The Chromium side of a page: a tab in a browser context of its own, driven over CDP.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
@@ -10,15 +11,24 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
     SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetLocaleOverrideParams,
     SetTimezoneOverrideParams, SetTouchEmulationEnabledParams, SetUserAgentOverrideParams,
 };
-use chromiumoxide::cdp::browser_protocol::network::{CookieParam, SetCookiesParams};
+use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
+use chromiumoxide::cdp::browser_protocol::network::{
+    CookieParam, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, ResourceType,
+    SetCookiesParams,
+};
 use chromiumoxide::cdp::browser_protocol::page::{
-    AddScriptToEvaluateOnNewDocumentParams, FontFamilies, GetFrameTreeParams,
+    AddScriptToEvaluateOnNewDocumentParams, EventLifecycleEvent, FontFamilies, GetFrameTreeParams,
     RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams,
 };
-use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+use chromiumoxide::cdp::js_protocol::runtime::{
+    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
+};
 use chromiumoxide::error::CdpError;
+use futures::StreamExt;
+use futures::stream::select_all;
 
-use super::{Cookie, Engine, Setup, Shown, Stop, exception_text};
+use super::net::{Event, Listening, Net};
+use super::{Cookie, Engine, Setup, Shown, Stop};
 use crate::browser::{self, View};
 use crate::output::usage;
 use crate::tools;
@@ -219,5 +229,91 @@ impl Tab {
             return Err((Stop::Failed(anyhow!("script failed: {text}")), true));
         }
         Ok(reply.result.value.unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Reports the main frame's documents, the requests and the page's errors to `net` until
+    /// the `Listening` is dropped.
+    pub async fn listen(&self, net: Arc<Mutex<Net>>) -> Result<Listening, Stop> {
+        let page = &self.page;
+        let frame = page.mainframe().await?.context("the page has no main frame")?;
+        let main = frame.clone();
+        let sent = page.event_listener::<EventRequestWillBeSent>().await?.map(move |event| {
+            let document = event.r#type == Some(ResourceType::Document)
+                && event.frame_id.as_ref() == Some(&main);
+            let id = event.request_id.inner().clone();
+            Some(Event::Request { id, document, counted: true })
+        });
+        let failed = page.event_listener::<EventLoadingFailed>().await?.map(|event| {
+            let (id, error) = (event.request_id.inner().clone(), event.error_text.clone());
+            Some(Event::Failed { id, error, document: event.r#type == ResourceType::Document })
+        });
+        let finished = page.event_listener::<EventLoadingFinished>().await?;
+        let finished =
+            finished.map(|event| Some(Event::Finished(event.request_id.inner().clone())));
+        let lifecycle = page.event_listener::<EventLifecycleEvent>().await?.map(move |event| {
+            let loader = event.loader_id.inner().clone();
+            match event.name.as_str() {
+                _ if event.frame_id != frame => None,
+                "init" => Some(Event::Document(loader)),
+                "networkIdle" => Some(Event::Idle(loader)),
+                _ => None,
+            }
+        });
+        // Page errors and console errors, as Playwright's `pageerror` and `console` events give
+        // them.
+        let thrown = page.event_listener::<EventExceptionThrown>().await?.map(|event| {
+            let details = &event.exception_details;
+            let text = exception_text(&details.exception, &details.text);
+            Some(Event::Error(format!("page error: {text}")))
+        });
+        let console = page.event_listener::<EventConsoleApiCalled>().await?.map(|event| {
+            (event.r#type == ConsoleApiCalledType::Error).then(|| {
+                let parts: Vec<String> = event.args.iter().map(remote_text).collect();
+                Event::Error(format!("console error: {}", parts.join(" ")))
+            })
+        });
+        let log = page.event_listener::<EventEntryAdded>().await?.map(|event| {
+            let entry = &event.entry;
+            let error =
+                entry.level == LogEntryLevel::Error && entry.source != LogEntrySource::Worker;
+            error.then(|| {
+                let url = entry.url.as_deref().map(|url| format!(" ({url})")).unwrap_or_default();
+                Event::Error(format!("console error: {}{url}", entry.text))
+            })
+        });
+        let mut events = select_all([
+            sent.boxed(),
+            failed.boxed(),
+            finished.boxed(),
+            lifecycle.boxed(),
+            thrown.boxed(),
+            console.boxed(),
+            log.boxed(),
+        ]);
+        let task = tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                if let Some(event) = event {
+                    net.lock().unwrap().apply(event);
+                }
+            }
+        });
+        Ok(Listening(vec![task]))
+    }
+}
+
+fn exception_text(exception: &Option<RemoteObject>, text: &str) -> String {
+    exception
+        .as_ref()
+        .and_then(|exception| exception.description.as_deref())
+        .and_then(|description| description.lines().next())
+        .unwrap_or(text)
+        .to_owned()
+}
+
+fn remote_text(object: &RemoteObject) -> String {
+    match &object.value {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+        None => object.description.clone().unwrap_or_default(),
     }
 }
