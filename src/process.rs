@@ -302,11 +302,16 @@ pub fn caught_count() -> u32 {
 
 /// Starts `command` as the leader of a process group of its own, which a Ctrl-C or a kill of
 /// kit's group does not reach, so kit decides when it stops. Out of kit's group it would
-/// outlive a kit killed by a signal kit cannot catch, or a panic, so on Linux it dies with the
-/// thread that started it; a kit killed before prctl runs leaves the child reparented, so the
-/// child checks its parent and exits.
+/// outlive a kit killed by a signal kit cannot catch, or a panic, so it gets `dies_with_kit`.
 pub fn own_group(command: &mut Command) -> &mut Command {
     command.process_group(0);
+    dies_with_kit(command)
+}
+
+/// On Linux `command`'s process dies with the thread that started it, so start it on the
+/// thread that waits for it; a kit killed before prctl runs leaves the child reparented, so
+/// the child checks its parent and exits. What the process starts in turn lives on.
+pub fn dies_with_kit(command: &mut Command) -> &mut Command {
     #[cfg(target_os = "linux")]
     {
         let parent = std::process::id();

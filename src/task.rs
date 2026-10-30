@@ -229,7 +229,7 @@ fn bootstrap(path: &Path, commands: &[String], group: Option<i32>) -> Result<()>
         shell.args(["-c", command]).current_dir(path).stdin(Stdio::null());
         shell.stdout(std::io::stderr());
         if let Some(pgid) = group {
-            shell.process_group(pgid);
+            process::dies_with_kit(shell.process_group(pgid));
         }
         let mut child = shell.spawn().with_context(|| format!("starting {command}"))?;
         let waiting = || format!("waiting for bootstrap `{command}`");
@@ -264,12 +264,10 @@ static GROUP: Mutex<Option<Child>> = Mutex::new(None);
 
 /// Starts the bootstrap's process group and returns its id.
 fn start_group() -> Result<i32> {
-    let leader = Process::new("cat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .context("starting the bootstrap's process group")?;
+    let mut cat = Process::new("cat");
+    cat.stdin(Stdio::piped()).stdout(Stdio::null());
+    let leader =
+        process::own_group(&mut cat).spawn().context("starting the bootstrap's process group")?;
     let pgid = i32::try_from(leader.id())?;
     *GROUP.lock().unwrap_or_else(PoisonError::into_inner) = Some(leader);
     Ok(pgid)

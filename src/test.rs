@@ -7,7 +7,7 @@ use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -848,16 +848,10 @@ fn run_stage(
     }
     let started = Instant::now();
     let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command)];
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
-        .envs(env)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file.try_clone()?)
-        .process_group(0)
-        .spawn()
-        .context("starting sh")?;
+    let mut sh = Command::new(&command[0]);
+    sh.args(&command[1..]).envs(env).current_dir(root).stdin(Stdio::null());
+    sh.stdout(file.try_clone()?).stderr(file.try_clone()?);
+    let mut child = process::own_group(&mut sh).spawn().context("starting sh")?;
     let pid = child.id() as libc::pid_t;
     if let Err(error) = process::register(key, pid, &command, root, log, None) {
         // register killed the group.
