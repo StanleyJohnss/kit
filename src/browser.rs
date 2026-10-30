@@ -20,7 +20,8 @@ use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, ScreenOrientation, ScreenOrientationType, SetDeviceMetricsOverrideParams,
-    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetTouchEmulationEnabledParams,
+    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetTimezoneOverrideParams,
+    SetTouchEmulationEnabledParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, FontFamilies, SetFontFamiliesParams,
@@ -35,7 +36,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 
 use crate::output::usage;
-use crate::page::Setup;
+use crate::page::{Engine, Setup};
 use crate::process;
 use crate::project::state_dir;
 use crate::tools;
@@ -126,11 +127,14 @@ pub struct View {
     pub dark: bool,
 }
 
+/// Widths under this are a phone's: device pixel ratio 2, and `kit site check` emulates a phone.
+pub const PHONE: u32 = 600;
+
 impl View {
     /// A view at the device pixel ratio the projects' scripts used unless `dpr` gives one: 2 for
-    /// widths under 600, else 1.
+    /// widths under PHONE, else 1.
     pub fn new(width: u32, height: u32, dpr: Option<f64>, mobile: bool, dark: bool) -> View {
-        let dpr = dpr.unwrap_or(if width < 600 { 2.0 } else { 1.0 });
+        let dpr = dpr.unwrap_or(if width < PHONE { 2.0 } else { 1.0 });
         View { width, height, dpr, mobile, dark }
     }
 }
@@ -697,8 +701,19 @@ impl Tab {
             features: Some(features.map(|(name, value)| MediaFeature::new(name, value)).to_vec()),
         })
         .await?;
-        for script in &setup.scripts {
-            page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script.clone())).await?;
+        if let Some(zone) = &setup.timezone {
+            let set = page.execute(SetTimezoneOverrideParams::new(zone.name.clone())).await;
+            // The tz database knew the name, Chromium's ICU did not.
+            match set {
+                Err(error) if error.to_string().contains("Invalid timezone") => {
+                    let (from, name) = (zone.from, &zone.name);
+                    return Err(usage(format!("{from}: {name}: Chromium does not know it")));
+                }
+                set => set?,
+            };
+        }
+        for script in crate::page::scripts(setup, Engine::Chromium) {
+            page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
         }
         Ok(())
     }
