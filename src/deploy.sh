@@ -440,13 +440,15 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     ;;
 lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time changes the host,
     # and removes the .partial directories that an interrupted upload or removal left. Answers
-    # `live NAME` first, so kit can say what is live also when the lock is refused.
-    say "live $(live)"
+    # `live NAME`, under the lock when it takes it, and also when it refuses it, then with `run
+    # switching` when a switch that may change it still runs.
     mkdir -p "$base/releases"
     if ! error=$(mkdir -- "$base/deploy.lock" 2>&1); then
+        say "live $(live)"
         if [ -d "$base/deploy.lock" ]; then
             owner=$(cat "$base/deploy.lock/owner" 2>/dev/null) || owner=
             if beat=$(switching); then
+                echo "run switching"
                 say "kit: $base is locked by the switch ${owner:-a deploy} started, which still runs and lets the lock go when it ends; if no switch runs, as when the clock went back, remove $beat and run kit deploy unlock" >&2
             else
                 say "kit: $base is locked by ${owner:-a deploy that is starting}; if it is gone, run kit deploy unlock" >&2
@@ -456,6 +458,7 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
         fi
         exit 1
     fi
+    say "live $(live)"
     if ! printf '%s\n' "$1" >"$base/deploy.lock/owner"; then
         rm -rf -- "$base/deploy.lock"
         exit 1

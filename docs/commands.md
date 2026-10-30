@@ -2255,9 +2255,9 @@ removed old release 20261027T110312Z-0c9a7e1
 ```
 
 1. kit takes the host's lock: it makes the directory `deploy.lock` and writes into it which
-   machine, pid and time hold it. The host answers first which release is live, also when it
-   refuses the lock. A lock that exists stops the deploy, or a rollback, with that line, and
-   only `deploy list` runs past it. Under the lock kit removes the
+   machine, pid and time hold it. The host answers which release is live, read under the lock
+   it took, or when it refuses the lock. A lock that exists stops the deploy, or a rollback,
+   with that line, and only `deploy list` runs past it. Under the lock kit removes the
    `releases/*.partial` directories that an interrupted upload or a failed removal left; one
    it cannot remove stays, with a warning in the log, and the deploy goes on. Until the switch
    starts (step 4), kit lets the lock go when the deploy ends, also after a failure or a
@@ -2414,11 +2414,15 @@ kit: build exited with 3: broken; 20261029T141616Z-442bf4d is live; log in runti
 ```
 
 It says `current is unchanged` instead when nothing is live, or the lock call got no answer,
-as when ssh cannot reach the host. Bad settings exit 2 and a missing program 3, without the
-outcome; so does `rollback RELEASE` with a RELEASE the host lacks. When switching back,
-`after` for the release switched back to, a removal or the unlock fails on the host, kit
-still prints the outcome, and the error says which release is live. When the
-call that starts the transaction fails, ssh dropping among the causes, kit asks the host's
+as when ssh cannot reach the host. A lock refused while another switch still runs on the host
+gives `"settled": false`, since that switch may change what is live, and the last line says
+`NAME was live when kit asked; another switch is running`. A signal that came meanwhile
+puts `interrupted by SIGNAL` before the failure, and kit exits with 128 + the signal. Bad
+settings exit 2 and a missing program 3, without the outcome; so does `rollback RELEASE` with
+a RELEASE the host lacks. When switching back, `after` for the release switched back to, a
+removal or the unlock fails on the host, kit still prints the outcome, and the error says
+which release is live. When the call that starts the transaction fails after ssh started,
+ssh dropping among the causes, kit asks the host's
 state whether it started, and takes it as not started only when the host has no state for
 it; when it cannot tell, a state without a heartbeat among the causes, kit says so, leaves the
 release and names `deploy list` and `deploy unlock`. When the transaction's heartbeat goes
@@ -2452,11 +2456,11 @@ among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 second run in the same second, and an error quotes its last line. `--json` prints, also when
 the deploy fails before the switch, `release` (null before kit named one), `bytes`,
 `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell, or nothing
-is live),
-`rolled_back`, `removed` (the old releases, or the failed one after a switch back), `error`,
-`interrupted` (the signal's name, or null), `settled` (false when kit left the transaction to
-the host) and `log`; for `rollback`, `release` (null when it picked none), `previous`, `health`, `failure`, `live`,
-`rolled_back`, `error`, `interrupted`, `settled` and `log`; for `list`, `live` and `releases`;
-for `unlock`, `unlocked`. Settings missing or wrong exit 2.
+is live), `rolled_back`, `removed` (the old releases, or the failed one after a switch back),
+`error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
+transaction to the host, or another switch held the lock) and `log`; for `rollback`, `release`
+(null when it picked none), `previous`, `health`, `failure`, `live`, `rolled_back`, `error`,
+`interrupted`, `settled` and `log`; for `list`, `live` and `releases`; for `unlock`,
+`unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
