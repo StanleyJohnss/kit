@@ -39,22 +39,19 @@ switch() {
 }
 
 # Runs `after` ($2) in the live release, in a subshell of its own, and in a process group of its
-# own made with `setsid`, or else perl's setpgrp. Once it runs past $1 seconds, the group gets
-# SIGTERM, and SIGKILL 3 seconds later, and `after` exits 124. Without either, `after` runs to
-# its end, since signals to its `sh -c` alone would leave its children running beside the
-# release switched back to. What `after` leaves running when it ends in time, such as a server
-# it started, stays.
+# own made with `setsid`, or else perl's setpgrp; `lock` refuses a host with neither, since
+# signals to its `sh -c` alone would leave its children running beside the release switched
+# back to. Once it runs past $1 seconds, the group gets SIGTERM, and SIGKILL 3 seconds later,
+# and `after` exits 124. What `after` leaves running when it ends in time, such as a server it
+# started, stays.
 after() (
     if [ -z "$2" ]; then exit 0; fi
     cd "$base/current" || exit 1
     # A background job is no group leader, so either makes its pid the id of a new group.
     if command -v setsid >/dev/null 2>&1; then
         setsid sh -c "$2" &
-    elif command -v perl >/dev/null 2>&1; then
-        perl -e 'setpgrp(0, 0); exec @ARGV' sh -c "$2" &
     else
-        sh -c "$2"
-        exit
+        perl -e 'setpgrp(0, 0); exec @ARGV' sh -c "$2" &
     fi
     pid=$!
     # A second more, as `date +%s` counts whole seconds.
@@ -75,11 +72,22 @@ after() (
     wait "$pid"
 )
 
+# Renames $1, releases/NAME.partial, to releases/.NAME.partial.dead.PID in one step, then
+# removes that as far as it can. An unpack that ssh left running after a stalled upload writes
+# on into the renamed directory, and its own rename of NAME.partial to NAME finds nothing, so it
+# never puts a release in; what stays of it, the next lock removes. kit stops no process.
+bury() {
+    if [ ! -e "$1" ]; then return 0; fi
+    mv -- "$1" "${1%/*}/.${1##*/}.dead.$$" || return 1
+    rm -rf -- "${1%/*}/.${1##*/}.dead.$$" 2>/dev/null || :
+}
+
 # Removes release $1, out of the list first, so a delete that fails partway leaves no half
-# release. A NAME.partial alone is an upload a signal stopped.
+# release. A NAME.partial alone is an upload a signal stopped or one that stalled, whose
+# unpack may still run.
 remove() {
     dir=$base/releases/$1
-    rm -rf -- "$dir.partial" || return 1
+    bury "$dir.partial" || return 1
     if [ -e "$dir" ]; then
         mv -- "$dir" "$dir.partial" || return 1
         rm -rf -- "$dir.partial" || return 1
@@ -312,20 +320,28 @@ unpack) # NAME [SHARED...], with a .tar.gz on stdin. A release never shows half 
         rm -rf -- "$name.partial"
         exit 1
     fi
+    # Inside the directory, so the links go into it even when a removal renamed it meanwhile
+    # (`bury`), and nothing makes NAME.partial again.
+    cd -- "$name.partial"
     for path; do
         # A link the release holds on the way could point the removal outside it.
-        dir=$name.partial/$path
-        while dir=$(dirname -- "$dir") && [ "$dir" != "$name.partial" ]; do
+        dir=$path
+        while dir=$(dirname -- "$dir") && [ "$dir" != . ]; do
             if [ -L "$dir" ]; then
-                say "kit: $base/releases/$name/${dir#*/} is a link; shared $path cannot go in it" >&2
+                say "kit: $base/releases/$name/$dir is a link; shared $path cannot go in it" >&2
                 exit 1
             fi
         done
-        rm -rf -- "$name.partial/$path"
-        mkdir -p -- "$(dirname -- "$name.partial/$path")"
-        ln -s -- "$base/shared/$path" "$name.partial/$path"
+        rm -rf -- "$path"
+        mkdir -p -- "$(dirname -- "$path")"
+        ln -s -- "$base/shared/$path" "$path"
     done
-    mv -- "$name.partial" "$name"
+    cd "$base/releases"
+    # A NAME.partial that a removal renamed is gone under this name: then nothing goes in.
+    if [ ! -d "$name.partial" ] || ! mv -- "$name.partial" "$name"; then
+        say "kit: $base/releases/$name.partial was removed during the upload" >&2
+        exit 1
+    fi
     # The release live before this one, which a rollback goes back to.
     live >"$name.previous"
     ;;
@@ -438,10 +454,18 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     printf '%s\n' "$2" >"$runs/$1.verdict.next"
     mv -f -- "$runs/$1.verdict.next" "$runs/$1.verdict"
     ;;
-lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time changes the host,
-    # and removes the .partial directories that an interrupted upload or removal left. Answers
-    # `live NAME`, under the lock when it takes it, and also when it refuses it, when whoever
-    # holds the lock may still change it.
+lock) # OWNER [after]: takes BASE/deploy.lock, so one deploy or rollback at a time changes the
+    # host, and removes the .partial directories that an interrupted upload or removal left.
+    # Answers `live NAME`, under the lock when it takes it, and also when it refuses it, when
+    # whoever holds the lock may still change it. With `after`, a host that cannot stop `after`
+    # past --timeout refuses with 3 before it takes the lock.
+    if [ "${2-}" = after ] && ! command -v setsid >/dev/null 2>&1 &&
+        ! command -v perl >/dev/null 2>&1; then
+        say "live $(live)"
+        say "refuse no-setsid"
+        say "kit: after needs setsid or perl on the host to stop it past --timeout" >&2
+        exit 3
+    fi
     mkdir -p "$base/releases"
     if ! error=$(mkdir -- "$base/deploy.lock" 2>&1); then
         say "live $(live)"
@@ -464,7 +488,13 @@ lock) # OWNER: takes BASE/deploy.lock, so one deploy or rollback at a time chang
     say "live $(live)"
     # A leftover that cannot go, such as files the app wrote as another user, must not stop
     # every deploy and rollback: `list` skips it.
-    rm -rf -- "$base"/releases/*.partial || say "kit: a releases/*.partial stays; remove it on the host" >&2
+    # An unpack that ssh left running may still fill one, so each is renamed out of its way
+    # first (`bury`); then what earlier removals left goes.
+    for dir in "$base"/releases/*.partial; do
+        if [ -e "$dir" ]; then bury "$dir" || :; fi
+    done
+    rm -rf -- "$base"/releases/*.partial "$base"/releases/.*.partial.dead.* ||
+        say "kit: a releases/*.partial or releases/.*.partial.dead.* stays; remove it on the host" >&2
     ;;
 unlock) # [OWNER]; without OWNER never while a switch runs, which lets the lock go itself.
     if [ $# -eq 0 ] && beat=$(switching); then

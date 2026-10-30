@@ -2824,8 +2824,10 @@ removed old release 20261027T110312Z-0c9a7e1
    machine, pid and time hold it. The host answers which release is live, read under the lock
    it took, or when it refuses the lock. A lock that exists stops the deploy, or a rollback,
    with that line, and only `deploy list` runs past it. Under the lock kit removes the
-   `releases/*.partial` directories that an interrupted upload or a failed removal left; one
-   it cannot remove stays, with a warning in the log, and the deploy goes on. Until the switch
+   `releases/*.partial` directories that an interrupted upload or a failed removal left, each
+   renamed first to `releases/.NAME.partial.dead.PID` (step 3), and the
+   `releases/.*.partial.dead.*` ones earlier removals left. One it cannot remove stays, with a
+   warning in the log, and the deploy goes on. Until the switch
    starts (step 4), kit lets the lock go when the deploy ends, also after a failure or a
    signal, and when taking it fails partway, ssh dropping among the causes; from then on the
    host lets it go. With `build` set, changes that are not committed, untracked files among
@@ -2842,7 +2844,12 @@ removed old release 20261027T110312Z-0c9a7e1
    than about 10,000 files can exceed the system's limit on arguments. On the host the archive
    unpacks into `releases/NAME.partial`, which is renamed to `releases/NAME`, where NAME is the
    UTC time and the short SHA, so names sort by the time of the deploy, and the live release is
-   recorded in `releases/NAME.previous`. Before the rename each path in `shared` becomes a link
+   recorded in `releases/NAME.previous`. kit stops no process on the host: ssh may leave an
+   unpack running after kit stopped a stalled upload, so a removal renames `NAME.partial` to
+   `.NAME.partial.dead.PID` in one step before it deletes it. The unpack then writes on into the
+   renamed directory, and renames `NAME.partial` to `NAME` only while that name still exists, so
+   it never puts in a release; what stays of it, the next lock removes. Before the rename each
+   path in `shared` becomes a link
    to `BASE/shared/PATH`, replacing what the archive has there; a shared path missing on the
    host, or one below a link in the release, stops the deploy, so create `shared/.env` and the
    like on the host first. A name that exists, or an archive that fails, stops the deploy with
@@ -2885,11 +2892,13 @@ removed old release 20261027T110312Z-0c9a7e1
      with `setsid` (util-linux, BusyBox) or else perl's `setpgrp` (macOS has perl). Past
      `--timeout` seconds (up to one more, as the host counts whole seconds) the group, the
      children of `after` among them, gets SIGTERM, and SIGKILL 3 seconds later, and `after`
-     counts as failed (`after did not finish in Ns and was stopped`). On a host with neither,
-     `after` runs until it ends, so that no child of it runs beside the release switched back
-     to; kit's `abort` (step 5) takes effect only then. What `after` leaves running when it
-     ends in time, such as a server it starts, stays; give it a log of its own, since what it
-     prints goes to `runs/ID.after`, which a later deploy removes. `after` and what it
+     counts as failed (`after did not finish in Ns and was stopped`). With `after` set, a host
+     with neither refuses a deploy or a rollback at the lock call (step 1), before the build,
+     since signals to the `sh -c` of `after` alone would leave its children running beside the
+     release switched back to: it takes no lock, `current` stays as it was, and kit exits 3
+     with `after needs setsid or perl on the host to stop it past --timeout`. What `after` leaves
+     running when it ends in time, such as a server it starts, stays; give it a log of its
+     own, since what it prints goes to `runs/ID.after`, which a later deploy removes. `after` and what it
      starts run with SIGINT, SIGQUIT and SIGHUP ignored: the host's shell starts them in the
      background, and no shell (dash, bash, BusyBox) can undo that. So start a server through
      its service manager, such as `systemctl restart app`, rather than with `&` from `after`.
@@ -2929,8 +2938,9 @@ removed old release 20261027T110312Z-0c9a7e1
    failed, and `ok` without a `health` URL; a write that fails is tried again every second
    while the host waits for it, and one whose connection dropped after the host took it
    counts as written. Then kit waits for the final line and prints what the host did: the
-   host's final state is what kit reports, also in `--json`. kit waits `--timeout` + 65
-   seconds for `ready`; past that it writes `abort`, which the host follows once `after`
+   host's final state is what kit reports, also in `--json`. kit waits for `ready` as long
+   as `after` and `after` for the release switched back to may take, each `--timeout` and 5
+   seconds, and one call's bound more (below); past that it writes `abort`, which the host follows once `after`
    ends. A good deploy exits 0, a release that did not stay live exits 1.
 6. Ctrl-C, SIGTERM and SIGHUP never leave the host half deployed. The build and each ssh call
    run in a process group of their own, so a signal reaches kit alone. A signal kit catches
@@ -2938,7 +2948,7 @@ removed old release 20261027T110312Z-0c9a7e1
    with SIGKILL, but what the build started may run on.
    - Before the transaction started, kit kills the build or the upload under way; the host's
      side of an interrupted upload removes `releases/NAME.partial`. kit removes a complete
-     release that was never live and lets the lock go, each call bounded by 60 seconds, so
+     release that was never live and lets the lock go, each call bounded (below), so
      `current` stays as it was. A second signal stops these calls: the release and the lock
      stay, and kit says to run `deploy unlock` once nothing deploys.
    - After the transaction started, kit writes `abort` with one call and waits for the final
@@ -3011,14 +3021,23 @@ needs:
   `date +%s`, `wc -c` and `tail -c`, which GNU coreutils, BusyBox and macOS have;
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
   uses `mv -h`;
+- `setsid` (util-linux, BusyBox) or perl when `after` is set, to stop `after` past
+  `--timeout`;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with
   `KillUserProcesses=yes` kills the transaction with the session, and kit then reports that it
   ended without a result.
 
-`--timeout`, up to 86400 seconds (a day), bounds `after`, the health check and, with 60
-seconds more, the host's wait for the verdict; the build runs to the end, the upload has no
-limit besides ssh's keepalives, a poll of the state ends after 70 seconds, and every other
-call after 60. The build's output, the host's stderr, the transaction's output with `after`'s
+`--timeout`, up to 86400 seconds (a day), bounds `after` and the health check; with 60
+seconds more it bounds the host's wait for the verdict. Each call to the host, of `deploy
+list` and `deploy unlock` too, is bounded by `--timeout` or 60 seconds, whichever is longer,
+so ssh has the time to connect; so is a poll of the state, past its 10 seconds of waiting on
+the host. The build runs to the end. The upload stops when no byte went into ssh for that
+bound, or the host has not finished that long after the last: kit then removes the release
+(step 3), lets the lock go and fails with
+`HOST: the upload stalled for Ns`, and `current` stays as it was. The bound counts from kit's
+last write into ssh's pipe, and ssh and TCP hold a few megabytes besides, so a link that
+needs longer than the bound to send them can trip it: raise `--timeout` on a slow link. ssh's
+keepalives end a dead connection too. The build's output, the host's stderr, the transaction's output with `after`'s
 among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
 second run in the same second, and an error quotes its last line. `--json` prints, also when
