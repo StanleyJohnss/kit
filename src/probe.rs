@@ -64,6 +64,8 @@ pub struct Args {
     reduced_motion: Option<bool>,
     #[command(flatten)]
     time: page::clock::Time,
+    #[command(flatten)]
+    locale: page::LocaleFlag,
     /// Measure the elements that match a CSS selector; repeat it for more selectors.
     #[arg(long, value_name = "CSS")]
     select: Vec<String>,
@@ -234,7 +236,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         None => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
     // They may exit 2, so before --out is made and the server starts.
-    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time, &args.locale)?;
     page::check_cookies(&setup, [target.as_str()])?;
     let crops = match (&args.out, args.crops) {
         (Some(out), _) => {

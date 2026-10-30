@@ -79,6 +79,8 @@ pub struct PageConfig {
     clock: Option<clock::Clock>,
     /// The page's time zone, unless a command's --timezone says otherwise.
     timezone: Option<String>,
+    /// The page's locale, unless a command's --locale says otherwise.
+    locale: Option<String>,
     /// CSS selectors of the elements `kit shot` hides.
     #[serde(default)]
     hide: Vec<String>,
@@ -182,15 +184,56 @@ pub struct Setup {
     pub clock: Option<clock::Clock>,
     /// The page's time zone instead of the machine's.
     pub timezone: Option<clock::Zone>,
+    /// The page's locale instead of the browser's: `navigator.language`, `Intl` and the
+    /// Accept-Language header.
+    pub locale: Option<Locale>,
+}
+
+/// The page's locale, a BCP 47 tag, and where it was set, for messages.
+#[derive(Clone, Debug)]
+pub struct Locale {
+    pub tag: String,
+    pub from: &'static str,
+}
+
+#[derive(clap::Args, Default)]
+pub struct LocaleFlag {
+    /// The page's locale, such as de-DE, for navigator.language, Intl and Accept-Language
+    /// [default: [page] locale, else the browser's]. --locale=false turns off kit.toml's
+    /// [page] locale.
+    #[arg(long, value_name = "TAG", value_parser = locale_flag)]
+    pub locale: Option<clock::Flag<String>>,
+}
+
+fn locale_flag(text: &str) -> Result<clock::Flag<String>, String> {
+    if text == "false" { Ok(clock::Flag::Off) } else { locale(text).map(clock::Flag::At) }
+}
+
+/// `text` if it has the shape of a BCP 47 tag: a language of 2 or 3 letters, then subtags of
+/// 2 to 8 letters or digits after `-`, such as de, de-DE or zh-Hant-TW.
+fn locale(text: &str) -> Result<String, String> {
+    let mut parts = text.split('-');
+    let language = parts.next().unwrap_or_default();
+    let shaped = (2..=3).contains(&language.len())
+        && language.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (2..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+    if !shaped {
+        return Err(format!("{text}: expected a language tag such as de, de-DE or zh-Hant-TW"));
+    }
+    Ok(text.to_owned())
 }
 
 /// The setup of the project's pages from `[page]`: consent and storage items, cookies, reduced
-/// motion, the clock and the time zone, which a command's flags override. A `[page] timezone`
-/// the machine's tz database lacks exits 2 here, in the commands that use it.
+/// motion, the clock, the time zone and the locale, which a command's flags override. A
+/// `[page] timezone` the machine's tz database lacks, or a `[page] locale` that is not shaped
+/// as a language tag, exits 2 here, in the commands that use it.
 pub fn setup(
     project: Option<&Project>,
     reduced_motion: Option<bool>,
     time: &clock::Time,
+    locale_flag: &LocaleFlag,
 ) -> Result<Setup> {
     let config = project.map(|project| &project.config.page);
     let clock = match &time.clock {
@@ -209,6 +252,15 @@ pub fn setup(
             Some(clock::Zone { name, from })
         }
     };
+    let from = "[page] locale in kit.toml";
+    let locale = match (&locale_flag.locale, config.and_then(|config| config.locale.as_deref())) {
+        (Some(clock::Flag::Off), _) | (None, None) => None,
+        (Some(clock::Flag::At(tag)), _) => Some(Locale { tag: tag.clone(), from: "--locale" }),
+        (None, Some(tag)) => {
+            let tag = locale(tag).map_err(|error| usage(format!("{from}: {error}")))?;
+            Some(Locale { tag, from })
+        }
+    };
     Ok(Setup {
         scripts: project.and_then(storage_script).into_iter().collect(),
         cookies: config.map(|config| config.cookies.clone()).unwrap_or_default(),
@@ -217,6 +269,7 @@ pub fn setup(
             .unwrap_or(false),
         clock,
         timezone,
+        locale,
     })
 }
 

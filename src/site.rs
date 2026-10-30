@@ -96,6 +96,8 @@ pub struct Args {
     reduced_motion: Option<bool>,
     #[command(flatten)]
     time: page::clock::Time,
+    #[command(flatten)]
+    locale: page::LocaleFlag,
     /// Viewport widths, comma-separated, a phone under 600 [default: [site] widths, else
     /// 1440,390,360].
     #[arg(long, value_delimiter = ',')]
@@ -300,7 +302,8 @@ impl Browsing {
         let dashes = config.and_then(|config| config.site.dashes).unwrap_or(true);
         let options = serde_json::json!({ "forbidden": forbidden, "dashes": dashes });
         let script = format!("({CHECKS})({options}, {})", probe::SRONLY);
-        let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+        let setup =
+            page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time, &args.locale)?;
         let chromium = tools::chromium().map_err(missing)?;
         Ok(Browsing { widths, chromium, setup, script, timeout })
     }

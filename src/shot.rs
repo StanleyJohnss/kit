@@ -71,6 +71,8 @@ pub struct Args {
     reduced_motion: Option<bool>,
     #[command(flatten)]
     time: page::clock::Time,
+    #[command(flatten)]
+    locale: page::LocaleFlag,
     /// Capture the whole page instead of the viewport. --full=false turns off kit.toml's full.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
@@ -436,7 +438,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     // They may exit 2, so before the captures are cleared and the servers start. Steps open
     // their own URLs, the target's only when they start on it. A served URL is on localhost,
     // as the stand-in is.
-    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time, &args.locale)?;
     let opened: Vec<&str> = steps.as_ref().map_or(vec![&url], |steps| steps.urls().collect());
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
     page::check_cookies(&setup, opened.into_iter().chain(listed))?;

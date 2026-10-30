@@ -7,8 +7,8 @@ use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, ScreenOrientation, ScreenOrientationType, SetDeviceMetricsOverrideParams,
-    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetTimezoneOverrideParams,
-    SetTouchEmulationEnabledParams,
+    SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetLocaleOverrideParams,
+    SetTimezoneOverrideParams, SetTouchEmulationEnabledParams, SetUserAgentOverrideParams,
 };
 use chromiumoxide::cdp::browser_protocol::network::{CookieParam, SetCookiesParams};
 use chromiumoxide::cdp::browser_protocol::page::{
@@ -81,6 +81,22 @@ impl Tab {
                 }
                 set => set?,
             };
+        }
+        if let Some(locale) = &setup.locale {
+            let (from, tag) = (locale.from, &locale.tag);
+            let set = page.execute(SetLocaleOverrideParams { locale: Some(tag.clone()) }).await;
+            // The tag has a BCP 47 shape, but Chromium's ICU did not take it.
+            match set {
+                Err(error) if error.to_string().contains("Invalid locale") => {
+                    return Err(usage(format!("{from}: {tag}: Chromium does not know it")));
+                }
+                set => set?,
+            };
+            // As Playwright does: the browser's own user agent, with the locale for
+            // Accept-Language and navigator.languages.
+            let mut agent = SetUserAgentOverrideParams::new(page.user_agent().await?);
+            agent.accept_language = Some(tag.clone());
+            page.execute(agent).await?;
         }
         for script in super::scripts(setup, Engine::Chromium) {
             page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;

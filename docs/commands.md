@@ -47,7 +47,12 @@ come from the transcript study described there.
       the key, `--clock=false` turns it off;
     - `timezone`, the page's time zone instead of the machine's, a name of the tz database
       such as `Europe/Moscow` or `UTC`, as Playwright's `timezoneId` sets it; `--timezone TZ`
-      overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium.
+      overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium;
+    - `locale`, the page's locale instead of the browser's, a BCP 47 tag such as `de-DE` or
+      `ar`, as Playwright's `locale` sets it: `navigator.language` and `navigator.languages`,
+      `Intl` and the `Accept-Language` header of the page's requests follow it, with the
+      browser's own user agent. `--locale TAG` overrides it, `--locale=false` turns it off.
+      Unlike `LANG=`, which starts a Chromium of its own, it keeps the shared Chromium.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
@@ -56,7 +61,9 @@ come from the transcript study described there.
     of the prefixes above. So does a `clock` that is not such a date or time from
     1970-01-02 on. A `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
     `/var/db/timezone/zoneinfo`) exits 2 only in the commands that use it, and so does a zone
-    Chromium itself refuses, once the first page opens; `kit site check` stops there too:
+    Chromium itself refuses, once the first page opens; `kit site check` stops there too. A
+    `locale` that is not shaped as a language tag (2 or 3 letters, then subtags of 2 to 8
+    letters or digits after `-`) or that Chromium refuses exits 2 the same way:
 
     ```toml
     [page]
@@ -65,6 +72,7 @@ come from the transcript study described there.
     reduced_motion = true
     clock = "2026-09-14T12:00Z"
     timezone = "Europe/Moscow"
+    locale = "de-DE"
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
@@ -265,6 +273,10 @@ Flags, with what agents used in ~480 scratch scripts:
   `--clock=false` and `--timezone=false` turn the keys off. Agents shot pages at a fixed date ~114 times
   with scratch scripts (`clockshot.mjs`): acme's member Studio at `2026-09-14T12:00Z` shows
   «14 сент.» where today's date shows «Сегодня».
+- `--locale TAG` sets the page's locale, such as `de-DE` or `ar`, as `locale` of `[page]`
+  does, in every mode: `navigator.language`, `Intl` and `Accept-Language` follow it, for
+  pages that pick their language from the browser, such as verifio's Arabic redirect.
+  `--locale=false` turns the key off.
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
@@ -665,7 +677,7 @@ Flags:
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
   and 1440 with 390 26 times); a width given twice is measured once. `--height` is 900,
   `--mobile` emulates a phone, and the device pixel ratio is 2 under 600 px, as in `kit shot`.
-  `--reduced-motion`, `--clock` and `--timezone` work as in `kit shot`.
+  `--reduced-motion`, `--clock`, `--timezone` and `--locale` work as in `kit shot`.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
@@ -957,7 +969,8 @@ public/og/blog/first-post.png 1200x630 179 KB
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
   light,dark` renders each scheme once, the dark one as `NAME-dark`. The template gets the
-  `[page]` setup of `kit.toml`, `clock` and `timezone` included, with no flags of its own.
+  `[page]` setup of `kit.toml`, `clock`, `timezone` and `locale` included, with no flags of
+  its own.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
   XML; values are not searched for placeholders again, and a `{{K}}` left without a value
@@ -2036,9 +2049,9 @@ and so does a `--timeout` too large for the clock.
 ## kit site check — site checks
 
 `kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--width W,...]
-[--reduced-motion] [--clock ISO] [--timezone TZ] [--timeout 30]` opens every page of a site at
-each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and `tests/a11y.spec.ts`
-do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
+[--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
+`tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
 does `--width` without TARGET or `--serve`. A width under 600 emulates a phone: isMobile and
 touch at device pixel ratio 2. A page without `<meta name="viewport">` then lays out 980 pixels
@@ -2069,8 +2082,8 @@ are, in order:
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
-`--reduced-motion`, `--clock` and `--timezone`, network idle, fonts, a fresh start when the dev
-server reloads the page). The problems, one line each, after the page's path:
+`--reduced-motion`, `--clock`, `--timezone` and `--locale`, network idle, fonts, a fresh start
+when the dev server reloads the page). The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"
