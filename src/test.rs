@@ -29,6 +29,9 @@ use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
 #[command(group = clap::ArgGroup::new("pick").args(["changed", "all", "rerun_failed"]))]
+// One of the picks, or `--profile` alone, which means `--all --profile`.
+#[command(group = clap::ArgGroup::new("select").required(true).multiple(true)
+    .args(["changed", "all", "rerun_failed", "profile"]))]
 pub struct Args {
     /// Run the stages whose paths match the files changed since the merge base with origin's
     /// default branch, uncommitted and untracked files included.
@@ -316,9 +319,6 @@ fn record(
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
-    if !(args.changed || args.all || args.rerun_failed) && args.profile.is_none() {
-        return Err(usage("pick stages: --changed, --all, --rerun-failed or --profile P"));
-    }
     let project = ctx.project.as_ref().ok_or_else(|| {
         usage("kit test needs a project: a git checkout or a directory with kit.toml")
     })?;
@@ -368,11 +368,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if stages.is_empty() {
         return nothing("every stage is manual: pick them with --profile".to_owned());
     }
-    // What every stage gets before its own `env`: how the run picked it, and the base it compared.
-    let mut vars = vec![("KIT_TEST_MODE".to_owned(), OsString::from(args.pick()))];
+    // The commit `--changed` diffs against.
+    let mut diffed = None;
     if args.changed {
-        let (base, files) = changed(root, args.base.as_deref())?;
-        vars.push(("KIT_TEST_BASE".to_owned(), base.clone().into()));
+        let (base, merge_base, files) = changed(root, args.base.as_deref())?;
+        diffed = Some(merge_base);
         if files.is_empty() {
             return nothing(format!("no changes against {base}"));
         }
@@ -394,6 +394,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             return nothing(format!("nothing to rerun after {}", last.run.display()));
         }
     }
+    // What every stage gets before its own `env`: how the run picked it, its profile and the
+    // commit `--changed` diffed against. None removes a value kit's own caller set.
+    let vars: Vec<(&str, Option<OsString>)> = vec![
+        ("KIT_TEST_MODE", Some(args.pick().into())),
+        ("KIT_TEST_PROFILE", args.profile.clone().map(Into::into)),
+        ("KIT_TEST_BASE", diffed.map(Into::into)),
+    ];
     let stages = with_needs(all, &stages);
     // The project lock's key: the git directory all worktrees share, or the root without git.
     let lock_key = match stages.iter().any(|stage| stage.lock.is_some()) {
@@ -445,9 +452,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 if started_at[index] {
                     continue;
                 }
-                if let Some(need) = failed_need(stage, &stages, &done) {
+                if need_ended(stage, &stages, &done, |status| status != "ok").is_some() {
+                    let result = skipped(stage, needs_note(stage, &stages, &done));
                     started_at[index] = true;
-                    let result = skipped(stage, Some(format!("needs {need}")));
                     show(&result);
                     done[index] = Some(result);
                     continue;
@@ -501,13 +508,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             done[index] = Some(result);
         }
     });
-    // After a failure the stages not started print skipped, with the need that did not pass;
-    // after an error the run just ends.
+    // After a failure the stages not started print skipped, with a need that failed; after an
+    // error the run just ends.
     if stop && error.is_none() {
         for (index, &stage) in stages.iter().enumerate() {
             if done[index].is_none() {
-                let need = failed_need(stage, &stages, &done);
-                let result = skipped(stage, need.map(|need| format!("needs {need}")));
+                let result = skipped(stage, needs_note(stage, &stages, &done));
                 show(&result);
                 done[index] = Some(result);
             }
@@ -569,14 +575,21 @@ fn result_of<'a>(
     stages.iter().position(|stage| stage.name == name).and_then(|index| done[index].as_ref())
 }
 
-/// The first stage `stage` needs that has ended without passing.
-fn failed_need<'a>(
+/// The first stage `stage` needs that has ended with a status `matches` takes.
+fn need_ended<'a>(
     stage: &'a Stage,
     stages: &[&Stage],
     done: &[Option<StageResult>],
+    matches: fn(&str) -> bool,
 ) -> Option<&'a str> {
-    let failed = |need: &&String| result_of(need, stages, done).is_some_and(|r| r.status != "ok");
-    stage.needs.iter().find(failed).map(String::as_str)
+    let ended = |need: &&String| result_of(need, stages, done).is_some_and(|r| matches(r.status));
+    stage.needs.iter().find(ended).map(String::as_str)
+}
+
+/// A skip's note: `needs X` for a need X that failed, none when the needs were only skipped.
+fn needs_note(stage: &Stage, stages: &[&Stage], done: &[Option<StageResult>]) -> Option<String> {
+    let failed = need_ended(stage, stages, done, |status| status == "failed");
+    failed.map(|need| format!("needs {need}"))
 }
 
 /// `base` itself, or with `shared`, when other worktrees put their runs there too, a folder of
@@ -780,16 +793,18 @@ fn dirs(base: &Path) -> io::Result<Vec<String>> {
         .collect())
 }
 
-/// The base and the files changed against its merge base with HEAD: commits, staged and
+/// The base, its merge base with HEAD and the files changed against that: commits, staged and
 /// unstaged changes (both names of a rename) and untracked files, relative to the root.
-fn changed(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
+fn changed(root: &Path, base: Option<&str>) -> Result<(String, String, Vec<String>)> {
     let base = match base {
         Some(base) => base.to_owned(),
         None => default_branch(root)?,
     };
     let merge_base = git(root, &["merge-base", "HEAD", &base])
-        .map_err(|error| usage(format!("no merge base with {base}: {error:#}")))?;
-    let diff = git(root, &["diff", "--name-only", "--no-renames", "-z", merge_base.trim()])?;
+        .map_err(|error| usage(format!("no merge base with {base}: {error:#}")))?
+        .trim()
+        .to_owned();
+    let diff = git(root, &["diff", "--name-only", "--no-renames", "-z", &merge_base])?;
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut files: Vec<String> = [diff, untracked]
         .iter()
@@ -799,7 +814,7 @@ fn changed(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
         .collect();
     files.sort();
     files.dedup();
-    Ok((base, files))
+    Ok((base, merge_base, files))
 }
 
 /// origin's default branch: `origin/HEAD`, which a clone sets, else origin/main or master.
@@ -834,7 +849,7 @@ fn run_stage(
     log: &Path,
     key: &str,
     lock_key: Option<&str>,
-    vars: &[(String, OsString)],
+    vars: &[(&str, Option<OsString>)],
     timeout: Duration,
 ) -> Result<StageResult> {
     let result = |status, seconds, note| StageResult {
@@ -890,33 +905,36 @@ fn run_stage(
         Some(Home::Temp) => Some(TempHome::new(&stage.name)?),
         None => None,
     };
-    // The last value of a name wins, so the stage's own env over `vars`.
-    let mut env = vars.to_vec();
-    env.extend(stage.env.iter().map(|(key, value)| (key.clone(), fill(value).into())));
+    // Applied in order, so the stage's own env wins over `vars`; None removes the variable.
+    let mut env: Vec<(&str, Option<OsString>)> = vars.to_vec();
+    env.extend(stage.env.iter().map(|(key, value)| (key.as_str(), Some(fill(value).into()))));
     if let Some(port) = &port {
         let _ = writeln!(&file, "kit: KIT_TEST_PORT={port}");
-        env.push(("KIT_TEST_PORT".to_owned(), port.into()));
+        env.push(("KIT_TEST_PORT", Some(port.into())));
     }
     if let Some(home) = &home {
-        env.push(("HOME".to_owned(), home.0.clone().into()));
-        // The XDG directories in the new HOME too, unless the stage's env sets them.
-        let mut xdg = Vec::new();
-        for (name, dir) in XDG {
-            if !stage.env.contains_key(name) {
-                env.push((name.to_owned(), home.0.join(dir).into()));
-                xdg.push(name);
+        env.push(("HOME", Some(home.0.clone().into())));
+        let (fresh, kept) = xdg(&home.0, &stage.env);
+        let mut line = format!("kit: HOME={}", home.0.display());
+        for (names, place) in [(&fresh, "under it"), (&kept, "in the real HOME")] {
+            if !names.is_empty() {
+                let names: Vec<&str> = names.iter().map(|(name, _)| *name).collect();
+                line.push_str(&format!(", {} {place}", names.join(" and ")));
             }
         }
-        let xdg = match xdg.is_empty() {
-            true => String::new(),
-            false => format!(", {} under it", xdg.join(", ")),
-        };
-        let _ = writeln!(&file, "kit: HOME={}{xdg}", home.0.display());
+        let _ = writeln!(&file, "{line}");
+        env.extend(fresh.into_iter().chain(kept).map(|(name, path)| (name, Some(path.into()))));
     }
     let started = Instant::now();
     let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command)];
     let mut sh = Command::new(&command[0]);
-    sh.args(&command[1..]).envs(env).current_dir(root).stdin(Stdio::null());
+    for (name, value) in env {
+        match value {
+            Some(value) => sh.env(name, value),
+            None => sh.env_remove(name),
+        };
+    }
+    sh.args(&command[1..]).current_dir(root).stdin(Stdio::null());
     sh.stdout(file.try_clone()?).stderr(file.try_clone()?);
     process::own_group(&mut sh);
     if let Some(fd) = keep {
@@ -958,13 +976,30 @@ fn run_stage(
     })
 }
 
-/// The XDG base directories a temporary HOME gets, at their default places in it.
-const XDG: [(&str, &str); 4] = [
-    ("XDG_CONFIG_HOME", ".config"),
-    ("XDG_CACHE_HOME", ".cache"),
-    ("XDG_DATA_HOME", ".local/share"),
-    ("XDG_STATE_HOME", ".local/state"),
-];
+type Dirs = Vec<(&'static str, PathBuf)>;
+
+/// The XDG directories of a stage with the temporary HOME `home`, leaving out those its `env`
+/// sets: config and data start empty in it, while caches and state, such as Playwright's
+/// browsers and kit's own slots, stay the machine's. Kit's environment keeps those it sets, and
+/// the others are pinned to their places in the real HOME.
+fn xdg(home: &Path, env: &BTreeMap<String, String>) -> (Dirs, Dirs) {
+    let real = std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+    let (mut fresh, mut kept) = (Vec::new(), Vec::new());
+    for (name, dir) in [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share")] {
+        if !env.contains_key(name) {
+            fresh.push((name, home.join(dir)));
+        }
+    }
+    for (name, dir) in [("XDG_CACHE_HOME", ".cache"), ("XDG_STATE_HOME", ".local/state")] {
+        if let Some(real) = &real
+            && !env.contains_key(name)
+            && std::env::var_os(name).is_none()
+        {
+            kept.push((name, real.join(dir)));
+        }
+    }
+    (fresh, kept)
+}
 
 /// A stage's temporary HOME, removed when dropped.
 struct TempHome(PathBuf);
