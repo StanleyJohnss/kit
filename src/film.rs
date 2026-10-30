@@ -230,13 +230,12 @@ fn url_name(url: &url::Url) -> String {
     }
     // A hash router keeps the route in the fragment: `#/render/a` and `#/render/b` differ.
     let (query, fragment) = (url.query().unwrap_or(""), url.fragment().unwrap_or(""));
-    match (query, fragment) {
-        ("", "") => name,
-        _ => {
-            let hash = crate::dev::fnv1a(format!("{query}#{fragment}").as_bytes()) as u32;
-            format!("{name}-{hash:08x}")
-        }
-    }
+    let hashed = match (query, fragment) {
+        ("", "") => return name,
+        (query, "") => query.to_owned(),
+        (query, fragment) => format!("{query}#{fragment}"),
+    };
+    format!("{name}-{:08x}", crate::dev::fnv1a(hashed.as_bytes()) as u32)
 }
 
 impl Scene {
@@ -509,9 +508,8 @@ const READY: &str = "async (duration, kit) => {
     return Promise.race([promise, late]).finally(() => clearTimeout(timer));
   };
   for (;;) {
-    // A route may set assetsReady after it loads, or replace it: each one set is awaited.
-    const assets = window.assetsReady;
-    await bounded(assets, 'window.assetsReady');
+    // A route may set assetsReady after it loads: each pass awaits the one there is now.
+    await bounded(window.assetsReady, 'window.assetsReady');
     let missing = null, seconds = null;
     const stage = document.querySelector(kit.stage);
     const box = stage && stage.getBoundingClientRect();
@@ -522,7 +520,6 @@ const READY: &str = "async (duration, kit) => {
       try { seconds = await bounded(duration(), '--duration'); } catch (error) { missing = `--duration failed: ${error}`; }
       if (!missing && !(Number.isFinite(seconds) && seconds > 0)) missing = `--duration gave ${seconds}`;
     }
-    if (!missing && kit.poll && window.assetsReady !== assets) missing = 'window.assetsReady changed';
     if (!missing) {
       window.__kitReady = true;
       return [[box.x + scrollX, box.y + scrollY, box.width, box.height], seconds];

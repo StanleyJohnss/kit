@@ -1018,8 +1018,10 @@ FILM is the film's directory (with `scene.html`), a scene's HTML file, or the `h
 of the four project renderers stays the default:
 
 - `window.renderFrame(t)` draws the frame at `t` seconds as a pure function of time, and may
-  return a promise; `window.assetsReady` is a promise kit awaits once; the frame is the box of
-  `#stage`, which for `render` must sit on whole pixels and have the film's size;
+  return a promise; `window.assetsReady` is a promise kit awaits, once for a file scene and for
+  a URL on each pass of its wait, so a route that sets it only after its stage and
+  `renderFrame` exist may not be waited on; the frame is the box of `#stage`, which for
+  `render` must sit on whole pixels and have the film's size;
 - `film.json` next to the scene sets `width`, `height`, `duration`, `fps` (30 by default) and
   `scale` (1), and reaches the scene as `window.FILM` before its own scripts run;
 - `window.CUES`, read once the assets are ready, lists the sound effects as
@@ -1056,8 +1058,8 @@ Three flags fit a page with a contract of its own, such as folio's dev route
 
 Within `--timeout` after the load kit waits for `assetsReady`, the stage with a size,
 `window.renderFrame` when `--seek` is not given, and `--duration`'s finite number over 0. A
-URL's page is asked again every 50 ms until all are there, awaiting each `assetsReady` it sets
-or replaces meanwhile, so a route that builds its stage after it loads works; a file scene
+URL's page is asked again every 50 ms until all are there, each pass awaiting the
+`assetsReady` there is then, so a route that builds its stage after it loads works; a file scene
 fails at once on what is missing. Past the timeout kit exits with 1 and names what was missing.
 Without width and height from film.json or `--param`, the page loads at 1920x1080, the film
 takes the size of the stage's box, the view takes that size, and the stage must keep it and lie
