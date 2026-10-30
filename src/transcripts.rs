@@ -9,7 +9,7 @@ use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::str::Chars;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::SystemTime;
 
@@ -128,12 +128,20 @@ fn walk(
     }
 }
 
+/// One project's sessions to read, and whether a file held any.
+pub struct Only {
+    pub project: String,
+    pub found: AtomicBool,
+}
+
 /// Reads the sources on every core and returns what `pick` keeps of their items. With a
 /// needle, only the lines that hold its longest piece, as is or with `\uXXXX` escapes, are
-/// parsed. A file that cannot be read gets a warning on stderr.
+/// parsed. With `only`, a file of another project is left after the line that names its
+/// session's working directory. A file that cannot be read gets a warning on stderr.
 pub fn scan<'a, T: Send>(
     sources: &'a [Source],
     needle: Option<&str>,
+    only: Option<&Only>,
     pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
 ) -> Vec<T> {
     // A transcript stores `"`, `\` and control characters escaped, once or twice (Codex keeps
@@ -174,7 +182,7 @@ pub fn scan<'a, T: Send>(
                 let mut kept = Vec::new();
                 while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut keep = |item| kept.extend(pick(source, item));
-                    if let Err(error) = read(source, &finders, &home, &mut keep) {
+                    if let Err(error) = read(source, &finders, &home, only, &mut keep) {
                         eprintln!("kit: {}: {error}", source.path.display());
                     }
                 }
@@ -185,17 +193,19 @@ pub fn scan<'a, T: Send>(
     results.into_inner().unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// The session id and project of a Codex file, from its `session_meta` line.
+/// A file's session project, from the working directory of its first line that has one
+/// (Claude's conversation lines, Codex's `session_meta`), and a Codex file's session id.
 #[derive(Default)]
 struct Meta {
     session: String,
-    project: String,
+    project: Option<String>,
 }
 
 fn read(
     source: &Source,
     finders: &[Finder],
     home: &str,
+    only: Option<&Only>,
     emit: &mut impl FnMut(Item),
 ) -> io::Result<()> {
     let file = File::open(&source.path)?;
@@ -214,17 +224,37 @@ fn read(
         if skipped(&line) {
             continue;
         }
-        let wanted = source.kind == Kind::Codex
-            && meta.session.is_empty()
-            && memmem::find(&line, b"\"type\":\"session_meta\"").is_some();
+        let marker: &[u8] = match source.kind {
+            Kind::Claude => b"\"cwd\":\"",
+            Kind::Codex => b"\"type\":\"session_meta\"",
+        };
+        let first = meta.project.is_none() && memmem::find(&line, marker).is_some();
         let found = finders.is_empty() || finders.iter().any(|finder| finder.find(&line).is_some());
-        if !wanted && !found {
+        if !first && !found {
             continue;
         }
         let Ok(value) = serde_json::from_slice::<Value>(&line) else { continue };
+        if first {
+            let cwd = match source.kind {
+                Kind::Claude => value["cwd"].as_str(),
+                Kind::Codex if value["type"] == "session_meta" => value["payload"]["cwd"].as_str(),
+                Kind::Codex => None,
+            };
+            if let Some(cwd) = cwd {
+                let name = project(cwd, home);
+                if let Some(only) = only {
+                    if only.project != name {
+                        return Ok(());
+                    }
+                    only.found.store(true, Ordering::Relaxed);
+                }
+                meta.project = Some(name);
+            }
+        }
+        let Some(project) = meta.project.clone() else { continue };
         match source.kind {
-            Kind::Claude => claude(&value, home, emit),
-            Kind::Codex => codex(&value, &mut meta, home, emit),
+            Kind::Claude => claude(&value, project, emit),
+            Kind::Codex => codex(&value, &mut meta, project, emit),
         }
     }
     Ok(())
@@ -280,7 +310,7 @@ fn skipped(line: &[u8]) -> bool {
     !kept.iter().any(|kind| rest.starts_with(kind))
 }
 
-fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
+fn claude(line: &Value, project: String, emit: &mut impl FnMut(Item)) {
     let user = match line["type"].as_str() {
         Some("user") => true,
         Some("assistant") => false,
@@ -290,11 +320,7 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
         return;
     }
     let uuid = text(&line["uuid"]);
-    let at = Line {
-        time: text(&line["timestamp"]),
-        project: project(text(&line["cwd"]), home),
-        session: text(&line["sessionId"]),
-    };
+    let at = Line { time: text(&line["timestamp"]), project, session: text(&line["sessionId"]) };
     let item =
         |role, key, tool: Option<&str>, text| at.item(role, key, tool.map(str::to_owned), text);
     let content = &line["message"]["content"];
@@ -328,13 +354,12 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
     }
 }
 
-fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item)) {
+fn codex(line: &Value, meta: &mut Meta, project: String, emit: &mut impl FnMut(Item)) {
     let payload = &line["payload"];
     match line["type"].as_str() {
         // A forked session repeats its parent's meta line after its own.
         Some("session_meta") if meta.session.is_empty() => {
             meta.session = text(&payload["id"]).to_owned();
-            meta.project = project(text(&payload["cwd"]), home);
             return;
         }
         Some("response_item") => {}
@@ -386,7 +411,7 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
         }
         _ => return,
     };
-    let at = Line { time, project: meta.project.clone(), session: &meta.session };
+    let at = Line { time, project, session: &meta.session };
     // An `exec` call's patches are apply_patch calls of their own, so their files count as
     // written.
     for (n, patch) in patches.into_iter().enumerate() {
