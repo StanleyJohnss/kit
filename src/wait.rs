@@ -85,16 +85,14 @@ pub enum Marker {
 }
 
 /// How far the checks have read a file: its inode, the bytes read, the first and the last of
-/// them, whether the last check stopped before the end, the line they ended in the middle of
-/// and whether its start was cut off, the count of whole lines, the last line that was not
-/// blank and the marker found.
+/// them, the line they ended in the middle of and whether its start was cut off, the count of
+/// whole lines, the last line that was not blank and the marker found.
 #[derive(Default)]
 pub struct Scan {
     inode: u64,
     read: u64,
     head: Vec<u8>,
     tail: Vec<u8>,
-    more: bool,
     cut: bool,
     partial: Vec<u8>,
     lines: usize,
@@ -116,8 +114,10 @@ struct Outcome {
     seconds: f64,
     /// What made the target ready, or the last thing kit saw before it gave up.
     last: String,
-    /// The marker found as the text line names it, `"text"` or `/regex/`, and its line number.
+    /// The marker found, its text as given or `/regex/`, its kind, `text` or `regex`, and its
+    /// line number.
     marker: Option<String>,
+    kind: Option<&'static str>,
     line: Option<usize>,
 }
 
@@ -129,14 +129,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Ok(ready) => (true, ready),
         Err(last) => (false, last),
     };
-    let (marker, line) = target.found().unzip();
+    let found = target.found();
     let outcome = Outcome {
         target: target.label(),
         ready,
         seconds: start.elapsed().as_secs_f64(),
         last,
-        marker,
-        line,
+        marker: found.as_ref().map(|found| found.0.clone()),
+        kind: found.as_ref().map(|found| found.1),
+        line: found.map(|found| found.2),
     };
     if ctx.json {
         print_json(&outcome)?;
@@ -213,27 +214,27 @@ impl Target {
         }
     }
 
-    /// The marker a wait for markers found, named as in its text line, with its line number.
-    fn found(&self) -> Option<(String, usize)> {
+    /// The marker a wait for markers found, its text as given or `/regex/`, its kind and its
+    /// line number.
+    fn found(&self) -> Option<(String, &'static str, usize)> {
         let Target::File { markers, scan, .. } = self else { return None };
         let scan = scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let hit = scan.found.as_ref()?;
-        Some((markers[hit.marker].name(), hit.line))
-    }
-
-    /// Whether the last check of a file stopped for time before reading all of it.
-    fn more(&self) -> bool {
-        let Target::File { scan, .. } = self else { return false };
-        scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).more
+        Some(match &markers[hit.marker] {
+            Marker::Text(text) => (text.clone(), "text", hit.line),
+            Marker::Regex(regex) => (format!("/{regex}/"), "regex", hit.line),
+        })
     }
 
     /// Checks every `POLL` until the target is ready or `deadline` passes. Returns what made it
     /// ready, or the last thing kit saw.
     pub fn until(&self, deadline: Instant) -> Result<String, String> {
         let mut before = None;
+        let mut skipped = false;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.check(left.min(ATTEMPT)) {
+            let (result, more) = self.probe(left.min(ATTEMPT));
+            match result {
                 Ok(ready) => return Ok(ready),
                 Err(seen) if Instant::now() >= deadline => {
                     // The deadline cuts the last request short, so its timeout hides what the
@@ -245,12 +246,26 @@ impl Target {
                 }
                 Err(seen) => {
                     before = Some(seen);
-                    // A file read only in part is read on at once.
-                    if !self.more() {
+                    // A file read only in part is read on at once, but never twice in a row,
+                    // so a log that grows fast cannot keep a core busy.
+                    skipped = more && !skipped;
+                    if !skipped {
                         thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
                     }
                 }
             }
+        }
+    }
+
+    /// `check`, and whether it read a file only in part.
+    fn probe(&self, limit: Duration) -> (Result<String, String>, bool) {
+        match self {
+            Target::File { path, markers, scan } if !markers.is_empty() => {
+                let mut scan = scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let until = Instant::now() + limit.clamp(Duration::from_millis(100), ATTEMPT);
+                scan.read_on(path, markers, until).unwrap_or_else(|error| (Err(seen(error)), false))
+            }
+            _ => (self.check(limit), false),
         }
     }
 
@@ -279,19 +294,11 @@ impl Target {
                 }
                 Err(refused.join(", "))
             }
-            Target::File { path, markers, scan } => {
-                let seen = |error: std::io::Error| match error.kind() {
-                    ErrorKind::NotFound => "missing".to_owned(),
-                    _ => error.to_string(),
-                };
-                // Only a wait for markers reads the file; a directory exists as well.
-                if markers.is_empty() {
-                    return fs::metadata(path).map(|_| "exists".into()).map_err(seen);
-                }
-                let mut scan = scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let until = Instant::now() + attempt.min(ATTEMPT);
-                scan.read_on(path, markers, until).map_err(seen)?
+            // Only a wait for markers reads the file; a directory exists as well.
+            Target::File { path, markers, .. } if markers.is_empty() => {
+                fs::metadata(path).map(|_| "exists".into()).map_err(seen)
             }
+            Target::File { .. } => self.probe(limit).0,
             Target::Pid(pid) => {
                 if process::alive(*pid) {
                     Err("still running".into())
@@ -307,6 +314,14 @@ impl Target {
 pub fn http_url(url: &str) -> bool {
     let scheme = url::Url::parse(url).map(|parsed| parsed.scheme().to_owned());
     matches!(scheme.as_deref(), Ok("http" | "https"))
+}
+
+/// What kit saw instead of a file it could not read.
+fn seen(error: io::Error) -> String {
+    match error.kind() {
+        ErrorKind::NotFound => "missing".to_owned(),
+        _ => error.to_string(),
+    }
 }
 
 /// The innermost cause of a request error, such as "Connection refused (os error 111)".
@@ -338,63 +353,48 @@ impl Marker {
 
 impl Scan {
     /// Reads what `path` gained since the last call, or all of it when it shrank, another file
-    /// took its name or the bytes before where the last check stopped changed, and looks for the
-    /// markers line by line, a line ending at \n, \r\n or \r, the unfinished last line included.
-    /// It reads no further chunk once `until` passes; the next call goes on from there. Ok holds
-    /// the first marker found or what kit saw instead; Err is an I/O error.
+    /// took its name or the first or last bytes read changed, and looks for the markers line by
+    /// line, a line ending at \n, \r\n or \r, the unfinished last line included. It reads no
+    /// further chunk once `until` passes; the next call goes on from there. Ok holds the first
+    /// marker found or what kit saw instead, and whether bytes remain unread; Err is an I/O
+    /// error.
     fn read_on(
         &mut self,
         path: &Path,
         markers: &[Marker],
         until: Instant,
-    ) -> io::Result<Result<String, String>> {
-        self.more = false;
+    ) -> io::Result<(Result<String, String>, bool)> {
         let mut file = File::open(path)?;
         let meta = file.metadata()?;
+        // A log cut and written again past its old end between two checks keeps its inode and
+        // grows, but holds other bytes at its start, as a restarted server's new banner, or
+        // where the last check stopped. A header rewritten in place is read again whole too,
+        // and its new first bytes are kept, so only its next change reads it again.
         let holds = |bytes: &[u8], at: u64| {
             let mut seen = vec![0; bytes.len()];
             file.read_exact_at(&mut seen, at).is_ok() && seen == bytes
         };
-        // A log cut and written again past its old end between two checks keeps its inode and
-        // grows, but holds other bytes where the last check stopped.
-        let tail = meta.len() >= self.read && holds(&self.tail, self.read - self.tail.len() as u64);
-        if meta.ino() != self.inode || !tail {
+        let kept = meta.len() >= self.read
+            && holds(&self.head, 0)
+            && holds(&self.tail, self.read - self.tail.len() as u64);
+        if meta.ino() != self.inode || !kept {
             *self = Scan { inode: meta.ino(), ..Scan::default() };
-        } else if !holds(&self.head, 0) {
-            // Other first bytes with the same tail are a header rewritten in place: its lines
-            // are searched again, not the whole file.
-            if let Some(found) = self.rehead(&file, markers)? {
-                return Ok(Ok(found));
-            }
         }
         file.seek(SeekFrom::Start(self.read))?;
         if let Some(found) = self.feed(&mut file, markers, until)? {
-            return Ok(Ok(found));
+            return Ok((Ok(found), false));
         }
-        self.more = self.read < meta.len();
+        // The length after the read, so a file that grew meanwhile counts as unread.
+        let more = self.read < file.metadata()?.len();
         let names: Vec<String> = markers.iter().map(Marker::name).collect();
         let mut seen = format!("no {} in {}", names.join(" or "), size(self.read));
-        if self.more {
+        if more {
             seen += " so far";
         }
         if !self.last.is_empty() {
             seen += &format!(", last line: {}", self.last);
         }
-        Ok(Err(seen))
-    }
-
-    /// Searches the whole lines in the first LINE bytes the checks read again and takes the
-    /// file's first bytes as the head.
-    fn rehead(&mut self, file: &File, markers: &[Marker]) -> io::Result<Option<String>> {
-        let mut start = vec![0; self.read.min(LINE as u64) as usize];
-        file.read_exact_at(&mut start, 0)?;
-        self.head = start[..SIGN.min(start.len())].to_vec();
-        if (start.len() as u64) < self.read {
-            let end = start.iter().rposition(|&byte| byte == b'\n' || byte == b'\r');
-            start.truncate(end.map_or(0, |end| end + 1));
-        }
-        let mut again = Scan { partial: start, ..Scan::default() };
-        Ok(again.scan(markers).map(|hit| self.hit(markers, hit)))
+        Ok((Err(seen), more))
     }
 
     /// Reads `reader` to its end, a chunk at a time, while `until` has not passed, and returns
