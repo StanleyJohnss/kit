@@ -7,20 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
-use base64::Engine;
-use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, GetLayoutMetricsParams, Viewport,
-};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_files, usage};
-use crate::page::{self, Browser, Load, Page, Stop, evaluate};
+use crate::page::{self, Area, Browser, Clip, Grab, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
-use crate::{css, dev, process, serve, slot, tools};
+use crate::{css, dev, process, serve, site, slot, tools};
 
 mod compare;
 mod steps;
@@ -30,13 +26,17 @@ pub struct Args {
     /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
     #[arg(required_unless_present_any = ["pages", "serve"])]
     target: Option<String>,
-    /// Shoot every page of `[page] pages` in kit.toml on the --base site or the --serve server
-    /// into one directory.
+    /// Shoot every page of `[page] pages` in kit.toml (the server's own with --serve=NAME) on
+    /// the --base site or the --serve server into one directory.
     #[arg(long, conflicts_with = "target")]
     pages: bool,
     /// The site --pages shoots without --serve, such as localhost:4321.
     #[arg(long, value_name = "URL")]
     base: Option<String>,
+    /// With --pages and pages = "sitemap", the most pages of the sitemap to shoot, the first in
+    /// its order [default: 100]; listed pages are shot whole.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    max_pages: Option<u64>,
     /// Shoot the project's dev server NAME of [dev.servers], web by default: the one this
     /// worktree runs, or one kit dev starts and kit stops after the run.
     #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
@@ -441,6 +441,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     if args.pages && args.base.is_none() && args.serve.is_none() {
         return Err(usage("--pages needs --base or --serve"));
     }
+    if args.max_pages.is_some() && !args.pages {
+        return Err(usage("--max-pages goes with --pages"));
+    }
     if args.steps.is_some() && named.is_some() {
         return Err(usage("--out with --steps is a directory: the steps name the files"));
     }
@@ -465,8 +468,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             dev::served_project(ctx, name)?;
             dev::stand_in(path)?
         }
-        (None, Some(base)) => page::target_url(base)
-            .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?,
+        // A local file is not a site, and its sitemap would be fetched.
+        (None, Some(base)) => site::site_url(base)
+            .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?
+            .into(),
         (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
     // With --css kit opens the target on its own server; the files are named after the target.
@@ -478,32 +483,50 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let several_schemes = schemes.len() > 1;
     // With several views every file name ends in the view's suffix, after the strips'.
     let slice = (args.slice.is_some() || args.look) && views.len() == 1;
+    let source = args.pages.then(|| listed_pages(ctx, args.serve.as_deref())).transpose()?;
+    let from = source.as_ref().map_or("", |(_, from)| from.as_str());
+    let locale = page::locale(ctx.project.as_ref(), &args.time)?;
+    if let Some((page::Pages::List(_), from)) = &source
+        && args.max_pages.is_some()
+    {
+        eprintln!("kit: --max-pages left out: {from} lists the pages, all shot");
+    }
+    let most = args.max_pages.map_or(site::MAX_PAGES, |most| most as usize);
+    let timeout = Duration::from_secs(args.timeout);
+    // The paths of --pages on `base`, which is `real` unless it is the stand-in.
+    let page_list = |base: &str, real: bool| match &source {
+        Some((pages, _)) => page_paths(pages, base, real, most, timeout, locale.as_ref()),
+        None => Ok(Vec::new()),
+    };
     // The files are named after `url`, and the steps start on `open`.
-    let resolve = |url: &str, open: &str| -> Result<_> {
+    let resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
         let steps = args.steps.as_deref().map(|path| steps::read(path, open, slice)).transpose()?;
         // Steps that take no capture need no output directory.
         let (paths, pages) = if args.pages {
-            (Vec::new(), page_files(ctx, url, out, &views, several_schemes, format)?)
+            let pages = page_files(ctx, url, wanted, from, out, &views, several_schemes, format)?;
+            (Vec::new(), pages)
         } else if steps.as_ref().is_some_and(|steps| !steps.shoots) {
             (Vec::new(), Vec::new())
         } else {
-            (output_paths(ctx, out, url, &views, several_schemes, format)?, Vec::new())
+            (output_paths(ctx, out, url, "", &views, several_schemes, format)?, Vec::new())
         };
         Ok((steps, paths, pages))
     };
-    let (mut steps, paths, mut pages) = resolve(&url, &open)?;
+    // A sitemap is read on the real site: on --base now, on the server once it answers.
+    let mut wanted = page_list(&url, args.serve.is_none())?;
+    let (mut steps, paths, mut pages) = resolve(&url, &open, &wanted)?;
     if let Some(steps) = &steps {
         steps.view_deadline(Duration::from_secs(args.timeout))?;
     }
-    // REF's pages, named as the current ones in their own folder.
-    let other_pages = |url: &str| match &compare {
+    // REF's pages, the current ones, named as they are in their own folder.
+    let other_pages = |url: &str, wanted: &[(String, String)]| match &compare {
         Some(compare) => {
             let out = Some((compare.other.as_path(), false));
-            page_files(ctx, url, out, &views, several_schemes, format)
+            page_files(ctx, url, wanted, from, out, &views, several_schemes, format)
         }
         None => Ok(Vec::new()),
     };
-    let mut others = other_pages(&url)?;
+    let mut others = other_pages(&url, &wanted)?;
     // They may exit 2, so before the captures are cleared and the servers start. Steps open
     // their own URLs, the target's only when they start on it. A served URL is on localhost,
     // as the stand-in is.
@@ -522,23 +545,34 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     page::check_cookies(&setup, opened.into_iter().chain(listed))?;
     let chromium = tools::chromium().map_err(missing)?.path;
     let files = paths.iter().chain(pages.iter().chain(&others).flat_map(|(_, files)| files));
-    let dirs: HashSet<_> = files.filter_map(|file| file.parent()).collect();
+    let mut dirs: HashSet<_> =
+        files.filter_map(|file| file.parent()).map(Path::to_path_buf).collect();
+    // The sitemap's pages are known only once the server answers, so their folders are made
+    // before it starts, as listed pages' are.
+    if args.pages {
+        dirs.insert(named_dir(ctx, out.map(|(out, _)| out))?);
+        dirs.extend(
+            compare.as_ref().map(|compare| named_dir(ctx, Some(&compare.other))).transpose()?,
+        );
+    }
     // Every check has passed: kit's output directory is made only now, and in /tmp checked to
     // be this user's alone before kit removes anything in it.
     if args.out.is_none() && !dirs.is_empty() {
         default_out(ctx.project.as_ref(), "shot")?;
     }
-    for dir in dirs {
+    for dir in &dirs {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     if let Some(compare) = &compare {
         compare.clear()?;
     }
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
-    // The files' names come from the path alone, so only the URLs change.
+    // The files' names come from the path alone, so only the URLs change, and the sitemap's
+    // pages are known now.
     let url = match &server {
         Some(server) => {
-            (steps, _, pages) = resolve(&server.url, &server.url)?;
+            wanted = page_list(&server.url, true)?;
+            (steps, _, pages) = resolve(&server.url, &server.url, &wanted)?;
             server.url.clone()
         }
         None => open,
@@ -548,7 +582,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         _ => None,
     };
     if let Some(other) = &other {
-        others = other_pages(&other.url)?;
+        others = other_pages(&other.url, &wanted)?;
     }
     let current = pages.len();
     pages.extend(others);
@@ -620,34 +654,109 @@ fn styled_url(ctx: &Ctx, target: &str, paths: &[PathBuf]) -> Result<String> {
     Ok(url.into())
 }
 
-/// `--pages`: the URL and files of each page of `[page] pages` on `base`, named as the files of
-/// a target with that URL, in one directory.
+/// `--pages`: the pages to shoot, `[dev.servers.NAME] pages` with `--serve=NAME` when it has
+/// them, else `[page] pages`, and the key they come from.
+fn listed_pages<'a>(ctx: &'a Ctx, serve: Option<&str>) -> Result<(&'a page::Pages, String)> {
+    let project =
+        ctx.project.as_ref().ok_or_else(|| usage("--pages: no [page] pages in kit.toml"))?;
+    let (pages, from) = dev::pages(project, serve.unwrap_or(dev::DEFAULT));
+    match pages {
+        page::Pages::List(paths) if paths.is_empty() => {
+            Err(usage(format!("--pages: no {from} in kit.toml")))
+        }
+        page::Pages::List(_) => Ok((pages, from)),
+        page::Pages::Sitemap => Ok((pages, "the sitemap".into())),
+    }
+}
+
+/// The paths `--pages` shoots on `base`, each with what its name gets after the URL's: the
+/// listed ones, or with `pages = "sitemap"` the first `most` of the site's sitemap, which kit
+/// reads only on the `real` site, never on a stand-in; a site without a sitemap fails. A
+/// sitemap page whose name an earlier one has gets `-2`, `-3`… with a note, since the user
+/// cannot edit the sitemap's paths as they can a list's.
+fn page_paths(
+    pages: &page::Pages,
+    base: &str,
+    real: bool,
+    most: usize,
+    timeout: Duration,
+    locale: Option<&page::Locale>,
+) -> Result<Vec<(String, String)>> {
+    let page::Pages::Sitemap = pages else {
+        return Ok(pages.listed().iter().map(|path| (path.clone(), String::new())).collect());
+    };
+    if !real {
+        return Ok(Vec::new());
+    }
+    let base = url::Url::parse(base)?;
+    let Some((urls, _)) = site::sitemap(&base, most, timeout, locale)? else {
+        bail!("--pages: pages = \"sitemap\", and {} has no sitemap", site::bare(&base));
+    };
+    let mut taken = HashSet::new();
+    let mut paths = Vec::new();
+    for url in urls {
+        let (path, stem) = (url[url::Position::BeforePath..].to_owned(), url_stem(url.as_str()));
+        let mut suffix = String::new();
+        for count in 2.. {
+            if taken.insert(file_key(&format!("{stem}{suffix}"))) {
+                break;
+            }
+            suffix = format!("-{count}");
+        }
+        if !suffix.is_empty() {
+            eprintln!(
+                "kit: the sitemap: {path} is named {stem}{suffix}: an earlier page has its name"
+            );
+        }
+        paths.push((path, suffix));
+    }
+    Ok(paths)
+}
+
+/// A file name as the disk compares it: without case on the Mac, whose disk takes `About` and
+/// `about` for one file, as is on Linux.
+fn file_key(name: &str) -> String {
+    if cfg!(target_os = "macos") { name.to_lowercase() } else { name.to_owned() }
+}
+
+/// `--pages`: the URL and files of each of `paths` on `base`, named as the files of a target
+/// with that URL followed by the path's suffix, in one directory; `from` names where the paths
+/// come from in errors.
+#[allow(clippy::too_many_arguments)]
 fn page_files(
     ctx: &Ctx,
     base: &str,
+    paths: &[(String, String)],
+    from: &str,
     out: Option<(&Path, bool)>,
     views: &[View],
     several_schemes: bool,
     format: Format,
 ) -> Result<Vec<(String, Vec<PathBuf>)>> {
-    let parsed = url::Url::parse(base).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
-    let base =
-        parsed.ok_or_else(|| usage(format!("--base {base}: not an http:// or https:// URL")))?;
-    let listed = ctx.project.as_ref().map_or(&[][..], |project| &project.config.page.pages);
-    if listed.is_empty() {
-        return Err(usage("--pages: no [page] pages in kit.toml"));
-    }
+    let base = site::site_url(base)
+        .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?;
     let mut pages = Vec::new();
-    let mut owners: HashMap<PathBuf, &str> = HashMap::new();
-    for path in listed {
+    let mut owners: HashMap<String, (&str, PathBuf)> = HashMap::new();
+    for (path, suffix) in paths {
         let url = page::on_site(&base, path)
-            .ok_or_else(|| usage(format!("[page] pages: {path} is not a path")))?;
+            .ok_or_else(|| usage(format!("{from}: {path} is not a path")))?;
         let url = url.to_string();
-        let files = output_paths(ctx, out, &url, views, several_schemes, format)?;
+        let files = output_paths(ctx, out, &url, suffix, views, several_schemes, format)?;
         for file in &files {
-            if let Some(other) = owners.insert(file.clone(), path) {
-                let name = file.file_name().unwrap_or_default().to_string_lossy();
-                return Err(usage(format!("[page] pages: {other} and {path} both make {name}")));
+            let key = file_key(&file.to_string_lossy());
+            if let Some((other, earlier)) = owners.insert(key, (path, file.clone())) {
+                let name = |file: &Path| {
+                    file.file_name().unwrap_or_default().to_string_lossy().into_owned()
+                };
+                let (earlier, name) = (name(&earlier), name(file));
+                let error = match earlier == name {
+                    true => format!("{from}: {other} and {path} both make {name}"),
+                    false => format!(
+                        "{from}: {other} makes {earlier} and {path} makes {name}, one file on the \
+                         Mac's disk"
+                    ),
+                };
+                return Err(usage(error));
             }
         }
         pages.push((url, files));
@@ -665,13 +774,21 @@ fn named_format(out: &Path) -> Result<Option<Format>> {
     }
 }
 
+/// The directory of captures named after their URL: `--out`, else kit's `shot/`.
+fn named_dir(ctx: &Ctx, out: Option<&Path>) -> Result<PathBuf> {
+    let dir = out.map_or_else(|| out_dir(ctx.project.as_ref(), "shot"), Path::to_path_buf);
+    Ok(absolute(&std::env::current_dir()?.join(dir)))
+}
+
 /// One path per view. `--out` with an image extension (`out` with `true`) names the file of a
 /// single view, and several views add `-WIDTH` and the scheme before the extension; any other
-/// `--out` is a directory.
+/// `--out` is a directory, where the name is the URL's and `suffix`.
+#[allow(clippy::too_many_arguments)]
 fn output_paths(
     ctx: &Ctx,
     out: Option<(&Path, bool)>,
     url: &str,
+    suffix: &str,
     views: &[View],
     several_schemes: bool,
     format: Format,
@@ -681,12 +798,15 @@ fn output_paths(
             let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let extension = out.extension().unwrap_or_default().to_string_lossy().into_owned();
             let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty());
-            (dir.unwrap_or(Path::new(".")).to_path_buf(), stem, extension)
+            let dir = absolute(&std::env::current_dir()?.join(dir.unwrap_or(Path::new("."))));
+            (dir, stem, extension)
         }
-        Some((out, false)) => (out.to_path_buf(), url_stem(url), format.extension().into()),
-        None => (out_dir(ctx.project.as_ref(), "shot"), url_stem(url), format.extension().into()),
+        Some((out, false)) => {
+            (named_dir(ctx, Some(out))?, url_stem(url), format.extension().into())
+        }
+        None => (named_dir(ctx, None)?, url_stem(url), format.extension().into()),
     };
-    let dir = absolute(&std::env::current_dir()?.join(dir));
+    let stem = format!("{stem}{suffix}");
     if let Some((out, true)) = out
         && views.len() == 1
     {
@@ -700,18 +820,27 @@ fn output_paths(
     Ok(paths.collect())
 }
 
-/// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, and a local file
-/// is named after its file name without the extension.
+/// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, the query's words
+/// follow the path's (`/?scenario=main` is `index-scenario-main`), and a local file is named
+/// after its file name without the extension.
 pub fn url_stem(url: &str) -> String {
     let url = url::Url::parse(url).ok();
+    let decoded =
+        |text: &str| percent_encoding::percent_decode_str(text).decode_utf8_lossy().into_owned();
     let stem = match url.as_ref() {
         Some(url) if url.scheme() == "file" => {
             let path = url.to_file_path().unwrap_or_default();
             words(&path.file_stem().unwrap_or_default().to_string_lossy())
         }
         Some(url) if matches!(url.scheme(), "http" | "https") => {
-            let path = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
-            words(path.strip_suffix(".html").unwrap_or(&path))
+            let path = decoded(url.path());
+            let path = words(path.strip_suffix(".html").unwrap_or(&path));
+            let query = words(&decoded(url.query().unwrap_or_default()));
+            match (path.is_empty(), query.is_empty()) {
+                (_, true) => path,
+                (true, false) => format!("index-{query}"),
+                (false, false) => format!("{path}-{query}"),
+            }
         }
         _ => String::new(),
     };
@@ -926,8 +1055,11 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
                 }
                 return Err(Stop::Failed(anyhow!("{selector} has no size")));
             }
-            let clip = enclosing(x, y, width, height);
-            shots.push(grab(page, plan, clip, fits_view(width, height)).await?);
+            let area = Area::Page {
+                clip: enclosing(x, y, width, height),
+                beyond: !fits_view(width, height),
+            };
+            shots.push(grab(page, plan, area).await?);
         }
         if shots.is_empty() {
             let none = if count == 0 { "no element matches" } else { "no match has a size:" };
@@ -935,7 +1067,7 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
         }
         return Ok(shots);
     }
-    let (clip, fits) = if let Some([x, y, width, height]) = plan.clip {
+    let area = if let Some([x, y, width, height]) = plan.clip {
         let script = format!("[...{FULL_PAGE_SIZE}, scrollX, scrollY]");
         let [page_width, page_height, left, top]: [f64; 4] = evaluate(page, script).await?;
         if x + width > page_width || y + height > page_height {
@@ -945,25 +1077,15 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
             )));
         }
         let inside = x >= left && y >= top && fits_view(x + width - left, y + height - top);
-        (Viewport { x, y, width, height, scale: 1.0 }, inside)
+        Area::Page { clip: Clip { x, y, width, height }, beyond: !inside }
     } else if plan.full {
         let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
-        (Viewport { x: 0.0, y: 0.0, width, height, scale: 1.0 }, fits_view(width, height))
+        let clip = Clip { x: 0.0, y: 0.0, width, height };
+        Area::Page { clip, beyond: !fits_view(width, height) }
     } else {
-        let metrics = page.cdp()?.execute(GetLayoutMetricsParams::default()).await?.result;
-        let visual = metrics.css_visual_viewport;
-        let (width, height) =
-            (f64::from(view.width) / visual.scale, f64::from(view.height) / visual.scale);
-        let clip = Viewport {
-            x: visual.page_x,
-            y: visual.page_y,
-            width: width.ceil(),
-            height: height.ceil(),
-            scale: visual.scale,
-        };
-        (clip, true)
+        Area::Viewport(view)
     };
-    Ok(vec![grab(page, plan, clip, fits).await?])
+    Ok(vec![grab(page, plan, area).await?])
 }
 
 /// The call of `FREEZE` with `--freeze` and `--at`, or nothing.
@@ -975,40 +1097,25 @@ fn freeze(plan: &Plan) -> String {
     format!("({FREEZE})({at})")
 }
 
-/// Captures `clip`, beyond the viewport unless it `fits`, after `--freeze` stops the
-/// animations again: a scroll to a match may have started new ones.
-async fn grab(page: &Page, plan: &Plan, clip: Viewport, fits: bool) -> Result<Vec<u8>, Stop> {
+/// Captures `area` after `--freeze` stops the animations again: a scroll to a match may have
+/// started new ones.
+async fn grab(page: &Page, plan: &Plan, area: Area) -> Result<Vec<u8>, Stop> {
     if plan.prepare.freeze {
         let _: bool = evaluate(page, freeze(plan)).await?;
     }
-    let (format, quality) = match sent_format(plan) {
-        Format::Png => (CaptureScreenshotFormat::Png, None),
-        Format::Jpeg(quality) => (CaptureScreenshotFormat::Jpeg, Some(i64::from(quality))),
+    let grab = match sent_format(plan) {
+        Format::Png => Grab::Png,
+        Format::Jpeg(quality) => Grab::Jpeg(quality),
         Format::Png8 | Format::Webp(_) => {
             unreachable!("capture_format and named_format refuse png8 and WebP")
         }
     };
-    let params = CaptureScreenshotParams {
-        format: Some(format),
-        quality,
-        clip: Some(clip),
-        capture_beyond_viewport: Some(!fits),
-        ..Default::default()
-    };
-    let data = page.cdp()?.execute(params).await?.result.data;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(AsRef::<str>::as_ref(&data))
-        .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;
-    Ok(bytes)
+    page.capture(area, grab).await
 }
 
 /// The whole-pixel box of the first element that matches `selector`, scrolled into view, and
 /// whether it fits the viewport.
-pub async fn element_clip(
-    page: &Page,
-    selector: &str,
-    view: View,
-) -> Result<(Viewport, bool), Stop> {
+pub async fn element_clip(page: &Page, selector: &str, view: View) -> Result<(Clip, bool), Stop> {
     let script = format!(
         "(() => {{
   const element = document.querySelector({selector});
@@ -1113,8 +1220,8 @@ const FULL_PAGE_SIZE: &str = "(() => {
 })()";
 
 /// The smallest whole-pixel rectangle around a box, as Playwright's `enclosingIntRect`.
-pub fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Viewport {
+pub fn enclosing(x: f64, y: f64, width: f64, height: f64) -> Clip {
     let (left, top) = ((x + 1e-3).floor(), (y + 1e-3).floor());
     let (right, bottom) = ((x + width - 1e-3).ceil(), (y + height - 1e-3).ceil());
-    Viewport { x: left, y: top, width: right - left, height: bottom - top, scale: 1.0 }
+    Clip { x: left, y: top, width: right - left, height: bottom - top }
 }
