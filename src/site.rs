@@ -2,10 +2,11 @@
 //! several widths and checked the way the projects' smoke tests check them: the response, page
 //! and console errors, sideways overflow, the text (dashes, forbidden words, identical blocks,
 //! header links to missing anchors) and accessibility by axe-core. `--live` checks a
-//! production site over HTTP, in `live.rs`.
+//! production site over HTTP, in `live.rs`. `kit site status` sweeps URLs, in `status.rs`.
 
 mod expect;
 mod live;
+mod status;
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -84,6 +85,9 @@ pub enum Command {
     /// Check every page of a site: the response, errors, sideways overflow, the text and
     /// accessibility by axe; with --live, a production site over HTTP, alone or after TARGET.
     Check(Args),
+    /// Each URL's final status after its redirects, the time, the certificate and the IP, 8
+    /// URLs at a time; exit 1 when one did not load or answered outside --expect.
+    Status(status::Args),
 }
 
 #[derive(clap::Args)]
@@ -210,7 +214,11 @@ impl Report {
     }
 }
 
-pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
+pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    let args = match command {
+        Command::Check(args) => args,
+        Command::Status(args) => return status::run(ctx, args),
+    };
     let target = args.target.as_deref().map(site_url).transpose()?;
     let live = args.live.as_deref().map(|live| {
         let url = Url::parse(live).ok().filter(|url| url.scheme() == "https");

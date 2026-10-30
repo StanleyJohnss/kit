@@ -2782,6 +2782,42 @@ http://kit.test/ note: origin kit.test at 127.0.0.1
 kit: problems on 1 of 4 pages
 ```
 
+### kit site status — a status sweep over URLs
+
+`kit site status URL... [--resolve HOST:IP] [--cacert FILE] [--header 'Name: value']...
+[--method GET|HEAD] [--expect 200,301] [--timeout 10]` asks each URL once, follows its
+redirects and prints one line per URL in the order given, 8 URLs at a time, in place of a
+`curl -w` loop with `openssl` and `dig` beside it:
+
+```
+$ kit site status https://example.com http://astro.build https://expired.badssl.com/
+https://example.com/ 200 0.37s cert 2026-12-25 (56 days) 172.66.147.243
+http://astro.build/ 301 -> https://astro.build/ 200 0.59s cert 2027-01-16 (77 days) 104.18.0.156
+https://expired.badssl.com/ did not load: error sending request for url (https://expired.badssl.com/): …
+kit: 1 of 3 URLs did not load or answered 400 or above
+```
+
+A URL is `http://` or `https://`, or a host and port such as `localhost:4321/x`, which gets
+`http://`; anything else exits 2. The line holds each redirect's status and the URL it leads
+to, up to 10 redirects, then the final status, the seconds until its headers arrived, the
+final host's certificate over https with its expiry day and the days left, and the final
+host's IP. The IP is the pinned one of `--resolve`, else the first address the local resolver
+gives within `--timeout`: through the proxy, the proxy resolves the name for itself and may
+reach another address. The requests are those of `kit site check --live`: its client and
+user agent, the platform's certificate check, so an expired certificate or one for another
+host does not load, and no body read. `--method HEAD` sends HEAD to every hop. `--timeout`
+bounds each request and each address lookup.
+
+A URL that did not load, and a final status outside `--expect` (any status below 400 without
+it), exit 1 after every line has printed. A certificate that expires within 14 days is a
+`warning:` line after the first URL that ends on its host, which leaves the exit code alone.
+`--resolve`, `--cacert` and `--header` work as in origin mode: HOST is one of the URLs' hosts,
+a bare IP pins the first URL's host, and the headers go to `https://` URLs on HOST, else on
+the first URL's host. `--json` prints an array with one object per URL: `url`, `status`, `hops`
+(`[{status, url}]`, each redirect and the URL that gave it), `final`, `seconds`,
+`certificate` (`{expires, days}`), `ip` and `error`, each `null` when it is unknown. A user
+name and password in a URL stay out of the output.
+
 ## kit run — builds and tests with their whole output
 
 **`run [--out F] [--timeout 540] [--lines 80] -- PROGRAM [ARGS...]`** runs a program, such as

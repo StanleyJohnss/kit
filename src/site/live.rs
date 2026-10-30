@@ -1,9 +1,10 @@
 //! `kit site check --live URL`: a production site over HTTP, as search engines and link
 //! previews meet it: the redirects to it, its certificate, robots.txt, the sitemap, and each
-//! page's noindex and Open Graph image.
+//! page's noindex and Open Graph image. `kit site status` shares its client, redirects and
+//! certificates.
 
 use std::collections::{HashMap, HashSet};
-use std::net::ToSocketAddrs;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -33,9 +34,9 @@ const MOST_HOPS: usize = 2;
 
 /// A certificate that expires within this many days is a warning: automatic renewal starts
 /// with 30 days left, so it has been failing for two weeks by then.
-const EXPIRING_DAYS: u64 = 14;
+pub(super) const EXPIRING_DAYS: u64 = 14;
 
-/// Pages fetched at once.
+/// Pages or URLs fetched at once.
 const PARALLEL: usize = 8;
 
 /// The sitemap pages checked by default.
@@ -48,7 +49,7 @@ const ROBOTS_BYTES: u64 = 500 << 10;
 const PAGE_BYTES: u64 = 15 << 20;
 
 /// Each redirect's status and the URL that gave it.
-type Hops = Vec<(u16, Url)>;
+pub(super) type Hops = Vec<(u16, Url)>;
 
 /// What each Open Graph image URL gave, fetched once however many pages name it.
 type Images = Mutex<HashMap<Url, Arc<OnceLock<Option<String>>>>>;
@@ -88,6 +89,36 @@ pub fn check<'a>(
     timeout: Duration,
     locale: Option<&crate::page::Locale>,
 ) -> Result<Vec<Report>> {
+    let (client, certificates) = client(origin, timeout, locale)?;
+    let rules = &settings.expect;
+    let indexable = settings.indexable.unwrap_or(true);
+    let live = Live { client, site: site.clone(), timeout, most, origin, rules };
+    let mut reports = reports(&live, site, listed, indexable)?;
+    if process::interrupted() != 0 {
+        anyhow::bail!("interrupted");
+    }
+    if let Some((ip, first)) = origin.ip().zip(reports.first_mut()) {
+        first.notes.push(format!("origin {} at {ip}", origin.host()));
+    }
+    let expiry = certificates.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (host, (expires, date)) in expiry.iter() {
+        let days = days_left(*expires);
+        let report = reports.iter_mut().find(|report| on_host(&report.url, host));
+        if let Some(report) = report.filter(|_| days < EXPIRING_DAYS) {
+            let warning = format!("certificate for {host} expires on {date}, in {days} days");
+            report.warnings.push(warning);
+        }
+    }
+    Ok(reports)
+}
+
+/// A client that follows no redirects, through origin mode's pin, and the certificates it
+/// checks.
+pub(super) fn client(
+    origin: &Origin,
+    timeout: Duration,
+    locale: Option<&crate::page::Locale>,
+) -> Result<(Client, Arc<Certificates>)> {
     let builder = super::http(timeout, locale)?.redirect(Policy::none());
     let builder = origin.client(builder)?;
     // The platform's verifier, as reqwest's own, with --cacert's roots: a certificate that is
@@ -99,28 +130,79 @@ pub fn check<'a>(
         .dangerous()
         .with_custom_certificate_verifier(certificates.clone())
         .with_no_client_auth();
-    let client = builder.tls_backend_preconfigured(tls).build()?;
-    let rules = &settings.expect;
-    let indexable = settings.indexable.unwrap_or(true);
-    let live = Live { client, site: site.clone(), timeout, most, origin, rules };
-    let mut reports = reports(&live, site, listed, indexable)?;
-    if process::interrupted() != 0 {
-        anyhow::bail!("interrupted");
-    }
-    if let Some((ip, first)) = origin.ip().zip(reports.first_mut()) {
-        first.notes.push(format!("origin {} at {ip}", origin.host()));
-    }
+    Ok((builder.tls_backend_preconfigured(tls).build()?, certificates))
+}
+
+/// Whole days from now until the Unix time `expires`, 0 once it has passed.
+fn days_left(expires: u64) -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let expiry = certificates.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    for (host, (expires, date)) in expiry.iter() {
-        let days = expires.saturating_sub(now) / 86_400;
-        let report = reports.iter_mut().find(|report| on_host(&report.url, host));
-        if let Some(report) = report.filter(|_| days < EXPIRING_DAYS) {
-            let warning = format!("certificate for {host} expires on {date}, in {days} days");
-            report.warnings.push(warning);
-        }
+    expires.saturating_sub(now) / 86_400
+}
+
+/// `work` on each item, PARALLEL items at a time, the results in the items' order. A signal
+/// caught for a dev server kit started ends the work early, leaving the rest out.
+pub(super) fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = thread::scope(|scope| {
+        let worker = || {
+            let mut done = Vec::new();
+            while process::interrupted() == 0 {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(at) else { return done };
+                done.push((at, work(item)));
+            }
+            done
+        };
+        let workers: Vec<_> = (0..PARALLEL.min(items.len())).map(|_| scope.spawn(worker)).collect();
+        let joined = workers.into_iter().map(|worker| worker.join());
+        joined
+            .flat_map(|done| done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// `method` on `url`, with origin mode's headers when they go to it.
+pub(super) fn send(
+    client: &Client,
+    origin: &Origin,
+    method: Method,
+    url: &Url,
+) -> Result<Response, String> {
+    let mut request = client.request(method, url.clone());
+    if let Some(headers) = origin.headers(url) {
+        request = request.headers(headers.clone());
     }
-    Ok(reports)
+    let response = request.send();
+    response.map_err(|error| format!("did not load: {:#}", anyhow::Error::from(error)))
+}
+
+/// Follows redirects by hand with `method`, 10 at most: the URL that answered, its response
+/// and each redirect's status and URL.
+pub(super) fn follow(
+    client: &Client,
+    origin: &Origin,
+    method: &Method,
+    url: &Url,
+) -> Result<(Url, Response, Hops), String> {
+    let mut url = url.clone();
+    let mut hops = Vec::new();
+    loop {
+        let response = send(client, origin, method.clone(), &url)?;
+        let status = response.status().as_u16();
+        if !response.status().is_redirection() {
+            return Ok((url, response, hops));
+        }
+        let location = response.headers().get(LOCATION).and_then(|value| value.to_str().ok());
+        let next = location.and_then(|location| url.join(location).ok());
+        let next = next.ok_or_else(|| format!("status {status} at {url} without a Location"))?;
+        hops.push((status, url));
+        if hops.len() > 10 {
+            return Err("more than 10 redirects".into());
+        }
+        url = next;
+    }
 }
 
 /// Whether URL is https:// on HOST, the TLS server name: whatever the port, and with an IPv6
@@ -205,27 +287,8 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
 impl Live<'_> {
     /// The pages' reports, in order, PARALLEL pages at a time.
     fn pages(&self, urls: &[Url], indexable: bool) -> Vec<Report> {
-        let (images, next) = (Images::default(), AtomicUsize::new(0));
-        let mut done: Vec<(usize, Report)> = thread::scope(|scope| {
-            let worker = || {
-                let mut done = Vec::new();
-                // A signal caught for a dev server kit started ends the checks early.
-                while process::interrupted() == 0 {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(url) = urls.get(at) else { return done };
-                    done.push((at, self.page(url, indexable, &images)));
-                }
-                done
-            };
-            let workers: Vec<_> =
-                (0..PARALLEL.min(urls.len())).map(|_| scope.spawn(worker)).collect();
-            let joined = workers.into_iter().map(|worker| worker.join());
-            joined
-                .flat_map(|done| done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-                .collect()
-        });
-        done.sort_by_key(|(at, _)| *at);
-        done.into_iter().map(|(_, report)| report).collect()
+        let images = Images::default();
+        parallel(urls, |url| self.page(url, indexable, &images))
     }
 
     fn get(&self, url: &Url) -> Result<Response, String> {
@@ -233,35 +296,11 @@ impl Live<'_> {
     }
 
     fn send(&self, method: Method, url: &Url) -> Result<Response, String> {
-        let mut request = self.client.request(method, url.clone());
-        if let Some(headers) = self.origin.headers(url) {
-            request = request.headers(headers.clone());
-        }
-        let response = request.send();
-        response.map_err(|error| format!("did not load: {:#}", anyhow::Error::from(error)))
+        send(&self.client, self.origin, method, url)
     }
 
-    /// Follows redirects by hand, 10 at most: the URL that answered, its response and each
-    /// redirect's status and URL.
     fn follow(&self, url: &Url) -> Result<(Url, Response, Hops), String> {
-        let mut url = url.clone();
-        let mut hops = Vec::new();
-        loop {
-            let response = self.get(&url)?;
-            let status = response.status().as_u16();
-            if !response.status().is_redirection() {
-                return Ok((url, response, hops));
-            }
-            let location = response.headers().get(LOCATION).and_then(|value| value.to_str().ok());
-            let next = location.and_then(|location| url.join(location).ok());
-            let next =
-                next.ok_or_else(|| format!("status {status} at {url} without a Location"))?;
-            hops.push((status, url));
-            if hops.len() > 10 {
-                return Err("more than 10 redirects".into());
-            }
-            url = next;
-        }
+        follow(&self.client, self.origin, &Method::GET, url)
     }
 
     /// http:// on the site's host, and the www twin when its name resolves. Under a wildcard,
@@ -588,10 +627,19 @@ impl Live<'_> {
 /// The platform's certificate check, which also notes when each host's certificate expires:
 /// reqwest gives no certificate of a request through the proxy tunnel.
 #[derive(Debug)]
-struct Certificates {
+pub(super) struct Certificates {
     platform: Arc<rustls_platform_verifier::Verifier>,
     /// Each host, the Unix time its certificate expires and that day as YYYY-MM-DD.
     expiry: Mutex<HashMap<String, (u64, String)>>,
+}
+
+impl Certificates {
+    /// The day HOST's certificate expires, as YYYY-MM-DD, and the whole days left until then,
+    /// once a request has checked it.
+    pub(super) fn expiry(&self, host: &str) -> Option<(String, u64)> {
+        let expiry = self.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        expiry.get(host).map(|(expires, date)| (date.clone(), days_left(*expires)))
+    }
 }
 
 impl ServerCertVerifier for Certificates {
@@ -684,13 +732,21 @@ fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, contents, rest))
 }
 
-/// Whether `name` resolves within `timeout`. getaddrinfo has no timeout of its own, so it runs
-/// on a thread that is left behind when it takes too long.
+/// Whether `name` resolves within `timeout`.
 fn resolves(name: &str, timeout: Duration) -> bool {
+    address(name, timeout).is_some()
+}
+
+/// The first address the local resolver gives `name` within `timeout`. getaddrinfo has no
+/// timeout of its own, so it runs on a thread that is left behind when it takes too long.
+pub(super) fn address(name: &str, timeout: Duration) -> Option<IpAddr> {
     let (send, receive) = mpsc::channel();
     let name = name.to_owned();
-    thread::spawn(move || send.send((name.as_str(), 443).to_socket_addrs().is_ok()));
-    receive.recv_timeout(timeout).unwrap_or(false)
+    thread::spawn(move || {
+        let mut found = (name.as_str(), 443).to_socket_addrs().ok();
+        send.send(found.as_mut().and_then(Iterator::next).map(|address| address.ip()))
+    });
+    receive.recv_timeout(timeout).ok().flatten()
 }
 
 /// The `content` of the first `<meta>` whose attribute `key` is `value` in any case, with its
