@@ -8,7 +8,7 @@ mod live;
 
 use std::collections::HashSet;
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::MultiGzDecoder;
@@ -22,8 +22,8 @@ use crate::output::{Fail, missing, print_json, short, usage};
 use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::{dev, probe, process, slot, tools};
 
-/// The checks of one width: a function of `{forbidden, dashes}` and `probe::SRONLY` that returns
-/// `Checked`.
+/// The checks of one width: a function of `{forbidden, allow, exclude, dashes}` and
+/// `probe::SRONLY` that returns `Checked`, or `{invalid}` for a setting it cannot use.
 const CHECKS: &str = include_str!("site.js");
 
 /// axe-core, run as an init script so it reaches the page's same-origin frames as well.
@@ -126,9 +126,16 @@ pub struct Args {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
-    /// Words the visible text must not hold, matched whole and in any case.
+    /// Words the visible text must not hold, matched whole and in any case; one written
+    /// `/…/flags` is a JavaScript regular expression.
     #[serde(default)]
     forbidden: Vec<String>,
+    /// Phrases, matched whole and in any case, inside which a forbidden match is fine.
+    #[serde(default)]
+    allow: Vec<String>,
+    /// CSS selectors whose text the dash, forbidden and duplicate checks leave out.
+    #[serde(default)]
+    exclude: Vec<String>,
     /// Whether search engines may index the live site; `false` until launch, when every page
     /// must say noindex.
     indexable: Option<bool>,
@@ -138,6 +145,16 @@ pub struct SiteConfig {
     /// The widths to check.
     #[serde(default, deserialize_with = "crate::shot::non_empty")]
     widths: Option<Vec<u32>>,
+}
+
+/// The script's answer: what it finds at one width, or exit 2 for `{invalid}`, a setting it
+/// could not use.
+fn checked(answer: serde_json::Value) -> Result<Checked, Stop> {
+    if let Some(invalid) = answer.get("invalid").and_then(serde_json::Value::as_str) {
+        return Err(Stop::Failed(usage(invalid.to_owned())));
+    }
+    serde_json::from_value(answer)
+        .map_err(|error| Stop::Failed(anyhow!("unexpected script result: {error}")))
 }
 
 /// What the script finds at one width.
@@ -214,6 +231,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
             }
         };
         page::check_cookies(&browsing.setup, browsed.iter().map(String::as_str))?;
+        browsing.check_settings()?;
     }
     // Kept until the browser checks end, when a server kit started stops.
     let served = args.serve.as_deref().map(|name| dev::serve(ctx, name, "/")).transpose()?;
@@ -318,17 +336,51 @@ impl Browsing {
         let widths = widths.or_else(|| config.and_then(|config| config.site.widths.clone()));
         let widths = distinct(widths.unwrap_or_else(|| WIDTHS.to_vec()));
         browser::check_sizes(&widths, 900)?;
-        let forbidden = config.map_or(&[][..], |config| &config.site.forbidden);
-        // An empty word would match beside every punctuation mark.
+        let site = config.map(|config| &config.site);
+        let forbidden = site.map_or(&[][..], |site| &site.forbidden);
+        let allow = site.map_or(&[][..], |site| &site.allow);
+        let exclude = site.map_or(&[][..], |site| &site.exclude);
+        // An empty word would match beside every punctuation mark; the page refuses a regular
+        // expression that matches the empty string.
         if forbidden.iter().any(|word| word.trim().is_empty()) {
             return Err(usage("[site] forbidden: an empty word"));
         }
-        let dashes = config.and_then(|config| config.site.dashes).unwrap_or(true);
-        let options = serde_json::json!({ "forbidden": forbidden, "dashes": dashes });
+        if allow.iter().any(|phrase| phrase.trim().is_empty()) {
+            return Err(usage("[site] allow: an empty phrase"));
+        }
+        let dashes = site.and_then(|site| site.dashes).unwrap_or(true);
+        let options = serde_json::json!({
+            "forbidden": forbidden, "allow": allow, "exclude": exclude, "dashes": dashes,
+        });
         let script = format!("({CHECKS})({options}, {})", probe::SRONLY);
         let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
         let chromium = tools::chromium().map_err(missing)?;
         Ok(Browsing { widths, chromium, setup, script, timeout })
+    }
+
+    /// Runs the checks once on a blank page, before a server starts or a sitemap is fetched, so
+    /// a pattern or selector the page cannot use exits 2 with nothing listening. Any other
+    /// failure is a warning and leaves the settings to the pages.
+    fn check_settings(&self) -> Result<()> {
+        let probe = || -> Result<Checked> {
+            let _slot = slot::browser(self.timeout)?;
+            page::run(&self.chromium.path, self.timeout, async |browser| {
+                let view = View::new(self.widths[0], 900, None, false, false);
+                let deadline = Instant::now() + self.timeout;
+                page::retry(browser, view, &self.setup, deadline, async |page| {
+                    checked(evaluate(page, self.script.clone()).await?)
+                })
+                .await
+            })?
+        };
+        match probe() {
+            Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => Err(error),
+            Err(error) => {
+                eprintln!("kit: [site] settings not checked on a blank page: {error:#}");
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+        }
     }
 }
 
@@ -359,7 +411,7 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
                 let ask_viewport = phone && !viewport_asked;
                 let view = View::new(width, 900, None, phone, false);
                 let visit = page::visit(browser, &load, view, async |page| {
-                    let checked: Checked = evaluate(page, script.clone()).await?;
+                    let checked = checked(evaluate(page, script.clone()).await?)?;
                     let overflow = probe::overflow(page).await?;
                     let no_viewport =
                         ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;

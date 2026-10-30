@@ -93,7 +93,8 @@ come from the transcript study described there.
   - `[dev]`: the dev server of `kit dev`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
-    text, `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
+    text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
+    `dashes`, whether it reports dashes, `widths`, the widths it checks, and `indexable`,
     whether search engines may index the live site (by default `true`);
   - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
     `kit task`;
@@ -1492,9 +1493,9 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   in the 2 s after, nearest the candidate, moved onto the strongest onset within 80 ms;
 - the tempo: the grid from 88 to 176 BPM, at its best phase, that collects the most onset
   strength over up to 40 s after the slam, then a least-squares line through the onset peaks
-  on its beats over 40 s and over up to 120 s. Each line is kept when within 0.3 BPM of the
-  grid's tempo, or 0.3 × 40 / S over a span of S < 40 s (up to 3 BPM over 4 s), where the grid
-  is coarser, so the tempo agrees with the grid of the drop and `offset`; a whole number when
+  on its beats over 40 s and over up to 120 s. Both lines are kept when within 0.3 BPM of the
+  grid's tempo, or 0.3 × 40 / S when the grid searched a span of S < 40 s (up to 3 BPM over
+  4 s) and is coarser, so the tempo agrees with the grid of the drop and `offset`; a whole number when
   within 0.03 of one. The octave is fixed, so a track felt at 75 reads 150. Trap's kicks on dotted beats make
   the grid at 2/3 of the tempo nearly as strong as the real one, so of two tempos 3:2 apart the
   faster wins when it scores 75 % of the slower;
@@ -1510,9 +1511,12 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   each one that fails on stderr (in the array with `--json`) and exits with the worst code;
 - with under 5 s after the drop, or with hits on under 8 of the beats there (half of them when
   there are fewer than 16), the line says `no tempo`. A hit is an onset peak within 30 ms of
-  the beat, at least a tenth as high as the beats' 75th percentile, so a slam far above the
-  drums does not raise it, and above the flicker of a steady tone: a steady tone with one onset
-  has one hit;
+  the beat, at least a tenth as high as the 75th percentile of the onset peaks over those
+  beats, so a slam far above the drums does not raise it, and above the flicker of a steady
+  tone: a steady tone with one onset has one hit. The mix where a hit lies is at most 10 dB
+  under its median over the beats: drums land on the music's level, while a pad of two tones
+  a few Hz apart swells and fades, and its onset peaks lie in the nulls, 16 dB and more under
+  it, so such a pad reads `no tempo`;
 - `--json` prints an array: `path`, `duration`, `bpm` (null for `no tempo`), `drop`, `offset`,
   `low_db`, `mix_db` (both null for a drop in the first 0.25 s, `at the start` in the line) and
   `others`, each `{ drop, low_db, mix_db }`. A file that fails is `{ path, error }`;
@@ -2401,9 +2405,25 @@ kit: problems on 4 of 22 pages
 - `dash`: an em or en dash in visible text, unless `dashes = false` in `[site]`, for sites that
   use them on purpose, in ranges such as 50–199 and in Russian punctuation;
 - `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
-  case, such as `forbidden = ["бета", "демо", "макет"]`; an empty word exits 2;
+  case, such as `forbidden = ["бета", "демо", "макет"]`. An entry written `/…/` or
+  `/…/FLAGS` is a JavaScript regular expression, as `"/beta\\d+/"`; FLAGS come from `i`, `m`,
+  `s` and `u`, and `i` and `u` are always on. Any other entry, such as `/admin/login`, is a
+  plain word. A zero-width match, such as a lone lookahead's, is never reported. kit runs the patterns in the page, so one that
+  backtracks catastrophically holds the page until `--timeout`. A match that lies inside a
+  phrase of `allow` in the same text node is fine: with `allow = ["Request a demo"]`, "demo"
+  is reported in "Book a demo" only. `allow` phrases match whole and in any case, a space
+  matching any white space, and overlapping occurrences each count. An empty word or phrase
+  exits 2, and so do an invalid regular expression and a pattern that matches the empty
+  string;
 - `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
   page shows more than once;
+- the `dash`, `forbidden` and `duplicate` checks leave out the text inside the CSS selectors of
+  `exclude` in `[site]`, such as `exclude = ["[data-scene]", "pre", "code"]` for mockups and
+  code samples. A block with excluded elements inside is compared without their text. A
+  selector that is invalid alone or in the list exits 2. The browser checks the patterns and
+  selectors once on a blank page before a server starts or a sitemap is fetched, so a bad one
+  exits 2 with nothing listening; when that check itself fails, a warning on stderr says so
+  and the pages check them;
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
   renamed;
@@ -3121,15 +3141,18 @@ passes no `--write` for a script that writes misleads them. Read-Only Inspection
 allowed server work in the session, and it excludes a script that prints database rows, logs,
 mail or other user data, which kit would keep in its log on box.
 
-**`ssh read ALIAS (--unit U [--user] | --container C | --file PATH | --ls PATH [--depth N] |
---disk[=PATH]) [--since T] [--until T] [--grep REGEX] [-i] [--lines 50] [--out F]
-[--timeout 60]`** prints the last lines of a systemd unit's journal, a docker container's log
-or a file on a host, searches the files under a directory, lists a directory, or prints the
-disks and memory. kit builds the remote command and quotes every value itself, so a pattern
-or path with spaces and quotes needs no quoting of its own:
+**`ssh read ALIAS (--unit U [--user] | --status U... [--user] | --container C | --file PATH |
+--ls PATH [--depth N] | --disk[=PATH] | --ps | --containers) [--since T] [--until T]
+[--grep REGEX] [-i] [--lines N] [--out F] [--timeout 60]`** prints the last lines of a
+systemd unit's journal, a docker container's log or a file on a host, searches the files
+under a directory, lists a directory, or prints the disks and memory, the state of units, the
+processes or the docker containers. kit builds the remote command and quotes every value
+itself, so a pattern or path with spaces and quotes needs no quoting of its own. `--lines`
+is 50, or 5 journal entries for each `--status` unit:
 
 - `--unit` runs `journalctl --no-pager -o short-iso [--user] --unit=U [--since] [--until]
-  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`. With `--grep`
+  -n N`; `--user` reads the ssh user's own units, such as box's `box-bot`, and is taken only
+  with `--unit` or `--status`. With `--grep`
   journalctl keeps the N newest entries that match `--grep=REGEX` (PCRE) and stops there,
   newest first with `-r`, since journalctl 255 prints `-n` with `-g` that way anyway, and kit
   turns them back to oldest first, without the `-- Boot ID --` lines; N counts entries, so an
@@ -3171,19 +3194,52 @@ or path with spaces and quotes needs no quoting of its own:
   `kit: PATH: Permission denied`, and exits 1; a PATH gone by the end of the walk prints
   `kit: PATH: No such file or directory` and exits 1. Any other error, also of awk, sed or sort that
   shape the output, is printed and exits 1.
+- `--status U`, repeated for more units, runs `systemctl [--user] show` once for all of them
+  and prints a line for each unit: `nginx active (running) since 2026-10-30 09:00:01 MSK, pid
+  811, 42M, 0 restarts`, the ActiveState and SubState, since when (the time an active or
+  reloading unit became active, or an inactive or failed one inactive, on the host's clock),
+  the main pid, the memory, the restarts and a LoadState other than `loaded` (`masked`), each
+  part only when systemd has it. A unit whose file was removed while it still runs or after
+  it failed ends in ` (unit file gone)`; any other unit systemd does not know prints
+  `nosuch not-found`. Under each known unit come its last N journal entries
+  (`journalctl --no-pager -o short-iso [--user] --unit=U -n N`, N 5 unless `--lines` is
+  given), indented by two spaces, without the `-- Boot ID --` lines. A unit is down when it is
+  inactive, failed, deactivating, activating in `auto-restart` (waiting to restart after a
+  failure) or not found; the other states count as up. When a unit is down, the host prints
+  `kit: not active: a, b` last and exits 4, and kit exits 1 with `HOST: not active: a, b`. A
+  name that systemctl refuses, such as a template's `getty@.service`, fails the call for all
+  units, so kit then asks for each unit alone: the bad one prints systemctl's error, the
+  others their lines, and kit exits 1, as for a failing journalctl. A name with `*`, `?` or
+  `[` exits 2: systemctl would expand the pattern to units kit cannot pair with names.
+- `--ps` lists the processes busiest first, from
+  `ps -ww -eo pid,ppid,user,pcpu,pmem,etime,args --sort=-pcpu,-rss`: the header, then the
+  first N rows with each command cut to 200 characters after `--grep` matched the whole row,
+  then `(M more; the first N shown)` when there were more. kit hides its own `sh` and the processes it started; the sshd processes of
+  its connection (`sshd: USER [priv]`, `sshd: USER@notty`), and a login shell that did not
+  replace itself with `sh`, stay in the list. It needs the procps `ps`: on another, such as
+  BusyBox's, it prints `kit: --ps needs the procps ps` and exits 1.
+- `--containers` lists the docker containers, running or not, newest first, from
+  `docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.RunningFor}}'`:
+  the header `NAMES STATUS IMAGE CREATED`, the first N rows, then
+  `(M more; the first N shown)`.
+- With `--ps` and `--containers`, `--grep` keeps the rows that `grep -E [-i]` matches
+  anywhere in the row, so `--grep '^ *[0-9]+ +[0-9]+ +postgres '` picks a user's processes
+  and `--grep '^app-'` the containers whose name starts with `app-`; the header always
+  stays.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
   `2026-02-30` or `24:00`, a date before 1970-01-02 (on a host east of UTC an earlier date can
-  fall before the epoch), and either with `--file`, `--ls` or `--disk`, exit 2, as do
-  `--grep` with `--ls` or `--disk` and `--depth` without `--ls`. `-i` matches `--grep`
+  fall before the epoch), and either with `--status`, `--file`, `--ls`, `--disk`, `--ps` or
+  `--containers`, exit 2, as do `--grep` with `--status`, `--ls` or `--disk`, `--user` without
+  `--unit` or `--status`, and `--depth` without `--ls`. `-i` matches `--grep`
   regardless of case. A filter that matches nothing exits 0; a missing container or file
   fails with the host's message and its exit code (grep's 2 for a missing file with
   `--grep`). With `--grep` the exit code is grep's error, else that of a failing
   `docker logs`, else that of `tail`.
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
-`--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
-before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
+`--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors),
+for `--status` (N + 2) × units + 20, before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
 `sh -s` reading kit's own command in POSIX sh, so a host without bash, such as Alpine's
 BusyBox, runs it too. The command only reads, so auto mode can take `ssh read` for a
 read; what it reads stays in kit's log on box, so logs that hold user data on the owner's
@@ -3198,6 +3254,18 @@ $ kit ssh read web --disk
 / 492G 209G 258G 45% ext4
 memory 7.8G, 1.5G used, 6.3G available; swap 4.0G, 588M used
 web read exit 0 after 0.9s: 2 lines, 87 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-204728.log
+$ kit ssh read web --status ssh --status nosuch --lines 1
+ssh active (running) since 2026-10-15 06:39:53 MSK, pid 381473, 22M, 0 restarts
+  2026-10-30T22:28:48+0300 web sshd[1245126]: pam_unix(sshd:session): session opened for user deploy(uid=1000) by (uid=0)
+nosuch not-found
+kit: not active: nosuch
+web read exit 4 after 0.9s: 4 lines, 254 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212847.log
+kit: web: not active: nosuch
+$ kit ssh read web --ps --grep 'sshd: '
+    PID    PPID USER     %CPU %MEM     ELAPSED COMMAND
+    107       1 root      0.0  0.0       00:00 sshd: deploy [priv]
+    113     107 deploy    0.0  0.0       00:00 sshd: deploy@notty
+web read exit 0 after 0.2s: 3 lines, 182 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212827.log
 ```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
