@@ -75,7 +75,7 @@ struct Lock {
 }
 
 /// A process that holds a lock, found in the system.
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Process {
     pub pid: i32,
     pub command: Option<String>,
@@ -85,7 +85,7 @@ pub struct Process {
 }
 
 /// A lock file: missing, free, or held by a process the system names, if it does.
-pub enum State {
+enum State {
     Missing,
     Free,
     Held(Option<i32>),
@@ -382,25 +382,34 @@ impl Table {
     /// means held, and kit never touches the lock. Without the table, or when an entry has the
     /// inode on another device, as on btrfs and overlayfs, where the table names the file
     /// system's device rather than the file's, kit probes the lock itself.
-    pub fn state(&self, path: &Path) -> Result<State> {
-        use std::os::unix::fs::MetadataExt;
-
+    fn state(&self, path: &Path) -> Result<State> {
         let meta = match fs::metadata(path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(State::Missing),
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
-        let Some(locks) = &self.0 else { return probe(path) };
+        match self.lockers(&meta) {
+            None => probe(path),
+            Some(pids) if pids.is_empty() => Ok(State::Free),
+            Some(pids) => Ok(State::Held(pids.into_iter().find(|&pid| pid > 0))),
+        }
+    }
+
+    /// The pids the table lists as holding a lock on the file `meta` describes, -1 for an
+    /// open file description lock; none when it is free. None when the table cannot tell:
+    /// kit could not read it, or an entry has the inode on another device.
+    pub fn lockers(&self, meta: &fs::Metadata) -> Option<Vec<i32>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let locks = self.0.as_ref()?;
         let id = device(meta.dev());
-        let mut pids = locks
+        let pids: Vec<i32> = locks
             .iter()
             .filter(|lock| (lock.0, lock.1, lock.2) == (id.0, id.1, meta.ino()))
-            .map(|lock| lock.3);
-        match pids.next() {
-            Some(first) => Ok(State::Held(std::iter::once(first).chain(pids).find(|&pid| pid > 0))),
-            None if locks.iter().any(|lock| lock.2 == meta.ino()) => probe(path),
-            None => Ok(State::Free),
-        }
+            .map(|lock| lock.3)
+            .collect();
+        let elsewhere = pids.is_empty() && locks.iter().any(|lock| lock.2 == meta.ino());
+        (!elsewhere).then_some(pids)
     }
 }
 

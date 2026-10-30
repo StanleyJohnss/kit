@@ -476,18 +476,17 @@ fn stop(ctx: &Ctx, name: Option<&str>) -> Result<()> {
 }
 
 /// Lists the servers of every worktree and removes the pidfiles of those that ended; with
-/// `all` it lists the loopback listeners too.
+/// `all` it lists the loopback listeners too and removes nothing.
 fn ls(ctx: &Ctx, all: bool) -> Result<()> {
     let mut servers = Vec::new();
-    // The process groups of the servers, to tell the listeners kit started: those of ended
-    // records too, for a child left listening in the group.
+    // The process groups of the running servers, to tell the listeners kit started.
     let mut groups = BTreeMap::new();
     for key in process::list(PREFIX)? {
         let Some(record) = process::read(&key)? else { continue };
-        // The root hash is 16 hex digits and a dash.
-        let name = key.get(PREFIX.len() + 17..).unwrap_or(&key);
-        groups.insert(record.pgid, name.to_owned());
         if !record.running() {
+            if all {
+                continue;
+            }
             // Only under the lock that starts hold, and only the record seen to have ended, so
             // a start that replaces it meanwhile keeps its server and its pidfile.
             if let Some(_lock) = try_lock(&key)? {
@@ -495,6 +494,9 @@ fn ls(ctx: &Ctx, all: bool) -> Result<()> {
             }
             continue;
         }
+        // The root hash is 16 hex digits and a dash.
+        let name = key.get(PREFIX.len() + 17..).unwrap_or(&key);
+        groups.insert(record.pgid, name.to_owned());
         servers.push(server(name, &record));
     }
     let listeners = if all { Some(listen::listeners(&groups)?) } else { None };

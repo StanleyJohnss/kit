@@ -9,8 +9,9 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::process;
+use crate::project::repo_top;
 use crate::slot::{self, now};
-use crate::slots::{Process, State, Table};
+use crate::slots::{Process, Table};
 
 #[derive(Serialize)]
 pub struct Listener {
@@ -53,26 +54,35 @@ pub fn listeners(dev: &BTreeMap<i32, String>) -> Result<Vec<Listener>> {
     // The lowest pid of a socket, usually the parent of the workers that share it.
     let shown: Vec<i32> =
         sockets.iter().filter_map(|socket| socket.pids.iter().min()).copied().collect();
-    let mut described = described(&shown);
+    let described = described(&shown);
     let groups = groups(dev)?;
     let (table, slots, now) = (Table::read(), slot::dir().ok(), now());
     let listeners = sockets.into_iter().map(|socket| {
         let pid = socket.pids.iter().min().copied();
-        let started = socket.pids.iter().find_map(|&pid| {
-            // SAFETY: getpgid has no preconditions; it returns -1 for a pid that is gone.
-            groups.get(&unsafe { libc::getpgid(pid) }).cloned()
-        });
-        // The port's lock, held by a server kit started or kept by a `kit port` lease, marks a
-        // listener outside kit's groups, such as a container's port proxy.
+        let own: Vec<i32> = socket.pids.iter().map(|&pid| group(pid)).collect();
+        let started = own.iter().find_map(|group| groups.get(group).cloned());
+        // The port's lock marks a listener outside kit's groups, such as a container's port
+        // proxy, when a process of the listener's group or of a kit group holds it. Only the
+        // lock table tells, so kit never takes the lock itself; a lease needs no holder.
         let port = || {
             let path = slots.as_ref()?.join(format!("port-{}.lock", socket.port));
-            if let Ok(State::Held(_)) = table.state(&path) {
-                return Some("kit port lock".to_owned());
+            let meta = std::fs::metadata(&path).ok()?;
+            let record = slot::holder(&path);
+            if let Some(lockers) = table.lockers(&meta).filter(|pids| !pids.is_empty()) {
+                let lockers = lockers.into_iter().filter(|&pid| pid > 0);
+                let mut holders = lockers.chain(record.as_ref().map(|record| record.pid));
+                let ours = |pid| {
+                    let group = group(pid);
+                    group > 0 && (own.contains(&group) || groups.contains_key(&group))
+                };
+                if holders.any(ours) {
+                    return Some("kit port lock".to_owned());
+                }
             }
-            let until = slot::holder(&path)?.until?;
+            let until = record?.until?;
             (until > now).then(|| "kit port lease".to_owned())
         };
-        let process = pid.and_then(|pid| described.remove(&pid)).unwrap_or_default();
+        let process = pid.and_then(|pid| described.get(&pid).cloned()).unwrap_or_default();
         Listener {
             port: socket.port,
             address: socket.address,
@@ -83,6 +93,12 @@ pub fn listeners(dev: &BTreeMap<i32, String>) -> Result<Vec<Listener>> {
         }
     });
     Ok(listeners.collect())
+}
+
+/// The process group of `pid`, or -1 when it is gone.
+fn group(pid: i32) -> i32 {
+    // SAFETY: getpgid has no preconditions.
+    unsafe { libc::getpgid(pid) }
 }
 
 /// The process groups of kit's processes from their pidfiles: the dev servers of `dev` as
@@ -128,7 +144,7 @@ fn worktree(cwd: &Path) -> PathBuf {
     if removed && !cwd.exists() {
         return cwd.to_owned();
     }
-    crate::soundtrack::root(cwd).unwrap_or(cwd).to_owned()
+    repo_top(cwd).unwrap_or(cwd).to_owned()
 }
 
 /// The listening TCP sockets from `/proc/net/tcp` and `tcp6` (state 0A), with the pids of kit's
@@ -239,8 +255,8 @@ fn sockets() -> Result<Vec<Socket>> {
 }
 
 /// The output of lsof with `args`. lsof exits 1 when it finds nothing, and when one of the
-/// pids asked for has ended while it still prints the others, so any output counts; an exit
-/// with no output but an error message is an error. Unverified on a Mac.
+/// pids asked for has ended while it still prints the others, so exit 1 with output, or with
+/// none and only warnings, counts; any other failure is an error. Unverified on a Mac.
 #[cfg(target_os = "macos")]
 fn lsof(args: &[&str]) -> Result<String> {
     use anyhow::{Context, bail};
@@ -249,7 +265,10 @@ fn lsof(args: &[&str]) -> Result<String> {
     let output =
         Command::new("lsof").args(args).stdin(Stdio::null()).output().context("running lsof")?;
     let error = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() && output.stdout.is_empty() && !error.trim().is_empty() {
+    // Warnings such as `lsof: WARNING: can't stat() …` come with exit 1 and nothing found.
+    let warned = error.lines().all(|line| line.trim().is_empty() || line.contains("WARNING"));
+    let found = !output.stdout.is_empty() || warned;
+    if !output.status.success() && !(output.status.code() == Some(1) && found) {
         bail!("lsof: {}: {}", output.status, crate::output::short(error.trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
