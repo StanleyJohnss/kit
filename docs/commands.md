@@ -1067,23 +1067,44 @@ kit: 2 of 2 frames changed when drawn again
 ```
 
 The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
-ffprobe (exit 3 without them). A missing file and one ffprobe cannot read as a video exit
-with 2. Like `render` and `sound`, they pass every file to ffmpeg as `file:PATH`, so a name
-that starts with `-` or holds a colon stays a file name. The video's size is the picture's
-after the stream's rotation, as ffmpeg decodes it, so a phone's portrait video is 1080x1920.
-Its length is the video stream's, up to the end of its last frame, even when the sound runs
-longer. Interrupted by Ctrl-C, SIGTERM or SIGHUP, kit kills ffmpeg's process group, removes its
-temporary file and exits with 128 plus the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays
-ignored, and the encode goes on.
+ffprobe (exit 3 without them). A missing file and one ffprobe exits with an error on exit
+with 2; ffprobe failing to start or killed by a signal (SIGTERM, SIGINT, SIGHUP or another)
+exits with 1. `look` also takes a URL, `probe` and `web` read a local file and exit with 2 on
+a URL. Like `render` and `sound`, they pass every file to ffmpeg as `file:PATH`, so a name
+that starts with `-` or holds a colon stays a file name. The video's size is the picture's after the stream's rotation, as ffmpeg
+decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's, up to
+the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C, SIGTERM or
+SIGHUP, kit kills ffmpeg's process group, removes its temporary file and exits with 128 plus
+the signal. A signal ignored when kit started, under `nohup` or `trap '' HUP`, stays ignored,
+and the encode goes on.
 
-**`kit film look MP4 --at T1,T2… | --every S [--crop X,Y,W,H] [--zoom F] [--sheet] [--out DIR]`**
+**`kit film look VIDEO --at T1,T2… | --every S [--crop X,Y,W,H] [--zoom F] [--sheet] [--timeout S] [--out DIR]`**
 saves the frames at those times as `look-T.png` in `film/NAME/` of kit's output directory, NAME
-being the file name without `.mp4`, or in `--out DIR`. Each frame comes from its own
-`ffmpeg -ss T -i MP4 -frames:v 1` through a pipe, without a glob or `-vsync`; a time inside
+being the file name without its extension, or in `--out DIR`. Each frame comes from its own
+`ffmpeg -ss T -i VIDEO -frames:v 1` through a pipe, without a glob or `-vsync`; a time inside
 the last frame's span gives that frame. `--crop` cuts a box in the video's pixels, `--zoom`
 then scales by the factor with `kit img zoom`'s filters, and `--sheet` lays the frames out on
 `look-sheet.png` like `stills --sheet`. Times follow the rules of `stills`; a time at or past
 the end, a box outside the video and a frame over 16,384 pixels a side exit with 2.
+
+VIDEO may be an `http://` or `https://` URL, in any case, passed to ffmpeg normalised: the
+scheme and host lowercased, spaces and other such characters percent-encoded. With `-ss` before `-i`, ffmpeg fetches only the byte ranges it needs: a frame at
+20 s of a 4K Apple Aerial `.mov` of several hundred MB took 11 s on box. NAME is then the
+URL's last path segment without its extension and the query; a name of dots alone, or none,
+is `video`. kit reads no packet list of a URL, which would fetch the whole video: its length
+is the video stream's, or the container's when the stream has none, and its last frame starts
+one frame before that. A container's length can run past the picture when the sound is
+longer (WebM and MKV give no stream length): no frame there exits with 1, saying it is past
+the end of the picture or giving ffmpeg's last error line.
+ffmpeg gives up after `--timeout` seconds without the server's data (`-rw_timeout`; 60 by
+default, 0.001 to 86400). ffmpeg takes its proxy only from `http_proxy`, for https too, and
+only an `http://` one: when that variable is unset, kit sets it on ffmpeg from `HTTPS_PROXY`,
+`ALL_PROXY` or their lowercase forms, and `no_proxy` from `NO_PROXY`, which ffmpeg follows
+itself. Another proxy scheme exits with 3. Data that is no video ("Invalid data found" as
+ffprobe's last line) and a 404 or 410 from the server exit with 2. Everything else exits with
+1 and ffprobe's last line: other answers, a refused connection, a timeout and the proxy's own
+refusals, such as a 407 or 403, or any code it answers to CONNECT, which ffprobe logs apart
+from the server's answer.
 
 ```
 $ kit film look /tmp/kit/film/mac-demo.mp4 --at 2 --crop 0,0,480,270 --zoom 2
@@ -1196,9 +1217,10 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
 - `low` and `mix` are the power of the 2 s after the drop over the 2 s before;
 - `--near T` measures the candidate nearest T instead of the strongest one, or, with none
   within 1 s of T, the low band's rise nearest T. A T past the end, a file ffmpeg exits with
-  an error on, one under 8 s and a silent one exit with 2; ffmpeg killed by a signal exits
-  with 1. With several files kit measures them all, prints the error of each one that fails
-  on stderr (in the array with `--json`) and exits with the worst code;
+  an error on, one under 8 s and a silent one exit with 2; ffmpeg failing to start, or
+  stopped by a signal (killed by one such as SIGHUP, or exiting with 255 after SIGTERM or
+  SIGINT, with no error logged or "received signal" last), exits with 1. With several files kit measures them all, prints the error of
+  each one that fails on stderr (in the array with `--json`) and exits with the worst code;
 - with under 5 s after the drop, or with hits on under 8 of the beats there (half of them when
   there are fewer than 16), the line says `no tempo`. A hit is an onset peak within 30 ms of
   the beat, at least a tenth as high as the beats' 75th percentile, so a slam far above the
