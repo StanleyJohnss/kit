@@ -11,6 +11,7 @@ mod gallery;
 mod gitea;
 mod img;
 mod issue;
+mod listen;
 mod markdown;
 mod merge;
 mod origin;
@@ -203,7 +204,7 @@ impl Ctx {
                 | Command::Run(_)
                 | Command::Ssh(_)
                 | Command::Wait(_)
-                | Command::Dev(dev::Command::Stop { .. } | dev::Command::Ls)
+                | Command::Dev(dev::Command::Stop { .. } | dev::Command::Ls { .. })
                 | Command::Film(_)
                 | Command::WebkitCheck(_) => {
                     eprintln!("kit: warning: {}: {error}; not read here", path.display());

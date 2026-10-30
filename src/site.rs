@@ -74,7 +74,7 @@ const SITEMAP_BYTES: u64 = 50 << 20;
 
 /// The sitemap pages the browser checks by default: each costs a visit per width under one
 /// browser slot.
-const MAX_PAGES: usize = 100;
+pub(crate) const MAX_PAGES: usize = 100;
 
 /// The most sitemaps of an index kit reads.
 const MAX_SITEMAPS: usize = 1000;
@@ -227,7 +227,16 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         return Err(usage("--width goes with TARGET or --serve"));
     }
     let config = ctx.project.as_ref().map(|project| &project.config);
-    let listed = config.map_or(&[][..], |config| &config.page.pages);
+    let listed = config.map_or(&[][..], |config| config.page.pages.listed());
+    // `--serve=NAME` takes the server's pages, else `[page] pages`.
+    let project = ctx.project.as_ref();
+    let (served_listed, served_from) = match (&args.serve, project) {
+        (Some(name), Some(project)) => {
+            let (pages, from) = dev::pages(project, name);
+            (pages.listed(), from)
+        }
+        _ => (listed, "[page] pages".into()),
+    };
     // Everything is checked before a server starts or a page loads.
     let locale = page::locale(ctx.project.as_ref(), &args.time)?;
     let sites: Vec<&Url> = target.iter().chain(&live).collect();
@@ -235,8 +244,14 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     if args.max_pages.is_some() && !paths.is_empty() {
         return Err(usage("--max-pages caps a sitemap's pages: these come from --page"));
     }
-    if args.max_pages.is_some() && !listed.is_empty() {
-        eprintln!("kit: --max-pages left out: [page] pages lists the pages, all checked");
+    // The note only when no site checked reads a sitemap: the server takes its own list with
+    // --serve, TARGET and --live take `[page] pages`.
+    let served_lists = args.serve.is_none() || !served_listed.is_empty();
+    let others_list = (target.is_none() && live.is_none()) || !listed.is_empty();
+    let any = args.serve.is_some() || target.is_some() || live.is_some();
+    if args.max_pages.is_some() && any && served_lists && others_list {
+        let from = if args.serve.is_some() { served_from.as_str() } else { "[page] pages" };
+        eprintln!("kit: --max-pages left out: {from} lists the pages, all checked");
     }
     let target_pages = target.as_ref().map(|base| pages_on(base, &paths, listed)).transpose()?;
     let live_pages = live.as_ref().map(|live| pages_on(live, &paths, listed)).transpose()?;
@@ -247,7 +262,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
             dev::stand_in(path)
                 .map_err(|_| usage(format!("--page {page}: with --serve a path such as /a/")))?;
         }
-        pages_on(&Url::parse(&dev::stand_in("/")?)?, &paths, listed)?;
+        pages_on(&Url::parse(&dev::stand_in("/")?)?, &paths, served_listed)?;
     }
     let timeout = Duration::from_secs(args.timeout);
     let most = |default| args.max_pages.map_or(default, |most| most as usize);
@@ -270,7 +285,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let base = match &served {
         Some(served) => {
             let base = Url::parse(&served.url)?;
-            let pages = pages_on(&base, &paths, listed)?;
+            let pages = pages_on(&base, &paths, served_listed)?;
             Some((base, pages))
         }
         None => target.zip(target_pages),
@@ -303,7 +318,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
 }
 
 /// TARGET as a URL: localhost:4321 gets http://.
-fn site_url(target: &str) -> Result<Url> {
+pub(crate) fn site_url(target: &str) -> Result<Url> {
     let url = Url::parse(&page::target_url(target)?).ok();
     let url = url.filter(|url| matches!(url.scheme(), "http" | "https"));
     url.ok_or_else(|| usage(format!("{target}: not an http:// or https:// URL")))
@@ -568,6 +583,22 @@ fn pages(
     if !listed.is_empty() {
         return Ok((listed, vec![]));
     }
+    if let Some(found) = sitemap(base, most, timeout, locale)? {
+        return Ok(found);
+    }
+    let sitemap = bare(&base.join(SITEMAPS[0])?);
+    eprintln!("kit: no sitemap at {sitemap}: checking {} alone", bare(base));
+    Ok((vec![base.clone()], vec![]))
+}
+
+/// The first `most` of the pages of the sitemap of `base`, moved onto it, and the warnings of
+/// what the caps left out, printed on stderr too; `None` when the site has no sitemap.
+pub(crate) fn sitemap(
+    base: &Url,
+    most: usize,
+    timeout: Duration,
+    locale: Option<&page::Locale>,
+) -> Result<Option<(Vec<Url>, Vec<String>)>> {
     let client = http(timeout, locale)?.build()?;
     let fetch = |url: &Url| -> Result<Option<String>> {
         // reqwest's errors name the URL with its password.
@@ -623,11 +654,9 @@ fn pages(
         for note in &notes {
             eprintln!("kit: {note}");
         }
-        return Ok((urls, notes));
+        return Ok(Some((urls, notes)));
     }
-    let sitemap = bare(&base.join(SITEMAPS[0])?);
-    eprintln!("kit: no sitemap at {sitemap}: checking {} alone", bare(base));
-    Ok((vec![base.clone()], vec![]))
+    Ok(None)
 }
 
 /// The warning when an index lists more sitemaps than kit reads.
@@ -687,7 +716,7 @@ fn sitemap_text(response: impl Read) -> Result<String> {
 }
 
 /// `url` without a user name and password, which stay out of the output.
-fn bare(url: &Url) -> Url {
+pub(crate) fn bare(url: &Url) -> Url {
     let mut url = url.clone();
     let _ = url.set_username("");
     let _ = url.set_password(None);

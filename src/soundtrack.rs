@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::img;
 use crate::output::usage;
-use crate::project::{Project, cache_dir, words};
+use crate::project::{Project, cache_dir, repo_top, words};
 use crate::tools::ffmpeg_url;
 
 #[derive(clap::Args)]
@@ -170,7 +170,7 @@ impl Mix {
             return Err(usage("window.CUES: t and gain cannot be negative"));
         }
         // Next to the film or above it, up to its repository: the projects keep one for all films.
-        let top = root(&self.dir).or(self.dir.parent()).unwrap_or(&self.dir);
+        let top = repo_top(&self.dir).or(self.dir.parent()).unwrap_or(&self.dir);
         let json = self
             .dir
             .ancestors()
@@ -365,11 +365,6 @@ fn checked(output: std::io::Result<Output>, ffmpeg: &Path, what: &str) -> Result
         bail!("ffmpeg failed {what} ({}): {last}", output.status);
     }
     Ok(log)
-}
-
-/// The top of the film's repository.
-fn root(dir: &Path) -> Option<&Path> {
-    dir.ancestors().find(|dir| dir.join(".git").exists())
 }
 
 /// The largest effect kit downloads: Mixkit's are well under a megabyte.
