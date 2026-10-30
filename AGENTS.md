@@ -103,8 +103,8 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
    and ssh. Chromium is the default engine and WebKit the second; Safari and Firefox stay out
    (the owner's decision of 2026-10-30: Safari runs only on Apple systems, and box works
    without the Mac).
-   - Chromium is driven over CDP with `chromiumoxide` 0.9.1 and shared per machine (rule 10).
-     The binary is looked up in order: `KIT_CHROMIUM`; the Playwright cache, on Linux
+   - Chromium is driven over CDP with `chromiumoxide` 0.9.1 and shared per machine (Plan step
+     2). The binary is looked up in order: `KIT_CHROMIUM`; the Playwright cache, on Linux
      `~/.cache/ms-playwright/chromium_headless_shell-*` (box has 1243 and 1248), on the Mac
      `~/Library/Caches/ms-playwright/`; the system Chrome.
    - WebKit is Playwright's build, driven over its inspector pipe (JSON messages ending in a NUL
@@ -114,7 +114,7 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
      has 2359, the Mac 2336).
 
    Both caches honour `PLAYWRIGHT_BROWSERS_PATH`. `kit doctor` reports what it found and what
-   is missing.
+   is missing; a missing WebKit is optional there, and a command that needs it exits 3.
 9. **The box proxy.** All traffic goes through `HTTPS_PROXY`. Chromium did not pick it up by
    itself (36 scripts set the proxy by hand), so `kit` passes `--proxy-server` from the
    variable, and Chromium bypasses localhost on its own. The HTTP client (`reqwest`) reads the

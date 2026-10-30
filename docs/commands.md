@@ -100,9 +100,11 @@ come from the transcript study described there.
 
 One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git): version, path and, for
 Chromium and WebKit, where the path came from. WebKit's version is the build number from its
-directory's name, because running `pw_run.sh` starts a browser. Then the project (name, root, Gitea slug, `kit.toml`), the output
-directory and why it was chosen, the state directory and the proxy. A missing program gets a
-line with what to install, and the command exits with 3.
+directory's name, because running `pw_run.sh` starts a browser. Then the project (name, root,
+Gitea slug, `kit.toml`), the output directory and why it was chosen, the state directory and
+the proxy. A missing program gets a line with what to install, and the command exits with 3.
+WebKit is optional: a missing WebKit gets `missing (optional)` and `"optional": true` in
+`--json` but no exit 3; a command that needs it exits 3 itself.
 
 ## kit shot — screenshots
 
