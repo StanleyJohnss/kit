@@ -385,11 +385,13 @@ impl State {
         Document::of(&replies[TREE]["frameTree"]["frame"]).context("WebKit gave no main frame")
     }
 
-    /// A time zone WebKit calls invalid as a usage error that names where it was set; any other
-    /// failure, such as a missing method, keeps WebKit's message.
+    /// A time zone WebKit calls invalid ("Invalid time zone" or, in other builds, "Invalid
+    /// timezone") as a usage error that names where it was set; any other failure, such as a
+    /// missing method, keeps WebKit's message.
     fn refused(&self, error: anyhow::Error) -> anyhow::Error {
+        let text = format!("{error:#}");
         match &self.timezone {
-            Some(zone) if format!("{error:#}").contains("Page.setTimeZone: Invalid time zone") => {
+            Some(zone) if text.contains("Page.setTimeZone:") && text.contains("nvalid") => {
                 usage(format!("{}: {}: WebKit does not know it", zone.from, zone.name))
             }
             _ => error,
@@ -432,6 +434,11 @@ async fn start(
     let set = set.await;
     let mut inner = state.lock();
     if !provisional && let Some(ready) = inner.ready.take() {
+        // The first target destroyed while it was set up is a web process that ended.
+        let set = set.map_err(|error| match format!("{error:#}").contains(MISSING) {
+            true => anyhow!("the page's web process ended"),
+            false => error,
+        });
         let _ = ready.send(set);
         return;
     }
