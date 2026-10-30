@@ -25,7 +25,7 @@ use crate::{dev, img, slot, tools};
 
 mod ax;
 
-/// The measurements: a function of `{selects, styles, contrasts, phone, crops, ax}` and `SRONLY`
+/// The measurements: a function of `{selects, styles, contrasts, phone, crops}` and `SRONLY`
 /// that returns a `Report`.
 const PROBE: &str = include_str!("probe.js");
 
@@ -78,11 +78,13 @@ pub struct Args {
     /// included; repeat it for more selectors.
     #[arg(long, value_name = "CSS")]
     contrast: Vec<String>,
-    /// Print the accessibility tree of the page, or with --ax=CSS of the first element that
-    /// matches.
-    #[arg(long, value_name = "CSS", num_args = 0..=1, require_equals = true)]
-    #[arg(default_missing_value = "")]
-    ax: Option<String>,
+    /// Print the accessibility tree of the page.
+    #[arg(long)]
+    ax: bool,
+    /// Print the accessibility tree of the first element that matches a CSS selector, in open
+    /// shadow roots too; implies --ax.
+    #[arg(long, value_name = "CSS")]
+    ax_root: Option<String>,
     /// Wait until an element that matches a CSS selector is visible.
     #[arg(long, value_name = "CSS")]
     wait_for: Option<String>,
@@ -123,10 +125,13 @@ struct Report {
     /// One check per `--contrast` selector.
     contrast: Vec<Contrast>,
     selected: Vec<Selected>,
-    /// The `--ax` tree; none when its selector matches nothing.
+    /// The `--ax` tree; none when the `--ax-root` selector matches nothing.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     ax: Option<Vec<ax::Node>>,
-    /// The `--ax` selector that matches nothing.
+    /// Whether the tree's levels below `ax::LEVELS` were left out.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    ax_cut: bool,
+    /// The `--ax-root` selector that matches nothing.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     ax_unmatched: Option<String>,
     /// The page's width and height and its scroll, x and y.
@@ -353,7 +358,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 "contrasts": args.contrast,
                 "phone": width < browser::PHONE,
                 "crops": shown,
-                "ax": args.ax,
             });
             let script = format!("({PROBE})({options}, {SRONLY})");
             // The visit's own deadline, which its work does not see. page::visit shares one
@@ -365,10 +369,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     Answer::Report(report) => *report,
                     Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
                 };
-                if let Some(selector) = &args.ax {
-                    match ax::tree(page, selector).await? {
-                        Some(tree) => report.ax = Some(tree),
-                        None => report.ax_unmatched = Some(selector.clone()),
+                if args.ax || args.ax_root.is_some() {
+                    match ax::tree(page, args.ax_root.as_deref()).await? {
+                        Some(tree) => (report.ax, report.ax_cut) = (Some(tree.nodes), tree.cut),
+                        None => report.ax_unmatched = args.ax_root.clone(),
                     }
                 }
                 let mut failed = Vec::new();
@@ -639,7 +643,7 @@ impl Report {
             lines.push(format!("contrast {}: no element matches", check.selector));
         }
         if let Some(selector) = &self.ax_unmatched {
-            lines.push(format!("ax {selector}: no element matches"));
+            lines.push(format!("ax-root {selector}: no element matches"));
         }
         if self.problems() == 0 {
             lines.push("no problems".into());
@@ -728,25 +732,30 @@ fn print(json: bool, probes: &[Probe], styles: &[String]) -> Result<()> {
     }
     let mut warned = HashSet::new();
     // The widths whose tree printed whole, with the tree.
-    let mut trees: Vec<(u32, &Vec<ax::Node>)> = Vec::new();
+    let mut trees: Vec<(u32, &Vec<ax::Node>, bool)> = Vec::new();
     for probe in probes {
         let width = probe.width;
         for line in probe.report.lines(styles) {
             println!("{width} {line}");
         }
         if let Some(tree) = &probe.report.ax {
-            if let Some((earlier, _)) = trees.iter().find(|(_, earlier)| *earlier == tree) {
+            let cut = probe.report.ax_cut;
+            let same = trees.iter().find(|(_, earlier, was)| *earlier == tree && *was == cut);
+            if tree.is_empty() {
+                println!("{width} ax: no nodes");
+            } else if let Some((earlier, ..)) = same {
                 println!("{width} ax: as at {earlier}");
             } else {
-                trees.push((width, tree));
+                trees.push((width, tree, cut));
                 for node in tree.iter().take(ax::SHOWN) {
                     println!("{width} ax: {}", node.line());
                 }
-                if tree.is_empty() {
-                    println!("{width} ax: no nodes");
-                } else if tree.len() > ax::SHOWN {
+                if tree.len() > ax::SHOWN {
                     println!("{width} ax: {} more nodes", tree.len() - ax::SHOWN);
                 }
+            }
+            if cut {
+                println!("{width} ax: deeper levels left out");
             }
         }
         for warning in &probe.warnings {

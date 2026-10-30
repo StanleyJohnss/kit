@@ -852,23 +852,27 @@ Flags:
   drawn over the text's background without being its ancestor, as a positioned badge over a
   sibling's picture or an SVG shape under SVG text, is not seen.
 - `--ax` prints the accessibility tree Chromium builds for the page, read over CDP, and
-  `--ax=CSS` the part of it for the first element that matches, its open shadow roots
-  included: one line per node with its role, name and states, indented two spaces per level
+  `--ax-root CSS` (which implies `--ax`) the part of it for the first element that matches,
+  in open shadow roots too as with `--contrast`, its own shadow roots included: one line per
+  node with its role, name and states, indented two spaces per level
   (`390 ax:   heading "Цены" level=2`). Ignored nodes (hidden, `aria-hidden`, an image with
-  `alt=""`), nameless `generic` and `none` nodes, Chromium's inline text boxes and a text that
-  repeats the name or value of the node above it are left out, and their children move up. The
-  states are `focused`, `disabled`, `expanded`, `checked`, `selected`, `pressed`, `required`
-  and `invalid`, then `level=N` and `value="…"`; `expanded`, `checked` and `pressed` print
-  when false or mixed too (`expanded=false`, `checked=mixed`). A name is cut to 80
-  characters. The tree prints after the width's findings, up to 200 nodes and then
-  `ax: N more nodes`; a width whose tree is the same as an earlier one's prints
+  `alt=""`), nameless `generic` and `none` nodes without a state, Chromium's inline text boxes
+  and a text that repeats the name or value of the node above it are left out, and their
+  children move up; a nameless `generic` node that is focusable, focused, disabled, expanded,
+  checked or pressed stays (`generic focusable`, a `div` with a `tabindex`). The states are
+  `focused`, `disabled`, `expanded`, `checked`, `selected`, `pressed`, `required` and
+  `invalid`, then `level=N` and `value="…"`; `expanded`, `checked` and `pressed` print when
+  false or mixed too (`expanded=false`, `checked=mixed`). A name and a value print on one line
+  and cut to 80 characters. The tree prints after the width's findings, up to 200 nodes and
+  then `ax: N more nodes`; a width whose tree is the same as an earlier one's prints
   `ax: as at 360`, and a match with no node in the tree, as a hidden element, `ax: no nodes`.
-  An iframe is one node, without the tree of its document. The tree leaves the exit code
-  alone.
+  kit follows 256 levels of the tree, and a tree nested deeper ends with
+  `ax: deeper levels left out`. An iframe is one node, without the tree of its document. The
+  tree leaves the exit code alone.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
 - `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`,
-  `--contrast` or `--ax` selector the browser cannot parse and an unknown `--style` property
+  `--contrast` or `--ax-root` selector the browser cannot parse and an unknown `--style` property
   exit 2.
 - `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
   element without a full-page shot to search: the part of the element's box that its
@@ -943,8 +947,8 @@ Problems make `kit probe` exit 1:
 - contrast: text inside a `--contrast` match under its ratio, with the ratio rounded down
   (`contrast: span.badge "Paid" 2.9:1, needs 4.5:1`). One line per box, the first 10 of all
   the selectors together.
-- a `--select` selector that matches nothing, and a `--contrast` or `--ax` one
-  (`contrast .mock: no element matches`, `ax .menu: no element matches`).
+- a `--select` selector that matches nothing, and a `--contrast` or `--ax-root` one
+  (`contrast .mock: no element matches`, `ax-root .menu: no element matches`).
 
 Notes leave the exit code alone:
 
@@ -986,8 +990,9 @@ once, at the first width that has it. The text output shows 10 findings of a kin
 `width`, `height`), `tiny` (`element`, `text`, `size`), `contrast` (one object per selector:
 `selector`, `matched`, the count of elements it matches, `low`, with `element`, `text`,
 `ratio` and `needs`, and `unmeasured`), `selected`, with `--ax` the whole tree as `ax` (`role`,
-`name` uncut, `depth` and `states`) or the selector that matches nothing as `ax_unmatched`,
-and `warnings`. With
+`name` uncut, `depth`, `states` and, when it has one, `value` uncut), `ax_cut: true` when
+levels were left out, or the `--ax-root` selector that matches nothing as `ax_unmatched`, and
+`warnings`. With
 `--crops` the findings the text shows have a `crop` field with the path.
 
 ## kit img — image operations
