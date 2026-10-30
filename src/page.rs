@@ -89,7 +89,49 @@ pub struct PageConfig {
     /// The paths of the project's pages: `kit site check` takes them instead of the sitemap's,
     /// and `kit shot --pages` shoots them.
     #[serde(default)]
-    pub pages: Vec<String>,
+    pub pages: Pages,
+}
+
+/// `pages` in `[page]` or `[dev.servers.NAME]`: a list of paths, or `"sitemap"`, the pages of
+/// the site's sitemap.
+#[derive(Debug)]
+pub enum Pages {
+    List(Vec<String>),
+    Sitemap,
+}
+
+impl Default for Pages {
+    fn default() -> Pages {
+        Pages::List(Vec::new())
+    }
+}
+
+impl Pages {
+    /// The listed paths; none for the sitemap, which `kit site check` reads without a list.
+    pub fn listed(&self) -> &[String] {
+        match self {
+            Pages::List(paths) => paths,
+            Pages::Sitemap => &[],
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Pages {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged, expecting = "a list of paths or \"sitemap\"")]
+        enum Raw {
+            List(Vec<String>),
+            Word(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::List(paths) => Ok(Pages::List(paths)),
+            Raw::Word(word) if word == "sitemap" => Ok(Pages::Sitemap),
+            Raw::Word(word) => Err(serde::de::Error::custom(format!(
+                "pages = {word:?}: a list of paths or \"sitemap\""
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

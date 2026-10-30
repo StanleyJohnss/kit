@@ -130,8 +130,10 @@ come from the transcript study described there.
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
-    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check` and
-    `kit shot --pages`;
+    lists the project's page paths, such as `["/", "/pricing/"]` or `["/?scenario=main"]`, for
+    `kit site check` and `kit shot --pages`, or is `"sitemap"`, the pages of the site's
+    sitemap; any other string exits 2. `pages` in `[dev.servers.NAME]` takes its place for that
+    server;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
@@ -232,7 +234,15 @@ proxy).
 `kit.toml`, the list `kit site check` reads, on the site at URL, page after page in one
 browser, with the same flags and settings for each. The pages are paths joined to URL as in
 `kit site check`, and their files are named as a target with the page's URL would name them,
-all in one directory:
+query included, all in one directory, so `/?scenario=a` and `/?scenario=b` make
+`index-scenario-a-1440.png` and `index-scenario-b-1440.png`. With `pages = "sitemap"` kit
+reads the site's `/sitemap.xml`, else `/sitemap-index.xml`, as `kit site check` does, and
+shoots the first `--max-pages N` pages it lists (100 by default), moved onto the site, with
+the same note on stderr when it lists more; `--max-pages` with listed pages is left out with
+a note, and without `--pages` exits 2. A site without a sitemap exits 1. A sitemap page whose
+name an earlier one has, such as `/a` after `/a.html`, gets `-2`, `-3`… after the name, with
+a note on stderr; on the Mac, whose disk ignores letter case, so does `/About` after
+`/about`:
 
 ```
 $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
@@ -245,14 +255,17 @@ $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
 `--base` is an `http://` or `https://` site, and `--out` is a directory; `--steps` does not go
 with `--pages`. A `--base` that is not such a site, a `kit.toml` without `pages`, a page that
 is not a path (an absolute URL or `//host` names a host, even the base's) and two pages that
-would write the same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
-fails stops the run as a failing capture does, with the page's URL in the error. A page that
+would write the same file, such as `/a/` and `/a.html`, or on the Mac `/About` and `/about`,
+exit with 2 before any directory is made. A page that fails stops the run as a failing
+capture does, with the page's URL in the error. A page that
 answers with an HTTP error status such as 404 does not fail: kit captures what the server
 sent, and Chromium's console error about the status is the line's warning.
 
 `--serve` shoots the project's dev server, `web` (the `[dev]` server of `kit dev`), or with
 `--serve=NAME` the server of `[dev.servers.NAME]`: the target is a path on it such as
-`/pricing`, `/` when there is none, and `--pages --serve` takes the server as the base. NAME
+`/pricing`, `/` when there is none, and `--pages --serve` takes the server as the base, with
+the server's `pages` in `[dev.servers.NAME]` when it has them, else `[page] pages`; the
+sitemap is read once the server answers, so its pages are checked only then. NAME
 needs the `=`, so `--serve /pricing` still names the target. When the worktree already runs
 the server, kit waits until it answers and leaves it
 running; otherwise it starts it as `kit dev start` does, waits up to 120 seconds for it, and
@@ -494,7 +507,9 @@ Flags, with what agents used in ~480 scratch scripts:
   for a dark capture and `-light` for a light one when there are several schemes. In a
   directory the name starts with the URL's path: `/` at 1440 is `index-1440.png`,
   `/docs/intro/` is `docs-intro-1440.png`, and a local `my report.v2.html` is
-  `my-report-v2-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
+  `my-report-v2-1440.png`. The query's words follow the path's, the fragment stays out:
+  `/?scenario=main` is `index-scenario-main-1440.png` and `/history?studio=empty#top` is
+  `history-studio-empty-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
   the name before the width is cut to 60 characters. With `--all` each match adds `-1`, `-2`…
   in document order after that name, before the strips' `-part1`: `index-1440-1.png`, or
   `cards-1.png` for `--out cards.png`. When fewer matches than last time are written, the last
@@ -916,7 +931,8 @@ Flags:
   in a list or a box translated above the page, gets none. Crops of a rotated container, and
   the scrollbar side of a right-to-left page, are approximate. Files go to
   `probe/PAGE-WIDTH-N.png` in the output directory, or to `--out DIR` (one that cannot be
-  created exits 2), and each path ends its line:
+  created exits 2), PAGE being the URL's name as `kit shot` makes it, query included
+  (`/?tab=2` is `index-tab-2`), and each path ends its line:
   `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`. Each width this run
   measures first removes the `PAGE-WIDTH-N.png` files an earlier run left for that width, also
   those of another URL with the same PAGE and the `.png.part` files of a run killed while it
@@ -2320,7 +2336,10 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
 - The command comes from `[dev]` in `kit.toml`: `command` is a shell command with `{port}`
   where the port goes, `ready` the path that answers 200 once the server is ready (`/` by
   default). `[dev.servers.NAME]` adds servers of the same shape, started as `kit dev start
-  NAME`; `[dev]` itself is `web`. A command without `{port}` or an unknown key exits with 2.
+  NAME`; `[dev]` itself is `web`. A server's `pages`, a list of paths or `"sitemap"` as in
+  `[page]`, are the pages `kit shot --pages --serve=NAME` and `kit site check --serve=NAME`
+  take in place of `[page] pages`; an empty `pages = []` exits 2. A command without `{port}`
+  or an unknown key exits with 2.
   ```toml
   [dev]
   command = "pnpm astro dev --port {port} --ignore-lock"
@@ -2328,6 +2347,9 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   [dev.servers.api]
   command = "uv run uvicorn app:app --port {port}"
   ready = "/health"
+  [dev.servers.studio]
+  command = "pnpm studio --port {port}"
+  pages = ["/?scenario=main", "/history?studio=empty"]
   ```
 - Without `[dev] command` kit guesses from the project: a package.json `dev` script that runs
   `astro` gets `--port {port} --ignore-lock` (Astro 7 moves itself to the background when it
@@ -2642,7 +2664,9 @@ are, in order:
   that resolves against the site's URL, or a URL on the origin of TARGET or `--live`, whose
   path goes onto each site checked. A URL on another host, and with `--serve` a path without a
   leading slash, exit 2 before a server starts or a page loads;
-- `pages` in `[page]` of `kit.toml`, paths on TARGET;
+- `pages` in `[page]` of `kit.toml`, paths on TARGET, and with `--serve=NAME` the server's
+  `pages` in `[dev.servers.NAME]` when it has them; `pages = "sitemap"` goes on to the
+  sitemap;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
   with their production host replaced by TARGET's; a gzipped sitemap is read unpacked. A
   sitemap over 50 MB, packed or unpacked (the sitemap protocol's limit), one that is not valid
@@ -2653,8 +2677,10 @@ are, in order:
   on stderr, and the same line is a warning on the first page's report, so `--json` has it. An
   index's sitemaps are read in order until `--max-pages` pages are in, and then the line says
   `lists at least N pages`; an index that lists more than 1,000 sitemaps gets the warning
-  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 with `--page`, and
-  with `[page] pages` it is left out with a note on stderr: those pages are checked whole;
+  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 with `--page`. Listed
+  pages are checked whole, so `--max-pages` caps only the sites that read a sitemap: with
+  `--serve` and `--live`, when one lists pages and the other reads a sitemap, it applies to
+  the sitemap's. When no site checked reads a sitemap, it is left out with a note on stderr;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
