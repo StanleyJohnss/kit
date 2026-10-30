@@ -1653,6 +1653,38 @@ feat/x clean, 3 behind origin/main
 feat/y conflicts with origin/main: src/app.rs, docs/old.md
 ```
 
+**`kit task candidate [NAME] [--onto REF]`** builds what the task's PR would merge into, to
+test it before the merge, without touching the task's branch or worktree: acme's
+`candidate_merge.py` ran ~245 times in 45 days. It merges origin's default branch, fetched, or
+REF (taken as `sync --check` takes it) into the current worktree's HEAD with
+`git merge-tree --write-tree`, commits the merged tree with `git commit-tree` (two parents, no
+ref, kit's identity, no signature) and checks the commit out on a detached HEAD at
+`candidate/NAME` in kit's output directory (`runtime/kit/candidate/NAME` of the current
+worktree, or `$CLAUDE_JOB_DIR/tmp/kit/candidate/NAME` in a job), with the `[task]` sparse
+patterns and bootstrap commands of the `kit.toml` around the current directory, as `start` uses
+them. NAME is by default the current branch without its `branch_prefix`, after its last `/`
+(`feat/x` gives `x`); on a detached HEAD it is required. It
+
+- takes HEAD only, and warns on stderr when the worktree has uncommitted changes;
+- on conflicts, or a merge git refuses (unrelated histories), prints the line `sync --check`
+  prints (`--json`: its object), builds nothing and exits 1; a previous candidate stays as it
+  was;
+- replaces kit's previous candidate at the same path, a detached worktree of this repository,
+  with `git worktree remove --force --force`, changes and all; a folder there that is no
+  worktree of this repository, or one with a branch checked out, exits 2;
+- a failing bootstrap command exits 1 and leaves the candidate in place;
+- prints the path, the branch and HEAD, REF and its commit, and the merged tree; `--json` has
+  `path`, `branch`, the full `head`, `onto`, `onto_sha`, `tree` and `commit`.
+
+```
+/home/me/dev/app/runtime/kit/candidate/x candidate of feat/x a2afc32 + origin/main 546495d: tree 8ce96e8
+```
+
+`kit task land NAME` and `--drop` remove the task's candidates, the detached worktrees of the
+repository at `kit/candidate/NAME` (or `kit-UID/candidate/NAME` in the temporary directory) in
+any output directory, with `--force --force`, before the task's worktree, and print a
+`deleted candidate PATH` line for each; one that holds the current directory is kept.
+
 **`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
 checked out in the task's worktree, or on a detached HEAD the `branch_prefix` of that
 worktree's `kit.toml` (only that key is read) plus NAME; only without those does the `kit.toml`
