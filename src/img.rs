@@ -37,7 +37,7 @@ pub enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Cut a box out of an image.
+    /// Cut a box out of images, and with --sheet lay the crops out under their names.
     Crop(CropArgs),
     /// Scale images: nearest-neighbour to enlarge icons up to 64 px, smooth otherwise.
     Zoom(ZoomArgs),
@@ -53,7 +53,8 @@ pub enum Command {
 
 #[derive(clap::Args)]
 pub struct CropArgs {
-    file: PathBuf,
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
     /// The box in pixels.
     #[arg(long = "box", value_name = "X,Y,W,H", value_parser = four::<u32>)]
     #[arg(required_unless_present = "frac", conflicts_with = "frac")]
@@ -61,6 +62,9 @@ pub struct CropArgs {
     /// The box in fractions of the image, from 0 to 1.
     #[arg(long, value_name = "X,Y,W,H", value_parser = four::<f64>)]
     frac: Option<[f64; 4]>,
+    /// Also lay the crops out on crop-sheet.png, each under its file's name.
+    #[arg(long)]
+    sheet: bool,
     /// The output file or directory [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -302,9 +306,40 @@ fn info(ctx: &Ctx, files: &[PathBuf]) -> Result<()> {
     print_files(ctx.json, &results)
 }
 
+/// The widest a crop is laid out on `crop --sheet`, as on the sheet of `diff DIR_A DIR_B`.
+const CROP_SHEET_WIDTH: u32 = 720;
+
 fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
-    let jobs = plan(ctx, std::slice::from_ref(&args.file), args.out.as_deref(), "-crop", None)?;
-    let (width, height, format) = (jobs[0].input.width, jobs[0].input.height, jobs[0].format);
+    let jobs = plan(ctx, &args.files, args.out.as_deref(), "-crop", None)?;
+    // Every box and the sheet's name are checked before anything is written.
+    let boxes = jobs.iter().map(|job| crop_box(&args, job, jobs.len() > 1));
+    let boxes = boxes.collect::<Result<Vec<_>>>()?;
+    let sheet = parent(&jobs[0].path).join("crop-sheet.png");
+    if let Some(job) = jobs.iter().find(|job| args.sheet && same_file(&job.input.path, &sheet)) {
+        let input = job.input.path.display();
+        return Err(usage(format!("{input}: the sheet would replace it; pass another --out")));
+    }
+    let index = |job: &Job| jobs.iter().position(|other| std::ptr::eq(other, job));
+    let (mut files, mut failure) = write_all(&jobs, None, |job, image| {
+        let [x, y, w, h] = boxes[index(job).expect("a job of this run")];
+        Some(image.crop_imm(x, y, w, h))
+    });
+    if args.sheet && failure.is_none() {
+        let paths = files.iter().map(|file| file.path.clone()).collect();
+        let labels = args.files.iter().map(|file| stem(file)).collect();
+        let width = files[0].width.min(CROP_SHEET_WIDTH);
+        match draw_sheet(ctx, SheetArgs::new(paths, labels, width, sheet)) {
+            Ok(file) => files.push(file),
+            Err(error) => failure = Some(error),
+        }
+    }
+    finish(ctx, (files, failure))
+}
+
+/// The box `args` asks for in the input of `job`, refused when it is not inside it. With
+/// `several` inputs the error names the input.
+fn crop_box(args: &CropArgs, job: &Job, several: bool) -> Result<[u32; 4]> {
+    let (width, height, format) = (job.input.width, job.input.height, job.format);
     let [x, y, w, h] = match (args.area, args.frac) {
         (Some(area), _) => area,
         (None, Some(frac)) => {
@@ -323,12 +358,13 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     let inside = u64::from(x) + u64::from(w) <= u64::from(width)
         && u64::from(y) + u64::from(h) <= u64::from(height);
     if w == 0 || h == 0 || !inside {
+        let input = if several { format!("{}: ", job.input.path.display()) } else { String::new() };
         return Err(usage(format!(
-            "the box {x},{y} {w}x{h} is not inside the {width}x{height} image"
+            "{input}the box {x},{y} {w}x{h} is not inside the {width}x{height} image"
         )));
     }
     check_size(w, h, format)?;
-    finish(ctx, write_all(&jobs, None, |_, image| Some(image.crop_imm(x, y, w, h))))
+    Ok([x, y, w, h])
 }
 
 fn zoom(ctx: &Ctx, args: ZoomArgs) -> Result<()> {

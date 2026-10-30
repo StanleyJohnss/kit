@@ -801,8 +801,11 @@ ffmpeg's libwebp. Box has ~140 scratch copies of these operations
 transcripts hold 957 more inline Pillow snippets.
 
 - `info FILE...`: width×height and size of each file.
-- `crop FILE --box X,Y,W,H` in pixels, or `--frac X,Y,W,H` in fractions of the image. A box
-  outside the image exits with 2.
+- `crop FILE... --box X,Y,W,H` in pixels, or `--frac X,Y,W,H` in fractions of each image, cuts
+  the same box out of every file into `NAME-crop`. A box outside any of the images exits with 2
+  before anything is written, and so does an `--out` with an image extension for several files.
+  `--sheet` also lays the crops out on `crop-sheet.png` beside them, each under its file's name
+  and scaled to the width of the first crop, at most 720 px, as `sheet` does.
 - `zoom FILE... --scale N` or `--width W[,W...]`: nearest-neighbour when it enlarges an image
   of up to 64 px, such as an icon of 16–48 px, and Lanczos otherwise; `--filter
   nearest|smooth` picks one. Lanczos works on colours premultiplied by alpha, so transparent
