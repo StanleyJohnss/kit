@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -406,18 +406,16 @@ pub fn stop_orphans(prefix: &str) -> Result<()> {
 /// Whether the kit `pid` that wrote the pidfile `name` still runs: a process with that pid that
 /// started after the pidfile was written only reuses the pid of a kit that is gone.
 fn writer_alive(pid: i32, name: &str) -> bool {
-    match pidfile(name) {
-        Ok(path) => writer_alive_at(pid, &path),
-        Err(_) => alive(pid),
-    }
+    let written = pidfile(name).ok().and_then(|path| fs::metadata(path).ok()?.modified().ok());
+    writer_alive_since(pid, written)
 }
 
-/// Whether the kit `pid` that wrote the file at `path` still runs, as `writer_alive` tells.
-pub fn writer_alive_at(pid: i32, path: &Path) -> bool {
+/// Whether the kit `pid` that wrote a file at `written` still runs, as `writer_alive` tells;
+/// without a time, whether the pid runs.
+pub fn writer_alive_since(pid: i32, written: Option<SystemTime>) -> bool {
     if !alive(pid) {
         return false;
     }
-    let written = fs::metadata(path).ok().and_then(|meta| meta.modified().ok());
     let age = written.and_then(|time| time.elapsed().ok());
     let uptime = info(pid).and_then(|info| since_start(info.started));
     match (age, uptime) {
@@ -513,16 +511,23 @@ pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
 
 /// Ends the recorded process group of a kit that is gone with `stop_group`'s steps: SIGINT,
 /// SIGTERM at 3 s and SIGKILL to what is left at 5 s. A group that no longer runs, or whose
-/// leader's pid now names a process started later, is left alone; one kit may not signal, as
-/// with a sudo child, is an error at once, and so is a signal kit catches meanwhile. Returns
-/// whether the group ran.
-pub fn stop_record(record: &Record) -> Result<bool> {
+/// leader's pid now names a process started later, is left alone, and so is one kit may not
+/// signal, as with a sudo child. A signal kit caught before or meanwhile, and a group that
+/// outlives SIGKILL by 2 s, are errors.
+pub fn stop_record(record: &Record) -> Result<Stopped> {
     let pgid = record.pgid;
     if !record.running() {
-        return Ok(false);
+        return Ok(Stopped::Ended);
     }
-    if !group_signalled(pgid) {
-        bail!("kit may not signal process group {pgid}");
+    if interrupted() != 0 {
+        bail!("interrupted");
+    }
+    // SAFETY: signal 0 only checks that the group exists and may be signalled.
+    if unsafe { libc::kill(-pgid, 0) } != 0 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => Ok(Stopped::Forbidden),
+            _ => Ok(Stopped::Ended),
+        };
     }
     let ended = ladder(pgid, || {
         if interrupted() != 0 {
@@ -532,8 +537,21 @@ pub fn stop_record(record: &Record) -> Result<bool> {
     })?;
     if !ended {
         signal_group(pgid, libc::SIGKILL);
+        if !record.gone_within(Duration::from_secs(2)) {
+            bail!("process group {pgid} survived SIGKILL");
+        }
     }
-    Ok(true)
+    Ok(Stopped::Signalled)
+}
+
+/// What `stop_record` found.
+pub enum Stopped {
+    /// The group had ended.
+    Ended,
+    /// kit's signals ended the group.
+    Signalled,
+    /// kit may not signal the group, as with a sudo child.
+    Forbidden,
 }
 
 /// Sends the group `pgid` SIGINT, then SIGTERM after 3 s, checking `ended` every 50 ms until

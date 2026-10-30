@@ -547,26 +547,50 @@ fn end_group() {
 }
 
 /// Stops the bootstrap group a killed run recorded at `record`, as `end_group` would have, and
-/// removes the record. A failure is a warning: the sweep goes on. A signal kit catches meanwhile
-/// stops the sweep, the record kept for a later one: returns false then.
-fn stop_left_group(record: &Path) -> bool {
-    let stopped = process::read_at(record).and_then(|group| match group {
-        Some(group) => Ok(process::stop_record(&group)?.then_some(group.pgid)),
-        None => Ok(None),
-    });
-    let mut stderr = std::io::stderr();
-    match stopped {
-        Ok(None) => {}
-        Ok(Some(pgid)) => {
-            let _ = writeln!(stderr, "kit: stopped bootstrap group {pgid}, left by a killed run");
-        }
-        Err(_) if process::interrupted() != 0 => return false,
+/// removes the record; a record kit cannot read and a group kit may not signal are a warning.
+/// A group that outlives SIGKILL keeps its record, and the sweep its folder (`Left::Stays`); a
+/// signal kit caught stops the sweep (`Left::Interrupted`), the record kept for a later one.
+fn stop_left_group(record: &Path) -> Left {
+    let warn = |problem: String| {
+        let _ = writeln!(std::io::stderr(), "kit: warning: {}: {problem}", record.display());
+    };
+    let left = match process::read_at(record) {
+        Ok(None) => return Left::Gone,
+        Ok(Some(group)) => match process::stop_record(&group) {
+            Ok(process::Stopped::Ended) => Left::Gone,
+            Ok(process::Stopped::Signalled) => {
+                let (pgid, mut stderr) = (group.pgid, std::io::stderr());
+                let _ =
+                    writeln!(stderr, "kit: stopped bootstrap group {pgid}, left by a killed run");
+                Left::Gone
+            }
+            Ok(process::Stopped::Forbidden) => {
+                warn(format!("kit may not signal process group {}", group.pgid));
+                Left::Gone
+            }
+            Err(_) if process::interrupted() != 0 => return Left::Interrupted,
+            Err(error) => {
+                warn(format!("{error:#}"));
+                return Left::Stays;
+            }
+        },
         Err(error) => {
-            let _ = writeln!(stderr, "kit: warning: {}: {error:#}", record.display());
+            warn(format!("{error:#}"));
+            Left::Gone
         }
-    }
+    };
     let _ = fs::remove_file(record);
-    true
+    left
+}
+
+/// What `stop_left_group` left of a killed run's bootstrap group.
+enum Left {
+    /// The group has ended or kit cannot end it: the sweep goes on.
+    Gone,
+    /// The group still runs: its folder stays.
+    Stays,
+    /// kit caught a signal: the sweep stops.
+    Interrupted,
 }
 
 /// The path of the temporary worktree kit has not removed yet, and the worktree it was added
@@ -655,13 +679,20 @@ fn sweep_temporary(dir: &Path, root: &Path, stop_in: impl Fn(&Path)) {
     let names: std::collections::BTreeSet<&str> =
         files.iter().filter_map(|file| file.split('.').next()).collect();
     for name in names {
+        if process::interrupted() != 0 {
+            return;
+        }
         let Some(pid) = temporary_pid(name) else { continue };
         let path = dir.join(name);
         let lock_path = path.with_extension("lock");
-        // A process that started after the run wrote its files only reuses the killed run's pid.
+        // A process that started after the run wrote its first file only reuses the killed
+        // run's pid; a lock file a sweep made later does not count.
         let files_of_run = [&lock_path, &path, &group_record(&path)];
-        let written = files_of_run.into_iter().find(|file| fs::symlink_metadata(file).is_ok());
-        if written.map_or(process::alive(pid), |file| process::writer_alive_at(pid, file)) {
+        let written = files_of_run
+            .into_iter()
+            .filter_map(|file| fs::symlink_metadata(file).ok()?.modified().ok())
+            .min();
+        if process::writer_alive_since(pid, written) {
             continue;
         }
         let Ok(Some(lock)) = crate::slot::try_lock(&lock_path) else { continue };
@@ -670,8 +701,10 @@ fn sweep_temporary(dir: &Path, root: &Path, stop_in: impl Fn(&Path)) {
             continue;
         }
         // What the run's bootstrap left running stops before its folder goes.
-        if !stop_left_group(&group_record(&path)) {
-            return;
+        match stop_left_group(&group_record(&path)) {
+            Left::Gone => {}
+            Left::Stays => continue,
+            Left::Interrupted => return,
         }
         // A record's temporary file that a kill left behind.
         for file in files.iter().filter(|file| file.starts_with(&format!("{name}."))) {

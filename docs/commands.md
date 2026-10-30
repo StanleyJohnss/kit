@@ -248,7 +248,8 @@ the next `--compare` run, before it adds its own, sweeps each folder whose pid d
 runs a process started after the run's files were written, and whose lock it takes at once (so
 a run in another PID namespace keeps its own): it stops the bootstrap group the run recorded in
 `worktrees/HASH-PID.group`, in case its leader is gone too, as kit ends it (SIGINT, SIGTERM at
-3 s, SIGKILL at 5 s; a group kit may not signal, as with a sudo child, is left with a warning),
+3 s, SIGKILL at 5 s; a group kit may not signal, as with a sudo child, is left with a warning,
+and one still there 2 s after SIGKILL keeps its record and its worktree for a later sweep),
 stops the servers that run there, removes their logs and locks, and removes the worktree from the
 repository its `.git` file names, or the folder when git cannot; a folder without a `.git` file
 goes, with this repository's entry for it. `--compare` without `--pages` and `--serve`, with
