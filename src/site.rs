@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::output::{Fail, missing, print_json, short, usage};
+use crate::output::{missing, print_json, short, usage};
 use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::{probe, slot, tools};
 
@@ -146,7 +146,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
         let widths = widths.or_else(|| config.and_then(|config| config.site.widths.clone()));
         let widths = widths.unwrap_or_else(|| WIDTHS.to_vec());
         browser::check_sizes(&widths, 900)?;
-        let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time);
+        let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
         let reports = browse(ctx, &base, listed, &widths, timeout, setup)?;
         groups.push((base, reports));
     }
@@ -193,6 +193,7 @@ fn browse(
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
     let reports = browser::run(&chromium.path, timeout, &[], async |browser| {
+        browser.check_zone(&setup).await?;
         let mut reports = Vec::new();
         for url in &urls {
             let load = Load {
@@ -226,10 +227,6 @@ fn browse(
                 });
                 let visit = match visit.await {
                     Ok(visit) => visit,
-                    // A setting Chromium refused, such as --timezone, is no problem of the page.
-                    Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
-                        return Err(error);
-                    }
                     Err(error) => {
                         report.problems.push(format!("{width} {error:#}"));
                         break;
@@ -259,7 +256,7 @@ fn browse(
             }
             reports.push(report);
         }
-        Ok(reports)
+        anyhow::Ok(reports)
     })??;
     drop(slot);
     Ok(reports)

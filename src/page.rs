@@ -79,7 +79,6 @@ pub struct PageConfig {
     #[serde(default, deserialize_with = "clock::config")]
     clock: Option<clock::Clock>,
     /// The page's time zone, unless a command's --timezone says otherwise.
-    #[serde(default, deserialize_with = "clock::config_zone")]
     timezone: Option<String>,
     /// CSS selectors of the elements `kit shot` hides.
     #[serde(default)]
@@ -156,30 +155,43 @@ pub struct Setup {
     /// The moment the page's Date stands at.
     pub clock: Option<clock::Clock>,
     /// The page's time zone instead of the machine's.
-    pub timezone: Option<String>,
+    pub timezone: Option<clock::Zone>,
 }
 
 /// The setup of the project's pages from `[page]`: consent and storage items, cookies, reduced
-/// motion, the clock and the time zone, which a command's flags override.
-pub fn setup(project: Option<&Project>, reduced_motion: Option<bool>, time: &clock::Time) -> Setup {
+/// motion, the clock and the time zone, which a command's flags override. A `[page] timezone`
+/// the machine's tz database lacks exits 2 here, in the commands that use it.
+pub fn setup(
+    project: Option<&Project>,
+    reduced_motion: Option<bool>,
+    time: &clock::Time,
+) -> Result<Setup> {
     let config = project.map(|project| &project.config.page);
     let clock = match &time.clock {
         Some(clock::Flag::Off) => None,
         Some(clock::Flag::At(clock)) => Some(clock.clone()),
         None => config.and_then(|config| config.clock.clone()),
     };
-    Setup {
+    let from = "[page] timezone in kit.toml";
+    let timezone = match (&time.timezone, config.and_then(|config| config.timezone.as_deref())) {
+        (Some(clock::Flag::Off), _) | (None, None) => None,
+        (Some(clock::Flag::At(name)), _) => {
+            Some(clock::Zone { name: name.clone(), from: "--timezone" })
+        }
+        (None, Some(name)) => {
+            let name = clock::zone(name).map_err(|error| usage(format!("{from}: {error}")))?;
+            Some(clock::Zone { name, from })
+        }
+    };
+    Ok(Setup {
         scripts: project.and_then(storage_script).into_iter().collect(),
         cookies: config.map(|config| config.cookies.clone()).unwrap_or_default(),
         reduced_motion: reduced_motion
             .or(config.map(|config| config.reduced_motion))
             .unwrap_or(false),
         clock,
-        timezone: time
-            .timezone
-            .clone()
-            .or_else(|| config.and_then(|config| config.timezone.clone())),
-    }
+        timezone,
+    })
 }
 
 /// The scripts a page of `engine` runs before its own, in order: the clock first, so the

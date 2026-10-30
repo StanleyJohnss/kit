@@ -241,7 +241,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         wait_for: args.wait_for.clone(),
         settle: args.settle.map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        setup: page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time),
+        setup: page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?,
     };
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let options = serde_json::json!({ "selects": args.select, "styles": styles, "crops": shown });
@@ -250,6 +250,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
     let (probes, failure) = browser::run(&chromium.path, load.timeout, &[], async |browser| {
+        if let Err(error) = browser.check_zone(&load.setup).await {
+            return (Vec::new(), Some(error));
+        }
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);

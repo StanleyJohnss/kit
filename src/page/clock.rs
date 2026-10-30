@@ -17,34 +17,43 @@ const SOURCE: &str = include_str!("../../vendor/playwright-clock/clock.js");
 #[derive(Clone, Debug)]
 pub struct Clock(String);
 
-/// `--clock`: a moment, or `false`, which turns `[page] clock` off.
+/// The page's time zone and where it was set, for messages.
 #[derive(Clone, Debug)]
-pub enum Flag {
+pub struct Zone {
+    pub name: String,
+    pub from: &'static str,
+}
+
+/// A flag's value, or `false`, which turns kit.toml's key off.
+#[derive(Clone, Debug)]
+pub enum Flag<T> {
     Off,
-    At(Clock),
+    At(T),
 }
 
 #[derive(clap::Args, Default)]
 pub struct Time {
     /// Fix the page's Date at a moment, such as 2026-09-14 or 2026-09-14T12:00Z, as Playwright's
     /// clock.setFixedTime does; timers run on. --clock=false turns off kit.toml's [page] clock.
-    #[arg(long, value_name = "ISO", value_parser = flag)]
-    pub clock: Option<Flag>,
+    #[arg(long, value_name = "ISO", value_parser = clock_flag)]
+    pub clock: Option<Flag<Clock>>,
     /// The page's time zone, such as Europe/Moscow [default: [page] timezone, else the
-    /// machine's].
-    #[arg(long, value_name = "TZ", value_parser = zone)]
-    pub timezone: Option<String>,
+    /// machine's]. --timezone=false turns off kit.toml's [page] timezone.
+    #[arg(long, value_name = "TZ", value_parser = zone_flag)]
+    pub timezone: Option<Flag<String>>,
 }
 
-fn flag(text: &str) -> Result<Flag, String> {
-    if text == "false" {
-        return Ok(Flag::Off);
-    }
-    parse(text).map(Flag::At)
+fn clock_flag(text: &str) -> Result<Flag<Clock>, String> {
+    if text == "false" { Ok(Flag::Off) } else { parse(text).map(Flag::At) }
 }
 
-/// `YYYY-MM-DD[THH:MM[:SS[.sss]]][Z|±HH:MM]`, a real date from 1970 on. A date alone is
-/// midnight in the page's time zone, where JavaScript would read it as UTC.
+fn zone_flag(text: &str) -> Result<Flag<String>, String> {
+    if text == "false" { Ok(Flag::Off) } else { zone(text).map(Flag::At) }
+}
+
+/// `YYYY-MM-DD[THH:MM[:SS[.sss]]][Z|±HH:MM]`, a real date from 1970-01-02 on, so the moment
+/// is after the epoch at any offset. A date alone is midnight in the page's time zone, where
+/// JavaScript would read it as UTC.
 pub fn parse(text: &str) -> Result<Clock, String> {
     let wrong = || {
         format!(
@@ -52,21 +61,21 @@ pub fn parse(text: &str) -> Result<Clock, String> {
              2026-09-14T12:00:30.5+03:00 or 2026-09-14T09:00Z"
         )
     };
-    let digits = |part: &str, range: std::ops::RangeInclusive<u32>| {
-        part.bytes().all(|byte| byte.is_ascii_digit())
-            && part.parse().is_ok_and(|number| range.contains(&number))
-    };
     let pair = |part: Option<&str>, most: u32| {
-        part.is_some_and(|part| part.len() == 2 && digits(part, 0..=most))
+        part.is_some_and(|part| {
+            part.len() == 2
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u32>().is_ok_and(|number| number <= most)
+        })
     };
     let (date, time) = text.split_once('T').map_or((text, None), |(date, time)| (date, Some(time)));
-    let mut parts = date.split('-');
-    let year = parts.next().is_some_and(|year| year.len() == 4 && digits(year, 0..=9999));
-    if !(year && pair(parts.next(), 12) && pair(parts.next(), 31) && parts.next().is_none()) {
-        return Err(wrong());
-    }
-    if sessions::seconds(&format!("{date}T00:00:00")).is_none() {
-        return Err(format!("{text}: no such date, or one before 1970"));
+    // Playwright's clock takes a time of 0 or less for "not set".
+    match sessions::date(date) {
+        None => return Err(wrong()),
+        Some(day) if day < 86_400 => {
+            return Err(format!("{text}: kit takes dates from 1970-01-02 on"));
+        }
+        Some(_) => {}
     }
     let Some(time) = time else { return Ok(Clock(format!("{date}T00:00"))) };
     let (clock, zone) = match time.find(['Z', '+', '-']) {
@@ -79,8 +88,11 @@ pub fn parse(text: &str) -> Result<Clock, String> {
     let minutes = pair(parts.next(), 23) && pair(parts.next(), 59);
     let seconds =
         parts.next().is_none_or(|second| pair(Some(second), 59)) && parts.next().is_none();
-    let fraction = fraction.is_none_or(|f| (1..=3).contains(&f.len()) && digits(f, 0..=999))
-        && (fraction.is_none() || clock.len() == 8);
+    let fraction = fraction.is_none_or(|f| {
+        (1..=3).contains(&f.len())
+            && f.bytes().all(|byte| byte.is_ascii_digit())
+            && clock.len() == 8
+    });
     let zone = match zone.split_at_checked(1) {
         None => true,
         Some(("Z", rest)) => rest.is_empty(),
@@ -108,20 +120,13 @@ pub fn zone(name: &str) -> Result<String, String> {
     Err(format!("{name}: not a time zone of the tz database, such as Europe/Moscow or UTC"))
 }
 
-/// `[page] clock`, checked as `--clock` is.
+/// `[page] clock`, checked as `--clock` is. `[page] timezone` is checked by the commands that
+/// use it, since another machine's tz database may lack it.
 pub fn config<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Clock>, D::Error> {
     let text = String::deserialize(deserializer)?;
     parse(&text).map(Some).map_err(|error| serde::de::Error::custom(format!("clock: {error}")))
-}
-
-/// `[page] timezone`, checked as `--timezone` is.
-pub fn config_zone<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    let text = String::deserialize(deserializer)?;
-    zone(&text).map(Some).map_err(|error| serde::de::Error::custom(format!("timezone: {error}")))
 }
 
 /// The script that installs Playwright's clock once per document, before the page's own

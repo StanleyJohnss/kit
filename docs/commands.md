@@ -37,17 +37,19 @@ come from the transcript study described there.
       without a date return that moment for good, while timers, `requestAnimationFrame` and
       `performance.now()` run on. The clock is Playwright 1.63's own script
       (`vendor/playwright-clock/`), installed in every document before its scripts. Workers
-      and cross-site iframes keep the real clock. `--clock ISO` of `kit shot`, `kit probe` and
-      `kit site check` overrides the key, `--clock=false` turns it off;
+      and cross-site iframes keep the real clock. `kit site check` still reads the real
+      response status. `--clock ISO` of `kit shot`, `kit probe` and `kit site check` overrides
+      the key, `--clock=false` turns it off;
     - `timezone`, the page's time zone instead of the machine's, a name of the tz database
       such as `Europe/Moscow` or `UTC`, as Playwright's `timezoneId` sets it; `--timezone TZ`
-      overrides it. Unlike `TZ=`, it keeps the shared Chromium.
+      overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
     name or value, or `=` in its name. So does a `clock` that is not such a date or time from
-    1970 on, and a `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
-    `/var/db/timezone/zoneinfo`); a zone Chromium itself refuses exits 2 once it has started:
+    1970-01-02 on. A `timezone` missing from `/usr/share/zoneinfo` (on the Mac also
+    `/var/db/timezone/zoneinfo`) exits 2 only in the commands that use it, and so does a zone
+    Chromium itself refuses, checked once before the first page:
 
     ```toml
     [page]
@@ -225,7 +227,7 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--clock ISO` fixes the page's `Date` at a moment, such as `2026-09-14T12:00Z`, and
   `--timezone TZ` sets its time zone, such as `Europe/Moscow`, as `clock` and `timezone` of
   `[page]` do, in every mode (`--pages`, `--serve`, `--compare` and `--steps` included);
-  `--clock=false` turns off `clock` of `[page]`. Agents shot pages at a fixed date ~114 times
+  `--clock=false` and `--timezone=false` turn the keys off. Agents shot pages at a fixed date ~114 times
   with scratch scripts (`clockshot.mjs`): acme's member Studio at `2026-09-14T12:00Z` shows
   «14 сент.» where today's date shows «Сегодня».
 - `--full` captures the whole page, `--selector CSS` the first element that matches.
@@ -831,7 +833,8 @@ public/og/blog/first-post.png 1200x630 179 KB
   `window.ready` that rejects or does not settle, for a headline longer than the card holds,
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
-  light,dark` renders each scheme once, the dark one as `NAME-dark`.
+  light,dark` renders each scheme once, the dark one as `NAME-dark`. The template gets the
+  `[page]` setup of `kit.toml`, `clock` and `timezone` included, with no flags of its own.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
   XML; values are not searched for placeholders again, and a `{{K}}` left without a value

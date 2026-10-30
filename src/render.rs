@@ -643,7 +643,7 @@ fn template_load(
     }
     let object: serde_json::Map<String, serde_json::Value> =
         values.into_iter().map(|(key, value)| (key, value.into())).collect();
-    let mut setup = page::setup(ctx.project.as_ref(), None, &page::clock::Time::default());
+    let mut setup = page::setup(ctx.project.as_ref(), None, &page::clock::Time::default())?;
     setup.scripts.push(format!("window.KIT_PARAMS = {};", serde_json::Value::from(object)));
     Ok(Load { url: url.into(), wait_for: None, settle: page::SETTLE, timeout, setup })
 }

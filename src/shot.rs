@@ -267,7 +267,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let slot = slot::browser(plan.load.timeout)?;
     if let Some(steps) = &plan.steps {
         let (entries, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], {
-            async |browser| steps::run(browser, &plan, steps).await
+            async |browser| match browser.check_zone(&plan.load.setup).await {
+                Ok(()) => steps::run(browser, &plan, steps).await,
+                Err(error) => (Vec::new(), Some(error)),
+            }
         })?;
         drop(slot);
         return steps::print(ctx.json, &entries, failure);
@@ -277,6 +280,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
     let (files, failure) = browser::run(&plan.chromium, plan.load.timeout, &[], async |browser| {
+        if let Err(error) = browser.check_zone(&plan.load.setup).await {
+            return (Vec::new(), Some(error));
+        }
         let mut files = Vec::new();
         for (url, paths) in targets {
             let load = Load { url: url.clone(), ..plan.load.clone() };
@@ -456,7 +462,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         wait_for: args.wait_for,
         settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        setup: page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time),
+        setup: page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?,
     };
     Ok(Plan {
         chromium,
