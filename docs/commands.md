@@ -108,6 +108,14 @@ come from the transcript study described there.
   then SIGKILL after 5 s), removes the profile, the log, `use.lock` and its pidfile, and exits;
   the empty `launch.lock` stays, since a command may already hold it open. The next command
   starts a new Chromium, which takes about a second. An idle Chromium takes about 140 MB.
+  A command that starts a Chromium also removes the other `<state>/browser/<hash>/`
+  directories unused for 7 days: no keeper runs for them, nobody holds their `launch.lock`
+  or `use.lock`, and neither the directory nor anything directly in it changed in that time.
+  Under its `launch.lock` it renames each to `<hash>.removing-<pid>-<nanos>`, lets go of the
+  lock and removes that; a command that opened that lock meanwhile sees the file gone once
+  it gets the lock and makes the directory again. A leftover `.removing-` directory whose
+  process is gone, or older than 7 days, goes at the next sweep. The sweep runs on a thread
+  beside the start and never fails or delays the command.
 - Commands that use the browser take one of the machine's browser slots, a flock on
   `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
   Chromium at once; `kit film render --jobs N` takes one per tab. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
@@ -1743,9 +1751,9 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   `--port {port} --hostname 127.0.0.1` (Next listens on every interface by default), `vite`
   gets `--port {port} --strictPort`. It runs through pnpm, yarn or bun when their lock file is
   there, else `npm run dev --`. A folder with `index.html` gets
-  `python3 -m http.server {port} --bind 127.0.0.1`. A missing package manager or python3 exits
-  with 3. kit guesses only when it has to start the server, so a running one is found even
-  when the guess would fail now.
+  `'<path of kit>' dev serve . --port {port}`, with the path of the running kit. A missing
+  package manager exits with 3. kit guesses only when it has to start the server, so a
+  running one is found even when the guess would fail now.
 - The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` that the
   server inherits and holds as long as it runs, so two worktrees starting at once never pick
   the same one, even when the start that picked it is cut off. Each start removes the port
@@ -1781,6 +1789,33 @@ the flock that starts take, and leaves the pidfile of a server a start is busy w
 signals a process. `--json` prints the results of all three commands as structured data; for
 `start` it adds `started` (whether this call started the server) and `ready_after` (the
 seconds it took to answer, null when it was already running).
+
+**`kit dev serve DIR --port P`** serves the folder DIR the way static hosting does, in the
+foreground until a signal. It is meant for `[dev] command` (`kit dev serve dist --port {port}`)
+and the guess above, so start it through `kit dev start`, which picks the port, logs and stops
+it. Projects kept their own servers for this (appdock's `serve.mjs`, folio's `serve-out.mjs`,
+Sundial's `serve.py`, written because `http.server`'s listen backlog of 5 dropped connections).
+
+- It listens on 127.0.0.1:P and on [::1]:P where the machine has IPv6, with a backlog of 128,
+  and prints `serving DIR at http://localhost:P/` once, then one line per request
+  (`GET /a/ 200 3 KB`), which `kit dev start` sends to the log. It does not read kit.toml.
+- HTTP/1.1 GET and HEAD with keep-alive, each connection on a thread of its own; any other
+  method gets 405. A connection silent for 5 seconds is closed. A request head over 16 KiB
+  gets 431 and a malformed one 400. After an error or a request with a body, the server
+  answers, stops sending and reads what the client still sends for up to a second before it
+  closes, so the client gets the answer.
+- Paths are percent-decoded; a NUL or a `..` segment gets 400. A path that resolves, through
+  symlinks too, outside DIR gets 404. A directory without the trailing slash gets a 301 to
+  `path/` with the query kept, and `path/` serves `path/index.html`. An unknown path gets
+  `DIR/404.html` with status 404, or a plain `Not found`.
+- Every answer has `Cache-Control: no-store` and a Content-Length. Content-Type comes from the
+  extension (HTML, CSS, JS, JSON, CSV, source maps, SVG, PNG, JPEG, WebP, AVIF, GIF, icons,
+  fonts, MP4, WebM, MOV, MP3, M4A, Ogg, WAV, WebAssembly, PDF; `application/octet-stream`
+  otherwise). A single `Range: bytes=A-B` gets 206 with that part, so videos seek; a range
+  that starts past the end gets 416, and several ranges, another unit or bad syntax get the
+  whole file.
+- A DIR that is not a folder exits with 2, a port that cannot be bound on 127.0.0.1 or on
+  [::1] with 1.
 
 Today 46 of 87 background starts never checked readiness. Agents waited 486 times with `curl`
 and 296 times with an `until grep` loop over a log. In two weeks of October 2026 they wrote 947
@@ -2397,7 +2432,8 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   `python3 -` for a `python` or `python3` shebang (`#!/usr/bin/env python3`) or a `.py` file
   without a shebang. The shebang decides over the extension: a `bash` or `sh` shebang runs with
   bash, also in a `.py` file, and so does a script with neither. Any other shebang, `python2`
-  and `node` among them, and a script that cannot be read, exit 2.
+  and `node` among them, and a script that cannot be read, exit 2. A shell script, also
+  one with a `#!/bin/sh` shebang, needs bash on the host, which Alpine lacks unless installed.
   The shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs
   `bash -O extglob -e -s`, `#!/usr/bin/env -S bash -euo pipefail` runs
   `bash -O extglob -euo pipefail -s`, `#!/usr/bin/python3 -u` runs `python3 -u -`; an option
@@ -2475,14 +2511,17 @@ quoting of its own:
   path, or one starting with `~/`, is in the ssh user's home directory.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
-  `2026-02-30` or `24:00`, a date before 1970, and either with `--file`, exit 2. `-i` matches `--grep` regardless
+  `2026-02-30` or `24:00`, a date before 1970-01-02 (on a host east of UTC an earlier date can
+  fall before the epoch), and either with `--file`, exit 2. `-i` matches `--grep` regardless
   of case. A filter that matches nothing exits 0; a missing container or file fails with the
-  host's message and its exit code (grep's 2 for a missing file with `--grep`).
+  host's message and its exit code (grep's 2 for a missing file with `--grep`). With `--grep`
+  the exit code is grep's error, else that of a failing `docker logs`, else that of `tail`.
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
 `--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)
 before it cuts the middle, and `--json` adds the `command` it ran. The remote side is
-`bash -s` reading kit's own command, which only reads, so auto mode can take `ssh read` for a
+`sh -s` reading kit's own command in POSIX sh, so a host without bash, such as Alpine's
+BusyBox, runs it too. The command only reads, so auto mode can take `ssh read` for a
 read; what it reads stays in kit's log on box, so logs that hold user data on the owner's
 servers still need the owner's go-ahead.
 
