@@ -2133,7 +2133,37 @@ seconds (30 by default):
   the next write to a file that is old at the start, use `--changed`. With markers, both run in
   every check and the first to fire ends the wait, the markers once they have read the whole
   file; the line says which (`quiet for 5s: 48 KB, last line: …`, or the marker);
+- `--file F --nonempty`: F holds at least a byte, or a directory an entry (`not empty: 28 B`;
+  `empty` while it does not). It combines with markers, which a non-empty file needs anyway,
+  and with `--quiet`, which then also needs a byte;
+- `--file F --tail N` (1 to 200): after the result line, ready or not, kit prints the file's
+  last N lines, read from at most its last 64 KiB per line, each cut to 200 characters; when
+  kit gives up they come before its error line on stderr;
 - `--pid N`: the process has exited; a zombie counts as exited;
+- `--gone REGEX`: no process of this user has a command line matching REGEX, anywhere in it
+  as `pgrep -f` matches (on Linux the real uid from `/proc/*/status`, then that user's
+  `/proc/*/cmdline`, the arguments joined by spaces; on the Mac
+  `ps -axww -o pid=,ppid=,uid=,command=`, whose `ww` keeps long command lines whole). kit, the
+  parents it had when the wait started and its `ps` never count,
+  so the shell that runs `kit wait --gone 'sleep 30'` does not match itself; a pipeline
+  neighbour such as `| grep sleep` does. It only reads. While one matches, kit saw `pid 123
+  still runs: sleep 30`; then `no process matches /sleep 30/`;
+- `--until -- PROGRAM [ARGS]`: the hatch for any other condition, in place of an `until …;
+  do sleep 1; done` loop. kit runs the program, without a shell (`sh -c '…'` gives one), in
+  the current directory, at most once a second, until it exits with 0. Each run starts in a
+  process group of its own with a pidfile, `wait-<kit pid>-<pid>`, in kit's state directory,
+  its stdout and stderr go to a log, `wait/until-<kit pid>-…` in the output directory, which
+  kit removes at the end, and it may take the time left; the first run always starts, a later
+  one not with less than 100 ms left. At `--timeout`, on Ctrl-C, SIGTERM or SIGHUP (kit then exits with 128 + the signal)
+  and right after the program exits, kit kills its group with SIGKILL, so nothing it started
+  outlives the run. The next `--until` stops what a kit killed with SIGKILL left and removes
+  its log. The line names the run and its last output line (`exit 0 on run 3, last line: call
+  3`); a run the deadline cut short follows the run before it (`exit 1 on run 4, …; run 5
+  stopped at the deadline after 0.4s`). A program that is not found exits with 3 before the
+  first run. When the first run cannot start, for any reason (a missing `#!` interpreter, no
+  execute permission), kit exits with 3 at once, after the `--json`
+  object with `ready` false and the error as `last`; a later run that cannot start, as while
+  its binary is relinked, is a failed run and kit goes on;
 - `--changed PATH`: the file or directory changed since the wait started. kit keeps a file's
   size, mtime, inode and, for a regular file up to 1 MiB, a hash of its content, or a
   directory's own entries (not their contents) with their type, size, mtime and inode. A
@@ -2165,6 +2195,14 @@ $ kit wait --changed dist --timeout 60
 dist added app.css, app.js; removed old.js after 3.1s
 $ kit wait --ref origin/main --timeout 900
 origin/main moved 50db54c → 1a2b3c4 after 312.4s
+$ kit wait --file runtime/out.log --nonempty --tail 2
+runtime/out.log not empty: 28 B after 1.0s
+five
+six
+$ kit wait --gone 'sleep 30' --timeout 40
+/sleep 30/ no process matches /sleep 30/ after 27.1s
+$ kit wait --timeout 60 --until -- sh -c 'curl -fsS localhost:8080/health'
+sh -c curl -fsS localhost:8080/health exit 0 on run 3, last line: ok after 2.2s
 ```
 
 The line names the marker found, with its line number and text; kit exits with 0 for any
@@ -2181,11 +2219,13 @@ marker found (the text as given, or `/REGEX/`), `text` or `regex`, and its line 
 null when no marker ended the wait. It also prints `changes`, the list of what `--changed` saw
 change (`added a`, `size 1 KB → 3 KB`), empty otherwise, and `from` and `to`, the full SHAs of
 `--ref` at the first check and at the end, null for a missing ref, and `to` also when the wait
-gave up.
-`--status` without `--url`, `--contains`, `--match` or `--quiet` without `--file`, a `--match`
-that does not parse (kit prints the last line of the parser's error, such as `error: unclosed
-group`), a `--contains` with a line break and a `--changed` PATH kit cannot read exit with 2,
-and so does a `--timeout` too large for the clock.
+gave up; `exit`, the exit code of `--until`'s last run, or of the run before one the deadline
+cut short (null without `--until` and after a run a signal killed), and `tail`, the lines `--tail` printed, empty otherwise.
+`--status` without `--url`, `--contains`, `--match`, `--quiet`, `--nonempty` or `--tail`
+without `--file`, a `--match` or `--gone` that does not parse (kit prints the last line of the
+parser's error, such as `error: unclosed group`), a `--contains` with a line break and a
+`--changed` PATH kit cannot read exit with 2, and so does a `--timeout` too large for the
+clock.
 
 ## kit site check — site checks
 
