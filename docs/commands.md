@@ -850,7 +850,9 @@ Flags:
   sibling's picture or an SVG shape under SVG text, is not seen.
 - `--ax` prints the accessibility tree Chromium builds for the page, read over CDP, and
   `--ax-root CSS` (which implies `--ax`) the part of it for the first element that matches,
-  in open shadow roots too as with `--contrast`, its own shadow roots included: one line per
+  its own shadow roots included. The selector matches as `--wait-for`'s does: a descendant
+  combinator or `>` crosses open shadow roots (`x-form button`), and a selector kit cannot
+  split is searched in the document alone, with a note on its no-match line. One line per
   node with its role, name and states, indented two spaces per level
   (`390 ax:   heading "Цены" level=2`). Ignored nodes (hidden, `aria-hidden`, an image with
   `alt=""`), nameless `generic` and `none` nodes without a state, Chromium's inline text boxes
@@ -860,10 +862,11 @@ Flags:
   `focused`, `disabled`, `expanded`, `checked`, `selected`, `pressed`, `required` and
   `invalid`, then `level=N` and `value="…"`; `expanded`, `checked` and `pressed` print when
   false or mixed too (`expanded=false`, `checked=mixed`). A name and a value print on one line
-  and cut to 80 characters. The tree prints after the width's findings, up to 200 nodes and
+  and cut to 80 characters, the `…` included, and a value of only whitespace is left out. The
+  tree prints after the width's findings, up to 200 nodes and
   then `ax: N more nodes`; a width whose tree is the same as an earlier one's prints
   `ax: as at 360`, and a match with no node in the tree, as a hidden element, `ax: no nodes`.
-  kit follows 256 levels of the tree, and a tree nested deeper ends with
+  kit follows 256 levels below the tree's top, and a tree nested deeper ends with
   `ax: deeper levels left out`. An iframe is one node, without the tree of its document. The
   tree leaves the exit code alone.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:

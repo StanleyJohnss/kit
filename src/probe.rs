@@ -134,6 +134,9 @@ struct Report {
     /// The `--ax-root` selector that matches nothing.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     ax_unmatched: Option<String>,
+    /// Why that selector was searched in the document alone, as `page::DEEP` says.
+    #[serde(skip)]
+    ax_unsearched: Option<String>,
     /// The page's width and height and its scroll, x and y.
     #[serde(skip_serializing)]
     frame: [f64; 4],
@@ -371,8 +374,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 };
                 if args.ax || args.ax_root.is_some() {
                     match ax::tree(page, args.ax_root.as_deref()).await? {
-                        Some(tree) => (report.ax, report.ax_cut) = (Some(tree.nodes), tree.cut),
-                        None => report.ax_unmatched = args.ax_root.clone(),
+                        ax::Found::Tree(tree) => {
+                            (report.ax, report.ax_cut) = (Some(tree.nodes), tree.cut);
+                        }
+                        ax::Found::Unmatched(note) => {
+                            report.ax_unmatched = args.ax_root.clone();
+                            report.ax_unsearched = note;
+                        }
                     }
                 }
                 let mut failed = Vec::new();
@@ -643,7 +651,9 @@ impl Report {
             lines.push(format!("contrast {}: no element matches", check.selector));
         }
         if let Some(selector) = &self.ax_unmatched {
-            lines.push(format!("ax-root {selector}: no element matches"));
+            let note = self.ax_unsearched.as_ref().map(|note| format!(" ({note})"));
+            let note = note.unwrap_or_default();
+            lines.push(format!("ax-root {selector}: no element matches{note}"));
         }
         if self.problems() == 0 {
             lines.push("no problems".into());
