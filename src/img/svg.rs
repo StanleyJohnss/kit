@@ -128,7 +128,7 @@ pub fn label(
     let right = trees.iter().map(|tree| tree.root().bounding_box().right()).fold(0.0, f32::max);
     if right > width as f32 {
         let fit = (size as f32 * width as f32 / right).floor();
-        let smaller = fit.max((size as f32 / 2.0).ceil());
+        let smaller = fit.max(size as f32 / 2.0);
         trees = texts.iter().map(|text| tree(text, smaller)).collect::<Result<Vec<_>, _>>()?;
     }
     let images = trees.iter().map(|tree| render(tree, width, height)).collect::<Result<_>>()?;
