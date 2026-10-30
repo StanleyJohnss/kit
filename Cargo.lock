@@ -1026,6 +1026,7 @@ dependencies = [
  "chromiumoxide",
  "clap",
  "color_quant",
+ "flate2",
  "futures",
  "globset",
  "image",

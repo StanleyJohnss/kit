@@ -2189,8 +2189,8 @@ and so does a `--timeout` too large for the clock.
 
 ## kit site check — site checks
 
-`kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--width W,...]
-[--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+`kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--max-pages N]
+[--width W,...] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
 page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
 `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
@@ -2218,8 +2218,14 @@ are, in order:
   leading slash, exit 2 before a server starts or a page loads;
 - `pages` in `[page]` of `kit.toml`, paths on TARGET;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
-  with their production host replaced by TARGET's; a gzipped sitemap is read unpacked, and a
-  listed sitemap that is missing or is not a sitemap stops the check with exit 1;
+  with their production host replaced by TARGET's; a gzipped sitemap is read unpacked. A
+  sitemap over 50 MB, packed or unpacked (the sitemap protocol's limit), and a listed sitemap
+  that is missing or is not a sitemap stop the check with exit 1. Each page costs a visit per
+  width, so only the first `--max-pages N` (100 by default) are checked, in the sitemap's order;
+  a sitemap that lists more prints
+  `kit: the sitemap lists 344 pages: checking the first 100; --max-pages raises it` on stderr,
+  and the same line is a warning on the first page's report, so `--json` has it. `--page` and
+  `[page] pages` are checked whole;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
@@ -2310,8 +2316,9 @@ kit: problems on 3 of 5 pages
   that is one: it must answer 200, list pages, and list only pages on URL's origin. An index's
   sitemaps are checked in its report. Without a `Sitemap:` line, a usual path that does not
   load at all is reported with its error;
-- every page, from `--page`, else `[page] pages`, else the sitemap, else URL alone, must
-  answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
+- every page, from `--page`, else `[page] pages`, else the first `--max-pages` of the sitemap
+  (1,000 by default, with the note and warning of the browser check on the first report), else
+  URL alone, must answer 200 without a redirect. With `indexable` (the default) neither `X-Robots-Tag` nor `<meta name="robots">`
   may say `noindex` or `none`; with `indexable = false` one of them must. Its
   `og:image` must be an absolute URL that loads with an `image/*` type; each image is fetched
   once.
@@ -2327,7 +2334,9 @@ image CDN or a redirect's target off the site, get no warning:
 /robots.txt warning: certificate for verifio.example expires on 2026-11-08, in 10 days
 ```
 
-When `/robots.txt` does not load at all, the live check stops there. Pages are fetched 8 at a
+A body larger than kit reads is the problem `over N MB` of its report: robots.txt over 1 MB, a
+sitemap over 50 MB packed or unpacked, a page over 10 MB. When `/robots.txt` does not load at
+all, the live check stops there. Pages are fetched 8 at a
 time and print in sitemap order: the 344 pages of astro.build take about 15 seconds.
 
 ## kit run — builds and tests with their whole output

@@ -19,7 +19,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use url::Url;
 
-use super::{Report, SITEMAPS, locs, moved};
+use super::{Report, SITEMAPS, body, capped, locs, moved, sitemap_text};
 use crate::process;
 
 /// Redirects from http:// or the www twin to the site; a longer chain is a problem.
@@ -31,6 +31,13 @@ const EXPIRING_DAYS: u64 = 14;
 
 /// Pages fetched at once.
 const PARALLEL: usize = 8;
+
+/// The sitemap pages checked by default.
+pub const MAX_PAGES: usize = 1000;
+
+/// The most robots.txt and a page may hold.
+const ROBOTS_BYTES: u64 = 1 << 20;
+const PAGE_BYTES: u64 = 10 << 20;
 
 /// Each redirect's status and the URL that gave it.
 type Hops = Vec<(u16, Url)>;
@@ -45,12 +52,13 @@ struct Live {
     timeout: Duration,
 }
 
-/// The reports, in order: http:// and the www twin, robots.txt, the sitemaps, the pages. A
-/// certificate that expires soon is a warning on the first report of an https:// URL on its
-/// host.
+/// The reports, in order: http:// and the www twin, robots.txt, the sitemaps, the pages, the
+/// first `most` of a sitemap's. A certificate that expires soon is a warning on the first
+/// report of an https:// URL on its host.
 pub fn check(
     site: &Url,
     listed: &[Url],
+    most: usize,
     indexable: bool,
     timeout: Duration,
     locale: Option<&crate::page::Locale>,
@@ -70,7 +78,7 @@ pub fn check(
         .with_no_client_auth();
     let client = builder.tls_backend_preconfigured(tls).build()?;
     let live = Live { client, site: site.clone(), timeout };
-    let mut reports = reports(&live, site, listed, indexable)?;
+    let mut reports = reports(&live, site, listed, most, indexable)?;
     if process::interrupted() != 0 {
         anyhow::bail!("interrupted");
     }
@@ -95,7 +103,13 @@ fn on_host(url: &str, host: &str) -> bool {
     url.scheme() == "https" && name.trim_start_matches('[').trim_end_matches(']') == host
 }
 
-fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<Vec<Report>> {
+fn reports(
+    live: &Live,
+    site: &Url,
+    listed: &[Url],
+    most: usize,
+    indexable: bool,
+) -> Result<Vec<Report>> {
     let mut reports: Vec<Report> = live.entries().iter().map(|from| live.entry(from)).collect();
     let (robots, named) = live.robots(indexable);
     // Nothing else answers when robots.txt did not load.
@@ -139,7 +153,14 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
     }
     let mut seen = HashSet::new();
     urls.retain(|url| seen.insert(url.clone()));
+    let cut = match listed.is_empty() {
+        true => capped(&mut urls, most),
+        false => None,
+    };
     reports.extend(live.pages(&urls, indexable));
+    if let Some((cut, first)) = cut.zip(reports.first_mut()) {
+        first.warnings.push(cut);
+    }
     Ok(reports)
 }
 
@@ -281,7 +302,13 @@ impl Live {
             }
             return (report, vec![]);
         }
-        let text = response.text().unwrap_or_default();
+        let text = match body(response, ROBOTS_BYTES) {
+            Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+            Err(error) => {
+                report.problems.push(format!("{error:#}"));
+                return (report, vec![]);
+            }
+        };
         let (mut agents, mut rules, mut blocked, mut sitemaps) = (vec![], false, false, vec![]);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or_default();
@@ -329,13 +356,19 @@ impl Live {
         };
         let status = response.status().as_u16();
         report.status.get_or_insert(status);
-        let xml = response.text().unwrap_or_default();
         // A nested sitemap's problems name it.
         let at = if index { String::new() } else { format!("{url}: ") };
         if status != 200 {
             report.problems.push(format!("{at}status {status}"));
             return None;
         }
+        let xml = match sitemap_text(response) {
+            Ok(xml) => xml,
+            Err(error) => {
+                report.problems.push(format!("{at}{error:#}"));
+                return None;
+            }
+        };
         if !xml.contains("<urlset") && !xml.contains("<sitemapindex") {
             report.problems.push(format!("{at}not a sitemap"));
             return None;
@@ -392,7 +425,13 @@ impl Live {
         let header = response.headers().get_all("x-robots-tag").iter();
         let header: Vec<&str> = header.filter_map(|value| value.to_str().ok()).collect();
         let header = (!header.is_empty()).then(|| header.join(", "));
-        let html = response.text().unwrap_or_default();
+        let html = match body(response, PAGE_BYTES) {
+            Ok(html) => String::from_utf8_lossy(&html).into_owned(),
+            Err(error) => {
+                report.problems.push(format!("{error:#}"));
+                return report;
+            }
+        };
         let robots = [("X-Robots-Tag", header), ("meta robots", meta(&html, "name", "robots"))];
         let noindex = robots.iter().find_map(|(source, value)| {
             let value = value.as_deref()?;
