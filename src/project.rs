@@ -129,12 +129,26 @@ impl Project {
         self.worktree.as_deref().unwrap_or(&self.root)
     }
 
-    /// Whether git ignores the project's `runtime/kit/`, so kit may write there. When git
-    /// cannot tell, as for a `runtime/` that is a symlink, which git refuses to look beyond, it
-    /// does not, quietly.
+    /// Whether git ignores the project's `runtime/kit/`, so kit may write there. git refuses to
+    /// look beyond a symlink, so a `runtime` that is one is checked itself. When git cannot
+    /// tell, it does not, with a warning the first time.
     fn runtime_ignored(&self) -> bool {
-        let probe = [PathBuf::from("runtime/kit/probe")];
-        self.git && ignored(&self.root, &probe).is_some_and(|found| !found.is_empty())
+        if !self.git {
+            return false;
+        }
+        let link = self.root.join("runtime").symlink_metadata().is_ok_and(|meta| meta.is_symlink());
+        let probe = [PathBuf::from(if link { "runtime" } else { "runtime/kit/probe" })];
+        let Some(found) = ignored(&self.root, &probe) else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                let root = self.root.display();
+                eprintln!(
+                    "kit: warning: git check-ignore failed in {root}: not using runtime/kit/"
+                );
+            });
+            return false;
+        };
+        !found.is_empty()
     }
 }
 

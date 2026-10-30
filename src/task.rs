@@ -81,15 +81,36 @@ pub struct TaskConfig {
     worktrees: Option<String>,
 }
 
-/// Exit 2 when the new worktree at `path` lacks the project's folder `dir`, where a
-/// sub-project's bootstrap runs and its server serves. `what` names the commit and the likely
-/// cause, as `origin/main: commit and push it, or pass --from REF`; `sparse` adds the patterns.
-fn check_folder(path: &Path, dir: &Path, what: &str, sparse: bool) -> Result<()> {
-    if !project::folder(path, dir).is_dir() {
-        let or = if sparse { ", or the sparse patterns leave it out" } else { "" };
-        return Err(usage(format!("{} is not in {what}{or}", dir.display())));
+/// The project's folder `dir` in a new worktree, where a sub-project's bootstrap runs and its
+/// server serves; `of` names the commit in an error, and `hint` says what to do when the commit
+/// lacks the folder.
+struct Folder<'a> {
+    dir: &'a Path,
+    of: &'a str,
+    hint: &'a str,
+}
+
+/// Exit 2 when the new worktree at `path` of `target` lacks the folder: git tells whether the
+/// commit lacks it or the sparse patterns leave it out.
+fn check_folder(path: &Path, target: &str, folder: &Folder) -> Result<()> {
+    if project::folder(path, folder.dir).is_dir() {
+        return Ok(());
     }
-    Ok(())
+    let dir = folder.dir.display();
+    Err(usage(match git(path, &["cat-file", "-e", &format!("{target}:{dir}")]) {
+        Ok(_) => format!("the sparse patterns leave {dir} out"),
+        Err(_) => format!("{dir} is not in {}: {}", folder.of, folder.hint),
+    }))
+}
+
+/// `error` followed by `note`, as a new message with the error's exit code.
+fn noted(error: anyhow::Error, note: &str) -> anyhow::Error {
+    let message = format!("{error:#}; {note}");
+    match error.downcast_ref() {
+        Some(crate::output::Fail::Usage(_)) => usage(message),
+        Some(crate::output::Fail::Missing(_)) => crate::output::missing(message),
+        None => anyhow!(message),
+    }
 }
 
 /// A failed `prepare`: before the bootstrap, when nothing of the task is in the worktree yet,
@@ -108,21 +129,19 @@ impl From<Unprepared> for anyhow::Error {
 }
 
 /// Readies the new worktree at `path`, added with `--no-checkout` when there are sparse
-/// `patterns`: sets them and checks out `target`, checks that it holds the project's folder
-/// `dir` (`what` names the commit and the cause in the error), and runs the bootstrap `commands` in that
-/// folder. `grouped`, for a temporary worktree, runs them in a process group of their own and
-/// starts none after a signal.
+/// `patterns`: sets them and checks out `target`, checks that it holds the project's `folder`,
+/// and runs the bootstrap `commands` there. `grouped`, for a temporary worktree, runs them in a
+/// process group of their own and starts none after a signal.
 fn prepare(
     path: &Path,
     target: &str,
     patterns: &[String],
-    dir: &Path,
-    what: &str,
+    folder: &Folder,
     commands: &[String],
     grouped: bool,
 ) -> Result<(), Unprepared> {
     sparse_checkout(path, target, patterns)
-        .and_then(|_| check_folder(path, dir, what, !patterns.is_empty()))
+        .and_then(|_| check_folder(path, target, folder))
         .map_err(Unprepared::Checkout)?;
     if grouped && process::interrupted() != 0 {
         return Err(Unprepared::Checkout(anyhow!("interrupted")));
@@ -131,7 +150,7 @@ fn prepare(
         true => Some(start_group(path).map_err(Unprepared::Bootstrap)?),
         false => None,
     };
-    bootstrap(&project::folder(path, dir), commands, group).map_err(Unprepared::Bootstrap)
+    bootstrap(&project::folder(path, folder.dir), commands, group).map_err(Unprepared::Bootstrap)
 }
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
@@ -460,11 +479,13 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
     }
     add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
-    let what = match from {
-        None => format!("origin/{base}: commit and push it, or pass --from REF"),
-        Some(_) => format!("{base}: an older commit; pass another --from REF"),
+    let of = match from {
+        None => format!("origin/{base}"),
+        Some(from) => from.to_owned(),
     };
-    match prepare(path, branch, &patterns, &task.dir, &what, &config.bootstrap, false) {
+    let hint = "commit it (and push it, for a branch of origin), or pass another --from REF";
+    let folder = Folder { dir: &task.dir, of: &of, hint };
+    match prepare(path, branch, &patterns, &folder, &config.bootstrap, false) {
         Ok(()) => {}
         Err(Unprepared::Checkout(error)) => {
             // Nothing of the task is in the new worktree yet, so undoing it lets a rerun start
@@ -477,10 +498,10 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
                 }
                 Err(_) => format!("removed the new worktree, the branch {branch} stays"),
             };
-            return Err(error.context(note));
+            return Err(noted(error, &note));
         }
         Err(Unprepared::Bootstrap(error)) => {
-            return Err(error.context(format!("the worktree stays at {path_text}")));
+            return Err(noted(error, &format!("the worktree stays at {path_text}")));
         }
     }
     let head = git(path, &["rev-parse", "HEAD"])?;
@@ -855,8 +876,9 @@ fn add_temporary(
     add.extend([path_text.as_ref(), commit]);
     git(root, &add)?;
     let path = &worktree.path;
-    let what = format!("{what}: an older commit");
-    prepare(path, commit, &config.sparse, folder, &what, &config.bootstrap, true)?;
+    let hint = "commit it (and push it, for a branch of origin), or compare another REF";
+    let folder = Folder { dir: folder, of: what, hint };
+    prepare(path, commit, &config.sparse, &folder, &config.bootstrap, true)?;
     Ok(worktree)
 }
 
@@ -1620,11 +1642,11 @@ fn candidate(ctx: &Ctx, name: Option<&str>, onto: Option<&str>) -> Result<()> {
     add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
     let dir = &project.dir;
-    let what = format!("the candidate {}: commit it", short(&commit));
-    let prepared = prepare(path, &commit, &config.sparse, dir, &what, &config.bootstrap, false);
+    let of = format!("the candidate {}", short(&commit));
+    let folder = Folder { dir, of: &of, hint: "commit it" };
+    let prepared = prepare(path, &commit, &config.sparse, &folder, &config.bootstrap, false);
     if let Err(error) = prepared {
-        let error = anyhow::Error::from(error);
-        return Err(error.context(format!("the candidate stays at {path_text}")));
+        return Err(noted(error.into(), &format!("the candidate stays at {path_text}")));
     }
     let project = sub_folder(path, dir);
     let path = path.clone();
@@ -1642,7 +1664,7 @@ fn candidate(ctx: &Ctx, name: Option<&str>, onto: Option<&str>) -> Result<()> {
 /// A sub-project's folder `dir` in the new worktree at `path`, where its task commands run;
 /// None at the top.
 fn sub_folder(path: &Path, dir: &Path) -> Option<PathBuf> {
-    (!dir.as_os_str().is_empty()).then(|| path.join(dir))
+    (!dir.as_os_str().is_empty()).then(|| project::folder(path, dir))
 }
 
 /// The `project: FOLDER` line of `start` and `candidate` in a sub-project.

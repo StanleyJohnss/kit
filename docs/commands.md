@@ -25,7 +25,8 @@ come from the transcript study described there.
   exit 2, except `kit doctor`, which reports it, `kit sessions`, which does not read it, and
   the other commands that never read it, which print a warning, so a stray broken `kit.toml`
   in a folder does not stop them: `kit pr`, `kit issue`, `kit replace`, `kit img`,
-  `kit gallery`, `kit run`, `kit ssh` and `kit wait`. Keys:
+  `kit gallery`, `kit run`, `kit ssh`, `kit wait`, `kit dev stop`, `kit dev ls` and
+  `kit film`. Keys:
   - `name`: the project name, for the consent key among others;
   - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
     included), `kit probe`, `kit site check` and `kit render` put in place before the page's
@@ -1863,12 +1864,13 @@ take the top's `branch_prefix` and `worktrees`. The task's worktree is still a w
 whole repository, and `worktrees` stays relative to the main checkout. `sparse` patterns are
 relative to the repository root, so a sub-project lists its own folder
 (`/landings/sundial/`). `bootstrap` runs in the sub-project's folder of the new worktree. When
-that folder is not in the new worktree, start exits 2 with the likely cause, such as
-`landings/new is not in origin/main: commit and push it, or pass --from REF` (with `--from`,
-an older commit; with sparse patterns, also that they leave it out), and removes the worktree
-and the branch it made; `kit task candidate` exits 2 the same way (`commit it`) and keeps its
-worktree, as its other failures do, and `kit shot --compare` exits 2 (`an older commit`) and
-removes its temporary worktree. start and candidate print the sub-project's folder in the new
+that folder is not in the new worktree, start exits 2 with the cause git gives: when the
+commit lacks the folder (`git cat-file -e REF:FOLDER` fails), `landings/new is not in
+origin/main: commit it (and push it, for a branch of origin), or pass another --from REF`,
+else `the sparse patterns leave landings/new out`. It removes the worktree and the branch it
+made. `kit task candidate` exits 2 the same way (`commit it`) and keeps its worktree, as its
+other failures do, and `kit shot --compare` exits 2 (`... or compare another REF`) and removes
+its temporary worktree. start and candidate print the sub-project's folder in the new
 worktree, where its task commands run, on a line `project: FOLDER`, and as `project` in
 `--json`.
 

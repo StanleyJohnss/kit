@@ -123,8 +123,8 @@ impl Up {
     }
 }
 
-/// Starts server `name` of the project in the worktree at `root` and waits until it answers, or
-/// waits for the one that worktree already runs.
+/// Starts server `name` of the project at `root`, the project root of a worktree, and waits
+/// until it answers, or waits for the one already running under that root's hash.
 fn up(project: &Project, root: &Path, name: &str, timeout: u64) -> Result<Up> {
     let key = key(root, name)?;
     let (command, ready) = spec(project, name)?;
@@ -523,7 +523,7 @@ fn project(ctx: &Ctx) -> Result<&Project> {
     project.ok_or_else(|| usage("kit dev runs in a git worktree or a directory with kit.toml"))
 }
 
-/// The pidfile name of server `name` in the worktree at `root`.
+/// The pidfile name of server `name` of the project at `root`: `dev-<root hash>-NAME`.
 fn key(root: &Path, name: &str) -> Result<String> {
     let valid = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     if name.is_empty() || !name.chars().all(valid) {

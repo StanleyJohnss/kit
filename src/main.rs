@@ -193,7 +193,10 @@ impl Ctx {
                 | Command::Gallery(_)
                 | Command::Run(_)
                 | Command::Ssh(_)
-                | Command::Wait(_) => {
+                | Command::Wait(_)
+                | Command::Dev(dev::Command::Stop { .. } | dev::Command::Ls)
+                | Command::Film(_)
+                | Command::WebkitCheck(_) => {
                     eprintln!("kit: warning: {}: {error}; not read here", path.display());
                 }
                 _ => return Err(output::usage(format!("{}: {error}", path.display()))),
