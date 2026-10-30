@@ -130,11 +130,14 @@ pub struct View {
     pub dark: bool,
 }
 
+/// Widths under this are a phone's: device pixel ratio 2, and `kit site check` emulates a phone.
+pub const PHONE: u32 = 600;
+
 impl View {
     /// A view at the device pixel ratio the projects' scripts used unless `dpr` gives one: 2 for
-    /// widths under 600, else 1.
+    /// widths under PHONE, else 1.
     pub fn new(width: u32, height: u32, dpr: Option<f64>, mobile: bool, dark: bool) -> View {
-        let dpr = dpr.unwrap_or(if width < 600 { 2.0 } else { 1.0 });
+        let dpr = dpr.unwrap_or(if width < PHONE { 2.0 } else { 1.0 });
         View { width, height, dpr, mobile, dark }
     }
 }

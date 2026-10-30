@@ -14,7 +14,7 @@ use crate::gitea::{
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
-use crate::{Ctx, checks};
+use crate::{Ctx, checks, merge};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -39,12 +39,16 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = State::Open)]
         state: State,
     },
-    /// Print whether a PR is merged and mergeable, its head and base SHAs and its URL.
+    /// Print whether a PR is merged and mergeable, its head and base SHAs, its line counts and
+    /// its URL; the files that conflict when it is open and not mergeable.
     Show {
         /// [default: the PR of the current branch]
         number: Option<u64>,
         #[arg(long)]
         comments: bool,
+        /// Print the PR's description under its line.
+        #[arg(long)]
+        body: bool,
     },
     /// Add a comment with this file's text.
     Comment {
@@ -109,10 +113,17 @@ pub struct MergeArgs {
 #[derive(Deserialize, Serialize)]
 struct Pull {
     number: u64,
+    #[serde(default)]
+    title: String,
     state: String,
     merged: bool,
     #[serde(default)]
     mergeable: bool,
+    #[serde(default)]
+    draft: bool,
+    additions: Option<u64>,
+    deletions: Option<u64>,
+    changed_files: Option<u64>,
     html_url: String,
     #[serde(skip_serializing)]
     body: Option<String>,
@@ -190,20 +201,30 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             read(&repo, number)?;
             comment(&repo, number, &text)?.print(ctx.json)
         }
-        Command::Show { number, comments: with_comments } => {
+        Command::Show { number, comments: with_comments, body: with_body } => {
             let pr = match number {
                 Some(number) => read(&repo, number)?,
                 None => {
                     let branch = git(&repo.root, &["symbolic-ref", "--short", "-q", "HEAD"])
                         .map_err(|_| usage("HEAD is detached: give the PR number"))?;
-                    of_branch(&repo, &branch)?.ok_or_else(|| {
+                    let found = of_branch(&repo, &branch)?.ok_or_else(|| {
                         usage(format!("{branch} has no PR in {}: give the PR number", repo.slug))
-                    })?
+                    })?;
+                    // The list Gitea gives has no line counts.
+                    read(&repo, found.number)?
                 }
             };
             let comments = if with_comments { comments(&repo, pr.number)? } else { Vec::new() };
+            let blocked = !pr.merged && pr.state == "open" && !pr.mergeable;
+            let conflicts = if blocked { conflicts(&repo, &pr) } else { None };
             if ctx.json {
                 let mut value = serde_json::to_value(&pr)?;
+                if with_body {
+                    value["body"] = pr.body.as_deref().unwrap_or_default().into();
+                }
+                if let Some(conflicts) = &conflicts {
+                    value["conflicts"] = serde_json::to_value(conflicts)?;
+                }
                 if with_comments {
                     value["comments"] = serde_json::to_value(&comments)?;
                 }
@@ -213,12 +234,31 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 Some(sha) if pr.merged => format!("merged {sha}"),
                 _ if pr.merged => "merged".into(),
                 _ if pr.state != "open" => pr.state.clone(),
+                // Gitea reports a draft (a WIP title) not mergeable, conflicts or not.
+                _ if pr.draft => match conflicts.as_deref() {
+                    Some([]) => "open draft: no conflict here".into(),
+                    Some(files) => format!("open draft: conflicts in {}", files.join(", ")),
+                    None => "open draft".into(),
+                },
                 _ if pr.mergeable => "open mergeable".into(),
-                _ => "open not mergeable".into(),
+                _ => match conflicts.as_deref() {
+                    Some([]) => {
+                        "open not mergeable: no conflict here, Gitea may still be checking".into()
+                    }
+                    Some(files) => format!("open not mergeable: conflicts in {}", files.join(", ")),
+                    None => "open not mergeable".into(),
+                },
             };
             let (head, base) = (&pr.head, &pr.base);
+            let size = match (pr.additions, pr.deletions, pr.changed_files) {
+                (Some(added), Some(deleted), Some(files)) => {
+                    let s = if files == 1 { "" } else { "s" };
+                    format!("+{added} -{deleted} in {files} file{s}  ")
+                }
+                _ => String::new(),
+            };
             println!(
-                "#{} {status}  head {} {}  base {} {}  {}",
+                "#{} {status}  head {} {}  base {} {}  {size}{}",
                 pr.number,
                 head.branch(),
                 head.sha,
@@ -226,6 +266,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 base.sha,
                 pr.html_url
             );
+            let body = pr.body.as_deref().unwrap_or_default().trim_end();
+            if with_body && !body.trim_start().is_empty() {
+                println!("\n{body}");
+            }
             print_comments(&comments);
             Ok(())
         }
@@ -267,6 +311,29 @@ pub fn close_open(repo: &Repo, branch: &str) -> Result<Option<Done>> {
     }
 }
 
+/// The files that conflict when the head Gitea reports merges into its base, predicted with
+/// `git merge-tree` when both commits are here; kit fetches nothing, so `pr show` stays a read.
+/// None, after a warning, when kit cannot tell.
+fn conflicts(repo: &Repo, pr: &Pull) -> Option<Vec<String>> {
+    let (root, head, base) = (&repo.root, &pr.head.sha, &pr.base.sha);
+    let present = |sha: &str| git(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok();
+    if !present(head) || !present(base) {
+        eprintln!("kit: warning: run `git fetch origin` to see which files conflict");
+        return None;
+    }
+    match merge::predict(root, base, head) {
+        Ok(Ok(prediction)) => Some(prediction.conflicts),
+        Ok(Err(error)) => {
+            eprintln!("kit: warning: cannot predict the merge of #{}: {error}", pr.number);
+            None
+        }
+        Err(error) => {
+            eprintln!("kit: warning: cannot predict the merge of #{}: {error:#}", pr.number);
+            None
+        }
+    }
+}
+
 fn path(number: u64) -> String {
     format!("repos/{{owner}}/{{repo}}/pulls/{number}")
 }
@@ -305,9 +372,9 @@ struct Opened {
     head_sha: String,
 }
 
-/// `body` with a new "## Checks" section from this repository's kit test runs on `sha`.
-fn with_checks(root: &Path, body: &str, sha: &str) -> Result<String> {
-    Ok(checks::put_section(body, &checks::section(&checks::load(root)?, sha)))
+/// `body` with a new "## Checks" section from `runs`, this machine's kit test runs, on `sha`.
+fn with_checks(runs: &[checks::Run], body: &str, sha: &str) -> String {
+    checks::put_section(body, &checks::section(runs, sha))
 }
 
 fn open(
@@ -340,8 +407,9 @@ fn open(
     let new_title = title.clone();
     let title = title.unwrap_or_else(|| first.to_owned());
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
+    // Before the push, so records kit cannot read stop it before anything changes.
     if with_checks_section {
-        body = with_checks(root, &body, &head_sha)?;
+        body = with_checks(&checks::load(root)?, &body, &head_sha);
     }
     git(root, &["push", "-q", "-u", "origin", &branch])?;
     let (pr, action) = match find_open(repo, &branch, base)? {
@@ -483,7 +551,7 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     }
     if args.checks {
         let body = change["body"].as_str().or(pr.body.as_deref()).unwrap_or_default();
-        change["body"] = with_checks(&repo.root, body, &pr.head.sha)?.into();
+        change["body"] = with_checks(&checks::load(&repo.root)?, body, &pr.head.sha).into();
     }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();
