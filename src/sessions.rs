@@ -104,19 +104,19 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Cmds(args) => args.count.all,
         Command::Scripts(args) => args.all,
     };
-    let name = |root: &Path| -> Result<String> {
+    let named = |root: &Path| -> Result<String> {
         let home = home()?.to_string_lossy().into_owned();
         Ok(transcripts::project(&root.to_string_lossy(), &home))
     };
     let name = match project {
         Some(_) if all => return Err(usage("--all and --project exclude each other")),
         Some(value) if value.is_dir() => Some(match &ctx.project {
-            Some(found) => name(&found.root)?,
-            None => name(&absolute(&env::current_dir()?.join(value)))?,
+            Some(found) => named(&found.root)?,
+            None => named(&absolute(&env::current_dir()?.join(value)))?,
         }),
         Some(value) => Some(value.to_string_lossy().into_owned()),
         None if all => None,
-        None => ctx.project.as_ref().map(|found| name(&found.root)).transpose()?,
+        None => ctx.project.as_ref().map(|found| named(&found.root)).transpose()?,
     };
     let scope = Scope(name.map(|project| Only { project, found: AtomicBool::new(false) }));
     match command {
@@ -126,7 +126,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
     }
 }
 
-/// The project whose sessions are read, or every project.
+/// The project whose entries are read, or every project.
 struct Scope(Option<Only>);
 
 impl Scope {
@@ -138,7 +138,7 @@ impl Scope {
         self.only().map(|only| only.project.as_str())
     }
 
-    /// Whether the files read held a session of the project; None for every project.
+    /// Whether the files read held an entry of the project; None for every project.
     fn seen(&self) -> Option<bool> {
         self.only().map(|only| only.found.load(Ordering::Relaxed))
     }
@@ -151,12 +151,12 @@ impl Scope {
         }
     }
 
-    /// The line for no results. A project with no session at all is another machine's, since
+    /// The line for no results. A project with no entry at all is another machine's, since
     /// each machine keeps only its own transcripts, or a mistyped name.
     fn none(&self, what: &str, files: usize) -> String {
         match self.name() {
             Some(name) if self.seen() == Some(false) => format!(
-                "no sessions of project {name} in {files} files read on this machine \
+                "no entries of project {name} in {files} files read on this machine \
                  (transcripts are per machine; check the name)"
             ),
             _ => format!("no {what} in {}", self.read(files)),
@@ -164,9 +164,10 @@ impl Scope {
     }
 }
 
-/// Whether an item is not older than `--since`.
-fn wanted(item: &Item, since: Option<u64>) -> bool {
-    since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since))
+/// Whether an item belongs to the scope and is not older than `--since`.
+fn wanted(item: &Item, scope: &Scope, since: Option<u64>) -> bool {
+    scope.name().is_none_or(|name| name == item.project)
+        && since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since))
 }
 
 fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
@@ -221,7 +222,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     let CmdsArgs { count: args, matching } = args;
     let sources = sources(args.since)?;
     let pieces = transcripts::scan(&sources, None, scope.only(), |_, item| {
-        if !wanted(&item, args.since) {
+        if !wanted(&item, scope, args.since) {
             return None;
         }
         match item.role {
@@ -433,7 +434,7 @@ const SCRIPTS: [&str; 11] =
 fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
     let sources = sources(args.since)?;
     let found = transcripts::scan(&sources, None, scope.only(), |source, item| {
-        if !wanted(&item, args.since) || item.role != Role::Command {
+        if !wanted(&item, scope, args.since) || item.role != Role::Command {
             return None;
         }
         let mut writes = Vec::new();
@@ -639,7 +640,8 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     let found = Mutex::new(Kept { best: HashMap::new(), top: BTreeMap::new() });
     transcripts::scan(&sources, Some(&args.pattern), scope.only(), |source, item| {
-        if !args.parts.is_empty() && !args.parts.contains(&item.role) || !wanted(&item, args.since)
+        if !args.parts.is_empty() && !args.parts.contains(&item.role)
+            || !wanted(&item, scope, args.since)
         {
             return None::<()>;
         }
@@ -682,7 +684,8 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     let matches = top.into_values().collect::<Vec<_>>();
     if ctx.json {
         return print_json(&json!({
-            "matches": matches, "rest": rest, "project": scope.name(), "seen": scope.seen(), "read": sources.len()
+            "matches": matches, "rest": rest,
+            "project": scope.name(), "seen": scope.seen(), "read": sources.len()
         }));
     }
     for found in &matches {

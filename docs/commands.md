@@ -1987,18 +1987,18 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
-`grep`, `cmds` and `scripts` read the sessions of one project: `--project`'s, else the project
+`grep`, `cmds` and `scripts` read the entries of one project: `--project`'s, else the project
 around the current directory. Outside any project (`~/dev`, a Claude job folder) and with
-`--all` they read every project; `--all` with `--project` exits 2. A file of another project is
-left after its first line that names the session's working directory. The last line names the
-scope and counts the files read, which are all the files of the `--since` window whatever the
-scope; `--json` adds `project` (the name, or `null` for every project), `seen` (whether the
-files read hold a session of the project, `null` for every project) and `read` (the files
-read). Each machine keeps only its own transcripts (box's sessions on box, the Mac's on the
-Mac), so a project worked on only on the Mac (verifio, folio) has no sessions on box. When the
-files read hold no session of the project, whatever its age, the last line says `no sessions of
-project verifio in 1141 files read on this machine (transcripts are per machine; check the
-name)`, and kit exits 0.
+`--all` they read every project; `--all` with `--project` exits 2. A Codex file of another
+project is left at its `session_meta` line. The last line names the scope and counts the files
+read, which are all the files of the `--since` window whatever the scope; `--json` adds
+`project` (the name, or `null` for every project), `seen` (whether the files read hold an entry
+of the project, of any age and whether or not it matches, `null` for every project) and `read`
+(the files read). Each machine keeps only its own transcripts (box's sessions on box, the Mac's
+on the Mac), so a project worked on only on the Mac (verifio, folio) has no entries on box.
+When the files read hold no entry of the project, the last line says `no entries of project
+verifio in 1151 files read on this machine (transcripts are per machine; check the name)`, and
+kit exits 0.
 
 ```
 $ kit sessions grep 'kit shot' --since 3d --project acme-dashboard --in commands --limit 2
@@ -2020,10 +2020,11 @@ prints the transcript entries that hold PATTERN, newest first:
 - `--since` takes `14d`, `12h` or a UTC date (`2026-10-20`). Files modified earlier are not
   opened, and entries older than that are left out.
 - `--project` takes a project's name, or a folder. A transcript's project is the folder under
-  `~/dev` of the working directory its session starts in (Claude's first line with a `cwd`,
-  Codex's `session_meta`), else the last folder; a worktree under `.claude/worktrees/`
-  belongs to its repository. A folder is named by the same rule, from the root of the project
-  kit finds there, else from the folder itself; the current directory, from its project's root.
+  `~/dev` of its working directory (each Claude line's top-level `cwd`, a Codex session's
+  `session_meta`; an empty one is no project), else the last folder; a worktree under
+  `.claude/worktrees/` belongs to its repository. A folder is named by the same rule, from the
+  root of the project kit finds there, else from the folder itself; the current directory, from
+  its project's root.
 - `--in` limits the search to `prompts` (what the user or the launching agent typed),
   `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
   another tool, such as Write's path and content) and `output` (what a call returned). A Codex
