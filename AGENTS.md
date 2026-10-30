@@ -7,12 +7,26 @@ and waits, site checks, test selection, remote scripts and deploys. Codex and Cl
 read this file on top of their global instructions. The command specification is
 [docs/commands.md](docs/commands.md).
 
+## Purpose
+
+`kit` exists to cut what agents spend of the owner's subscription limits. A tool agents call is
+written, debugged and tested once, so an agent spends one command and a few lines of output where
+it used to write, run and fix a scratch script every time. It also makes development, tests and
+deploys faster: waits, retries, cleanup and the choice of what to run happen inside `kit`, not in
+agent turns. And it gives better results: a script written on the spot misses the edge cases a
+maintained tool has already met and fixed. Judge each feature by these three: fewer agent
+commands and tokens, less time and machine load, fewer wrong results.
+
 ## Owner's decisions
 
 - Development tooling only, no shared product code.
 - Gitea commands live in `kit`, not in box.
 - `kit` runs on box (Linux x86_64) and on the owner's Mac.
 - Rust: one binary, light and fast.
+- Box works on its own: the owner drives it from the Telegram Mini App with the Mac switched off,
+  so no feature on box may need the Mac, reach it or wait for it (2026-10-30).
+- Browser engines: Chromium by default, and WebKit. No Safari, which runs only on Apple systems,
+  and no Firefox (2026-10-30).
 
 ## Why
 
@@ -140,6 +154,23 @@ Each PR is up to ~500 lines and delivers a working step.
 11. `kit shot --pages` with `kit img diff` of two folders; `--serve` after step 4 and the
     `kit shot` flags.
 12. `kit replace`.
+
+The owner chose steps 13 to 19 on 2026-10-30 from a study of the agent transcripts of the last 30
+days; they close the open issues of that day (#40, #73, #75, #78, #83, #89, #93, #94).
+
+13. `kit run`: a build or test program with its whole output in a log and the errors of the cut
+    middle printed, sharing the output handling with `kit ssh run` and `kit test`.
+14. Task branches: `kit task sync` and `sync --check`, `kit task land --drop`,
+    `kit task start --from REF`.
+15. The page layer: `--clock` and `--timezone` (#94), the `route` step, and `--engine webkit` on
+    `kit shot`, `kit probe` and `kit site check`. The three are planned together, so the clock
+    and the routes are written once for both engines.
+16. `kit ssh read` modes: `--ls`, `--status`, `--disk`, `--ps`, and `--grep` over a directory.
+17. Small fixes: `kit film look URL` (#73), `kit pr show --body`, `[[step]]` in steps files,
+    `kit wait --changed`, `--quiet` and `--ref`.
+18. The review follow-ups of #40 and #93, and the bugs #75, #83 and #89.
+19. The gaps of #78, except `kit fetch --static` (the owner declined it on 2026-10-30) and
+    Firefox.
 
 After step 1:
 
