@@ -449,12 +449,18 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         others = other_pages(&other.url)?;
     }
     pages.extend(others);
+    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion);
+    // Steps open their own URLs, the target's only when they start on it.
+    let opened: Vec<&String> = steps.as_ref().map_or(vec![&url], |steps| steps.urls().collect());
+    for url in opened.into_iter().chain(pages.iter().map(|(url, _)| url)) {
+        page::check_cookies(&setup, url)?;
+    }
     let load = Load {
         url,
         wait_for: args.wait_for,
         settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
         timeout: Duration::from_secs(args.timeout),
-        setup: page::setup(ctx.project.as_ref(), args.reduced_motion),
+        setup,
     };
     Ok(Plan {
         chromium,

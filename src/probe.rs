@@ -241,6 +241,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         timeout: Duration::from_secs(args.timeout),
         setup: page::setup(ctx.project.as_ref(), args.reduced_motion),
     };
+    page::check_cookies(&load.setup, &load.url)?;
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let options = serde_json::json!({ "selects": args.select, "styles": styles, "crops": shown });
     let script = format!("({PROBE})({options})");

@@ -24,16 +24,21 @@ come from the transcript study described there.
     - `storage`, more `localStorage` items, set after consent at the start of every document,
       so a page that changes them gets kit's values back on its next load;
     - `cookies`, session cookies with the path `/` for the origin of each http or https page
-      kit opens, set before it loads, and Secure on https and loopback origins, so
-      `__Secure-` and `__Host-` names work there;
+      kit opens, set before it loads, and Secure on https and loopback origins. Names that
+      start with `__Secure-`, `__Host-` or `__Http-`, in any case, work only there: on another
+      plain-http origin `kit shot`, `kit probe` and `kit site check` exit 2 before the browser
+      starts (`__Host-sid needs https or a loopback host, not http://example.test`). Names
+      that start with `__Http-` or `__Host-Http-` are HttpOnly, so the page's scripts don't
+      see them;
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
       `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
       `kit render` has no such flag and follows the key, so a template's
       `prefers-reduced-motion` rules apply under it.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
-    a cookie Chromium would refuse: `;`, a control character or whitespace at the ends of its
-    name or value, or `=` in its name:
+    a cookie Chromium would refuse on any origin: `;`, a control character or whitespace at the
+    ends of its name or value, `=` in its name, more than 4096 bytes of name and value, or an
+    empty name with a value that is empty, holds `=` or starts with one of the prefixes above:
 
     ```toml
     [page]

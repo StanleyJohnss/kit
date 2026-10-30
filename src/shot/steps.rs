@@ -202,6 +202,13 @@ pub struct Steps {
     selectors: Vec<(String, String)>,
 }
 
+impl Steps {
+    /// The URLs the steps open, in their order.
+    pub fn urls(&self) -> impl Iterator<Item = &String> {
+        self.stages.iter().map(|stage| &stage.url)
+    }
+}
+
 /// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
 /// capture of the one view also writes strips named `-part1`, `-part2`…
 pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {

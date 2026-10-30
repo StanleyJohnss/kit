@@ -188,6 +188,10 @@ fn browse(
     let options = serde_json::json!({ "forbidden": forbidden, "dashes": dashes });
     let script = format!("({CHECKS})({options})");
     let setup = page::setup(ctx.project.as_ref(), reduced_motion);
+    // A visit's error becomes a page's problem, so a cookie Chromium refuses exits 2 here.
+    for url in &urls {
+        page::check_cookies(&setup, url.as_str())?;
+    }
     let chromium = tools::chromium().map_err(missing)?;
     let slot = slot::browser(timeout)?;
     let reports = browser::run(&chromium.path, timeout, &[], async |browser| {
