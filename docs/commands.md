@@ -2370,8 +2370,8 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   `python3 -` for a `python` or `python3` shebang (`#!/usr/bin/env python3`) or a `.py` file
   without a shebang. The shebang decides over the extension: a `bash` or `sh` shebang runs with
   bash, also in a `.py` file, and so does a script with neither. Any other shebang, `python2`
-  and `node` among them, and a script that cannot be read, exit 2. A host without bash, such
-  as Alpine, needs a Python script.
+  and `node` among them, and a script that cannot be read, exit 2. A shell script, also
+  one with a `#!/bin/sh` shebang, needs bash on the host, which Alpine lacks unless installed.
   The shebang's options go before the `-s` or `-`: `#!/bin/bash -e` runs
   `bash -O extglob -e -s`, `#!/usr/bin/env -S bash -euo pipefail` runs
   `bash -O extglob -euo pipefail -s`, `#!/usr/bin/python3 -u` runs `python3 -u -`; an option
@@ -2452,7 +2452,8 @@ quoting of its own:
   `2026-02-30` or `24:00`, a date before 1970-01-02 (on a host east of UTC an earlier date can
   fall before the epoch), and either with `--file`, exit 2. `-i` matches `--grep` regardless
   of case. A filter that matches nothing exits 0; a missing container or file fails with the
-  host's message and its exit code (grep's 2 for a missing file with `--grep`).
+  host's message and its exit code (grep's 2 for a missing file with `--grep`). With `--grep`
+  the exit code is grep's error, else that of a failing `docker logs`, else that of `tail`.
 
 The output is saved and printed as `ssh run` does it, with the same ALIAS check, log name,
 `--timeout` and signals; kit prints up to N + 20 lines (a journal's boot lines and errors)

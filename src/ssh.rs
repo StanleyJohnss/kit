@@ -258,13 +258,12 @@ fn read(ctx: &Ctx, args: ReadArgs) -> Result<()> {
 /// shell reads it back as it was given. A filter that matches nothing exits 0; an error, such
 /// as a missing file or container or a bad pattern, keeps its code.
 fn remote_command(args: &ReadArgs) -> String {
-    if let Some(unit) = &args.unit {
-        return journal(args, unit);
+    match (&args.unit, &args.container, &args.file) {
+        (Some(unit), _, _) => journal(args, unit),
+        (_, Some(name), _) => container(args, name),
+        (_, _, Some(path)) => file(args, path),
+        (None, None, None) => unreachable!("clap requires --unit, --container or --file"),
     }
-    if let Some(name) = &args.container {
-        return container(args, name);
-    }
-    file(args, args.file.as_deref().unwrap_or_default())
 }
 
 /// `grep -E [-i] -e REGEX` for `--grep`.
@@ -285,15 +284,22 @@ fn times(args: &ReadArgs, form: fn(&Time) -> String) -> String {
     flags
 }
 
-/// Keeps the last lines of `filter`, a command that ends in grep, and exits with grep's code,
-/// 0 when no line matched (grep's 1). POSIX sh has no `pipefail`, so the code leaves the
-/// pipeline through fd 3, which `$( )` reads, while tail writes to the output through fd 4.
-fn last_matches(filter: &str, lines: u64) -> String {
+/// Keeps the last lines that `grep` prints of `source`'s output, or of the file it names when
+/// there is no source, and exits with the first failure of grep, the source and tail, in that
+/// order, or 0; grep's 1 (no line matched) is no failure. grep goes first because its error
+/// kills the source with SIGPIPE. POSIX sh has no `pipefail`, so each stage writes its code,
+/// tagged `p`, `g` or `t`, to fd 3, which `$( )` reads, while tail writes to the output
+/// through fd 4.
+fn last_matches(source: Option<&str>, grep: &str, lines: u64) -> String {
+    let source = source.map_or(String::new(), |source| format!("{{ {source}; echo p$? >&3; }} | "));
     format!(
         "exec 4>&1\n\
-         s=$( {{ {{ {filter}; echo $? >&3; }} | tail -n {lines} >&4; }} 3>&1 )\n\
-         [ \"$s\" = 1 ] && s=0\n\
-         exit $s"
+         s=$( {{ {source}{{ {grep}; echo g$? >&3; }} | {{ tail -n {lines}; echo t$? >&3; }} >&4; }} 3>&1 )\n\
+         g= p= t=\n\
+         for x in $s; do\n\
+         case $x in g0|g1|p0|t0) ;; g*) g=${{x#g}} ;; p*) p=${{x#p}} ;; t*) t=${{x#t}} ;; esac\n\
+         done\n\
+         exit ${{g:-${{p:-${{t:-0}}}}}}"
     )
 }
 
@@ -339,10 +345,10 @@ fn container(args: &ReadArgs, name: &str) -> String {
         return format!("docker logs --timestamps --tail {lines}{since} -- {name} 2>&1");
     };
     // grep would filter out docker's own error for a missing container.
-    let filter = format!("docker logs --timestamps{since} -- {name} 2>&1 | {grep}");
+    let logs = format!("docker logs --timestamps{since} -- {name} 2>&1");
     format!(
         "docker inspect --type container --format . -- {name} >/dev/null || exit\n{}",
-        last_matches(&filter, lines)
+        last_matches(Some(&logs), &grep, lines)
     )
 }
 
@@ -356,7 +362,7 @@ fn file(args: &ReadArgs, path: &str) -> String {
         _ => quote(path),
     };
     match grep(args) {
-        Some(grep) => last_matches(&format!("{grep} -- {path}"), lines),
+        Some(grep) => last_matches(None, &format!("{grep} -- {path}"), lines),
         None => format!("tail -n {lines} -- {path}"),
     }
 }
