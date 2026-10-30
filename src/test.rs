@@ -871,13 +871,9 @@ fn run_stage(
     let started = Instant::now();
     let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command)];
     let mut sh = Command::new(&command[0]);
-    sh.args(&command[1..])
-        .envs(env)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file.try_clone()?)
-        .process_group(0);
+    sh.args(&command[1..]).envs(env).current_dir(root).stdin(Stdio::null());
+    sh.stdout(file.try_clone()?).stderr(file.try_clone()?);
+    process::own_group(&mut sh);
     if let Some(fd) = keep {
         // Cleared in the child only, so the stages that other threads start at the same time
         // do not inherit the lock.

@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output, Stdio};
 use std::thread::{self, JoinHandle};
@@ -367,13 +366,9 @@ fn run_fed(command: &mut Process, temp: Option<&Path>, input: Option<Vec<u8>>) -
     let signals = process::Signals::catch();
     let name = command.get_program().to_string_lossy().into_owned();
     let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
-    let mut child = command
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("starting {name}"))?;
+    command.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child =
+        process::own_group(command).spawn().with_context(|| format!("starting {name}"))?;
     if let (Some(mut pipe), Some(input)) = (child.stdin.take(), input) {
         // A program that fails before it reads everything closes the pipe; its log tells why.
         thread::spawn(move || drop(pipe.write_all(&input)));
