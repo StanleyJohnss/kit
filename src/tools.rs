@@ -6,7 +6,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -152,14 +151,9 @@ fn is_executable(path: &Path) -> bool {
 /// The version number a program prints for `arg`, such as `--version`. A program still running
 /// after 5 seconds is killed, with anything it started, and gives None.
 pub fn version(path: &Path, arg: &str) -> Option<String> {
-    let mut child = Command::new(path)
-        .arg(arg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
+    let mut command = Command::new(path);
+    command.arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = crate::process::own_group(&mut command).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
