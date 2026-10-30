@@ -14,7 +14,7 @@ use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, EventLoadingFailed, EventRequestWillBeSent, ResourceType, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    EventLifecycleEvent, FrameId, GetFrameTreeParams,
+    EventLifecycleEvent, FrameId, FrameTree, GetFrameTreeParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
     ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
@@ -421,7 +421,7 @@ pub async fn open<T>(
     set_cookies(page, load).await?;
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
-    let shown = page.execute(GetFrameTreeParams::default()).await?.result.frame_tree.frame;
+    let shown = frame_tree(page, deadline).await.context("the page stopped answering")??.frame;
     let shown_url = format!("{}{}", shown.url, shown.url_fragment.as_deref().unwrap_or_default());
     let same_document = same_document(&shown_url, &load.url);
     if same_document {
@@ -466,23 +466,41 @@ pub async fn open<T>(
     };
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
-    let tree = match page.execute(GetFrameTreeParams::default()).await {
-        Ok(reply) => reply.result.frame_tree,
+    match frame_tree(page, deadline).await {
+        Some(Ok(tree)) => {
+            let document = watch.document.lock().unwrap().0.clone();
+            if document.as_ref() != Some(tree.frame.loader_id.inner()) {
+                return Err(Stop::Reloaded(match value {
+                    Err(Stop::Failed(error) | Stop::Reloaded(Some(error))) => Some(error),
+                    _ => None,
+                }));
+            }
+        }
         // A step that failed says more than this.
-        Err(error) => return Err(value.err().unwrap_or_else(|| error.into())),
-    };
-    let document = watch.document.lock().unwrap().0.clone();
-    if document.as_ref() != Some(tree.frame.loader_id.inner()) {
-        return Err(Stop::Reloaded(match value {
-            Err(Stop::Failed(error) | Stop::Reloaded(Some(error))) => Some(error),
-            _ => None,
-        }));
+        Some(Err(error)) => return Err(value.err().unwrap_or_else(|| error.into())),
+        // A renderer that hangs after the work keeps what the work measured.
+        None if value.is_ok() => watch.warnings.lock().unwrap().push(
+            "the page stopped answering after kit's work, so a reload could not be ruled out"
+                .into(),
+        ),
+        None => {}
     }
     let value = value?;
     // The listeners take the errors already sent before the list is read.
     tokio::task::yield_now().await;
     let errors = errors.lock().unwrap().clone();
     Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
+}
+
+/// The page's frame tree, or None when the page does not answer by `deadline` (at least 2 s
+/// from now). A hung renderer would otherwise hold the request for chromiumoxide's 30 s.
+async fn frame_tree(page: &Page, deadline: Instant) -> Option<Result<FrameTree, CdpError>> {
+    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(2));
+    match tokio::time::timeout(left, page.execute(GetFrameTreeParams::default())).await {
+        Ok(Ok(reply)) => Some(Ok(reply.result.frame_tree)),
+        Ok(Err(CdpError::Timeout)) | Err(_) => None,
+        Ok(Err(error)) => Some(Err(error)),
+    }
 }
 
 /// The main frame's documents while a visit's work runs, so that a step that navigates can wait

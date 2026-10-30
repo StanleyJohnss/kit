@@ -302,7 +302,8 @@ Each capture:
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
-still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
+still busy at the timeout, fonts still loading then (kit gives them at least 5 seconds) and a
+page that stopped answering after the captures, so that a reload could not be ruled out. A
 page with no document by the timeout, a page that failed to load (with Chromium's network error
 such as `net::ERR_EMPTY_RESPONSE`), a `--wait-for` element that does not show up, a
 `--selector` with no match or no size and a `--clip` box outside the page are errors: kit lists
@@ -589,6 +590,8 @@ Flags:
   other widths stay. Crops end at `--timeout`, and the first crop that fails ends them for its
   width: the lines from it on have no path, a warning says
   `no crop for 4 of 6 findings at 390px, from a.btn on: …`, and the width's measurements stay.
+  A page that stops answering after the crops keeps them too, with the warning `the page
+  stopped answering after kit's work, so a reload could not be ruled out`.
 
 Each finding is a line that starts with its width:
 
