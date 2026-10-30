@@ -231,6 +231,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
             }
         };
         page::check_cookies(&browsing.setup, browsed.iter().map(String::as_str))?;
+        browsing.check_settings()?;
     }
     // Kept until the browser checks end, when a server kit started stops.
     let served = args.serve.as_deref().map(|name| dev::serve(ctx, name, "/")).transpose()?;
@@ -356,6 +357,31 @@ impl Browsing {
         let chromium = tools::chromium().map_err(missing)?;
         Ok(Browsing { widths, chromium, setup, script, timeout })
     }
+
+    /// Runs the checks once on a blank page, before a server starts or a sitemap is fetched, so
+    /// a pattern or selector the page cannot use exits 2 with nothing listening. Any other
+    /// failure is a warning and leaves the settings to the pages.
+    fn check_settings(&self) -> Result<()> {
+        let probe = || -> Result<Checked> {
+            let _slot = slot::browser(self.timeout)?;
+            page::run(&self.chromium.path, self.timeout, async |browser| {
+                let view = View::new(self.widths[0], 900, None, false, false);
+                let deadline = Instant::now() + self.timeout;
+                page::retry(browser, view, &self.setup, deadline, async |page| {
+                    checked(evaluate(page, self.script.clone()).await?)
+                })
+                .await
+            })?
+        };
+        match probe() {
+            Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => Err(error),
+            Err(error) => {
+                eprintln!("kit: [site] settings not checked on a blank page: {error:#}");
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+        }
+    }
 }
 
 /// Every page of the site at `base` in the browser, at each width.
@@ -364,14 +390,6 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
     let slot = slot::browser(timeout)?;
     let mut reports = page::run(&chromium.path, timeout, async |browser| {
-        // The settings are checked once on a blank page, so a bad one exits 2 even when no page
-        // loads.
-        let view = View::new(widths[0], 900, None, false, false);
-        let deadline = Instant::now() + timeout;
-        page::retry(browser, view, &setup, deadline, async |page| {
-            checked(evaluate(page, script.clone()).await?)
-        })
-        .await?;
         let mut reports = Vec::new();
         for url in &urls {
             let mut load = Load {

@@ -26,14 +26,13 @@
   const words = [];
   for (const word of forbidden) {
     const entry = word.trim();
-    const regex = /^\/(.*)\/([a-z]*)$/s.exec(entry);
+    // Anything else, such as /admin/login, is a plain word.
+    const regex = /^\/(.+)\/([imsu]*)$/s.exec(entry);
     if (!regex) {
       words.push([word, whole(entry)]);
       continue;
     }
     const [, source, flags] = regex;
-    const unknown = [...flags].filter((flag) => !'imsu'.includes(flag));
-    if (unknown.length) return { invalid: `[site] forbidden ${word}: flag ${unknown[0]}, not one of i, m, s, u` };
     let pattern;
     try {
       pattern = new RegExp(source, [...new Set(`${flags}giu`)].join(''));
@@ -47,11 +46,13 @@
     words.push([word, pattern]);
   }
   const allowed = allow.map((phrase) => whole(phrase.trim()));
-  // Every match of a global regex in `text` as [start, end], overlapping ones too.
+  // Every match of a global regex in `text` as [start, end], overlapping ones too. The next
+  // search starts a code point on: a `u` regex moves a start inside a surrogate pair back.
   function* occurrences(pattern, text) {
     pattern.lastIndex = 0;
-    for (let found; (found = pattern.exec(text)); pattern.lastIndex = found.index + 1) {
+    for (let found; (found = pattern.exec(text)); ) {
       yield [found.index, found.index + found[0].length];
+      pattern.lastIndex = found.index + (text.codePointAt(found.index) > 0xffff ? 2 : 1);
     }
   }
   // Playwright's clock (--clock) fakes performance, whose entries are then empty; kit's clock
