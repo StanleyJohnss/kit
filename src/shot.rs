@@ -20,7 +20,7 @@ use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_files, usage};
 use crate::page::{self, Browser, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
-use crate::{css, dev, process, slot, tools};
+use crate::{css, dev, process, serve, slot, tools};
 
 mod compare;
 mod steps;
@@ -258,8 +258,6 @@ struct Plan {
     /// current ones in `pages`.
     compare: Option<compare::Compare>,
     other: Option<compare::Other>,
-    /// With `--css`, the copy of the target that `load` opens.
-    copy: Option<css::Copy>,
 }
 
 /// What kit changes on the page before it captures it.
@@ -280,8 +278,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Some(slot) => (2, slot),
         None => (1, slot::browser(plan.load.timeout)?),
     };
-    // Written once the browser is about to start, and removed when the run ends.
-    let _copy = plan.copy.as_ref().map(css::Copy::write).transpose()?;
     if let Some(steps) = &plan.steps {
         let (entries, failure) = page::run(&plan.chromium, plan.load.timeout, {
             async |browser| steps::run(browser, &plan, steps).await
@@ -468,10 +464,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?,
         (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
-    // kit opens the copy with --css; the files are named after the target.
-    let copy = Some(&args.css).filter(|css| !css.is_empty());
-    let copy = copy.map(|css| css::Copy::new(&url, css)).transpose()?;
-    let open = copy.as_ref().map_or_else(|| url.clone(), |copy| copy.url.clone());
+    // With --css kit opens the target on its own server; the files are named after the target.
+    let open = if args.css.is_empty() { url.clone() } else { styled_url(ctx, &url, &args.css)? };
     let out = match &compare {
         Some(compare) => Some((compare.current.as_path(), false)),
         None => args.out.as_deref().map(|out| (out, named.is_some())),
@@ -584,8 +578,30 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         server,
         compare,
         other,
-        copy,
     })
+}
+
+/// `--css`: the URL of a local HTML target on kit's server in this process, which serves the
+/// project's root when the target lies in it, so links to `../` still resolve, or else the
+/// target's folder, and splices the stylesheets into every page as it is requested.
+fn styled_url(ctx: &Ctx, target: &str, paths: &[PathBuf]) -> Result<String> {
+    let parsed = url::Url::parse(target).ok().filter(|url| url.scheme() == "file");
+    let file = parsed.as_ref().and_then(|url| url.to_file_path().ok()).filter(|it| css::html(it));
+    let (Some(parsed), Some(file)) = (parsed, file.and_then(|file| file.canonicalize().ok()))
+    else {
+        return Err(usage("--css goes with a local .html or .htm file as the target"));
+    };
+    let css = css::stylesheets(paths)?;
+    let project = ctx.project.as_ref().and_then(|project| project.root.canonicalize().ok());
+    let folder = file.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let root = project.filter(|root| file.starts_with(root)).unwrap_or(folder);
+    let port = serve::styled(&root, css)?;
+    let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/"))?;
+    let parts = file.strip_prefix(&root).unwrap_or(&file).iter().map(|it| it.to_string_lossy());
+    url.path_segments_mut().map_err(|()| anyhow!("{target}: no path"))?.clear().extend(parts);
+    url.set_query(parsed.query());
+    url.set_fragment(parsed.fragment());
+    Ok(url.into())
 }
 
 /// `--pages`: the URL and files of each page of `[page] pages` on `base`, named as the files of

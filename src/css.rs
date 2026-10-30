@@ -1,11 +1,9 @@
 //! `--css FILE` of `kit shot` and `kit gallery`: shared stylesheets for local HTML fragments,
 //! with the files their `url(...)`s name embedded, put before the fragment's own styles.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use base64::Engine;
 
 use crate::output::usage;
@@ -66,22 +64,49 @@ fn stylesheet(path: &Path) -> Result<String> {
     let base = url::Url::from_directory_path(folder)
         .map_err(|()| usage(format!("--css {shown}: cannot make a file:// URL of its folder")))?;
     let (mut out, mut copied, mut at, mut import) = (String::new(), 0, 0, false);
+    // The depth of parentheses inside `image-set(`, where a string is a URL too.
+    let mut image_set = 0_usize;
     while at < css.len() {
         let rest = &css[at..];
-        // Comments and strings are text: a `url(` or `/*` in them is not one.
+        // Comments and other strings are text: a `url(` or `/*` in them is not one.
         if rest.starts_with("/*") {
             at += rest.find("*/").map_or(rest.len(), |end| end + 2);
             continue;
         }
         if let Some(quote @ ('"' | '\'')) = rest.chars().next() {
-            let unclosed = || rest.find('\n').unwrap_or(rest.len());
-            at += quoted(rest, quote).map_or_else(unclosed, |(_, end)| end);
+            let Some((value, end)) = quoted(rest, quote) else {
+                at += rest.find('\n').unwrap_or(rest.len());
+                continue;
+            };
+            if image_set > 0
+                && let Some(url) = resolved(&base, &value, &shown)
+            {
+                out.push_str(&css[copied..at]);
+                out.push_str(&format!("\"{}\"", url.replace('"', "%22")));
+                copied = at + end;
+            }
+            at += end;
             continue;
         }
-        import |= rest.get(..7).is_some_and(|word| word.eq_ignore_ascii_case("@import"));
-        let named = rest.get(..4).is_some_and(|word| word.eq_ignore_ascii_case("url("));
-        let word = css[..at].ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_');
-        let found = if named && !word { url_token(&rest[4..]) } else { None };
+        let before = &css[..at];
+        let word = before.ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_');
+        let starts =
+            |name: &str| rest.get(..name.len()).is_some_and(|it| it.eq_ignore_ascii_case(name));
+        let webkit = before
+            .get(at.saturating_sub(8)..)
+            .is_some_and(|it| it.eq_ignore_ascii_case("-webkit-"));
+        if starts("image-set(") && (!word || webkit) {
+            image_set += 1;
+            at += "image-set(".len();
+            continue;
+        }
+        if image_set > 0 && rest.starts_with('(') {
+            image_set += 1;
+        } else if image_set > 0 && rest.starts_with(')') {
+            image_set -= 1;
+        }
+        import |= starts("@import");
+        let found = if starts("url(") && !word { url_token(&rest[4..]) } else { None };
         let Some((value, length)) = found else {
             at += rest.chars().next().map_or(1, char::len_utf8);
             continue;
@@ -204,86 +229,57 @@ fn resolved(base: &url::Url, value: &str, shown: &dyn std::fmt::Display) -> Opti
     }
 }
 
-/// The HTML with the stylesheet in a `<style>` right after its doctype, or at its start (after
-/// a byte order mark) without one, so it comes first in the document and the page's own rules
-/// come later. A `</` would end the element; `<\/` is the same text in CSS.
-pub fn splice(html: &[u8], css: &str) -> Vec<u8> {
-    let start = if html.starts_with(BOM) { BOM.len() } else { 0 };
-    let start = start + html[start..].iter().take_while(|c| c.is_ascii_whitespace()).count();
-    let doctype =
-        html.get(start..start + 9).is_some_and(|it| it.eq_ignore_ascii_case(b"<!doctype"));
-    let end = match html[start..].iter().position(|&c| c == b'>') {
-        Some(at) if doctype => start + at + 1,
-        _ => start,
-    };
-    let style = format!("\n<style>\n{}</style>\n", css.replace("</", "<\\/"));
-    [&html[..end], style.as_bytes(), &html[end..]].concat()
-}
-
-/// The copies `kit shot --css` wrote and has not removed yet.
-static COPIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-/// `kit shot --css`: a copy of a local HTML target with the stylesheets spliced in, which kit
-/// opens instead, so they apply before the page's scripts run. It sits beside the target, so
-/// the target's relative URLs still resolve.
-pub struct Copy {
-    path: PathBuf,
-    bytes: Vec<u8>,
-    /// The copy's file:// URL, with the target's query and fragment.
-    pub url: String,
-}
-
-impl Copy {
-    /// Checks that `target` is a local HTML file and reads it and the `--css` files; exits 2
-    /// otherwise. Nothing is written yet.
-    pub fn new(target: &str, paths: &[PathBuf]) -> Result<Copy> {
-        let url = url::Url::parse(target).ok().filter(|url| url.scheme() == "file");
-        let file = url.as_ref().and_then(|url| url.to_file_path().ok()).filter(|file| html(file));
-        let (Some(mut url), Some(file)) = (url, file) else {
-            return Err(usage("--css goes with a local .html or .htm file as the target"));
-        };
-        let css = stylesheets(paths)?;
-        let page = std::fs::read(&file).map_err(|error| usage(format!("{target}: {error}")))?;
-        // The stylesheet may push the page's `<meta charset>` past the bytes a browser reads
-        // for it, so a UTF-8 page says so with a byte order mark.
-        let mark = std::str::from_utf8(&page).is_ok() && !page.starts_with(BOM);
-        let bytes = [if mark { BOM } else { b"" }, &splice(&page, &css)].concat();
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let path = file.with_file_name(format!(".kit-{}-{name}", std::process::id()));
-        let copy =
-            url::Url::from_file_path(&path).map_err(|()| usage(format!("{target}: no path")))?;
-        url.set_path(copy.path());
-        Ok(Copy { path, bytes, url: url.into() })
-    }
-
-    /// Writes the copy; it goes when the guard is dropped, or by `remove_copies` on a signal.
-    pub fn write(&self) -> Result<Written> {
-        let context = || format!("writing {}, the target with --css", self.path.display());
-        let mut open = std::fs::OpenOptions::new();
-        let mut file = open.write(true).create_new(true).open(&self.path).with_context(context)?;
-        COPIES.lock().unwrap_or_else(PoisonError::into_inner).push(self.path.clone());
-        let guard = Written(self.path.clone());
-        file.write_all(&self.bytes).with_context(context)?;
-        Ok(guard)
-    }
-}
-
-/// A copy on disk, removed when dropped.
-pub struct Written(PathBuf);
-
-impl Drop for Written {
-    fn drop(&mut self) {
-        let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(at) = copies.iter().position(|path| *path == self.0) {
-            copies.remove(at);
-            let _ = std::fs::remove_file(&self.0);
+/// Where the `<style>` goes in an HTML page: past a byte order mark, whitespace, comments and
+/// the doctype, so the page keeps its mode; without a doctype, right after the `<head>` or else
+/// the `<html>` start tag, or else where the content starts. It is never before a doctype.
+fn style_at(html: &[u8]) -> usize {
+    let mut at = if html.starts_with(BOM) { BOM.len() } else { 0 };
+    loop {
+        at += html[at..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+        if !html[at..].starts_with(b"<!--") {
+            break;
+        }
+        match find(&html[at..], b"-->") {
+            Some(end) => at += end + 3,
+            None => return at,
         }
     }
+    let after = |start: usize| find(&html[start..], b">").map_or(html.len(), |end| start + end + 1);
+    if html.get(at..at + 9).is_some_and(|it| it.eq_ignore_ascii_case(b"<!doctype")) {
+        return after(at);
+    }
+    for tag in [&b"<head"[..], b"<html"] {
+        let mut from = at;
+        while let Some(start) = find(&html[from..], tag).map(|start| from + start) {
+            let next = html.get(start + tag.len()).copied().unwrap_or(b'>');
+            if next == b'>' || next == b'/' || next.is_ascii_whitespace() {
+                return after(start);
+            }
+            from = start + tag.len();
+        }
+    }
+    at
 }
 
-/// Removes the copies not removed yet, when a signal ends kit without drops.
-pub fn remove_copies() {
-    for path in std::mem::take(&mut *COPIES.lock().unwrap_or_else(PoisonError::into_inner)) {
-        let _ = std::fs::remove_file(path);
-    }
+/// Where `needle` first stands in `hay`, ASCII case ignored.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// The `<style>` element of the stylesheets. A `</` would end it; `<\/` is the same in CSS.
+fn style(css: &str) -> String {
+    format!("\n<style>\n{}</style>\n", css.replace("</", "<\\/"))
+}
+
+/// The HTML with the stylesheets in a `<style>` that comes first in the document, so the
+/// page's own rules come later.
+pub fn splice(html: &str, css: &str) -> String {
+    let at = style_at(html.as_bytes());
+    format!("{}{}{}", &html[..at], style(css), &html[at..])
+}
+
+/// `splice` of a page in any encoding, as `kit shot --css` serves it.
+pub fn splice_bytes(html: &[u8], css: &str) -> Vec<u8> {
+    let at = style_at(html);
+    [&html[..at], style(css).as_bytes(), &html[at..]].concat()
 }

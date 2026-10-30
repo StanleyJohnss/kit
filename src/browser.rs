@@ -170,12 +170,11 @@ pub fn run<T>(
 }
 
 /// Leaves kit after a signal, once its browser contexts are disposed, and stops the dev servers
-/// `--serve` started and removes the temporary worktree of `--compare` and the page copies of
-/// `--css`, since exiting skips their drops.
+/// `--serve` started and removes the temporary worktree of `--compare`, since exiting skips
+/// their drops.
 pub(crate) fn interrupted(code: i32) -> ! {
     dev::stop_served();
     task::remove_temporary();
-    crate::css::remove_copies();
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
     std::process::exit(code)

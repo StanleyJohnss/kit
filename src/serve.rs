@@ -12,7 +12,7 @@ use std::net::Shutdown;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,22 @@ pub fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
+/// The stylesheets `kit shot --css` has spliced into each HTML page served in this process.
+static STYLE: OnceLock<String> = OnceLock::new();
+
+/// `kit shot --css`: serves `root` on 127.0.0.1 on a free port, on threads of this process that
+/// end with it, without logging, and splices `css` into each HTML page when it is requested.
+/// Returns the port.
+pub fn styled(root: &Path, css: String) -> Result<u16> {
+    let root = fs::canonicalize(root).with_context(|| format!("serving {}", root.display()))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("listening on 127.0.0.1")?;
+    let port = listener.local_addr()?.port();
+    let _ = STYLE.set(css);
+    let root = Arc::new(root);
+    thread::spawn(move || accept(&listener, &root));
+    Ok(port)
+}
+
 fn no_ipv6(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
         || matches!(error.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT))
@@ -92,6 +108,9 @@ fn accept(listener: &TcpListener, root: &Arc<PathBuf>) {
 
 /// One line on stdout, which `kit dev start` sends to the server's log.
 fn log(line: &str) {
+    if STYLE.get().is_some() {
+        return;
+    }
     let _ = writeln!(io::stdout().lock(), "{line}");
 }
 
@@ -240,6 +259,7 @@ struct Response {
 enum Body {
     Text(&'static str),
     File { file: File, start: u64, len: u64 },
+    Bytes(Vec<u8>),
 }
 
 impl Response {
@@ -326,8 +346,14 @@ fn file(path: &Path, status: u16, range: Option<&str>) -> Option<Response> {
         return None;
     }
     let file = File::open(path).ok()?;
-    let total = file.metadata().ok()?.len();
     let mut headers = vec![("Content-Type", content_type(path).into())];
+    // A page read as it is now, whole, with the stylesheets in it.
+    if let Some(css) = STYLE.get().filter(|_| crate::css::html(path)) {
+        let page = fs::read(path).ok()?;
+        let body = Body::Bytes(crate::css::splice_bytes(&page, css));
+        return Some(Response { status, headers, body, close: false });
+    }
+    let total = file.metadata().ok()?.len();
     let (status, start, len) = match range.map_or(Range::Whole, |range| byte_range(range, total)) {
         Range::Whole => (status, 0, total),
         Range::Part(start, end) => {
@@ -450,6 +476,7 @@ fn send(
 ) -> io::Result<()> {
     let len = match &response.body {
         Body::Text(text) => text.len() as u64,
+        Body::Bytes(bytes) => bytes.len() as u64,
         Body::File { len, .. } => *len,
     };
     let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason(response.status));
@@ -468,6 +495,7 @@ fn send(
     }
     match response.body {
         Body::Text(text) => writer.write_all(text.as_bytes()),
+        Body::Bytes(bytes) => writer.write_all(&bytes),
         Body::File { mut file, start, len } => {
             file.seek(SeekFrom::Start(start))?;
             let sent = io::copy(&mut file.take(len), writer)?;

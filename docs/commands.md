@@ -169,7 +169,7 @@ and full-page sizing of Playwright 1.64, so with the same settings its captures 
 script's.
 
 The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file, opened as
-`file://` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
+`file://`, or over loopback with `--css` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
 proxy).
 
 `kit shot --pages --base URL` takes no target: it shoots every page of `pages` in `[page]` of
@@ -308,23 +308,28 @@ Flags, with what agents used in ~480 scratch scripts:
   with 2 once the page has loaded. Both `--hide` and `--unstick` reach the document and its open
   shadow roots, not the documents of frames.
 - `--css FILE`, repeatable, styles a local `.html` or `.htm` target with shared stylesheets,
-  as folio's design/brand fragments need `base.css`. kit writes a copy of the target with the
-  files, in the order given, in one `<style>` right after its doctype, and opens that copy
-  instead: `.kit-PID-NAME` beside the target, so its relative URLs still resolve. The copy is
-  removed when the run ends, after a failure or a signal too; a run killed with SIGKILL leaves
-  it. The stylesheets apply before the
-  page's scripts run. A UTF-8 page gets a byte order mark, so a large stylesheet cannot hide
-  its `<meta charset>`. The page sees the copy's name in `location`. With `--steps`, the
-  steps start on the copy, and other pages they open are not styled. The `--css` rules come
-  first in source order, so the page's own rules win only where specificity and cascade layer
-  are equal. Files are read as UTF-8, with other bytes replaced. Each relative `url(...)` in a
-  file is resolved from the file's folder, with percent-encoding and CSS escapes decoded. It
-  becomes a data: URI of a woff2, woff, ttf, otf, SVG, PNG, JPEG, WebP or GIF file, because
-  Chromium refuses `file://` fonts to a `file://` page. A relative file kit cannot embed
-  becomes its absolute `file://` URL, with a warning. Other URLs, `/…` and `#…` stay as
-  written. A `url(` or `/*` inside a CSS string or comment is left alone. `@import` is not
-  followed and gets a warning. These exit with 2: `--css` with a URL or another kind of file
-  as the target, with `--pages` or `--serve`, or with a file that cannot be read.
+  as folio's design/brand fragments need `base.css`.
+  - **Serving:** kit serves the project's root over loopback with its static server, inside
+    the run, or the target's folder when the target is outside the project. A link to `../`
+    therefore resolves as it does on disk. It opens the target there, so `location` is
+    `http://127.0.0.1:PORT/PATH`; an `expect-url` pattern by file name, such as
+    `**/card.html`, still matches. Nothing is written beside the target, and the server ends
+    with the run.
+  - **Splicing:** each HTML page the server sends, the target and pages it links to or steps
+    open, is read when it is requested. It gets the files, in the order given, in one
+    `<style>`. The `<style>` goes after leading comments and the doctype, or without a doctype
+    right after `<head>` or `<html>`, so the page keeps its mode. The stylesheets apply before
+    the page's scripts run. They come first in source order, so the page's own rules win only
+    where specificity and cascade layer are equal.
+  - **Reading:** files are read as UTF-8, with other bytes replaced. Each relative
+    `url(...)`, and each string in `image-set()` or `-webkit-image-set()`, is resolved from the
+    file's folder, with percent-encoding and CSS escapes decoded. It becomes a data: URI of a
+    woff2, woff, ttf, otf, SVG, PNG, JPEG, WebP or GIF file, so the stylesheet works wherever
+    it lands. A relative file kit cannot embed becomes its absolute `file://` URL, with a
+    warning. Other URLs, `/…` and `#…` stay as written. A `url(` or `/*` inside another CSS
+    string or a comment is left alone. `@import` is not followed and gets a warning.
+  - **Errors:** these exit with 2: a URL or another kind of file as the target, `--pages` or
+    `--serve`, or a file that cannot be read.
 - `--unstick` keeps sticky and fixed elements from covering content when the page is captured
   beyond the viewport or scrolled to a `--selector` match. Sticky elements become static and
   stay where they are in the flow. Fixed elements in the viewport become absolute with their

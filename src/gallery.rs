@@ -461,8 +461,7 @@ fn body(path: &Path, bytes: &[u8], css: &str) -> Result<Body> {
             if css.is_empty() {
                 return Ok(Body::Html(html));
             }
-            let html = css::splice(html.as_bytes(), css);
-            Ok(Body::Html(String::from_utf8_lossy(&html).into_owned()))
+            Ok(Body::Html(css::splice(&html, css)))
         }
         Some(Kind::Svg) => {
             let size = img::svg_size(path)?;
