@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::gitea::{
-    Repo, User, comment, comments, fetch, git, minute, print_comments, read_text, replace_once,
+    self, Done, Repo, User, comment, comments, fetch, git, minute, print_comments, read_text,
+    replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -53,6 +54,13 @@ pub enum Command {
     },
     /// Merge a PR at the full head SHA your checks ran on.
     Merge(MergeArgs),
+    /// Close a PR without merging it, after a comment with --comment.
+    Close {
+        number: u64,
+        /// Comment with this file's text before closing.
+        #[arg(long, value_name = "FILE")]
+        comment: Option<PathBuf>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -74,6 +82,10 @@ pub struct UpdateArgs {
     /// Put the kit test results on the PR's head into the body's "## Checks" section.
     #[arg(long, group = "change")]
     checks: bool,
+    /// Merge the base into the branch on the server (Gitea's update), after the other changes.
+    /// The new head is unchecked.
+    #[arg(long, group = "change", conflicts_with = "checks")]
+    from_base: bool,
 }
 
 #[derive(clap::Args)]
@@ -218,6 +230,40 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             Ok(())
         }
         Command::Merge(args) => merge(ctx, &repo, args),
+        Command::Close { number, comment: file } => {
+            let text = file.as_deref().map(read_text).transpose()?;
+            close(&repo, number, text.as_deref())?.print(ctx.json)
+        }
+    }
+}
+
+/// Closes PR `number` unmerged, after a comment with `comment`; exits 2 for an issue, 1 for a
+/// PR that is not open.
+pub fn close(repo: &Repo, number: u64, comment: Option<&str>) -> Result<Done> {
+    let pr = read(repo, number)?;
+    if pr.merged || pr.state != "open" {
+        bail!("#{number} is {}", if pr.merged { "already merged" } else { &pr.state });
+    }
+    let commented = comment.map(|text| gitea::comment(repo, number, text)).transpose()?;
+    let url = commented.map(|commented| commented.url);
+    // A state-only change needs no content_version, which would fail it after an edit of the
+    // body made since the read, with the comment already posted.
+    let closed = repo.send("PATCH", &path(number), &json!({ "state": "closed" }));
+    let closed = closed.map_err(|error| match &url {
+        Some(url) => error.context(format!(
+            "closing #{number} failed and it may still be open (kit pr show {number}); {url} stays"
+        )),
+        None => error,
+    })?;
+    let pr: Pull = serde_json::from_value(closed).context("reading the pull request")?;
+    Ok(Done { number, action: "closed", url: pr.html_url, detail: url })
+}
+
+/// Closes the open PR from `branch` of this repository, if there is one.
+pub fn close_open(repo: &Repo, branch: &str) -> Result<Option<Done>> {
+    match of_branch(repo, branch)? {
+        Some(pr) if pr.state == "open" => close(repo, pr.number, None).map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -438,12 +484,43 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();
     }
-    let pr = patch(repo, &pr, change)?;
+    let mut pr = if change == json!({}) { pr } else { patch(repo, &pr, change)? };
+    let mut detail = None;
+    if args.from_base {
+        let updated = from_base(repo, pr)?;
+        (pr, detail) = (updated.0, Some(updated.1));
+    }
     if ctx.json {
         return print_json(&pr);
     }
-    println!("#{} updated {}", pr.number, pr.html_url);
-    Ok(())
+    Done { number: pr.number, action: "updated", url: pr.html_url, detail }.print(false)
+}
+
+/// Merges the base into the PR's branch on the server, Gitea's update, unless the branch has
+/// the base's head already; the PR after it, with `head SHA` or `up to date`.
+fn from_base(repo: &Repo, pr: Pull) -> Result<(Pull, String)> {
+    let number = pr.number;
+    if pr.merged || pr.state != "open" {
+        bail!("#{number} is {}", if pr.merged { "already merged" } else { &pr.state });
+    }
+    if pr.merge_base.as_deref() == Some(pr.base.sha.as_str()) {
+        return Ok((pr, "up to date".into()));
+    }
+    let endpoint = format!("{}/update?style=merge", path(number));
+    if let Err(error) = repo.send("POST", &endpoint, &json!({})) {
+        if error.to_string().contains(": 409 ") {
+            bail!(
+                "#{number}: merging {} into {} conflicts: run kit task sync in the task's \
+                 worktree, resolve the conflicts and push ({error})",
+                pr.base.name,
+                pr.head.branch()
+            );
+        }
+        return Err(error);
+    }
+    let pr = read(repo, number)?;
+    let detail = format!("head {}", pr.head.sha);
+    Ok((pr, detail))
 }
 
 #[derive(Serialize)]

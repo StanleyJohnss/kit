@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
-use crate::gitea::{Repo, fetch, git};
+use crate::gitea::{Done, Repo, fetch, git};
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
 use crate::project::{self, root_hash, state_dir};
@@ -24,7 +24,13 @@ pub enum Command {
     /// Create the worktree .claude/worktrees/NAME on a new branch from origin's default branch.
     Start { name: String },
     /// After the task's PR merged, delete its branches, its worktree and runtime/NAME/.
-    Land { name: String },
+    Land {
+        name: String,
+        /// Throw the task's work away unmerged: close its open PR, delete its branches, its
+        /// worktree and runtime/NAME/. Only after the owner chose to drop that work.
+        #[arg(long)]
+        drop: bool,
+    },
 }
 
 /// `[task]` in kit.toml.
@@ -45,13 +51,17 @@ pub struct TaskConfig {
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Start { name } => start(ctx, &name),
-        Command::Land { name } => {
+        Command::Land { name, drop } => {
             let repo = Repo::find(ctx)?;
             let project = ctx.project.as_ref().context("no project")?;
             let task = Task::new(&repo.root, &project.config.task, &name)?;
             let task = task.checked_out(project.config_path.is_some())?;
             let cwd = std::env::current_dir().context("reading the current directory")?;
-            let steps = land(&task, &cwd, |branch| pr::latest(&repo, branch))?;
+            let steps = if drop {
+                discard(&task, &cwd, |branch| pr::close_open(&repo, branch))?
+            } else {
+                land(&task, &cwd, |branch| pr::latest(&repo, branch))?
+            };
             if ctx.json {
                 print_json(&steps)?;
             } else {
@@ -489,15 +499,16 @@ fn remove_worktree(root: &Path, worktree: &Worktree, pr: &Landing) -> Result<(),
     git(root, &["worktree", "remove", &path]).map(drop).map_err(|error| error.to_string())
 }
 
-/// Deletes what the merged task left: the remote branch, the worktree, the local branch and
-/// `runtime/NAME/`, each only when nothing in it is lost. `lookup` finds the branch's PR.
-fn land(
-    task: &Task,
-    cwd: &Path,
-    lookup: impl FnOnce(&str) -> Result<Option<Landing>>,
-) -> Result<Vec<Step>> {
+/// `path` with symbolic links resolved, when it exists.
+fn real(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The task's own worktree and the paths of the other worktrees with its branch checked out,
+/// after the checks `land` and `--drop` make before anything else: exit 2 when `cwd` is inside
+/// the task's worktree, or when the branch is origin's default branch or the main checkout's.
+fn guard(task: &Task, cwd: &Path) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
     let (root, branch) = (&task.root, task.branch.as_str());
-    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let home = task.home();
     // Only the linked worktree at the task's path is removed, even on a detached HEAD; another
     // one with the task's branch checked out stays, and keeps the branch.
@@ -526,6 +537,47 @@ fn land(
             "{branch} is origin's default branch or the main checkout's branch, not a task"
         )));
     }
+    Ok((own, others))
+}
+
+/// The SHA of `branch` on origin, by `git ls-remote`; none when origin has no such branch.
+fn remote_sha(root: &Path, branch: &str) -> Result<Option<String>> {
+    let reference = format!("refs/heads/{branch}");
+    let heads = git(root, &["ls-remote", "--heads", "origin", &reference])?;
+    Ok(heads.lines().find_map(|line| {
+        let (sha, name) = line.split_once('\t')?;
+        (name == reference).then(|| sha.to_owned())
+    }))
+}
+
+/// Deletes `branch` on origin at `sha` only: the lease refuses a push that landed on the branch
+/// after ls-remote. `what` names it in the step.
+fn delete_remote(root: &Path, branch: &str, sha: &str, what: String) -> Step {
+    let lease = format!("--force-with-lease=refs/heads/{branch}:{sha}");
+    match git(root, &["push", "-q", "origin", &lease, "--delete", branch]) {
+        Ok(_) => step("deleted", what, None),
+        Err(error) => step("kept", what, Some(error.to_string())),
+    }
+}
+
+/// A `kept` step for each other worktree with `branch` checked out.
+fn kept_elsewhere(steps: &mut Vec<Step>, branch: &str, others: &[PathBuf]) {
+    for path in others {
+        let reason = format!("{branch} is checked out there");
+        steps.push(step("kept", path.display().to_string(), Some(reason)));
+    }
+}
+
+/// Deletes what the merged task left: the remote branch, the worktree, the local branch and
+/// `runtime/NAME/`, each only when nothing in it is lost. `lookup` finds the branch's PR.
+fn land(
+    task: &Task,
+    cwd: &Path,
+    lookup: impl FnOnce(&str) -> Result<Option<Landing>>,
+) -> Result<Vec<Step>> {
+    let (root, branch) = (&task.root, task.branch.as_str());
+    let home = task.home();
+    let (own, others) = guard(task, cwd)?;
     let pr = lookup(branch)?.ok_or_else(|| anyhow!("{branch} has no PR"))?;
     if !pr.merged {
         bail!("#{} from {branch} is {}, not merged: nothing deleted", pr.number, pr.state);
@@ -536,21 +588,11 @@ fn land(
     let mut steps = Vec::new();
 
     let remote = format!("origin/{branch}");
-    let heads = git(root, &["ls-remote", "--heads", "origin", &format!("refs/heads/{branch}")])?;
-    let sha = heads.lines().find_map(|line| {
-        let (sha, name) = line.split_once('\t')?;
-        (name == format!("refs/heads/{branch}")).then(|| sha.to_owned())
-    });
-    steps.push(match sha {
+    steps.push(match remote_sha(root, branch)? {
         None => step("skipped", remote, Some("not on origin".into())),
         // The head the PR merged, or a commit in the base: deleting it loses nothing.
         Some(sha) if sha == pr.head_sha || in_base(&sha) => {
-            // The lease refuses a push that landed on the branch after ls-remote.
-            let lease = format!("--force-with-lease=refs/heads/{branch}:{sha}");
-            match git(root, &["push", "-q", "origin", &lease, "--delete", branch]) {
-                Ok(_) => step("deleted", remote, None),
-                Err(error) => step("kept", remote, Some(error.to_string())),
-            }
+            delete_remote(root, branch, &sha, remote)
         }
         Some(sha) => step("kept", remote, Some(format!("at {sha}, past the merged head"))),
     });
@@ -571,10 +613,7 @@ fn land(
             stays
         }
     };
-    for path in &others {
-        let reason = format!("{branch} is checked out there");
-        steps.push(step("kept", path.display().to_string(), Some(reason)));
-    }
+    kept_elsewhere(&mut steps, branch, &others);
 
     let local = format!("branch {branch}");
     let reference = format!("refs/heads/{branch}");
@@ -590,11 +629,96 @@ fn land(
             Err(error) => step("kept", local, Some(error.to_string())),
         }
     });
+    steps.push(remove_runtime(task, cwd, worktree_stays, &others));
+    Ok(steps)
+}
 
+/// Deletes a task whose work was dropped, unmerged: closes its open PR through `close`, then
+/// deletes the remote branch, the worktree, the local branch and `runtime/NAME/`, naming the
+/// branches' tips so they can be restored. A worktree with changes or untracked files refuses
+/// it before anything goes.
+fn discard(
+    task: &Task,
+    cwd: &Path,
+    close: impl FnOnce(&str) -> Result<Option<Done>>,
+) -> Result<Vec<Step>> {
+    let (root, branch) = (&task.root, task.branch.as_str());
+    let (own, others) = guard(task, cwd)?;
+    // A worktree whose folder was deleted by hand holds nothing to lose.
+    if let Some(worktree) = own.as_ref().filter(|own| fs::symlink_metadata(&own.path).is_ok()) {
+        let status = git(&worktree.path, &["status", "--porcelain", "--untracked-files=all"])?;
+        if !status.is_empty() {
+            bail!(
+                "{} has changes or untracked files: nothing deleted\n{status}",
+                worktree.path.display()
+            );
+        }
+    }
+    let mut steps = Vec::new();
+    steps.push(match close(branch)? {
+        Some(done) => step("closed", format!("#{} {}", done.number, done.url), None),
+        None => step("skipped", format!("PR of {branch}"), Some("none open".into())),
+    });
+
+    // From here on an error keeps the item, so the lines above still print.
+    let remote = format!("origin/{branch}");
+    steps.push(match remote_sha(root, branch) {
+        Err(error) => step("kept", remote, Some(format!("{error:#}"))),
+        Ok(None) => step("skipped", remote, Some("not on origin".into())),
+        Ok(Some(sha)) => delete_remote(root, branch, &sha, format!("{remote} at {sha}")),
+    });
+
+    let worktree_stays = match own {
+        None => {
+            steps.push(step("skipped", task.home().display().to_string(), Some("none".into())));
+            false
+        }
+        Some(worktree) => {
+            let path = worktree.path.to_string_lossy();
+            // A detached HEAD may be on no branch: its SHA is all that restores it.
+            let what = match (&worktree.branch, &worktree.head) {
+                (None, Some(head)) => format!("{path} at {head}"),
+                _ => path.to_string(),
+            };
+            let (removed, stays) = match git(root, &["worktree", "remove", &path]) {
+                Ok(_) => (step("deleted", what, None), false),
+                Err(error) => (step("kept", what, Some(error.to_string())), true),
+            };
+            steps.push(removed);
+            stays
+        }
+    };
+    kept_elsewhere(&mut steps, branch, &others);
+
+    let reference = format!("refs/heads/{branch}");
+    steps.push(match git(root, &["rev-parse", "--verify", "-q", &reference]) {
+        Err(_) => step("skipped", format!("branch {branch}"), Some("none".into())),
+        Ok(sha) => {
+            let local = format!("branch {branch} at {sha}");
+            if let Some(path) = others.first() {
+                step("kept", local, Some(format!("checked out in {}", path.display())))
+            } else {
+                match git(root, &["branch", "-q", "-D", branch]) {
+                    Ok(_) => step("deleted", local, None),
+                    Err(error) => step("kept", local, Some(error.to_string())),
+                }
+            }
+        }
+    });
+    steps.push(remove_runtime(task, cwd, worktree_stays, &others));
+    Ok(steps)
+}
+
+/// Removes `runtime/NAME/` when it exists, git ignores it and nothing keeps it: the task's
+/// worktree staying (`worktree_stays`; it may hold a later task with the same name, which owns
+/// the folder), another worktree with the branch, the current directory inside it, a symbolic
+/// link, or kit's own output directory.
+fn remove_runtime(task: &Task, cwd: &Path, worktree_stays: bool, others: &[PathBuf]) -> Step {
+    let (root, branch) = (&task.root, &task.branch);
     let relative = format!("runtime/{}/", task.name);
     let runtime = root.join(&relative);
     let link = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
-    steps.push(if fs::symlink_metadata(&runtime).is_err() {
+    if fs::symlink_metadata(&runtime).is_err() {
         step("skipped", relative, Some("none".into()))
     } else if same(&runtime, &root.join("runtime/kit")) {
         // By file: on macOS, which ignores case, runtime/KIT/ is runtime/kit/.
@@ -615,8 +739,7 @@ fn land(
             Ok(()) => step("deleted", relative, None),
             Err(error) => step("kept", relative, Some(error.to_string())),
         }
-    });
-    Ok(steps)
+    }
 }
 
 #[cfg(test)]
@@ -875,6 +998,49 @@ mod tests {
         assert_eq!(Fixture::actions(&steps), ["deleted"; 4]);
         assert!(fixture.branches().0.is_empty());
         assert!(!run(&fixture.task.root, &["worktree", "list"]).contains("t1"));
+    }
+
+    /// A closed PR, as `pr::close_open` reports it.
+    fn closed(_: &str) -> Result<Option<Done>> {
+        Ok(Some(Done { number: 7, action: "closed", url: "pulls/7".into(), detail: None }))
+    }
+
+    #[test]
+    fn drop_deletes_the_unmerged_task() {
+        let fixture = fixture("drop", false);
+        let steps = discard(&fixture.task, &fixture.dir, closed).unwrap();
+        assert_eq!(
+            Fixture::actions(&steps),
+            ["closed", "deleted", "deleted", "deleted", "deleted"]
+        );
+        assert_eq!(steps[0].what, "#7 pulls/7");
+        let head = &fixture.head;
+        assert_eq!(steps[1].what, format!("origin/t1 at {head}"));
+        assert_eq!(steps[3].what, format!("branch t1 at {head}"));
+        let (local, remote) = fixture.branches();
+        assert!(local.is_empty() && !remote.contains("t1"));
+        assert!(!fixture.worktree.exists() && !fixture.task.root.join("runtime/t1").exists());
+    }
+
+    #[test]
+    fn drop_refuses_untracked_file() {
+        let fixture = fixture("drop-untracked", false);
+        fs::create_dir_all(fixture.worktree.join("new")).unwrap();
+        fs::write(fixture.worktree.join("new/draft"), "unsaved").unwrap();
+        let result = discard(&fixture.task, &fixture.dir, |_| panic!("closed the PR"));
+        assert!(format!("{:#}", result.err().unwrap()).contains("new/draft"));
+        let (local, remote) = fixture.branches();
+        assert!(!local.is_empty() && remote.contains("refs/heads/t1"));
+        assert!(fixture.worktree.join("new/draft").exists());
+        assert!(fixture.task.root.join("runtime/t1/log").exists());
+    }
+
+    #[test]
+    fn drop_refuses_the_base_branch() {
+        let fixture = fixture("drop-base", false);
+        let task = Task::new(&fixture.task.root, &TaskConfig::default(), "main").unwrap();
+        assert!(discard(&task, &fixture.dir, |_| panic!("closed the PR")).is_err());
+        assert!(fixture.branches().1.contains("refs/heads/main"));
     }
 
     #[test]

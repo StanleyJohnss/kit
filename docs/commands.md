@@ -1200,8 +1200,8 @@ at the end, after a blank line.
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks`**
-reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
+**`kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks |
+--from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
 overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
 exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
 `--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
@@ -1209,7 +1209,21 @@ tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's option
 `--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
 left out. `--title` and `--base` combine with each other and with either of the other two.
 `--checks` puts the `## Checks` section for the head Gitea reports into the body, the new one
-when `--body-file` or `--replace` gives it, and combines with every other option.
+when `--body-file` or `--replace` gives it, and combines with every option but `--from-base`.
+
+`--from-base` merges the base into the PR's branch on the server, Gitea's
+`pulls/N/update?style=merge` (`POST pulls/N/update` ran 40 times on box), after the other
+options' changes. A PR that is not open exits 1. When the PR's merge base is already the base's
+head it changes nothing and prints `#N updated URL up to date`; otherwise it reads the PR again
+and prints `#N updated URL head SHA`. A conflict (Gitea's 409) exits 1 with the hint to merge
+in the task's worktree with `kit task sync`, resolve and push. The new head is a merge nobody
+checked: test it before `kit pr merge --head` takes it.
+
+**`kit pr close N [--comment F]`** closes a PR without merging it, as `kit issue close` closes
+an issue: the comment first, then a state change without `content_version`; when the close
+fails after the comment, the error names the comment's URL. It prints `#N closed URL`, with the
+comment's URL after it. A PR that is merged or closed exits 1, an issue number exits 2. Agents
+sent `PATCH pulls/N` 184 times on the Mac and 310 on box, closes among them.
 
 **`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
 each: the number, head `->` base, the title, the author, the last update in the server's time
@@ -1338,6 +1352,34 @@ skipped origin/kit-pr: not on origin
 deleted /home/me/dev/toolkit/.claude/worktrees/kit-pr
 deleted branch kit-pr
 deleted runtime/kit-pr/
+```
+
+**`kit task land NAME --drop`** removes a task whose work was dropped (an option the owner
+turned down, a PR closed unmerged), unmerged as it is. It throws work away, so run it only after
+the owner chose to drop that work. It finds the task's branch and worktree as `land` does and
+
+- refuses, deleting nothing, as `land` does when the current directory is inside the task's
+  worktree or the branch is origin's default branch or the main checkout's (exit 2), and when
+  the task's worktree has changes or untracked files, which it lists (exit 1); ignored files
+  go with the worktree, as in `land`;
+- closes the open PR from the branch, if there is one, as `kit pr close` does, and prints
+  `closed #N URL`; a merged or closed PR stays as it is;
+- deletes the remote branch at the SHA `git ls-remote` showed, with `--force-with-lease`, so a
+  push in between keeps it;
+- removes the task's worktree with `git worktree remove`, without `--force`; on a detached
+  HEAD the line names its SHA, which may be on no branch;
+- deletes the local branch with `git branch -D`;
+- keeps another worktree with the branch checked out, and then the local branch and
+  `runtime/NAME/`, and treats `runtime/NAME/` by `land`'s rules otherwise;
+- names each deleted branch's tip, so `git push origin SHA:refs/heads/BRANCH` or `git branch
+  BRANCH SHA` restores it, and exits 1 when something was kept:
+
+```
+closed #12 http://gitea.example.com:3030/owner/toolkit/pulls/12
+deleted origin/option-b at 4f1c2e0a9b8d7c6e5f4a3b2c1d0e9f8a7b6c5d4e
+deleted /home/me/dev/toolkit/.claude/worktrees/option-b
+deleted branch option-b at 4f1c2e0a9b8d7c6e5f4a3b2c1d0e9f8a7b6c5d4e
+deleted runtime/option-b/
 ```
 
 General cleanup stays with `box-hygiene`.
