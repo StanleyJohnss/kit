@@ -18,6 +18,7 @@ mod process;
 mod project;
 mod render;
 mod replace;
+mod serve;
 mod sessions;
 mod shell;
 mod shot;
@@ -160,6 +161,10 @@ impl Ctx {
             Some(dir) => absolute(&cwd.join(dir)),
             None => cwd,
         };
+        // The static server needs no project either, and a broken kit.toml must not stop it.
+        if matches!(cli.command, Command::Dev(dev::Command::Serve(_))) {
+            return Ok(Ctx { json: cli.json, project: None });
+        }
         let project = Project::find(&start);
         // Doctor reports a broken kit.toml itself, and kit sessions does not read it; every
         // other command stops on it.
