@@ -955,7 +955,9 @@ Sources:
 
 ## kit film — video from an HTML scene
 
-The scene contract of the four project renderers stays:
+FILM is the film's directory (with `scene.html`), a scene's HTML file, or the `http://` or
+`https://` URL of a page that draws frames, such as a dev server's route. The scene contract
+of the four project renderers stays the default:
 
 - `window.renderFrame(t)` draws the frame at `t` seconds as a pure function of time, and may
   return a promise; `window.assetsReady` is a promise kit awaits once; the frame is the box of
@@ -981,20 +983,40 @@ The scene contract of the four project renderers stays:
 `--param KEY=VALUE` sets a dotted path such as `music.bpm=148` (the value is JSON when it parses,
 else text), `--fps` sets `FILM.fps`. A scene without film.json gets its size and length from
 `--param width=1920 --param height=1080 --param duration=30`. `--scale` draws at that device
-pixel ratio. A missing scene, a film.json that is not an object and a film without width,
-height or duration exit with 2.
+pixel ratio. A missing scene, a film.json that is not an object, a film with only one of width
+and height, and a film without a duration exit with 2.
+
+Three flags fit a page with a contract of its own, such as folio's dev route
+`/render/<id>/`; they work for files too:
+
+- `--seek EXPR` draws the frame: a JavaScript expression with `t` in seconds that may give a
+  promise, by default `window.renderFrame(t)`; folio's is
+  `window.__octavoRender.seek(t * 1000)`;
+- `--stage CSS` names the element each frame captures, by default `#stage`;
+- `--duration EXPR` gives the length in seconds once the page has loaded, such as
+  `window.__octavoRender.duration / 1000`, instead of film.json's or `--param`'s.
+
+kit waits for `assetsReady`, then up to `--timeout` for the stage to exist and have a size, for
+`window.renderFrame` when `--seek` is not given, and for `--duration` to give a number over 0,
+so a page that builds its stage after it loads works; on the timeout it exits with 1 and names
+what was missing. Without width and height from film.json or `--param`, the page loads at
+1920x1080, the film takes the size of the stage's box, the view takes that size and the stage
+must keep it (exit 2 otherwise). A URL has no film.json, so `FILM` holds the flags alone and
+the music comes from `--music` or `--param music.file=…`; its NAME is the words of the URL's
+path, such as `render-abc` for `/render/abc/`, and the music and sfx.json are looked up from the
+current directory.
 
 **`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--jobs N] [--scale S] [--param K=V]
-[--no-captions] [--music F | --no-music]`**, where FILM is the film's directory (with
-`scene.html`) or a scene's HTML file, renders the film with its soundtrack:
+[--seek EXPR] [--stage CSS] [--duration EXPR] [--no-captions] [--music F | --no-music]`**
+renders the film with its soundtrack:
 
 ```
 $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
 /tmp/kit/film/mac-demo.mp4 1920x1080 1.2 MB
 ```
 
-- for each frame `i` of `round(duration × fps)` it calls `renderFrame(i / fps)`, waits for the
-  images still loading and takes a JPEG q95 screenshot of `#stage`;
+- for each frame `i` of `round(duration × fps)` it runs `--seek` with `t = i / fps`, waits for
+  the images still loading and takes a JPEG q95 screenshot of the stage;
 - the frames go through a pipe to `ffmpeg -f image2pipe -c:v mjpeg -i -` and libx264 with
   `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -fps_mode cfr -movflags +faststart`;
   `scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709`
@@ -1038,16 +1060,20 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   keeps no state rendered byte-identical. The page errors of all tabs are printed once each;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
   directory, or `DIR-STEM` when FILM is an HTML file other than `scene.html`, STEM being its
-  name without `.html`, so the scenes of one directory get files of their own; `--out` must end
+  name without `.html`, so the scenes of one directory get files of their own, or a URL's path
+  words; `--out` must end
   in `.mp4`, and the path is printed absolute. Every 300 frames kit prints the progress to stderr;
-- missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a `#stage`
+- missing ffmpeg exits with 3 before the browser starts; an odd width or height, and a stage
   whose box is not the film's width and height, exit with 2. The page's errors are printed as
   warnings after the file.
 
 **`kit film stills FILM --at T1,T2… | --every S [--sheet] [--out DIR]`** takes the same scene
 flags and saves PNG frames, `still-T.png` with T to two decimals, in `film/NAME/` of kit's
 output directory or in `--out DIR`, NAME as for `render`; the paths are printed absolute.
-`--every S` takes a frame every S seconds from 0 to the end.
+`--every S` takes a frame every S seconds from 0 to the end, the end `--duration` reads from
+the page when it is given. For folio's dev route:
+`kit film stills http://localhost:3100/render/ID/ --seek 'window.__octavoRender.seek(t * 1000)'
+--stage '[data-scene-stage]' --duration 'window.__octavoRender.duration / 1000' --at 0,1 --sheet`.
 `--sheet` also lays them out on `sheet.png`, each under its time, through `kit img sheet`'s
 code, scaled to at most 480 pixels wide. A call takes 200 stills at most, and two times that
 give the same file name, such as 0.501 and 0.504, or 0 and -0, exit with 2. Stills do not
@@ -1076,8 +1102,8 @@ of `stills`; `--json` prints `frames` (`t`, `pure`, `differing`, `box`, `drawing
 
 ```
 $ kit film check ~/dev/polyshop/design/video/films/mac-demo --pure 2,3.5
-2.00s: 8520 pixels changed, box 778,19 1090x912: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-again.png
-3.50s: 256050 pixels changed, box 57,172 1797x891: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-again.png
+2.00s: 8520 pixels changed, box 778,19 1090x912: /tmp/kit/film/mac-demo/pure-2.00-first.png /tmp/kit/film/mac-demo/pure-2.00-again.png
+3.50s: 256050 pixels changed, box 57,172 1797x891: /tmp/kit/film/mac-demo/pure-3.50-first.png /tmp/kit/film/mac-demo/pure-3.50-again.png
 kit: 2 of 2 frames changed when drawn again
 ```
 

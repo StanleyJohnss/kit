@@ -165,7 +165,7 @@ pub fn look(ctx: &Ctx, args: LookArgs) -> Result<()> {
         remote(&args.video).map(|url| Remote { url, timeout: (args.timeout * 1e6).round() as u64 });
     let remote = remote.as_ref();
     let media = media(&args.video, remote)?;
-    let (times, stamps) = moments(args.at, args.every, media.duration)?;
+    let (times, stamps) = moments(&args.at, args.every, media.duration)?;
     if let Some(t) = times.iter().find(|&&t| t >= media.duration) {
         return Err(usage(format!("{t}s is past the end of the {:.2}s video", media.duration)));
     }
@@ -476,7 +476,7 @@ struct Remote {
 /// `path` as an http(s) URL when it starts with `http://` or `https://`, in any case, and
 /// parses; `http:clip.mp4` stays a file. The parsed URL is normalised: its scheme and host
 /// lowercased, spaces and other characters a URL cannot hold percent-encoded.
-fn remote(path: &Path) -> Option<::url::Url> {
+pub(super) fn remote(path: &Path) -> Option<::url::Url> {
     let text = path.to_str()?;
     let scheme = text.split_once("://")?.0.to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https") || !crate::wait::http_url(text) {
