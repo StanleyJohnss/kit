@@ -81,9 +81,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let repo = Repo::find(ctx)?;
             let project = ctx.project.as_ref().context("no project")?;
             let task = Task::new(&repo.root, &project.config.task, &name)?;
-            let has_config = project.config_path.is_some();
+            let task = task.started(project.config_path.is_some())?;
             // A drop deletes unmerged work, so it takes only the branch start named.
-            let task = if drop { task.started(has_config)? } else { task.checked_out(has_config)? };
+            let task = if drop { task } else { task.checked_out()? };
             let cwd = std::env::current_dir().context("reading the current directory")?;
             let steps = if drop {
                 discard(&task, &cwd, |branch| pr::close_open(&repo, branch))?
@@ -136,9 +136,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 [] => project.root.clone(),
                 [name] => {
                     // Without kit.toml here, the worktree is where origin's `[task]` put it.
-                    let has_config = project.config_path.is_some();
                     let task = Task::new(&project.root, &project.config.task, name)?;
-                    let home = task.checked_out(has_config)?.home;
+                    let home = task.started(project.config_path.is_some())?.home;
                     let mut linked = worktrees(&project.root)?.into_iter().skip(1);
                     if !home.is_dir() || !linked.any(|worktree| worktree.at(&home)) {
                         return Err(usage(format!("{}: no worktree of {name}", home.display())));
@@ -195,12 +194,7 @@ impl Task {
     /// The task NAME of the repository around `dir`; exits 2 for a name that cannot be both a
     /// directory and a branch.
     fn new(dir: &Path, config: &TaskConfig, name: &str) -> Result<Task> {
-        let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        let branch = format!("{}{name}", config.branch_prefix);
-        let valid = git(dir, &["check-ref-format", &format!("refs/heads/{branch}")]).is_ok();
-        if name.is_empty() || name.starts_with(['.', '-']) || !plain || !valid {
-            return Err(usage(format!("{name:?}: a task name is letters, digits, '.', '_', '-'")));
-        }
+        let branch = branch_name(dir, &config.branch_prefix, name)?;
         let main = worktrees(dir)?.into_iter().next().context("git lists no worktrees")?;
         let template = config.worktrees.as_deref().unwrap_or(".claude/worktrees");
         let resolve = |path: &Path| -> Result<PathBuf> {
@@ -209,17 +203,18 @@ impl Task {
                 Err(_) => main.path.join(path),
             }))
         };
-        let home = resolve(&match template.contains("{name}") {
+        // Symbolic links resolved once, so paths compare as git and the file system see them.
+        let home = resolved(&resolve(&match template.contains("{name}") {
             true => PathBuf::from(template.replace("{name}", name)),
             false => Path::new(template).join(name),
-        })?;
+        })?);
         // The folders up to the first part with {name} are shared by all tasks.
         let shared: PathBuf = Path::new(template)
             .components()
             .take_while(|part| !part.as_os_str().to_string_lossy().contains("{name}"))
             .collect();
-        let shared = resolve(&shared)?;
-        if resolved(&main.path).starts_with(resolved(&home)) {
+        let shared = resolved(&resolve(&shared)?);
+        if resolved(&main.path).starts_with(&home) {
             let worktrees = format!("[task] worktrees = {template:?}");
             return Err(usage(format!("{worktrees} puts {name} at the main checkout or above")));
         }
@@ -232,40 +227,40 @@ impl Task {
     }
 
     /// Removes the folders between the task's removed worktree and the part of `[task]
-    /// worktrees` all tasks share, such as `t1/` of `wt/{name}/app`, while they are empty.
-    fn remove_empty_parents(&self) {
+    /// worktrees` all tasks share, such as `t1/` of `wt/{name}/app`, while they are empty and
+    /// hold no `cwd`.
+    fn remove_empty_parents(&self, cwd: &Path) {
+        let cwd = resolved(cwd);
         let mut dir = self.home.parent();
         while let Some(path) = dir.filter(|path| path.starts_with(&self.shared)) {
-            if path == self.shared || fs::remove_dir(path).is_err() {
+            if path == self.shared || cwd.starts_with(path) || fs::remove_dir(path).is_err() {
                 break;
             }
             dir = path.parent();
         }
     }
 
-    /// The task as its worktree has it: the branch checked out there, or on a detached HEAD
-    /// the `branch_prefix` of the worktree's kit.toml. The main checkout may predate a kit.toml
-    /// the task itself adds, so its settings count only without those, and a checkout without
-    /// kit.toml (`has_config` false) takes origin's, as `start` did.
-    fn checked_out(self, has_config: bool) -> Result<Task> {
-        if let Some(worktree) = self.worktree()? {
-            if let Some(branch) = worktree.branch {
-                return Ok(Task { branch, ..self });
-            }
-            let file = worktree.path.join("kit.toml");
-            if file.is_file() {
-                let config = project::load(&file)
-                    .map_err(|error| usage(format!("{}: {error}", file.display())))?;
-                // Only the branch: the worktree was found where this task's settings put it.
-                let branch = Task::new(&self.root, &config.task, &self.name)?.branch;
-                return Ok(Task { branch, ..self });
-            }
+    /// The task as its worktree, found where `started` put it, has it: the branch checked out
+    /// there, or on a detached HEAD the `branch_prefix` of the worktree's kit.toml plus NAME.
+    /// The main checkout may predate a kit.toml the task itself adds, so its prefix counts only
+    /// without those.
+    fn checked_out(self) -> Result<Task> {
+        let Some(worktree) = self.worktree()? else { return Ok(self) };
+        if let Some(branch) = worktree.branch {
+            return Ok(Task { branch, ..self });
         }
-        self.started(has_config)
+        let file = worktree.path.join("kit.toml");
+        if !file.is_file() {
+            return Ok(self);
+        }
+        let config =
+            project::load(&file).map_err(|error| usage(format!("{}: {error}", file.display())))?;
+        let branch = branch_name(&self.root, &config.task.branch_prefix, &self.name)?;
+        Ok(Task { branch, ..self })
     }
 
-    /// The task as `start` named it, whatever its worktree has checked out: by the kit.toml
-    /// around the current directory (`has_config`), else by origin's.
+    /// The task as `start` named it, with its worktree's path: by the kit.toml around the
+    /// current directory (`has_config`), else by origin's, fetched.
     fn started(self, has_config: bool) -> Result<Task> {
         if has_config {
             return Ok(self);
@@ -279,6 +274,17 @@ impl Task {
         let home = self.home();
         Ok(worktrees(&self.root)?.into_iter().skip(1).find(|worktree| worktree.at(home)))
     }
+}
+
+/// The branch PREFIX+NAME; exits 2 for a name that cannot be both a directory and a branch.
+fn branch_name(dir: &Path, prefix: &str, name: &str) -> Result<String> {
+    let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let branch = format!("{prefix}{name}");
+    let valid = git(dir, &["check-ref-format", &format!("refs/heads/{branch}")]).is_ok();
+    if name.is_empty() || name.starts_with(['.', '-']) || !plain || !valid {
+        return Err(usage(format!("{name:?}: a task name is letters, digits, '.', '_', '-'")));
+    }
+    Ok(branch)
 }
 
 /// `[task]` of the kit.toml on `remote`, origin's default branch: a checkout without kit.toml
@@ -629,11 +635,11 @@ struct Worktree {
 }
 
 impl Worktree {
-    /// Whether this is the worktree at `home`; git keeps listing one whose folder was deleted,
-    /// at the path it had, which may reach `home` through a symbolic link.
+    /// Whether this is the worktree at `home`, a task's path with symbolic links resolved; git
+    /// keeps listing one whose folder was deleted, at the path it had.
     fn at(&self, home: &Path) -> bool {
         same(&self.path, home)
-            || (fs::symlink_metadata(home).is_err() && resolved(&self.path) == resolved(home))
+            || (fs::symlink_metadata(home).is_err() && resolved(&self.path) == home)
     }
 }
 
@@ -700,11 +706,6 @@ fn remove_worktree(root: &Path, worktree: &Worktree, pr: &Landing) -> Result<(),
     git(root, &["worktree", "remove", &path]).map(drop).map_err(|error| error.to_string())
 }
 
-/// `path` with symbolic links resolved, when it exists.
-fn real(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
-}
-
 /// `path` without `.` and with each `..` dropping the part before it, by spelling alone.
 fn lexical(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
@@ -756,7 +757,7 @@ fn guard(task: &Task, cwd: &Path) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
         .map(|worktree| worktree.path)
         .collect();
     if let Some(Worktree { path, .. }) = &own
-        && real(cwd).starts_with(real(path))
+        && resolved(cwd).starts_with(resolved(path))
     {
         return Err(usage(format!(
             "the current directory is inside {}: run kit task land from {}",
@@ -842,7 +843,7 @@ fn land(
             let what = worktree.path.display().to_string();
             let (removed, stays) = match remove_worktree(root, &worktree, &pr) {
                 Ok(()) => {
-                    task.remove_empty_parents();
+                    task.remove_empty_parents(cwd);
                     (step("deleted", what, None), false)
                 }
                 Err(reason) => (step("kept", what, Some(reason)), true),
@@ -941,7 +942,7 @@ fn discard(
             };
             let (removed, stays) = match removed {
                 Ok(_) => {
-                    task.remove_empty_parents();
+                    task.remove_empty_parents(cwd);
                     (step("deleted", what, None), false)
                 }
                 Err(reason) => (step("kept", what, Some(reason)), true),
@@ -1012,7 +1013,7 @@ fn remove_runtime(task: &Task, cwd: &Path, worktree_stays: bool, others: &[PathB
         step("kept", relative, Some("its worktree stays".into()))
     } else if let Some(path) = others.first() {
         step("kept", relative, Some(format!("{branch} is checked out in {}", path.display())))
-    } else if real(cwd).starts_with(real(&runtime)) {
+    } else if resolved(cwd).starts_with(resolved(&runtime)) {
         step("kept", relative, Some("the current directory is inside it".into()))
     } else if link(&root.join("runtime")) || link(&runtime) {
         // git check-ignore refuses a path beyond a symbolic link.
@@ -1372,7 +1373,10 @@ mod tests {
         let fixture = fixture("checked-out", true);
         let (root, worktree) = (&fixture.task.root, &fixture.worktree);
         let task = |has_config| {
-            Task::new(root, &TaskConfig::default(), "t1").unwrap().checked_out(has_config)
+            Task::new(root, &TaskConfig::default(), "t1")
+                .unwrap()
+                .started(has_config)?
+                .checked_out()
         };
         run(worktree, &["branch", "-m", "feat/t1"]);
         assert_eq!(task(true).unwrap().branch, "feat/t1");
@@ -1381,12 +1385,24 @@ mod tests {
         assert_eq!(task(true).unwrap().branch, "ag/t1");
         // Without the worktree, a checkout without kit.toml takes origin's, as start did.
         run(root, &["worktree", "remove", "--force", worktree.to_str().unwrap()]);
-        fs::write(root.join("kit.toml"), "[task]\nbranch_prefix = \"op/\"\n").unwrap();
+        let toml = "[task]\nbranch_prefix = \"op/\"\nworktrees = \"../wt\"\n";
+        fs::write(root.join("kit.toml"), toml).unwrap();
         run(root, &["add", "kit.toml"]);
         run(root, &["commit", "-q", "-m", "kit.toml"]);
         run(root, &["push", "-q", "origin", "main"]);
         assert_eq!(task(false).unwrap().branch, "op/t1");
         assert_eq!(task(true).unwrap().branch, "t1");
+        // At origin's worktrees path, the branch checked out there is the task's, and land
+        // deletes it rather than op/t1 or feat/t1.
+        let home = root.parent().unwrap().join("wt/t1");
+        let add = ["worktree", "add", "-q", "-b", "feat/x", home.to_str().unwrap(), &fixture.head];
+        run(root, &add);
+        let task = task(false).unwrap();
+        assert_eq!(task.branch, "feat/x");
+        let steps = fixture.land_as(&task, true).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["skipped", "deleted", "deleted", "deleted"]);
+        assert!(run(root, &["branch", "--list", "feat/x"]).is_empty() && !home.exists());
+        assert!(!run(root, &["branch", "--list", "feat/t1"]).is_empty());
     }
 
     #[test]

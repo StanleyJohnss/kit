@@ -1461,7 +1461,8 @@ there (origin's setting in a checkout without `kit.toml`, as for `start`), so la
 worktree of a task started before the setting changed. A path at the main checkout or above it
 exits 2; paths are compared with symbolic links resolved. When land or `--drop` removes the
 worktree, it also removes the folders of the path below the first part with `{name}` that this
-leaves empty, such as `t1/` of `~/.codex/worktrees/t1/app`.
+leaves empty, such as `t1/` of `~/.codex/worktrees/t1/app`, unless the current directory is in
+one.
 
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
@@ -1538,10 +1539,11 @@ feat/x clean, 3 behind origin/main
 feat/y conflicts with origin/main: src/app.rs, docs/old.md
 ```
 
-**`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
-checked out in the task's worktree, or on a detached HEAD the `branch_prefix` of that
-worktree's `kit.toml` plus NAME; only without those does the `kit.toml` around the current
-directory count, or origin's when that directory has none, as in `start`, because a main
+**`kit task land NAME`** cleans up after the task's PR merged. The task's worktree is where the
+`kit.toml` around the current directory puts it, or origin's when that directory has none, as
+in `start`. The task's branch is the one checked out there, or on a detached HEAD the
+`branch_prefix` of that worktree's `kit.toml` plus NAME; only without those does the prefix of
+the `kit.toml` that placed the worktree count, because a main
 checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
 `feat/NAME`. land finds the open PR from the branch in this repository, or else the most
 recently updated one in any state, and
