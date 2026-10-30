@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::gitea::{
-    self, Done, Repo, User, comment_or_edit, comments, fetch, git, git_raw, minute, print_comments,
-    read_text, replace_once,
+    self, CommentArgs, Done, Repo, User, comment_command, comments, fetch, git, git_raw, minute,
+    print_comments, read_text, replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -55,21 +55,14 @@ pub enum Command {
         body: bool,
     },
     /// Add a comment with this file's text, or with --edit replace a comment's text.
-    Comment {
-        number: u64,
-        #[arg(long, value_name = "FILE", alias = "file")]
-        body_file: PathBuf,
-        /// The comment to edit: the number after #issuecomment- in its URL.
-        #[arg(long, value_name = "ID")]
-        edit: Option<u64>,
-    },
+    Comment(CommentArgs),
     /// Merge a PR at the full head SHA your checks ran on.
     Merge(MergeArgs),
     /// Close a PR without merging it, after a comment with --comment.
     Close {
         number: u64,
         /// Comment with this file's text before closing.
-        #[arg(long, value_name = "FILE", alias = "body-file")]
+        #[arg(long, value_name = "FILE", visible_alias = "body-file")]
         comment: Option<PathBuf>,
     },
 }
@@ -206,10 +199,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         }
         Command::Update(args) => update(ctx, &repo, args),
         Command::Ls { state } => list(ctx, &repo, state),
-        Command::Comment { number, body_file, edit } => {
-            let text = read_text(&body_file)?;
-            read(&repo, number)?;
-            comment_or_edit(&repo, number, edit, &text)?.print(ctx.json)
+        Command::Comment(args) => {
+            comment_command(&repo, args, true, |repo, number| read(repo, number).map(drop))?
+                .print(ctx.json)
         }
         Command::Show { number, comments: with_comments, body: with_body } => {
             let pr = match number {

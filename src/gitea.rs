@@ -263,31 +263,53 @@ pub fn comment(repo: &Repo, number: u64, text: &str) -> Result<Done> {
     Ok(Done { number, action: "commented", url: url.to_owned(), detail: None })
 }
 
-/// Adds a comment to `number`, or with `edit` replaces the text of that comment, which must be
-/// on `number`.
-pub fn comment_or_edit(repo: &Repo, number: u64, edit: Option<u64>, text: &str) -> Result<Done> {
-    let Some(id) = edit else { return comment(repo, number, text) };
+/// The arguments of `kit issue comment` and `kit pr comment`.
+#[derive(clap::Args)]
+pub struct CommentArgs {
+    number: u64,
+    #[arg(long, value_name = "FILE", visible_alias = "file")]
+    body_file: PathBuf,
+    /// The comment to edit, one of yours: the number after #issuecomment- in its URL.
+    #[arg(long, value_name = "ID")]
+    edit: Option<u64>,
+}
+
+/// `kit issue comment` (`pull` false) or `kit pr comment` (`pull` true). A new comment goes
+/// after `check` confirms the number's kind; an edited one carries its number and kind itself.
+pub fn comment_command(
+    repo: &Repo,
+    args: CommentArgs,
+    pull: bool,
+    check: impl FnOnce(&Repo, u64) -> Result<()>,
+) -> Result<Done> {
+    let CommentArgs { number, body_file, edit } = args;
+    let text = read_text(&body_file)?;
+    let Some(id) = edit else {
+        check(repo, number)?;
+        return comment(repo, number, &text);
+    };
     let endpoint = format!("repos/{{owner}}/{{repo}}/issues/comments/{id}");
     let comment = repo.get(&endpoint)?;
-    if commented_on(&comment) != Some(number) {
-        return Err(usage(format!(
-            "comment {id} is not on #{number}: {}",
-            comment["html_url"].as_str().unwrap_or("Gitea gave no URL")
-        )));
+    // Gitea answers 204 with no body for a review comment and the other kinds it keeps apart.
+    if comment.is_null() {
+        return Err(usage(format!("comment {id} is not a plain comment kit can edit")));
+    }
+    let (key, kind) =
+        if pull { ("pull_request_url", "pull request") } else { ("issue_url", "issue") };
+    let on = comment[key].as_str().and_then(|url| url.rsplit('/').next()?.parse::<u64>().ok());
+    let url = comment["html_url"].as_str().unwrap_or("Gitea gave no URL");
+    if on != Some(number) {
+        return Err(usage(format!("comment {id} is not on {kind} #{number}: {url}")));
+    }
+    let author = comment["user"]["login"].as_str().unwrap_or_default();
+    let me = repo.get("user")?;
+    let me = me["login"].as_str().context("reading the current user")?;
+    if author != me {
+        return Err(usage(format!("comment {id} is by {author:?}, not by {me}: {url}")));
     }
     let comment = repo.send("PATCH", &endpoint, &json!({ "body": text }))?;
     let url = comment["html_url"].as_str().context("reading the edited comment")?;
     Ok(Done { number, action: "edited", url: url.to_owned(), detail: None })
-}
-
-/// The issue or pull request a comment is on: Gitea fills `issue_url` for an issue and
-/// `pull_request_url` for a pull request, each ending in the number.
-fn commented_on(comment: &Value) -> Option<u64> {
-    ["issue_url", "pull_request_url"]
-        .iter()
-        .filter_map(|key| comment[key].as_str())
-        .find(|url| !url.is_empty())
-        .and_then(|url| url.rsplit('/').next()?.parse().ok())
 }
 
 /// What a write did: one line, or one object with `--json`.

@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::gitea::{
-    Done, Repo, User, comment, comment_or_edit, comments, git, minute, print_comments, read_text,
-    replace_once,
+    CommentArgs, Done, Repo, User, comment, comment_command, comments, git, minute, print_comments,
+    read_text, replace_once,
 };
 use crate::output::{print_json, usage};
 use crate::slot;
@@ -38,21 +38,14 @@ pub enum Command {
         comments: bool,
     },
     /// Add a comment with this file's text, or with --edit replace a comment's text.
-    Comment {
-        number: u64,
-        #[arg(long, value_name = "FILE", alias = "file")]
-        body_file: PathBuf,
-        /// The comment to edit: the number after #issuecomment- in its URL.
-        #[arg(long, value_name = "ID")]
-        edit: Option<u64>,
-    },
+    Comment(CommentArgs),
     /// Change one place in the body, guarded by the content_version kit reads first.
     Edit(EditArgs),
     /// Close an issue, after a comment with --comment.
     Close {
         number: u64,
         /// Comment with this file's text before closing.
-        #[arg(long, value_name = "FILE", alias = "body-file")]
+        #[arg(long, value_name = "FILE", visible_alias = "body-file")]
         comment: Option<PathBuf>,
     },
     /// Open an issue.
@@ -174,10 +167,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         }
         Command::File(args) => file(ctx, &repo, args),
         Command::Show { number, comments } => show(ctx, &repo, number, comments),
-        Command::Comment { number, body_file, edit } => {
-            let text = read_text(&body_file)?;
-            read(&repo, number)?;
-            comment_or_edit(&repo, number, edit, &text)?.print(ctx.json)
+        Command::Comment(args) => {
+            comment_command(&repo, args, false, |repo, number| read(repo, number).map(drop))?
+                .print(ctx.json)
         }
         Command::Edit(args) => edit(ctx, &repo, args),
         Command::Close { number, comment: file } => {
@@ -250,6 +242,10 @@ fn list(
             .push_str(&format!("&labels={}", utf8_percent_encode(&label.name, NON_ALPHANUMERIC)));
     }
     if let Some(text) = query {
+        // Gitea takes an empty q as no search and would list every issue.
+        if text.trim().is_empty() {
+            return Err(usage("--query is empty"));
+        }
         endpoint.push_str(&format!("&q={}", utf8_percent_encode(text, NON_ALPHANUMERIC)));
     }
     let mut issues: Vec<Listed> = repo.pages(&endpoint)?;
