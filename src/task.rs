@@ -29,7 +29,7 @@ pub enum Command {
     /// Merge origin's default branch into the task's branch; with --check, only predict it.
     Sync {
         /// The task whose worktree to sync, the current worktree by default; with --check, the
-        /// branches to check, the current one by default.
+        /// branches or task names to check, the current branch by default.
         #[arg(value_name = "NAME|BRANCH")]
         targets: Vec<String>,
         /// Change nothing: say whether each branch merges cleanly.
@@ -83,27 +83,26 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         }
         Command::Sync { targets, check: true, onto } => {
             let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
-            let checked = check(&project.root, &targets, onto.as_deref())?;
+            let prefix = &project.config.task.branch_prefix;
+            let checked = check(&project.root, prefix, &targets, onto.as_deref())?;
             if ctx.json {
                 print_json(&checked)?;
             } else {
                 for each in &checked {
-                    match each.conflicts.as_slice() {
-                        [] => {
-                            println!("{} clean, {} behind {}", each.branch, each.behind, each.onto)
+                    let (branch, onto) = (&each.branch, &each.onto);
+                    match (&each.error, each.conflicts.as_slice()) {
+                        (Some(error), _) => println!("{branch} error: {error}"),
+                        (None, []) => println!("{branch} clean, {} behind {onto}", each.behind),
+                        (None, files) => {
+                            println!("{branch} conflicts with {onto}: {}", files.join(", "))
                         }
-                        files => println!(
-                            "{} conflicts with {}: {}",
-                            each.branch,
-                            each.onto,
-                            files.join(", ")
-                        ),
                     }
                 }
             }
-            match checked.iter().filter(|each| !each.conflicts.is_empty()).count() {
+            let failed = |each: &&Checked| each.error.is_some() || !each.conflicts.is_empty();
+            match checked.iter().filter(failed).count() {
                 0 => Ok(()),
-                n => bail!("{n} of {} branches conflict", checked.len()),
+                n => bail!("{n} of {} branches do not merge cleanly", checked.len()),
             }
         }
         Command::Sync { targets, check: false, .. } => {
@@ -742,7 +741,7 @@ fn sync(dir: &Path) -> Result<Synced> {
             dir.display()
         )));
     }
-    let base = default_branch(dir)?;
+    let base = origin_default(dir)?;
     if branch == base {
         return Err(usage(format!("{branch} is origin's default branch, not a task")));
     }
@@ -822,45 +821,83 @@ fn conflicts(dir: &Path) -> Result<Vec<Conflict>> {
         .collect())
 }
 
-/// What `task sync --check` predicts for one branch.
+/// origin's default branch as `refs/remotes/origin/HEAD` records it, else as origin says, so
+/// sync and `--check` reach origin only to fetch.
+fn origin_default(dir: &Path) -> Result<String> {
+    let head = git(dir, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).ok();
+    match head.as_deref().and_then(|head| head.strip_prefix("refs/remotes/origin/")) {
+        Some(branch) => Ok(branch.to_owned()),
+        None => default_branch(dir),
+    }
+}
+
+/// What `task sync --check` predicts for one branch, or why it could not.
 #[derive(Serialize)]
 struct Checked {
     branch: String,
     onto: String,
     behind: u64,
     conflicts: Vec<String>,
+    error: Option<String>,
 }
 
 /// Predicts with `git merge-tree` whether each of `branches`, the current one by default, merges
 /// cleanly into `onto`, origin's default branch by default; only remote-tracking refs and
-/// objects change.
-fn check(dir: &Path, branches: &[String], onto: Option<&str>) -> Result<Vec<Checked>> {
+/// objects change. A task name stands for `prefix` + NAME when it is not a branch itself.
+fn check(
+    dir: &Path,
+    prefix: &str,
+    branches: &[String],
+    onto: Option<&str>,
+) -> Result<Vec<Checked>> {
     let commit = |name: &str| {
         git(dir, &["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")])
             .map_err(|_| usage(format!("{name}: no such branch or commit")))
     };
-    let (onto, target) = match onto {
-        None => {
-            let remote = fetch(dir, &default_branch(dir)?)?;
+    let (onto, target) = match onto.map(|name| (name, name.strip_prefix("origin/"))) {
+        None | Some((_, Some("HEAD"))) => {
+            let remote = fetch(dir, &origin_default(dir)?)?;
             (remote.trim_start_matches("refs/remotes/").to_owned(), commit(&remote)?)
         }
-        Some(name) => {
-            if let Some(branch) = name.strip_prefix("origin/") {
-                fetch(dir, branch).map_err(|_| usage(format!("--onto {name}: not on origin")))?;
-            }
-            (name.to_owned(), commit(name)?)
+        Some((name, Some(branch))) => {
+            let remote = fetch(dir, branch).map_err(|error| {
+                // Only origin answering without the branch is a bad --onto; a network or
+                // access failure is git's error.
+                let head = format!("refs/heads/{branch}");
+                match git(dir, &["ls-remote", "--heads", "origin", &head]) {
+                    Ok(list) if list.is_empty() => usage(format!("--onto {name}: not on origin")),
+                    _ => error,
+                }
+            })?;
+            (name.to_owned(), commit(&remote)?)
         }
+        Some((name, None)) => (name.to_owned(), commit(name)?),
     };
-    let branches = match branches {
+    let is_branch = |name: &str| commit(&format!("refs/heads/{name}")).is_ok();
+    let branches: Vec<String> = match branches {
         [] => vec![current_branch(dir).unwrap_or_else(|| "HEAD".into())],
-        named => named.to_vec(),
+        named => named
+            .iter()
+            .map(|name| match format!("{prefix}{name}") {
+                task if !prefix.is_empty() && !is_branch(name) && is_branch(&task) => task,
+                _ => name.clone(),
+            })
+            .collect(),
     };
     let commits = branches.iter().map(|branch| commit(branch)).collect::<Result<Vec<_>>>()?;
     let mut checked = Vec::new();
     for (branch, sha) in branches.into_iter().zip(commits) {
-        let conflicts = merge::predict(dir, &sha, &target)?.conflicts;
-        let behind = merge::behind(dir, &sha, &target)?;
-        checked.push(Checked { branch, onto: onto.clone(), behind, conflicts });
+        // Unrelated histories fail this branch only.
+        let predicted = merge::predict(dir, &sha, &target)
+            .and_then(|prediction| Ok((prediction.conflicts, merge::behind(dir, &sha, &target)?)));
+        let onto = onto.clone();
+        checked.push(match predicted {
+            Ok((conflicts, behind)) => Checked { branch, onto, behind, conflicts, error: None },
+            Err(error) => {
+                let error = Some(format!("{error:#}"));
+                Checked { branch, onto, behind: 0, conflicts: Vec::new(), error }
+            }
+        });
     }
     Ok(checked)
 }
@@ -1177,7 +1214,7 @@ mod tests {
             args.map(|args| run(dir, args))
         };
         let before = state();
-        let checked = check(dir, &[], None).unwrap();
+        let checked = check(dir, "", &[], None).unwrap();
         assert_eq!((checked[0].branch.as_str(), checked[0].behind), ("t1", 1));
         assert_eq!(checked[0].conflicts, ["work"]);
         assert_eq!(state(), before);
