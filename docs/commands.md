@@ -1262,10 +1262,15 @@ newest result, with the seconds, the UTC time and the machine, and each stage th
 `kit test --all` runs, by the kit.toml of those runs, without such a result, with the status
 it last had there (`skipped`, `interrupted`, or `not run`, also when no run lists it). Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
-says so. A
-`## Checks` heading already in the body, outside a code fence, is replaced up to the next
-heading of level 1 or 2; the rest of the body stays byte for byte. Without one the section goes
-at the end, after a blank line.
+says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
+machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
+Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence,
+is replaced up to the next `#` heading of level 1 or 2; a heading underlined with `=` or `-`
+does not end it. The rest of the body stays byte for byte. kit takes as the Checks heading
+`##`, a space or tab, then `Checks` in any case, with closing `#`s or not (`## checks`,
+`##  Checks ##`). Without one the section goes at the end, after a blank line. The section and
+that blank line take the line ending of the heading they replace, or else of the body's last
+line.
 
 ```
 ## Checks
@@ -1355,7 +1360,10 @@ number exits 2.
   recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
   `--all` runs is `ok`, and no stage's newest result is a failure. A subset run
   (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
-  section of the SHA shows the same newest results and the required stages without one;
+  section of the SHA shows the same newest results and the required stages without one. With
+  `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
+  merge commit Gitea's update makes was never tested, and kit accepts it only as a merge of
+  FULLSHA and the base's head;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
   head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
