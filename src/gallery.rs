@@ -32,8 +32,8 @@ pub struct Args {
     /// The page title [default: meta.json's title, or the folder of the first option].
     #[arg(long)]
     title: Option<String>,
-    /// The options' names, notes, ranks, swatches and wordmarks [default: kit's meta.json in the
-    /// options' common folder or the first option's].
+    /// The options' names, notes, ranks, swatches and wordmarks [default: meta.json in the
+    /// first option's folder, when it has one].
     #[arg(long, value_name = "FILE")]
     meta: Option<PathBuf>,
     /// The output .html file, or a directory for it [default: kit's output directory].
@@ -46,6 +46,7 @@ pub struct Args {
 #[serde(deny_unknown_fields)]
 struct MetaFile {
     title: Option<String>,
+    #[serde(default)]
     options: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -78,6 +79,8 @@ struct Wordmark {
 /// The options' meta.json, read.
 #[derive(Default)]
 struct Metas {
+    /// The file read, if any.
+    path: PathBuf,
     title: Option<String>,
     /// Per option, in the options' order.
     options: Vec<Meta>,
@@ -111,9 +114,15 @@ struct Page {
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let files = options(&args.files)?;
     let folder = first_folder(&args.files)?;
-    let mut metas =
-        read_meta(args.meta.as_deref(), &[common_folder(&files), folder.clone()], &files)?;
-    let title = args.title.clone().or(metas.title.take());
+    let mut metas = read_meta(args.meta.as_deref(), &folder, &files)?;
+    // `--title` wins over meta.json's; whichever is used must say something.
+    let (title, from) = match args.title.clone() {
+        Some(title) => (Some(title), "--title".to_owned()),
+        None => (metas.title.take(), format!("{}: title", metas.path.display())),
+    };
+    if title.as_ref().is_some_and(|title| title.trim().is_empty()) {
+        return Err(usage(format!("{from}: empty")));
+    }
     let title = title.unwrap_or_else(|| folder_name(&folder));
     let stem = Some(words(&title)).filter(|stem| !stem.is_empty());
     let name = format!("{}.html", stem.as_deref().unwrap_or("gallery"));
@@ -240,13 +249,6 @@ fn kind(path: &Path) -> Option<Kind> {
     }
 }
 
-/// The folder that holds every option.
-fn common_folder(files: &[PathBuf]) -> PathBuf {
-    let mut common = files[0].parent().unwrap_or(Path::new("/")).to_path_buf();
-    while !files.iter().all(|file| file.starts_with(&common)) && common.pop() {}
-    common
-}
-
 /// The first option's folder, or the folder given first.
 fn first_folder(inputs: &[PathBuf]) -> Result<PathBuf> {
     let first = img::shown(&inputs[0])?;
@@ -264,66 +266,48 @@ fn folder_name(folder: &Path) -> String {
     name.unwrap_or_else(|| "gallery".into())
 }
 
-/// The options' meta.json: `--meta`, or else the first `meta.json` in `folders` that is kit's,
-/// one with an `options` object; another tool's is passed over with a warning. Its `options`
+/// The options' meta.json: `--meta`, or else the one in the first option's folder. A found one
+/// that cannot be read or is not JSON exits 2, as a typo in kit's would; JSON with neither
+/// `options` nor `title` is another tool's and is passed over with a warning. Its `options`
 /// are keyed by files relative to it: a file left off this page is passed over, and a key that
-/// names no file, an unknown field, a bad colour, an empty title or a font that cannot be read
-/// exits 2 naming the key.
-fn read_meta(given: Option<&Path>, folders: &[PathBuf], files: &[PathBuf]) -> Result<Metas> {
+/// names no file, an unknown field, a bad colour or a font that cannot be read exits 2 naming
+/// the key.
+fn read_meta(given: Option<&Path>, folder: &Path, files: &[PathBuf]) -> Result<Metas> {
     let mut metas = Metas { options: vec![Meta::default(); files.len()], ..Metas::default() };
-    let (path, bytes) = match given {
-        Some(path) => {
-            let path = img::shown(path)?;
-            let bytes = std::fs::read(&path)
-                .map_err(|error| usage(format!("{}: {error}", path.display())))?;
-            (path, bytes)
-        }
-        None => {
-            let mut found = None;
-            let mut seen: Vec<PathBuf> = Vec::new();
-            for path in folders.iter().map(|folder| folder.join("meta.json")) {
-                if !path.is_file() || seen.contains(&path) {
-                    continue;
-                }
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-                if value.is_some_and(|value| value.get("options").is_some_and(|o| o.is_object())) {
-                    found = Some((path, bytes));
-                    break;
-                }
-                let shown = path.display();
-                eprintln!(
-                    "kit: warning: {shown}: no \"options\" object, so not kit's; passed over"
-                );
-                seen.push(path);
-            }
-            let Some(found) = found else {
-                return Ok(metas);
-            };
-            found
-        }
+    let path = match given {
+        Some(path) => img::shown(path)?,
+        None if folder.join("meta.json").is_file() => folder.join("meta.json"),
+        None => return Ok(metas),
     };
     let shown = path.display();
-    let file: MetaFile =
+    let bytes = std::fs::read(&path).map_err(|error| usage(format!("{shown}: {error}")))?;
+    let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|error| usage(format!("{shown}: {error}")))?;
-    if file.title.as_ref().is_some_and(|title| title.trim().is_empty()) {
-        return Err(usage(format!("{shown}: title: empty")));
+    if given.is_none() && value.get("options").is_none() && value.get("title").is_none() {
+        eprintln!(
+            "kit: warning: {shown}: neither \"options\" nor \"title\", so not kit's; passed over"
+        );
+        return Ok(metas);
     }
+    let file: MetaFile =
+        serde_json::from_value(value).map_err(|error| usage(format!("{shown}: {error}")))?;
     let base = path.parent().unwrap_or(Path::new("/"));
     let mut named = vec![false; files.len()];
+    // Keys and options meet by their real paths, so a symlink names its target; a hard link is
+    // a file of its own.
+    let real: Vec<Option<PathBuf>> = files.iter().map(|file| file.canonicalize().ok()).collect();
     // Each font file once, by its family on the page.
     let mut families: Vec<(PathBuf, String)> = Vec::new();
     for (key, value) in file.options {
         let wrong = |what: &dyn std::fmt::Display| usage(format!("{shown}: {key}: {what}"));
-        let target = base.join(&key);
-        // The options that are this file, through a symlink or a name in another case too.
-        let indices: Vec<usize> =
-            (0..files.len()).filter(|&index| img::same_file(&files[index], &target)).collect();
-        if indices.is_empty() {
-            if target.is_file() {
-                continue;
-            }
+        let Ok(target) = base.join(&key).canonicalize() else {
             return Err(wrong(&"no such option file"));
+        };
+        let indices: Vec<usize> =
+            (0..files.len()).filter(|&index| real[index].as_ref() == Some(&target)).collect();
+        if indices.is_empty() {
+            // A file left off this page, as when a few of a folder's options are given.
+            continue;
         }
         if indices.iter().any(|&index| named[index]) {
             return Err(wrong(&"names an option named before"));
@@ -337,7 +321,8 @@ fn read_meta(given: Option<&Path>, folders: &[PathBuf], files: &[PathBuf]) -> Re
             let bad = |what: &dyn std::fmt::Display| {
                 wrong(&format!("wordmark.font: {}: {what}", font.display()))
             };
-            if let Some((_, known)) = families.iter().find(|(path, _)| img::same_file(path, &font))
+            let real = font.canonicalize().ok();
+            if let Some((_, known)) = families.iter().find(|(path, _)| real.as_ref() == Some(path))
             {
                 *family = Some(known.clone());
             } else {
@@ -355,7 +340,7 @@ fn read_meta(given: Option<&Path>, folders: &[PathBuf], files: &[PathBuf]) -> Re
                      src: url(\"data:{mime};base64,{data}\") format(\"{format}\"); }}\n"
                 ));
                 *family = Some(name.clone());
-                families.push((font, name));
+                families.extend(real.map(|real| (real, name)));
             }
         }
         meta.key = key.clone();
@@ -366,6 +351,7 @@ fn read_meta(given: Option<&Path>, folders: &[PathBuf], files: &[PathBuf]) -> Re
     }
     metas.title = file.title;
     metas.bytes = bytes;
+    metas.path = path.clone();
     Ok(metas)
 }
 
@@ -377,14 +363,15 @@ fn colour(text: &str) -> bool {
 }
 
 /// A font file's MIME type, CSS format and the first bytes such a file starts with, by its
-/// extension.
+/// extension. A .ttf and an .otf are both sfnt files, with either outline.
 fn font_type(path: &Path) -> Option<(&'static str, &'static str, &'static [&'static [u8]])> {
+    const SFNT: &[&[u8]] = &[b"\0\x01\0\0", b"true", b"OTTO"];
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "woff2" => Some(("font/woff2", "woff2", &[b"wOF2"])),
         "woff" => Some(("font/woff", "woff", &[b"wOFF"])),
-        "ttf" => Some(("font/ttf", "truetype", &[b"\0\x01\0\0", b"true"])),
-        "otf" => Some(("font/otf", "opentype", &[b"OTTO", b"\0\x01\0\0"])),
+        "ttf" => Some(("font/ttf", "truetype", SFNT)),
+        "otf" => Some(("font/otf", "opentype", SFNT)),
         _ => None,
     }
 }
@@ -447,7 +434,8 @@ fn names(files: &[PathBuf]) -> Vec<String> {
     if unique(&stems) {
         return stems;
     }
-    let common = common_folder(files);
+    let mut common = files[0].parent().unwrap_or(Path::new("/")).to_path_buf();
+    while !files.iter().all(|file| file.starts_with(&common)) && common.pop() {}
     let paths = |extension: bool| -> Vec<String> {
         let path = |file: &PathBuf| {
             let path = file.strip_prefix(&common).unwrap_or(file);

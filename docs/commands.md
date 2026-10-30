@@ -860,20 +860,21 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   gallery pages. An option is named by its file stem. Where stems repeat, each option is named
   by its path from the folder that holds them all (`kit gallery logos/*/mark.svg` gives
   `L01-thrown-bolt/mark`), with extensions when only those tell them apart.
-- `--meta FILE`, or else a `meta.json` in the folder that holds every option or in the folder
-  of the first option, describes the options. kit reads a found `meta.json` only when it has
-  an `options` object, and passes over another tool's with a warning. It holds an optional
-  `title` and `options` keyed by files relative to it, each with any of `name` (for the card,
-  and in the copied choice with the file: `Вариант B · Round seal (seal.svg)`), `notes` (text
-  under the name, line breaks kept), `rank` (ranked options come first, ascending, then the
-  rest in their order, before the letters are given), `swatches` (`#hex` colours shown as
-  chips with their hex) and `wordmark` (`text` beside the mark, in the font file `font`
-  relative to meta.json, a woff2, woff, ttf or otf that the page embeds). A key is matched to
-  the option files through symlinks and case too, and an option given twice gets its meta on
-  both cards. A file left off the page is passed over, so a few of a folder's options can be
-  shown with its meta.json. An unknown key, a key that names no file, an empty title, a bad
-  colour, or a font that cannot be read or whose bytes are not of its extension exits 2 naming
-  the key. `--title` wins over meta.json's title.
+- `meta.json` in the folder of the first option, or `--meta FILE`, describes the options. It
+  holds an optional `title` and optional `options` keyed by files relative to it, each with any
+  of `name` (for the card, and in the copied choice with the file:
+  `Вариант B · Round seal (seal.svg)`), `notes` (text under the name, line breaks kept), `rank`
+  (ranked options come first, ascending, then the rest in their order, before the letters are
+  given), `swatches` (`#hex` colours shown as chips with their hex) and `wordmark` (`text`
+  beside the mark, in the font file `font` relative to meta.json, a woff2, woff, ttf or otf
+  that the page embeds). A key names a file by its exact path, case included on Linux; a
+  symlink names its target, and an option given twice gets its meta on both cards. A file left
+  off the page is passed over, so a few of a folder's options can be shown with its meta.json.
+  A found meta.json that is JSON with neither `title` nor `options` is another tool's and is
+  passed over with a warning. A meta.json that cannot be read or is not JSON, an unknown key, a
+  key that names no file, a bad colour, or a font that cannot be read or whose bytes are not of
+  its kind exits 2 naming the key. `--title` wins over meta.json's title; the title used must
+  not be empty.
 
   ```json
   {
