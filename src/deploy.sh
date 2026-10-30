@@ -175,6 +175,17 @@ lastline() {
     printf '%s' "$said"
 }
 
+# The port of the http(s) URL $1, else its scheme's.
+port_of() {
+    authority=${1#*://}
+    authority=${authority%%[/?#]*}
+    authority=${authority##*@}
+    case $authority in
+    *\]:* | [!\[]*:*) say "${authority##*:}" ;;
+    *) case $1 in https:*) say 443 ;; *) say 80 ;; esac ;;
+    esac
+}
+
 # Waits up to $1 seconds or until the file $2 exists; fractions of a second where `sleep`
 # takes them.
 await() {
@@ -531,33 +542,42 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     printf '%s\n' "$2" >"$runs/$1.verdict.next"
     mv -f -- "$runs/$1.verdict.next" "$runs/$1.verdict"
     ;;
-health) # SECONDS RELEASE URL HOST:PORT:IP [ca]: asks URL with curl, HOST pinned to IP, every
-    # 0.2 s until it answers with a 2xx status or SECONDS pass. Answers `health answered CODE`,
-    # or exits 1 with `health` and the last status or curl's error. With `ca`, the PEM on stdin
-    # goes to a file in RELEASE for curl's --cacert, removed when the check ends.
-    seconds=$1 release=$2 url=$3 pin=$4 ca=
+health) # SECONDS URL HOST::IP: IP [ca]: asks URL with curl, connecting to IP for HOST on any
+    # port (--connect-to), every 0.2 s until it answers with a 2xx status or SECONDS pass.
+    # Answers `health answered CODE`, or exits 1 with `health` and the last status or curl's
+    # error. An answer from another address than IP, through a proxy on the host or after a
+    # redirect to another host, fails at once. With `ca`, the PEM on stdin goes to a temporary
+    # file for curl's --cacert, removed when the check ends.
+    seconds=$1 url=$2 connect=$3 pin=$4 ca=
+    trap 'if [ -n "$ca" ]; then rm -f -- "$ca"; fi' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
     if [ "${5-}" = ca ]; then
-        if ! known "$release"; then
-            say "health no release $release in $base/releases"
-            exit 1
-        fi
-        ca=$base/releases/$release/.kit-health-ca.$$.pem
-        trap 'rm -f -- "$ca"' EXIT
-        trap 'exit 1' HUP INT TERM
-        if ! cat >"$ca"; then
-            say "health writing $ca failed"
+        if ! ca=$(mktemp "${TMPDIR:-/tmp}/kit-health-ca.XXXXXX") || ! cat >"$ca"; then
+            say "health writing the CA file in ${TMPDIR:-/tmp} failed"
             exit 1
         fi
     fi
-    set -- -sS -L --max-redirs 10 -o /dev/null -w '%{http_code}' --resolve "$pin"
+    set -- -sS -L --max-redirs 10 -o /dev/null --connect-to "$connect"
+    set -- "$@" -w '%{http_code} %{remote_ip} %{remote_port} %{url_effective}'
     if [ -n "$ca" ]; then set -- "$@" --cacert "$ca"; fi
     end=$(($(date +%s) + seconds))
     while :; do
         left=$((end - $(date +%s)))
         if [ "$left" -lt 1 ]; then left=1; fi
-        # -w writes the status last, after any error.
+        # -w writes the status, the address and port reached and the last URL, after any error.
         got=$(curl "$@" --max-time "$left" "$url" 2>&1) || :
-        code=$(printf '%s\n' "$got" | tail -n 1)
+        last=$(printf '%s\n' "$got" | tail -n 1)
+        code=${last%% *} last=${last#* }
+        reached=${last%% *} last=${last#* }
+        port=${last%% *} final=${last#* }
+        # A proxy on the host, even on the pinned loopback IP, listens on a port of its own.
+        case $code in [1-9][0-9][0-9])
+            if [ "$reached" != "$pin" ] || [ "$port" != "$(port_of "$final")" ]; then
+                say "health curl reached $reached port $port, not the pinned IP (a proxy on the host, or a redirect to another host)"
+                exit 1
+            fi
+            ;;
+        esac
         case $code in
         2[0-9][0-9])
             say "health answered $code"

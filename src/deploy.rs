@@ -121,7 +121,7 @@ struct Health {
     /// runs on the host with curl: from box the proxy covers every public IP and picks the
     /// address by name.
     pin: Option<IpAddr>,
-    /// `health_cacert`, with `~/` expanded and a relative path below the project root.
+    /// `health_cacert`, a relative path below the project root; `build` expands `~/`.
     cacert: Option<PathBuf>,
     /// Built by `Target::prepare` on the deploy and rollback paths only, so `list` and
     /// `unlock` never stop on the CA file.
@@ -1046,7 +1046,7 @@ fn transaction(
         Polled::Reached if run.finished() => None,
         Polled::Reached => Some(match &target.health {
             None => "ok",
-            Some(health) => match remote.health(health, &release, timeout) {
+            Some(health) => match remote.health(health, timeout) {
                 Ok(Ok(seen)) => {
                     say(format!("{}: {seen}", health.url));
                     outcome.health = Some(seen);
@@ -1460,7 +1460,11 @@ impl Remote<'_> {
             args.push("curl");
         }
         match self.call("lock", &args, None, 2, Some(self.limit)) {
-            Ok((code, _, stdout)) if stdout.lines().any(|line| line.starts_with("refuse ")) => {
+            Ok((code, _, stdout))
+                if stdout
+                    .lines()
+                    .any(|line| ["refuse no-setsid", "refuse no-curl"].contains(&line)) =>
+            {
                 let refused = self.check("lock", code);
                 (answer(&stdout, "live "), refused.map_err(|error| missing(format!("{error:#}"))))
             }
@@ -1711,18 +1715,17 @@ impl Remote<'_> {
     }
 
     /// Asks the health URL until it answers with a 2xx status or `timeout` passes, from kit's
-    /// machine or, pinned, on the host while `release` is live. Returns what it saw, led by
+    /// machine or, pinned, on the host. Returns what it saw, led by
     /// `origin HOST at IP (on the host)` when pinned, or the signal.
     fn health(
         &self,
         health: &Health,
-        release: &str,
         timeout: Duration,
     ) -> Result<Result<String, String>, Interrupt> {
         let seen = match (&health.check, health.pin) {
             (Some(Check::Host(pem)), Some(ip)) => {
-                let pem = pem.clone().map(|pem| Box::new(io::Cursor::new(pem)) as Box<_>);
-                self.host_health(&health.url, &health.resolve(ip), pem, release, timeout)?
+                let connect = health.connect_to(ip);
+                self.host_health(&health.url, &connect, ip, pem.as_deref(), timeout)?
             }
             (Some(Check::Local(check)), _) => self.local_health(check, timeout)?,
             _ => Err("kit built no health check".to_owned()),
@@ -1740,37 +1743,61 @@ impl Remote<'_> {
         Ok(seen)
     }
 
-    /// deploy.sh's `health` on the host: curl with `--resolve` (`resolve`) asks `url` every
-    /// 200 ms until a 2xx answer or `timeout` passes. `pem`, the CA file, goes on stdin into a
-    /// file in the release, which the check removes. A signal ends the call at once.
+    /// deploy.sh's `health` on the host: curl with `--connect-to` (`connect`) asks `url` every
+    /// 200 ms until a 2xx answer from `ip` or `timeout` passes. `pem`, the CA file, goes on
+    /// stdin into a temporary file on the host, which the check removes. Each call is bounded
+    /// by the time left and the host's wait for the verdict past it; one ssh failed (255) is
+    /// tried again every 200 ms until the deadline. A signal ends the call at once.
     fn host_health(
         &self,
         url: &Url,
-        resolve: &str,
-        pem: Option<Box<dyn Read + Send>>,
-        release: &str,
+        connect: &str,
+        ip: IpAddr,
+        pem: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Result<String, String>, Interrupt> {
-        let (seconds, url) = (timeout.as_secs().to_string(), url.to_string());
-        let mut args = vec![seconds.as_str(), release, url.as_str(), resolve];
-        if pem.is_some() {
-            args.push("ca");
-        }
-        let called = self.call("health", &args, pem, 1, Some(timeout + self.limit));
-        if let Some(signal) = self.interrupt() {
-            return Err(signal);
-        }
-        Ok(match called {
-            Ok((code, _, stdout)) => match (code, answer_line(&stdout, "health ")) {
-                (Some(0), Some(seen)) => Ok(seen),
-                (_, Some(seen)) => Err(seen),
-                (code, None) => {
-                    let code = code.map_or("no answer".to_owned(), |code| code.to_string());
-                    Err(format!("the check exited with {code}{}", self.last_line()))
+        let deadline = Instant::now() + timeout;
+        let (url, ip) = (url.to_string(), ip.to_string());
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let seconds = left.as_secs().max(1).to_string();
+            let mut args = vec![seconds.as_str(), url.as_str(), connect, ip.as_str()];
+            if pem.is_some() {
+                args.push("ca");
+            }
+            let input = pem.map(|pem| Box::new(io::Cursor::new(pem.to_vec())) as Box<_>);
+            let bound = left + self.margin;
+            let called = self.call("health", &args, input, 1, Some(bound));
+            let (code, seen) = match &called {
+                Ok((code, _, stdout)) => (*code, answer_line(stdout, "health ")),
+                Err(_) => (None, None),
+            };
+            // A passed answer that came with a signal still counts.
+            if let (Some(0), Some(seen)) = (code, &seen) {
+                return Ok(Ok(seen.clone()));
+            }
+            if let Some(signal) = self.interrupt() {
+                return Err(signal);
+            }
+            if code == Some(255) && seen.is_none() && Instant::now() < deadline {
+                let until = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < until && self.interrupt().is_none() {
+                    thread::sleep(POLL);
                 }
-            },
-            Err(error) => Err(format!("{error:#}")),
-        })
+                continue;
+            }
+            return Ok(Err(match (called, seen) {
+                (_, Some(seen)) => seen,
+                (Err(error), _) if error.downcast_ref::<Stalled>().is_some() => {
+                    format!("the check on the host did not end in {}s", bound.as_secs())
+                }
+                (Err(error), _) => format!("{error:#}"),
+                (Ok(_), None) => {
+                    let code = code.map_or("no answer".to_owned(), |code| code.to_string());
+                    format!("the check exited with {code}{}", self.last_line())
+                }
+            }));
+        }
     }
 
     /// Asks the health URL from kit's machine on a thread of its own, so a signal ends the
@@ -1991,35 +2018,34 @@ impl Health {
                 "kit.toml: [deploy] health_cacert needs https://, not {url}"
             )));
         }
-        let cacert = cacert.map(|path| match path.strip_prefix("~") {
-            Ok(rest) => crate::project::home().map(|home| home.join(rest)),
-            Err(_) => Ok(root.join(path)),
+        // `~/` waits for `build`, so `list` and `unlock` need no HOME.
+        let cacert = cacert.map(|path| match path.starts_with("~") {
+            true => path.to_path_buf(),
+            false => root.join(path),
         });
-        let cacert = cacert.transpose()?;
         Ok(Some(Health { url, pin, cacert, check: None }))
     }
 
-    /// Reads the CA file and builds the check: curl on the host with a pin, else kit's own.
+    /// Reads the CA file, each certificate checked as a trust anchor, and builds the check:
+    /// curl on the host with a pin, else kit's own.
     fn build(&self) -> Result<Check> {
-        let pem = match &self.cacert {
+        let name = "kit.toml: [deploy] health_cacert";
+        let path = match self.cacert.as_deref().map(|path| path.strip_prefix("~")) {
             None => None,
-            Some(path) => {
-                let invalid = |error: &dyn fmt::Display| {
-                    usage(format!("kit.toml: [deploy] health_cacert {}: {error}", path.display()))
-                };
-                let pem = std::fs::read(path).map_err(|error| invalid(&error))?;
-                let roots = reqwest::Certificate::from_pem_bundle(&pem);
-                let roots = roots.map_err(|error| invalid(&error))?;
-                if roots.is_empty() {
-                    return Err(invalid(&"no PEM certificate"));
-                }
-                Some((pem, roots))
-            }
+            Some(Ok(rest)) => Some(crate::project::home()?.join(rest)),
+            Some(Err(_)) => self.cacert.clone(),
         };
+        let roots = path.as_deref().map(|path| crate::origin::certificates(path, name));
+        let roots = roots.transpose()?.unwrap_or_default();
         if self.pin.is_some() {
-            return Ok(Check::Host(pem.map(|(pem, _)| pem)));
+            let pem = path.map(|path| {
+                let pem = std::fs::read(&path);
+                pem.map_err(|error| usage(format!("{name} {}: {error}", path.display())))
+            });
+            return Ok(Check::Host(pem.transpose()?));
         }
-        let roots = pem.map(|(_, roots)| roots).unwrap_or_default();
+        let roots = roots.iter().map(|root| reqwest::Certificate::from_der(root.as_ref()));
+        let roots = roots.collect::<Result<Vec<_>, _>>()?;
         let check = wait::Target::url(self.url.to_string(), None, roots)?;
         Ok(Check::Local(Arc::new(check)))
     }
@@ -2030,13 +2056,12 @@ impl Health {
         self.pin.map(|ip| format!("origin {host} at {ip} (on the host)"))
     }
 
-    /// curl's `--resolve HOST:PORT:IP`, IPv6 in brackets.
-    fn resolve(&self, ip: IpAddr) -> String {
+    /// curl's `--connect-to HOST::IP:`: IP for HOST on any port, IPv6 in brackets.
+    fn connect_to(&self, ip: IpAddr) -> String {
         let host = self.url.host_str().unwrap_or_default();
-        let port = self.url.port_or_known_default().unwrap_or_default();
         match ip {
-            IpAddr::V4(_) => format!("{host}:{port}:{ip}"),
-            IpAddr::V6(_) => format!("{host}:{port}:[{ip}]"),
+            IpAddr::V4(_) => format!("{host}::{ip}:"),
+            IpAddr::V6(_) => format!("{host}::[{ip}]:"),
         }
     }
 }
@@ -2050,8 +2075,8 @@ fn release_name(name: &str) -> bool {
 
 /// The release the host's first answer line that starts with `prefix` names, if it names one.
 fn answer(stdout: &str, prefix: &str) -> Option<String> {
-    let name = stdout.lines().find_map(|line| line.strip_prefix(prefix));
-    name.map(str::trim).filter(|name| release_name(name)).map(str::to_owned)
+    let name = answer_line(stdout, prefix)?.trim().to_owned();
+    release_name(&name).then_some(name)
 }
 
 /// The rest of the host's first answer line that starts with `prefix`.
