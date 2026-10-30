@@ -36,6 +36,9 @@ pub struct Args {
     /// first option's folder, when it has one].
     #[arg(long, value_name = "FILE")]
     meta: Option<PathBuf>,
+    /// A stylesheet put before each HTML fragment's own styles; repeatable, in order.
+    #[arg(long, value_name = "FILE")]
+    css: Vec<PathBuf>,
     /// The output .html file, or a directory for it [default: kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -115,6 +118,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let files = options(&args.files)?;
     let folder = first_folder(&args.files)?;
     let mut metas = read_meta(args.meta.as_deref(), &folder, &files)?;
+    let css = stylesheets(&args.css)?;
+    if !css.is_empty() && !files.iter().any(|file| matches!(kind(file), Some(Kind::Html))) {
+        eprintln!("kit: warning: --css: no HTML options to style");
+    }
     // `--title` wins over meta.json's; whichever is used must say something.
     let (title, from) = match args.title.clone() {
         Some(title) => (Some(title), "--title".to_owned()),
@@ -153,8 +160,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     // The page keeps its choice under a key of its options' names and contents, each after its
     // length so that no two sets of options run together, and a page of other options with
-    // the same title starts afresh; meta.json counts too. FNV-1a stays the same across Rust
-    // releases.
+    // the same title starts afresh; meta.json and --css count too. FNV-1a stays the same
+    // across Rust releases.
     let mut key = 0xcbf2_9ce4_8422_2325_u64;
     let mut hash = |part: &[u8]| {
         for &byte in (part.len() as u64).to_le_bytes().iter().chain(part) {
@@ -174,11 +181,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         hash(name.as_bytes());
         hash(&bytes);
         let meta = &metas.options[option];
-        cards.push_str(&card(&label(index), name, &body(file, &bytes)?, meta));
+        cards.push_str(&card(&label(index), name, &body(file, &bytes, &css)?, meta));
     }
     if !metas.bytes.is_empty() {
         hash(&metas.bytes);
         hash(metas.fonts.as_bytes());
+    }
+    if !css.is_empty() {
+        hash(css.as_bytes());
     }
     let page = format!(
         "<!doctype html>\n<html lang=\"ru\" data-key=\"{key:016x}\">\n<meta charset=\"utf-8\">\n\
@@ -376,6 +386,105 @@ fn font_type(path: &Path) -> Option<(&'static str, &'static str, &'static [&'sta
     }
 }
 
+/// The `--css` files' stylesheets, in order, as one.
+pub fn stylesheets(paths: &[PathBuf]) -> Result<String> {
+    let sheets: Vec<String> = paths.iter().map(|path| stylesheet(path)).collect::<Result<_>>()?;
+    Ok(sheets.join("\n"))
+}
+
+/// A `--css` file with each relative `url(...)` in it turned into a data: URI of that file,
+/// because Chromium refuses file:// fonts to a file:// page and a gallery carries everything in
+/// itself. Absolute, http(s) and data: URLs stay, and `@import` is not followed. A file that
+/// cannot be read exits 2; a `url(...)` file that cannot be embedded stays, with a warning.
+pub fn stylesheet(path: &Path) -> Result<String> {
+    let shown = path.display();
+    let css =
+        std::fs::read_to_string(path).map_err(|error| usage(format!("--css {shown}: {error}")))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let (mut out, mut copied, mut at, mut import) = (String::new(), 0, 0, false);
+    while at < css.len() {
+        let rest = &css[at..];
+        if rest.starts_with("/*") {
+            at += rest.find("*/").map_or(rest.len(), |end| end + 2);
+            continue;
+        }
+        import |= rest.get(..7).is_some_and(|word| word.eq_ignore_ascii_case("@import"));
+        let named = rest.get(..4).is_some_and(|word| word.eq_ignore_ascii_case("url("));
+        let word = css[..at].ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_');
+        let found = if named && !word { url_token(&rest[4..]) } else { None };
+        let Some((value, length)) = found else {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        if let Some(uri) = embedded(base, value, &shown) {
+            out.push_str(&css[copied..at]);
+            out.push_str(&format!("url(\"{uri}\")"));
+            copied = at + 4 + length;
+        }
+        at += 4 + length;
+    }
+    if import {
+        eprintln!("kit: warning: --css {shown}: @import is not followed");
+    }
+    out.push_str(&css[copied..]);
+    Ok(out)
+}
+
+/// The URL of a `url(` token and the length of the rest of the token, through its `)`.
+fn url_token(rest: &str) -> Option<(&str, usize)> {
+    let start = rest.len() - rest.trim_start().len();
+    let inner = &rest[start..];
+    let (value, after) = match inner.chars().next()? {
+        quote @ ('"' | '\'') => {
+            let end = inner[1..].find(quote)? + 1;
+            (&inner[1..end], start + end + 1)
+        }
+        _ => {
+            let end = inner.find(')')?;
+            (inner[..end].trim_end(), start + end)
+        }
+    };
+    let close = rest[after..].trim_start();
+    close.starts_with(')').then(|| (value, rest.len() - close.len() + 1))
+}
+
+/// A relative URL of a stylesheet as a data: URI of its file, keeping a `#` fragment.
+fn embedded(base: &Path, value: &str, shown: &dyn std::fmt::Display) -> Option<String> {
+    let scheme = value.split(['/', '?', '#']).next().is_some_and(|first| first.contains(':'));
+    if value.is_empty() || value.starts_with(['/', '#']) || scheme {
+        return None;
+    }
+    let end = value.find(['?', '#']).unwrap_or(value.len());
+    let fragment = value[end..].find('#').map_or("", |at| &value[end + at..]);
+    let file = base.join(&value[..end]);
+    let extension = file.extension().and_then(|it| it.to_str()).map(str::to_ascii_lowercase);
+    let mime = match extension.as_deref() {
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => font_type(&file).map(|(mime, ..)| mime).unwrap_or_default(),
+    };
+    let skipped = |why: &dyn std::fmt::Display| {
+        eprintln!("kit: warning: --css {shown}: url({value}): {why}, so not embedded");
+    };
+    if mime.is_empty() {
+        skipped(&"not a font or an image");
+        return None;
+    }
+    match std::fs::read(&file) {
+        Ok(data) => {
+            let data = base64::engine::general_purpose::STANDARD.encode(data);
+            Some(format!("data:{mime};base64,{data}{fragment}"))
+        }
+        Err(error) => {
+            skipped(&error);
+            None
+        }
+    }
+}
+
 /// Whether an HTML file is a page of kit's: its head, where kit puts the mark, carries it.
 fn own_page(path: &Path) -> bool {
     if !matches!(kind(path), Some(Kind::Html)) {
@@ -448,7 +557,8 @@ fn names(files: &[PathBuf]) -> Vec<String> {
     if unique(&short) { short } else { paths(true) }
 }
 
-fn body(path: &Path, bytes: &[u8]) -> Result<Body> {
+/// `css` is the `--css` stylesheets, which an HTML fragment gets before its own styles.
+fn body(path: &Path, bytes: &[u8], css: &str) -> Result<Body> {
     match kind(path) {
         Some(Kind::Html) => {
             // A fragment without a doctype renders in quirks mode, where the page fills its
@@ -458,7 +568,15 @@ fn body(path: &Path, bytes: &[u8]) -> Result<Body> {
                 .trim_start()
                 .get(..9)
                 .is_some_and(|start| start.eq_ignore_ascii_case("<!doctype"));
-            Ok(Body::Html(if doctype { html } else { format!("<!doctype html>\n{html}") }))
+            let html = if doctype { html } else { format!("<!doctype html>\n{html}") };
+            if css.is_empty() {
+                return Ok(Body::Html(html));
+            }
+            // Right after the doctype, so the fragment's own rules come later and win. A `</`
+            // would end the element; `<\/` is the same text in CSS.
+            let end = html.find('>').map_or(0, |at| at + 1);
+            let style = css.replace("</", "<\\/");
+            Ok(Body::Html(format!("{}\n<style>\n{style}</style>{}", &html[..end], &html[end..])))
         }
         Some(Kind::Svg) => {
             let size = img::svg_size(path)?;

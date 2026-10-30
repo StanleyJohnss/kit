@@ -20,7 +20,7 @@ use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_files, usage};
 use crate::page::{self, Browser, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
-use crate::{dev, process, slot, tools};
+use crate::{dev, gallery, process, slot, tools};
 
 mod compare;
 mod steps;
@@ -88,6 +88,10 @@ pub struct Args {
     /// Hide the elements that match a CSS selector and keep their space; repeatable.
     #[arg(long, value_name = "CSS")]
     hide: Vec<String>,
+    /// With a local HTML target, a stylesheet put before the page's own styles; repeatable, in
+    /// order.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["pages", "serve"])]
+    css: Vec<PathBuf>,
     /// Make sticky elements static and fixed ones absolute, once at the page's top or bottom.
     #[arg(long)]
     unstick: bool,
@@ -495,7 +499,15 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     // They may exit 2, so before the captures are cleared and the servers start. Steps open
     // their own URLs, the target's only when they start on it. A served URL is on localhost,
     // as the stand-in is.
-    let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    let mut setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
+    if !args.css.is_empty() {
+        let html = Path::new(args.target.as_deref().unwrap_or_default()).extension();
+        let html = html.and_then(|it| it.to_str()).map(str::to_ascii_lowercase);
+        if !url.starts_with("file:") || !matches!(html.as_deref(), Some("html" | "htm")) {
+            return Err(usage("--css goes with a local HTML file as the target"));
+        }
+        setup.scripts.push(css_script(&gallery::stylesheets(&args.css)?));
+    }
     let opened: Vec<&str> = steps.as_ref().map_or(vec![&url], |steps| steps.urls().collect());
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
     page::check_cookies(&setup, opened.into_iter().chain(listed))?;
@@ -564,6 +576,18 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         compare,
         other,
     })
+}
+
+/// The script that puts the `--css` stylesheets before the styles of a local page once it is
+/// parsed, so the page's own rules win. Steps may open other pages, which it leaves alone.
+fn css_script(css: &str) -> String {
+    let css = serde_json::to_string(css).unwrap_or_default();
+    format!(
+        "if (location.protocol === 'file:' && window === window.top) \
+         document.addEventListener('DOMContentLoaded', () => {{ \
+         const style = document.createElement('style'); style.textContent = {css}; \
+         (document.head || document.documentElement).prepend(style); }});"
+    )
 }
 
 /// `--pages`: the URL and files of each page of `[page] pages` on `base`, named as the files of

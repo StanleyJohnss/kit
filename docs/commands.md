@@ -291,6 +291,17 @@ Flags, with what agents used in ~480 scratch scripts:
   keep their space, so the layout does not move. A selector the browser does not parse exits
   with 2 once the page has loaded. Both `--hide` and `--unstick` reach the document and its open
   shadow roots, not the documents of frames.
+- `--css FILE`, repeatable, puts stylesheets in front of a local HTML target's own styles, in
+  the order given, so a fragment that needs a shared stylesheet, as folio's design/brand
+  fragments need `base.css`, can be shot. kit adds one `<style>` at the start of the head
+  when the document is parsed, so the page's own rules win where both set a property; with
+  `--steps` every local page the steps open in the top frame gets it, and other pages do not.
+  Each relative `url(...)` in a file, resolved from the file's folder, becomes a data: URI of a
+  woff2, woff, ttf, otf, SVG, PNG, JPEG, WebP or GIF file, because Chromium refuses `file://`
+  fonts to a `file://` page; absolute, http(s) and data: URLs stay, and a file kit cannot
+  embed stays with a warning. `@import` is not followed and gets a warning. `--css` with a URL
+  or a target that is not an `.html` or `.htm` file, with `--pages` or `--serve`, and a file
+  that cannot be read exit with 2.
 - `--unstick` keeps sticky and fixed elements from covering content when the page is captured
   beyond the viewport or scrolled to a `--selector` match. Sticky elements become static and
   stay where they are in the flow. Fixed elements in the viewport become absolute with their
@@ -888,7 +899,7 @@ box and the picture.
 
 ## kit gallery — options to choose from
 
-`kit gallery FILE|DIR... [--title TEXT] [--meta FILE] [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
+`kit gallery FILE|DIR... [--title TEXT] [--meta FILE] [--css FILE]... [--out PATH]` puts images (PNG, JPEG, WebP, SVG) and
 HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
 prints `PATH N options SIZE`. Show it to the owner with `show PATH`. ~40 times in nine projects
 the owner asked for "10 variations… make a site with these variations, I'll look and pick". The
@@ -934,10 +945,14 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   once its fonts load and when the page's width changes. In between it grows with its content
   and takes the 720 px frame when a fixed box shows, as a dialog that opens; content that
   outgrows its fit by more than 720 px keeps the 720 px frame. A fragment carries its styles
-  and images in itself.
+  and images in itself, or takes a shared stylesheet from `--css FILE`, repeatable: each HTML
+  option gets the files, in the order given, in a `<style>` right after its doctype, so its
+  own rules win, with relative `url(...)` files embedded as `kit shot --css` embeds them
+  (each option carries its own copy of the fonts). Images are unchanged, and `--css` without
+  HTML options warns. A file that cannot be read exits 2.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
-  choice when it reloads, for the same set of options and meta.json, and follows the system's light or dark
+  choice when it reloads, for the same set of options, meta.json and `--css`, and follows the system's light or dark
   theme, with a button to switch.
 - `--title` names the page, by default meta.json's title or the folder of the first option. The page goes to
   `gallery/TITLE.html` in kit's output directory, or to `--out`: an `.html` file, or a
