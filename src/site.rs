@@ -8,7 +8,7 @@ mod live;
 
 use std::collections::HashSet;
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::MultiGzDecoder;
@@ -23,7 +23,7 @@ use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::{dev, probe, process, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, allow, exclude, dashes}` and
-/// `probe::SRONLY` that returns `Answer`.
+/// `probe::SRONLY` that returns `Checked`, or `{invalid}` for a setting it cannot use.
 const CHECKS: &str = include_str!("site.js");
 
 /// axe-core, run as an init script so it reaches the page's same-origin frames as well.
@@ -126,8 +126,8 @@ pub struct Args {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
-    /// Words the visible text must not hold, matched whole and in any case; one written `/…/`
-    /// is a JavaScript regular expression.
+    /// Words the visible text must not hold, matched whole and in any case; one written
+    /// `/…/flags` is a JavaScript regular expression.
     #[serde(default)]
     forbidden: Vec<String>,
     /// Phrases, matched whole and in any case, inside which a forbidden match is fine.
@@ -147,12 +147,14 @@ pub struct SiteConfig {
     widths: Option<Vec<u32>>,
 }
 
-/// The script's answer: what it finds at one width, or the setting it could not use.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Answer {
-    Invalid { invalid: String },
-    Checked(Checked),
+/// The script's answer: what it finds at one width, or exit 2 for `{invalid}`, a setting it
+/// could not use.
+fn checked(answer: serde_json::Value) -> Result<Checked, Stop> {
+    if let Some(invalid) = answer.get("invalid").and_then(serde_json::Value::as_str) {
+        return Err(Stop::Failed(usage(invalid.to_owned())));
+    }
+    serde_json::from_value(answer)
+        .map_err(|error| Stop::Failed(anyhow!("unexpected script result: {error}")))
 }
 
 /// What the script finds at one width.
@@ -337,8 +339,9 @@ impl Browsing {
         let forbidden = site.map_or(&[][..], |site| &site.forbidden);
         let allow = site.map_or(&[][..], |site| &site.allow);
         let exclude = site.map_or(&[][..], |site| &site.exclude);
-        // An empty word would match beside every punctuation mark, and so would `//`.
-        if forbidden.iter().any(|word| matches!(word.trim(), "" | "//")) {
+        // An empty word would match beside every punctuation mark; the page refuses a regular
+        // expression that matches the empty string.
+        if forbidden.iter().any(|word| word.trim().is_empty()) {
             return Err(usage("[site] forbidden: an empty word"));
         }
         if allow.iter().any(|phrase| phrase.trim().is_empty()) {
@@ -361,6 +364,14 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
     let slot = slot::browser(timeout)?;
     let mut reports = page::run(&chromium.path, timeout, async |browser| {
+        // The settings are checked once on a blank page, so a bad one exits 2 even when no page
+        // loads.
+        let view = View::new(widths[0], 900, None, false, false);
+        let deadline = Instant::now() + timeout;
+        page::retry(browser, view, &setup, deadline, async |page| {
+            checked(evaluate(page, script.clone()).await?)
+        })
+        .await?;
         let mut reports = Vec::new();
         for url in &urls {
             let mut load = Load {
@@ -382,10 +393,7 @@ fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Resu
                 let ask_viewport = phone && !viewport_asked;
                 let view = View::new(width, 900, None, phone, false);
                 let visit = page::visit(browser, &load, view, async |page| {
-                    let checked = match evaluate(page, script.clone()).await? {
-                        Answer::Checked(checked) => checked,
-                        Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
-                    };
+                    let checked = checked(evaluate(page, script.clone()).await?)?;
                     let overflow = probe::overflow(page).await?;
                     let no_viewport =
                         ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;

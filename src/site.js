@@ -1,33 +1,59 @@
-// kit site check's checks of the page as it is now, a function of the forbidden words (a `/…/`
-// entry is a regular expression), the allowed phrases, the excluded selectors and whether dashes
-// are problems, and of sronly.js's test. It returns the response status (0 when the browser
-// does not know it, as for file://), the URL the page ended at after redirects, without its
-// fragment, and one line per problem, or `{invalid}` for a setting the page cannot use. The text
-// checks read visible text only: hidden and screen-reader text, [role=img] mockups, [inert] and
-// aria-hidden boxes and the excluded selectors are left out.
+// kit site check's checks of the page as it is now, a function of the forbidden words (a
+// `/…/flags` entry is a regular expression), the allowed phrases, the excluded selectors and
+// whether dashes are problems, and of sronly.js's test. It returns the response status (0 when
+// the browser does not know it, as for file://), the URL the page ended at after redirects,
+// without its fragment, and one line per problem, or `{invalid}` for a setting it cannot use,
+// which kit asks about on a blank page first. The text checks read visible text only: hidden and
+// screen-reader text, [role=img] mockups, [inert] and aria-hidden boxes and the excluded
+// selectors are left out.
 (({ forbidden, allow, exclude, dashes }, sronly) => {
-  for (const selector of exclude) {
+  const excluded = exclude.join(', ');
+  const silent = ['script, style, noscript, template, [role=img], [inert], [aria-hidden=true]', ...exclude].join(', ');
+  // Each selector alone names the bad one; the whole list catches one that breaks its neighbours.
+  for (const selector of [...exclude, silent]) {
     try {
       document.querySelector(selector);
     } catch {
-      return { invalid: `[site] exclude ${selector}: not a valid CSS selector` };
+      const what = selector === silent ? `${JSON.stringify(exclude)} together` : selector;
+      return { invalid: `[site] exclude ${what}: not a valid CSS selector` };
     }
   }
   // A word or phrase matched whole and in any case; a space in a phrase matches any white space.
   const whole = (word) => {
-    const escaped = word.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
     return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
   };
   const words = [];
   for (const word of forbidden) {
-    const regex = word.length > 2 && word.startsWith('/') && word.endsWith('/');
+    const entry = word.trim();
+    const regex = /^\/(.*)\/([a-z]*)$/s.exec(entry);
+    if (!regex) {
+      words.push([word, whole(entry)]);
+      continue;
+    }
+    const [, source, flags] = regex;
+    const unknown = [...flags].filter((flag) => !'imsu'.includes(flag));
+    if (unknown.length) return { invalid: `[site] forbidden ${word}: flag ${unknown[0]}, not one of i, m, s, u` };
+    let pattern;
     try {
-      words.push([word, regex ? new RegExp(word.slice(1, -1), 'giu') : whole(word)]);
+      pattern = new RegExp(source, [...new Set(`${flags}giu`)].join(''));
     } catch (error) {
       return { invalid: `[site] forbidden ${word}: ${error.message}` };
     }
+    // One that matches nothing at all would match everywhere.
+    if (new RegExp(pattern.source, pattern.flags.replace('g', '')).test('')) {
+      return { invalid: `[site] forbidden ${word}: matches the empty string` };
+    }
+    words.push([word, pattern]);
   }
-  const allowed = allow.map(whole);
+  const allowed = allow.map((phrase) => whole(phrase.trim()));
+  // Every match of a global regex in `text` as [start, end], overlapping ones too.
+  function* occurrences(pattern, text) {
+    pattern.lastIndex = 0;
+    for (let found; (found = pattern.exec(text)); pattern.lastIndex = found.index + 1) {
+      yield [found.index, found.index + found[0].length];
+    }
+  }
   // Playwright's clock (--clock) fakes performance, whose entries are then empty; kit's clock
   // script keeps the native one under this symbol.
   const timing = globalThis[Symbol.for('kit.performance')] ?? performance;
@@ -49,10 +75,6 @@
     return (start > 0 ? '…' : '') + cut + (start + 40 < text.length ? '…' : '');
   };
   const quoted = (text) => JSON.stringify(text);
-  const silent = [
-    'script, style, noscript, template, [role=img], [inert], [aria-hidden=true]',
-    ...exclude,
-  ].join(', ');
   // Whether an element or a box around it is sr-only (sronly.js), kept per element.
   const spoken = new Map();
   const spokenOnly = (element) => {
@@ -84,26 +106,35 @@
     if (!text || !element || !visible(element)) continue;
     const dash = text.search(/[–—]/);
     if (dashes && dash >= 0) add(`dash: ${name(element)} ${quoted(around(text, dash))}`);
-    const spans = allowed.flatMap((phrase) =>
-      [...text.matchAll(phrase)].map((found) => [found.index, found.index + found[0].length]),
-    );
-    const inside = (found) => {
-      const end = found.index + found[0].length;
-      return spans.some(([from, to]) => from <= found.index && end <= to);
+    // The allowed phrases' spans, found when a forbidden word first matches in the node.
+    let spans;
+    const inside = (start, end) => {
+      spans ??= allowed.flatMap((phrase) => [...occurrences(phrase, text)]);
+      return spans.some(([from, to]) => from <= start && end <= to);
     };
     for (const [word, pattern] of words) {
-      const match = [...text.matchAll(pattern)].find((found) => found[0] && !inside(found));
-      if (match) add(`forbidden ${quoted(word)}: ${name(element)} ${quoted(around(text, match.index))}`);
+      for (const [start, end] of occurrences(pattern, text)) {
+        if (start === end || inside(start, end)) continue;
+        add(`forbidden ${quoted(word)}: ${name(element)} ${quoted(around(text, start))}`);
+        break;
+      }
     }
   }
 
   // Identical blocks of text: the innermost paragraphs, headings and quotes of 40 characters
-  // or more that the page shows more than once.
+  // or more that the page shows more than once. A block with excluded elements inside is read
+  // from a copy without them, as text content, which a detached copy has in place of innerText.
   const blocks = 'p, h1, h2, h3, h4, h5, h6, blockquote, figcaption, dd';
+  const shown = (element) => {
+    if (!excluded || !element.querySelector(excluded)) return element.innerText;
+    const copy = element.cloneNode(true);
+    for (const inner of copy.querySelectorAll(excluded)) inner.remove();
+    return copy.textContent;
+  };
   const counts = new Map();
   for (const element of document.querySelectorAll(blocks)) {
     if (element.querySelector(blocks) || !visible(element)) continue;
-    const text = line(element.innerText);
+    const text = line(shown(element));
     if (text.length < 40) continue;
     const [first, count] = counts.get(text) ?? [element, 0];
     counts.set(text, [first, count + 1]);

@@ -2367,17 +2367,23 @@ kit: problems on 4 of 22 pages
 - `dash`: an em or en dash in visible text, unless `dashes = false` in `[site]`, for sites that
   use them on purpose, in ranges such as 50–199 and in Russian punctuation;
 - `forbidden "WORD"`: a word of `forbidden` in `[site]` of `kit.toml`, matched whole and in any
-  case, such as `forbidden = ["бета", "демо", "макет"]`. An entry written `/…/` is a
-  JavaScript regular expression with the flags `iu`, as `"/beta\\d+/"`. A match that lies
-  inside a phrase of `allow` in the same text node is fine: with `allow = ["Request a demo"]`,
-  "demo" is reported in "Book a demo" only. `allow` phrases match whole and in any case, a
-  space matching any white space. An empty word or phrase exits 2, and so does an invalid
-  regular expression, when the first page loads;
+  case, such as `forbidden = ["бета", "демо", "макет"]`. An entry written `/…/` or
+  `/…/FLAGS` is a JavaScript regular expression, as `"/beta\\d+/"`; FLAGS come from `i`, `m`,
+  `s` and `u`, and `i` and `u` are always on. kit runs the patterns in the page, so one that
+  backtracks catastrophically holds the page until `--timeout`. A match that lies inside a
+  phrase of `allow` in the same text node is fine: with `allow = ["Request a demo"]`, "demo"
+  is reported in "Book a demo" only. `allow` phrases match whole and in any case, a space
+  matching any white space, and overlapping occurrences each count. An empty word or phrase
+  exits 2, and so do an invalid regular expression, an unknown flag and a pattern that matches
+  the empty string;
 - `duplicate`: a paragraph, heading, quote, caption or `dd` of 40 characters or more that the
   page shows more than once;
 - the `dash`, `forbidden` and `duplicate` checks leave out the text inside the CSS selectors of
   `exclude` in `[site]`, such as `exclude = ["[data-scene]", "pre", "code"]` for mockups and
-  code samples; an invalid selector exits 2 when the first page loads;
+  code samples. A block with excluded elements inside is compared without their text. A
+  selector that is invalid alone or in the list exits 2. The browser checks the patterns and
+  selectors once on a blank page before the first page loads, so a bad one exits 2 even when
+  no page answers;
 - `anchor`: a link in `header`, `nav` or their roles to `#id` on the same page that no element
   has, by `id` or as an `<a name>` (`#top` is fine), as on a one-page site whose section was
   renamed;
