@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dev::{fnv1a, fnv1a_from};
 use crate::gitea::git;
+use crate::markdown::{self, line_ending};
 use crate::project::{root_hash, state_dir};
 
 /// One `kit test` run: when and where, the commit and tree it ran on, what it picked and how
@@ -259,7 +260,7 @@ fn time(stamp: &str) -> String {
 /// after a blank line. The section takes the line ending of the heading it replaces, or else
 /// of the body's last line; the bytes around it stay as they are.
 pub fn put_section(body: &str, section: &str) -> String {
-    let found = find_section(body);
+    let found = markdown::section(body, "checks");
     let eol = match found {
         Some((from, _)) => line_ending(body[from..].split_inclusive('\n').next().unwrap_or("")),
         None => line_ending(&body[..body.rfind('\n').map_or(0, |at| at + 1)]),
@@ -278,81 +279,6 @@ pub fn put_section(body: &str, section: &str) -> String {
     }
     out.push_str(&section);
     out
-}
-
-/// The line ending `line` ends with: CRLF, or LF also when it has none.
-fn line_ending(line: &str) -> &'static str {
-    if line.ends_with("\r\n") { "\r\n" } else { "\n" }
-}
-
-/// Whether `text`, a line without its indent and trailing spaces, is the Checks heading:
-/// level 2, the title `Checks` in any case.
-fn is_checks_heading(text: &str) -> bool {
-    heading(text).is_some_and(|(level, title)| level == 2 && title.eq_ignore_ascii_case("checks"))
-}
-
-/// The level and title of `text`, a line without its indent and trailing spaces, when it is
-/// an ATX heading: one to six `#`s, then a space or tab before the title, whose closing `#`s
-/// are left out.
-fn heading(text: &str) -> Option<(usize, &str)> {
-    let level = text.bytes().take_while(|&byte| byte == b'#').count();
-    let rest = &text[level..];
-    if !(1..=6).contains(&level) || !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
-        return None;
-    }
-    let title = rest.trim_matches([' ', '\t']);
-    let open = title.trim_end_matches('#');
-    if open.is_empty() || open.ends_with([' ', '\t']) {
-        return Some((level, open.trim_end_matches([' ', '\t'])));
-    }
-    Some((level, title))
-}
-
-/// The bytes of `body`'s Checks section: from its heading, outside a code fence, to the next
-/// `#` heading of level 1 or 2 outside one, or to the end.
-fn find_section(body: &str) -> Option<(usize, usize)> {
-    // The marker and length of the open code fence, which only a fence as long closes.
-    let mut fence: Option<(u8, usize)> = None;
-    let mut start = None;
-    let mut offset = 0;
-    for line in body.split_inclusive('\n') {
-        let text = unindent(line.trim_end());
-        if let Some((mark, len)) = fence {
-            if text.is_some_and(|text| {
-                fence_run(text, mark).is_some_and(|(n, rest)| n >= len && rest.is_empty())
-            }) {
-                fence = None;
-            }
-        } else if let Some(text) = text {
-            let opens = b"`~".iter().copied().find_map(|mark| {
-                let (len, info) = fence_run(text, mark)?;
-                (mark == b'~' || !info.contains('`')).then_some((mark, len))
-            });
-            match start {
-                _ if opens.is_some() => fence = opens,
-                None if is_checks_heading(text) => start = Some(offset),
-                Some(from) if heading(text).is_some_and(|(level, _)| level <= 2) => {
-                    return Some((from, offset));
-                }
-                _ => {}
-            }
-        }
-        offset += line.len();
-    }
-    start.map(|from| (from, body.len()))
-}
-
-/// `line` without the up to three spaces a heading or a fence may start with; None when it has
-/// more, so it is indented code.
-fn unindent(line: &str) -> Option<&str> {
-    let text = line.trim_start_matches(' ');
-    (line.len() - text.len() <= 3).then_some(text)
-}
-
-/// The length of the run of three or more `mark`s `text` starts with, and the rest trimmed.
-fn fence_run(text: &str, mark: u8) -> Option<(usize, &str)> {
-    let len = text.bytes().take_while(|&byte| byte == mark).count();
-    (len >= 3).then(|| (len, text[len..].trim()))
 }
 
 /// This machine's host name.

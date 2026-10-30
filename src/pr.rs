@@ -1,5 +1,6 @@
 //! `kit pr`: open, update, list, show, comment on and merge pull requests on Gitea.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,12 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::gitea::{
-    self, Done, Repo, User, comment, comments, fetch, git, minute, print_comments, read_text,
-    replace_once,
+    self, Done, Repo, User, comment, comments, fetch, git, git_raw, minute, print_comments,
+    read_text, replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
-use crate::{Ctx, checks, merge};
+use crate::{Ctx, checks, markdown, merge};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -31,6 +32,9 @@ pub enum Command {
         /// Put the kit test results on HEAD into the body's "## Checks" section.
         #[arg(long)]
         checks: bool,
+        /// Fill Gitea's PR template at origin/BASE with the body file's "## " sections.
+        #[arg(long)]
+        template: bool,
     },
     /// Change a PR's title, body or base, guarded by the content_version kit reads first.
     Update(UpdateArgs),
@@ -76,6 +80,9 @@ pub struct UpdateArgs {
     /// Replace the body with this file's text.
     #[arg(long, value_name = "FILE", group = "change", conflicts_with = "replace")]
     body_file: Option<PathBuf>,
+    /// Fill Gitea's PR template at origin/BASE with the body file's "## " sections.
+    #[arg(long, requires = "body_file")]
+    template: bool,
     /// Replace the one occurrence of OLD in the body with NEW.
     #[arg(long, num_args = 2, value_names = ["OLD", "NEW"], group = "change")]
     #[arg(action = clap::ArgAction::Set, allow_hyphen_values = true)]
@@ -191,8 +198,8 @@ struct Row<'a> {
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     let repo = Repo::find(ctx)?;
     match command {
-        Command::Open { body_file, base, title, checks } => {
-            open(ctx, &repo, &body_file, &base, title, checks)
+        Command::Open { body_file, base, title, checks, template } => {
+            open(ctx, &repo, &body_file, &base, title, checks, template)
         }
         Command::Update(args) => update(ctx, &repo, args),
         Command::Ls { state } => list(ctx, &repo, state),
@@ -384,6 +391,7 @@ fn open(
     base: &str,
     title: Option<String>,
     with_checks_section: bool,
+    with_template: bool,
 ) -> Result<()> {
     let mut body = read_text(body_file)?;
     let root = &repo.root;
@@ -407,6 +415,14 @@ fn open(
     let new_title = title.clone();
     let title = title.unwrap_or_else(|| first.to_owned());
     let head_sha = git(root, &["rev-parse", "HEAD"])?;
+    if with_template {
+        body = fill_template(root, &remote_base, base, body_file, &body, with_checks_section)?;
+    } else if let Err(error) =
+        warn_unfilled(root, &remote_base, body_file, &body, with_checks_section)
+    {
+        // Only advice: a template kit cannot read does not stop the PR.
+        eprintln!("kit: warning: cannot read the PR template: {error:#}");
+    }
     // Before the push, so records kit cannot read stop it before anything changes.
     if with_checks_section {
         body = with_checks(&checks::load(root)?, &body, &head_sha);
@@ -432,6 +448,169 @@ fn open(
     }
     println!("#{} {action} {} {}", opened.number, opened.url, opened.head_sha);
     Ok(())
+}
+
+/// The paths Gitea reads its PR template from, in its order (`pullRequestTemplateCandidates`
+/// in routers/web/repo/pull.go): the first one present is the template.
+const TEMPLATES: &[&str] = &[
+    "PULL_REQUEST_TEMPLATE.md",
+    "PULL_REQUEST_TEMPLATE.yaml",
+    "PULL_REQUEST_TEMPLATE.yml",
+    "pull_request_template.md",
+    "pull_request_template.yaml",
+    "pull_request_template.yml",
+    ".gitea/PULL_REQUEST_TEMPLATE.md",
+    ".gitea/PULL_REQUEST_TEMPLATE.yaml",
+    ".gitea/PULL_REQUEST_TEMPLATE.yml",
+    ".gitea/pull_request_template.md",
+    ".gitea/pull_request_template.yaml",
+    ".gitea/pull_request_template.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/PULL_REQUEST_TEMPLATE.yaml",
+    ".github/PULL_REQUEST_TEMPLATE.yml",
+    ".github/pull_request_template.md",
+    ".github/pull_request_template.yaml",
+    ".github/pull_request_template.yml",
+];
+
+/// A PR template's blob, as `git ls-tree` lists it.
+struct Template {
+    path: &'static str,
+    symlink: bool,
+    object: String,
+}
+
+impl Template {
+    /// Why `--template` cannot fill it: a symlink or a form.
+    fn refusal(&self) -> Option<&'static str> {
+        if self.symlink {
+            Some("a symlink")
+        } else if !self.path.ends_with(".md") {
+            Some("a form, not Markdown")
+        } else {
+            None
+        }
+    }
+
+    /// Its text without the YAML front matter Gitea leaves out of the PR body.
+    fn text(&self, root: &Path) -> Result<String> {
+        let text = git_raw(root, &["cat-file", "blob", &self.object])?;
+        Ok(without_front_matter(&text).to_owned())
+    }
+}
+
+/// The PR template in `remote_base`, a fetched branch: the first of TEMPLATES that is a blob
+/// there. A directory or a submodule at a path is no template, as for Gitea's `HasFile`.
+fn find_template(root: &Path, remote_base: &str) -> Result<Option<Template>> {
+    let mut args = vec!["ls-tree", remote_base, "--"];
+    args.extend(TEMPLATES);
+    let listed = git(root, &args)?;
+    let mut blobs = HashMap::new();
+    for line in listed.lines() {
+        let Some((meta, name)) = line.split_once('\t') else { continue };
+        if let [mode, "blob", object] = meta.split(' ').collect::<Vec<_>>()[..] {
+            blobs.insert(name, (mode, object));
+        }
+    }
+    Ok(TEMPLATES.iter().find_map(|&path| {
+        let &(mode, object) = blobs.get(path)?;
+        Some(Template { path, symlink: mode == "120000", object: object.to_owned() })
+    }))
+}
+
+/// Warns when `remote_base` has a Markdown PR template and `body` has none of its sections, with
+/// Checks counted as shared when `--checks` fills it.
+fn warn_unfilled(
+    root: &Path,
+    remote_base: &str,
+    file: &Path,
+    body: &str,
+    with_checks_section: bool,
+) -> Result<()> {
+    let Some(template) = find_template(root, remote_base)? else { return Ok(()) };
+    if template.refusal().is_some() {
+        return Ok(());
+    }
+    let text = template.text(root)?;
+    let (wanted, given) = (markdown::titles(&text), markdown::titles(body));
+    let shared = |title: &&str| {
+        (with_checks_section && title.eq_ignore_ascii_case("checks"))
+            || given.iter().any(|own| own.eq_ignore_ascii_case(title))
+    };
+    if !wanted.is_empty() && !wanted.iter().any(shared) {
+        let (file, path) = (file.display(), template.path);
+        eprintln!("kit: warning: {file} has none of the sections of {path}: --template fills it");
+    }
+    Ok(())
+}
+
+/// `text` without its front matter, as Gitea strips one: from a first separator line, three or
+/// more `-`s after spaces, to the next, with text between them that parses as the template's
+/// YAML mapping. kit has no YAML parser, so it strips the block only when each line in it is
+/// blank, a `#` comment, a top-level `key:` or `key: value` (the key of letters, digits, `_` and
+/// `-`) or indented with a space, and at least one is a `key:` line.
+fn without_front_matter(text: &str) -> &str {
+    let separator = |line: &str| {
+        let dashes = line.trim_start_matches(' ').trim_end();
+        dashes.len() >= 3 && dashes.bytes().all(|b| b == b'-')
+    };
+    let key = |line: &str| {
+        line.split_once(':').is_some_and(|(key, value)| {
+            let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+            !key.is_empty()
+                && key.bytes().all(word)
+                && (value.is_empty() || value.starts_with([' ', '\t']))
+        })
+    };
+    let yaml = |line: &str| {
+        let line = line.trim_end();
+        line.is_empty() || line.starts_with(['#', ' ']) || key(line)
+    };
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next().filter(|line| separator(line)) else {
+        return text;
+    };
+    let mut offset = first.len();
+    for line in lines {
+        let start = offset;
+        offset += line.len();
+        if separator(line) {
+            let front = &text[first.len()..start];
+            let strip = front.lines().all(yaml) && front.lines().any(|line| key(line.trim_end()));
+            return if strip { &text[offset..] } else { text };
+        }
+    }
+    text
+}
+
+/// Gitea's PR template at `remote_base`, origin's fetched `base`, filled with `body`'s sections,
+/// with a warning for each template section `body` lacks, but Checks with `--checks`; exit 2
+/// when there is no template or kit cannot fill it.
+fn fill_template(
+    root: &Path,
+    remote_base: &str,
+    base: &str,
+    file: &Path,
+    body: &str,
+    with_checks_section: bool,
+) -> Result<String> {
+    let Some(template) = find_template(root, remote_base)? else {
+        return Err(usage(format!(
+            "origin/{base} has no PR template: kit looks for PULL_REQUEST_TEMPLATE and \
+             pull_request_template (.md, .yaml, .yml) at the root, in .gitea/ and in .github/"
+        )));
+    };
+    if let Some(why) = template.refusal() {
+        return Err(usage(format!("{} at origin/{base} is {why}", template.path)));
+    }
+    let (filled, missing) = markdown::fill(&template.text(root)?, body);
+    for title in missing {
+        if !(with_checks_section && title.eq_ignore_ascii_case("checks")) {
+            let file = file.display();
+            eprintln!("kit: warning: no \"## {title}\" section in {file}: the template's stays");
+        }
+    }
+    Ok(filled)
 }
 
 /// The open PR from `branch` of this repository into `base`.
@@ -543,7 +722,13 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
         change["title"] = title.as_str().into();
     }
     if let Some(file) = &args.body_file {
-        change["body"] = read_text(file)?.into();
+        let mut body = read_text(file)?;
+        if args.template {
+            let base = args.base.as_deref().unwrap_or(&pr.base.name);
+            let remote_base = fetch(&repo.root, base)?;
+            body = fill_template(&repo.root, &remote_base, base, file, &body, args.checks)?;
+        }
+        change["body"] = body.into();
     }
     if let Some([old, new]) = args.replace.as_deref() {
         let body = pr.body.as_deref().unwrap_or_default();
