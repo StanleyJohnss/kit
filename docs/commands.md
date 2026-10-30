@@ -3191,14 +3191,18 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   Uncommitted changes stay here, with a warning, and the tree has no `.git`, so
   `KIT_TEST_BASE` names a local commit only. Each stage runs in a session of its own, so the
   host needs util-linux's `setsid -w` and `flock -w` (busybox's lack `-w`) and procps'
-  `pkill` and `pgrep`. When the stage's shell exits, what it left anywhere in its session, also
-  in a process group of its own, gets SIGTERM, and SIGKILL if it is still there a second
-  later. The stage's status is the shell's: a stage killed by a signal reads `exit 137` and the
-  like. On a timeout, a signal, or an ssh that exits 255 (a dropped connection may leave the
-  stage running), a second ssh sends the whole session SIGINT, SIGTERM at 3 s and SIGKILL at
-  5 s, each while something of it is left, and the stage's shell leaves that to it. When the
-  session wrote no pidfile within 15 s, or that ssh fails, kit warns that the stage may still
-  run and leaves the folder on the host with a warning naming it. Remote stages take no test slots
+  `pkill` and `pgrep`; the upload checks for `pkill`, `pgrep` and `setsid -w` and exits 3
+  naming the one missing. When the stage's shell exits, what it left anywhere in its session,
+  also in a process group of its own, gets SIGTERM, and SIGKILL if it is still there a second
+  later; then the shell writes the stage's status next to its pidfile. The stage's status is
+  the shell's: a stage killed by a signal reads `exit 137` and the like. After an ssh exit of
+  255, a dropped connection, kit asks the host once: a status written there is the stage's
+  result, and no pidfile and no status mean it never started. Otherwise, and on a timeout or
+  a signal, a second ssh sends the whole session SIGINT, SIGTERM at 3 s and SIGKILL at 5 s,
+  each while something of it is left, and the stage's shell leaves that to it. When the
+  session wrote no pidfile within 15 s, or that ssh or its pkill fails, kit warns that the
+  stage may still run and leaves the folder on the host with a warning naming it. Remote
+  stages take no test slots
   here; `--jobs` still bounds them. `home = "temp"` makes `home-NAME` in the folder, with
   `XDG_CACHE_HOME` and `XDG_STATE_HOME` from the host's environment or its real HOME. `lock =
   "project"` runs the stage under `flock -w TIMEOUT` on `${TMPDIR:-/tmp}/kit-test-<hash>.lock`

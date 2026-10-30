@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,9 +92,10 @@ impl Host {
         process::own_group(&mut archive);
         let mut archive = archive.spawn().context("starting git archive")?;
         let tar = archive.stdout.take().context("git archive without output")?;
-        // The folder's name comes first, after a marker that output of the login shell cannot
-        // fake by accident, so a tar that fails still leaves a folder kit removes.
-        let script = r#"t=${TMPDIR:-/tmp}; t=${t%/}; d=$(mktemp -d "$t/kit-test-XXXXXX") && printf 'KIT_DIR=%s\n' "$d" && mkdir "$d/tree" && tar -x -C "$d/tree""#;
+        // First the tools the stages need on the host, which stop the upload when one is
+        // missing. The folder's name comes next, after a marker that output of the login shell
+        // cannot fake by accident, so a tar that fails still leaves a folder kit removes.
+        let script = r#"for c in pkill pgrep setsid; do command -v $c >/dev/null || { echo KIT_MISSING=$c; exit 0; }; done; setsid -w true 2>/dev/null || { echo 'KIT_MISSING=setsid -w'; exit 0; }; t=${TMPDIR:-/tmp}; t=${t%/}; d=$(mktemp -d "$t/kit-test-XXXXXX") && printf 'KIT_DIR=%s\n' "$d" && mkdir "$d/tree" && tar -x -C "$d/tree""#;
         // The Command goes with this statement, and with it kit's copy of the pipe's read end,
         // so git gets a broken pipe as soon as ssh is gone.
         let spawned =
@@ -123,6 +125,9 @@ impl Host {
             End::Exited => bail!("uploading to {alias}: ssh {status}: {}", text(err).trim()),
             End::TimedOut => bail!("uploading to {alias}: not done in {}s", timeout.as_secs()),
             End::Interrupted => bail!("interrupted"),
+        }
+        if let Some(tool) = printed.lines().find_map(|line| line.strip_prefix("KIT_MISSING=")) {
+            return Err(missing(format!("{alias} has no {tool}, which --on needs")));
         }
         let (_, status, _) = archived?;
         if !status.success() {
@@ -160,17 +165,29 @@ fn removable(dir: &str) -> bool {
         && last.strip_prefix("kit-test-").is_some_and(|tail| !tail.is_empty())
 }
 
+/// What `Upload::after_drop` found of a stage on the host.
+enum There {
+    /// It ended with this exit status.
+    Ended(i32),
+    /// It never started: no pidfile, no status.
+    Unstarted,
+    /// It may still run, or the host could not be asked.
+    Unknown,
+}
+
 /// Waits until kit's child `pid` exits or `deadline` passes, also after kit caught a signal,
 /// then kills its group unless it exited by itself, as `kit ssh` does: a ControlMaster may
 /// still use the ProxyCommand in it. Reaps it, and says whether it exited by itself.
 fn reap(child: &mut std::process::Child, deadline: Instant) -> Result<(bool, ExitStatus)> {
     let pid = child.id() as libc::pid_t;
-    let exited = process::wait_with(pid, Some(deadline), false);
-    let exited = matches!(exited, Ok(End::Exited));
+    let end = process::wait_with(pid, Some(deadline), false);
+    let exited = matches!(end, Ok(End::Exited));
     if !exited {
         process::signal_group(pid, libc::SIGKILL);
     }
-    Ok((exited, child.wait().context("waiting for ssh")?))
+    let status = child.wait().context("waiting for ssh")?;
+    end?;
+    Ok((exited, status))
 }
 
 impl Upload<'_> {
@@ -224,12 +241,21 @@ impl Upload<'_> {
         if !by_itself {
             self.stop(stage, &file);
         }
-        let reaped =
+        let mut reaped =
             reap(&mut child, Instant::now() + if by_itself { Duration::ZERO } else { GRACE });
         // ssh's own 255 is a connection that dropped, maybe with the stage still running.
         if by_itself && reaped.as_ref().is_ok_and(|(_, status)| status.code() == Some(255)) {
-            let _ = writeln!(&file, "\nkit: ssh exited with 255; the stage may still run");
-            self.stop(stage, &file);
+            let _ = writeln!(&file, "\nkit: ssh exited with 255");
+            match self.after_drop(stage) {
+                There::Ended(code) => {
+                    let _ = writeln!(&file, "kit: the stage had ended there with exit {code}");
+                    reaped = Ok((true, ExitStatus::from_raw(code << 8)));
+                }
+                There::Unstarted => {
+                    let _ = writeln!(&file, "kit: the stage had not started there");
+                }
+                There::Unknown => self.stop(stage, &file),
+            }
         }
         if let Err(error) = process::forget(key, pid) {
             let _ = writeln!(io::stderr(), "kit: warning: {error:#}");
@@ -293,7 +319,7 @@ impl Upload<'_> {
             "setsid -w sh -c {leader} \"$0\" \"$1\" \"$2\"; s=$?; p=$(cat \"$0\" 2>/dev/null); \
              if [ -n \"$p\" ] && [ ! -e \"$0.stop\" ] && pkill -TERM -s \"$p\"; then i=0; \
              while [ $i -lt 10 ] && pgrep -s \"$p\" >/dev/null; do sleep 0.1; i=$((i+1)); done; \
-             pkill -KILL -s \"$p\"; fi; exit $s"
+             pkill -KILL -s \"$p\"; fi; echo $s >\"$0.status\"; exit $s"
         );
         let pidfile = quote(&self.pidfile(stage));
         let command = quote(&stage.command);
@@ -303,6 +329,30 @@ impl Upload<'_> {
 
     fn pidfile(&self, stage: &Stage) -> String {
         format!("{}/{}.pid", self.dir, stage.name)
+    }
+
+    /// Where the stage is on the host after its ssh exited 255: the status file its shell
+    /// writes when it ends, or neither that nor a pidfile when it never started.
+    fn after_drop(&self, stage: &Stage) -> There {
+        let pidfile = self.pidfile(stage);
+        let (status, pid) = (quote(&format!("{pidfile}.status")), quote(&pidfile));
+        let script = format!(
+            "if [ -e {status} ]; then echo KIT_STATUS=$(cat {status}); \
+             elif [ ! -e {pid} ]; then echo KIT_STATUS=none; fi"
+        );
+        let mut ssh = self.host.ssh(&script);
+        ssh.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let Ok(mut child) = ssh.spawn() else { return There::Unknown };
+        let out = child.stdout.take().map(read_all);
+        if !matches!(reap(&mut child, Instant::now() + HELPER), Ok((true, s)) if s.success()) {
+            return There::Unknown;
+        }
+        let text = out.and_then(|out| out.join().ok()).unwrap_or_default();
+        match text.lines().find_map(|line| line.strip_prefix("KIT_STATUS=")) {
+            Some("none") => There::Unstarted,
+            Some(code) => code.trim().parse().map_or(There::Unknown, There::Ended),
+            None => There::Unknown,
+        }
     }
 
     /// Ends the stage's whole session on the host as `process::stop_group` ends a group here:
@@ -318,13 +368,16 @@ impl Upload<'_> {
         let script = format!(
             ": >{flag}; i=0; while [ ! -s {pidfile} ] && [ $i -lt {wait} ]; do sleep 1; \
              i=$((i+1)); done; p=$(cat {pidfile} 2>/dev/null); [ -n \"$p\" ] || exit 3; \
-             k() {{ pkill -$1 -s \"$p\" || exit 0; i=0; \
-             while [ $i -lt $2 ] && pgrep -s \"$p\" >/dev/null; do sleep 0.1; i=$((i+1)); done; }}; \
-             k INT 30; k TERM 20; pkill -KILL -s \"$p\"; exit 0"
+             k() {{ pkill -$1 -s \"$p\"; r=$?; [ $r -eq 1 ] && exit 0; [ $r -eq 0 ] || exit 4; \
+             i=0; while [ $i -lt $2 ] && pgrep -s \"$p\" >/dev/null; do sleep 0.1; \
+             i=$((i+1)); done; }}; \
+             k INT 30; k TERM 20; pkill -KILL -s \"$p\"; [ $? -le 1 ] || exit 4; exit 0"
         );
+        // pkill exits 1 when nothing matched; anything else but 0 is a stop that failed.
         let what = match self.helper(&script, Some(log)) {
             Ok(status) if status.success() => return,
             Ok(status) if status.code() == Some(3) => format!("it wrote no pidfile in {wait}s"),
+            Ok(status) if status.code() == Some(4) => "pkill failed".to_owned(),
             Ok(status) => format!("ssh {status}"),
             Err(what) => what,
         };
