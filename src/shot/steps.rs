@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{HIDE_CARET, Plan, screenshot, write_capture};
 use crate::browser::{Browser, View};
-use crate::output::{FileResult, file_line, print_json, short, usage};
+use crate::output::{self, FileResult, file_line, print_json, short, usage};
 use crate::page::{self, Load, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
@@ -30,6 +30,8 @@ use crate::page::{self, Load, SHOWN, Stop, Watch, evaluate};
 struct File {
     /// A script that runs after every open, once the page is ready.
     on_open: Option<String>,
+    /// `[[steps]]`, or `[[step]]` as agents write it.
+    #[serde(alias = "step")]
     steps: Vec<Fields>,
 }
 
@@ -62,6 +64,7 @@ struct Fields {
     expect_visible: Option<String>,
     expect_hidden: Option<String>,
     expect_text: Option<String>,
+    exact: Option<bool>,
     #[serde(rename = "in")]
     within: Option<String>,
     expect_url: Option<String>,
@@ -156,7 +159,7 @@ impl Action {
                 | Check::Attr(css, ..)
                 | Check::Value(css, _),
             ) => vec![css],
-            Action::Check(Check::Text(_, within)) => within.iter().map(String::as_str).collect(),
+            Action::Check(Check::Text(_, within, _)) => within.iter().map(String::as_str).collect(),
             _ => Vec::new(),
         }
     }
@@ -166,8 +169,9 @@ impl Action {
 enum Check {
     Visible(String),
     Hidden(String),
-    /// The text, in lower case with runs of spaces as one, and the element it is looked for in.
-    Text(String, Option<String>),
+    /// The text with runs of spaces as one, the element it is looked for in, and whether it is
+    /// the whole visible text; a text it is looked for in is in lower case.
+    Text(String, Option<String>, bool),
     /// A regular expression of the URL resolved against the target, or of its glob.
     Url(String),
     Count(String, usize),
@@ -240,6 +244,9 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                 return Err(fail(format!(
                     "timeout goes with checks and steps that wait for an element, not {key}"
                 )));
+            }
+            Action::Press(_, None) if timeout.is_some() => {
+                return Err(fail("timeout goes with press only with on".into()));
             }
             Action::ScrollEnd(_) if timeout.is_some() => {
                 return Err(fail("timeout goes with checks and steps that wait for an element, not scroll to the top or bottom".into()));
@@ -345,6 +352,7 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         expect_visible,
         expect_hidden,
         expect_text,
+        exact,
         within,
         expect_url,
         expect_count,
@@ -358,6 +366,7 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
     } = fields;
     let pairs = [
         (within.is_some(), expect_text.is_some(), "in goes with expect-text"),
+        (exact.is_some(), expect_text.is_some(), "exact goes with expect-text"),
         (count.is_some(), expect_count.is_some(), "count goes with expect-count"),
         (attr.is_some(), expect_attr.is_some(), "attr goes with expect-attr"),
         (expect_count.is_some(), count.is_some(), "expect-count needs count = N"),
@@ -476,11 +485,16 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         if text.is_empty() {
             return Err("expect-text is blank, and every text contains it".into());
         }
-        let shown = match &within {
+        let exact = exact.unwrap_or(false);
+        let mut shown = match &within {
             Some(css) => format!("{} in {css:?}", quoted(&text)),
             None => quoted(&text),
         };
-        check("expect-text", shown, Check::Text(text.to_lowercase(), within));
+        if exact {
+            shown.push_str(" exact");
+        }
+        let text = if exact { text } else { text.to_lowercase() };
+        check("expect-text", shown, Check::Text(text, within, exact));
     }
     if let Some(url) = expect_url {
         check("expect-url", quoted(&url), Check::Url(url));
@@ -703,6 +717,14 @@ async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Er
     Ok((!invalid.is_empty()).then(|| usage(invalid)))
 }
 
+/// The end of a view's run: `--timeout` for each stage. A `--timeout` the clock can hold alone
+/// may still be too long for several stages, which exits with 2.
+fn deadline(timeout: Duration, stages: usize) -> Result<Instant> {
+    let too_long = || usage(format!("--timeout {}: too long", timeout.as_secs()));
+    let total = u32::try_from(stages).ok().and_then(|stages| timeout.checked_mul(stages));
+    output::deadline(total.ok_or_else(too_long)?).map_err(|_| too_long())
+}
+
 /// Runs every stage in one tab and returns the failed steps, followed by the reload or other
 /// error that stopped the view; the page's errors and the load's warnings follow its lines,
 /// once each. A navigation kit cannot follow starts the view over in a fresh tab, which takes
@@ -715,7 +737,7 @@ async fn run_view(
 ) -> Result<Vec<anyhow::Error>, anyhow::Error> {
     let start = run.out.borrow().len();
     let timeout = run.plan.load.timeout;
-    let deadline = Instant::now() + timeout * run.steps.stages.len() as u32;
+    let deadline = deadline(timeout, run.steps.stages.len())?;
     let failures = RefCell::new(Vec::new());
     let notes = RefCell::new(Vec::new());
     let (checked, invalid) = (Cell::new(!check), RefCell::new(None));
@@ -1406,8 +1428,8 @@ async fn expect(
     let json = match check {
         Check::Visible(css) => serde_json::json!({ "kind": "visible", "css": css }),
         Check::Hidden(css) => serde_json::json!({ "kind": "hidden", "css": css }),
-        Check::Text(text, within) => {
-            serde_json::json!({ "kind": "text", "text": text, "in": within })
+        Check::Text(text, within, exact) => {
+            serde_json::json!({ "kind": "text", "text": text, "in": within, "exact": exact })
         }
         Check::Url(pattern) => serde_json::json!({ "kind": "url", "pattern": pattern }),
         Check::Count(css, count) => {
@@ -1479,6 +1501,10 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
       if (!scope) return [false, `no match for ${check.in}`];
       if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
       const text = flat(`${scope.innerText} ${shadowText(scope)}`);
+      if (check.exact) {
+        const seen = `"${cut(text, 120)}"`;
+        return text === check.text ? [true, seen] : [false, `the text is ${seen}`];
+      }
       const at = text.toLowerCase().indexOf(check.text);
       if (at < 0) return [false, `the text is "${cut(text, 120)}"`];
       const from = Math.max(0, at - 20);
@@ -1660,3 +1686,21 @@ const SCROLL: &str = "(() => {
   }
   return true;
 })()";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::Fail;
+
+    #[test]
+    fn a_timeout_too_long_for_the_stages_is_a_usage_error() {
+        // The clock holds this timeout once, not for two, three or five.
+        let timeout = Duration::from_secs(u64::MAX / 4);
+        assert!(crate::output::deadline(timeout).is_ok());
+        for stages in [2, 3, 5] {
+            let error = deadline(timeout, stages).unwrap_err();
+            assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
+        }
+        assert!(deadline(Duration::from_secs(30), 3).is_ok());
+    }
+}
