@@ -83,8 +83,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         }
         Command::Sync { targets, check: true, onto } => {
             let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
-            let prefix = &project.config.task.branch_prefix;
-            let checked = check(&project.root, prefix, &targets, onto.as_deref())?;
+            let config = project.config_path.is_some().then_some(&project.config.task);
+            let checked = check(&project.root, config, &targets, onto.as_deref())?;
             if ctx.json {
                 print_json(&checked)?;
             } else {
@@ -741,7 +741,7 @@ fn sync(dir: &Path) -> Result<Synced> {
             dir.display()
         )));
     }
-    let base = origin_default(dir)?;
+    let base = default_branch(dir)?;
     if branch == base {
         return Err(usage(format!("{branch} is origin's default branch, not a task")));
     }
@@ -813,22 +813,12 @@ fn conflicts(dir: &Path) -> Result<Vec<Conflict>> {
             };
             // Only a file both sides changed has markers; a binary one has none either.
             let lines = match held[1] && held[2] {
-                true => merge::markers(&dir.join(&path)),
+                true => merge::markers(dir, &path),
                 false => Vec::new(),
             };
             Conflict { path, kind, lines }
         })
         .collect())
-}
-
-/// origin's default branch as `refs/remotes/origin/HEAD` records it, else as origin says, so
-/// sync and `--check` reach origin only to fetch.
-fn origin_default(dir: &Path) -> Result<String> {
-    let head = git(dir, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).ok();
-    match head.as_deref().and_then(|head| head.strip_prefix("refs/remotes/origin/")) {
-        Some(branch) => Ok(branch.to_owned()),
-        None => default_branch(dir),
-    }
 }
 
 /// What `task sync --check` predicts for one branch, or why it could not.
@@ -843,10 +833,11 @@ struct Checked {
 
 /// Predicts with `git merge-tree` whether each of `branches`, the current one by default, merges
 /// cleanly into `onto`, origin's default branch by default; only remote-tracking refs and
-/// objects change. A task name stands for `prefix` + NAME when it is not a branch itself.
+/// objects change. A NAME that is no commit stands for the task's branch, with the
+/// `branch_prefix` of `config`, or of origin's kit.toml without one, as `start` takes it.
 fn check(
     dir: &Path,
-    prefix: &str,
+    config: Option<&TaskConfig>,
     branches: &[String],
     onto: Option<&str>,
 ) -> Result<Vec<Checked>> {
@@ -856,7 +847,7 @@ fn check(
     };
     let (onto, target) = match onto.map(|name| (name, name.strip_prefix("origin/"))) {
         None | Some((_, Some("HEAD"))) => {
-            let remote = fetch(dir, &origin_default(dir)?)?;
+            let remote = fetch(dir, &default_branch(dir)?)?;
             (remote.trim_start_matches("refs/remotes/").to_owned(), commit(&remote)?)
         }
         Some((name, Some(branch))) => {
@@ -873,29 +864,40 @@ fn check(
         }
         Some((name, None)) => (name.to_owned(), commit(name)?),
     };
-    let is_branch = |name: &str| commit(&format!("refs/heads/{name}")).is_ok();
-    let branches: Vec<String> = match branches {
-        [] => vec![current_branch(dir).unwrap_or_else(|| "HEAD".into())],
-        named => named
-            .iter()
-            .map(|name| match format!("{prefix}{name}") {
-                task if !prefix.is_empty() && !is_branch(name) && is_branch(&task) => task,
-                _ => name.clone(),
-            })
-            .collect(),
-    };
-    let commits = branches.iter().map(|branch| commit(branch)).collect::<Result<Vec<_>>>()?;
+    let mut prefix = None;
+    let mut names = Vec::new();
+    for name in branches {
+        if commit(name).is_ok() {
+            names.push(name.clone());
+            continue;
+        }
+        if prefix.is_none() {
+            prefix = Some(match config {
+                Some(config) => config.branch_prefix.clone(),
+                None => remote_config(dir, &fetch(dir, &default_branch(dir)?)?)?.branch_prefix,
+            });
+        }
+        let task = format!("refs/heads/{}{name}", prefix.as_deref().unwrap_or_default());
+        names.push(match commit(&task) {
+            Ok(_) => task.trim_start_matches("refs/heads/").to_owned(),
+            Err(_) => name.clone(),
+        });
+    }
+    if names.is_empty() {
+        names.push(current_branch(dir).unwrap_or_else(|| "HEAD".into()));
+    }
+    let commits = names.iter().map(|branch| commit(branch)).collect::<Result<Vec<_>>>()?;
     let mut checked = Vec::new();
-    for (branch, sha) in branches.into_iter().zip(commits) {
-        // Unrelated histories fail this branch only.
-        let predicted = merge::predict(dir, &sha, &target)
-            .and_then(|prediction| Ok((prediction.conflicts, merge::behind(dir, &sha, &target)?)));
+    for (branch, sha) in names.into_iter().zip(commits) {
         let onto = onto.clone();
-        checked.push(match predicted {
-            Ok((conflicts, behind)) => Checked { branch, onto, behind, conflicts, error: None },
+        // A merge git refuses, such as of unrelated histories, fails this branch only.
+        checked.push(match merge::predict(dir, &sha, &target)? {
+            Ok(prediction) => {
+                let behind = merge::behind(dir, &sha, &target)?;
+                Checked { branch, onto, behind, conflicts: prediction.conflicts, error: None }
+            }
             Err(error) => {
-                let error = Some(format!("{error:#}"));
-                Checked { branch, onto, behind: 0, conflicts: Vec::new(), error }
+                Checked { branch, onto, behind: 0, conflicts: Vec::new(), error: Some(error) }
             }
         });
     }
@@ -1214,7 +1216,7 @@ mod tests {
             args.map(|args| run(dir, args))
         };
         let before = state();
-        let checked = check(dir, "", &[], None).unwrap();
+        let checked = check(dir, Some(&TaskConfig::default()), &[], None).unwrap();
         assert_eq!((checked[0].branch.as_str(), checked[0].behind), ("t1", 1));
         assert_eq!(checked[0].conflicts, ["work"]);
         assert_eq!(state(), before);
