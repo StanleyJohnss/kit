@@ -2,12 +2,13 @@
 //! the directories kit writes to.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -128,13 +129,7 @@ impl Project {
 
     /// Whether git ignores the project's `runtime/kit/`, so kit may write there.
     fn runtime_ignored(&self) -> bool {
-        self.git
-            && Command::new("git")
-                .arg("-C")
-                .arg(&self.root)
-                .args(["check-ignore", "-q", "runtime/kit/probe"])
-                .status()
-                .is_ok_and(|status| status.success())
+        self.git && !ignored(&self.root, &[PathBuf::from("runtime/kit/probe")]).is_empty()
     }
 }
 
@@ -194,19 +189,39 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// empty when none does. The walk follows git's prefix, so a symlinked start climbs the
 /// worktree's own directories.
 fn sub_project(top: &Path, prefix: &Path) -> PathBuf {
-    let found = prefix.ancestors().filter(|dir| !dir.as_os_str().is_empty()).find(|dir| {
-        let file = dir.join("kit.toml");
-        top.join(&file).is_file()
-            && !Command::new("git")
-                .arg("-C")
-                .arg(top)
-                .args(["check-ignore", "-q", "--"])
-                .arg(&file)
-                .status()
-                .is_ok_and(|status| status.success())
-    });
+    let files: Vec<PathBuf> = prefix
+        .ancestors()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("kit.toml"))
+        .filter(|file| top.join(file).is_file())
+        .collect();
+    let ignored = ignored(top, &files);
+    let found = files.iter().find(|file| !ignored.contains(file)).and_then(|file| file.parent());
     // git's prefix ends with a slash.
     found.map(|dir| dir.components().collect()).unwrap_or_default()
+}
+
+/// The ones of `paths`, relative to `dir`, that git ignores there, from one
+/// `git check-ignore --stdin` call; none when git fails.
+fn ignored(dir: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut git = Command::new("git");
+    git.arg("-C").arg(dir).args(["check-ignore", "--stdin", "-z"]);
+    git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let Ok(mut child) = git.spawn() else { return Vec::new() };
+    // A few short paths fit in the pipes, so they are written in full before the answer is read.
+    if let Some(mut input) = child.stdin.take() {
+        for path in paths {
+            let _ =
+                input.write_all(path.as_os_str().as_bytes()).and_then(|_| input.write_all(b"\0"));
+        }
+    }
+    // git exits with 1 when it ignores none of them, and prints nothing then.
+    let Ok(output) = child.wait_with_output() else { return Vec::new() };
+    let found = output.stdout.split(|&byte| byte == 0).filter(|path| !path.is_empty());
+    found.map(|path| PathBuf::from(OsStr::from_bytes(path))).collect()
 }
 
 /// The directory name of the main worktree, from the .git directory every worktree shares.

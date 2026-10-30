@@ -85,8 +85,9 @@ impl Compare {
         let project = ctx.project.as_ref().context("--compare without a project")?;
         // A signal ends the bootstrap and the waits, and kit removes the worktree before it exits.
         process::catch_signals();
-        let (root, config) = (project.repo_root(), &project.config.task);
-        let worktree = task::temporary(root, &project.dir, &self.commit, config)?;
+        let settings = task::Settings::find(project)?;
+        let (root, reference) = (project.repo_root(), &self.reference);
+        let worktree = task::temporary(root, &self.commit, reference, &settings)?;
         let at = Some(self.reference.as_str());
         // A sub-project serves from its own folder of the worktree.
         let server = dev::serve_in(project, &worktree.path.join(&project.dir), name, "/", at)?;
