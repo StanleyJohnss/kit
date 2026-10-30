@@ -98,7 +98,7 @@ pub struct FileArgs {
     /// Seconds to wait while another kit issue file for the same repository runs.
     #[arg(
         long,
-        default_value_t = 300,
+        default_value_t = 100,
         value_parser = clap::value_parser!(u64).range(1..),
         conflicts_with = "to"
     )]
@@ -383,7 +383,10 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     let body = format!("{}\n\n---\n{}\n", text.trim_end(), footer(ctx));
     if let Some(number) = args.to {
         read(repo, number)?;
-        let body = format!("**{}**\n\n{body}", escape(args.title.trim()));
+        let body = format!(
+            "**{}**\n\n{body}",
+            escape(&args.title.split_whitespace().collect::<Vec<_>>().join(" "))
+        );
         return comment(repo, number, &body)?.print(ctx.json);
     }
     let _lock =

@@ -1,7 +1,6 @@
 //! Gitea through `tea api --login selfhost`, for the repository of origin, and the git commands
 //! around it. tea keeps the token; kit never reads or prints it.
 
-use std::cell::Cell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -22,8 +21,6 @@ pub struct Repo {
     pub slug: String,
     pub root: PathBuf,
     tea: PathBuf,
-    /// The caller's `--timeout` deadline, which bounds the retry of a stalled GET.
-    deadline: Cell<Option<Instant>>,
 }
 
 impl Repo {
@@ -54,12 +51,7 @@ impl Repo {
         let tea = tools::on_path("tea").ok_or_else(|| {
             missing("tea is not on PATH: install it and set up the selfhost login (kit doctor)")
         })?;
-        Ok(Repo { slug, root, tea, deadline: Cell::new(None) })
-    }
-
-    /// Bounds the retry of a stalled GET by `deadline` from now on: no retry after it.
-    pub fn until(&self, deadline: Instant) {
-        self.deadline.set(Some(deadline));
+        Ok(Repo { slug, root, tea })
     }
 
     pub fn get(&self, endpoint: &str) -> Result<Value> {
@@ -91,26 +83,11 @@ impl Repo {
     fn call(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Value> {
         let stalled =
             format!("{method} {endpoint}: tea gave no answer in {}s", TEA_TIMEOUT.as_secs());
-        let answer = match self.tea(method, endpoint, body, TEA_TIMEOUT)? {
+        let answer = match self.tea(method, endpoint, body)? {
             Some(answer) => answer,
             None if method == "GET" => {
-                // The retry fits in what is left of the caller's deadline.
-                let left = match self.deadline.get() {
-                    Some(deadline) => {
-                        deadline.saturating_duration_since(Instant::now()).min(TEA_TIMEOUT)
-                    }
-                    None => TEA_TIMEOUT,
-                };
-                if left.is_zero() {
-                    bail!("{stalled}, and --timeout leaves no time to try again");
-                }
                 eprintln!("kit: {stalled}; trying once more");
-                self.tea(method, endpoint, body, left)?.ok_or_else(|| match left {
-                    TEA_TIMEOUT => anyhow!("{stalled}, twice"),
-                    left => {
-                        anyhow!("{stalled}, and again in the {}s left of --timeout", left.as_secs())
-                    }
-                })?
+                self.tea(method, endpoint, body)?.ok_or_else(|| anyhow!("{stalled}, twice"))?
             }
             None => bail!("{stalled}"),
         };
@@ -143,15 +120,9 @@ impl Repo {
         }
     }
 
-    /// One run of `tea api`, or None when it gave no answer in `limit` and was killed. The body
-    /// goes as JSON on stdin, so text keeps its type and newlines.
-    fn tea(
-        &self,
-        method: &str,
-        endpoint: &str,
-        body: Option<&Value>,
-        limit: Duration,
-    ) -> Result<Option<Answer>> {
+    /// One run of `tea api`, or None when it gave no answer in `TEA_TIMEOUT` and was killed. The
+    /// body goes as JSON on stdin, so text keeps its type and newlines.
+    fn tea(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Option<Answer>> {
         let mut command = Command::new(&self.tea);
         command.args(["api", "--login", "selfhost", "--repo", &self.slug, "-i", "-X", method]);
         if body.is_some() {
@@ -184,7 +155,7 @@ impl Repo {
         };
         let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
         let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-        let deadline = Instant::now() + limit;
+        let deadline = Instant::now() + TEA_TIMEOUT;
         let exit = loop {
             if let Some(exit) = child.try_wait().context("running tea")? {
                 break Some(exit);
