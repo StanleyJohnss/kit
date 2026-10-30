@@ -1105,12 +1105,12 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   signal while the soundtrack goes in stops the render when that stream copy ends. A kit killed
   with SIGKILL leaves the hidden file behind, since ffmpeg then sees the end of its input and
   finishes it;
-- the render takes a video slot before its browser slots and holds it until the soundtrack is
-  in, since ffmpeg encodes on after the last frame; the frames' decoder, the filters and
-  libx264 get the slot's threads. It waits for the video slot up to `--timeout` or 600 s,
-  whichever is longer, since the render ahead may encode for minutes; `--timeout` (60 s by
-  default) bounds the wait for the browser slots and the scene's load. A slot that stays busy
-  exits with 1;
+- the render takes a video slot after the tab that measures a size or length the page gives,
+  and before its browser slots, and holds it until the soundtrack is in, since ffmpeg encodes
+  on after the last frame; the frames' decoder, the filters and libx264 get the slot's threads.
+  It waits for the video slot up to `--timeout` or 600 s, whichever is longer, since the render
+  ahead may encode for minutes; `--timeout` (60 s by default) bounds the wait for the browser
+  slots and the scene's load. A slot that stays busy exits with 1;
 - the soundtrack, when the film has music or cues, is mixed before the first frame is drawn,
   so a bad cue, effect or music file fails at once, into a temporary M4A; after the frames one
   more ffmpeg run copies the video and the soundtrack into the MP4:

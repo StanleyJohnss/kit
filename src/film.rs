@@ -415,7 +415,7 @@ impl Scene {
             }
             if self.measure_size {
                 let (width, height) = film_size(stage[2], stage[3]).map_err(Stop::Failed)?;
-                browser::resize(page.cdp()?, View { width, height, ..view }).await?;
+                page.resize(View { width, height, ..view }).await?;
                 let (again, _): ([f64; 4], Option<f64>) = evaluate(page, ready.clone()).await?;
                 if again[2..] != stage[2..] {
                     return Err(Stop::Failed(usage(format!(
@@ -617,9 +617,6 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
         None => default_out(ctx.project.as_ref(), "film")?.join(format!("{}.mp4", scene.name)),
     };
     let out = img::shown(&out)?;
-    // The video slot before the browser's, held until the soundtrack is in: ffmpeg encodes on
-    // after the last frame. The wait is web's and probe's at least.
-    let (threads, _video) = slot::video(scene.timeout.max(video::VIDEO_WAIT))?;
     let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // A size or length the page gives is measured in one tab first, so that the checks below
     // run before the render takes its slots and it opens no more tabs than the film has frames.
@@ -635,6 +632,10 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
         )));
     }
     let mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
+    // The video slot before the browser's, after the measuring tab, and held until the
+    // soundtrack is in: ffmpeg encodes on after the last frame. The wait is web's and probe's
+    // at least.
+    let (threads, _video) = slot::video(scene.timeout.max(video::VIDEO_WAIT))?;
     let total = (scene.duration * f64::from(fps)).round().max(1.0) as usize;
     let jobs = usize::from(args.jobs).min(total);
     let visit = scene.open_tabs(jobs, async |browser, jobs, page, _, stage| {
