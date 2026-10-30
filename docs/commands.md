@@ -195,12 +195,11 @@ lives as long as the run: before it removes the worktree, and at once on a signa
 bootstrap, kit sends that group SIGINT, as a Ctrl-C would send, SIGTERM at 3 s and SIGKILL at
 5 s, so a cleanup has to fit in those 3 s or handle SIGTERM too; in that window bash, the
 Mac's sh, may run the rest of a bootstrap command when a child ends after cleaning up on
-SIGINT. A kit that dies
-otherwise, as by SIGKILL, closes a pipe the group's leader reads, and the leader then kills
-the group with SIGKILL. A signal between two commands starts no further one. The server's log
-and start lock in kit's state directory go with the worktree. When the server fails to start there, kit stops what it left
-running first; when that stop fails, they stay with it and kit says so. This worktree's files and checkout stay
-as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
+SIGINT. A kit that dies otherwise, as by SIGKILL, closes a pipe the group's leader reads, and
+the leader then kills the group with SIGKILL. A signal between two commands starts no further
+one. The server's log and start lock in kit's state directory go with the worktree. When the
+server fails to start there, kit stops what it left running first; when that stop fails, they
+stay with it and kit says so. This worktree's files and checkout stay as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
 directory. `--compare` without `--pages` and `--serve`, with `--sheet`, `--look` or `--slice`,
 whose images would be compared as pages, outside git or with a REF that is not a commit exits
 with 2.
