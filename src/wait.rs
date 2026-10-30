@@ -8,10 +8,11 @@ use std::ffi::OsString;
 use std::fs::{self, File, FileType};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, mpsc};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -126,7 +127,7 @@ pub enum Target {
 
 /// What `--changed` compares: a file's size, mtime in ns, inode and hash when it is 1 MiB or
 /// less, or a directory's entries with their type, size, mtime and inode.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum State {
     Missing,
     File { len: u64, mtime: i128, ino: u64, hash: Option<u64> },
@@ -134,10 +135,10 @@ pub enum State {
 }
 
 /// `--quiet`: how long the file must stay unchanged, and its size, mtime and inode when kit
-/// last saw them change, with the moment it saw that.
+/// last saw them change, with the moment it saw that and whether the mtime was in the future.
 pub struct Quiet {
     after: Duration,
-    seen: Mutex<Option<(Stamp, SystemTime)>>,
+    seen: Mutex<Option<(Stamp, SystemTime, bool)>>,
 }
 
 /// A file's size, mtime in nanoseconds and inode.
@@ -269,8 +270,8 @@ impl Target {
         if let Some(path) = args.changed {
             let (before, _) = State::read(&path, None)
                 .map_err(|error| usage(format!("--changed {}: {error}", path.display())))?;
-            let (last, changes) = (Mutex::default(), Mutex::default());
-            return Ok(Target::Changed { path, before, last, changes });
+            let last = Mutex::new(Some((before.clone(), Instant::now())));
+            return Ok(Target::Changed { path, before, last, changes: Mutex::default() });
         }
         if let Some(name) = args.git_ref {
             let Some(project) = ctx.project.as_ref().filter(|project| project.git) else {
@@ -281,7 +282,7 @@ impl Target {
             }
             let branch = name.strip_prefix("origin/").map(str::to_owned);
             let root = project.root.clone();
-            let ssh = ssh_command(&root);
+            let ssh = branch.as_ref().and_then(|_| ssh_command(&root));
             return Ok(Target::Ref(GitRef { name, branch, root, ssh, seen: Mutex::default() }));
         }
         if let Some(url) = args.url {
@@ -394,19 +395,19 @@ impl Target {
             Target::File { path, markers, scan, quiet }
                 if !markers.is_empty() || quiet.is_some() =>
             {
-                let (mut wanted, mut last) = (None, None);
-                if !markers.is_empty() {
-                    let mut scan = lock(scan);
+                let mut wanted = None;
+                let mut scan = (!markers.is_empty()).then(|| lock(scan));
+                if let Some(scan) = scan.as_mut() {
                     let until = Instant::now() + limit.clamp(Duration::from_millis(100), ATTEMPT);
                     match scan.read_on(path, markers, until) {
                         Ok((Err(seen), false)) => wanted = Some(seen),
                         Ok(read) => return read,
                         Err(error) => return (Err(seen(error)), false),
                     }
-                    last = Some(scan.last.clone());
                 }
                 // Markers go first: the file falls quiet only once they have read it all.
                 let Some(quiet) = quiet else { return (Err(wanted.unwrap_or_default()), false) };
+                let last = scan.as_ref().map(|scan| scan.last.as_str());
                 match (quiet.check(path, last), wanted) {
                     (Ok(ready), _) => (Ok(ready), false),
                     (Err(seen), Some(wanted)) => (Err(format!("{wanted}; {seen}")), false),
@@ -606,27 +607,28 @@ fn summary(changes: &[String]) -> String {
 impl Quiet {
     /// Whether `path` has kept its size, mtime and inode for `after`, counted from its mtime
     /// or from the check that saw them change, whichever is later; an mtime in the future
-    /// counts as written at the first check. `last` is the last line the markers read.
-    fn check(&self, path: &Path, last: Option<String>) -> Result<String, String> {
+    /// counts only from the check that saw it. `last` is the last line the markers read.
+    fn check(&self, path: &Path, last: Option<&str>) -> Result<String, String> {
         let meta = fs::metadata(path).map_err(seen)?;
         let stamp = (meta.len(), mtime(&meta), meta.ino());
         let now = SystemTime::now();
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let mut seen = lock(&self.seen);
-        let changed = match *seen {
-            Some((before, at)) if before == stamp => at,
-            Some(_) => now,
-            None if modified > now => now,
-            None => SystemTime::UNIX_EPOCH,
+        let (changed, future) = match *seen {
+            Some((before, at, future)) if before == stamp => (at, future),
+            Some(_) => (now, modified > now),
+            None if modified > now => (now, true),
+            None => (SystemTime::UNIX_EPOCH, false),
         };
-        *seen = Some((stamp, changed));
-        let since = if modified > now { changed } else { modified.max(changed) };
+        *seen = Some((stamp, changed, future));
+        let since = if future { changed } else { modified.max(changed) };
         let quiet = now.duration_since(since).unwrap_or_default();
         if quiet < self.after {
             return Err(format!("{}, written {:.1}s ago", size(meta.len()), quiet.as_secs_f64()));
         }
         let mut ready = format!("quiet for {}s: {}", quiet.as_secs(), size(meta.len()));
-        let last = last.or_else(|| last_line(path)).filter(|line| !line.is_empty());
+        let last =
+            last.map(str::to_owned).or_else(|| last_line(path)).filter(|line| !line.is_empty());
         if let Some(line) = last {
             ready += &format!(", last line: {line}");
         }
@@ -659,7 +661,15 @@ impl GitRef {
         }
         let every = if self.branch.is_some() { REMOTE } else { LOCAL };
         seen.next = Some(Instant::now() + every);
-        let now = self.read(limit).inspect_err(|error| seen.last = error.clone())?;
+        let now = match self.read(limit, seen.from.is_some()) {
+            Ok(now) => now,
+            // A call cut short after an answer keeps that answer as the last thing seen.
+            Err(error) if error == NO_ANSWER && seen.from.is_some() => return Err(error),
+            Err(error) => {
+                seen.last = error.clone();
+                return Err(error);
+            }
+        };
         let short = |sha: &String| sha.chars().take(7).collect::<String>();
         let from = seen.from.get_or_insert_with(|| now.clone()).clone();
         let ready = match (&from, &now) {
@@ -682,9 +692,11 @@ impl GitRef {
     }
 
     /// The commit the ref points at, None when it is missing: `git rev-parse`, or for
-    /// `origin/NAME` `git ls-remote`, which never prompts. Its group is killed after `limit`,
-    /// and output still open GRACE after git exited, as an ssh master's, is not waited for.
-    fn read(&self, limit: Duration) -> Result<Option<String>, String> {
+    /// `origin/NAME` `git ls-remote`, which never prompts. Its group is killed when `limit`
+    /// passes while git runs, and output still open GRACE after git exited, as an ssh
+    /// master's, is dropped. A call cut short gives NO_ANSWER, or with `answered` false git's
+    /// first error line before it.
+    fn read(&self, limit: Duration, answered: bool) -> Result<Option<String>, String> {
         let mut command = Command::new("git");
         let head = self.branch.as_ref().map(|branch| format!("refs/heads/{branch}"));
         match &head {
@@ -702,57 +714,51 @@ impl GitRef {
         let mut child = process::own_group(&mut command)
             .spawn()
             .map_err(|error| format!("starting git: {error}"))?;
-        let group = child.id() as i32;
-        // Threads pass on what git writes as it comes, so a pipe held open still gives it.
-        let drain = |pipe: Option<Box<dyn Read + Send>>| {
-            let (sender, receiver) = mpsc::channel();
-            thread::spawn(move || {
-                let Some(mut pipe) = pipe else { return };
-                let mut chunk = [0; 4096];
-                while let Ok(read @ 1..) = pipe.read(&mut chunk) {
-                    if sender.send(chunk[..read].to_vec()).is_err() {
-                        break;
+        // The pipes are read without blocking on this thread, so dropping them ends the reads.
+        let (mut out_pipe, mut err_pipe) = (child.stdout.take(), child.stderr.take());
+        let fds =
+            [out_pipe.as_ref().map(AsRawFd::as_raw_fd), err_pipe.as_ref().map(AsRawFd::as_raw_fd)];
+        fds.into_iter().flatten().for_each(nonblocking);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let until = Instant::now() + limit;
+        let mut exited = None;
+        let status = loop {
+            gather(&mut out_pipe, &mut out);
+            gather(&mut err_pipe, &mut err);
+            match exited {
+                Some((status, at)) => {
+                    let closed = out_pipe.is_none() && err_pipe.is_none();
+                    if closed || Instant::now() >= at + GRACE {
+                        break Some(status);
                     }
                 }
-            });
-            receiver
-        };
-        let out = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-        let err = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-        let until = Instant::now() + limit;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
-                _ => {
-                    process::signal_group(group, libc::SIGKILL);
-                    let _ = child.wait();
-                    break None;
-                }
+                None => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = Some((status, Instant::now()));
+                        continue;
+                    }
+                    Ok(None) if Instant::now() < until => {}
+                    // Only a git not yet reaped holds its group id, so only then is it signalled.
+                    result => {
+                        process::signal_group(child.id() as i32, libc::SIGKILL);
+                        let _ = child.wait();
+                        if let Err(error) = result {
+                            return Err(format!("git: {error}"));
+                        }
+                        gather(&mut err_pipe, &mut err);
+                        break None;
+                    }
+                },
             }
+            thread::sleep(Duration::from_millis(20));
         };
-        // What a pipe gave until its end or GRACE, and whether it ended.
-        let read = |receiver: mpsc::Receiver<Vec<u8>>| {
-            let (end, mut bytes) = (Instant::now() + GRACE, Vec::new());
-            let ended = loop {
-                match receiver.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                    Ok(chunk) => bytes.extend(chunk),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break true,
-                    Err(mpsc::RecvTimeoutError::Timeout) => break false,
-                }
-            };
-            (String::from_utf8_lossy(&bytes).into_owned(), ended)
-        };
-        let ((out, out_ended), (err, err_ended)) = (read(out), read(err));
-        if !(out_ended && err_ended) {
-            process::signal_group(group, libc::SIGKILL);
-        }
+        let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
         // The first line names the cause, such as ssh's refused connection.
         let said = err.lines().map(str::trim).find(|line| !line.is_empty());
         let Some(status) = status else {
             return Err(match said {
-                Some(said) => format!("git: {said}; {NO_ANSWER}"),
-                None => NO_ANSWER.into(),
+                Some(said) if !answered => format!("git: {said}; {NO_ANSWER}"),
+                _ => NO_ANSWER.into(),
             });
         };
         match &head {
@@ -767,6 +773,30 @@ impl GitRef {
                 Some(said) => Err(format!("git: {said}")),
                 None => Err(format!("git: {status}")),
             },
+        }
+    }
+}
+
+/// Sets O_NONBLOCK on `fd`.
+fn nonblocking(fd: RawFd) {
+    // SAFETY: fcntl on a pipe kit owns changes only its flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Moves what a non-blocking `pipe` holds now into `bytes`, and drops it at its end.
+fn gather(pipe: &mut Option<impl Read>, bytes: &mut Vec<u8>) {
+    let mut chunk = [0; 4096];
+    while let Some(reader) = pipe {
+        match reader.read(&mut chunk) {
+            Ok(read @ 1..) => bytes.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+            _ => *pipe = None,
         }
     }
 }

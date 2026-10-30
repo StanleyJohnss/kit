@@ -1913,7 +1913,8 @@ seconds (30 by default):
   seconds and fetches nothing. git never prompts (`GIT_TERMINAL_PROMPT=0`, and ssh runs with
   `BatchMode=yes` unless `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` names another). A
   git call that takes longer than 15 seconds or the time left is stopped with its process
-  group, and a failed or stopped call shows git's first error line.
+  group. A failed call shows git's first error line, and so does a stopped one before git
+  ever answered; after an answer, a stopped call leaves the last answer as what kit saw.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:
