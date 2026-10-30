@@ -463,6 +463,10 @@ fn find(repo: &Repo, state: &str, matches: impl Fn(&Pull) -> bool) -> Result<Opt
 
 fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     let pr = read(repo, args.number)?;
+    // Before any change, so a refused --from-base changes nothing.
+    if args.from_base && (pr.merged || pr.state != "open") {
+        bail!("#{} is {}", pr.number, if pr.merged { "already merged" } else { &pr.state });
+    }
     let mut change = json!({});
     if let Some(title) = &args.title {
         if title.trim().is_empty() {
@@ -485,26 +489,40 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
         change["base"] = base.as_str().into();
     }
     let mut pr = if change == json!({}) { pr } else { patch(repo, &pr, change)? };
-    let mut detail = None;
-    if args.from_base {
-        let updated = from_base(repo, pr)?;
-        (pr, detail) = (updated.0, Some(updated.1));
+    // With --from-base: the new head, or None when the branch had the base's head already.
+    let mut updated = None;
+    if args.from_base
+        && let Some(new) = from_base(repo, &pr)?
+    {
+        updated = Some(new.head.sha.clone());
+        pr = new;
     }
     if ctx.json {
-        return print_json(&pr);
+        let mut value = serde_json::to_value(&pr)?;
+        if args.from_base {
+            value["updated_head"] = updated.into();
+        }
+        return print_json(&value);
     }
+    let detail = match updated {
+        Some(head) => Some(format!("head {head}")),
+        None if args.from_base => Some("up to date".into()),
+        None => None,
+    };
     Done { number: pr.number, action: "updated", url: pr.html_url, detail }.print(false)
 }
 
-/// Merges the base into the PR's branch on the server, Gitea's update, unless the branch has
-/// the base's head already; the PR after it, with `head SHA` or `up to date`.
-fn from_base(repo: &Repo, pr: Pull) -> Result<(Pull, String)> {
-    let number = pr.number;
-    if pr.merged || pr.state != "open" {
-        bail!("#{number} is {}", if pr.merged { "already merged" } else { &pr.state });
-    }
-    if pr.merge_base.as_deref() == Some(pr.base.sha.as_str()) {
-        return Ok((pr, "up to date".into()));
+/// Merges the base into the open PR's branch on the server, Gitea's update, and reads the PR
+/// again; None when git, after a fetch, finds the base's head in the PR's head already (Gitea
+/// recomputes `merge_base` in the background, so it can lag). A conflict exits 1 with the hint
+/// to merge with `kit task sync`.
+fn from_base(repo: &Repo, pr: &Pull) -> Result<Option<Pull>> {
+    let (root, number) = (&repo.root, pr.number);
+    fetch(root, &pr.base.name)?;
+    git(root, &["fetch", "-q", "origin", &format!("refs/pull/{number}/head")])?;
+    // A SHA the fetch did not bring, after a push in between, fails the check: Gitea decides.
+    if git(root, &["merge-base", "--is-ancestor", &pr.base.sha, &pr.head.sha]).is_ok() {
+        return Ok(None);
     }
     let endpoint = format!("{}/update?style=merge", path(number));
     if let Err(error) = repo.send("POST", &endpoint, &json!({})) {
@@ -518,9 +536,7 @@ fn from_base(repo: &Repo, pr: Pull) -> Result<(Pull, String)> {
         }
         return Err(error);
     }
-    let pr = read(repo, number)?;
-    let detail = format!("head {}", pr.head.sha);
-    Ok((pr, detail))
+    read(repo, number).map(Some)
 }
 
 #[derive(Serialize)]
@@ -548,9 +564,10 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     same_head(&typed, &pr.head.sha).map_err(|error| anyhow!("#{number}: {error}"))?;
     // The head kit will merge: the SHA typed, or the update's merge commit on top of it.
     let mut head = typed.clone();
-    if args.update && pr.merge_base.as_deref() != Some(pr.base.sha.as_str()) {
-        repo.send("POST", &format!("{}/update?style=merge", path(number)), &json!({}))?;
-        pr = read(repo, number)?;
+    if args.update
+        && let Some(updated) = from_base(repo, &pr)?
+    {
+        pr = updated;
         if pr.head.sha != typed {
             let commit =
                 repo.get(&format!("repos/{{owner}}/{{repo}}/git/commits/{}", pr.head.sha))?;

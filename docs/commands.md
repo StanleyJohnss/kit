@@ -1222,11 +1222,14 @@ when `--body-file` or `--replace` gives it, and combines with every option but `
 
 `--from-base` merges the base into the PR's branch on the server, Gitea's
 `pulls/N/update?style=merge` (`POST pulls/N/update` ran 40 times on box), after the other
-options' changes. A PR that is not open exits 1. When the PR's merge base is already the base's
-head it changes nothing and prints `#N updated URL up to date`; otherwise it reads the PR again
-and prints `#N updated URL head SHA`. A conflict (Gitea's 409) exits 1 with the hint to merge
-in the task's worktree with `kit task sync`, resolve and push. The new head is a merge nobody
-checked: test it before `kit pr merge --head` takes it.
+options' changes. A PR that is not open exits 1 before any change. kit fetches the base and
+`refs/pull/N/head` and asks git whether the base's head is in the PR's head, since Gitea
+recomputes the PR's merge base in the background; when it is, nothing changes and kit prints
+`#N updated URL up to date`, otherwise it reads the PR again after the update and prints
+`#N updated URL head SHA`. `--json` adds `updated_head`, the new head SHA or `null` when up to
+date. A conflict (Gitea's 409) exits 1 with the hint to merge in the task's worktree with
+`kit task sync`, resolve and push. The new head is a merge nobody checked: test it before
+`kit pr merge --head` takes it.
 
 **`kit pr close N [--comment F]`** closes a PR without merging it, as `kit issue close` closes
 an issue: the comment first, then a state change without `content_version`; when the close
@@ -1267,8 +1270,9 @@ number exits 2.
   never fills it in from the server: 8 times the SHA was read again from the server in the
   same command, which defeated the guard, and one merge failed on an 8-character SHA. A short
   or non-hex SHA exits 2; a PR whose head on the server differs is refused with exit 1;
-- with `--update`, when the base has moved past the PR's merge base, calls
-  `/pulls/N/update?style=merge`, which merges the base into the branch. kit accepts the new
+- with `--update`, when git does not find the base's head in the PR's head, as
+  `kit pr update --from-base` checks, calls `/pulls/N/update?style=merge`, which merges the
+  base into the branch; a conflict exits 1 with the same hint. kit accepts the new
   head only when it is a merge commit whose first parent is FULLSHA and whose second parent is
   the base's head; anything else (another push, a rebase) carries changes nobody checked, and
   kit stops. The merge then goes in at that merge commit;
@@ -1365,18 +1369,23 @@ deleted runtime/kit-pr/
 
 **`kit task land NAME --drop`** removes a task whose work was dropped (an option the owner
 turned down, a PR closed unmerged), unmerged as it is. It throws work away, so run it only after
-the owner chose to drop that work. It finds the task's branch and worktree as `land` does and
+the owner chose to drop that work. The task's branch is PREFIX+NAME, with the `branch_prefix`
+of the worktree's `kit.toml`, else the one `land` falls back to, whatever the worktree has
+checked out. It
 
 - refuses, deleting nothing, as `land` does when the current directory is inside the task's
-  worktree or the branch is origin's default branch or the main checkout's (exit 2), and when
-  the task's worktree has changes or untracked files, which it lists (exit 1); ignored files
-  go with the worktree, as in `land`;
+  worktree or the branch is origin's default branch or the main checkout's (exit 2), when the
+  task's worktree has another branch checked out (exit 2), and when that worktree has changes
+  or untracked files, which it lists (exit 1); ignored files go with the worktree, as in
+  `land`;
 - closes the open PR from the branch, if there is one, as `kit pr close` does, and prints
   `closed #N URL`; a merged or closed PR stays as it is;
 - deletes the remote branch at the SHA `git ls-remote` showed, with `--force-with-lease`, so a
   push in between keeps it;
-- removes the task's worktree with `git worktree remove`, without `--force`; on a detached
-  HEAD the line names its SHA, which may be on no branch;
+- removes the task's worktree with `git worktree remove`, without `--force`; a detached HEAD
+  goes only when it is in the local branch or the remote tip it deleted, and the line names
+  its SHA; any other detached HEAD keeps the worktree, and with it `runtime/NAME/`, since it
+  may hold a later task with the same name;
 - deletes the local branch with `git branch -D`;
 - keeps another worktree with the branch checked out, and then the local branch and
   `runtime/NAME/`, and treats `runtime/NAME/` by `land`'s rules otherwise;

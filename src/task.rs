@@ -55,7 +55,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let repo = Repo::find(ctx)?;
             let project = ctx.project.as_ref().context("no project")?;
             let task = Task::new(&repo.root, &project.config.task, &name)?;
-            let task = task.checked_out(project.config_path.is_some())?;
+            let has_config = project.config_path.is_some();
+            // A drop deletes unmerged work, so it takes only the branch the settings name.
+            let task =
+                if drop { task.configured(has_config)? } else { task.checked_out(has_config)? };
             let cwd = std::env::current_dir().context("reading the current directory")?;
             let steps = if drop {
                 discard(&task, &cwd, |branch| pr::close_open(&repo, branch))?
@@ -74,6 +77,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             }
             match steps.iter().filter(|step| step.action == "kept").count() {
                 0 => Ok(()),
+                kept if drop => bail!("{kept} kept: the task is not fully dropped"),
                 kept => bail!("{kept} kept: the task is not fully landed"),
             }
         }
@@ -111,12 +115,16 @@ impl Task {
     /// the task itself adds, so its settings count only without those, and a checkout without
     /// kit.toml (`has_config` false) takes origin's, as `start` did.
     fn checked_out(self, has_config: bool) -> Result<Task> {
-        let home = self.home();
-        let mut linked = worktrees(&self.root)?.into_iter().skip(1);
-        if let Some(worktree) = linked.find(|worktree| worktree.at(&home)) {
-            if let Some(branch) = worktree.branch {
-                return Ok(Task { branch, ..self });
-            }
+        if let Some(branch) = self.worktree()?.and_then(|worktree| worktree.branch) {
+            return Ok(Task { branch, ..self });
+        }
+        self.configured(has_config)
+    }
+
+    /// The task as the settings name it, whatever its worktree has checked out: the
+    /// `branch_prefix` of the worktree's kit.toml, else as `checked_out` falls back.
+    fn configured(self, has_config: bool) -> Result<Task> {
+        if let Some(worktree) = self.worktree()? {
             let file = worktree.path.join("kit.toml");
             if file.is_file() {
                 let config = project::load(&file)
@@ -129,6 +137,12 @@ impl Task {
         }
         let remote = fetch(&self.root, &default_branch(&self.root)?)?;
         Task::new(&self.root, &remote_config(&self.root, &remote)?, &self.name)
+    }
+
+    /// The linked worktree at `.claude/worktrees/NAME`, if git lists one.
+    fn worktree(&self) -> Result<Option<Worktree>> {
+        let home = self.home();
+        Ok(worktrees(&self.root)?.into_iter().skip(1).find(|worktree| worktree.at(&home)))
     }
 }
 
@@ -644,6 +658,15 @@ fn discard(
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let (own, others) = guard(task, cwd)?;
+    // Another branch in the task's worktree is another task's work, whatever its PR.
+    if let Some(Worktree { path, branch: Some(other), .. }) = &own
+        && other != branch
+    {
+        return Err(usage(format!(
+            "{} has {other} checked out, not the task's branch {branch}: nothing deleted",
+            path.display()
+        )));
+    }
     // A worktree whose folder was deleted by hand holds nothing to lose.
     if let Some(worktree) = own.as_ref().filter(|own| fs::symlink_metadata(&own.path).is_ok()) {
         let status = git(&worktree.path, &["status", "--porcelain", "--untracked-files=all"])?;
@@ -662,10 +685,11 @@ fn discard(
 
     // From here on an error keeps the item, so the lines above still print.
     let remote = format!("origin/{branch}");
-    steps.push(match remote_sha(root, branch) {
+    let remote_tip = remote_sha(root, branch);
+    steps.push(match &remote_tip {
         Err(error) => step("kept", remote, Some(format!("{error:#}"))),
         Ok(None) => step("skipped", remote, Some("not on origin".into())),
-        Ok(Some(sha)) => delete_remote(root, branch, &sha, format!("{remote} at {sha}")),
+        Ok(Some(sha)) => delete_remote(root, branch, sha, format!("{remote} at {sha}")),
     });
 
     let worktree_stays = match own {
@@ -675,14 +699,32 @@ fn discard(
         }
         Some(worktree) => {
             let path = worktree.path.to_string_lossy();
-            // A detached HEAD may be on no branch: its SHA is all that restores it.
-            let what = match (&worktree.branch, &worktree.head) {
-                (None, Some(head)) => format!("{path} at {head}"),
+            let what = match &worktree.head {
+                Some(head) if worktree.branch.is_none() => format!("{path} at {head}"),
                 _ => path.to_string(),
             };
-            let (removed, stays) = match git(root, &["worktree", "remove", &path]) {
+            // A detached HEAD is the task's only inside a tip printed above or below, which
+            // restores it; else it may hold a later task with the same name.
+            let tips = [Some(format!("refs/heads/{branch}")), remote_tip.ok().flatten()];
+            let inside = |head: &str| {
+                tips.iter()
+                    .flatten()
+                    .any(|tip| git(root, &["merge-base", "--is-ancestor", head, tip]).is_ok())
+            };
+            let detached_elsewhere = match (&worktree.branch, &worktree.head) {
+                (Some(_), _) => None,
+                _ if fs::symlink_metadata(&worktree.path).is_err() => None,
+                (None, Some(head)) if inside(head) => None,
+                (None, Some(head)) => Some(format!("HEAD {head} is not in {branch}")),
+                (None, None) => Some("git lists no HEAD for it".to_owned()),
+            };
+            let removed = match detached_elsewhere {
+                Some(reason) => Err(reason),
+                None => git(root, &["worktree", "remove", &path]).map_err(|e| e.to_string()),
+            };
+            let (removed, stays) = match removed {
                 Ok(_) => (step("deleted", what, None), false),
-                Err(error) => (step("kept", what, Some(error.to_string())), true),
+                Err(reason) => (step("kept", what, Some(reason)), true),
             };
             steps.push(removed);
             stays
@@ -1036,11 +1078,29 @@ mod tests {
     }
 
     #[test]
-    fn drop_refuses_the_base_branch() {
+    fn drop_refuses_what_is_not_the_task() {
         let fixture = fixture("drop-base", false);
-        let task = Task::new(&fixture.task.root, &TaskConfig::default(), "main").unwrap();
+        let root = &fixture.task.root;
+        let task = Task::new(root, &TaskConfig::default(), "main").unwrap();
         assert!(discard(&task, &fixture.dir, |_| panic!("closed the PR")).is_err());
         assert!(fixture.branches().1.contains("refs/heads/main"));
+        // Another task's branch in the task's worktree.
+        run(&fixture.worktree, &["checkout", "-q", "-b", "other"]);
+        let task = Task::new(root, &TaskConfig::default(), "t1").unwrap().configured(true);
+        let result = discard(&task.unwrap(), &fixture.dir, |_| panic!("closed the PR"));
+        assert!(format!("{:#}", result.err().unwrap()).contains("other"));
+        assert!(fixture.worktree.exists() && !run(root, &["branch", "--list", "other"]).is_empty());
+        assert!(fixture.branches().1.contains("refs/heads/t1"));
+    }
+
+    #[test]
+    fn drop_keeps_a_detached_worktree_with_other_work() {
+        let fixture = fixture("drop-detached", false);
+        run(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        run(&fixture.worktree, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        let steps = discard(&fixture.task, &fixture.dir, closed).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["closed", "deleted", "kept", "deleted", "kept"]);
+        assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
     }
 
     #[test]
