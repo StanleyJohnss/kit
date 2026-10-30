@@ -30,11 +30,15 @@ impl Slot {
 
 /// The slots stayed busy until the timeout: the one error a test stage reports as its failure.
 #[derive(Debug)]
-pub struct Busy(String);
+pub struct Busy {
+    /// What stayed busy, such as `1 of 4 test slots`.
+    pub what: String,
+    seconds: u64,
+}
 
 impl fmt::Display for Busy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{} stayed busy for {}s", self.what, self.seconds)
     }
 }
 
@@ -118,6 +122,22 @@ pub fn test(count: usize, timeout: Duration) -> Result<Slot> {
     acquire("test", capacity, count.min(capacity), timeout)
 }
 
+/// The one slot of a test stage with `lock = "project"` in the repository that `key` names, so
+/// such stages in its worktrees run one at a time.
+pub fn project(key: &str, timeout: Duration) -> Result<Slot> {
+    acquire(&format!("test-project-{key}"), 1, 1, timeout).map_err(|error| {
+        match error.downcast::<Busy>() {
+            Ok(busy) => {
+                let what = "the project's test lock (lock = \"project\"), held by another run in \
+                            one of its worktrees,"
+                    .to_owned();
+                Busy { what, ..busy }.into()
+            }
+            Err(error) => error,
+        }
+    })
+}
+
 /// The one `kit replace` slot of this user, held from reading the files to renaming over them.
 pub fn replace(timeout: Duration) -> Result<Slot> {
     acquire("replace", 1, 1, timeout)
@@ -165,8 +185,8 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
             }
         }
         if Instant::now() >= deadline {
-            let busy = format!("{count} of {capacity} {kind} slots stayed busy");
-            return Err(Busy(format!("{busy} for {}s", timeout.as_secs())).into());
+            let what = format!("{count} of {capacity} {kind} slots");
+            return Err(Busy { what, seconds: timeout.as_secs() }.into());
         }
         // A wait under a second, such as for the turn between a run's own parallel stages, says
         // nothing.

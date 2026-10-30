@@ -18,9 +18,9 @@ use chromiumoxide::layout::Point;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::{HIDE_CARET, Plan, screenshot, write_capture};
+use super::{Plan, hide_caret, screenshot, write_capture};
 use crate::browser::View;
-use crate::output::{FileResult, file_line, print_json, short, usage};
+use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
 use crate::page::{self, Browser, Load, Page, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
@@ -29,6 +29,8 @@ use crate::page::{self, Browser, Load, Page, SHOWN, Stop, Watch, evaluate};
 struct File {
     /// A script that runs after every open, once the page is ready.
     on_open: Option<String>,
+    /// `[[steps]]`, or `[[step]]` as agents write it.
+    #[serde(alias = "step")]
     steps: Vec<Fields>,
 }
 
@@ -61,6 +63,7 @@ struct Fields {
     expect_visible: Option<String>,
     expect_hidden: Option<String>,
     expect_text: Option<String>,
+    exact: Option<bool>,
     #[serde(rename = "in")]
     within: Option<String>,
     expect_url: Option<String>,
@@ -155,7 +158,7 @@ impl Action {
                 | Check::Attr(css, ..)
                 | Check::Value(css, _),
             ) => vec![css],
-            Action::Check(Check::Text(_, within)) => within.iter().map(String::as_str).collect(),
+            Action::Check(Check::Text(_, within, _)) => within.iter().map(String::as_str).collect(),
             _ => Vec::new(),
         }
     }
@@ -165,8 +168,9 @@ impl Action {
 enum Check {
     Visible(String),
     Hidden(String),
-    /// The text, in lower case with runs of spaces as one, and the element it is looked for in.
-    Text(String, Option<String>),
+    /// The text as written, the element it is looked for in, and whether it must be the whole
+    /// visible text. The page flattens the spaces of both texts with one rule.
+    Text(String, Option<String>, bool),
     /// A regular expression of the URL resolved against the target, or of its glob.
     Url(String),
     Count(String, usize),
@@ -199,6 +203,18 @@ pub struct Steps {
     pub shoots: bool,
     /// The selectors of the steps, after the file and step that name them.
     selectors: Vec<(String, String)>,
+}
+
+impl Steps {
+    /// The end of a view's run, `--timeout` for each stage. A `--timeout` the clock holds once
+    /// may be too long for several stages, which exits with 2; `plan` checks it before the
+    /// browser starts.
+    pub fn view_deadline(&self, timeout: Duration) -> Result<Instant> {
+        let too_long = || usage(format!("--timeout {}: too long", timeout.as_secs()));
+        let stages = u32::try_from(self.stages.len()).ok();
+        let total = stages.and_then(|stages| timeout.checked_mul(stages));
+        output::deadline(total.ok_or_else(too_long)?).map_err(|_| too_long())
+    }
 }
 
 /// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
@@ -240,6 +256,9 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                     "timeout goes with checks and steps that wait for an element, not {key}"
                 )));
             }
+            Action::Press(_, None) if timeout.is_some() => {
+                return Err(fail("timeout goes with press only with on".into()));
+            }
             Action::ScrollEnd(_) if timeout.is_some() => {
                 return Err(fail("timeout goes with checks and steps that wait for an element, not scroll to the top or bottom".into()));
             }
@@ -271,16 +290,9 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                 names.push((key, number));
                 stages.last_mut().unwrap().steps.push(step(Action::Shot(name)));
             }
-            // A glob that starts with * or names a scheme matches whole URLs as it is.
-            Action::Check(Check::Url(url)) => {
-                let glob = url.contains('*');
-                let url = if glob && (url.starts_with('*') || url.contains("://")) {
-                    url
-                } else {
-                    let joined = base.join(&url);
-                    joined.map_err(|error| fail(format!("expect-url {url}: {error}")))?.into()
-                };
-                let pattern = url_glob(&url);
+            Action::Check(Check::Url(glob)) => {
+                let pattern = page::glob::pattern(&base, &glob)
+                    .map_err(|error| fail(format!("{key} {glob:?}: {error}")))?;
                 stages.last_mut().unwrap().steps.push(step(Action::Check(Check::Url(pattern))));
             }
             action => stages.last_mut().unwrap().steps.push(step(action)),
@@ -291,30 +303,6 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
         stages.remove(0);
     }
     Ok(Steps { on_open: file.on_open, stages, shoots: !names.is_empty(), selectors })
-}
-
-/// A URL glob as a regular expression for the page: `**/` is any number of path segments,
-/// `**` anything and `*` anything but a slash. A URL without a star matches only itself.
-fn url_glob(glob: &str) -> String {
-    let mut pattern = String::from("^");
-    let mut rest = glob;
-    while let Some(char) = rest.chars().next() {
-        let (piece, taken) = if rest.starts_with("**/") {
-            ("(?:.*/)?".to_owned(), 3)
-        } else if rest.starts_with("**") {
-            (".*".to_owned(), 2)
-        } else if char == '*' {
-            ("[^/]*".to_owned(), 1)
-        } else if "\\^$.|?+()[]{}".contains(char) {
-            (format!("\\{char}"), 1)
-        } else {
-            (char.to_string(), char.len_utf8())
-        };
-        pattern.push_str(&piece);
-        rest = &rest[taken..];
-    }
-    pattern.push('$');
-    pattern
 }
 
 /// The step's key, its value for messages and its action.
@@ -344,6 +332,7 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         expect_visible,
         expect_hidden,
         expect_text,
+        exact,
         within,
         expect_url,
         expect_count,
@@ -357,6 +346,7 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
     } = fields;
     let pairs = [
         (within.is_some(), expect_text.is_some(), "in goes with expect-text"),
+        (exact.is_some(), expect_text.is_some(), "exact goes with expect-text"),
         (count.is_some(), expect_count.is_some(), "count goes with expect-count"),
         (attr.is_some(), expect_attr.is_some(), "attr goes with expect-attr"),
         (expect_count.is_some(), count.is_some(), "expect-count needs count = N"),
@@ -471,15 +461,19 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         check("expect-hidden", quoted(&css), Check::Hidden(css));
     }
     if let Some(text) = expect_text {
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() {
+        let flat = flat(&text);
+        if flat.is_empty() {
             return Err("expect-text is blank, and every text contains it".into());
         }
-        let shown = match &within {
-            Some(css) => format!("{} in {css:?}", quoted(&text)),
-            None => quoted(&text),
+        let exact = exact.unwrap_or(false);
+        let mut shown = match &within {
+            Some(css) => format!("{} in {css:?}", quoted(&flat)),
+            None => quoted(&flat),
         };
-        check("expect-text", shown, Check::Text(text.to_lowercase(), within));
+        if exact {
+            shown.push_str(" exact");
+        }
+        check("expect-text", shown, Check::Text(text, within, exact));
     }
     if let Some(url) = expect_url {
         check("expect-url", quoted(&url), Check::Url(url));
@@ -512,6 +506,14 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
             Err(format!("one action per step, not {}", keys.join(" and ")))
         }
     }
+}
+
+/// The text with runs of spaces as one by the rule of `flat` in the page: JavaScript's `\s` is
+/// Unicode's white space and U+FEFF, without U+0085.
+fn flat(text: &str) -> String {
+    let space = |char: char| char == '\u{feff}' || (char.is_whitespace() && char != '\u{85}');
+    let words: Vec<&str> = text.split(space).filter(|word| !word.is_empty()).collect();
+    words.join(" ")
 }
 
 /// A line of the run's output: a capture, or a check, a script's value or a warning.
@@ -714,7 +716,7 @@ async fn run_view(
 ) -> Result<Vec<anyhow::Error>, anyhow::Error> {
     let start = run.out.borrow().len();
     let timeout = run.plan.load.timeout;
-    let deadline = Instant::now() + timeout * run.steps.stages.len() as u32;
+    let deadline = run.steps.view_deadline(timeout)?;
     let failures = RefCell::new(Vec::new());
     let notes = RefCell::new(Vec::new());
     let (checked, invalid) = (Cell::new(!check), RefCell::new(None));
@@ -789,6 +791,11 @@ async fn run_view(
     if let Some(invalid) = invalid.into_inner() {
         return Err(invalid);
     }
+    // A setting Chromium refused, such as the time zone, stops the run with exit 2.
+    let result = match result {
+        Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => return Err(error),
+        result => result,
+    };
     let mut seen = HashSet::new();
     for note in notes.into_inner() {
         if seen.insert(note.clone()) {
@@ -1142,7 +1149,7 @@ impl Run<'_> {
 
     /// Takes a capture the way kit shot does and lists it, followed by its strips.
     async fn shot(&self, page: &Page, name: &str) -> Result<(), Stop> {
-        let _: bool = evaluate(page, HIDE_CARET.into()).await?;
+        let _: bool = evaluate(page, hide_caret()).await?;
         // --steps excludes --all, so there is one capture.
         let shots = screenshot(page, self.plan, self.view.get()).await?;
         let overflow: i64 = evaluate(
@@ -1405,8 +1412,8 @@ async fn expect(
     let json = match check {
         Check::Visible(css) => serde_json::json!({ "kind": "visible", "css": css }),
         Check::Hidden(css) => serde_json::json!({ "kind": "hidden", "css": css }),
-        Check::Text(text, within) => {
-            serde_json::json!({ "kind": "text", "text": text, "in": within })
+        Check::Text(text, within, exact) => {
+            serde_json::json!({ "kind": "text", "text": text, "in": within, "exact": exact })
         }
         Check::Url(pattern) => serde_json::json!({ "kind": "url", "pattern": pattern }),
         Check::Count(css, count) => {
@@ -1477,11 +1484,16 @@ const CHECK: &str = r#"  const all = (css, root = document) => {
       const scope = check.in ? all(check.in)[0] : document.body;
       if (!scope) return [false, `no match for ${check.in}`];
       if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
+      const wanted = flat(check.text);
       const text = flat(`${scope.innerText} ${shadowText(scope)}`);
-      const at = text.toLowerCase().indexOf(check.text);
+      if (check.exact) {
+        const seen = `"${cut(text, 120)}"`;
+        return text === wanted ? [true, seen] : [false, `the text is ${seen}`];
+      }
+      const at = text.toLowerCase().indexOf(wanted.toLowerCase());
       if (at < 0) return [false, `the text is "${cut(text, 120)}"`];
       const from = Math.max(0, at - 20);
-      return [true, `"${from ? '…' : ''}${cut(text.slice(from), check.text.length + 40)}"`];
+      return [true, `"${from ? '…' : ''}${cut(text.slice(from), wanted.length + 40)}"`];
     }
     case 'url':
       return [new RegExp(check.pattern).test(location.href), location.href];
@@ -1659,3 +1671,20 @@ const SCROLL: &str = "(() => {
   }
   return true;
 })()";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::Fail;
+
+    #[test]
+    fn a_timeout_too_long_for_the_stages_is_a_usage_error() {
+        // The clock holds this timeout once, not twice.
+        let timeout = Duration::from_secs(u64::MAX / 4);
+        let stage = || Stage { label: String::new(), url: String::new(), steps: Vec::new() };
+        let stages = vec![stage(), stage()];
+        let steps = Steps { on_open: None, stages, shoots: false, selectors: Vec::new() };
+        let error = steps.view_deadline(timeout).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
+    }
+}
