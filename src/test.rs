@@ -541,7 +541,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // The stages that ran before an error or a signal still count for --rerun-failed.
     let recorded = record(&state, root, &dir, all, &results);
     if let Some(before) = before {
-        remember(project.repo_root(), before, &args, all, &stages, &results);
+        let folder = project.dir.to_string_lossy();
+        remember(project.repo_root(), &folder, before, &args, all, &stages, &results);
     }
     if let Some(error) = error {
         return Err(error);
@@ -613,11 +614,13 @@ fn own_dir(base: PathBuf, shared: bool, root: &Path, name: &str) -> PathBuf {
     base.join(format!("{}-{}", words(name), &root_hash(root)[..8]))
 }
 
-/// Adds the run to the repository's record that `kit pr` reads; a failure is a warning. A tree
-/// that changed while the stages ran is not the one they saw, so it counts as dirty. The
-/// picked stages that did not start are `not run`, and `required` names what `--all` runs.
+/// Adds the run to the repository's record that `kit pr` reads, under the project's folder
+/// `project`; a failure is a warning. A tree that changed while the stages ran is not the one
+/// they saw, so it counts as dirty. The picked stages that did not start are `not run`, and
+/// `required` names what `--all` runs.
 fn remember(
     root: &Path,
+    project: &str,
     (head, tree): (String, String),
     args: &Args,
     all: &[Stage],
@@ -638,7 +641,8 @@ fn remember(
     };
     let (stages, required) = (stage_runs(picked, results), required(all, args.profile.as_deref()));
     let (time, machine) = (stamp(true), checks::machine());
-    let run = checks::Run { time, machine, head, tree, selection, required, stages };
+    let project = project.to_owned();
+    let run = checks::Run { time, machine, project, head, tree, selection, required, stages };
     if let Err(error) = checks::append(root, &run) {
         let _ = writeln!(io::stderr(), "kit: {error:#}");
     }

@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use reqwest::Method;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use reqwest::redirect::Policy;
@@ -19,9 +20,10 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use url::Url;
 
+use super::expect::Expect;
 use super::{
-    MAX_SITEMAPS, Report, SITEMAPS, bare, body, capped, locs, moved, read, sitemap_text,
-    sitemaps_cut,
+    MAX_SITEMAPS, Report, SITEMAPS, SiteConfig, bare, body, capped, locs, moved, read,
+    sitemap_text, sitemaps_cut,
 };
 use crate::origin::Origin;
 use crate::process;
@@ -60,6 +62,8 @@ struct Live<'a> {
     most: usize,
     /// The headers for the site's host over https.
     origin: &'a Origin,
+    /// The `[[site.expect]]` rules.
+    rules: &'a [Expect],
 }
 
 /// The pages of the sitemaps read, each once, moved onto the site; `early` when an index's
@@ -72,14 +76,15 @@ struct Gathered {
 }
 
 /// The reports, in order: http:// and the www twin, robots.txt, the sitemaps, the pages, the
-/// first `most` of a sitemap's. A certificate that expires soon is a warning on the first
-/// report of an https:// URL on its host.
-pub fn check(
+/// first `most` of a sitemap's, and the `[[site.expect]]` rules. A certificate that expires
+/// soon is a warning on the first report of an https:// URL on its host. `settings` gives
+/// `indexable` and the rules.
+pub fn check<'a>(
     site: &Url,
-    origin: &Origin,
+    origin: &'a Origin,
     listed: &[Url],
+    settings: &'a SiteConfig,
     most: usize,
-    indexable: bool,
     timeout: Duration,
     locale: Option<&crate::page::Locale>,
 ) -> Result<Vec<Report>> {
@@ -95,7 +100,9 @@ pub fn check(
         .with_custom_certificate_verifier(certificates.clone())
         .with_no_client_auth();
     let client = builder.tls_backend_preconfigured(tls).build()?;
-    let live = Live { client, site: site.clone(), timeout, most, origin };
+    let rules = &settings.expect;
+    let indexable = settings.indexable.unwrap_or(true);
+    let live = Live { client, site: site.clone(), timeout, most, origin, rules };
     let mut reports = reports(&live, site, listed, indexable)?;
     if process::interrupted() != 0 {
         anyhow::bail!("interrupted");
@@ -126,9 +133,20 @@ fn on_host(url: &str, host: &str) -> bool {
 
 fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<Vec<Report>> {
     let mut reports: Vec<Report> = live.entries().iter().map(|from| live.entry(from)).collect();
-    let (robots, named) = live.robots(indexable);
+    let (mut robots, named) = live.robots(indexable);
     // Nothing else answers when robots.txt did not load.
     let reached = robots.status.is_some();
+    // The pages a sitemap would list are unknown then; those listed and the rules are counted.
+    let counts = [(listed.len(), "page", "pages"), (live.rules.len(), "rule", "rules")];
+    let skipped: Vec<String> = counts
+        .iter()
+        .filter(|(count, _, _)| !reached && *count > 0)
+        .map(|&(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
+        .collect();
+    if !skipped.is_empty() {
+        let line = format!("{} not checked (robots.txt did not load)", skipped.join(" and "));
+        robots.warnings.push(line);
+    }
     reports.push(robots);
     if !reached {
         return Ok(reports);
@@ -177,6 +195,10 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
     if let Some((cut, report)) = cut.zip(reports.get_mut(first)) {
         report.warnings.push(cut);
     }
+    // One after another in kit.toml's order: a POST may change what a later rule meets, and a
+    // rate limit counts each request. A signal ends them early, as it ends the pages.
+    let rules = live.rules.iter().take_while(|_| process::interrupted() == 0);
+    reports.extend(rules.map(|rule| live.expect(rule)));
     Ok(reports)
 }
 
@@ -207,7 +229,11 @@ impl Live<'_> {
     }
 
     fn get(&self, url: &Url) -> Result<Response, String> {
-        let mut request = self.client.get(url.clone());
+        self.send(Method::GET, url)
+    }
+
+    fn send(&self, method: Method, url: &Url) -> Result<Response, String> {
+        let mut request = self.client.request(method, url.clone());
         if let Some(headers) = self.origin.headers(url) {
             request = request.headers(headers.clone());
         }
@@ -446,6 +472,31 @@ impl Live<'_> {
             }
         }
         true
+    }
+
+    /// A `[[site.expect]]` rule's path, asked once with its method and no redirect followed.
+    fn expect(&self, rule: &Expect) -> Report {
+        let joined = self.site.join(&rule.path);
+        let mut report =
+            Report::new(&joined.as_ref().map_or(rule.path.clone(), |url| bare(url).into()));
+        report.rule = true;
+        report.method = (rule.method != Method::GET).then(|| rule.method.to_string());
+        let url = match joined {
+            Ok(url) => url,
+            Err(error) => {
+                report.problems.push(format!("{} does not join {}: {error}", rule.path, self.site));
+                return report;
+            }
+        };
+        match self.send(rule.method.clone(), &url) {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                report.status = Some(status);
+                report.problems = rule.problems(status, response.headers());
+            }
+            Err(problem) => report.problems.push(problem),
+        }
+        report
     }
 
     fn on_site(&self, loc: &str) -> bool {

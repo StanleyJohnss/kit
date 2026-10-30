@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::img;
 use crate::output::usage;
-use crate::project::{cache_dir, words};
+use crate::project::{Project, cache_dir, words};
 use crate::tools::ffmpeg_url;
 
 #[derive(clap::Args)]
@@ -123,11 +123,17 @@ impl Mix {
                 return Err(usage(format!("--music {}: no such file", file.display())));
             }
             (None, None) => None,
-            // Relative to the film, else to its repository: the renderers ran from the root.
+            // Relative to the film, else to its project (the nearest kit.toml up to the git
+            // root, as landings/sundial in acme-dashboard), else to its repository: the
+            // renderers ran from one of them.
             (None, Some(file)) => {
-                let found =
-                    [Some(dir), root(dir)].into_iter().flatten().map(|base| base.join(file));
-                let found = found.into_iter().find(|path| path.is_file());
+                let found = Some(dir.join(file)).filter(|path| path.is_file()).or_else(|| {
+                    let project = Project::find(dir).filter(|project| project.git)?;
+                    [project.root.as_path(), project.repo_root()]
+                        .map(|base| base.join(file))
+                        .into_iter()
+                        .find(|path| path.is_file())
+                });
                 if found.is_none() {
                     warnings.push(format!("music {} not found: effects only", file.display()));
                 }
