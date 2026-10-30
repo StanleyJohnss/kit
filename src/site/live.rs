@@ -136,11 +136,15 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
     let (mut robots, named) = live.robots(indexable);
     // Nothing else answers when robots.txt did not load.
     let reached = robots.status.is_some();
-    let skipped = live.rules.len();
-    if !reached && skipped > 0 {
-        let rules = if skipped == 1 { "rule" } else { "rules" };
-        let line =
-            format!("[[site.expect]]: {skipped} {rules} not checked (robots.txt did not load)");
+    // The pages a sitemap would list are unknown then; those listed and the rules are counted.
+    let counts = [(listed.len(), "page", "pages"), (live.rules.len(), "rule", "rules")];
+    let skipped: Vec<String> = counts
+        .iter()
+        .filter(|(count, _, _)| !reached && *count > 0)
+        .map(|&(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
+        .collect();
+    if !skipped.is_empty() {
+        let line = format!("{} not checked (robots.txt did not load)", skipped.join(" and "));
         robots.warnings.push(line);
     }
     reports.push(robots);
@@ -191,33 +195,30 @@ fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<V
     if let Some((cut, report)) = cut.zip(reports.get_mut(first)) {
         report.warnings.push(cut);
     }
-    reports.extend(live.parallel(live.rules, |rule| live.expect(rule)));
+    // One after another in kit.toml's order: a POST may change what a later rule meets, and a
+    // rate limit counts each request. A signal ends them early, as it ends the pages.
+    let rules = live.rules.iter().take_while(|_| process::interrupted() == 0);
+    reports.extend(rules.map(|rule| live.expect(rule)));
     Ok(reports)
 }
 
 impl Live<'_> {
     /// The pages' reports, in order, PARALLEL pages at a time.
     fn pages(&self, urls: &[Url], indexable: bool) -> Vec<Report> {
-        let images = Images::default();
-        self.parallel(urls, |url| self.page(url, indexable, &images))
-    }
-
-    /// The reports of `check` on each item, in order, PARALLEL items at a time.
-    fn parallel<T: Sync>(&self, items: &[T], check: impl Fn(&T) -> Report + Sync) -> Vec<Report> {
-        let next = AtomicUsize::new(0);
+        let (images, next) = (Images::default(), AtomicUsize::new(0));
         let mut done: Vec<(usize, Report)> = thread::scope(|scope| {
             let worker = || {
                 let mut done = Vec::new();
                 // A signal caught for a dev server kit started ends the checks early.
                 while process::interrupted() == 0 {
                     let at = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(at) else { return done };
-                    done.push((at, check(item)));
+                    let Some(url) = urls.get(at) else { return done };
+                    done.push((at, self.page(url, indexable, &images)));
                 }
                 done
             };
             let workers: Vec<_> =
-                (0..PARALLEL.min(items.len())).map(|_| scope.spawn(worker)).collect();
+                (0..PARALLEL.min(urls.len())).map(|_| scope.spawn(worker)).collect();
             let joined = workers.into_iter().map(|worker| worker.join());
             joined
                 .flat_map(|done| done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
@@ -475,18 +476,18 @@ impl Live<'_> {
 
     /// A `[[site.expect]]` rule's path, asked once with its method and no redirect followed.
     fn expect(&self, rule: &Expect) -> Report {
-        let url = match self.site.join(&rule.path) {
+        let joined = self.site.join(&rule.path);
+        let mut report =
+            Report::new(&joined.as_ref().map_or(rule.path.clone(), |url| bare(url).into()));
+        report.rule = true;
+        report.method = (rule.method != Method::GET).then(|| rule.method.to_string());
+        let url = match joined {
             Ok(url) => url,
             Err(error) => {
-                let mut report = Report::new(&rule.path);
-                report.rule = true;
                 report.problems.push(format!("{} does not join {}: {error}", rule.path, self.site));
                 return report;
             }
         };
-        let mut report = Report::new(bare(&url).as_str());
-        report.rule = true;
-        report.method = (rule.method != Method::GET).then(|| rule.method.to_string());
         match self.send(rule.method.clone(), &url) {
             Ok(response) => {
                 let status = response.status().as_u16();

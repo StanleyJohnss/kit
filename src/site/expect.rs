@@ -16,8 +16,8 @@ pub struct Expect {
     pub path: String,
     pub method: Method,
     pub status: Option<u16>,
-    /// Each header must be present with its value as the whole value or one of its
-    /// comma-separated items, in any case.
+    /// Each header must be present and hold every token of its value, in any order and case;
+    /// an empty value asks only that it be present.
     headers: Vec<(HeaderName, String)>,
     /// Each header must be missing.
     absent: Vec<HeaderName>,
@@ -112,8 +112,8 @@ impl Expect {
             // A header sent more than once, such as two Content-Security-Policy lines, counts
             // as one, its values joined as HTTP joins them.
             let value = values.join(", ");
-            let matches = |text: &str| text.trim().eq_ignore_ascii_case(expected.trim());
-            if !matches(&value) && !value.split(',').any(matches) {
+            let has = tokens(&value);
+            if !tokens(expected).iter().all(|token| has.contains(token)) {
                 problems.push(format!("header {name} {value:?}, expected {expected:?}"));
             }
         }
@@ -122,4 +122,12 @@ impl Expect {
         }
         problems
     }
+}
+
+/// A header value's tokens: its parts between commas and semicolons, trimmed and lowercased,
+/// so `max-age=31536000; includeSubDomains` holds `max-age=31536000` and `no-store, private`
+/// holds `private, no-store`.
+fn tokens(value: &str) -> Vec<String> {
+    let parts = value.split([',', ';']).map(str::trim).filter(|part| !part.is_empty());
+    parts.map(str::to_ascii_lowercase).collect()
 }
