@@ -2459,8 +2459,8 @@ locks among them.
 
 ## kit site check — site checks
 
-`kit site check [TARGET | --serve[=NAME]] [--live URL] [--page PATH]... [--max-pages N]
-[--width W,...] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+`kit site check [TARGET | --serve[=NAME]] [--live URL [--resolve HOST:IP] [--cacert FILE]
+[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
 page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
 `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
@@ -2574,7 +2574,7 @@ output. Each problem prints once per page, 20 at most, and a page without proble
 `no problems`. Warnings (a busy network, fonts still loading, a page that stopped answering
 after the checks, so that a reload could not be ruled out) print as `warning:` lines and
 leave the exit code alone. Problems on any page exit 1. `--json` prints an array with one
-object per page: `url`, `status`, `problems` and `warnings`; `status` is left out when the page
+object per page: `url`, `status`, `problems`, `warnings` and, when there are any, `notes`; `status` is left out when the page
 did not load at its first width or the browser does not know it, as for `file://`. `--timeout`
 bounds the browser slot, each sitemap and each page load.
 
@@ -2631,6 +2631,33 @@ the problem `over N MB` of their report. Of a robots.txt over 500 KiB only the l
 first 500 KiB count, as for Google, with a warning. When `/robots.txt` does not load at all,
 the live check stops there. Pages are fetched 8 at a
 time and print in sitemap order: the 344 pages of astro.build take about 15 seconds.
+
+Origin mode checks the server behind a CDN, before DNS points at it or past the CDN's cache.
+`--resolve HOST:IP` (IPv6 in brackets, as `example.com:[2001:db8::7]`, or the bare IP for URL's
+host) connects to IP directly for URL's host, the `http://HOST/` entry included, on the port
+of each URL, else 443 or 80; HOST must be URL's host, a host name. SNI, the certificate check
+and the `Host` header stay HOST's, and the www twin, images and other hosts go through the
+proxy as before. A proxy picks the address by the host's name, whatever IP it is asked for,
+so IP must be one kit reaches without it: loopback, or one that no proxy variable covers, as
+when `NO_PROXY` lists it. Any other IP exits 2 before a request, naming the variable that
+applies (`HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, in the case it is set in):
+`--resolve HOST:IP: kit pins only a loopback address or one NO_PROXY already covers; through
+the proxy (HTTPS_PROXY) the address is picked by name`. `--cacert FILE` trusts
+the PEM file's CA certificates beside the platform's, such as a Cloudflare Origin CA.
+`--header 'Name: value'`, repeated for more, goes to `https://` URLs on HOST only, so it never
+travels in the clear. Each of the three needs `--live`; a bad value, a CA file that cannot be
+read or holds no certificate, and HOST with another name exit 2. The first report has the
+note `origin HOST at IP`, a `note:` line and `notes` in `--json`:
+
+```
+$ kit site check --live https://kit.test:8443 --resolve kit.test:127.0.0.1 --cacert ca.pem
+http://kit.test/ did not load: error sending request for url (http://kit.test/): …
+http://kit.test/ note: origin kit.test at 127.0.0.1
+/robots.txt no problems
+/sitemap.xml no problems
+/ no problems
+kit: problems on 1 of 4 pages
+```
 
 ## kit run — builds and tests with their whole output
 

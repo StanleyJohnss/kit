@@ -1029,6 +1029,7 @@ dependencies = [
  "flate2",
  "futures",
  "globset",
+ "hyper-util",
  "image",
  "libc",
  "memchr",
