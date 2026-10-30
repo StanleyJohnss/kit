@@ -451,11 +451,18 @@ impl Page {
         }
     }
 
-    /// The main frame's document, or None when the page stopped answering: by `deadline`, or
-    /// within 10 s once the deadline has passed.
+    /// The main frame's document, or None when the page does not answer within the time left
+    /// to `deadline`, or within 10 s when less is left.
     pub async fn shown(&self, deadline: Instant) -> Option<Result<Shown, Stop>> {
         match &self.driver {
             Driver::Chromium(tab) => tab.shown(deadline).await,
+        }
+    }
+
+    /// Sets the viewport, screen and device pixel ratio to the view's.
+    pub async fn resize(&self, view: View) -> Result<()> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.resize(view).await,
         }
     }
 }
@@ -813,13 +820,12 @@ pub struct Cookie {
 /// The setup's cookies for the page at `url`, none unless it is http or https. A name with a
 /// Secure prefix on another origin exits 2, since Chromium refuses it there.
 pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
-    let page = url;
-    let Ok(url) = url::Url::parse(url) else { return Ok(Vec::new()) };
-    if !matches!(url.scheme(), "http" | "https") {
+    let Ok(parsed) = url::Url::parse(url) else { return Ok(Vec::new()) };
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Ok(Vec::new());
     }
-    let secure = url.scheme() == "https"
-        || match url.host() {
+    let secure = parsed.scheme() == "https"
+        || match parsed.host() {
             Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -827,13 +833,13 @@ pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
         };
     let cookie = |(name, value): &(String, String)| {
         if !secure && prefixed(name, &SECURE_PREFIXES) {
-            let origin = url.origin().ascii_serialization();
+            let origin = parsed.origin().ascii_serialization();
             let error =
                 format!("[page] cookies: {name} needs https or a loopback host, not {origin}");
             return Err(usage(error));
         }
         let http_only = prefixed(name, &HTTP_ONLY_PREFIXES);
-        let (url, name, value) = (page.to_owned(), name.clone(), value.clone());
+        let (url, name, value) = (url.to_owned(), name.clone(), value.clone());
         Ok(Cookie { url, name, value, secure, http_only })
     };
     setup.cookies.iter().map(cookie).collect()

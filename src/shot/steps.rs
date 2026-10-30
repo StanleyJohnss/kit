@@ -1108,7 +1108,7 @@ impl Run<'_> {
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
                 let view = View { width: *width, height: *height, ..self.view.get() };
-                crate::page::cdp::resize(page.cdp()?, view).await?;
+                page.resize(view).await?;
                 self.view.set(view);
             }
             Action::ScrollEnd(bottom) => {

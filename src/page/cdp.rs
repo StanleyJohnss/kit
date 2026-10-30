@@ -18,7 +18,7 @@ use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::error::CdpError;
 
 use super::{Cookie, Engine, Setup, Shown, Stop, exception_text};
-use crate::browser::{self, View, briefly};
+use crate::browser::{self, View};
 use crate::output::usage;
 use crate::tools;
 
@@ -39,34 +39,21 @@ fn font_families() -> FontFamilies {
         .build()
 }
 
-/// Sets the page's viewport, screen and device pixel ratio to the view's.
-pub async fn resize(page: &Page, view: View) -> Result<()> {
-    let mut metrics =
-        SetDeviceMetricsOverrideParams::new(view.width, view.height, view.dpr, view.mobile);
-    metrics.screen_width = Some(view.width.into());
-    metrics.screen_height = Some(view.height.into());
-    // The orientations Playwright sets.
-    let orientation = match (view.mobile, view.width > view.height) {
-        (true, true) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 90),
-        (true, false) => ScreenOrientation::new(ScreenOrientationType::PortraitPrimary, 0),
-        (false, _) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 0),
-    };
-    metrics.screen_orientation = Some(orientation);
-    page.execute(metrics).await?;
-    Ok(())
-}
-
 /// A page and the browser context that only it uses.
 pub struct Tab {
-    pub page: Page,
-    pub(crate) context: BrowserContextId,
+    pub(super) page: Page,
+    context: BrowserContextId,
 }
 
 impl Tab {
+    pub(crate) fn new(page: Page, context: BrowserContextId) -> Tab {
+        Tab { page, context }
+    }
+
     pub(crate) async fn emulate(&self, view: View, setup: &Setup) -> Result<()> {
         let page = &self.page;
         page.execute(SetFocusEmulationEnabledParams::new(true)).await?;
-        resize(page, view).await?;
+        self.resize(view).await?;
         if view.mobile {
             page.execute(SetTouchEmulationEnabledParams::new(true)).await?;
         }
@@ -102,8 +89,24 @@ impl Tab {
     }
 
     pub async fn close(self, browser: &browser::Browser) {
-        briefly(self.page.close()).await;
-        browser.dispose(self.context).await;
+        browser.close_tab(self.page, self.context).await;
+    }
+
+    /// Sets the page's viewport, screen and device pixel ratio to the view's.
+    pub async fn resize(&self, view: View) -> Result<()> {
+        let mut metrics =
+            SetDeviceMetricsOverrideParams::new(view.width, view.height, view.dpr, view.mobile);
+        metrics.screen_width = Some(view.width.into());
+        metrics.screen_height = Some(view.height.into());
+        // The orientations Playwright sets.
+        let orientation = match (view.mobile, view.width > view.height) {
+            (true, true) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 90),
+            (true, false) => ScreenOrientation::new(ScreenOrientationType::PortraitPrimary, 0),
+            (false, _) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 0),
+        };
+        metrics.screen_orientation = Some(orientation);
+        self.page.execute(metrics).await?;
+        Ok(())
     }
 
     /// Sets `cookies` for the whole site of each one's URL, before the page loads.

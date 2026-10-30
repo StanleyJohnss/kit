@@ -239,7 +239,7 @@ impl Browser {
                 return Err(error);
             }
         };
-        let tab = Tab { page, context };
+        let tab = Tab::new(page, context);
         if let Err(error) = tab.emulate(view, setup).await {
             tab.close(self).await;
             return Err(error);
@@ -247,7 +247,13 @@ impl Browser {
         Ok(tab)
     }
 
-    pub(crate) async fn dispose(&self, context: BrowserContextId) {
+    /// Closes a tab's page and disposes its context.
+    pub(crate) async fn close_tab(&self, page: chromiumoxide::Page, context: BrowserContextId) {
+        briefly(page.close()).await;
+        self.dispose(context).await;
+    }
+
+    async fn dispose(&self, context: BrowserContextId) {
         self.contexts.borrow_mut().retain(|id| *id != context);
         briefly(self.cdp.dispose_browser_context(context)).await;
     }
@@ -759,7 +765,7 @@ impl Signals {
 
 /// Cleanup that waits 5 seconds at most, so a browser that stopped answering does not hold up
 /// the error or the result.
-pub(crate) async fn briefly(cleanup: impl Future) {
+async fn briefly(cleanup: impl Future) {
     let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
 }
 
