@@ -28,9 +28,10 @@ impl Repo {
     pub fn find(ctx: &Ctx) -> Result<Repo> {
         let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
         let slug = project.slug.clone().ok_or_else(|| {
-            usage(format!("{}: no origin remote to take OWNER/REPO from", project.root.display()))
+            let root = project.repo_root().display();
+            usage(format!("{root}: no origin remote to take OWNER/REPO from"))
         })?;
-        Repo::new(slug, project.root.clone())
+        Repo::new(slug, project.repo_root().to_owned())
     }
 
     /// The repository `--repo` names: `OWNER/REPO`, or `REPO` of the owner of origin's slug;
@@ -40,7 +41,7 @@ impl Repo {
         let origin = ctx.project.as_ref().and_then(|project| project.slug.as_deref());
         let slug = slug(name, origin)?;
         let root = match &ctx.project {
-            Some(project) => project.root.clone(),
+            Some(project) => project.repo_root().to_owned(),
             None => std::env::current_dir().context("reading the current directory")?,
         };
         Repo::new(slug, root)

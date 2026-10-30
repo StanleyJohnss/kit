@@ -2,9 +2,12 @@
 //! call starts a WebKit of its own and ends it before it returns: no keeper and no pidfile.
 
 pub mod check;
+mod page;
 pub mod pipe;
+mod target;
 
 use std::process::Command;
+use std::time::Instant;
 
 use anyhow::Result;
 
@@ -14,11 +17,17 @@ use crate::process;
 use crate::tools::{self, Found};
 
 use self::pipe::Pipe;
+pub use self::target::{Browser, Tab};
 
 /// Starts the WebKit `found` names with the proxy from the environment, runs `work` with it and
 /// closes it. Ctrl-C, SIGTERM and SIGHUP close it too, and kit then exits with 128 + the signal.
-/// `work` bounds its own calls with a deadline.
-pub fn run<T>(found: &Found, work: impl AsyncFnOnce(&Pipe) -> T) -> Result<T> {
+/// `deadline` bounds each call kit makes on its own, such as a page target's setup; `work`
+/// bounds its own calls.
+pub fn run<T>(
+    found: &Found,
+    deadline: Instant,
+    work: impl AsyncFnOnce(&Browser) -> T,
+) -> Result<T> {
     let mut command = Command::new(&found.path);
     command.args(["--inspector-pipe", "--headless", "--no-startup-window"]).args(proxy_flags()?);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -28,10 +37,14 @@ pub fn run<T>(found: &Found, work: impl AsyncFnOnce(&Pipe) -> T) -> Result<T> {
         if process::interrupted() != 0 {
             browser::interrupted(128 + process::interrupted());
         }
-        let pipe = Pipe::spawn(command)?;
-        let outcome = signals.race(work(&pipe)).await;
-        pipe.close().await;
-        outcome.or_else(|code| browser::interrupted(code))
+        let browser = Browser::launch(Pipe::spawn(command)?, deadline);
+        let work = async {
+            browser.enable().await?;
+            anyhow::Ok(work(&browser).await)
+        };
+        let outcome = signals.race(work).await;
+        browser.close().await;
+        outcome.unwrap_or_else(|code| browser::interrupted(code))
     })
 }
 
