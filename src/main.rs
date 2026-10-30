@@ -83,6 +83,8 @@ enum Command {
     Wait(wait::Args),
     /// Show the machine's load and memory, and who holds kit's slots and the project's locks.
     Slots,
+    /// Lease a free loopback port to a server kit does not start, and print it.
+    Port(slots::PortArgs),
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
@@ -141,6 +143,7 @@ fn main() -> ExitCode {
         Command::Dev(command) => dev::run(&ctx, command),
         Command::Wait(args) => wait::run(&ctx, args),
         Command::Slots => slots::run(&ctx),
+        Command::Port(args) => slots::port(&ctx, args),
         Command::Pr(command) => pr::run(&ctx, command),
         Command::Film(command) => film::run(&ctx, command),
         Command::Task(command) => task::run(&ctx, command),

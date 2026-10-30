@@ -850,10 +850,32 @@ Flags:
   is not measured, and one note counts it. Each box counts once over all the selectors. A box
   drawn over the text's background without being its ancestor, as a positioned badge over a
   sibling's picture or an SVG shape under SVG text, is not seen.
+- `--ax` prints the accessibility tree Chromium builds for the page, read over CDP, and
+  `--ax-root CSS` (which implies `--ax`) the part of it for the first element that matches,
+  its own shadow roots included. The selector matches as `--wait-for`'s does: a descendant
+  combinator or `>` crosses open shadow roots (`x-form button`), and a selector kit cannot
+  split is searched in the document alone, with a note on its no-match line. One line per
+  node with its role, name and states, indented two spaces per level
+  (`390 ax:   heading "Цены" level=2`). Ignored nodes (hidden, `aria-hidden`, an image with
+  `alt=""`), nameless `generic` and `none` nodes without a state, Chromium's inline text boxes
+  and a text that repeats the name or value of the node above it are left out, and their
+  children move up; a nameless `generic` node that is focusable, focused, disabled, expanded,
+  checked or pressed stays (`generic focusable`, a `div` with a `tabindex`). The states are
+  `focused`, `disabled`, `expanded`, `checked`, `selected`, `pressed`, `required` and
+  `invalid`, then `level=N` and `value="…"`; `expanded`, `checked` and `pressed` print when
+  false or mixed too (`expanded=false`, `checked=mixed`). A name and a value print on one line
+  and cut to 80 characters, the `…` included, and a value of only whitespace is left out. The
+  tree prints after the width's findings, up to 200 nodes and
+  then `ax: N more nodes`; a width whose tree is the same as an earlier one's prints
+  `ax: as at 360`, and a match with no node in the tree, as a hidden element, `ax: no nodes`.
+  kit follows 256 levels below the tree's top, and a tree nested deeper ends with
+  `ax: deeper levels left out`. An iframe is one node, without the tree of its document. The
+  tree leaves the exit code alone.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
-- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`
-  or `--contrast` selector the browser cannot parse and an unknown `--style` property exit 2.
+- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`,
+  `--contrast` or `--ax-root` selector the browser cannot parse and an unknown `--style` property
+  exit 2.
 - `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
   element without a full-page shot to search: the part of the element's box that its
   scrolling and clipping containers show and 24 CSS px around it, inside the page, up to
@@ -927,8 +949,8 @@ Problems make `kit probe` exit 1:
 - contrast: text inside a `--contrast` match under its ratio, with the ratio rounded down
   (`contrast: span.badge "Paid" 2.9:1, needs 4.5:1`). One line per box, the first 10 of all
   the selectors together.
-- a `--select` selector that matches nothing, and a `--contrast` one
-  (`contrast .mock: no element matches`).
+- a `--select` selector that matches nothing, and a `--contrast` or `--ax-root` one
+  (`contrast .mock: no element matches`, `ax-root .menu: no element matches`).
 
 Notes leave the exit code alone:
 
@@ -969,7 +991,10 @@ once, at the first width that has it. The text output shows 10 findings of a kin
 `culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `targets` (`element`, `text`,
 `width`, `height`), `tiny` (`element`, `text`, `size`), `contrast` (one object per selector:
 `selector`, `matched`, the count of elements it matches, `low`, with `element`, `text`,
-`ratio` and `needs`, and `unmeasured`), `selected` and `warnings`. With
+`ratio` and `needs`, and `unmeasured`), `selected`, with `--ax` the whole tree as `ax` (`role`,
+`name` uncut, `depth`, `states` and, when it has one, `value` uncut), `ax_cut: true` when
+levels were left out, or the `--ax-root` selector that matches nothing as `ax_unmatched`, and
+`warnings`. With
 `--crops` the findings the text shows have a `crop` field with the path.
 
 ## kit img — image operations
@@ -1323,7 +1348,9 @@ of the four project renderers stays the default:
   with no audio ffmpeg can decode, such as an HTML page served with 200, an image or a silent
   video, is an error that names the effect and is not cached. Ctrl-C, SIGTERM and SIGHUP stop
   the downloads and the mix too;
-- film.json's `music` sets the cut: `file` (relative to the film, else to its repository),
+- film.json's `music` sets the cut: `file` (relative to the film's directory, else, in a git
+  repository, to the project root, the nearest `kit.toml` git does not ignore, else to the
+  repository root),
   `trackDrop`, the second of the drop in the audio file, which `kit film music` measures, and
   `drop`, the film's second it lands on, `fadeOut` (1.5 s), `gain` (1), `loudness`, `limit`
   (0.84) and `leadLowpass` (Hz).
@@ -1735,7 +1762,8 @@ repository, each stage that passed, failed or was cut short by an error in kit (
 head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
 machine, and each stage that `kit test --all` runs, by the kit.toml of those runs, without such
 a result, with the status it last had there (`skipped`, `interrupted` or `not run`, also when
-no run lists it). Runs on the
+no run lists it). A stage of a sub-project is named with its folder (`- web: lint ok …`),
+and a stage name in two sub-projects is two stages. Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
 machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
@@ -2253,8 +2281,9 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   running one is found even when the guess would fail now.
 - The port is a free loopback port, held under a flock on `<state>/slots/port-N.lock` that the
   server inherits and holds as long as it runs, so two worktrees starting at once never pick
-  the same one, even when the start that picked it is cut off. Each start removes the port
-  lock files nobody holds any more.
+  the same one, even when the start that picked it is cut off. A port `kit port` leased stays
+  out until its lease ends. Each start removes the port lock files nobody holds and no lease
+  keeps any more.
 - The server runs through `sh -c` in its own process group, with the project root as its
   directory. Its pidfile is `<state>/pids/dev-<root hash>-NAME.json` and its log
   `<state>/logs/dev-<root hash>-NAME.log`, emptied at each start. The root hash is a hash of
@@ -2446,6 +2475,26 @@ parser's error, such as `error: unclosed group`), a `--contains` with a line bre
 `--changed` PATH kit cannot read exit with 2, and so does a `--timeout` too large for the
 clock.
 
+**`kit port [--hold S] | kit port --release PORT`** leases a free loopback port to a server kit
+does not start, such as one a script or a test harness runs, and prints the port alone
+(`41234`), so a script can take it from the output. When the system's ephemeral range
+(`/proc/sys/net/ipv4/ip_local_port_range` on Linux, `net.inet.ip.portrange.first` on the Mac)
+starts at 21000 or above, kit picks the port at random from 20000 up to the range's start;
+otherwise the port is one the system gives to a bind to port 0, so it lies in the ephemeral
+range. kit takes a port that nothing listens on at 127.0.0.1, ::1, 0.0.0.0 or `::`, under the
+same lock as `kit dev start`, and writes a record with the lease's end, now plus `--hold S`
+seconds (600 by default, 1 to 86400), into `<state>/slots/port-N.lock`. The lease outlives
+kit: until it ends, `kit dev start`, test stages that use `{port}` and other `kit port` calls
+skip the port, though no process holds its lock, and below the ephemeral range the system does
+not hand it out either. A program that picks a port number itself can still take a leased
+port, and so can the system in the ephemeral range. The next call that takes a port removes
+the files of ended leases. `--release PORT` ends a lease early and prints `released PORT`. It
+waits up to 2 seconds for the lock, which a call taking a port holds for a moment, and exits
+with 1 for a port with no lease (`port 41234 has no lease`) or one whose lock stays held
+(`port 41234 is in use by pid 5555`, or `port 41234 is in use: its lock is held` when the
+record names no running process). `--json` prints `port` and `until`, in seconds since the
+epoch, or `released`. A `--hold` out of range exits with 2.
+
 **`kit slots`** shows what the machine is busy with, so an agent can tell a wait for a slot
 from a hang. It only reads and exits with 0:
 
@@ -2468,6 +2517,8 @@ from a hang. It only reads and exits with 0:
   process it started still holds the lock through an inherited descriptor, as a dev server or
   a test stage does after its kit was killed, as `pid 1234 gone kit dev start … in /path, held
   by pid 5678 3h … in /path`;
+- a line per lease of `kit port` that has not ended, whose lock nobody holds once its kit has
+  ended: `port-41234 leased for 9m more, kit port in /path`;
 - a line per lock of `[slots] locks` in kit.toml, by its path from the project root: its
   holder as above, `held`, or `free`.
 
@@ -2481,8 +2532,9 @@ system's device there. `--json` prints `load`,
 `cores`, `memory` (`total`, `available`, `swap_total` and `swap_free` in bytes), `kinds`
 (`kind`, `held`, `capacity`) and `locks` (`path`, `kind`, `held`, `pid`, `running`,
 `command`, `cwd`, `since`, in seconds since the epoch, and `held_by`, the process that holds
-the lock for a gone holder, with `pid`, `command`, `cwd` and `since`), with the free project
-locks among them.
+the lock for a gone holder, with `pid`, `command`, `cwd` and `since`, and `until`, the end of a
+lease of `kit port`, in seconds since the epoch), with the free project locks and the leases,
+whose `held` is false, among them.
 
 ## kit site check — site checks
 
@@ -2912,7 +2964,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `text`).
 - In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
   by the repository's common git directory, so every worktree on the machine writes to one
-  file, under a flock: `time` (UTC), `machine`, the full `head` SHA, `tree` (`clean`, or
+  file, under a flock: `time` (UTC), `machine`, `project` (the sub-project's folder below the
+  worktree root, empty at the top), the full `head` SHA, `tree` (`clean`, or
   `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
   `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
@@ -2922,8 +2975,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
   is `interrupted` and one whose slots stayed busy or that did not start before the run ended
   is `not run`, neither of which counts as a result of the code; one an error in kit cut short
-  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. Past 1 MiB the next run drops the file's older half. A failure
-  to write it is a warning. `kit pr open --checks`, `kit pr update --checks` and `kit pr merge` read it.
+  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. A
+  stage belongs to its `project`: `lint` in `web` and `lint` in `api` are two stages, and a
+  merge needs the required stages of every project that ran on the SHA. Past 1 MiB the next
+  run drops the file's older half. A failure to write it is a warning. `kit pr open --checks`,
+  `kit pr update --checks` and `kit pr merge` read it.
 
 ## kit sessions — transcripts
 
