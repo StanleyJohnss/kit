@@ -2349,7 +2349,9 @@ the agent to run the build again.
   file, else `run/PROGRAM-YYYYMMDD-HHMMSS[-N].log` in kit's output directory, named the way
   `ssh run` names its logs (`./target/debug/kit` gives `kit-…`). kit replaces no file: an
   `--out` that exists, also as a directory or a symbolic link, exits 2 with
-  `--out F: exists; kit writes only a new file` before the program starts. kit prints all
+  `--out F: exists; kit writes only a new file` before the program starts, and so does one
+  that ends in `/` or has a file where a directory of its path would be. When the program
+  fails to start, kit removes the file it created, so the same `--out` works again. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a
   line naming the file, each line cut to 200 characters, then a summary line. When the
   program failed (an exit other than 0, a signal or the timeout), kit prints under the line
@@ -2908,7 +2910,9 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   letters, digits and `_` joined by `-` (`deploy@web.example.com` gives
   `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. kit replaces no file:
   an `--out` that exists, also as a directory, a symbolic link or the script itself, exits 2
-  with `--out F: exists; kit writes only a new file` before kit runs anything. kit prints all
+  with `--out F: exists; kit writes only a new file` before kit does anything else, and so does
+  one that ends in `/` or has a file where a directory of its path would be. When ssh fails to
+  start, kit removes the file it created, so the same `--out` works again. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a
   line naming the file, each line cut to 200 characters, then a summary line:
 
@@ -2929,11 +2933,15 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   before running a `--write` script again. A timeout exits 1 with `ssh stopped after Ns`; a
   signal exits 128 + the signal. Once ssh has ended, kit puts the signals' handlers back, so a
   signal during the reading of a long log stops kit at once. On Linux ssh also dies with kit,
-  so a kit killed with SIGKILL leaves no ssh behind; on the Mac such an ssh keeps running, and
-  the next `kit ssh run` or `kit ssh read` stops its group. Each ssh has a pidfile
-  `ssh-<kit pid>-<ssh pid>` in kit's state directory for that; the call that finds one whose
-  kit is gone prints `kit: stopped ssh-…, pid N` (on Linux it only removes the pidfile). The
-  script on the host runs on either way.
+  so a kit killed with SIGKILL leaves no ssh behind. On the Mac such an ssh keeps running.
+  For `ssh read` and `ssh run` without `--write` it has a pidfile `ssh-<kit pid>-<ssh pid>`
+  in kit's state directory, and the next `kit ssh run` or `kit ssh read` that finds one whose
+  kit is gone sends that ssh process alone SIGTERM, then SIGKILL after 5 s, and prints
+  `kit: stopped ssh-…, pid N`; a ControlMaster or `ProxyCommand` in its group goes on. When
+  that ssh has already ended (always on Linux), kit only removes the pidfile. The script on the
+  host gets no signal from this either and runs until it ends or writes to the closed
+  connection. A `--write` ssh gets no pidfile and keeps running until its script ends, so
+  kit never cuts a write off halfway.
 - The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
   255 means no connection or login, or a script that exited 255. `--json` prints `host`,
   `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`

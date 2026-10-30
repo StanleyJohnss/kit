@@ -82,13 +82,13 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
     if !cwd.is_dir() {
         return Err(gone(&cwd));
     }
-    process::stop_orphans(PREFIX)?;
     // Without --out, a new log named by the program and the local time.
     let stem = match words(&name) {
         stem if stem.is_empty() => format!("run-{}", stamp(false)),
         stem => format!("{stem}-{}", stamp(false)),
     };
-    let (path, log) = open_out(ctx.project.as_ref(), args.out.as_deref(), "run", &stem)?;
+    let (path, log, unstarted) = open_out(ctx.project.as_ref(), args.out.as_deref(), "run", &stem)?;
+    process::stop_orphans(PREFIX)?;
     // The program runs in a group of its own, so kit catches the signals and stops it itself.
     let signals = process::Signals::catch();
     // The file kit found, so the check and the start agree; the program sees its name as given.
@@ -130,6 +130,7 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
         let _ = child.wait();
         return Err(error);
     }
+    unstarted.keep();
     // On a timeout or signal, stop_group; after the program exits, what it left running in its
     // group, such as an sccache server, goes on.
     let finished = process::finish(&mut child, started, deadline, Stop::Leave);

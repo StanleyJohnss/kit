@@ -373,11 +373,7 @@ const GRACE: Duration = Duration::from_secs(5);
 /// stop, such as one left with a sudo child, and a pidfile kit cannot read are reported once and
 /// their pidfiles removed, so this run and later ones go on without waiting for them.
 pub fn stop_orphans(prefix: &str) -> Result<()> {
-    for name in list(prefix)? {
-        let kit = name[prefix.len()..].split('-').next().and_then(|pid| pid.parse().ok());
-        if kit.is_none_or(|pid| writer_alive(pid, &name)) {
-            continue;
-        }
+    for name in orphans(prefix)? {
         let problem = match read(&name) {
             // It would only hold the run for the whole grace.
             Ok(Some(record)) if record.running() && !group_signalled(record.pgid) => {
@@ -401,6 +397,67 @@ pub fn stop_orphans(prefix: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Like `stop_orphans`, but signals only the process a pidfile names, never its group, which
+/// may hold what outlives it on purpose, such as ssh's ControlMaster: SIGTERM, then SIGKILL
+/// after the grace. A process that no longer runs, or a pid that now belongs to a process
+/// started later, only loses its pidfile.
+pub fn stop_orphan_leaders(prefix: &str) -> Result<()> {
+    for name in orphans(prefix)? {
+        let problem = match read(&name) {
+            Ok(Some(record)) if record.leader_running() => match stop_leader(&record) {
+                Ok(()) => {
+                    let _ = writeln!(io::stderr(), "kit: stopped {name}, pid {}", record.pid);
+                    None
+                }
+                Err(error) => Some(format!("{error:#}")),
+            },
+            Ok(_) => None,
+            Err(error) => Some(format!("{error:#}")),
+        };
+        if let Some(problem) = &problem {
+            let _ = writeln!(io::stderr(), "kit: warning: {name}: {problem}; pidfile removed");
+        }
+        let path = pidfile(&name)?;
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("removing {}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Ends the process `record` names, which runs: SIGTERM, then SIGKILL after `GRACE`.
+fn stop_leader(record: &Record) -> Result<()> {
+    for (signal, wait) in [(libc::SIGTERM, GRACE), (libc::SIGKILL, Duration::from_secs(2))] {
+        // SAFETY: kill has no memory effects; a process that is gone gives ESRCH.
+        unsafe { libc::kill(record.pid, signal) };
+        let deadline = Instant::now() + wait;
+        while record.leader_running() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !record.leader_running() {
+            return Ok(());
+        }
+    }
+    bail!("pid {} survived SIGKILL", record.pid)
+}
+
+/// The pidfiles `<prefix><kit pid>-<name>` whose kit is gone: no process has the pid, or one
+/// that started after the pidfile was written only got the gone kit's pid.
+fn orphans(prefix: &str) -> Result<Vec<String>> {
+    let mut names = list(prefix)?;
+    names.retain(|name| {
+        let kit = name[prefix.len()..].split('-').next().and_then(|pid| pid.parse().ok());
+        kit.is_some_and(|pid| !writer_alive(pid, name))
+    });
+    Ok(names)
 }
 
 /// Whether the kit `pid` that wrote the pidfile `name` still runs: a process with that pid that

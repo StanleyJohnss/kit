@@ -19,27 +19,59 @@ use crate::project::{Project, default_out, new_log};
 /// The output file: `--out`, which must not exist yet, or a new log `STEM.log` in the directory
 /// of `command` in kit's output directory. An `--out` that exists, also as a symbolic link or a
 /// directory, exits 2: kit replaces no file, so it cannot empty a script, a program or the file
-/// a link points to.
+/// a link points to; so does one that ends in `/` or has a file where a directory of its path
+/// would be. The third value removes the file again unless the caller keeps it.
 pub fn open_out(
     project: Option<&Project>,
     out: Option<&Path>,
     command: &str,
     stem: &str,
-) -> Result<(PathBuf, File)> {
-    if let Some(path) = out {
-        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        // create_new is O_CREAT | O_EXCL, which fails on a symbolic link too, dangling or not.
-        return match File::options().write(true).create_new(true).open(path) {
-            Ok(file) => Ok((path.to_path_buf(), file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(usage(format!("--out {}: exists; kit writes only a new file", path.display())))
+) -> Result<(PathBuf, File, Unstarted)> {
+    let (path, file) = match out {
+        Some(path) => {
+            let bad = |problem: &str| usage(format!("--out {}: {problem}", path.display()));
+            const FILE_IN_PATH: &str = "a directory of its path is a file";
+            if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                fs::create_dir_all(dir).map_err(|error| match error.raw_os_error() {
+                    Some(libc::EEXIST | libc::ENOTDIR) => bad(FILE_IN_PATH),
+                    _ => anyhow::Error::new(error).context(format!("creating {}", dir.display())),
+                })?;
             }
-            Err(error) => Err(error).with_context(|| format!("writing {}", path.display())),
-        };
+            // create_new is O_CREAT | O_EXCL, which fails on a symbolic link too, dangling or
+            // not.
+            let file = File::options().write(true).create_new(true).open(path).map_err(
+                |error| match error.raw_os_error() {
+                    Some(libc::EEXIST) => bad("exists; kit writes only a new file"),
+                    Some(libc::ENOTDIR) => bad(FILE_IN_PATH),
+                    Some(libc::EISDIR) => bad("ends in /; kit writes a file"),
+                    _ => anyhow::Error::new(error).context(format!("writing {}", path.display())),
+                },
+            )?;
+            (path.to_path_buf(), file)
+        }
+        None => new_log(&default_out(project, command)?, stem)?,
+    };
+    Ok((path.clone(), file, Unstarted(Some(path))))
+}
+
+/// The file `open_out` created, which goes again when this is dropped before `keep`: a run
+/// that fails before its program starts leaves no empty `--out`, so the same `--out` works on
+/// a retry.
+pub struct Unstarted(Option<PathBuf>);
+
+impl Unstarted {
+    /// Keeps the file: the program started and writes to it.
+    pub fn keep(mut self) {
+        self.0 = None;
     }
-    new_log(&default_out(project, command)?, stem)
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Finds the lines that report an error in the output of cargo and rustc, Python tracebacks and
