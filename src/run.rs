@@ -59,7 +59,8 @@ struct Outcome {
     lines: u64,
     bytes: u64,
     shown: Vec<String>,
-    /// The error lines of the cut middle that `shown` prints after the cut line.
+    /// The error lines of the cut middle of a failed program's output, which the text output
+    /// prints under the cut line.
     errors: Vec<ErrorLine>,
 }
 
@@ -146,7 +147,9 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
     let forgotten = process::forget(&key, pid);
     let (status, seconds) = settle(&path, signals, finished)?;
     forgotten?;
-    let (lines, shown, errors) = read_capped(&path, args.lines, Some(&ERRORS))?;
+    // A program that exited 0 has no errors to show.
+    let failed = status.is_none_or(|status| !status.success());
+    let capped = read_capped(&path, args.lines, failed.then_some(&*ERRORS))?;
     let outcome = Outcome {
         program: lossy(program),
         args: all[1..].to_vec(),
@@ -157,14 +160,14 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
         seconds,
         bytes: fs::metadata(&path).map_or(0, |meta| meta.len()),
         output: path,
-        lines,
-        shown,
-        errors,
+        lines: capped.lines,
+        shown: capped.shown(),
+        errors: capped.errors.clone(),
     };
     if ctx.json {
         print_json(&outcome)?;
     } else {
-        for line in &outcome.shown {
+        for line in capped.printed(&outcome.output) {
             println!("{line}");
         }
         println!(

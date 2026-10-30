@@ -499,7 +499,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     let note = Some(format!("{stage_error:#}"));
                     error.get_or_insert(stage_error);
                     let name = stages[index].name.clone();
-                    let errors = stage_errors(&log);
+                    // Not printed: the run ends with the error.
+                    let errors = Vec::new();
                     let log = Some(log);
                     let recorded = (process::interrupted() != 0).then_some("interrupted");
                     let (status, seconds) = ("failed", 0.0);
@@ -674,17 +675,10 @@ fn print_stage(result: &StageResult) {
         line.push_str(note);
     }
     println!("{line}");
-    if let Some(log) = &result.log {
-        for error in &result.errors {
-            println!("  {}:{}: {}", log.display(), error.line, error.text);
-        }
+    for error in &result.errors {
+        println!("  {}: {}", error.line, error.text);
     }
     let _ = io::stdout().flush();
-}
-
-/// The first 10 error lines of a failed stage's log; none when it can't be read.
-fn stage_errors(log: &Path) -> Vec<ErrorLine> {
-    capture::error_lines(log, 10).unwrap_or_default()
 }
 
 fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
@@ -982,8 +976,9 @@ fn run_stage(
         (End::Exited, None, signal) => format!("signal {}", signal.unwrap_or_default()),
     };
     let _ = writeln!(&file, "\nkit: {what} after {seconds:.1}s");
-    let failed =
-        |note| StageResult { errors: stage_errors(log), ..result("failed", seconds, note) };
+    // The first error lines of the log, none when it can't be read.
+    let errors = || capture::error_lines(log, 10).unwrap_or_default();
+    let failed = |note| StageResult { errors: errors(), ..result("failed", seconds, note) };
     Ok(match end {
         End::Interrupted => bail!("interrupted"),
         End::TimedOut => failed(Some(format!("timed out after {}s", timeout.as_secs()))),

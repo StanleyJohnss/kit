@@ -2197,12 +2197,15 @@ the agent to run the build again.
   `--out` that is a directory or a symbolic link, or that is the program's file or a file an
   argument names (`-- sh build.sh`), exits 2 before kit creates or empties it. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a
-  line naming the file, each line cut to 200 characters, then a summary line. Under the line
-  that names the file kit prints the cut lines that report an error, with their line numbers
-  in the file (`  1234: error[E0425]: ...`), at most a quarter of `--lines` and at least 10,
-  then `[N more error lines in FILE]` for the rest. The patterns cover cargo and rustc
-  (`error:`, `error[E…]:`, `--> file:line`, `panicked at`), Python (`Traceback`,
-  `…Error:`, pytest's `E   ` and `FAILED`), tsc (`error TS…:`), eslint, gcc and clang
+  line naming the file, each line cut to 200 characters, then a summary line. When the
+  program failed (an exit other than 0, a signal or the timeout), kit prints under the line
+  that names the file the cut lines that report an error, with their line numbers in the file
+  (`  1234: error[E0425]: ...`), at most a quarter of `--lines` and at least 10, then
+  `[N more error lines in FILE]` for the rest. kit strips terminal colour codes from them
+  before it matches and prints them. The patterns cover cargo and rustc (`error:`,
+  `error[E…]:`, the `--> file:line` right after one, `panicked at`), Python (`Traceback`,
+  `…Error:`, pytest's `E   ` and `FAILED`), Jest and Playwright (indented `Error:`), go
+  (`--- FAIL:`, `file.go:line:col:`), tsc (`error TS…:`), eslint, gcc and clang
   (`: error:`), and the `FAIL` and `ERROR` lines of test runners:
 
 ```
@@ -2238,7 +2241,7 @@ cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-2
   interpreter that is missing, exits 3; one that cannot start for another reason, such as a
   file without execute permission, exits 1. `--json` prints `program`, `args`, `cwd`, `exit`,
   `signal` (the one that killed the program), `timed_out`, `seconds`, `output`, `lines`,
-  `bytes`, the `shown` lines and the cut middle's `errors` that `shown` prints (`line`,
+  `bytes`, the `shown` lines (without the error lines) and the cut middle's `errors` (`line`,
   `text`).
 
 ## kit test — test selection
@@ -2378,7 +2381,7 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   starts. A timeout too large for the clock exits with 2 before anything starts, as it does in
   `kit shot` and `kit probe`.
 - Under a failed stage's line kit prints the first 10 lines of its log that report an error,
-  found by the patterns of `kit run`, as `  LOG:LINE: text`, each cut to 200 characters. A
+  found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. A
   stage that timed out prints them too; a log kit cannot read prints none.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log`, `note` and, for a failed stage with error lines, `errors` (`line`,
