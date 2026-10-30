@@ -1,27 +1,36 @@
 //! What one open of a page saw, whichever engine reported it: the main frame's documents, the
-//! requests in flight, the document requests that failed and the page's errors.
+//! requests in flight, the document requests that failed and the page's errors. Network idle
+//! is counted here, by Playwright's rule, so every engine waits for it the same way.
 
-use std::collections::HashSet;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
+
+/// How long no request may have been in flight for the network to be idle.
+pub const QUIET: Duration = Duration::from_millis(500);
 
 /// What an engine reports about the page an open follows. The reports of different kinds may
 /// arrive in any order, so a request's end may come before its start.
 pub enum Event {
     /// The main frame committed the document with this loader id.
     Document(String),
-    /// The browser found the document's network idle (Chromium's `networkIdle`).
-    Idle(String),
-    /// A request started. `document`: a document request of the main frame, whose redirects
-    /// keep its id. `counted`: it keeps the network busy.
+    /// The main frame's document with this loader id fired its load event.
+    Load(String),
+    /// A request of one of the page's frames, or a CORS preflight of one, started, or was
+    /// redirected, which keeps its id. Favicons, event streams and the requests of workers
+    /// are not reported, as Playwright does not count them. `loader`: the document that made
+    /// it, the new one for a document request, empty for a preflight. `document`: a document
+    /// request of the main frame.
     Request {
         id: String,
+        loader: String,
         document: bool,
-        counted: bool,
     },
     Finished(String),
-    /// A request failed with a network error. `document`: a document request.
+    /// A request failed with a network error, such as `net::ERR_EMPTY_RESPONSE`. `document`: a
+    /// document request. A failure does not name its frame, so Net keeps the error only of a
+    /// request its `Request` showed to be a document request of the main frame.
     Failed {
         id: String,
         error: String,
@@ -34,15 +43,23 @@ pub enum Event {
 /// The bookkeeping of one open, fed by the engine's events.
 #[derive(Default)]
 pub struct Net {
-    /// The document the main frame committed last, and those the browser found idle.
-    current: Option<String>,
-    idle: HashSet<String>,
-    /// The main frame's document requests, in the order they started.
-    documents: Vec<(String, Instant)>,
-    /// The document requests that failed, with their network error.
-    failed: Vec<(String, String)>,
-    /// The counted requests still in flight, and when that set last changed.
-    in_flight: HashSet<String>,
+    /// The document the main frame committed last, and when; the ones it replaced.
+    current: Option<(String, Instant)>,
+    replaced: HashSet<String>,
+    /// The documents whose load event fired.
+    loaded: HashSet<String>,
+    /// The main frame's document requests, with the document each brings, in the order they
+    /// started.
+    documents: Vec<(String, String, Instant)>,
+    /// The main frame's document requests that failed, with their network error, and the
+    /// failures of document requests whose start has not been reported yet.
+    failed: HashMap<String, String>,
+    early: HashMap<String, String>,
+    /// The requests in flight, with the document that made each.
+    in_flight: HashMap<String, String>,
+    /// The requests a route holds, which do not keep the network busy.
+    held: HashSet<String>,
+    /// When the set of requests that keep the network busy last changed.
     changed: Option<Instant>,
     /// The requests that ended, since their end may come before their start.
     ended: HashSet<String>,
@@ -52,20 +69,49 @@ pub struct Net {
 impl Net {
     pub fn apply(&mut self, event: Event) {
         match event {
-            Event::Document(loader) => self.current = Some(loader),
-            Event::Idle(loader) => drop(self.idle.insert(loader)),
-            Event::Request { id, document, counted } => {
-                if document && !self.documents.iter().any(|(request, _)| *request == id) {
-                    self.documents.push((id.clone(), Instant::now()));
+            Event::Document(loader) => {
+                // As Playwright does on a commit: the requests of the main frame's documents it
+                // replaced are over, even those whose end never comes. The new document's own,
+                // its frames' among them, may already be here.
+                let Net { current, replaced, in_flight, held, changed, .. } = self;
+                if let Some((previous, _)) = current.take() {
+                    replaced.insert(previous);
                 }
-                if counted && !self.ended.contains(&id) && self.in_flight.insert(id) {
-                    self.changed = Some(Instant::now());
+                // The back-forward cache may bring a replaced document back.
+                replaced.remove(&loader);
+                in_flight.retain(|id, from| {
+                    let over = replaced.contains(from);
+                    if over && !held.remove(id) {
+                        *changed = Some(Instant::now());
+                    }
+                    !over
+                });
+                *current = Some((loader, Instant::now()));
+            }
+            Event::Load(loader) => drop(self.loaded.insert(loader)),
+            Event::Request { id, loader, document } => {
+                let early = self.early.remove(&id);
+                if document && !self.documents.iter().any(|(request, ..)| *request == id) {
+                    self.documents.push((id.clone(), loader.clone(), Instant::now()));
+                    if let Some(error) = early {
+                        self.failed.insert(id.clone(), error);
+                    }
+                }
+                // A request of a replaced document whose report came after the commit.
+                let over = self.replaced.contains(&loader) || self.ended.contains(&id);
+                if !over && !self.in_flight.contains_key(&id) {
+                    self.in_flight.insert(id.clone(), loader);
+                    self.touch(&id);
                 }
             }
             Event::Finished(id) => self.end(id),
             Event::Failed { id, error, document } => {
-                if document {
-                    self.failed.push((id.clone(), error));
+                // A request in flight but not among the documents is another frame's.
+                let main = self.documents.iter().any(|(request, ..)| *request == id);
+                if document && main {
+                    self.failed.insert(id.clone(), error);
+                } else if document && !self.in_flight.contains_key(&id) {
+                    self.early.insert(id.clone(), error);
                 }
                 self.end(id);
             }
@@ -74,16 +120,68 @@ impl Net {
     }
 
     fn end(&mut self, id: String) {
-        if self.in_flight.remove(&id) {
-            self.changed = Some(Instant::now());
+        if self.in_flight.remove(&id).is_some() {
+            self.touch(&id);
         }
+        self.held.remove(&id);
         self.ended.insert(id);
     }
 
-    /// The document the main frame shows, and whether the browser found its network idle.
-    pub fn current(&self) -> (Option<String>, bool) {
-        let idle = self.current.as_ref().is_some_and(|current| self.idle.contains(current));
-        (self.current.clone(), idle)
+    /// Notes a change in flight of `id`, which matters unless a route holds it.
+    fn touch(&mut self, id: &str) {
+        if !self.held.contains(id) {
+            self.changed = Some(Instant::now());
+        }
+    }
+
+    /// Takes a request out of the count until `release`, as a route that delays its answer
+    /// does. A request held before its start is reported stays out of the count when it is.
+    #[allow(dead_code, reason = "the route step holds the requests it delays")]
+    pub fn hold(&mut self, id: &str) {
+        if !self.ended.contains(id) && self.held.insert(id.to_owned()) {
+            self.touch_held(id);
+        }
+    }
+
+    /// Puts a request `hold` took out back into the count.
+    #[allow(dead_code, reason = "the route step holds the requests it delays")]
+    pub fn release(&mut self, id: &str) {
+        if self.held.remove(id) {
+            self.touch_held(id);
+        }
+    }
+
+    fn touch_held(&mut self, id: &str) {
+        if self.in_flight.contains_key(id) {
+            self.changed = Some(Instant::now());
+        }
+    }
+
+    /// The document the main frame shows.
+    pub fn current(&self) -> Option<String> {
+        self.current.as_ref().map(|(loader, _)| loader.clone())
+    }
+
+    /// Whether the network of the document the main frame shows is idle, Playwright's rule:
+    /// its load event fired, or its own document request failed, and no request but the held
+    /// ones has been in flight for 500 ms since it committed.
+    pub fn idle(&self) -> bool {
+        let Some((loader, committed)) = &self.current else { return false };
+        let ours = |(id, from, _): &(String, String, Instant)| {
+            from == loader && self.failed.contains_key(id)
+        };
+        let failed = self.documents.iter().any(ours);
+        let quiet = self.quiet_since(*committed).is_some_and(|since| since >= QUIET);
+        (self.loaded.contains(loader) || failed) && quiet
+    }
+
+    /// How long no request but the held ones has been in flight, counted from `start` at the
+    /// earliest; None while one is.
+    pub fn quiet_since(&self, start: Instant) -> Option<Duration> {
+        if self.in_flight.keys().any(|id| !self.held.contains(id)) {
+            return None;
+        }
+        Some(self.changed.map_or(start, |changed| changed.max(start)).elapsed())
     }
 
     /// How many document requests of the main frame have started.
@@ -93,29 +191,23 @@ impl Net {
 
     /// When the main frame's document request at `index`, counted from 0, started.
     pub fn requested_at(&self, index: usize) -> Option<Instant> {
-        self.documents.get(index).map(|(_, at)| *at)
+        self.documents.get(index).map(|(.., at)| *at)
     }
 
     /// How many document requests started after the first `seen`, when there are some and all
     /// of them failed.
     pub fn all_failed_since(&self, seen: usize) -> Option<usize> {
         let requests = self.documents.get(seen..).unwrap_or_default();
-        let failed = |id: &String| self.failed.iter().any(|(request, _)| request == id);
-        let all = !requests.is_empty() && requests.iter().all(|(id, _)| failed(id));
+        let all =
+            !requests.is_empty() && requests.iter().all(|(id, ..)| self.failed.contains_key(id));
         all.then_some(requests.len())
-    }
-
-    /// Whether a counted request is in flight, and when that last changed.
-    pub fn busy(&self) -> (bool, Option<Instant>) {
-        (!self.in_flight.is_empty(), self.changed)
     }
 
     /// The error of the main frame's last document request that failed, such as
     /// `net::ERR_EMPTY_RESPONSE`.
     pub fn navigation_error(&self) -> Option<String> {
-        let requested = |id: &String| self.documents.iter().any(|(request, _)| request == id);
-        let failed = self.failed.iter().rev().find(|(id, _)| requested(id));
-        failed.map(|(_, error)| error.clone())
+        let failed = self.documents.iter().rev().find_map(|(id, ..)| self.failed.get(id));
+        failed.cloned()
     }
 
     /// The page errors and console errors, in the order they came.
@@ -124,13 +216,11 @@ impl Net {
     }
 }
 
-/// The engine's reports to a `Net`, stopped when this is dropped.
-pub struct Listening(pub(super) Vec<JoinHandle<()>>);
+/// The task that reports the engine's events to a `Net`, stopped when this is dropped.
+pub struct Listening(pub(super) JoinHandle<()>);
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
+        self.0.abort();
     }
 }
