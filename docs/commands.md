@@ -3217,9 +3217,9 @@ run, kit writes nothing and exits 1. Right before each rename kit checks the siz
 more; a change found then stops the run, and kit lists the files it wrote before it. A write
 that lands between that last check and the rename is lost.
 
-## kit ssh run, kit ssh read, kit deploy
+## kit ssh run, kit ssh read, kit ssh put, kit deploy
 
-**`ssh run ALIAS SCRIPT [--write] [--out F] [--timeout 60] [--lines 80]`** runs a local script
+**`ssh run ALIAS SCRIPT [--write] [--sudo] [--out F] [--timeout 60] [--lines 80]`** runs a local script
 on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
 `-` or holds a space exits 2, so it cannot pass an ssh option.
 
@@ -3242,7 +3242,7 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   it too. BatchMode makes
   ssh fail at once where it would ask for a password or to accept a new host key.
 - stdout and stderr go to one file: `--out F`, a new file, else
-  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-N].log` in kit's output directory, with ALIAS's runs of
+  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-sudo][-N].log` in kit's output directory, with ALIAS's runs of
   letters, digits and `_` joined by `-` (`deploy@web.example.com` gives
   `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. kit replaces no file:
   an `--out` that exists, also as a directory, a symbolic link or the script itself, exits 2
@@ -3280,8 +3280,17 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   next kit call does not stop a `--write` ssh that a killed kit left.
 - The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
   255 means no connection or login, or a script that exited 255. `--json` prints `host`,
-  `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`
-  and the `shown` lines.
+  `script`, `interpreter`, `write`, `sudo`, `exit`, `timed_out`, `seconds`, `output`, `lines`,
+  `bytes` and the `shown` lines.
+- `--sudo` runs the script as root: the remote command becomes
+  `sudo -n -- bash -O extglob -s` or `sudo -n -- python3 -`. The summary line says
+  `web write sudo exit 0 …` (or `read sudo`), `--json` has `sudo: true`, and the log name ends
+  in `-sudo`. `-n` makes sudo fail rather than ask: when it needs a password, kit exits 1 with
+  `HOST: sudo needs a password (sudo -n)`. kit knows that case by the English message as the
+  output's last line, sudo's `a password is required` or sudo-rs's
+  `interactive authentication is required`, after `sudo: ` or `sudo-rs: `; a host that prints it in another language
+  fails as any script that exited 1, with sudo's line shown. `--sudo` says nothing
+  about writing: pass `--write` as well when the script changes the host.
 
 Reading is the default; `--write` declares that the script changes the host: files, packages,
 services, users, data. It changes how kit runs nothing: kit cannot see what a script does. It
@@ -3420,6 +3429,66 @@ $ kit ssh read web --ps --grep 'sshd: '
     107       1 root      0.0  0.0       00:00 sshd: deploy [priv]
     113     107 deploy    0.0  0.0       00:00 sshd: deploy@notty
 web read exit 0 after 0.2s: 3 lines, 182 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212827.log
+```
+
+**`ssh put ALIAS LOCAL... REMOTE [--mode 0644] [--sudo] [--timeout 60]`** copies local files
+to a host. It is a write by its name, so it takes no `--write`.
+
+- Each LOCAL is a regular file, or a link to one; a directory exits 2 and points to
+  `kit deploy`, which publishes a tree, and so does anything else that is not a file, a
+  missing one, and two LOCALs with the same name. kit checks every LOCAL before the first one
+  goes. With several LOCALs, REMOTE ends in `/`, else kit exits 2; a REMOTE ending in `/` is a
+  directory on the host that takes each file under its own name. A relative REMOTE, or one
+  starting with `~/`, is in the ssh user's home directory. A target that is a directory on the
+  host fails, with a hint to end REMOTE with `/` when it does not. For a user other than root
+  a REMOTE that is a link is followed, as scp does: kit replaces the file it points to and the
+  link stays. Root, through `--sudo` or a root login (the script asks `id -u`), follows no
+  link: when REMOTE or a directory on its path is a link, the file fails with
+  `REMOTE goes through a link (to RESOLVED); as root kit writes only a path without links; name
+  RESOLVED`, so no user can point root's write at a file of their choice. kit compares the
+  path with what `readlink -f` makes of it, so a path with `..`, `//` or `.` in it fails the
+  same way.
+- Each file goes in one ssh call (`ssh -o BatchMode=yes -T`), its content on stdin to a POSIX
+  sh script kit builds and quotes, so a host without bash runs it too. The script hashes the
+  host's copy with `sha256sum` and compares it with the local SHA-256: when they match it
+  writes nothing and kit prints `unchanged`. Otherwise it writes the content to
+  `.NAME.kit-XXXXXX` from `mktemp` in the target's directory, checks that file's hash, so a
+  transfer cut short or a local file changed while it went replaces nothing, gives it a mode
+  and an owner, and renames it over the target with `mv -f`: a reader on the host sees the
+  old file or the new one, never a part. A failure removes the temporary file, and so do
+  SIGHUP, SIGINT and SIGTERM; a closed connection raises no SIGPIPE in the script. The new
+  file is a new inode: the old file's extended attributes and ACLs are not copied, and a hard
+  link to the old file keeps the old content. As root on a host where SELinux is on,
+  `chcon --reference` copies the old file's label; when that fails, the file is replaced
+  anyway and the line ends in `; SELinux label not copied`.
+- The mode is `--mode` (3 or 4 octal digits; another value exits 2), else the replaced file's,
+  else the local file's (without the setuid, setgid and sticky bits). A replaced file keeps its
+  owner and group, also with `--sudo`; a new file belongs to the user who wrote it, root with
+  `--sudo`. A user other than root who may not give the file its old owner or group still
+  replaces it: kit keeps the group when the user may, clears the setuid, setgid and sticky
+  bits, and the line ends in `; owner not kept (was UID:GID); use --sudo to keep it`, or
+  `group not kept`, or `owner and group not kept` (`warning` in `--json`). As root a failed
+  `chown` fails the file. `--mode` on a file whose content is unchanged sets the mode in place
+  and prints `unchanged, mode 600 (was 644)`.
+- `--sudo` runs the script through `sudo -n -- sh -c …`, as `ssh run --sudo` does, with the
+  same `HOST: sudo needs a password (sudo -n)` exit 1.
+- One line per file; the files go in order, and the first failure stops the run with exit 1
+  and the host's error, such as `mktemp: … Permission denied` for a directory the user cannot
+  write. When ssh exits 255, kit prints ssh's own error lines before `no connection or login`,
+  and `--json` ends the array with the failed file's `host`, `local`, `remote`,
+  `result: "failed"` and those lines as `errors`.
+  `--timeout` bounds each file's ssh call; a timeout or a signal kills ssh's process group as
+  `ssh run` does, and the host replaces the file only if it got the whole content.
+  `--json` prints an array of `host`, `local`, `remote`, `result` (`new`, `written`,
+  `unchanged`, or `mode` for a mode set on an unchanged file), `bytes`, `was_bytes`,
+  `warning`, `mode`, `was_mode` and `seconds`, with the files done before a failure.
+
+```
+$ kit ssh put web nginx.conf verifio.conf /etc/nginx/ --sudo
+web:/etc/nginx/nginx.conf: written, 4 KB (was 3 KB)
+web:/etc/nginx/verifio.conf: new, 1 KB
+$ kit ssh put web nginx.conf /etc/nginx/ --sudo
+web:/etc/nginx/nginx.conf: unchanged
 ```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
