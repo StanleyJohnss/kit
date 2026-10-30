@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::gitea::{
-    self, Done, Repo, User, comment, comments, fetch, git, git_raw, minute, print_comments,
-    read_text, replace_once,
+    self, CommentArgs, Done, Repo, User, comment_command, comments, fetch, git, git_raw, minute,
+    print_comments, read_text, replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -54,19 +54,15 @@ pub enum Command {
         #[arg(long)]
         body: bool,
     },
-    /// Add a comment with this file's text.
-    Comment {
-        number: u64,
-        #[arg(long, value_name = "FILE")]
-        file: PathBuf,
-    },
+    /// Add a comment with this file's text, or with --edit replace a comment's text.
+    Comment(CommentArgs),
     /// Merge a PR at the full head SHA your checks ran on.
     Merge(MergeArgs),
     /// Close a PR without merging it, after a comment with --comment.
     Close {
         number: u64,
         /// Comment with this file's text before closing.
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", visible_alias = "body-file")]
         comment: Option<PathBuf>,
     },
 }
@@ -203,10 +199,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         }
         Command::Update(args) => update(ctx, &repo, args),
         Command::Ls { state } => list(ctx, &repo, state),
-        Command::Comment { number, file } => {
-            let text = read_text(&file)?;
-            read(&repo, number)?;
-            comment(&repo, number, &text)?.print(ctx.json)
+        Command::Comment(args) => {
+            comment_command(&repo, args, |repo, number| read(repo, number).map(drop))?
+                .print(ctx.json)
         }
         Command::Show { number, comments: with_comments, body: with_body } => {
             let pr = match number {

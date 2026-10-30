@@ -1558,7 +1558,8 @@ date. A conflict (Gitea's 409) exits 1 with the hint to merge in the task's work
 **`kit pr close N [--comment F]`** closes a PR without merging it, as `kit issue close` closes
 an issue: the comment first, then a state change without `content_version`; when the close
 fails after the comment, the error names the comment's URL. It prints `#N closed URL`, with the
-comment's URL after it. A PR that is merged or closed exits 1, an issue number exits 2. Agents
+comment's URL after it. A PR that is merged or closed exits 1, an issue number exits 2.
+`--body-file F` is another name for `--comment F`. Agents
 sent `PATCH pulls/N` 184 times on the Mac and 310 on box, closes among them.
 
 **`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
@@ -1605,10 +1606,17 @@ $ kit pr show 128
 #128 open not mergeable: conflicts in src/page/clock.rs, src/probe.rs  head scratch-task-gitea-06-conflict f165f8af89236c56ba662d84c30f3583e1a93621  base main 03da8e501a6543b1ba1a702edc94f919d4f79349  +2 -1 in 2 files  http://gitea.example.com:3030/owner/toolkit/pulls/128
 ```
 
-**`kit pr comment N --file F`** adds a comment with the file's text and prints `#N commented
-URL`. Agents read and posted PR comments through `issues/N/comments` ~100 times on the Mac and
-~480 on box; `kit issue comment` refuses a PR number. Every `kit pr` command given an issue
-number exits 2.
+**`kit pr comment N --body-file F [--edit ID]`** adds a comment with the file's text and prints
+`#N commented URL`. `--body-file` is the name `kit pr open` and `kit issue new` take too, and
+`--file F`, the older name, still works. With `--edit ID` it replaces the text of comment ID,
+the number after `#issuecomment-` in the comment's URL, and prints `#N edited URL`. kit reads
+the comment first and exits 2 when it is missing, is not on #N, is not a plain comment (Gitea
+answers a review comment with no body), or was posted by someone other than the token's user:
+Gitea lets anyone with write access edit any comment, so kit edits only your own and names the
+poster. It exits 2 too when it cannot read that user (`GET user`, which a token without the
+`read:user` scope is refused). Agents read and posted PR comments through `issues/N/comments`
+~100 times on the Mac and ~480 on box, and sent `PATCH issues/comments/ID` 22 times;
+`kit issue comment` refuses a PR number. Every `kit pr` command given an issue number exits 2.
 
 **`kit pr merge N --head FULLSHA [--update] [--wait] [--timeout 120]`**
 
@@ -1869,12 +1877,17 @@ requests on the issue endpoints too, and kit would otherwise close or rewrite th
 #14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
 ```
 
-- `ls [--state open|closed|all] [--label L]` lists the issues on every page, newest first, one
-  line each: the number, the title, the labels in brackets, the last update in the server's
-  time zone and, when it is not open, the state. Pull requests are left out. Open is the
-  default. Gitea ignores a label it does not have and lists every issue, so kit looks the
-  label up first (ignoring case) and exits 2 without it. `--json` prints the list with
-  Gitea's field names. Agents ran `tea issues list` and `api issues?state` ~100 times.
+- `ls [--state open|closed|all] [--label L] [--query TEXT]` lists the issues on every page,
+  newest first, one line each: the number, the title, the labels in brackets, the last update
+  in the server's time zone and, when it is not open, the state. Pull requests are left out.
+  Open is the default. Gitea ignores a label it does not have and lists every issue, so kit
+  looks the label up first (ignoring case) and exits 2 without it. `--query` keeps the issues
+  whose title, body or comments hold TEXT, together with `--state` and `--label`; an empty
+  TEXT exits 2. Gitea's indexer matches several words as one phrase, in that order and next to
+  each other, ignoring case and punctuation; it splits a camelCase word, so `ZebraFinch` does
+  not find `zebrafinch`. The index lags a moment behind new issues and comments. `--json`
+  prints the list with Gitea's field names. Agents ran `tea issues list` and `api issues?state`
+  ~100 times, and `api issues?q` ~40.
 
 ```
 $ kit issue ls --state all
@@ -1883,8 +1896,9 @@ $ kit issue ls --state all
 ```
 
 - `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
-  each comment under a line with its author, time and URL.
-- `comment N --file F` adds a comment with the file's text.
+  each comment under a line with its author, time and URL; `--json` gives each comment's `id`.
+- `comment N --body-file F [--edit ID]` adds a comment with the file's text, or with `--edit`
+  replaces the text of your comment ID on #N, as `kit pr comment` does. `--file F` still works.
 - `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
   `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
   `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
@@ -1897,7 +1911,7 @@ $ kit issue ls --state all
   409 after an edit made since the read, with the comment already posted. When the close fails
   after the comment, the error names the comment's URL: the comment stays, and the issue may
   still be open or, after a timeout or an unreadable answer, already closed (`kit issue show N`
-  tells).
+  tells). `--body-file F` is another name for `--comment F`.
 - `new --title T --body-file F` opens an issue.
 
 **`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--timeout 100]`**
