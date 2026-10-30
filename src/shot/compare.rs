@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use crate::Ctx;
 use crate::gitea::git;
 use crate::output::usage;
-use crate::project::{absolute, out_dir, words};
+use crate::project::{absolute, folder, out_dir, words};
 use crate::{dev, img, process, task};
 
 /// The commit to compare with and the folders of a comparison: OUT/current, OUT/<ref> and the
@@ -41,7 +41,7 @@ pub fn prepare(ctx: &Ctx, reference: &str, out: Option<&Path>) -> Result<Compare
         .filter(|reference| !reference.starts_with('-'))
         .and_then(|reference| {
             let spec = format!("{reference}^{{commit}}");
-            git(&project.root, &["rev-parse", "--verify", "-q", &spec]).ok()
+            git(project.repo_root(), &["rev-parse", "--verify", "-q", &spec]).ok()
         })
         .ok_or_else(|| usage(format!("--compare {reference}: not a commit")))?;
     // A ref such as main~3 names its folder main-3; one that leaves no name, or the name of
@@ -89,7 +89,7 @@ impl Compare {
         let worktree = task::temporary(root, dir, &self.commit, &self.reference, config)?;
         let at = Some(self.reference.as_str());
         // A sub-project serves from its own folder of the worktree.
-        let server = dev::serve_in(project, &worktree.path.join(&project.dir), name, "/", at)?;
+        let server = dev::serve_in(project, &folder(&worktree.path, &project.dir), name, "/", at)?;
         Ok(Other { url: server.url.clone(), _server: server, _worktree: worktree })
     }
 
