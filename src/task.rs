@@ -135,7 +135,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let dir = match targets.as_slice() {
                 [] => project.root.clone(),
                 [name] => {
-                    let home = Task::new(&project.root, &project.config.task, name)?.home();
+                    // Without kit.toml here, the worktree is where origin's `[task]` put it.
+                    let has_config = project.config_path.is_some();
+                    let task = Task::new(&project.root, &project.config.task, name)?;
+                    let home = task.checked_out(has_config)?.home;
                     let mut linked = worktrees(&project.root)?.into_iter().skip(1);
                     if !home.is_dir() || !linked.any(|worktree| worktree.at(&home)) {
                         return Err(usage(format!("{}: no worktree of {name}", home.display())));
@@ -178,12 +181,14 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     }
 }
 
-/// A task: its name and branch, the main checkout, and the path of its worktree.
+/// A task: its name and branch, the main checkout, the path of its worktree, and the folder of
+/// `[task] worktrees` all tasks share.
 struct Task {
     root: PathBuf,
     name: String,
     branch: String,
     home: PathBuf,
+    shared: PathBuf,
 }
 
 impl Task {
@@ -198,24 +203,44 @@ impl Task {
         }
         let main = worktrees(dir)?.into_iter().next().context("git lists no worktrees")?;
         let template = config.worktrees.as_deref().unwrap_or(".claude/worktrees");
-        let path = match template.contains("{name}") {
+        let resolve = |path: &Path| -> Result<PathBuf> {
+            Ok(lexical(&match path.strip_prefix("~") {
+                Ok(rest) => project::home()?.join(rest),
+                Err(_) => main.path.join(path),
+            }))
+        };
+        let home = resolve(&match template.contains("{name}") {
             true => PathBuf::from(template.replace("{name}", name)),
             false => Path::new(template).join(name),
-        };
-        let home = lexical(&match path.strip_prefix("~") {
-            Ok(rest) => project::home()?.join(rest),
-            Err(_) => main.path.join(path),
-        });
-        if main.path.starts_with(&home) {
+        })?;
+        // The folders up to the first part with {name} are shared by all tasks.
+        let shared: PathBuf = Path::new(template)
+            .components()
+            .take_while(|part| !part.as_os_str().to_string_lossy().contains("{name}"))
+            .collect();
+        let shared = resolve(&shared)?;
+        if resolved(&main.path).starts_with(resolved(&home)) {
             let worktrees = format!("[task] worktrees = {template:?}");
             return Err(usage(format!("{worktrees} puts {name} at the main checkout or above")));
         }
-        Ok(Task { root: main.path, name: name.to_owned(), branch, home })
+        Ok(Task { root: main.path, name: name.to_owned(), branch, home, shared })
     }
 
     /// The path of the task's worktree, by `[task] worktrees`.
-    fn home(&self) -> PathBuf {
-        self.home.clone()
+    fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Removes the folders between the task's removed worktree and the part of `[task]
+    /// worktrees` all tasks share, such as `t1/` of `wt/{name}/app`, while they are empty.
+    fn remove_empty_parents(&self) {
+        let mut dir = self.home.parent();
+        while let Some(path) = dir.filter(|path| path.starts_with(&self.shared)) {
+            if path == self.shared || fs::remove_dir(path).is_err() {
+                break;
+            }
+            dir = path.parent();
+        }
     }
 
     /// The task as its worktree has it: the branch checked out there, or on a detached HEAD
@@ -231,7 +256,9 @@ impl Task {
             if file.is_file() {
                 let config = project::load(&file)
                     .map_err(|error| usage(format!("{}: {error}", file.display())))?;
-                return Task::new(&self.root, &config.task, &self.name);
+                // Only the branch: the worktree was found where this task's settings put it.
+                let branch = Task::new(&self.root, &config.task, &self.name)?.branch;
+                return Ok(Task { branch, ..self });
             }
         }
         self.started(has_config)
@@ -250,7 +277,7 @@ impl Task {
     /// The linked worktree at the task's path, if git lists one.
     fn worktree(&self) -> Result<Option<Worktree>> {
         let home = self.home();
-        Ok(worktrees(&self.root)?.into_iter().skip(1).find(|worktree| worktree.at(&home)))
+        Ok(worktrees(&self.root)?.into_iter().skip(1).find(|worktree| worktree.at(home)))
     }
 }
 
@@ -278,31 +305,29 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
     let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
     let task = Task::new(&project.root, &project.config.task, name)?;
     let root = &task.root.clone();
-    let (base, commit) = match from {
-        None => {
-            let base = default_branch(root)?;
-            let remote = fetch(root, &base)?;
-            (base, remote)
-        }
-        Some(from) => (from.to_owned(), base_commit(root, from)?),
+    // origin's default branch and its fetched ref, fetched once and only when needed: for the
+    // base, or for `[task]` in a checkout without kit.toml, which is fetched before the checks.
+    let fetch_default = || -> Result<(String, String)> {
+        let branch = default_branch(root)?;
+        let remote = fetch(root, &branch)?;
+        Ok((branch, remote))
     };
+    let mut default = None;
     let fetched;
     let (config, task) = match project.config_path {
         Some(_) => (&project.config.task, task),
         None => {
             // `[task]` comes from origin's default branch, whatever the base.
-            let remote = match from {
-                None => commit.clone(),
-                Some(_) => fetch(root, &default_branch(root)?)?,
-            };
+            let (branch, remote) = fetch_default()?;
             fetched = remote_config(root, &remote)?;
+            default = Some((branch, remote));
             let task = Task::new(root, &fetched, name)?;
             (&fetched, task)
         }
     };
     let path = task.home();
     // A worktree inside the main checkout would show there as untracked files.
-    if let Ok(relative) = path.strip_prefix(root)
+    if let Ok(relative) = resolved(path).strip_prefix(resolved(root))
         && git(root, &["check-ignore", "-q", &relative.to_string_lossy()]).is_err()
     {
         let first = relative.components().next().map(|part| part.as_os_str().to_string_lossy());
@@ -320,6 +345,25 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
     if git(root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).is_ok() {
         return Err(usage(format!("the branch {branch} exists")));
     }
+    let (base, commit) = match from.map(|from| (from, from.strip_prefix("origin/"))) {
+        None | Some((_, Some("HEAD"))) => {
+            let (branch, remote) = match default {
+                Some(default) => default,
+                None => fetch_default()?,
+            };
+            (from.map_or(branch, str::to_owned), remote)
+        }
+        Some((from, Some(name))) => match default {
+            Some((branch, remote)) if branch == name => (from.to_owned(), remote),
+            _ => (from.to_owned(), fetch_branch(root, name, &format!("--from {from}"))?),
+        },
+        Some((from, None)) => {
+            let commit = format!("{from}^{{commit}}");
+            let found = git(root, &["rev-parse", "--verify", "-q", "--end-of-options", &commit]);
+            let found = found.map_err(|_| usage(format!("--from {from}: no such commit")))?;
+            (from.to_owned(), found)
+        }
+    };
     let patterns: Vec<String> = config.sparse.iter().chain(sparse).cloned().collect();
     let path_text = path.to_string_lossy();
     let mut add = vec!["worktree", "add", "-q", "--no-track", "-b", branch];
@@ -328,7 +372,7 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
     }
     add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
-    if let Err(error) = sparse_checkout(&path, branch, &patterns) {
+    if let Err(error) = sparse_checkout(path, branch, &patterns) {
         // Nothing is in the new worktree yet, so undoing it lets a rerun start afresh.
         let removed = git(root, &["worktree", "remove", "--force", &path_text]);
         bail!(match removed.and_then(|_| git(root, &["branch", "-q", "-D", branch])) {
@@ -339,11 +383,11 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
             Err(_) => format!("{error}; removed the new worktree, the branch {branch} stays"),
         });
     }
-    if let Err(error) = bootstrap(&path, &config.bootstrap, None) {
+    if let Err(error) = bootstrap(path, &config.bootstrap, None) {
         bail!("{error:#}; the worktree stays at {path_text}");
     }
-    let head = git(&path, &["rev-parse", "HEAD"])?;
-    let started = Started { path, branch: branch.clone(), base, head };
+    let head = git(path, &["rev-parse", "HEAD"])?;
+    let started = Started { path: path.to_owned(), branch: branch.clone(), base, head };
     if ctx.json {
         return print_json(&started);
     }
@@ -355,18 +399,18 @@ fn start(ctx: &Ctx, name: &str, from: Option<&str>, sparse: &[String]) -> Result
     Ok(())
 }
 
-/// The commit `--from REF` names: `origin/X` fetched first, else a local branch, a tag or a SHA;
-/// exit 2 when there is none.
-fn base_commit(root: &Path, from: &str) -> Result<String> {
-    if let Some(branch) = from.strip_prefix("origin/") {
-        if remote_sha(root, branch)?.is_none() {
-            return Err(usage(format!("{from}: origin has no branch {branch}")));
+/// Fetches origin's `branch` into its remote-tracking ref; exit 2 naming `what` when origin
+/// answers without the branch.
+fn fetch_branch(dir: &Path, branch: &str, what: &str) -> Result<String> {
+    fetch(dir, branch).map_err(|error| {
+        // Only origin answering without the branch is a bad name; a network or access failure
+        // is git's error.
+        let head = format!("refs/heads/{branch}");
+        match git(dir, &["ls-remote", "--heads", "origin", &head]) {
+            Ok(list) if list.is_empty() => usage(format!("{what}: not on origin")),
+            _ => error,
         }
-        return fetch(root, branch);
-    }
-    let commit = format!("{from}^{{commit}}");
-    git(root, &["rev-parse", "--verify", "-q", "--end-of-options", &commit])
-        .map_err(|_| usage(format!("{from}: no branch, tag or commit of that name")))
+    })
 }
 
 /// With sparse `patterns`, sets them in the worktree at `path`, added with `--no-checkout`, and
@@ -586,9 +630,10 @@ struct Worktree {
 
 impl Worktree {
     /// Whether this is the worktree at `home`; git keeps listing one whose folder was deleted,
-    /// at the path it had.
+    /// at the path it had, which may reach `home` through a symbolic link.
     fn at(&self, home: &Path) -> bool {
-        same(&self.path, home) || (self.path == home && fs::symlink_metadata(home).is_err())
+        same(&self.path, home)
+            || (fs::symlink_metadata(home).is_err() && resolved(&self.path) == resolved(home))
     }
 }
 
@@ -675,6 +720,25 @@ fn lexical(path: &Path) -> PathBuf {
     clean
 }
 
+/// `path` with symbolic links resolved in the part of it that exists, as git and the file system
+/// see it.
+fn resolved(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = fs::canonicalize(existing) {
+            return missing.iter().rev().fold(real, |path, part| path.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(part)) => {
+                missing.push(part);
+                existing = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
+}
+
 /// The task's own worktree and the paths of the other worktrees with its branch checked out,
 /// after the checks `land` and `--drop` make before anything else: exit 2 when `cwd` is inside
 /// the task's worktree, or when the branch is origin's default branch or the main checkout's.
@@ -684,7 +748,7 @@ fn guard(task: &Task, cwd: &Path) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
     // Only the linked worktree at the task's path is removed, even on a detached HEAD; another
     // one with the task's branch checked out stays, and keeps the branch.
     let (own, others): (Vec<Worktree>, Vec<Worktree>) =
-        worktrees(root)?.into_iter().skip(1).partition(|worktree| worktree.at(&home));
+        worktrees(root)?.into_iter().skip(1).partition(|worktree| worktree.at(home));
     let own = own.into_iter().next();
     let others: Vec<PathBuf> = others
         .into_iter()
@@ -777,7 +841,10 @@ fn land(
         Some(worktree) => {
             let what = worktree.path.display().to_string();
             let (removed, stays) = match remove_worktree(root, &worktree, &pr) {
-                Ok(()) => (step("deleted", what, None), false),
+                Ok(()) => {
+                    task.remove_empty_parents();
+                    (step("deleted", what, None), false)
+                }
                 Err(reason) => (step("kept", what, Some(reason)), true),
             };
             steps.push(removed);
@@ -873,7 +940,10 @@ fn discard(
                 None => git(root, &["worktree", "remove", &path]).map_err(|e| e.to_string()),
             };
             let (removed, stays) = match removed {
-                Ok(_) => (step("deleted", what, None), false),
+                Ok(_) => {
+                    task.remove_empty_parents();
+                    (step("deleted", what, None), false)
+                }
                 Err(reason) => (step("kept", what, Some(reason)), true),
             };
             steps.push(removed);
@@ -1106,15 +1176,7 @@ fn check(
             (remote.trim_start_matches("refs/remotes/").to_owned(), commit(&remote)?)
         }
         Some((name, Some(branch))) => {
-            let remote = fetch(dir, branch).map_err(|error| {
-                // Only origin answering without the branch is a bad --onto; a network or
-                // access failure is git's error.
-                let head = format!("refs/heads/{branch}");
-                match git(dir, &["ls-remote", "--heads", "origin", &head]) {
-                    Ok(list) if list.is_empty() => usage(format!("--onto {name}: not on origin")),
-                    _ => error,
-                }
-            })?;
+            let remote = fetch_branch(dir, branch, &format!("--onto {name}"))?;
             (name.to_owned(), commit(&remote)?)
         }
         Some((name, None)) => (name.to_owned(), commit(name)?),
@@ -1382,6 +1444,8 @@ mod tests {
         let steps = fixture.land_as(&task, true).unwrap();
         assert_eq!(Fixture::actions(&steps), ["deleted", "deleted", "deleted", "deleted"]);
         assert!(!home.exists() && run(root, &["worktree", "list"]).lines().count() == 1);
+        // The emptied t1/ goes; wt/, shared by all tasks, stays.
+        assert!(!home.parent().unwrap().exists() && root.parent().unwrap().join("wt").is_dir());
     }
 
     #[test]

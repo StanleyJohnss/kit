@@ -1451,20 +1451,24 @@ worktrees = "~/.codex/worktrees/{name}/app"   # default: ".claude/worktrees"
 
 `worktrees` is relative to the main checkout, absolute or under `~/`; `{name}` in it stands for
 NAME, and without one the worktree is `DIR/NAME`. `sync` and `land` look for the task's worktree
-there, so land keeps the worktree of a task started before the setting changed. A path at the
-main checkout or above it exits 2.
+there (origin's setting in a checkout without `kit.toml`, as for `start`), so land keeps the
+worktree of a task started before the setting changed. A path at the main checkout or above it
+exits 2; paths are compared with symbolic links resolved. When land or `--drop` removes the
+worktree, it also removes the folders of the path below the first part with `{name}` that this
+leaves empty, such as `t1/` of `~/.codex/worktrees/t1/app`.
 
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
 - refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore
   it (with the hint to add its first folder, such as `.claude/`, to `.gitignore`), when the
-  worktree directory or the branch exists;
+  worktree directory or the branch exists; with a `kit.toml` it checks these before it reaches
+  origin;
 - reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
   creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
   sets it when it pushes); git creates the folders above the worktree;
 - with `--from REF`, branches from REF instead: `origin/X` is fetched first (exit 2 when origin
-  has no branch X), anything else is a local branch, a tag or a SHA (exit 2 when it names no
-  commit);
+  answers without a branch X), `origin/HEAD` is origin's default branch, anything else is a
+  local branch, a tag or a SHA (exit 2 when it names no commit);
 - in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, with
   `--from` too, since the checkout may predate it (box's main checkout named a task
   `kit-adoption` instead of `feat/kit-adoption`), and the defaults when origin has none either;
