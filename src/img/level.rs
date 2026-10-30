@@ -32,7 +32,7 @@ pub struct LevelArgs {
 }
 
 /// How an image is brought to the mean luma.
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
     /// Blended toward `--toward`; the amount is the opacity of the image, 0 to 1.
@@ -41,13 +41,14 @@ enum Mode {
     Darken,
 }
 
-/// What is done to an image, found on its copy 400 px wide before anything is written.
-struct Plan {
-    before: f64,
-    mode: Mode,
-    amount: f64,
-    /// Whether even a gamma of 0.5 leaves the image lighter than the mean luma.
-    short: bool,
+impl Mode {
+    /// The smallest amount: the most a lift or a darkening does.
+    fn bound(self) -> f64 {
+        match self {
+            Mode::Lift => 0.0,
+            Mode::Darken => 0.5,
+        }
+    }
 }
 
 /// What `level_image` did to an image.
@@ -59,16 +60,28 @@ struct Level {
     amount: f64,
 }
 
+/// An image's result: the image to write, or `None` to write it as it is, what was done, and
+/// the warnings for its line.
+struct Leveling {
+    made: Option<DynamicImage>,
+    level: Option<Level>,
+    warnings: Vec<String>,
+}
+
 #[derive(Serialize)]
 struct Leveled {
     #[serde(flatten)]
     file: FileResult,
+    /// None for a fully transparent image.
     #[serde(flatten)]
-    level: Level,
+    level: Option<Level>,
 }
 
-/// The bisection steps for the gamma: they leave it within 0.5 / 4096.
+/// The bisection steps for the gamma on the 400 px copy: they leave it within 0.5 / 4096.
 const STEPS: usize = 12;
+/// The steps that measure full-size results when the first one misses by more than `MISS`.
+const FULL_STEPS: usize = 3;
+const MISS: f64 = 1.0;
 /// The width YAVG is measured at, as in `normalize.sh`.
 const MEASURE_WIDTH: u32 = 400;
 
@@ -92,41 +105,34 @@ pub fn level(ctx: &Ctx, args: LevelArgs) -> Result<()> {
         check_size(job.to.0, job.to.1, job.format)?;
     }
     check_paths(&jobs, &[], exact)?;
-    // Every image is planned before anything is written, so one the blend cannot lift stops the
-    // run with no result. The first image is decoded once.
-    let (mut plans, mut first) = (Vec::new(), None);
-    for job in &jobs {
-        let image = job.input.load()?;
-        let small = shrink(&image);
-        let before = visible_yavg(&small);
-        if before < target && target > ceiling {
-            let (path, problem) = (job.input.path.display(), "the most a blend toward it reaches");
-            return Err(usage(format!(
-                "{path}: --mean-luma {target} lies above the luma of --toward, {ceiling:.1}, \
-                 {problem}"
-            )));
+    // When a blend cannot reach the mean luma, an image that needs one stops the run before
+    // anything is written. The first image is decoded once.
+    let mut first = None;
+    if target > ceiling {
+        for job in &jobs {
+            let image = job.input.load()?;
+            if visible_yavg(&shrink(&eight_bit(&image))).is_some_and(|before| before < target) {
+                return Err(usage(format!(
+                    "{}: --mean-luma {target} lies above the luma of --toward, {ceiling:.1}, the \
+                     most a blend toward it reaches",
+                    job.input.path.display()
+                )));
+            }
+            first.get_or_insert(image);
         }
-        plans.push(plan(&small, before, target, ceiling, toward));
-        first.get_or_insert(image);
     }
-    let mut planned = plans.iter();
-    let mut levels = Vec::new();
+    let mut outcomes = Vec::new();
     let (results, failure) = write_all(&jobs, first, |job, image| {
-        let plan = planned.next().expect("a plan for every job");
-        let (made, level) = level_image(image, job.to, plan, toward);
-        levels.push((level, plan.short, eight_bit_rgb(image)));
-        Some(made)
+        let Leveling { made, level, warnings } =
+            level_image(image, job.to, target, ceiling, toward);
+        outcomes.push((level, warnings));
+        made
     });
     let leveled: Vec<Leveled> = results
         .into_iter()
-        .zip(levels)
-        .map(|(mut file, (level, short, kept))| {
-            if short {
-                file.warnings.push(format!("mean luma {target} is out of reach"));
-            }
-            if !kept {
-                file.warnings.push("written as 8-bit RGB".into());
-            }
+        .zip(outcomes)
+        .map(|(mut file, (level, warnings))| {
+            file.warnings.extend(warnings);
             Leveled { file, level }
         })
         .collect();
@@ -134,60 +140,118 @@ pub fn level(ctx: &Ctx, args: LevelArgs) -> Result<()> {
         print_json(&leveled)?;
     } else {
         for Leveled { mut file, level } in leveled {
-            let Level { yavg_before, yavg_after, mode, amount } = level;
-            let mode = match mode {
-                Mode::Lift => "lift",
-                Mode::Darken => "darken",
-            };
-            let suffix = format!("yavg {yavg_before:.1} → {yavg_after:.1} ({mode} {amount:.2})");
-            file.warnings.insert(0, suffix);
+            if let Some(Level { yavg_before, yavg_after, mode, amount }) = level {
+                let mode = match mode {
+                    Mode::Lift => "lift",
+                    Mode::Darken => "darken",
+                };
+                let before = yavg_before;
+                let suffix = format!("yavg {before:.1} → {yavg_after:.1} ({mode} {amount:.2})");
+                file.warnings.insert(0, suffix);
+            }
             println!("{}", file_line(&file));
         }
     }
     failure.map_or(Ok(()), Err)
 }
 
-/// The mode and amount for an image whose copy 400 px wide is `small`, with a mean luma of
-/// `before`. A lift is solved: the luma is affine in the opacity, `before` at 1 and `ceiling`, the
-/// luma of `toward`, at 0. A gamma is found by bisection on `small`.
-fn plan(small: &DynamicImage, before: f64, target: f64, ceiling: f64, toward: Rgba<u8>) -> Plan {
-    if before < target {
-        let amount = (ceiling - target) / (ceiling - before);
-        return Plan { before, mode: Mode::Lift, amount, short: false };
+/// `image` brought to the mean luma `target` and scaled to `to`. A darker image is blended
+/// toward `toward`, whose luma is `ceiling`, a lighter one darkened with a gamma below 1. The
+/// amount is found on the 400 px copy; when the full-size result misses by more than `MISS`, up
+/// to `FULL_STEPS` more amounts are tried on full-size results, and the closest one is kept.
+fn level_image(
+    image: &DynamicImage,
+    to: (u32, u32),
+    target: f64,
+    ceiling: f64,
+    toward: Rgba<u8>,
+) -> Leveling {
+    let base = eight_bit(image);
+    let small = shrink(&base);
+    let Some(before) = visible_yavg(&small) else {
+        let warnings = vec!["fully transparent, left as is".to_owned()];
+        return Leveling { made: None, level: None, warnings };
+    };
+    let mut warnings = Vec::new();
+    if !matches!(image.color(), ColorType::Rgb8 | ColorType::Rgba8) {
+        let kind = if image.color().has_alpha() { "RGBA" } else { "RGB" };
+        warnings.push(format!("written as 8-bit {kind}"));
+    }
+    let mode = if before < target { Mode::Lift } else { Mode::Darken };
+    let render = |amount: f64| {
+        let mut made = apply(base.clone(), mode, amount, toward);
+        if made.dimensions() != to {
+            made = resize(&made, to.0, to.1, FilterType::Lanczos3);
+        }
+        let after = visible_yavg(&shrink(&made)).unwrap_or(before);
+        (made, after)
+    };
+    let mut amount = plan(&small, mode, before, target, ceiling, toward);
+    let (mut made, mut after) = render(amount);
+    let mut tried = vec![(amount, after)];
+    for _ in 0..FULL_STEPS {
+        if (after - target).abs() <= MISS {
+            break;
+        }
+        // First the copy's amount for a target moved by the miss, then secant steps between
+        // the last two full-size results.
+        let next = match tried[..] {
+            [(_, missed)] => plan(&small, mode, before, 2.0 * target - missed, ceiling, toward),
+            [.., (a0, y0), (a1, y1)] if y1 != y0 => a1 + (target - y1) * (a1 - a0) / (y1 - y0),
+            _ => break,
+        };
+        let next = next.clamp(mode.bound(), 1.0);
+        if tried.iter().any(|&(tried, _)| tried == next) {
+            break;
+        }
+        let (candidate, measured) = render(next);
+        tried.push((next, measured));
+        if (measured - target).abs() < (after - target).abs() {
+            (made, after, amount) = (candidate, measured, next);
+        }
+    }
+    let missed = (after - target).abs() > MISS;
+    match mode {
+        Mode::Darken if missed && after > target && amount == mode.bound() => {
+            warnings.push(format!("mean luma {target} is out of reach"));
+        }
+        _ if missed => warnings.push(format!("landed at {after:.1}")),
+        Mode::Lift if amount < 0.05 => {
+            warnings.push(format!("only {:.1}% of the image is left", amount * 100.0));
+        }
+        _ => {}
+    }
+    let level = Level { yavg_before: before, yavg_after: after, mode, amount };
+    Leveling { made: Some(made), level: Some(level), warnings }
+}
+
+/// The amount that brings `small`, the 400 px copy with a mean luma of `before`, to `target`.
+/// A lift is solved: the luma is affine in the opacity, `before` at 1 and `ceiling`, the luma of
+/// `toward`, at 0. A gamma is found by bisection, and is 0.5 when even that leaves the copy
+/// lighter than `target`.
+fn plan(
+    small: &DynamicImage,
+    mode: Mode,
+    before: f64,
+    target: f64,
+    ceiling: f64,
+    toward: Rgba<u8>,
+) -> f64 {
+    if let Mode::Lift = mode {
+        return ((ceiling - target) / (ceiling - before)).clamp(0.0, 1.0);
     }
     let (mut low, mut high) = (0.5, 1.0);
     for _ in 0..STEPS {
         let gamma = (low + high) / 2.0;
         // A smaller gamma is darker.
-        if visible_yavg(&apply(small.clone(), Mode::Darken, gamma, toward)) > target {
+        let made = apply(small.clone(), Mode::Darken, gamma, toward);
+        if visible_yavg(&made).is_some_and(|luma| luma > target) {
             high = gamma;
         } else {
             low = gamma;
         }
     }
-    Plan { before, mode: Mode::Darken, amount: (low + high) / 2.0, short: low == 0.5 }
-}
-
-/// `image` changed as `plan` says, then scaled to `to`, and what was done.
-fn level_image(
-    image: &DynamicImage,
-    to: (u32, u32),
-    plan: &Plan,
-    toward: Rgba<u8>,
-) -> (DynamicImage, Level) {
-    let mut made = apply(eight_bit(image), plan.mode, plan.amount, toward);
-    if made.dimensions() != to {
-        made = resize(&made, to.0, to.1, FilterType::Lanczos3);
-    }
-    let yavg_after = visible_yavg(&shrink(&made));
-    let level =
-        Level { yavg_before: plan.before, yavg_after, mode: plan.mode, amount: plan.amount };
-    (made, level)
-}
-
-/// Whether `image` is 8-bit RGB or RGBA, which `level` writes as it is; others become that.
-fn eight_bit_rgb(image: &DynamicImage) -> bool {
-    matches!(image.color(), ColorType::Rgb8 | ColorType::Rgba8)
+    if low == 0.5 { low } else { (low + high) / 2.0 }
 }
 
 /// `image` as 8-bit RGBA when it has transparency, else as 8-bit RGB.
@@ -207,8 +271,9 @@ fn shrink(image: &DynamicImage) -> DynamicImage {
 }
 
 /// The mean luma of what shows of `image`: each pixel weighed by its alpha, so the hidden
-/// colour of transparent pixels counts for nothing. An opaque image gets ffmpeg's YAVG.
-fn visible_yavg(image: &DynamicImage) -> f64 {
+/// colour of transparent pixels counts for nothing, and an opaque image gets ffmpeg's YAVG.
+/// None when nothing shows.
+fn visible_yavg(image: &DynamicImage) -> Option<f64> {
     let (mut sums, mut weight) = ([0u64; 3], 0u64);
     for (_, _, Rgba([r, g, b, alpha])) in image.pixels() {
         let alpha = u64::from(alpha);
@@ -217,7 +282,7 @@ fn visible_yavg(image: &DynamicImage) -> f64 {
         }
         weight += alpha;
     }
-    stats::mean_luma(sums, weight.max(1) as f64)
+    (weight > 0).then(|| stats::mean_luma(sums, weight as f64))
 }
 
 /// `made` (8 bits, RGB or RGBA) lifted or darkened by `amount`, its alpha kept. A lift is
