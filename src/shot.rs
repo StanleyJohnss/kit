@@ -692,14 +692,13 @@ fn page_paths(
     let Some((urls, _)) = site::sitemap(&base, most, timeout, locale)? else {
         bail!("--pages: pages = \"sitemap\", and {} has no sitemap", site::bare(&base));
     };
-    // Names compare without case: the Mac's disk takes `About` and `about` for one file.
     let mut taken = HashSet::new();
     let mut paths = Vec::new();
     for url in urls {
         let (path, stem) = (url[url::Position::BeforePath..].to_owned(), url_stem(url.as_str()));
         let mut suffix = String::new();
         for count in 2.. {
-            if taken.insert(format!("{stem}{suffix}").to_lowercase()) {
+            if taken.insert(file_key(&format!("{stem}{suffix}"))) {
                 break;
             }
             suffix = format!("-{count}");
@@ -712,6 +711,12 @@ fn page_paths(
         paths.push((path, suffix));
     }
     Ok(paths)
+}
+
+/// A file name as the disk compares it: without case on the Mac, whose disk takes `About` and
+/// `about` for one file, as is on Linux.
+fn file_key(name: &str) -> String {
+    if cfg!(target_os = "macos") { name.to_lowercase() } else { name.to_owned() }
 }
 
 /// `--pages`: the URL and files of each of `paths` on `base`, named as the files of a target
@@ -731,17 +736,27 @@ fn page_files(
     let base = site::site_url(base)
         .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?;
     let mut pages = Vec::new();
-    // Without case, as the Mac's disk compares file names.
-    let mut owners: HashMap<String, &str> = HashMap::new();
+    let mut owners: HashMap<String, (&str, PathBuf)> = HashMap::new();
     for (path, suffix) in paths {
         let url = page::on_site(&base, path)
             .ok_or_else(|| usage(format!("{from}: {path} is not a path")))?;
         let url = url.to_string();
         let files = output_paths(ctx, out, &url, suffix, views, several_schemes, format)?;
         for file in &files {
-            if let Some(other) = owners.insert(file.to_string_lossy().to_lowercase(), path) {
-                let name = file.file_name().unwrap_or_default().to_string_lossy();
-                return Err(usage(format!("{from}: {other} and {path} both make {name}")));
+            let key = file_key(&file.to_string_lossy());
+            if let Some((other, earlier)) = owners.insert(key, (path, file.clone())) {
+                let name = |file: &Path| {
+                    file.file_name().unwrap_or_default().to_string_lossy().into_owned()
+                };
+                let (earlier, name) = (name(&earlier), name(file));
+                let error = match earlier == name {
+                    true => format!("{from}: {other} and {path} both make {name}"),
+                    false => format!(
+                        "{from}: {other} makes {earlier} and {path} makes {name}, one file on the \
+                         Mac's disk"
+                    ),
+                };
+                return Err(usage(error));
             }
         }
         pages.push((url, files));

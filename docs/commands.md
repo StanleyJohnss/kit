@@ -240,8 +240,9 @@ reads the site's `/sitemap.xml`, else `/sitemap-index.xml`, as `kit site check` 
 shoots the first `--max-pages N` pages it lists (100 by default), moved onto the site, with
 the same note on stderr when it lists more; `--max-pages` with listed pages is left out with
 a note, and without `--pages` exits 2. A site without a sitemap exits 1. A sitemap page whose
-name an earlier one has, letter case aside, such as `/a` after `/a.html` or `/About` after `/about`, gets `-2`, `-3`… after the name, with
-a note on stderr:
+name an earlier one has, such as `/a` after `/a.html`, gets `-2`, `-3`… after the name, with
+a note on stderr; on the Mac, whose disk ignores letter case, so does `/About` after
+`/about`:
 
 ```
 $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
@@ -254,8 +255,9 @@ $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
 `--base` is an `http://` or `https://` site, and `--out` is a directory; `--steps` does not go
 with `--pages`. A `--base` that is not such a site, a `kit.toml` without `pages`, a page that
 is not a path (an absolute URL or `//host` names a host, even the base's) and two pages that
-would write the same file, letter case aside, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
-fails stops the run as a failing capture does, with the page's URL in the error. A page that
+would write the same file, such as `/a/` and `/a.html`, or on the Mac `/About` and `/about`,
+exit with 2 before any directory is made. A page that fails stops the run as a failing
+capture does, with the page's URL in the error. A page that
 answers with an HTTP error status such as 404 does not fail: kit captures what the server
 sent, and Chromium's console error about the status is the line's warning.
 
@@ -2642,8 +2644,10 @@ are, in order:
   on stderr, and the same line is a warning on the first page's report, so `--json` has it. An
   index's sitemaps are read in order until `--max-pages` pages are in, and then the line says
   `lists at least N pages`; an index that lists more than 1,000 sitemaps gets the warning
-  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 with `--page`, and
-  with `[page] pages` it is left out with a note on stderr: those pages are checked whole;
+  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 with `--page`. Listed
+  pages are checked whole, so `--max-pages` caps only the sites that read a sitemap: with
+  `--serve` and `--live`, when one lists pages and the other reads a sitemap, it applies to
+  the sitemap's. When no site checked reads a sitemap, it is left out with a note on stderr;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
