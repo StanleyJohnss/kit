@@ -230,7 +230,9 @@ pub fn served_project<'a>(ctx: &'a Ctx, name: &str) -> Result<&'a Project> {
 /// The pages of server `name`: its `pages` in `[dev.servers.NAME]`, else `[page] pages`; and
 /// the key they come from, for messages.
 pub fn pages<'a>(project: &'a Project, name: &str) -> (&'a page::Pages, String) {
-    match project.config.dev.servers.get(name).and_then(|server| server.pages.as_ref()) {
+    // `web` is `[dev]`, so a `[dev.servers.web]`, which `--serve` refuses, gives no pages.
+    let server = project.config.dev.servers.get(name).filter(|_| name != DEFAULT);
+    match server.and_then(|server| server.pages.as_ref()) {
         Some(pages) => (pages, format!("[dev.servers.{name}] pages")),
         None => (&project.config.page.pages, "[page] pages".into()),
     }

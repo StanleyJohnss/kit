@@ -244,14 +244,13 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     if args.max_pages.is_some() && !paths.is_empty() {
         return Err(usage("--max-pages caps a sitemap's pages: these come from --page"));
     }
-    // The lists of the sites checked: the server's with --serve, `[page] pages` on TARGET and
-    // --live.
-    let checked = [
-        (args.serve.is_some(), served_listed, served_from.as_str()),
-        (target.is_some() || live.is_some(), listed, "[page] pages"),
-    ];
-    let lister = checked.iter().find(|(used, pages, _)| *used && !pages.is_empty());
-    if let Some((_, _, from)) = lister.filter(|_| args.max_pages.is_some()) {
+    // The note only when no site checked reads a sitemap: the server takes its own list with
+    // --serve, TARGET and --live take `[page] pages`.
+    let served_lists = args.serve.is_none() || !served_listed.is_empty();
+    let others_list = (target.is_none() && live.is_none()) || !listed.is_empty();
+    let any = args.serve.is_some() || target.is_some() || live.is_some();
+    if args.max_pages.is_some() && any && served_lists && others_list {
+        let from = if args.serve.is_some() { served_from.as_str() } else { "[page] pages" };
         eprintln!("kit: --max-pages left out: {from} lists the pages, all checked");
     }
     let target_pages = target.as_ref().map(|base| pages_on(base, &paths, listed)).transpose()?;
@@ -319,7 +318,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
 }
 
 /// TARGET as a URL: localhost:4321 gets http://.
-fn site_url(target: &str) -> Result<Url> {
+pub(crate) fn site_url(target: &str) -> Result<Url> {
     let url = Url::parse(&page::target_url(target)?).ok();
     let url = url.filter(|url| matches!(url.scheme(), "http" | "https"));
     url.ok_or_else(|| usage(format!("{target}: not an http:// or https:// URL")))

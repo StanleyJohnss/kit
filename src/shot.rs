@@ -469,12 +469,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             dev::stand_in(path)?
         }
         // A local file is not a site, and its sitemap would be fetched.
-        (None, Some(base)) => page::target_url(base)
-            .ok()
-            .filter(|url| {
-                url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-            })
-            .ok_or_else(|| usage(format!("--base {base}: not an http:// or https:// URL")))?,
+        (None, Some(base)) => site::site_url(base)
+            .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?
+            .into(),
         (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
     // With --css kit opens the target on its own server; the files are named after the target.
@@ -695,20 +692,21 @@ fn page_paths(
     let Some((urls, _)) = site::sitemap(&base, most, timeout, locale)? else {
         bail!("--pages: pages = \"sitemap\", and {} has no sitemap", site::bare(&base));
     };
+    // Names compare without case: the Mac's disk takes `About` and `about` for one file.
     let mut taken = HashSet::new();
     let mut paths = Vec::new();
     for url in urls {
         let (path, stem) = (url[url::Position::BeforePath..].to_owned(), url_stem(url.as_str()));
         let mut suffix = String::new();
         for count in 2.. {
-            if taken.insert(format!("{stem}{suffix}")) {
+            if taken.insert(format!("{stem}{suffix}").to_lowercase()) {
                 break;
             }
             suffix = format!("-{count}");
         }
         if !suffix.is_empty() {
             eprintln!(
-                "kit: the sitemap: {path} is named {stem}{suffix}, as an earlier page is {stem}"
+                "kit: the sitemap: {path} is named {stem}{suffix}: an earlier page has its name"
             );
         }
         paths.push((path, suffix));
@@ -730,18 +728,18 @@ fn page_files(
     several_schemes: bool,
     format: Format,
 ) -> Result<Vec<(String, Vec<PathBuf>)>> {
-    let parsed = url::Url::parse(base).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
-    let base =
-        parsed.ok_or_else(|| usage(format!("--base {base}: not an http:// or https:// URL")))?;
+    let base = site::site_url(base)
+        .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?;
     let mut pages = Vec::new();
-    let mut owners: HashMap<PathBuf, &str> = HashMap::new();
+    // Without case, as the Mac's disk compares file names.
+    let mut owners: HashMap<String, &str> = HashMap::new();
     for (path, suffix) in paths {
         let url = page::on_site(&base, path)
             .ok_or_else(|| usage(format!("{from}: {path} is not a path")))?;
         let url = url.to_string();
         let files = output_paths(ctx, out, &url, suffix, views, several_schemes, format)?;
         for file in &files {
-            if let Some(other) = owners.insert(file.clone(), path) {
+            if let Some(other) = owners.insert(file.to_string_lossy().to_lowercase(), path) {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 return Err(usage(format!("{from}: {other} and {path} both make {name}")));
             }

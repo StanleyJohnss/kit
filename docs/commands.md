@@ -240,7 +240,7 @@ reads the site's `/sitemap.xml`, else `/sitemap-index.xml`, as `kit site check` 
 shoots the first `--max-pages N` pages it lists (100 by default), moved onto the site, with
 the same note on stderr when it lists more; `--max-pages` with listed pages is left out with
 a note, and without `--pages` exits 2. A site without a sitemap exits 1. A sitemap page whose
-name an earlier one has, such as `/a` after `/a.html`, gets `-2`, `-3`… after the name, with
+name an earlier one has, letter case aside, such as `/a` after `/a.html` or `/About` after `/about`, gets `-2`, `-3`… after the name, with
 a note on stderr:
 
 ```
@@ -254,7 +254,7 @@ $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
 `--base` is an `http://` or `https://` site, and `--out` is a directory; `--steps` does not go
 with `--pages`. A `--base` that is not such a site, a `kit.toml` without `pages`, a page that
 is not a path (an absolute URL or `//host` names a host, even the base's) and two pages that
-would write the same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
+would write the same file, letter case aside, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
 fails stops the run as a failing capture does, with the page's URL in the error. A page that
 answers with an HTTP error status such as 404 does not fail: kit captures what the server
 sent, and Chromium's console error about the status is the line's warning.
