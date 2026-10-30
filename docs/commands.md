@@ -3139,25 +3139,34 @@ is 50, or 5 journal entries for each `--status` unit:
   `kit: PATH: Permission denied`, and exits 1; a PATH gone by the end of the walk prints
   `kit: PATH: No such file or directory` and exits 1. Any other error, also of awk, sed or sort that
   shape the output, is printed and exits 1.
-- `--status U`, repeated for more units, prints a line for each unit from `systemctl [--user]
-  show`: `nginx active (running) since 2026-10-30 09:00:01 MSK, pid 811, 42M, 0 restarts`,
-  the ActiveState and SubState, since when (the time it became active, or inactive for an
-  inactive or failed unit, on the host's clock), the main pid, the memory, the restarts and a
-  LoadState other than `loaded` (`masked`), each part only when systemd has it; a unit systemd
-  does not know prints `nosuch not-found`. Under each known unit come its last N journal
-  entries (`journalctl --no-pager -o short-iso [--user] --unit=U -n N`, N 5 unless `--lines`
-  is given), indented by two spaces. When a unit is not active, kit exits 1 with
-  `HOST: not active: a, b`; a failing systemctl or journalctl prints its error and exits 1.
+- `--status U`, repeated for more units, runs `systemctl [--user] show` once for all of them
+  and prints a line for each unit: `nginx active (running) since 2026-10-30 09:00:01 MSK, pid
+  811, 42M, 0 restarts`, the ActiveState and SubState, since when (the time it became active,
+  or inactive for a down unit, on the host's clock), the main pid, the memory, the restarts
+  and a LoadState other than `loaded` (`masked`), each part only when systemd has it. A unit
+  whose file was removed while it still runs ends in ` (unit file gone)`; any other unit
+  systemd does not know prints `nosuch not-found`. Under each known unit come its last N
+  journal entries (`journalctl --no-pager -o short-iso [--user] --unit=U -n N`, N 5 unless
+  `--lines` is given), indented by two spaces, without the `-- Boot ID --` lines. A unit is
+  down when it is inactive, failed, deactivating or not found; active, reloading and
+  activating count as up. When a unit is down, the host prints `kit: not active: a, b` last
+  and kit exits 1 with `HOST: a unit is not active`; a failing systemctl or journalctl prints
+  its error and exits 1.
 - `--ps` lists the processes busiest first, from
-  `ps -ww -eo pid,ppid,user,pcpu,pmem,etime,args --sort=-pcpu,-rss`, without kit's own shell
-  and what it started, with each command cut to 200 characters: the header, then the first N
-  rows, then `(M more; the first N shown)` when there were more. `--grep` keeps the rows
-  whose command matches the extended regular expression (awk's). It needs the procps `ps`:
-  on another, such as BusyBox's, it prints `kit: --ps needs the procps ps` and exits 1.
+  `ps -ww -eo pid,ppid,user,pcpu,pmem,etime,args --sort=-pcpu,-rss`, with each command cut to
+  200 characters: the header, then the first N rows, then `(M more; the first N shown)` when
+  there were more. kit hides its own `sh` and the processes it started; the sshd processes of
+  its connection (`sshd: USER [priv]`, `sshd: USER@notty`), and a login shell that did not
+  replace itself with `sh`, stay in the list. It needs the procps `ps`: on another, such as BusyBox's, it prints
+  `kit: --ps needs the procps ps` and exits 1.
 - `--containers` lists the docker containers, running or not, newest first, from
   `docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.RunningFor}}'`:
-  the header `NAMES STATUS IMAGE CREATED` and the first N rows, with `--grep` those whose name
-  matches, then `(M more; the first N shown)`.
+  the header `NAMES STATUS IMAGE CREATED`, the first N rows, then
+  `(M more; the first N shown)`.
+- With `--ps` and `--containers`, `--grep` keeps the rows that `grep -E [-i]` matches
+  anywhere in the row, so `--grep '^ *[0-9]+ +[0-9]+ +postgres '` picks a user's processes
+  and `--grep '^app-'` the containers whose name starts with `app-`; the header always
+  stays.
 - `--since` and `--until` take `15m`, `2h`, `1d` or `30s` ago, or `YYYY-MM-DD[ HH:MM[:SS]]`
   (also with `T`) on the host's clock; any other form, an impossible date or time such as
   `2026-02-30` or `24:00`, a date before 1970-01-02 (on a host east of UTC an earlier date can
@@ -3190,8 +3199,9 @@ $ kit ssh read web --status ssh --status nosuch --lines 1
 ssh active (running) since 2026-10-15 06:39:53 MSK, pid 381473, 22M, 0 restarts
   2026-10-30T22:28:48+0300 web sshd[1245126]: pam_unix(sshd:session): session opened for user deploy(uid=1000) by (uid=0)
 nosuch not-found
-web read exit 1 after 0.9s: 3 lines, 230 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212847.log
-kit: web: not active: nosuch
+kit: not active: nosuch
+web read exit 3 after 0.9s: 4 lines, 254 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212847.log
+kit: web: a unit is not active
 $ kit ssh read web --ps --grep 'sshd: '
     PID    PPID USER     %CPU %MEM     ELAPSED COMMAND
     107       1 root      0.0  0.0       00:00 sshd: deploy [priv]
