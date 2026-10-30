@@ -133,8 +133,7 @@ fn measure(input: &Input, args: &StatsArgs) -> Result<Stats> {
         bucket[3] += u64::from(b);
     }
     let pixels = (u64::from(width) * u64::from(height)).max(1) as f64;
-    let [r, g, b] = sums.map(|sum| sum as f64);
-    let yavg = (0.299 * r + 0.587 * g + 0.114 * b) / pixels;
+    let yavg = mean_luma(sums, pixels);
     let area = (covered > 0).then(|| [left, top, right - left + 1, bottom - top + 1]);
     let mut common: Vec<&[u64; 4]> = buckets.iter().filter(|bucket| bucket[0] > 0).collect();
     common.sort_by(|a, b| b[0].cmp(&a[0]));
@@ -167,6 +166,13 @@ fn measure(input: &Input, args: &StatsArgs) -> Result<Stats> {
         colors,
         points,
     })
+}
+
+/// The mean luma, 0 to 255, of `pixels` whose red, green and blue add up to `sums`: ffmpeg's
+/// `format=gray,signalstats` YAVG.
+pub(super) fn mean_luma(sums: [u64; 3], pixels: f64) -> f64 {
+    let [r, g, b] = sums.map(|sum| sum as f64);
+    (0.299 * r + 0.587 * g + 0.114 * b) / pixels
 }
 
 fn print_stats(stats: &Stats) {

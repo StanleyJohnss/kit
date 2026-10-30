@@ -29,8 +29,8 @@ come from the transcript study described there.
   `kit film`. Keys:
   - `name`: the project name, for the consent key among others;
   - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
-    included), `kit probe`, `kit site check` and `kit render` put in place before the page's
-    scripts run:
+    included), `kit probe` and `kit site check` put in place before the page's scripts run
+    (`kit render` takes none of it, since a template is not one of the project's pages):
     - `consent`, the cookie consent item in `localStorage`, so the cookie banner stays hidden:
       by default `<project>:consent` = `essential`, `false` turns it off, and a table such as
       `{ key = "cookie-consent", value = "accepted" }` sets another item;
@@ -44,9 +44,7 @@ come from the transcript study described there.
       that start with `__Http-` or `__Host-Http-` are HttpOnly, so the page's scripts don't
       see them;
     - `reduced_motion = true`, `prefers-reduced-motion: reduce`; the `--reduced-motion` flag of
-      `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off.
-      `kit render` has no such flag and follows the key, so a template's
-      `prefers-reduced-motion` rules apply under it;
+      `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off;
     - `clock`, the moment the page's `Date` stands at, as Playwright's `clock.setFixedTime`
       fixes it: `2026-09-14`, `2026-09-14T12:00`, `2026-09-14T12:00:30.5` or the same with `Z`
       or an offset such as `+03:00`. A time without an offset, and a date alone at midnight,
@@ -75,10 +73,9 @@ come from the transcript study described there.
       reads `localStorage.theme`, so `init = "localStorage.setItem('theme', kit.scheme)"`
       makes `kit shot … --scheme dark` show its dark theme. `init_file`, a path from the
       project root, holds the script instead; both, or a file kit cannot read, exit 2. An
-      exception in it is a page error. `kit render` leaves it out, since a template is not one
-      of the project's pages;
+      exception in it is a page error;
     - `setup`, a list run in the target's fresh tab before the target, on http and https
-      targets only (so not on `kit render`'s templates). A string is a path, relative to the
+      targets only. A string is a path, relative to the
       target, or a URL that kit opens and waits for until the network is idle, without
       `--wait-for`, `--wait-js` or `--settle`, as acme Studio's `"/?studio=reset"`; kit
       follows up to three navigations the page starts by itself and reads the status of the
@@ -1070,6 +1067,26 @@ transcripts hold 957 more inline Pillow snippets.
   never rounds to 0% or 100%: it shows as `<0.01%` or `>99.9%`. Each `--at X,Y` adds a line
   `X,Y #rrggbbaa` under the file's; a point outside any of the images exits with 2 before
   anything is printed. `--json` prints the same fields for each file.
+- `level FILE... --mean-luma L --toward COLOR --width W` brings each image to the mean luma L,
+  0 to 255, as folio's `normalize.sh` does, so a set of panels sits at one value. The luma is
+  measured on the image scaled to 400 px wide, with each pixel weighted by its alpha: on an
+  opaque image it is ffmpeg's YAVG, while `stats` and ffmpeg count every pixel, so on a
+  transparent image `level` and `stats` give different values. A darker image is blended
+  toward the opaque `--toward` (white; folio's paper is `#F3EFE6`), which keeps its hue and
+  softens its contrast; the opacity is solved from the two lumas. A lighter one gets a gamma
+  from 0.5 to 1 on its luma, as ffmpeg's `eq=gamma`, found by bisection on the 400 px copy:
+  the gamma darkens the whites too (255 becomes about 234 at 0.5), and a channel clipped at 0
+  can shift the hue. The change is then made at full size and `--width` scales the result
+  with Lanczos. When the result misses L by more than 1, as fine halftone or hatching makes
+  the 400 px copy mislead, up to three more amounts are tried on full-size results and the
+  closest is kept. Transparency is kept, and a fully transparent image is written as it is,
+  with a warning. When L lies above the luma of `--toward`, every image is measured before any
+  is written, and one darker than L exits with 2. The line ends with
+  `yavg 160.2 → 178.0 (lift 0.62)` or `(darken 0.81)`. Warnings say when even a gamma of 0.5
+  leaves the image lighter than L (`out of reach`), when the result still misses L by more
+  than 1 (`landed at X`), when a lift leaves less than 5% of the image, and when a grey or
+  16-bit image is written as 8-bit RGB or RGBA. `--json` adds `yavg_before`, `yavg_after`,
+  `mode` (`lift` or `darken`) and `amount`, the image's opacity or the gamma.
 
 An SVG input is drawn through `resvg` at the size it declares, rounded to whole pixels, and
 `zoom` and `sheet` draw it at their size, in the shape it declares, rather than scale a smaller
@@ -1077,8 +1094,8 @@ drawing. Its text uses the system fonts, and images it links to are looked up ne
 results of an SVG are PNG unless asked otherwise.
 
 Results go to `img/` in the output directory, named after the input with a suffix: `-crop`,
-`-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, `-sheet` after the first image, and for
-`convert` none, or `-960` with `--width`. A `--out` with an image
+`-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, `-sheet` after the first image, `-level`, and
+for `convert` none, or `-960` with `--width`. A `--out` with an image
 extension is the file for a single input and a single width (for `slice`, the name the strips start with), and
 its extension sets the format; any other `--out` is a directory. The picture of `diff` and
 the sheet are PNG unless `--out` names another format, and `--out` may name none of their
@@ -1176,27 +1193,39 @@ pixel ratio other than 1, the `<img width height>` to show it at.
 
 ```
 $ kit render design/og/og.html --preset og --param 'headline=Pricing for teams and enterprises' --param image=../../public/images/art/feathers-1600.webp
-…/kit/render/og.png 1200x630 231 KB
+…/kit/render/og-971afc17.png 1200x630 231 KB
 $ kit render lockup.html --preset email --param name=AppDock
-…/kit/render/lockup.png 276x100 5 KB  <img width="138" height="50">
-…/kit/render/lockup-dark.png 276x100 4 KB  <img width="138" height="50">
+…/kit/render/lockup-43a01af0.png 276x100 5 KB  <img width="138" height="50">
+…/kit/render/lockup-43a01af0-dark.png 276x100 4 KB  <img width="138" height="50">
 $ kit render design/og/og.html --preset og --batch cards.json --out public/og
 public/og/pricing.png 1200x630 182 KB
 public/og/blog/first-post.png 1200x630 179 KB
 ```
 
-- **HTML.** Chromium opens the template as a `file://` URL with the parameters in its query
-  string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for fonts,
-  `window.ready` (a promise, or a function kit calls with the parameters) and the fonts it
-  adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
+- **HTML.** kit serves the template's repository on 127.0.0.1, from a server inside the
+  command that stops with it, and Chromium opens the template there with the parameters in
+  its query string and in `window.KIT_PARAMS`. The server serves the repository's root, so
+  `../../assets/…` and `../../packages/…` links resolve, symlinks inside the repository
+  included, and the template can read its linked stylesheets' rules and fetch its sibling
+  files; outside a repository it serves the template's folder. The URL keeps the template's
+  own path, so a symlinked template finds its links next to the link; a link to a file
+  outside what kit serves exits 2. Paths with a part that starts with `.`, such as `.env` and
+  `.git`, are not served, except the template's own folder and file. An HTML page gets a
+  UTF-8 charset only when it is valid UTF-8, so a page in another encoding keeps its
+  `<meta charset>`. A template the server answers outside 200 to 299 exits 1
+  (`the template answered 404`). A page on `http://` cannot load `file://` URLs, so a
+  template that links files by an absolute `file://` URL loses them; link them by a relative
+  path. It waits for the network to go
+  quiet, then for fonts, `window.ready` (a promise, or a function kit calls with the
+  parameters) and the fonts it adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
   or a short `--timeout` has used the time up. Fonts still loading are a warning, and so is
   a page that stopped answering after the capture, so that a reload could not be ruled out. A
   `window.ready` that rejects or does not settle, for a headline longer than the card holds,
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
-  light,dark` renders each scheme once, the dark one as `NAME-dark`. The template gets the
-  `[page]` setup of `kit.toml`, `clock`, `timezone` and `locale` included, with no flags of
-  its own.
+  light,dark` renders each scheme once, the dark one as `NAME-dark`. The template gets none
+  of `kit.toml`'s `[page]` settings (consent, `storage`, `cookies`, `reduced_motion`,
+  `clock`, `timezone`, `locale`, `init`, `setup`): it opens with the browser's defaults.
 - **SVG.** resvg draws it at its own size, or `--width` CSS pixels wide, times `--dpr`. Each
   `{{K}}` or `{{ K }}` in the source is replaced by the value of `--param K=V`, escaped for
   XML; values are not searched for placeholders again, and a `{{K}}` left without a value
@@ -1220,13 +1249,17 @@ public/og/blog/first-post.png 1200x630 179 KB
   printing them; `--max-kb 0` turns a preset's limit off.
 - `--format png|png8|jpeg[:Q]|webp[:Q]`, or the extension of `--out`, picks the format.
   `png8` is a PNG of 256 colours that NeuQuant picks, with Floyd-Steinberg dithering. `webp`
-  is lossless, and `webp:Q` lossy at quality Q, which Chromium encodes, so an SVG template
-  exits with 2 on it. JPEG has no transparency, so transparent pixels go on white; PNG and
-  WebP keep them.
+  is lossless, and `webp:Q` lossy at quality Q, which Chromium encodes for an HTML template
+  and ffmpeg's libwebp for an SVG one: without it, `--format webp:Q` exits with 3 and the
+  `card` preset, also with a `.webp` `--out`, writes lossless WebP with a warning. JPEG has no transparency, so
+  transparent pixels go on white; PNG and WebP keep them.
 - Files go to `render/` in the output directory, named after the template (`render` when its
-  name has no letters, digits or underscores). A `--out` with an image extension is the file of
-  a single image, and several images put their suffix (`-dark`) before its extension; any other
-  `--out` is a directory. An image too large for its format exits with 2 before any file is
+  name has no letters, digits or underscores) and, with `--param`, a hash of the parameters'
+  values, such as `og-1a2b3c4d.png`, so renders with other values do not overwrite each
+  other. Without `--param`, or with a `--out` directory, the name is `og.png`. A `--out` with
+  an image extension is the file of a single image, and several images put their suffix
+  (`-dark`) before its extension; any other `--out` is a directory. A template kit cannot
+  read exits with 2. An image too large for its format exits with 2 before any file is
   written. A save that fails stops the command after the files already written are listed.
 
 Presets set defaults that the flags override:
@@ -1241,14 +1274,22 @@ Presets set defaults that the flags override:
 - `og` warns about a file that is not 1200×630. It writes a palette PNG as folio does with
   sharp, so art cards keep under 250 KB (a 1200×630 gradient: 180 KB, 320 KB in full colour);
   `--format png` gives full colour and `--format jpeg:90` Sundial's JPEG.
-- `card` writes lossy WebP at quality 86, as the projects' cards were, and lossless WebP from
-  an SVG template, which Chromium does not draw.
-- `icons` draws a square SVG, such as `favicon.svg`, to `favicon-16.png`, `favicon-32.png`,
-  `apple-touch-icon.png` (180) and `icon-1024.png`, and `--out` is their directory. An SVG
-  with a `prefers-color-scheme` rule, or a `dark:` parameter, also gets the dark set,
+- `card` writes lossy WebP at quality 86, as the projects' cards were, from an HTML or an SVG
+  template; from an SVG without ffmpeg's libwebp it writes lossless WebP and warns.
+- `icons` draws a square SVG, such as `favicon.svg`, at each side of `--sizes`, by default
+  16,32,180,1024, and `--out` is their directory. The 180 px icon is `apple-touch-icon.png`,
+  16, 32 and 48 are `favicon-N.png`, and the others `icon-N.png`. `--bg COLOR` (as in
+  `kit img`) fills the square behind the mark, and `--pad RATIO`, from 0 up to but not
+  including 0.5, leaves that share of the side on each edge, so the mark takes (1 − 2·pad) of
+  it, centred. The names depend on the side alone, so icons of one side with other settings
+  need their own `--out`: acme-dashboard's icons are `--sizes 180,192,512 --bg '#121314'
+  --pad 0.19 --out icons` (mark 0.62), and its maskable one `--sizes 512 --bg '#121314'
+  --pad 0.25 --out icons/maskable` (mark 0.5). An SVG with a
+  `prefers-color-scheme` rule, or a `dark:` parameter, also gets the dark set,
   `favicon-16-dark.png` and so on. It warns once about an SVG that is not square and, unless
-  JPEG puts them on white, about transparent pixels in the 180 px icon, which iOS shows black.
-  `--width`, `--height`, `--dpr`, `--scheme` and `--selector` exit with 2.
+  an opaque `--bg` or JPEG fills them, about transparent pixels in the 180 px icon, which iOS
+  shows black. `--width`, `--height`, `--dpr`, `--scheme` and `--selector` exit with 2, and
+  so do `--sizes`, `--bg` and `--pad` without `--preset icons`.
 
 Sources:
 
@@ -3202,9 +3243,9 @@ run, kit writes nothing and exits 1. Right before each rename kit checks the siz
 more; a change found then stops the run, and kit lists the files it wrote before it. A write
 that lands between that last check and the rename is lost.
 
-## kit ssh run, kit ssh read, kit deploy
+## kit ssh run, kit ssh read, kit ssh put, kit deploy
 
-**`ssh run ALIAS SCRIPT [--write] [--out F] [--timeout 60] [--lines 80]`** runs a local script
+**`ssh run ALIAS SCRIPT [--write] [--sudo] [--out F] [--timeout 60] [--lines 80]`** runs a local script
 on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
 `-` or holds a space exits 2, so it cannot pass an ssh option.
 
@@ -3227,7 +3268,7 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   it too. BatchMode makes
   ssh fail at once where it would ask for a password or to accept a new host key.
 - stdout and stderr go to one file: `--out F`, a new file, else
-  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-N].log` in kit's output directory, with ALIAS's runs of
+  `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-sudo][-N].log` in kit's output directory, with ALIAS's runs of
   letters, digits and `_` joined by `-` (`deploy@web.example.com` gives
   `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. kit replaces no file:
   an `--out` that exists, also as a directory, a symbolic link or the script itself, exits 2
@@ -3265,8 +3306,17 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   next kit call does not stop a `--write` ssh that a killed kit left.
 - The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
   255 means no connection or login, or a script that exited 255. `--json` prints `host`,
-  `script`, `interpreter`, `write`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`
-  and the `shown` lines.
+  `script`, `interpreter`, `write`, `sudo`, `exit`, `timed_out`, `seconds`, `output`, `lines`,
+  `bytes` and the `shown` lines.
+- `--sudo` runs the script as root: the remote command becomes
+  `sudo -n -- bash -O extglob -s` or `sudo -n -- python3 -`. The summary line says
+  `web write sudo exit 0 …` (or `read sudo`), `--json` has `sudo: true`, and the log name ends
+  in `-sudo`. `-n` makes sudo fail rather than ask: when it needs a password, kit exits 1 with
+  `HOST: sudo needs a password (sudo -n)`. kit knows that case by the English message as the
+  output's last line, sudo's `a password is required` or sudo-rs's
+  `interactive authentication is required`, after `sudo: ` or `sudo-rs: `; a host that prints it in another language
+  fails as any script that exited 1, with sudo's line shown. `--sudo` says nothing
+  about writing: pass `--write` as well when the script changes the host.
 
 Reading is the default; `--write` declares that the script changes the host: files, packages,
 services, users, data. It changes how kit runs nothing: kit cannot see what a script does. It
@@ -3405,6 +3455,66 @@ $ kit ssh read web --ps --grep 'sshd: '
     107       1 root      0.0  0.0       00:00 sshd: deploy [priv]
     113     107 deploy    0.0  0.0       00:00 sshd: deploy@notty
 web read exit 0 after 0.2s: 3 lines, 182 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212827.log
+```
+
+**`ssh put ALIAS LOCAL... REMOTE [--mode 0644] [--sudo] [--timeout 60]`** copies local files
+to a host. It is a write by its name, so it takes no `--write`.
+
+- Each LOCAL is a regular file, or a link to one; a directory exits 2 and points to
+  `kit deploy`, which publishes a tree, and so does anything else that is not a file, a
+  missing one, and two LOCALs with the same name. kit checks every LOCAL before the first one
+  goes. With several LOCALs, REMOTE ends in `/`, else kit exits 2; a REMOTE ending in `/` is a
+  directory on the host that takes each file under its own name. A relative REMOTE, or one
+  starting with `~/`, is in the ssh user's home directory. A target that is a directory on the
+  host fails, with a hint to end REMOTE with `/` when it does not. For a user other than root
+  a REMOTE that is a link is followed, as scp does: kit replaces the file it points to and the
+  link stays. Root, through `--sudo` or a root login (the script asks `id -u`), follows no
+  link: when REMOTE or a directory on its path is a link, the file fails with
+  `REMOTE goes through a link (to RESOLVED); as root kit writes only a path without links; name
+  RESOLVED`, so no user can point root's write at a file of their choice. kit compares the
+  path with what `readlink -f` makes of it, so a path with `..`, `//` or `.` in it fails the
+  same way.
+- Each file goes in one ssh call (`ssh -o BatchMode=yes -T`), its content on stdin to a POSIX
+  sh script kit builds and quotes, so a host without bash runs it too. The script hashes the
+  host's copy with `sha256sum` and compares it with the local SHA-256: when they match it
+  writes nothing and kit prints `unchanged`. Otherwise it writes the content to
+  `.NAME.kit-XXXXXX` from `mktemp` in the target's directory, checks that file's hash, so a
+  transfer cut short or a local file changed while it went replaces nothing, gives it a mode
+  and an owner, and renames it over the target with `mv -f`: a reader on the host sees the
+  old file or the new one, never a part. A failure removes the temporary file, and so do
+  SIGHUP, SIGINT and SIGTERM; a closed connection raises no SIGPIPE in the script. The new
+  file is a new inode: the old file's extended attributes and ACLs are not copied, and a hard
+  link to the old file keeps the old content. As root on a host where SELinux is on,
+  `chcon --reference` copies the old file's label; when that fails, the file is replaced
+  anyway and the line ends in `; SELinux label not copied`.
+- The mode is `--mode` (3 or 4 octal digits; another value exits 2), else the replaced file's,
+  else the local file's (without the setuid, setgid and sticky bits). A replaced file keeps its
+  owner and group, also with `--sudo`; a new file belongs to the user who wrote it, root with
+  `--sudo`. A user other than root who may not give the file its old owner or group still
+  replaces it: kit keeps the group when the user may, clears the setuid, setgid and sticky
+  bits, and the line ends in `; owner not kept (was UID:GID); use --sudo to keep it`, or
+  `group not kept`, or `owner and group not kept` (`warning` in `--json`). As root a failed
+  `chown` fails the file. `--mode` on a file whose content is unchanged sets the mode in place
+  and prints `unchanged, mode 600 (was 644)`.
+- `--sudo` runs the script through `sudo -n -- sh -c …`, as `ssh run --sudo` does, with the
+  same `HOST: sudo needs a password (sudo -n)` exit 1.
+- One line per file; the files go in order, and the first failure stops the run with exit 1
+  and the host's error, such as `mktemp: … Permission denied` for a directory the user cannot
+  write. When ssh exits 255, kit prints ssh's own error lines before `no connection or login`,
+  and `--json` ends the array with the failed file's `host`, `local`, `remote`,
+  `result: "failed"` and those lines as `errors`.
+  `--timeout` bounds each file's ssh call; a timeout or a signal kills ssh's process group as
+  `ssh run` does, and the host replaces the file only if it got the whole content.
+  `--json` prints an array of `host`, `local`, `remote`, `result` (`new`, `written`,
+  `unchanged`, or `mode` for a mode set on an unchanged file), `bytes`, `was_bytes`,
+  `warning`, `mode`, `was_mode` and `seconds`, with the files done before a failure.
+
+```
+$ kit ssh put web nginx.conf verifio.conf /etc/nginx/ --sudo
+web:/etc/nginx/nginx.conf: written, 4 KB (was 3 KB)
+web:/etc/nginx/verifio.conf: new, 1 KB
+$ kit ssh put web nginx.conf /etc/nginx/ --sudo
+web:/etc/nginx/nginx.conf: unchanged
 ```
 
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
