@@ -328,31 +328,33 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--freeze-scripts` also stops animation driven by scripts, such as a canvas drawn in
   `requestAnimationFrame` or a spinner on `setInterval` (box's running-session spinner and
   folio's scenes differed between captures). It implies `--freeze`, and installs Playwright's
-  clock for the timers (`setTimeout`, `setInterval`, `requestAnimationFrame`,
-  `requestIdleCallback`), which run in real time; `Date`, `performance` and `Event.timeStamp`
-  stay the browser's unless `--clock` is given, which hands them to the clock too. Once the
-  page is ready, kit pauses the clock and moves it on to 10 s of the page's script time, as
+  clock as `--clock` does, running in real time: the timers, `requestAnimationFrame`, `Date`,
+  `performance`, `Event.timeStamp` and `AbortSignal.timeout` all read it. The clock stubs
+  `performance`, so the page's `performance` entries and marks are empty. Once the page is
+  ready, kit pauses the clock and moves it on to 10 s of the page's script time, as
   Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
   once, at that moment, and none runs after. An exception one of them throws is a
-  `page error:` warning. Since those timers may start requests, kit then waits again for
-  network idle, fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame
-  drawn from the `requestAnimationFrame` timestamp, which reads 10000, is then the same in
-  every run; with `--clock`, so is one drawn from `performance.now()` or `Date`. A frame that
-  counts its callbacks still depends on how long the page took to load. A page or same-origin
-  frame whose load and waits took longer than 10 s stops where it is, with the warning
-  `--freeze-scripts: the page ran past 10s of script time…` (or `the frame URL`). A page that
-  the timers navigate is followed and captured with its scripts running, with the warning
-  `--freeze-scripts: the page navigated when its clock moved on to 10s…`. The document and its
-  same-origin frames stop; workers and frames of other origins run on. It does not go with
-  `--steps`.
+  `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
+  for network idle (a page with an event stream, a long poll or a dev server's reload socket
+  never gets there, and has a warning), then for fonts and `--settle`, before it hides,
+  unsticks or scrolls anything. A frame drawn from the `requestAnimationFrame` timestamp or
+  `performance.now()`, which read 10000, is then the same in every run, and with `--clock` so
+  is one drawn from `Date`. A frame that counts its callbacks still depends on how long the
+  page took to load. A page or same-origin frame whose load and waits took longer than 10 s
+  stops where it is, with the warning `--freeze-scripts: the page ran past 10s of script
+  time…` (or `the frame URL`). A page that the timers navigate is followed and captured with
+  its scripts running, with the warning `--freeze-scripts: the page navigated when its clock
+  moved on to 10s…`. The document and its same-origin frames stop; workers and frames of
+  other origins run on. It does not go with `--steps`.
 - `--wait-for CSS` waits until a match, in the document or an open shadow root as the selectors
   of steps find it, is visible: a box that is not empty and no `visibility: hidden`, or for an
   element with `display: contents`, a visible child element or text.
 - `--wait-js EXPR` waits, after `--wait-for`, until a JavaScript expression is truthy, checking
   every 100 ms and awaiting a promise it gives: `--wait-js window.ready` for a canvas or WebGL
-  page (terryim's PixiJS game) that sets the flag once it has drawn. A function, such as
-  `window.ready = async () => drawn`, is called and its result awaited; a trailing `;` is
-  dropped. An expression that throws is an error at once, `--wait-js EXPR: script failed: …`;
+  page (terryim's PixiJS game) that sets the flag once it has drawn. A plain function with no
+  parameters, such as `window.ready = async () => drawn`, is called and its result awaited;
+  a class or a function with parameters, such as `window.Chart`, counts as a truthy value, as
+  does a function whose call throws. A trailing `;` is dropped. An expression that throws is an error at once, `--wait-js EXPR: script failed: …`;
   one still false at the timeout, or a promise still pending then, is the error
   `--wait-js EXPR stayed false`. Steps files wait for it on each `open` as for `--wait-for`.
 - WebGL: kit starts Chromium with `--enable-unsafe-swiftshader`, as Playwright does, so the

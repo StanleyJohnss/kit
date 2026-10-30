@@ -135,49 +135,27 @@ pub fn config<'de, D: serde::Deserializer<'de>>(
 }
 
 /// The script that installs Playwright's clock once per document, before the page's own
-/// scripts. With `clock` it fakes every global Playwright's clock does and fixes the page's Date
-/// at the moment, read by the native Date in the page's time zone; the clock then fakes
-/// `performance` too, whose entries are then empty, so the native one stays for kit's own
-/// scripts under `Symbol.for('kit.performance')` (site.js reads the response status there).
-/// Without `clock` (`--freeze-scripts` alone) it fakes only the timers and animation frames, and
-/// `Date`, `performance` and `Event.timeStamp` stay the browser's. Timers run in real time
-/// either way.
+/// scripts, and fixes it at `clock`, read by the page's native Date in its time zone; with no
+/// `clock` the page's Date runs on from the real time. Timers run in real time either way. The
+/// clock fakes `performance`, whose entries are then empty, so the native one stays for kit's
+/// own scripts under `Symbol.for('kit.performance')` (site.js reads the response status there).
 pub fn script(clock: Option<&Clock>, engine: Engine) -> String {
     let engine = serde_json::Value::from(engine.name());
-    let (install, set) = match clock {
+    let set = match clock {
         Some(clock) => {
             let moment = serde_json::Value::from(clock.0.as_str());
-            (
-                format!("(module.exports.inject())(globalThis, {engine})"),
-                format!(
-                    "clock.controller.setFixedTime(new clock.builtins.Date({moment}).getTime());"
-                ),
-            )
+            format!("clock.controller.setFixedTime(new clock.builtins.Date({moment}).getTime());")
         }
-        None => (
-            format!(
-                "(() => {{\nconst builtins = {{ Date: globalThis.Date }};\n\
-                 const {{ clock: controller }} = (module.exports.install())(globalThis, \
-                 {{ browserName: {engine}, toFake: {TIMERS} }});\n\
-                 controller.install(builtins.Date.now());\ncontroller.resume();\n\
-                 return {{ controller, builtins }};\n}})()"
-            ),
-            String::new(),
-        ),
+        None => "clock.controller.install(new clock.builtins.Date().getTime());".to_owned(),
     };
     format!(
         "(() => {{\nconst module = {{}};\n{SOURCE}\n\
          if (!globalThis.__pwClock) {{\n\
          Object.defineProperty(globalThis, Symbol.for('kit.performance'), {{ value: globalThis.performance }});\n\
-         globalThis.__pwClock = {install};\n}}\n\
+         globalThis.__pwClock = (module.exports.inject())(globalThis, {engine});\n}}\n\
          const clock = globalThis.__pwClock;\n{set}\n}})();"
     )
 }
-
-/// The globals `--freeze-scripts` alone hands to the clock.
-const TIMERS: &str = "['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', \
-     'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', \
-     'cancelIdleCallback']";
 
 /// `--freeze-scripts`: the moment of the page's script time, the clock's own count of
 /// milliseconds since the document started, at which kit stops its clock before a capture.
@@ -218,7 +196,7 @@ impl Paused {
 /// inside it: kit pauses it, then moves it on to `FROZEN_AT` as Playwright's `clock.pauseAt`
 /// does, which fires each timer and animation frame due by then once, at that moment. Timers,
 /// intervals and animation frames then stand still, and the frames' timestamps read
-/// `FROZEN_AT`, as `performance.now()` does with `--clock`. Gives a `Paused`.
+/// `FROZEN_AT`, as `performance.now()` does. Gives a `Paused`.
 pub fn pause() -> String {
     format!(
         "(async () => {{

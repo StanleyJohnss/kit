@@ -628,16 +628,19 @@ struct Navigations {
     /// for the network wait after `--freeze-scripts`.
     active: HashSet<String>,
     changed: Option<Instant>,
+    /// The requests that ended, since their end may reach kit before their start.
+    ended: HashSet<String>,
 }
 
 impl Navigations {
     fn start(&mut self, id: &str) {
-        if self.active.insert(id.to_owned()) {
+        if !self.ended.contains(id) && self.active.insert(id.to_owned()) {
             self.changed = Some(Instant::now());
         }
     }
 
     fn end(&mut self, id: &str) {
+        self.ended.insert(id.to_owned());
         if self.active.remove(id) {
             self.changed = Some(Instant::now());
         }
@@ -879,11 +882,21 @@ impl Watch {
                 paused.errors.iter().for_each(|error| warn(format!("page error: {error}")));
                 paused.late().into_iter().for_each(warn);
             }
-            // The timers navigated while the pause ran.
-            Err(_) if self.pending().is_some() => {}
+            // The timers navigated while the pause ran; the navigation's events may come late.
+            Err(Stop::Reloaded(cause)) => {
+                let until = Instant::now() + Duration::from_millis(500);
+                while self.pending().is_none() {
+                    if Instant::now() >= until {
+                        return Err(Stop::Reloaded(cause));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
             Err(stop) => return Err(stop),
         }
-        self.quiet(deadline).await;
+        if self.pending().is_none() {
+            self.quiet(deadline).await;
+        }
         if self.follow(page, deadline).await? {
             warn(format!(
                 "--freeze-scripts: the page navigated when its clock moved on to {}s, so kit \
@@ -896,10 +909,11 @@ impl Watch {
     }
 
     /// Waits until no request of the page has been in flight for 500 ms since now, as network
-    /// idle, or until `deadline` with at least 5 s; a network still busy then is a warning.
+    /// idle, for 3 s at most and not past `deadline`, so that an event stream, a long poll or
+    /// a dev server's reload socket costs no more; a network still busy then is a warning.
     async fn quiet(&self, deadline: Instant) {
-        let (start, until) =
-            (Instant::now(), deadline.max(Instant::now() + Duration::from_secs(5)));
+        let start = Instant::now();
+        let until = (start + Duration::from_secs(3)).min(deadline.max(start));
         loop {
             let (busy, changed) = {
                 let navigations = self.navigations.lock().unwrap();
@@ -910,7 +924,8 @@ impl Watch {
                 return;
             }
             if Instant::now() >= until {
-                let warning = "the network was still busy after --freeze-scripts stopped the clock";
+                let warning = "the network was still busy after --freeze-scripts stopped the clock, \
+                               so requests its timers started may be missing";
                 self.warnings.lock().unwrap().push(warning.into());
                 return;
             }
@@ -1244,9 +1259,13 @@ pub async fn wait_visible(
 /// function it gives and awaiting the result. An exception it throws fails the wait at once.
 async fn wait_true(page: &Page, expression: &str, deadline: Instant) -> Result<(), Stop> {
     let expression = expression.trim_end_matches(|char: char| char == ';' || char.is_whitespace());
+    // Only a plain function with no parameters is called, so `window.Chart` or `window.Stripe`
+    // stays a value; a call that throws leaves the function, which is truthy.
     let script = format!(
         "(async () => {{\nlet value = await ({expression}\n);\n\
-         if (typeof value === 'function') value = await value();\nreturn !!value;\n}})()"
+         const plain = typeof value === 'function' && value.length === 0\n\
+         && !/^class\\b/.test(Function.prototype.toString.call(value));\n\
+         if (plain) {{ try {{ value = await value(); }} catch {{}} }}\nreturn !!value;\n}})()"
     );
     let truthy = poll(page, None, &script, deadline, |truthy: bool| truthy).await;
     match truthy.map_err(|stop| match stop {
