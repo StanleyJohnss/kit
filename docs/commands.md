@@ -303,8 +303,10 @@ Each capture:
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
-still busy at the timeout and fonts still loading then (kit gives them at least 5 seconds). A
-page with no document by the timeout, a page that failed to load (with Chromium's network error
+still busy at the timeout, fonts still loading then (kit gives them at least 5 seconds) and a
+page that stopped answering after the captures, so that a reload could not be ruled out. A
+page with no document by the timeout, a tab that stopped answering before the page opened
+(`URL stopped answering in Ns`), a page that failed to load (with Chromium's network error
 such as `net::ERR_EMPTY_RESPONSE`), a `--wait-for` element that does not show up, a
 `--selector` with no match or no size and a `--clip` box outside the page are errors: kit lists
 the captures already taken and exits with 1 (2 for a `--hide` selector the browser does not
@@ -593,6 +595,8 @@ Flags:
   other widths stay. Crops end at `--timeout`, and the first crop that fails ends them for its
   width: the lines from it on have no path, a warning says
   `no crop for 4 of 6 findings at 390px, from a.btn on: …`, and the width's measurements stay.
+  A page that stops answering after the crops keeps them too, with the warning `the page
+  stopped answering after kit's work, so a reload could not be ruled out`.
 
 Each finding is a line that starts with its width:
 
@@ -802,7 +806,8 @@ public/og/blog/first-post.png 1200x630 179 KB
   string and in `window.KIT_PARAMS`, waits for the network to go quiet, then for fonts,
   `window.ready` (a promise, or a function kit calls with the parameters) and the fonts it
   adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
-  or a short `--timeout` has used the time up. Fonts still loading are a warning. A
+  or a short `--timeout` has used the time up. Fonts still loading are a warning, and so is
+  a page that stopped answering after the capture, so that a reload could not be ruled out. A
   `window.ready` that rejects or does not settle, for a headline longer than the card holds,
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
@@ -1606,14 +1611,15 @@ kit: problems on 4 of 22 pages
   width's other checks stand;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
-  `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
+  `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
   `script failed: ...` when a check's script threw.
 
 The text checks read the visible text of the document: text inside `[role=img]` mockups,
 `[inert]` and `aria-hidden` boxes and hidden text are left out. Unlike `kit probe`, they do not
 enter shadow roots. A user name and password in TARGET reach the browser and stay out of the
 output. Each problem prints once per page, 20 at most, and a page without problems prints
-`no problems`. Warnings (a busy network, fonts still loading) print as `warning:` lines and
+`no problems`. Warnings (a busy network, fonts still loading, a page that stopped answering
+after the checks, so that a reload could not be ruled out) print as `warning:` lines and
 leave the exit code alone. Problems on any page exit 1. `--json` prints an array with one
 object per page: `url`, `status`, `problems` and `warnings`; `status` is left out when the page
 did not load at its first width or the browser does not know it, as for `file://`. `--timeout`
