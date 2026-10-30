@@ -2508,21 +2508,23 @@ kit: interrupted by SIGTERM; 20261029T181110Z-291003b is live again; log in runt
 ```
 
 Every failure after kit reached the host ends with the outcome, also in `--json`, and a last
-line that says which release is live. One before the switch, a refused lock, a failed build,
+line that says which release is live. One before the switch, under the lock, a failed build,
 upload or start, or a `rollback` that finds no release older than the live one, is the
 `failure`; `current` is unchanged, `previous` and `live` name the release the host answered was
-live when kit asked for the lock, and the last line is the failure and that release:
+live when kit took the lock, and the last line is the failure and that release:
 
 ```
 $ kit deploy        # exit 1
 kit: build exited with 3: broken; 20261029T141616Z-442bf4d is live; log in runtime/kit/deploy/web-20261029-201147-deploy.log
 ```
 
-It says `current is unchanged` instead when nothing is live, or the lock call got no answer,
-as when ssh cannot reach the host. A lock refused while another switch still runs on the host
-gives `"settled": false`, since that switch may change what is live, and the last line says
-`NAME was live when kit asked; another switch is running`. A signal that came meanwhile
-puts `interrupted by SIGNAL` before the failure, and kit exits with 128 + the signal. Bad
+It says `current is unchanged` instead when nothing is live. A lock call that fails, refused
+because another deploy, rollback or switch holds the lock, or with no answer, as when ssh
+cannot reach the host, gives `"settled": false` and `"live": null`, since whoever holds the
+lock may change what is live: `previous` and the last line name the release the host answered
+was live (`NAME was live when kit asked`), or the line says `kit cannot tell what is live`.
+A signal that came meanwhile puts `interrupted by SIGNAL` before the failure, and kit exits
+with 128 + the signal. Bad
 settings exit 2 and a missing program 3, without the outcome; so does `rollback RELEASE` with
 a RELEASE the host lacks. When switching back, `after` for the release switched back to, a
 removal or the unlock fails on the host, kit still prints the outcome, and the error says
@@ -2563,7 +2565,7 @@ the deploy fails before the switch, `release` (null before kit named one), `byte
 `uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell, or nothing
 is live), `rolled_back`, `removed` (the old releases, or the failed one after a switch back),
 `error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
-transaction to the host, or another switch held the lock) and `log`; for `rollback`, `release`
+transaction to the host, or the lock call failed) and `log`; for `rollback`, `release`
 (null when it picked none), `previous`, `health`, `failure`, `live`, `rolled_back`, `error`,
 `interrupted`, `settled` and `log`; for `list`, `live` and `releases`; for `unlock`,
 `unlocked`. Settings missing or wrong exit 2.

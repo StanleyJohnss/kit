@@ -224,7 +224,8 @@ struct Outcome {
     health: Option<String>,
     /// Why the release did not stay live.
     failure: Option<String>,
-    /// The release live at the end, or None when kit cannot tell or none is live.
+    /// The release live at the end, or None when kit cannot tell, as after a lock the host
+    /// refused, or none is live.
     live: Option<String>,
     rolled_back: bool,
     removed: Vec<String>,
@@ -233,7 +234,8 @@ struct Outcome {
     error: Option<String>,
     /// The signal that interrupted the deploy, or None.
     interrupted: Option<Interrupt>,
-    /// Whether the outcome is final; false when kit left the transaction to the host.
+    /// Whether the outcome is final; false when kit left the transaction to the host, or the
+    /// lock call failed, as whoever holds the lock may change what is live.
     settled: bool,
     /// Whether the transaction still ran on the host when kit stopped following it.
     #[serde(skip)]
@@ -241,9 +243,12 @@ struct Outcome {
     /// Whether `current` was pointed at the release.
     #[serde(skip)]
     switched: bool,
-    /// The host refused the lock while another switch ran, which may change what is live.
+    /// The lock call failed; `previous` is what the host answered was live then.
     #[serde(skip)]
-    busy: bool,
+    lock_failed: bool,
+    /// Whether `failure` is the signal's, rather than a failure of its own.
+    #[serde(skip)]
+    signalled: bool,
     log: PathBuf,
 }
 
@@ -336,7 +341,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 (Some(signal), failure, error) => {
                     let line = match failure {
                         // A failure of its own, such as a lock the host refused.
-                        Some(failure) if !failure.starts_with("interrupted by ") => {
+                        Some(failure) if !outcome.signalled => {
                             format!(
                                 "interrupted by {signal}; rollback{to} failed: {failure}; {live}"
                             )
@@ -399,13 +404,14 @@ fn summary(outcome: &Outcome) -> String {
         Some(signal) => format!("interrupted by {signal}"),
         None => "the release failed".to_owned(),
     };
-    if let (Some(live), Some(failure)) = (unchanged(outcome), &outcome.failure) {
-        return match outcome.interrupted {
+    if let Some(live) = unchanged(outcome) {
+        return match &outcome.failure {
             // A failure of its own, such as a lock the host refused.
-            Some(_) if !failure.starts_with("interrupted by ") => {
+            Some(failure) if outcome.interrupted.is_some() && !outcome.signalled => {
                 format!("{failed}; {failure}; {live}")
             }
-            _ => format!("{failure}; {live}"),
+            Some(failure) => format!("{failure}; {live}"),
+            None => format!("{failed} before the switch; {live}"),
         };
     }
     if !outcome.settled {
@@ -431,16 +437,19 @@ fn summary(outcome: &Outcome) -> String {
 }
 
 /// What is live after a deploy or rollback that stopped before its switch, with `current` as
-/// kit found it, or None for one whose switch started.
+/// kit found it, or None for one whose switch started. After a failed lock call whoever holds
+/// the lock may change what is live, so kit names only what the host answered then.
 fn unchanged(outcome: &Outcome) -> Option<String> {
-    let live = outcome.live.as_deref();
-    if outcome.busy {
-        let asked = live.map_or(String::new(), |live| format!("{live} was live when kit asked; "));
-        return Some(format!("{asked}another switch is running"));
+    if outcome.lock_failed {
+        return Some(match &outcome.previous {
+            Some(asked) => format!("{asked} was live when kit asked"),
+            None => "kit cannot tell what is live".to_owned(),
+        });
     }
     if !outcome.settled || outcome.switched {
         return None;
     }
+    let live = outcome.live.as_deref();
     Some(live.map_or("current is unchanged".to_owned(), |live| format!("{live} is live")))
 }
 
@@ -569,51 +578,56 @@ fn deploy(
         ..Outcome::default()
     };
     // The lock comes before the build, so a second deploy cannot rewrite what this one packs.
-    let (asked, locked) = remote.lock(&owner);
-    let shipped = locked.and_then(|()| {
-        let shipped = build_and_ship(remote, root, &owner, timeout, &mut outcome, say);
-        // Once the transaction started, it lets the lock go.
-        if !matches!(shipped, Ok(true)) {
-            remote.let_go(&owner, &mut outcome);
-        }
-        shipped
-    });
+    let (live, locked) = remote.lock(&owner);
+    if let Err(error) = locked {
+        lock_failed(&mut outcome, live, &error, remote);
+        return Ok(outcome);
+    }
+    let shipped = build_and_ship(remote, root, &owner, timeout, &mut outcome, say);
+    // Once the transaction started, it lets the lock go.
+    if !matches!(shipped, Ok(true)) {
+        remote.let_go(&owner, &mut outcome);
+    }
     match shipped {
         Ok(true) => {}
         // A signal stopped the deploy before the switch.
-        Ok(false) => unswitched(&mut outcome, asked),
-        Err(error) => stopped_before(remote, &mut outcome, asked, error)?,
+        Ok(false) => unswitched(&mut outcome, live),
+        Err(error) => stopped_before(remote, &mut outcome, live, error)?,
     }
     // A signal after the transaction started stopped nothing on the host, but kit exits with it.
     outcome.interrupted = outcome.interrupted.or_else(|| remote.interrupt());
     Ok(outcome)
 }
 
-/// What the host answered to the lock call.
-#[derive(Default)]
-struct Asked {
-    /// The release live then, or None without an answer or a live release.
-    live: Option<String>,
-    /// The host refused the lock while another switch ran, which may change what is live.
-    busy: bool,
+/// A deploy or rollback whose lock call failed, with `asked` live when the host answered it.
+/// The outcome stays unsettled, as whoever holds the lock may change what is live.
+fn lock_failed(
+    outcome: &mut Outcome,
+    asked: Option<String>,
+    error: &anyhow::Error,
+    remote: &Remote,
+) {
+    outcome.failure = Some(format!("{error:#}"));
+    outcome.lock_failed = true;
+    outcome.previous = asked;
+    outcome.interrupted = remote.interrupt();
 }
 
-/// A deploy or rollback that ended before its switch, with what the host answered to the lock:
-/// `current` is as it was, but for what a switch that ran meanwhile changes.
-fn unswitched(outcome: &mut Outcome, asked: Asked) {
-    outcome.settled = !asked.busy;
-    outcome.busy = asked.busy;
-    outcome.previous.clone_from(&asked.live);
-    outcome.live = asked.live;
+/// A deploy or rollback that ended under its lock before its switch, with `live` live: `current`
+/// is as it was.
+fn unswitched(outcome: &mut Outcome, live: Option<String>) {
+    outcome.settled = true;
+    outcome.previous.clone_from(&live);
+    outcome.live = live;
 }
 
-/// Makes `error`, which stopped a deploy or rollback after kit reached the host and before
-/// its switch, the outcome's failure. Bad settings and a missing program stay errors, which
-/// exit 2 and 3 without the outcome; a failure to let the lock go is then a warning.
+/// Makes `error`, which stopped a deploy or rollback under its lock and before its switch, the
+/// outcome's failure. Bad settings and a missing program stay errors, which exit 2 and 3
+/// without the outcome; a failure to let the lock go is then a warning.
 fn stopped_before(
     remote: &Remote,
     outcome: &mut Outcome,
-    asked: Asked,
+    live: Option<String>,
     error: anyhow::Error,
 ) -> Result<()> {
     if error.downcast_ref::<Fail>().is_some() {
@@ -623,7 +637,7 @@ fn stopped_before(
         return Err(error);
     }
     outcome.failure = Some(format!("{error:#}"));
-    unswitched(outcome, asked);
+    unswitched(outcome, live);
     Ok(())
 }
 
@@ -730,6 +744,7 @@ fn walk(dir: &Path, parent: &Path, files: &mut Vec<(PathBuf, PathBuf)>) -> Resul
 /// signal leaves it.
 fn stopped(remote: &Remote, release: Option<&str>, signal: Interrupt, outcome: &mut Outcome) {
     outcome.failure = Some(format!("interrupted by {signal} before the switch"));
+    outcome.signalled = true;
     outcome.interrupted = Some(signal);
     outcome.settled = true;
     let Some(release) = release else { return };
@@ -833,8 +848,7 @@ fn rollback(
     };
     let (asked, locked) = remote.lock(&owner);
     if let Err(error) = locked {
-        stopped_before(remote, &mut outcome, asked, error)?;
-        outcome.interrupted = remote.interrupt();
+        lock_failed(&mut outcome, asked, &error, remote);
         return Ok(outcome);
     }
     let picked = remote.list().and_then(|(live, before, releases)| {
@@ -860,6 +874,7 @@ fn rollback(
             // A signal stopped the list: current is unchanged, and kit prints the outcome.
             if let Some(signal) = remote.interrupt() {
                 outcome.failure = Some(format!("interrupted by {signal} before the switch"));
+                outcome.signalled = true;
                 outcome.interrupted = Some(signal);
                 remote.let_go(&owner, &mut outcome);
                 unswitched(&mut outcome, asked);
@@ -886,8 +901,8 @@ fn rollback(
         Started::Yes => transaction(remote, &id, timeout, &mut outcome, say),
         Started::No(error) => {
             remote.let_go(&owner, &mut outcome);
-            let asked = Asked { live: outcome.live.take(), busy: false };
-            stopped_before(remote, &mut outcome, asked, error)?;
+            let live = outcome.live.take();
+            stopped_before(remote, &mut outcome, live, error)?;
         }
         Started::Unknown(error) => {
             outcome.settled = false;
@@ -1032,6 +1047,8 @@ fn settle(
 ) {
     let release = outcome.release.clone().unwrap_or_default();
     let host = &remote.target.host;
+    // The transaction sets `interrupted` only with a signal's `reason`.
+    let by_signal = reason.is_some() && outcome.interrupted.is_some();
     if let Some(previous) = run.value("switched") {
         outcome.switched = true;
         outcome.previous = Some(previous).filter(|name| !name.is_empty()).map(str::to_owned);
@@ -1040,6 +1057,7 @@ fn settle(
         outcome.settled = false;
         outcome.live = None;
         outcome.failure = reason;
+        outcome.signalled = by_signal;
         let wait = (timeout + remote.margin).as_secs();
         let previous = outcome.previous.as_deref().unwrap_or("the release that was live");
         let left = match written {
@@ -1076,9 +1094,13 @@ fn settle(
             Some(format!("{host}: no verdict from kit in {}s", (timeout + remote.margin).as_secs()))
         }
         _ if !outcome.switched => {
+            outcome.signalled = by_signal;
             Some(format!("{} before the switch", reason.as_deref().unwrap_or("aborted")))
         }
-        _ => Some(reason.unwrap_or_else(|| "aborted".to_owned())),
+        _ => {
+            outcome.signalled = by_signal;
+            Some(reason.unwrap_or_else(|| "aborted".to_owned()))
+        }
     };
     outcome.removed =
         run.values("pruned").chain(run.values("removed")).map(str::to_owned).collect();
@@ -1266,16 +1288,12 @@ impl Remote<'_> {
     }
 
     /// Takes the host's lock for `owner`, so no other deploy or rollback changes the host
-    /// meanwhile. Returns what the host answered, also when it refused the lock, and whether
-    /// kit took the lock.
-    fn lock(&self, owner: &str) -> (Asked, Result<()>) {
+    /// meanwhile. Returns the release the host answered is live, also when it refused the
+    /// lock, or None without an answer, and whether kit took the lock.
+    fn lock(&self, owner: &str) -> (Option<String>, Result<()>) {
         match self.call("lock", &[owner], None, 2, Some(CALL)) {
-            Ok((code, _, stdout)) => {
-                let busy = code != Some(0) && stdout.lines().any(|line| line == "run switching");
-                let asked = Asked { live: answer(&stdout, "live "), busy };
-                (asked, self.settle_lock(owner, code))
-            }
-            Err(error) => (Asked::default(), Err(error)),
+            Ok((code, _, stdout)) => (answer(&stdout, "live "), self.settle_lock(owner, code)),
+            Err(error) => (None, Err(error)),
         }
     }
 
@@ -2049,15 +2067,6 @@ exit "$code"
         let unlocked = bench.remote(&target, &calm).unlock(None);
         assert!(unlocked.unwrap_err().to_string().contains("a switch still runs"));
         assert!(bench.locked());
-        // A deploy meanwhile is refused, and what was live may still change.
-        let remote = bench.remote(&target, &calm);
-        let repo = bench.dir.join("repo");
-        let busy = deploy(&remote, &repo, false, Duration::from_secs(1), &|_| {}).unwrap();
-        assert!(busy.failure.as_deref().unwrap().contains("which still runs"));
-        assert!(busy.busy && !busy.settled && busy.release.is_none());
-        assert_eq!(busy.live.as_deref(), Some(left.name().as_str()));
-        let asked = format!("{} was live when kit asked; another switch is running", left.name());
-        assert!(summary(&busy).ends_with(&asked), "{}", summary(&busy));
         // The host waits 3 seconds past --timeout for the verdict, then switches back.
         let deadline = Instant::now() + Duration::from_secs(10);
         while !bench.state().contains("done ") && Instant::now() < deadline {
@@ -2129,7 +2138,7 @@ exit "$code"
         fs::create_dir_all(host.join("releases/old.partial")).unwrap();
         let refused = bench.deploy(&target, "1");
         assert!(refused.failure.as_deref().unwrap().contains("is locked by"));
-        assert!(refused.settled && !refused.switched && refused.live.is_none());
+        assert!(!refused.settled && !refused.switched && refused.live.is_none());
         assert!(refused.release.is_none() && refused.error.is_none());
         assert!(host.join("releases/old.partial").exists());
         assert!(!bench.dir.join("repo/dist").exists());
@@ -2156,9 +2165,32 @@ exit "$code"
         assert_eq!(summary(&built), line);
         assert_eq!(bench.releases(), vec![second.name()]);
         assert!(!bench.locked());
+        // A refused lock leaves the outcome unsettled, as whoever holds it may switch, and names
+        // what was live when kit asked; nothing goes up.
+        fs::create_dir_all(host.join("deploy.lock")).unwrap();
+        let refused = bench.deploy(&broken, "4");
+        assert!(refused.failure.as_deref().unwrap().contains("is locked by"));
+        assert!(!refused.settled && refused.live.is_none() && refused.release.is_none());
+        assert_eq!(refused.previous.as_deref(), Some(second.name().as_str()));
+        let asked = format!("; {} was live when kit asked", second.name());
+        assert!(summary(&refused).ends_with(&asked), "{}", summary(&refused));
+        assert_eq!(bench.releases(), vec![second.name()]);
+        // So does a lock a switch holds that still runs: its fresh heartbeat.
+        fs::create_dir_all(host.join("runs")).unwrap();
+        fs::write(host.join("runs/switch.state"), "").unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        fs::write(host.join("runs/switch.beat"), now.as_secs().to_string()).unwrap();
+        let remote = bench.remote(&broken, &calm);
+        let repo = bench.dir.join("repo");
+        let busy = deploy(&remote, &repo, false, Duration::from_secs(1), &|_| {}).unwrap();
+        assert!(busy.failure.as_deref().unwrap().contains("is locked by the switch"));
+        assert!(!busy.settled && busy.live.is_none());
+        assert_eq!(busy.previous.as_deref(), Some(second.name().as_str()));
+        fs::remove_dir_all(host.join("runs")).unwrap();
+        remote.unlock(None).unwrap();
         // A lock that became another deploy's stays, and kit does not say to remove it.
         let after = "echo another > ../../deploy.lock/owner".into();
-        let error = bench.deploy(&Target { after, ..bench.target(None) }, "4").error.unwrap();
+        let error = bench.deploy(&Target { after, ..bench.target(None) }, "5").error.unwrap();
         assert!(error.contains("no longer this deploy's") && !error.contains("unlock"), "{error}");
         assert!(bench.locked());
         fs::remove_dir_all(&bench.dir).unwrap();
