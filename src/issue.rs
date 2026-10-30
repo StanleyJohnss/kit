@@ -168,7 +168,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::File(args) => file(ctx, &repo, args),
         Command::Show { number, comments } => show(ctx, &repo, number, comments),
         Command::Comment(args) => {
-            comment_command(&repo, args, false, |repo, number| read(repo, number).map(drop))?
+            comment_command(&repo, args, |repo, number| read(repo, number).map(drop))?
                 .print(ctx.json)
         }
         Command::Edit(args) => edit(ctx, &repo, args),
@@ -231,6 +231,10 @@ fn list(
     label: Option<&str>,
     query: Option<&str>,
 ) -> Result<()> {
+    // Gitea's indexer drops punctuation, so such a q has no word to match.
+    if query.is_some_and(|text| !text.chars().any(char::is_alphanumeric)) {
+        return Err(usage("--query has no letter or digit to search for"));
+    }
     let mut endpoint =
         format!("repos/{{owner}}/{{repo}}/issues?state={}&type=issues", state.query());
     if let Some(name) = label {
@@ -242,10 +246,6 @@ fn list(
             .push_str(&format!("&labels={}", utf8_percent_encode(&label.name, NON_ALPHANUMERIC)));
     }
     if let Some(text) = query {
-        // Gitea takes an empty q as no search and would list every issue.
-        if text.trim().is_empty() {
-            return Err(usage("--query is empty"));
-        }
         endpoint.push_str(&format!("&q={}", utf8_percent_encode(text, NON_ALPHANUMERIC)));
     }
     let mut issues: Vec<Listed> = repo.pages(&endpoint)?;

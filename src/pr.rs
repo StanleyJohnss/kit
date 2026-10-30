@@ -200,7 +200,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Update(args) => update(ctx, &repo, args),
         Command::Ls { state } => list(ctx, &repo, state),
         Command::Comment(args) => {
-            comment_command(&repo, args, true, |repo, number| read(repo, number).map(drop))?
+            comment_command(&repo, args, |repo, number| read(repo, number).map(drop))?
                 .print(ctx.json)
         }
         Command::Show { number, comments: with_comments, body: with_body } => {
