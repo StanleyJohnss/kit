@@ -1,16 +1,20 @@
-//! `kit wait`: waits until a URL answers, a port accepts connections, a file appears or a
-//! process exits, so agents need no `sleep` or `until curl` loop. Each check repeats every
-//! 200 ms until `--timeout`. A wait for markers in a file reads only what the file gained
-//! since the last check.
+//! `kit wait`: waits until a URL answers, a port accepts connections, a file appears, falls
+//! quiet or changes, a process exits or a git ref moves, so agents need no `sleep` or `until`
+//! loop. Each check repeats every 200 ms until `--timeout`. A wait for markers in a file reads
+//! only what the file gained since the last check.
 
-use std::fs::{self, File};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, File, FileType};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, bail};
 use clap::ArgGroup;
@@ -18,9 +22,8 @@ use memchr::memmem;
 use regex::bytes::Regex;
 use serde::Serialize;
 
-use crate::Ctx;
-use crate::output::{deadline, print_json, short, size, usage};
-use crate::process;
+use crate::output::{deadline, missing, print_json, short, size, usage};
+use crate::{Ctx, dev, process, tools};
 
 pub const POLL: Duration = Duration::from_millis(200);
 
@@ -40,8 +43,26 @@ const LINE: usize = 64 << 10;
 /// the file still holds what it read.
 const SIGN: usize = 64;
 
+/// The longest a git call of `--ref` may take.
+const GIT: Duration = Duration::from_secs(15);
+
+/// How often `--ref origin/NAME` asks origin.
+const REMOTE: Duration = Duration::from_secs(5);
+
+/// How often `--ref` reads a local ref, and `--changed` hashes a file whose size, mtime and
+/// inode stay the same.
+const LOCAL: Duration = Duration::from_secs(1);
+
+/// How long kit reads what git wrote after it exited, as output an ssh master holds open.
+const GRACE: Duration = Duration::from_millis(200);
+
+/// The most names of changed entries the line of `--changed` lists.
+const NAMES: usize = 5;
+
 #[derive(clap::Args)]
-#[command(group(ArgGroup::new("target").required(true).args(["url", "port", "file", "pid"])))]
+#[command(group(
+    ArgGroup::new("target").required(true).args(["url", "port", "file", "pid", "changed", "git_ref"])
+))]
 pub struct Args {
     /// Wait until a URL answers with --status, following redirects unless it is a 3xx.
     #[arg(long)]
@@ -62,9 +83,19 @@ pub struct Args {
     /// Wait until a line of the --file matches this regular expression; may repeat.
     #[arg(long = "match", value_name = "REGEX")]
     matches: Vec<String>,
+    /// Wait until the --file exists and has not changed for S seconds; with markers, whichever
+    /// comes first.
+    #[arg(long, value_name = "S", value_parser = clap::value_parser!(u64).range(1..))]
+    quiet: Option<u64>,
     /// Wait until a process exits.
     #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
     pid: Option<i32>,
+    /// Wait until a file or directory changes, appears or goes after the wait starts.
+    #[arg(long, value_name = "PATH")]
+    changed: Option<PathBuf>,
+    /// Wait until a git ref points at another commit than at the start; origin/NAME asks origin.
+    #[arg(long = "ref", value_name = "REF")]
+    git_ref: Option<String>,
     /// Seconds to wait before giving up.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -72,10 +103,66 @@ pub struct Args {
 
 /// What kit waits for; a `Url` whose `status` is None takes any 2xx status.
 pub enum Target {
-    Url { url: String, status: Option<u16>, client: reqwest::blocking::Client },
+    Url {
+        url: String,
+        status: Option<u16>,
+        client: reqwest::blocking::Client,
+    },
     Port(u16),
-    File { path: PathBuf, markers: Vec<Marker>, scan: Mutex<Scan> },
+    File {
+        path: PathBuf,
+        markers: Vec<Marker>,
+        scan: Mutex<Scan>,
+        quiet: Option<Quiet>,
+    },
     Pid(i32),
+    Changed {
+        path: PathBuf,
+        before: State,
+        last: Mutex<Option<(State, Instant)>>,
+        changes: Mutex<Vec<String>>,
+    },
+    Ref(GitRef),
+}
+
+/// What `--changed` compares: a file's size, mtime in ns, inode and hash when it is 1 MiB or
+/// less, or a directory's entries with their type, size, mtime and inode.
+#[derive(Clone, PartialEq)]
+pub enum State {
+    Missing,
+    File { len: u64, mtime: i128, ino: u64, hash: Option<u64> },
+    Dir(BTreeMap<OsString, (FileType, u64, i128, u64)>),
+}
+
+/// `--quiet`: how long the file must stay unchanged, and its size, mtime and inode when kit
+/// last saw them change, with the moment it saw that and whether the mtime was in the future.
+pub struct Quiet {
+    after: Duration,
+    seen: Mutex<Option<(Stamp, SystemTime, bool)>>,
+}
+
+/// A file's size, mtime in nanoseconds and inode.
+type Stamp = (u64, i128, u64);
+
+/// `--ref`: the ref, the branch on origin for `origin/NAME`, the checkout to ask, and the
+/// commits seen.
+pub struct GitRef {
+    name: String,
+    branch: Option<String>,
+    root: PathBuf,
+    /// GIT_SSH_COMMAND for `ls-remote`, unless the user set one.
+    ssh: Option<&'static str>,
+    seen: Mutex<RefSeen>,
+}
+
+/// The commit at the start and the one the wait ended on, None for a missing ref; when origin
+/// may be asked next and what it last said.
+#[derive(Default)]
+struct RefSeen {
+    from: Option<Option<String>>,
+    to: Option<Option<String>>,
+    next: Option<Instant>,
+    last: String,
 }
 
 /// A text or a regular expression a line of the file must hold.
@@ -119,17 +206,33 @@ struct Outcome {
     marker: Option<String>,
     kind: Option<&'static str>,
     line: Option<usize>,
+    /// What `--changed` saw change, one item per change.
+    changes: Vec<String>,
+    /// The full SHAs of `--ref` at the start and at the end, null for a missing ref.
+    from: Option<String>,
+    to: Option<String>,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let timeout = Duration::from_secs(args.timeout);
-    let target = Target::new(args)?;
+    let target = Target::new(ctx, args)?;
     let start = Instant::now();
     let (ready, last) = match target.until(deadline(timeout)?) {
         Ok(ready) => (true, ready),
         Err(last) => (false, last),
     };
     let found = target.found();
+    let (from, to) = match &target {
+        Target::Ref(git_ref) => {
+            let seen = lock(&git_ref.seen);
+            (seen.from.clone().flatten(), seen.to.clone().flatten())
+        }
+        _ => (None, None),
+    };
+    let changes = match &target {
+        Target::Changed { changes, .. } => lock(changes).clone(),
+        _ => Vec::new(),
+    };
     let outcome = Outcome {
         target: target.label(),
         ready,
@@ -138,6 +241,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         marker: found.as_ref().map(|found| found.0.clone()),
         kind: found.as_ref().map(|found| found.1),
         line: found.map(|found| found.2),
+        changes,
+        from,
+        to,
     };
     if ctx.json {
         print_json(&outcome)?;
@@ -151,12 +257,33 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 }
 
 impl Target {
-    fn new(args: Args) -> Result<Target> {
+    fn new(ctx: &Ctx, args: Args) -> Result<Target> {
         if args.status.is_some() && args.url.is_none() {
             return Err(usage("--status goes with --url"));
         }
         if args.file.is_none() && !(args.contains.is_empty() && args.matches.is_empty()) {
             return Err(usage("--contains and --match go with --file"));
+        }
+        if args.quiet.is_some() && args.file.is_none() {
+            return Err(usage("--quiet goes with --file"));
+        }
+        if let Some(path) = args.changed {
+            let (before, _) = State::read(&path, None)
+                .map_err(|error| usage(format!("--changed {}: {error}", path.display())))?;
+            let last = Mutex::new(Some((before.clone(), Instant::now())));
+            return Ok(Target::Changed { path, before, last, changes: Mutex::default() });
+        }
+        if let Some(name) = args.git_ref {
+            let Some(project) = ctx.project.as_ref().filter(|project| project.git) else {
+                return Err(usage(format!("--ref {name}: not in a git checkout")));
+            };
+            if tools::on_path("git").is_none() {
+                return Err(missing("git is not on PATH"));
+            }
+            let branch = name.strip_prefix("origin/").map(str::to_owned);
+            let root = project.root.clone();
+            let ssh = branch.as_ref().and_then(|_| ssh_command(&root));
+            return Ok(Target::Ref(GitRef { name, branch, root, ssh, seen: Mutex::default() }));
         }
         if let Some(url) = args.url {
             return Target::url(url, Some(args.status.unwrap_or(200)));
@@ -181,9 +308,12 @@ impl Target {
                 })?;
                 markers.push(Marker::Regex(regex));
             }
-            return Ok(Target::File { path, markers, scan: Mutex::default() });
+            let quiet = args
+                .quiet
+                .map(|secs| Quiet { after: Duration::from_secs(secs), seen: Mutex::default() });
+            return Ok(Target::File { path, markers, scan: Mutex::default(), quiet });
         }
-        // Clap requires one of the four.
+        // Clap requires one of the six.
         Ok(Target::Pid(args.pid.unwrap_or_default()))
     }
 
@@ -211,6 +341,8 @@ impl Target {
             Target::Port(port) => format!("port {port}"),
             Target::File { path, .. } => path.display().to_string(),
             Target::Pid(pid) => format!("pid {pid}"),
+            Target::Changed { path, .. } => path.display().to_string(),
+            Target::Ref(git_ref) => git_ref.name.clone(),
         }
     }
 
@@ -218,7 +350,7 @@ impl Target {
     /// line number.
     fn found(&self) -> Option<(String, &'static str, usize)> {
         let Target::File { markers, scan, .. } = self else { return None };
-        let scan = scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let scan = lock(scan);
         let hit = scan.found.as_ref()?;
         Some(match &markers[hit.marker] {
             Marker::Text(text) => (text.clone(), "text", hit.line),
@@ -233,7 +365,7 @@ impl Target {
         let mut skipped = false;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let (result, more) = self.probe(left.min(ATTEMPT));
+            let (result, more) = self.probe(left);
             match result {
                 Ok(ready) => return Ok(ready),
                 Err(seen) if Instant::now() >= deadline => {
@@ -257,15 +389,33 @@ impl Target {
         }
     }
 
-    /// `check`, and whether it read a file only in part.
+    /// `check`, and whether it read a file only in part. `limit` is the time left.
     fn probe(&self, limit: Duration) -> (Result<String, String>, bool) {
         match self {
-            Target::File { path, markers, scan } if !markers.is_empty() => {
-                let mut scan = scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let until = Instant::now() + limit.clamp(Duration::from_millis(100), ATTEMPT);
-                scan.read_on(path, markers, until).unwrap_or_else(|error| (Err(seen(error)), false))
+            Target::File { path, markers, scan, quiet }
+                if !markers.is_empty() || quiet.is_some() =>
+            {
+                let mut wanted = None;
+                let mut scan = (!markers.is_empty()).then(|| lock(scan));
+                if let Some(scan) = scan.as_mut() {
+                    let until = Instant::now() + limit.clamp(Duration::from_millis(100), ATTEMPT);
+                    match scan.read_on(path, markers, until) {
+                        Ok((Err(seen), false)) => wanted = Some(seen),
+                        Ok(read) => return read,
+                        Err(error) => return (Err(seen(error)), false),
+                    }
+                }
+                // Markers go first: the file falls quiet only once they have read it all.
+                let Some(quiet) = quiet else { return (Err(wanted.unwrap_or_default()), false) };
+                let last = scan.as_ref().map(|scan| scan.last.as_str());
+                match (quiet.check(path, last), wanted) {
+                    (Ok(ready), _) => (Ok(ready), false),
+                    (Err(seen), Some(wanted)) => (Err(format!("{wanted}; {seen}")), false),
+                    (Err(seen), None) => (Err(seen), false),
+                }
             }
-            _ => (self.check(limit), false),
+            Target::Ref(git_ref) => (git_ref.check(limit.min(GIT)), false),
+            _ => (self.check(limit.min(ATTEMPT)), false),
         }
     }
 
@@ -295,7 +445,7 @@ impl Target {
                 Err(refused.join(", "))
             }
             // Only a wait for markers reads the file; a directory exists as well.
-            Target::File { path, markers, .. } if markers.is_empty() => {
+            Target::File { path, markers, quiet: None, .. } if markers.is_empty() => {
                 fs::metadata(path).map(|_| "exists".into()).map_err(seen)
             }
             Target::File { .. } => self.probe(limit).0,
@@ -306,8 +456,369 @@ impl Target {
                     Ok("exited".into())
                 }
             }
+            Target::Changed { path, before, last, changes } => {
+                // A file whose size, mtime and inode stay the same is hashed once per LOCAL.
+                let mut last = lock(last);
+                let recent = last.as_ref().filter(|(_, hashed)| hashed.elapsed() < LOCAL);
+                let (after, hashed) =
+                    State::read(path, recent.map(|(state, _)| state)).map_err(seen)?;
+                let found = before.diff(&after);
+                let missing = matches!(after, State::Missing);
+                let hashed_at = match last.take() {
+                    Some((_, at)) if !hashed => at,
+                    _ => Instant::now(),
+                };
+                *last = Some((after, hashed_at));
+                if found.is_empty() {
+                    return Err(if missing { "missing" } else { "unchanged" }.into());
+                }
+                let text = summary(&found);
+                *lock(changes) = found;
+                Ok(text)
+            }
+            Target::Ref(git_ref) => git_ref.check(limit),
         }
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The mtime of `meta` in nanoseconds.
+fn mtime(meta: &fs::Metadata) -> i128 {
+    i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
+}
+
+impl State {
+    /// What `path` holds now, following a symlink; a directory's entries are not followed. A
+    /// regular file of 1 MiB or less is hashed, unless `reuse` holds its size, mtime and inode,
+    /// whose hash it takes; the bool says whether it hashed. Other files are never opened.
+    fn read(path: &Path, reuse: Option<&State>) -> io::Result<(State, bool)> {
+        let missing = |error: io::Error| match error.kind() {
+            ErrorKind::NotFound => Ok((State::Missing, false)),
+            _ => Err(error),
+        };
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) => return missing(error),
+        };
+        if meta.is_dir() {
+            let mut entries = BTreeMap::new();
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                // An entry removed after the listing is gone.
+                let Ok(meta) = entry.metadata() else { continue };
+                let entry_state = (meta.file_type(), meta.len(), mtime(&meta), meta.ino());
+                entries.insert(entry.file_name(), entry_state);
+            }
+            return Ok((State::Dir(entries), false));
+        }
+        let (len, mtime, ino) = (meta.len(), mtime(&meta), meta.ino());
+        let mut hash = None;
+        let mut hashed = false;
+        match reuse {
+            Some(State::File { len: l, mtime: m, ino: i, hash: h })
+                if (*l, *m, *i) == (len, mtime, ino) =>
+            {
+                hash = *h;
+            }
+            _ if meta.is_file() && len <= CHUNK => {
+                let mut file = match File::open(path) {
+                    Ok(file) => file,
+                    Err(error) => return missing(error),
+                };
+                let mut bytes = Vec::new();
+                file.by_ref().take(CHUNK + 1).read_to_end(&mut bytes)?;
+                hash = (bytes.len() as u64 <= CHUNK).then(|| dev::fnv1a(&bytes));
+                hashed = true;
+            }
+            _ => {}
+        }
+        Ok((State::File { len, mtime, ino, hash }, hashed))
+    }
+
+    /// What changed from `self` to `after`: for a directory `added NAME`, `removed NAME` and
+    /// `changed NAME` in that order, otherwise one item.
+    fn diff(&self, after: &State) -> Vec<String> {
+        let one = |text: &str| vec![text.to_owned()];
+        match (self, after) {
+            (State::Missing, State::Missing) => Vec::new(),
+            (State::Missing, _) => one("created"),
+            (_, State::Missing) => one("removed"),
+            (State::Dir(old), State::Dir(new)) => {
+                let name =
+                    |verb: &str, name: &OsString| format!("{verb} {}", name.to_string_lossy());
+                let added = new.keys().filter(|key| !old.contains_key(*key));
+                let removed = old.keys().filter(|key| !new.contains_key(*key));
+                let changed = new
+                    .iter()
+                    .filter(|(key, entry)| old.get(*key).is_some_and(|old| old != *entry));
+                let mut changes: Vec<String> = added.map(|key| name("added", key)).collect();
+                changes.extend(removed.map(|key| name("removed", key)));
+                changes.extend(changed.map(|(key, _)| name("changed", key)));
+                changes
+            }
+            (State::Dir(_), _) => one("replaced by a file"),
+            (_, State::Dir(_)) => one("replaced by a directory"),
+            (
+                State::File { len, mtime, ino, hash },
+                State::File { len: new_len, mtime: new_mtime, ino: new_ino, hash: new_hash },
+            ) => {
+                if len != new_len {
+                    vec![format!("size {} → {}", size(*len), size(*new_len))]
+                } else if hash != new_hash {
+                    one("content changed")
+                } else if mtime != new_mtime || ino != new_ino {
+                    one("modified")
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+/// The changes as one line, `added a, b; removed c`, with at most NAMES of them and then
+/// `and N more`.
+fn summary(changes: &[String]) -> String {
+    let mut text = String::new();
+    let mut last = "";
+    for change in changes.iter().take(NAMES) {
+        let (verb, name) = change.split_once(' ').unwrap_or((change, ""));
+        if verb == last {
+            text += ", ";
+        } else {
+            if !text.is_empty() {
+                text += "; ";
+            }
+            text += verb;
+            text += " ";
+            last = verb;
+        }
+        text += name;
+    }
+    if changes.len() > NAMES {
+        text += &format!(" and {} more", changes.len() - NAMES);
+    }
+    text.trim_end().to_owned()
+}
+
+impl Quiet {
+    /// Whether `path` has kept its size, mtime and inode for `after`, counted from its mtime
+    /// or from the check that saw them change, whichever is later; an mtime in the future
+    /// counts only from the check that saw it. `last` is the last line the markers read.
+    fn check(&self, path: &Path, last: Option<&str>) -> Result<String, String> {
+        let meta = fs::metadata(path).map_err(seen)?;
+        let stamp = (meta.len(), mtime(&meta), meta.ino());
+        let now = SystemTime::now();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut seen = lock(&self.seen);
+        let (changed, future) = match *seen {
+            Some((before, at, future)) if before == stamp => (at, future),
+            Some(_) => (now, modified > now),
+            None if modified > now => (now, true),
+            None => (SystemTime::UNIX_EPOCH, false),
+        };
+        *seen = Some((stamp, changed, future));
+        let since = if future { changed } else { modified.max(changed) };
+        let quiet = now.duration_since(since).unwrap_or_default();
+        if quiet < self.after {
+            return Err(format!("{}, written {:.1}s ago", size(meta.len()), quiet.as_secs_f64()));
+        }
+        let mut ready = format!("quiet for {}s: {}", quiet.as_secs(), size(meta.len()));
+        let last =
+            last.map(str::to_owned).or_else(|| last_line(path)).filter(|line| !line.is_empty());
+        if let Some(line) = last {
+            ready += &format!(", last line: {line}");
+        }
+        Ok(ready)
+    }
+}
+
+/// The last line of `path` that is not blank, within its last LINE bytes.
+fn last_line(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    // One byte more, which `text` drops from a line cut at the start.
+    let from = file.metadata().ok()?.len().saturating_sub(LINE as u64 + 1);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(LINE as u64 + 1).read_to_end(&mut bytes).ok()?;
+    let lines = bytes.split(|&byte| byte == b'\n' || byte == b'\r').enumerate();
+    let blank = |line: &[u8]| line.iter().all(u8::is_ascii_whitespace);
+    let (index, line) = lines.filter(|(_, line)| !blank(line)).last()?;
+    Some(text(line, from > 0 && index == 0))
+}
+
+impl GitRef {
+    /// Reads the ref, or takes what git last said until LOCAL, or REMOTE for origin, has
+    /// passed since kit asked it. The first answer is the start; a ref that points elsewhere,
+    /// appeared or went is ready.
+    fn check(&self, limit: Duration) -> Result<String, String> {
+        let mut seen = lock(&self.seen);
+        if seen.next.is_some_and(|next| Instant::now() < next) {
+            return Err(seen.last.clone());
+        }
+        let every = if self.branch.is_some() { REMOTE } else { LOCAL };
+        seen.next = Some(Instant::now() + every);
+        let now = match self.read(limit, seen.from.is_some()) {
+            Ok(now) => now,
+            // A call cut short after an answer keeps that answer as the last thing seen.
+            Err(error) if error == NO_ANSWER && seen.from.is_some() => {
+                return Err(seen.last.clone());
+            }
+            Err(error) => {
+                seen.last = error.clone();
+                return Err(error);
+            }
+        };
+        let short = |sha: &String| sha.chars().take(7).collect::<String>();
+        let from = seen.from.get_or_insert_with(|| now.clone()).clone();
+        let ready = match (&from, &now) {
+            (Some(from), Some(to)) if from != to => {
+                format!("moved {} → {}", short(from), short(to))
+            }
+            (None, Some(to)) => format!("created at {}", short(to)),
+            (Some(from), None) => format!("deleted, was at {}", short(from)),
+            (_, Some(at)) => {
+                seen.last = format!("at {}", short(at));
+                return Err(seen.last.clone());
+            }
+            (None, None) => {
+                seen.last = "missing".into();
+                return Err(seen.last.clone());
+            }
+        };
+        seen.to = Some(now);
+        Ok(ready)
+    }
+
+    /// The commit the ref points at, None when it is missing: `git rev-parse`, or for
+    /// `origin/NAME` `git ls-remote`, which never prompts. Its group is killed when `limit`
+    /// passes while git runs, and output still open GRACE after git exited, as an ssh
+    /// master's, is dropped. A call cut short gives NO_ANSWER, or with `answered` false git's
+    /// first error line before it.
+    fn read(&self, limit: Duration, answered: bool) -> Result<Option<String>, String> {
+        let mut command = Command::new("git");
+        let head = self.branch.as_ref().map(|branch| format!("refs/heads/{branch}"));
+        match &head {
+            Some(head) => command.args(["ls-remote", "origin", head]),
+            None => {
+                command.args(["rev-parse", "--verify", "-q", &format!("{}^{{commit}}", self.name)])
+            }
+        };
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(ssh) = self.ssh {
+            command.env("GIT_SSH_COMMAND", ssh);
+        }
+        command.current_dir(&self.root).stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = process::own_group(&mut command)
+            .spawn()
+            .map_err(|error| format!("starting git: {error}"))?;
+        // The pipes are read without blocking on this thread, so dropping them ends the reads.
+        let (mut out_pipe, mut err_pipe) = (child.stdout.take(), child.stderr.take());
+        let fds =
+            [out_pipe.as_ref().map(AsRawFd::as_raw_fd), err_pipe.as_ref().map(AsRawFd::as_raw_fd)];
+        fds.into_iter().flatten().for_each(nonblocking);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let until = Instant::now() + limit;
+        let mut exited = None;
+        let status = loop {
+            let stop = exited.map_or(until, |(_, at)| at + GRACE);
+            gather(&mut out_pipe, &mut out, stop);
+            gather(&mut err_pipe, &mut err, stop);
+            match exited {
+                Some((status, at)) => {
+                    let closed = out_pipe.is_none() && err_pipe.is_none();
+                    if closed || Instant::now() >= at + GRACE {
+                        break Some(status);
+                    }
+                }
+                None => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = Some((status, Instant::now()));
+                        continue;
+                    }
+                    Ok(None) if Instant::now() < until => {}
+                    // Only a git not yet reaped holds its group id, so only then is it signalled.
+                    Ok(None) => {
+                        process::signal_group(child.id() as i32, libc::SIGKILL);
+                        let _ = child.wait();
+                        gather(&mut err_pipe, &mut err, Instant::now());
+                        break None;
+                    }
+                    Err(error) => return Err(format!("git: {error}")),
+                },
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+        // The first line names the cause, such as ssh's refused connection.
+        let said = err.lines().map(str::trim).find(|line| !line.is_empty());
+        let Some(status) = status else {
+            return Err(match said {
+                Some(said) if !answered => format!("git: {said}; {NO_ANSWER}"),
+                _ => NO_ANSWER.into(),
+            });
+        };
+        match &head {
+            Some(head) if status.success() => Ok(out.lines().find_map(|line| {
+                let (sha, name) = line.split_once('\t')?;
+                (name == head).then(|| sha.to_owned())
+            })),
+            None if status.success() => Ok(Some(out.trim().to_owned())),
+            // rev-parse -q says nothing and exits with 1 for a ref that is missing.
+            None if status.code() == Some(1) && err.trim().is_empty() => Ok(None),
+            _ => match said {
+                Some(said) => Err(format!("git: {said}")),
+                None => Err(format!("git: {status}")),
+            },
+        }
+    }
+}
+
+/// Sets O_NONBLOCK on `fd`.
+fn nonblocking(fd: RawFd) {
+    // SAFETY: fcntl on a pipe kit owns changes only its flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Moves what a non-blocking `pipe` holds now into `bytes`, a chunk at least and no more once
+/// `stop` has passed, so a writer that floods it cannot hold kit; drops the pipe at its end.
+fn gather(pipe: &mut Option<impl Read>, bytes: &mut Vec<u8>, stop: Instant) {
+    let mut chunk = [0; 4096];
+    while let Some(reader) = pipe {
+        match reader.read(&mut chunk) {
+            Ok(read @ 1..) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                if Instant::now() >= stop {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+            _ => *pipe = None,
+        }
+    }
+}
+
+/// `ssh -o BatchMode=yes`, so ssh under `git ls-remote` fails at once where it would ask for
+/// a password or a new host key; None when GIT_SSH_COMMAND, GIT_SSH or core.sshCommand
+/// already says which ssh runs.
+fn ssh_command(root: &Path) -> Option<&'static str> {
+    if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
+        return None;
+    }
+    let mut config = Command::new("git");
+    config.args(["config", "--get", "core.sshCommand"]).current_dir(root).stdin(Stdio::null());
+    let set = config.output().is_ok_and(|output| output.status.success());
+    (!set).then_some("ssh -o BatchMode=yes")
 }
 
 /// An http:// or https:// URL.
