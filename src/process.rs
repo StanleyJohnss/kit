@@ -224,6 +224,14 @@ fn group_exists(pgid: i32) -> bool {
     pgid > 1 && exists(-pgid)
 }
 
+/// Whether kit can still signal a process in the group `pgid`: unlike `group_exists`, a group
+/// left only with processes kit may not signal, such as sudo's, counts as gone, since kit
+/// cannot end them anyway.
+fn group_signalled(pgid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists and may be signalled.
+    pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0
+}
+
 /// Signal 0 to a pid, or to a group as a negative number: whether it exists.
 fn exists(target: i32) -> bool {
     // SAFETY: signal 0 only checks that the target exists and may be signalled.
@@ -360,23 +368,24 @@ pub enum End {
 }
 
 /// Waits for the group's leader, `child`, until `deadline` or a signal, then ends what is left
-/// of its process group. Returns how the wait ended, the leader's status and the seconds until
-/// then.
+/// of its process group: with SIGKILL after the leader exited, else as `stop_group` does, or
+/// with SIGKILL at once when `at_once`. Returns how the wait ended, the leader's status and the
+/// seconds until then.
 pub fn finish(
     child: &mut Child,
     started: Instant,
     deadline: Instant,
+    at_once: bool,
 ) -> Result<(End, ExitStatus, f64)> {
     let pid = child.id() as libc::pid_t;
     let end = wait(pid, deadline);
     let seconds = started.elapsed().as_secs_f64();
-    let status = match end {
-        Ok(End::Exited) => {
-            // Not reaped yet, the leader still names its group: end what it left behind.
-            signal_group(pid, libc::SIGKILL);
-            child.wait().with_context(|| format!("waiting for pid {pid}"))?
-        }
-        _ => stop_group(child)?,
+    let status = if at_once || matches!(end, Ok(End::Exited)) {
+        // Not reaped yet, the leader still names its group: end it with what is left in it.
+        signal_group(pid, libc::SIGKILL);
+        child.wait().with_context(|| format!("waiting for pid {pid}"))?
+    } else {
+        stop_group(child)?
     };
     Ok((end?, status, seconds))
 }
@@ -402,13 +411,13 @@ pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
                 Err(_) => break,
             }
         }
-        if status.is_some() && !group_exists(pid) {
+        if status.is_some() && !group_signalled(pid) {
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
     // Unless it is reaped above, the leader still names its group.
-    if status.is_none() || group_exists(pid) {
+    if status.is_none() || group_signalled(pid) {
         signal_group(pid, libc::SIGKILL);
     }
     match status {

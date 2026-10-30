@@ -848,7 +848,7 @@ fn run_stage(
         let _ = child.wait();
         return Err(error);
     }
-    let finished = process::finish(&mut child, started, started + timeout);
+    let finished = process::finish(&mut child, started, started + timeout, false);
     let forgotten = process::forget(key, pid);
     let (end, status, seconds) = finished?;
     forgotten?;

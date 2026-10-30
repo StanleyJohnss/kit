@@ -374,23 +374,23 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let writer = thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
-    // finish ends ssh's whole group, a ProxyCommand left behind too, also when ssh exits by
-    // itself or the wait fails, and before it reaps ssh, whose pid names the group until then.
-    let (end, exit, _) = process::finish(&mut child, start, deadline)?;
-    let status = match end {
-        End::Exited => Some(exit),
-        End::TimedOut => None,
-        End::Interrupted => interrupted(&path, process::interrupted()),
-    };
+    // finish kills ssh's whole group at once on a timeout or signal, kills what ssh left in it
+    // (a ProxyCommand) when ssh exits by itself, and does so before it reaps ssh, whose pid
+    // names the group until then.
+    let finished = process::finish(&mut child, start, deadline, true);
     // From here a signal stops kit at once, also while it reads a long log; one that came
-    // before still counts.
+    // before still counts, also when finish failed.
     drop(signals);
     let signal = process::interrupted();
     if signal != 0 {
         interrupted(&path, signal);
     }
+    let (end, exit, seconds) = finished?;
+    let status = match end {
+        End::Exited => Some(exit),
+        End::TimedOut | End::Interrupted => None,
+    };
     let _ = writer.join();
-    let seconds = start.elapsed().as_secs_f64();
     let (lines, shown) = read_capped(&path, job.lines)?;
     let outcome = Outcome {
         host: job.host,
