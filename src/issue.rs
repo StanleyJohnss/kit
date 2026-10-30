@@ -452,7 +452,7 @@ fn footer(ctx: &Ctx) -> String {
         return "Filed with kit issue file outside any project.".into();
     };
     let place = project.slug.as_deref().unwrap_or(&project.name);
-    match project.git.then(|| git(&project.root, &["rev-parse", "HEAD"]).ok()).flatten() {
+    match project.git.then(|| git(project.repo_root(), &["rev-parse", "HEAD"]).ok()).flatten() {
         Some(head) => format!("Filed with kit issue file from {place} at {head}."),
         None => format!("Filed with kit issue file from {place}."),
     }

@@ -27,6 +27,7 @@ mod shell;
 mod shot;
 mod site;
 mod slot;
+mod slots;
 mod soundtrack;
 mod ssh;
 mod task;
@@ -79,6 +80,8 @@ enum Command {
     Dev(dev::Command),
     /// Wait until a URL answers, a port accepts connections, a file appears or a process exits.
     Wait(wait::Args),
+    /// Show the machine's load and memory, and who holds kit's slots and the project's locks.
+    Slots,
     /// Gitea pull requests: open, update, show and merge.
     #[command(subcommand)]
     Pr(pr::Command),
@@ -136,6 +139,7 @@ fn main() -> ExitCode {
         Command::Render(args) => render::run(&ctx, args),
         Command::Dev(command) => dev::run(&ctx, command),
         Command::Wait(args) => wait::run(&ctx, args),
+        Command::Slots => slots::run(&ctx),
         Command::Pr(command) => pr::run(&ctx, command),
         Command::Film(command) => film::run(&ctx, command),
         Command::Task(command) => task::run(&ctx, command),
@@ -174,14 +178,29 @@ impl Ctx {
             return Ok(Ctx { json: cli.json, project: None });
         }
         let project = Project::find(&start);
-        // Doctor reports a broken kit.toml itself, and kit sessions does not read it; every
-        // other command stops on it.
-        let reads = !matches!(cli.command, Command::Doctor | Command::Sessions(_));
+        // Doctor reports a broken kit.toml itself, and kit sessions does not read it. The other
+        // commands that never read it warn, so a stray kit.toml in a folder does not stop them;
+        // those that read it stop on it.
         if let Some((path, error)) = project.as_ref().and_then(|project| {
             Some((project.config_path.as_ref()?, project.config_error.as_ref()?))
-        }) && reads
-        {
-            return Err(output::usage(format!("{}: {error}", path.display())));
+        }) {
+            match cli.command {
+                Command::Doctor | Command::Sessions(_) => {}
+                Command::Pr(_)
+                | Command::Issue(_)
+                | Command::Replace(_)
+                | Command::Img(_)
+                | Command::Gallery(_)
+                | Command::Run(_)
+                | Command::Ssh(_)
+                | Command::Wait(_)
+                | Command::Dev(dev::Command::Stop { .. } | dev::Command::Ls)
+                | Command::Film(_)
+                | Command::WebkitCheck(_) => {
+                    eprintln!("kit: warning: {}: {error}; not read here", path.display());
+                }
+                _ => return Err(output::usage(format!("{}: {error}", path.display()))),
+            }
         }
         Ok(Ctx { json: cli.json, project })
     }
