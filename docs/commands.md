@@ -522,12 +522,15 @@ The actions:
   `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
   `chat-dark.png`, `chat-end-light.png` and so on.
 - `clock = "ISO"` fixes the page's `Date` from this step on, as `--clock` does and with its
-  formats: at once in the current document and its same-origin frames (a frame whose content
-  security policy refuses `eval` keeps its clock), and before the scripts of every later
-  document of the tab, over `--clock` and over the moment of an earlier `clock` step. The
-  `clock` steps at the start of the file run before the first page loads, so its first
-  document already sees the moment. A fresh tab, when kit starts the view over, has only
-  `--clock` until the steps run again.
+  formats. The `clock` steps at the start of the file, before any other step, take the place
+  of `--clock` for the whole run, the last one winning, so the first page already sees the
+  moment. A later `clock` step sets the moment at once in the current document and its
+  same-origin frames (a frame whose content security policy refuses `eval` keeps its clock),
+  and in every later document of the tab, where its script runs after kit's own (the clock
+  of `--clock`, consent and `storage`) and before the page's; it replaces the moment of an
+  earlier `clock` step. In a document that had no clock, it installs the clock there, and
+  `performance.now()` goes on from where it stood. When kit starts the view over in a fresh
+  tab, the steps run again from the leading clock.
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
 `timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,

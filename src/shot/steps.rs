@@ -201,9 +201,9 @@ struct Stage {
 
 pub struct Steps {
     on_open: Option<String>,
-    /// The `clock` steps at the start of the file, which run in the fresh tab before the first
-    /// page loads.
-    prelude: Vec<Step>,
+    /// The moment of the last `clock` step at the start of the file, which takes the place of
+    /// `--clock` in the view's setup, so the first page already sees it.
+    clock: Option<page::clock::Clock>,
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
@@ -239,7 +239,7 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
     let base = url::Url::parse(target).map_err(|error| usage(format!("{target}: {error}")))?;
     let first = Stage { label: "the target".into(), url: target.into(), steps: Vec::new() };
     let mut stages = vec![first];
-    let mut prelude = Vec::new();
+    let mut clock = None;
     // Names in lower case, since the Mac's file system ignores case, and their steps.
     let mut names: Vec<(String, usize)> = Vec::new();
     let mut selectors = Vec::new();
@@ -270,8 +270,8 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                 )));
             }
             // Before any other step the tab has no page yet, and the first one sees the clock.
-            Action::Clock(clock) if stages.len() == 1 && stages[0].steps.is_empty() => {
-                prelude.push(step(Action::Clock(clock)));
+            Action::Clock(moment) if stages.len() == 1 && stages[0].steps.is_empty() => {
+                clock = Some(moment);
             }
             Action::Press(_, None) if timeout.is_some() => {
                 return Err(fail("timeout goes with press only with on".into()));
@@ -321,7 +321,7 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
         stages.remove(0);
     }
     let shoots = !names.is_empty();
-    Ok(Steps { on_open: file.on_open, prelude, stages, shoots, selectors })
+    Ok(Steps { on_open: file.on_open, clock, stages, shoots, selectors })
 }
 
 /// The step's key, its value for messages and its action.
@@ -747,7 +747,11 @@ async fn run_view(
     let failures = RefCell::new(Vec::new());
     let notes = RefCell::new(Vec::new());
     let (checked, invalid) = (Cell::new(!check), RefCell::new(None));
-    let setup = &run.plan.load.setup;
+    let mut setup = run.plan.load.setup.clone();
+    if let Some(clock) = &run.steps.clock {
+        setup.clock = Some(clock.clone());
+    }
+    let setup = &setup;
     let view = run.view.get();
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
@@ -762,22 +766,8 @@ async fn run_view(
         run.forget(start);
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
-        // The fresh tab has none of the clock steps' scripts yet; the leading ones go in before
-        // the first page loads.
+        // The fresh tab has none of the mid-run clock steps' scripts.
         run.clock.take();
-        for step in &run.steps.prelude {
-            let Action::Clock(clock) = &step.action else {
-                unreachable!("read puts only clock steps in the prelude")
-            };
-            match run.set_clock(tab, clock).await {
-                Ok(()) => {}
-                Err(Stop::Failed(error)) => {
-                    failures.borrow_mut().push(error.context(step.label.clone()));
-                    return Ok(());
-                }
-                Err(stop) => return Err(stop),
-            }
-        }
         for stage in &run.steps.stages {
             let load = Load {
                 url: stage.url.clone(),
@@ -1192,14 +1182,14 @@ impl Run<'_> {
     }
 
     /// Fixes the page's Date at `clock` in the current document and its same-origin frames, and
-    /// in the tab's later documents in place of the last clock step's.
+    /// in the tab's later documents in place of the last clock step's. The new script goes in
+    /// before the old one goes out, so no document starts without either.
     async fn set_clock(&self, page: &Page, clock: &page::clock::Clock) -> Result<(), Stop> {
         let engine = page.engine();
-        if let Some(id) = self.clock.take() {
-            page.remove_script(&id).await?;
-        }
         let id = page.add_script(page::clock::script(clock, engine)).await?;
-        self.clock.replace(Some(id));
+        if let Some(old) = self.clock.replace(Some(id)) {
+            page.remove_script(&old).await?;
+        }
         let _: bool = evaluate(page, page::clock::now(clock, engine)).await?;
         Ok(())
     }
@@ -1814,8 +1804,8 @@ mod tests {
         let timeout = Duration::from_secs(u64::MAX / 4);
         let stage = || Stage { label: String::new(), url: String::new(), steps: Vec::new() };
         let stages = vec![stage(), stage()];
-        let (prelude, selectors) = (Vec::new(), Vec::new());
-        let steps = Steps { on_open: None, prelude, stages, shoots: false, selectors };
+        let selectors = Vec::new();
+        let steps = Steps { on_open: None, clock: None, stages, shoots: false, selectors };
         let error = steps.view_deadline(timeout).unwrap_err();
         assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
     }
