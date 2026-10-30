@@ -1489,9 +1489,9 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   in the 2 s after, nearest the candidate, moved onto the strongest onset within 80 ms;
 - the tempo: the grid from 88 to 176 BPM, at its best phase, that collects the most onset
   strength over up to 40 s after the slam, then a least-squares line through the onset peaks
-  on its beats over 40 s and over up to 120 s. Each line is kept when within 0.3 BPM of the
-  grid's tempo, or 0.3 × 40 / S over a span of S < 40 s (up to 3 BPM over 4 s), where the grid
-  is coarser, so the tempo agrees with the grid of the drop and `offset`; a whole number when
+  on its beats over 40 s and over up to 120 s. Both lines are kept when within 0.3 BPM of the
+  grid's tempo, or 0.3 × 40 / S when the grid searched a span of S < 40 s (up to 3 BPM over
+  4 s) and is coarser, so the tempo agrees with the grid of the drop and `offset`; a whole number when
   within 0.03 of one. The octave is fixed, so a track felt at 75 reads 150. Trap's kicks on dotted beats make
   the grid at 2/3 of the tempo nearly as strong as the real one, so of two tempos 3:2 apart the
   faster wins when it scores 75 % of the slower;

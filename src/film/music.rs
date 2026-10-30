@@ -8,7 +8,7 @@
 //! log spectrum in 24 bands, 2.9 ms steps) whose peaks are the hits.
 
 use std::f64::consts::PI;
-use std::io::{BufReader, Read};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command as Process};
 
@@ -177,14 +177,21 @@ fn decode(ffmpeg: &Path, path: &Path) -> Result<Vec<f32>> {
         .arg(tools::ffmpeg_url(path));
     command.args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "-"]);
     // The samples are made as ffmpeg writes them: a long track is never held twice, as bytes too.
-    let read = |pipe: ChildStdout| {
-        let mut pipe = BufReader::with_capacity(1 << 16, pipe);
-        let (mut samples, mut sample) = (Vec::new(), [0; 4]);
-        while pipe.read_exact(&mut sample).is_ok() {
-            samples.push(f32::from_le_bytes(sample));
+    // A 64 KB block at a time; the bytes of a sample split between blocks wait for the next.
+    let read = |mut pipe: ChildStdout| {
+        let (mut samples, mut block, mut kept) = (Vec::new(), vec![0; 1 << 16], 0);
+        loop {
+            let end = match pipe.read(&mut block[kept..]) {
+                Ok(0) => return Ok(samples),
+                Ok(n) => kept + n,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let (whole, rest) = block[..end].as_chunks::<4>();
+            samples.extend(whole.iter().map(|&bytes| f32::from_le_bytes(bytes)));
+            kept = rest.len();
+            block.copy_within(end - kept..end, 0);
         }
-        samples.shrink_to_fit();
-        samples
     };
     let samples = match run_read(&mut command, read) {
         Ok(samples) => samples,
@@ -389,15 +396,12 @@ impl Track {
         let (phase, _) = self.phases(slam, searched, span, 0.001);
         let mut first = slam + phase;
         let mut beat = 60.0 / searched;
-        // A line over `span` s counts when within 0.3 BPM of the searched tempo over 40 s or
-        // more, 0.3 × 40 / span over a shorter span, where the search is coarser: over 5 s it
-        // was 0.3 BPM off a 120 track.
-        let close = |line: Line, span: f64| {
-            let near = (60.0 / line.beat - searched).abs() <= 0.3 * (40.0 / span).max(1.0);
-            near.then_some(line)
-        };
-        let line = self.line(first, beat, span_long, 0.03, true);
-        if let Some(line) = line.and_then(|line| close(line, span_long)) {
+        // A line counts when within 0.3 BPM of the searched tempo, 0.3 × 40 / span when the
+        // search spans under 40 s and is coarser: over 5 s it was 0.3 BPM off a 120 track. Both
+        // lines below take this tolerance, so they are judged alike.
+        let tolerance = 0.3 * (40.0 / span_long).max(1.0);
+        let close = |line: &Line| (60.0 / line.beat - searched).abs() <= tolerance;
+        if let Some(line) = self.line(first, beat, span_long, 0.03, true).filter(close) {
             (first, beat) = (line.first, line.beat);
         }
         // A tempo needs hits on several beats, 8 or half the beats of a short span: a steady
@@ -410,7 +414,7 @@ impl Track {
         // must count as the line above does, or the tempo differs from the grid of the drop and
         // the offset.
         let span_x = (self.duration - first - 1.0).min(120.0);
-        let tempo = self.line(first, beat, span_x, 0.03, true).and_then(|line| close(line, span_x));
+        let tempo = self.line(first, beat, span_x, 0.03, true).filter(close);
         let tempo = tempo.map_or(beat, |line| line.beat);
         let mut bpm = round(60.0 / tempo, 2);
         if (bpm - bpm.round()).abs() <= 0.03 {
@@ -609,15 +613,22 @@ fn low_pass(samples: &mut [f32], cutoff: f64) {
 /// Mean power over 20 ms around every `HOP`th sample.
 fn power(samples: &[f32]) -> Vec<f64> {
     let half = SR / 100;
-    let square = |i: usize| f64::from(samples[i]) * f64::from(samples[i]);
+    let energy = |from: usize, to: usize| -> f64 {
+        samples[from..to].iter().map(|&x| f64::from(x) * f64::from(x)).sum()
+    };
+    let sounding = |from: usize, to: usize| samples[from..to].iter().filter(|&&x| x != 0.0).count();
     // A running sum over the window: each hop adds the samples entering it and subtracts those
-    // leaving it.
-    let (mut sum, mut i, mut j) = (0.0, 0, 0);
+    // leaving it. A window of zeros is 0 exactly, whatever the sum kept from loud samples before.
+    let (mut sum, mut live, mut i, mut j) = (0.0, 0, 0, 0);
     (0..samples.len() / HOP)
         .map(|k| {
             let center = k * HOP;
             let (from, to) = (center.saturating_sub(half), (center + half + 1).min(samples.len()));
-            sum += (j..to).map(square).sum::<f64>() - (i..from).map(square).sum::<f64>();
+            sum += energy(j, to) - energy(i, from);
+            live = live + sounding(j, to) - sounding(i, from);
+            if live == 0 {
+                sum = 0.0;
+            }
             (i, j) = (from, to);
             sum.max(0.0) / (to - from) as f64
         })
