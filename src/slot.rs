@@ -118,6 +118,12 @@ pub fn test(count: usize, timeout: Duration) -> Result<Slot> {
     acquire("test", capacity, count.min(capacity), timeout)
 }
 
+/// The one slot of a test stage with `lock = "project"` in the repository that `key` names, so
+/// such stages in its worktrees run one at a time.
+pub fn project(key: &str, timeout: Duration) -> Result<Slot> {
+    acquire(&format!("test-project-{key}"), 1, 1, timeout)
+}
+
 /// The one `kit replace` slot of this user, held from reading the files to renaming over them.
 pub fn replace(timeout: Duration) -> Result<Slot> {
     acquire("replace", 1, 1, timeout)

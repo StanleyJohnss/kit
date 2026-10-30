@@ -85,6 +85,7 @@ struct Stage {
     #[serde(default)]
     env: BTreeMap<String, String>,
     home: Option<Home>,
+    lock: Option<Lock>,
     /// Stages that run first in the same run and must pass.
     #[serde(default)]
     needs: Vec<String>,
@@ -98,6 +99,13 @@ struct Stage {
 #[serde(rename_all = "lowercase")]
 enum Home {
     Temp,
+}
+
+/// `lock = "project"`: one such stage at a time across the repository's worktrees.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Lock {
+    Project,
 }
 
 impl Stage {
@@ -362,6 +370,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
     }
     let stages = with_needs(all, &stages);
+    // The project lock's key: the git directory all worktrees share, or the root without git.
+    let lock_key = match stages.iter().any(|stage| stage.lock.is_some()) {
+        true if project.git => {
+            let common = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+            let common = common.trim();
+            Some(root_hash(&fs::canonicalize(common).unwrap_or_else(|_| common.into())))
+        }
+        true => Some(hash.clone()),
+        false => None,
+    };
     // The commit and tree the stages start on, for the repository's record of runs.
     let before = if project.git { checks::state(root).ok() } else { None };
 
@@ -430,9 +448,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 let key = format!("{pids}{}-{}", std::process::id(), stage.name);
                 let timeout = Duration::from_secs(stage.timeout.unwrap_or(args.timeout));
                 let send = send.clone();
+                let lock_key = lock_key.as_deref();
                 scope.spawn(move || {
                     // A panic still reports, or the loop would wait for this stage forever.
-                    let stage_run = || run_stage(stage, root, &log, &key, timeout);
+                    let stage_run = || run_stage(stage, root, &log, &key, lock_key, timeout);
                     let outcome = panic::catch_unwind(AssertUnwindSafe(stage_run))
                         .unwrap_or_else(|_| Err(anyhow!("the stage's thread panicked")));
                     let _ = send.send((index, log, outcome));
@@ -789,13 +808,15 @@ fn stop_orphans(prefix: &str) -> Result<()> {
     Ok(())
 }
 
-/// Runs one stage under its slots with its output in `log` and its pidfile under `key`, and
-/// ends its whole process group.
+/// Runs one stage under its slots, and with `lock = "project"` under the project lock named by
+/// `lock_key`, with its output in `log` and its pidfile under `key`, and ends its whole process
+/// group.
 fn run_stage(
     stage: &Stage,
     root: &Path,
     log: &Path,
     key: &str,
+    lock_key: Option<&str>,
     timeout: Duration,
 ) -> Result<StageResult> {
     let result = |status, seconds, note| StageResult {
@@ -808,7 +829,16 @@ fn run_stage(
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
-    let _slots = match slot::test(stage.weight, timeout) {
+    // The project lock first, then the machine's slots in the time left: one wait, one deadline.
+    let slots = || -> Result<_> {
+        let project = match (&stage.lock, lock_key) {
+            (Some(Lock::Project), Some(lock_key)) => Some(slot::project(lock_key, timeout)?),
+            _ => None,
+        };
+        let slots = slot::test(stage.weight, timeout.saturating_sub(waited.elapsed()))?;
+        Ok((project, slots))
+    };
+    let _slots = match slots() {
         Ok(slots) => slots,
         Err(error) => {
             let _ = writeln!(&file, "kit: {error:#}");

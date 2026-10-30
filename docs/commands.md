@@ -1780,6 +1780,12 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
   the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
   positive number exits 2.
+- `lock = "project"` lets one such stage run at a time across the repository's worktrees, for
+  suites whose containers or databases have fixed names (box's `suite.sh` lock); it flocks
+  `<state>/slots/test-project-<hash>-0.lock`, where the hash is that of the common git
+  directory, or of the root without git, and waits like the slots. The stage takes this lock
+  before its test slots, both within its timeout, and holds it until its group has ended; a
+  lock that stayed busy ends the stage as busy slots do. Any other value exits 2.
 - `--timeout S`, 600 by default, or the stage's `timeout`, bounds a stage's wait for slots and then its run. A stage that
   runs out of time fails: its group gets SIGTERM, and what is still running 5 s later gets
   SIGKILL. On Ctrl-C, SIGTERM or SIGHUP kit ends every running stage's group the same way and
