@@ -95,6 +95,17 @@ pub fn sources(since: Option<SystemTime>) -> Result<Vec<Source>> {
     Ok(found)
 }
 
+/// One transcript file named by its path: Codex's when its name starts with `rollout-` or it is
+/// compressed, else Claude's.
+pub fn source(path: &Path) -> io::Result<Source> {
+    let path = fs::canonicalize(path)?;
+    let size = fs::metadata(&path)?.len();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let codex = name.starts_with("rollout-") || name.ends_with(".zst");
+    let kind = if codex { Kind::Codex } else { Kind::Claude };
+    Ok(Source { path, kind, size })
+}
+
 fn walk(
     dir: &Path,
     kind: Kind,
