@@ -247,27 +247,60 @@
       if (held || holds || beyond.length > count || !(node instanceof HTMLElement)) continue;
       // What runs past the edge from a box inside it with no child past it is its ::before or
       // ::after, which no walk reaches: the box's scroll extent, towards the end of its own
-      // direction, tells, and the box gets the crop. The scroll sizes are whole pixels, so the
-      // extent must pass the edge by 1 px more. An SVG element's scroll extent is not its
+      // direction, tells, and the box gets the crop. An SVG element's scroll extent is not its
       // drawing's.
-      const start = box.left + node.clientLeft;
-      const extent =
-        style.direction === 'rtl'
-          ? new DOMRect(start + node.clientWidth - node.scrollWidth, box.top, node.scrollWidth, box.height)
-          : new DOMRect(box.left, box.top, start + node.scrollWidth - box.left, box.height);
-      if (past(extent) > 1.5) {
-        const contents = ['::before', '::after']
-          .map((pseudo) => [pseudo, getComputedStyle(node, pseudo).content])
-          .filter(([, content]) => !['none', 'normal'].includes(content));
-        // Whether a pseudo-element shows content, for what overflow-x on html and body cuts
-        // off: an empty string is decoration.
-        const says = contents.length
-          ? contents.some(([, content]) => /[^"\s]/.test(content))
+      const extent = extentOf(node, box, style);
+      if (past(extent) > 0.5) {
+        const pseudos = pseudosOf(node);
+        // With both drawn, the one past the edge is the one whose removal brings the extent
+        // back; when neither alone does, both are named.
+        const alone = (pseudo) => !passesWithout(node, pseudo, box, style);
+        const passing = pseudos.length > 1 ? pseudos.filter(alone) : pseudos;
+        const named = passing.length ? passing : pseudos;
+        // Whether the pseudo-element past the edge shows content, for what overflow-x on html
+        // and body cuts off: an empty string or a hidden one is decoration.
+        const says = named.length
+          ? named.some((pseudo) => {
+              const look = getComputedStyle(node, pseudo);
+              return look.visibility !== 'hidden' && /[^"\s]/.test(look.content);
+            })
           : undefined;
-        const pseudo = contents.map(([pseudo]) => pseudo).join('/');
-        beyond.push({ node, pseudo, says, rect: extent, box });
+        beyond.push({ node, pseudo: named.join('/'), says, rect: extent, box });
       }
     }
+  };
+  // An element's scroll extent from its own box. Scroll sizes are whole pixels, measured from
+  // the box's edges snapped to pixels, so the start is snapped too: what passes the edge by
+  // more than half a pixel, and so scrolls the page by 1 px, shows past it by 1 px.
+  const extentOf = (node, box, style) => {
+    const start = Math.round(box.left) + node.clientLeft;
+    return style.direction === 'rtl'
+      ? new DOMRect(start + node.clientWidth - node.scrollWidth, box.top, node.scrollWidth, box.height)
+      : new DOMRect(box.left, box.top, start + node.scrollWidth - box.left, box.height);
+  };
+  // The pseudo-elements of an element that make a box.
+  const pseudosOf = (node) =>
+    ['::before', '::after'].filter((pseudo) => {
+      const look = getComputedStyle(node, pseudo);
+      return !['none', 'normal'].includes(look.content) && look.display !== 'none';
+    });
+  // Whether the element's extent still passes the edge without one of its pseudo-elements, for a
+  // moment and for the element alone: a constructed stylesheet, which no mutation observer
+  // sees, hides it by the element's path. In a shadow root, which the path does not reach, it
+  // answers yes.
+  const passesWithout = (node, pseudo, box, style) => {
+    if (node.getRootNode() !== document) return true;
+    let path = '';
+    for (let element = node; element !== root; element = element.parentElement) {
+      path = ` > :nth-child(${[...element.parentElement.children].indexOf(element) + 1})${path}`;
+    }
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`:root${path}${pseudo} { display: none !important; }`);
+    const sheets = [...document.adoptedStyleSheets];
+    document.adoptedStyleSheets = [...sheets, sheet];
+    const passes = past(extentOf(node, box, style)) > 0.5;
+    document.adoptedStyleSheets = sheets;
+    return passes;
   };
   if (overflow > 0 || cutOff) walk(root, false);
   // What body cuts off matters when it is content: a visible box that holds text or media, not

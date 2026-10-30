@@ -1,15 +1,10 @@
 // Whether an element is the box of screen-reader text, as an sr-only class draws it, for kit
 // probe and kit site check: it clips its content and shows none of it, being under 2 px, cut to
 // no area by `clip: rect(...)`, or by a `clip-path: inset(...)` of 50% or more. Padding can make
-// the box larger than 2 px. The root is never one, nor is a body whose overflow belongs to the
-// viewport, as an app shell's `overflow: hidden` on a body of no height.
+// the box larger than 2 px. <html> and <body> never are, as an app shell's of no height with
+// `overflow: hidden`, whose content is a fixed box.
 (element) => {
-  const root = document.documentElement;
-  if (element === root) return false;
-  if (element === document.body) {
-    const outer = getComputedStyle(root);
-    if (outer.overflowX === 'visible' && outer.overflowY === 'visible') return false;
-  }
+  if (element === document.documentElement || element === document.body) return false;
   const style = getComputedStyle(element);
   const clips =
     style.overflowX !== 'visible' ||
