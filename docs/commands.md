@@ -3141,24 +3141,28 @@ is 50, or 5 journal entries for each `--status` unit:
   shape the output, is printed and exits 1.
 - `--status U`, repeated for more units, runs `systemctl [--user] show` once for all of them
   and prints a line for each unit: `nginx active (running) since 2026-10-30 09:00:01 MSK, pid
-  811, 42M, 0 restarts`, the ActiveState and SubState, since when (the time it became active,
-  or inactive for a down unit, on the host's clock), the main pid, the memory, the restarts
-  and a LoadState other than `loaded` (`masked`), each part only when systemd has it. A unit
-  whose file was removed while it still runs ends in ` (unit file gone)`; any other unit
-  systemd does not know prints `nosuch not-found`. Under each known unit come its last N
-  journal entries (`journalctl --no-pager -o short-iso [--user] --unit=U -n N`, N 5 unless
-  `--lines` is given), indented by two spaces, without the `-- Boot ID --` lines. A unit is
-  down when it is inactive, failed, deactivating or not found; active, reloading and
-  activating count as up. When a unit is down, the host prints `kit: not active: a, b` last
-  and kit exits 1 with `HOST: a unit is not active`; a failing systemctl or journalctl prints
-  its error and exits 1.
+  811, 42M, 0 restarts`, the ActiveState and SubState, since when (the time an active or
+  reloading unit became active, or an inactive or failed one inactive, on the host's clock),
+  the main pid, the memory, the restarts and a LoadState other than `loaded` (`masked`), each
+  part only when systemd has it. A unit whose file was removed while it still runs or after
+  it failed ends in ` (unit file gone)`; any other unit systemd does not know prints
+  `nosuch not-found`. Under each known unit come its last N journal entries
+  (`journalctl --no-pager -o short-iso [--user] --unit=U -n N`, N 5 unless `--lines` is
+  given), indented by two spaces, without the `-- Boot ID --` lines. A unit is down when it is
+  inactive, failed, deactivating, activating in `auto-restart` (waiting to restart after a
+  failure) or not found; the other states count as up. When a unit is down, the host prints
+  `kit: not active: a, b` last and exits 4, and kit exits 1 with `HOST: not active: a, b`. A
+  name that systemctl refuses, such as a template's `getty@.service`, fails the call for all
+  units, so kit then asks for each unit alone: the bad one prints systemctl's error, the
+  others their lines, and kit exits 1, as for a failing journalctl. A name with `*`, `?` or
+  `[` exits 2: systemctl would expand the pattern to units kit cannot pair with names.
 - `--ps` lists the processes busiest first, from
-  `ps -ww -eo pid,ppid,user,pcpu,pmem,etime,args --sort=-pcpu,-rss`, with each command cut to
-  200 characters: the header, then the first N rows, then `(M more; the first N shown)` when
-  there were more. kit hides its own `sh` and the processes it started; the sshd processes of
+  `ps -ww -eo pid,ppid,user,pcpu,pmem,etime,args --sort=-pcpu,-rss`: the header, then the
+  first N rows with each command cut to 200 characters after `--grep` matched the whole row,
+  then `(M more; the first N shown)` when there were more. kit hides its own `sh` and the processes it started; the sshd processes of
   its connection (`sshd: USER [priv]`, `sshd: USER@notty`), and a login shell that did not
-  replace itself with `sh`, stay in the list. It needs the procps `ps`: on another, such as BusyBox's, it prints
-  `kit: --ps needs the procps ps` and exits 1.
+  replace itself with `sh`, stay in the list. It needs the procps `ps`: on another, such as
+  BusyBox's, it prints `kit: --ps needs the procps ps` and exits 1.
 - `--containers` lists the docker containers, running or not, newest first, from
   `docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.RunningFor}}'`:
   the header `NAMES STATUS IMAGE CREATED`, the first N rows, then
@@ -3200,8 +3204,8 @@ ssh active (running) since 2026-10-15 06:39:53 MSK, pid 381473, 22M, 0 restarts
   2026-10-30T22:28:48+0300 web sshd[1245126]: pam_unix(sshd:session): session opened for user deploy(uid=1000) by (uid=0)
 nosuch not-found
 kit: not active: nosuch
-web read exit 3 after 0.9s: 4 lines, 254 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212847.log
-kit: web: a unit is not active
+web read exit 4 after 0.9s: 4 lines, 254 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212847.log
+kit: web: not active: nosuch
 $ kit ssh read web --ps --grep 'sshd: '
     PID    PPID USER     %CPU %MEM     ELAPSED COMMAND
     107       1 root      0.0  0.0       00:00 sshd: deploy [priv]

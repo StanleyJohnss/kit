@@ -292,6 +292,10 @@ fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
     if args.status.iter().any(String::is_empty) {
         return Err(usage("--status: empty"));
     }
+    // systemctl expands a pattern to any number of units, which kit cannot pair with names.
+    if let Some(unit) = args.status.iter().find(|unit| unit.contains(['*', '?', '['])) {
+        return Err(usage(format!("--status {unit}: a pattern; name each unit")));
+    }
     let mut seen = std::collections::HashSet::new();
     args.status.retain(|unit| seen.insert(unit.clone()));
     let command = remote_command(&args);
@@ -313,16 +317,19 @@ fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
         },
     };
     let result = execute(ctx, job, out.as_deref());
-    let code = result.as_ref().err().and_then(exited);
+    let Some(exited) = result.as_ref().err().and_then(exited) else {
+        return result;
+    };
     // `--file` without `--grep` exits 64 for a directory, which has no last lines.
-    if let (Some(path), None, Some(64)) = (&args.file, &args.grep, code) {
+    if let (Some(path), None, 64) = (&args.file, &args.grep, exited.code) {
         return Err(usage(format!(
             "{host}: --file {path} is a directory; use --ls {path}, or --grep to search its files"
         )));
     }
-    // `--status` exits 3 when a unit is down, after its `kit: not active: a, b` line.
-    if !args.status.is_empty() && code == Some(3) {
-        bail!("{host}: a unit is not active");
+    // `--status` exits 4 when a unit is down, after its last line `kit: not active: a, b`.
+    if !args.status.is_empty() && exited.code == 4 {
+        let down = exited.last.as_deref().and_then(|line| line.strip_prefix("kit: not active: "));
+        bail!("{host}: not active: {}", down.unwrap_or("a unit"));
     }
     result
 }
@@ -350,11 +357,11 @@ fn remote_command(args: &ReadArgs) -> String {
         format!(
             "case $(ps -V 2>&1) in *procps*) ;; *) echo 'kit: --ps needs the procps ps' >&2; \
              exit 1 ;; esac\n{}",
-            rows(args, Some(PS), ps)
+            rows(args, Some(PS), PS_CUT, ps)
         )
     } else if args.containers {
         let format = r"table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.RunningFor}}";
-        rows(args, None, &format!("docker ps -a --format {}", quote(format)))
+        rows(args, None, "", &format!("docker ps -a --format {}", quote(format)))
     } else {
         unreachable!("clap requires a source: --unit, --status, --container, --file, --ls, ...")
     }
@@ -640,8 +647,8 @@ awk '{HUMAN} /^MemTotal:/ {{ t = $2 }} /^MemAvailable:/ {{ a = $2 }} /^SwapTotal
 /// `--status`: for each unit a line from `systemctl show`, `UNIT ACTIVE (SUB) since TIME, pid
 /// P, MEMORY, N restarts, LOAD` with the parts systemd knows and a LoadState other than
 /// `loaded`, or `UNIT not-found`, then its last journal entries, indented. A unit that is
-/// inactive, failed, deactivating or not found is down: the script prints
-/// `kit: not active: a, b` and exits 3, or 1 when systemctl or journalctl failed.
+/// inactive, failed, deactivating, restarting after a failure or not found is down: the script
+/// prints `kit: not active: a, b` last and exits 4, or 1 when systemctl or journalctl failed.
 fn status(args: &ReadArgs) -> String {
     let units: Vec<String> = args.status.iter().map(|unit| quote(unit)).collect();
     let units = units.join(" ");
@@ -655,10 +662,11 @@ fn status(args: &ReadArgs) -> String {
     let state = format!(
         r#"awk '{HUMAN} BEGIN {{ RS = ""; FS = "\n" }}
 {{ split("", v); for (i = 1; i <= NF; i++) {{ k = $i; sub(/=.*/, "", k); v[k] = substr($i, length(k) + 2) }}
-a = v["ActiveState"]; load = v["LoadState"]; down = a ~ /^(inactive|failed|deactivating)?$/
-if (load == "not-found" && down) {{ print 3, "not-found"; next }}
-line = a " (" v["SubState"] ")"
-t = down ? v["InactiveEnterTimestamp"] : a == "active" || a == "reloading" ? v["ActiveEnterTimestamp"] : ""
+a = v["ActiveState"]; s = v["SubState"]; load = v["LoadState"]
+down = (a ~ /^(inactive|failed|deactivating)?$/) || (a == "activating" && s == "auto-restart")
+if (load == "not-found" && a ~ /^(inactive)?$/) {{ print 3, "not-found"; next }}
+line = a " (" s ")"
+t = a == "inactive" || a == "failed" ? v["InactiveEnterTimestamp"] : a == "active" || a == "reloading" ? v["ActiveEnterTimestamp"] : ""
 sub(/^[A-Z][a-z][a-z] /, "", t)
 if (t != "" && t != "n/a") line = line " since " t
 if (v["MainPID"] + 0 > 0) line = line ", pid " v["MainPID"]
@@ -668,15 +676,27 @@ if (load == "not-found") line = line " (unit file gone)"
 else if (load != "loaded") line = line ", " load
 print (down ? 1 : 0), line }}'"#
     );
-    // The loop reads awk's lines from a here-document, which journalctl must not read, so it
-    // gets /dev/null.
+    // One systemctl call fails for all units when one name is invalid, such as a template's
+    // `x@.service`; then each unit gets a call of its own, and code 2 marks the unit whose call
+    // failed after its error. The loop reads awk's lines from a here-document, which
+    // journalctl must not read, so it gets /dev/null.
     let journal = journalctl(args, "\"$u\"");
     format!(
-        "p=$(systemctl{user} show --no-pager -p {properties} -- {units}) || exit 1\n\
-         r=$(printf '%s\\n' \"$p\" | {state}) || exit 1\n\
+        "show() {{ systemctl{user} show --no-pager -p {properties} -- \"$@\"; }}\n\
+         state() {{ printf '%s\\n' \"$1\" | {state}; }}\n\
+         if p=$(show {units} 2>/dev/null); then\n\
+         r=$(state \"$p\") || exit 1\n\
+         else\n\
+         r=\n\
+         for u in {units}; do\n\
+         if p=$(show \"$u\"); then x=$(state \"$p\") || exit 1; else x=2; fi\n\
+         r=\"$r$x\n\"\n\
+         done\n\
+         fi\n\
          down= err=\n\
          for u in {units}; do\n\
          IFS=' ' read -r c x || {{ err=1; break; }}\n\
+         [ \"$c\" = 2 ] && {{ err=1; continue; }}\n\
          printf '%s %s\\n' \"$u\" \"$x\"\n\
          case $c in 1|3) down=\"$down${{down:+, }}$u\" ;; esac\n\
          [ \"$c\" = 3 ] && continue\n\
@@ -687,24 +707,26 @@ print (down ? 1 : 0), line }}'"#
          EOF\n\
          [ -z \"$down\" ] || echo \"kit: not active: $down\" >&2\n\
          [ -z \"$err\" ] || exit 1\n\
-         [ -z \"$down\" ] || exit 3",
+         [ -z \"$down\" ] || exit 4",
         args.lines()
     )
 }
 
-/// The awk program of `--ps` that drops kit's own shell and the processes it started, and cuts
-/// each command to 200 characters. The rows come busiest first, so a parent may come after its
-/// child, and awk reads them all before it prints any.
+/// The awk program of `--ps` that drops kit's own shell and the processes it started. The rows
+/// come busiest first, so a parent may come after its child, and awk reads them all before it
+/// prints any.
 const PS: &str = r#"awk -v me=$$ 'NR == 1 { print; next } { n++; row[n] = $0; up[$1] = $2 }
 END { for (i = 1; i <= n; i++) { $0 = row[i]; p = $1
 for (d = 0; d < 64 && p != "" && p != me; d++) p = up[p]
-if (p == me) continue
-match($0, /^ *[0-9]+ +[0-9]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /)
-print substr($0, 1, RLENGTH + 200) } }'"#;
+if (p != me) print row[i] } }'"#;
+
+/// The awk statements of `--ps` that cut a row's command to 200 characters.
+const PS_CUT: &str = "match($0, /^ *[0-9]+ +[0-9]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /); $0 = substr($0, 1, RLENGTH + 200); ";
 
 /// `--ps` and `--containers`: the header and the first N rows of `command`'s table, after
-/// `prepare` and with `--grep` the rows that grep matches, then `(M more; the first N shown)`.
-fn rows(args: &ReadArgs, prepare: Option<&str>, command: &str) -> String {
+/// `prepare` and with `--grep` the rows that grep matches, each passed through the awk
+/// statements `cut`, then `(M more; the first N shown)`.
+fn rows(args: &ReadArgs, prepare: Option<&str>, cut: &str, command: &str) -> String {
     let lines = args.lines();
     let mut stages = vec![("p", command.to_string())];
     if let Some(prepare) = prepare {
@@ -716,7 +738,7 @@ fn rows(args: &ReadArgs, prepare: Option<&str>, command: &str) -> String {
     stages.push((
         "n",
         format!(
-            r#"awk 'NR == 1 || ++k <= {lines} {{ print; next }} {{ more++ }} END {{ if (more) print "(" more " more; the first {lines} shown)" }}'"#
+            r#"awk 'NR == 1 {{ print; next }} ++k <= {lines} {{ {cut}print; next }} {{ more++ }} END {{ if (more) print "(" more " more; the first {lines} shown)" }}'"#
         ),
     ));
     let stages: Vec<(&str, &str)> =
@@ -752,6 +774,8 @@ struct Exited {
     host: String,
     what: &'static str,
     code: i32,
+    /// The last line of the output, which a read's command can end with its own message.
+    last: Option<String>,
 }
 
 impl std::fmt::Display for Exited {
@@ -762,9 +786,9 @@ impl std::fmt::Display for Exited {
 
 impl std::error::Error for Exited {}
 
-/// The exit code of a script or command that `execute` failed for.
-fn exited(error: &anyhow::Error) -> Option<i32> {
-    error.downcast_ref::<Exited>().map(|exited| exited.code)
+/// The exit of a script or command that `execute` failed for.
+fn exited(error: &anyhow::Error) -> Option<&Exited> {
+    error.downcast_ref::<Exited>()
 }
 
 /// Runs the job over ssh, saves its output to `--out` or a new log, prints the output's first
@@ -880,7 +904,10 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
                 outcome.host
             )
         }
-        (_, Some(code)) => Err(Exited { host: outcome.host, what, code }.into()),
+        (_, Some(code)) => {
+            let last = outcome.shown.last().cloned();
+            Err(Exited { host: outcome.host, what, code, last }.into())
+        }
         (Some(status), None) => bail!("{}: ssh {}", outcome.host, signalled(status)),
     }
 }
