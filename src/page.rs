@@ -851,25 +851,35 @@ pub const SHOWN: &str = "  const shown = (node) => {
     return box.width > 0 && box.height > 0 && style.visibility !== 'hidden';
   };";
 
-/// `deep(css)`: the elements that match a selector list in the document and every open shadow
-/// root, as Playwright's CSS engine finds them. A descendant combinator crosses into a shadow
-/// root (`x-form button`), while `>`, `+` and `~` stay inside one tree: each complex selector
-/// splits at its top-level spaces, the element matches the last part, and its ancestors, a
-/// shadow root's host included, match the earlier parts in order.
-pub const DEEP: &str = r#"  const deep = (css) => {
+/// `up(node)`, an element's parent in the composed tree: its parent element, or the host of the
+/// shadow root it tops. `deep(css)`: the elements that match a selector list, the document's
+/// matches first, as `querySelectorAll` gives them, then those in open shadow roots, as
+/// Playwright's CSS engine finds them: a descendant combinator and `>` go up the composed tree
+/// (`x-form button`), while `+` and `~` stay inside one tree. A selector kit cannot split
+/// gives the document's matches only.
+pub const DEEP: &str = r#"  const up = (node) => node.parentElement ?? node.parentNode?.host ?? null;
+  const deep = (css) => {
+    const found = [...document.querySelectorAll(css)];
+    // Each complex selector as its compounds, each with the combinator before it.
     const lists = [];
-    let parts = [];
+    let steps = [];
     let part = '';
+    let how = null;
     let depth = 0;
     let quote = null;
-    const end = () => {
-      if (part.trim()) parts.push(part.trim());
+    const push = () => {
+      if (part) steps.push({ css: part, how });
+      if (part) how = null;
       part = '';
     };
     for (let at = 0; at < css.length; at++) {
       const char = css[at];
       if (char === '\\') {
-        part += char + (css[++at] ?? '');
+        // A hex escape takes up to six digits and one space after them.
+        const hex = /^[0-9a-fA-F]{1,6}\s?/.exec(css.slice(at + 1));
+        const length = hex ? hex[0].length : 1;
+        part += css.slice(at, at + 1 + length);
+        at += length;
         continue;
       }
       if (quote) {
@@ -881,40 +891,50 @@ pub const DEEP: &str = r#"  const deep = (css) => {
       } else if (char === ']' || char === ')') {
         depth--;
       } else if (!depth && char === ',') {
-        end();
-        lists.push(parts);
-        parts = [];
+        push();
+        lists.push(steps);
+        [steps, how] = [[], null];
         continue;
       } else if (!depth && /\s/.test(char)) {
-        while (/\s/.test(css[at + 1] ?? '')) at++;
-        const next = css[at + 1] ?? ',';
-        if (part && !'>+~'.includes(part[part.length - 1]) && !'>+~,'.includes(next)) end();
-        else if (part) part += ' ';
+        push();
+        if (steps.length && !how) how = ' ';
+        continue;
+      } else if (!depth && '>+~'.includes(char)) {
+        push();
+        how = char;
         continue;
       }
       part += char;
     }
-    end();
-    lists.push(parts);
-    const up = (node) => node.parentElement ?? node.parentNode?.host ?? null;
-    const fits = (node, parts) => {
-      if (!node.matches(parts[parts.length - 1])) return false;
-      let at = node;
-      for (let index = parts.length - 2; index >= 0; index--) {
-        do at = up(at);
-        while (at && !at.matches(parts[index]));
-        if (!at) return false;
+    push();
+    lists.push(steps);
+    const fits = (node, index, steps) => {
+      if (!node.matches(steps[index].css)) return false;
+      if (index === 0) return true;
+      const how = steps[index].how;
+      if (how === '>' || how === '+') {
+        const next = how === '>' ? up(node) : node.previousElementSibling;
+        return !!next && fits(next, index - 1, steps);
       }
-      return true;
-    };
-    const found = [];
-    const walk = (root) => {
-      for (const node of root.querySelectorAll('*')) {
-        if (lists.some((parts) => parts.length && fits(node, parts))) found.push(node);
-        if (node.shadowRoot) walk(node.shadowRoot);
+      const next = how === '~' ? (at) => at.previousElementSibling : up;
+      for (let at = next(node); at; at = next(at)) {
+        if (fits(at, index - 1, steps)) return true;
       }
+      return false;
     };
-    walk(document);
+    try {
+      const last = lists.map((steps) => steps[steps.length - 1].css).join(', ');
+      const walk = (root) => {
+        for (const node of root.querySelectorAll('*')) {
+          if (!node.shadowRoot) continue;
+          for (const match of node.shadowRoot.querySelectorAll(last)) {
+            if (lists.some((steps) => fits(match, steps.length - 1, steps))) found.push(match);
+          }
+          walk(node.shadowRoot);
+        }
+      };
+      walk(document);
+    } catch {}
     return found;
   };"#;
 

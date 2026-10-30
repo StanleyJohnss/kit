@@ -426,9 +426,10 @@ shot = "sent"
 ```
 
 The selectors of actions, `wait` and checks match in the document and in every open shadow
-root, as Playwright's do: a space, the descendant combinator, crosses into a shadow root, so
-`x-form button` finds a button in the shadow root of `x-form`, while `>`, `+` and `~` stay
-inside one tree. `click-text` finds text in open shadow roots too.
+root, as Playwright's do, the document's matches first: a space, the descendant combinator,
+and `>` cross from an element at the top of a shadow root to its host, so `x-form button`
+finds a button in the shadow root of `x-form`, while `+` and `~` stay inside one tree.
+`click-text` finds text in open shadow roots too.
 
 The actions:
 
@@ -447,8 +448,11 @@ The actions:
 - `click = "CSS"` clicks the middle of the first match once it is visible, enabled, scrolled
   into view and neither covered by another element nor off the screen, as Playwright's click
   waits; a link that wraps onto two lines gets the middle of its first line. Enabled means
-  that neither the element nor the button it sits in is `:disabled` and that neither it nor
-  an ancestor has `aria-disabled="true"` (a nearer `aria-disabled="false"` ends the search).
+  that neither the element nor the button, checkbox or radio it sits in (across shadow roots)
+  is `:disabled`, and for a native control or an element with an interactive role (button,
+  checkbox, link, menuitem, option, radio, switch, tab, textbox, combobox), that neither it
+  nor an ancestor has `aria-disabled="true"` (a nearer `aria-disabled="false"` ends the
+  search).
   `click-text = "..."` clicks the innermost visible element whose text contains the string,
   ignoring case and runs of spaces. `hover = "CSS"` moves the mouse there the same way, and
   does not wait for an enabled element.
@@ -463,8 +467,9 @@ The actions:
   the text, with input and change events, once the select is enabled and holds the option
   enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an
   element with its role and `aria-checked`, or the label of such an input) only when its state
-  differs and once it is enabled, and fail when the click did not change it within 5 seconds,
-  so a page that sets `aria-checked` after a request passes; a click that navigates, as on a
+  differs and once it is enabled as `click` means it, and fail when the click did not change
+  it within the step's limit, so a page that sets `aria-checked` after a request passes; a
+  click that navigates, as on a
   checkbox whose change submits its form, is done.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;

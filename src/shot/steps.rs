@@ -1264,7 +1264,7 @@ struct Checkable {
 }
 
 /// Checks or unchecks a checkbox or radio, with a click only when its state differs, and fails
-/// when the click did not change it within `CHECK_TIMEOUT`: a page may set the state after a
+/// when the click did not change it by the step's deadline: a page may set the state after a
 /// request. A click that navigates, as a checkbox whose change submits its form does, is done.
 async fn tick(
     page: &Page,
@@ -1283,40 +1283,50 @@ async fn tick(
     acting();
     page.cdp()?.click(Point::new(x, y)).await?;
     // The control CHECKABLE kept, which a new document does not have; it stays until the state
-    // is the wanted one.
+    // is the wanted one or the control left the document. Once it did, the target is found
+    // again.
     let script = format!(
         "(() => {{
 {TICKED}
   const control = window.kitTicked;
   if (!control) return null;
-  if (!control.isConnected) return 'replaced';
-  const checked = ticked(control);
-  if (checked === {checked}) delete window.kitTicked;
+  const checked = control.isConnected ? ticked(control) : 'replaced';
+  if (checked === {checked} || checked === 'replaced') delete window.kitTicked;
   return checked;
 }})()"
     );
-    let until = Instant::now() + CHECK_TIMEOUT;
+    let mut replaced = false;
     loop {
         if watch.pending().is_some() {
             return Ok(());
         }
-        let after = match evaluate(page, script.clone()).await {
-            Ok(serde_json::Value::Bool(after)) => after,
-            Ok(serde_json::Value::Null) | Err(Stop::Reloaded(None)) => return Ok(()),
-            Ok(_) => {
+        let kept = match replaced {
+            true => None,
+            false => match evaluate(page, script.clone()).await {
+                Ok(serde_json::Value::Bool(after)) => Some(after),
+                Ok(serde_json::Value::Null) | Err(Stop::Reloaded(None)) => return Ok(()),
+                Ok(_) => None,
+                Err(stop) => return Err(stop),
+            },
+        };
+        replaced = kept.is_none();
+        let after = match kept {
+            Some(after) => after,
+            None => {
                 let script = format!("{TICKED}\n{}", CHECKABLE.replace("WANT", "null"));
-                match find::<Checkable>(page, None, target, &script, until, None).await {
+                match find::<Checkable>(page, None, target, &script, deadline, None).await {
                     Ok(after) => after.checked,
                     Err(Stop::Reloaded(None)) => return Ok(()),
                     Err(stop) => return Err(stop),
                 }
             }
-            Err(stop) => return Err(stop),
         };
         if after == checked {
             return Ok(());
         }
-        if Instant::now() >= until {
+        if Instant::now() >= deadline {
+            // Nothing reads the kept control after a failed step.
+            let _ = evaluate::<bool>(page, "delete window.kitTicked".into()).await;
             let state = if after { "checked" } else { "unchecked" };
             return Err(Stop::Failed(anyhow!("the click left it {state}")));
         }
@@ -1377,7 +1387,7 @@ async fn find<T: DeserializeOwned>(
     // Whether the element exists, and the action's value: null while the element is hidden, or
     // while `why` says what else it waits for.
     let script = format!(
-        "(() => {{\n  const target = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n{FIND}\n  if (!element) return [false, null, null];\n  \
+        "(() => {{\n  const target = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n{DISABLED}\n{FIND}\n  if (!element) return [false, null, null];\n  \
          let why = null;\n{POINT}\n  const value = (() => {{\n  {action}\n}})();\n  return [true, value, why];\n}})()"
     );
     loop {
@@ -1564,23 +1574,46 @@ const FIND: &str = "  let element = null;
     const has = (node) =>
       (node.innerText || '').replace(/\\s+/g, ' ').toLowerCase().includes(text);
     const all = deep('body *').filter((node) => shown(node) && has(node));
-    element = all.find((node) => !all.some((other) => other !== node && node.contains(other))) || null;
+    // Innermost in the composed tree, so a shadow root's element beats its host's ancestors.
+    const holds = (outer, node) => {
+      for (let at = up(node); at; at = up(at)) if (at === outer) return true;
+      return false;
+    };
+    element = all.find((node) => !all.some((other) => holds(node, other))) || null;
   }";
 
-/// The middle of a visible and enabled element, scrolled to the middle of the viewport, for a
-/// mouse click. Waits, as Playwright does, while another element covers that point or it is off
-/// the screen, and while the element or the button it sits in is `:disabled`, or it or an
-/// ancestor, a shadow root's host included, has `aria-disabled=true` (a nearer `false` ends the
-/// search).
-const CLICK: &str = "if (!shown(element)) return null;
-  const aria = (node) => {
-    for (; node; node = node.parentElement ?? node.parentNode?.host ?? null) {
-      const value = node.getAttribute('aria-disabled');
+/// `disabled(element)`, whether a click on an element meets a disabled control, as Playwright's
+/// `enabled` state: the element, or the button, checkbox or radio it sits in (a shadow root's
+/// host counts as a parent), is `:disabled`, or is an interactive one with `aria-disabled=true`
+/// on it or an ancestor, where a nearer `aria-disabled=false` ends the search.
+const DISABLED: &str = "  const disabled = (element) => {
+    let control = element;
+    if (!element.matches('input, textarea, select')) {
+      for (let at = element; at; at = up(at)) {
+        if (at.matches('button, [role=button], [role=checkbox], [role=radio]')) {
+          control = at;
+          break;
+        }
+      }
+    }
+    if (control.matches(':disabled')) return true;
+    const interactive = 'button, input, select, textarea, option, a[href], [role=button], ' +
+      '[role=checkbox], [role=link], [role=menuitem], [role=menuitemcheckbox], ' +
+      '[role=menuitemradio], [role=option], [role=radio], [role=switch], [role=tab], ' +
+      '[role=textbox], [role=combobox]';
+    if (!control.matches(interactive)) return false;
+    for (let at = control; at; at = up(at)) {
+      const value = at.getAttribute('aria-disabled');
       if (value === 'true' || value === 'false') return value === 'true';
     }
     return false;
-  };
-  if (element.matches(':disabled') || element.closest('button:disabled') || aria(element)) {
+  };";
+
+/// The middle of a visible and enabled element, scrolled to the middle of the viewport, for a
+/// mouse click. Waits, as Playwright does, while another element covers that point or it is off
+/// the screen, and while `disabled(element)`.
+const CLICK: &str = "if (!shown(element)) return null;
+  if (disabled(element)) {
     why = 'stayed disabled';
     return null;
   }
@@ -1666,7 +1699,7 @@ const CHECKABLE: &str = "const want = WANT;
   if (!want && (control.type === 'radio' || role === 'radio' || role === 'menuitemradio')) {
     return { error: 'a radio unchecks only when another one of its group is checked' };
   }
-  if (control.matches(':disabled, [aria-disabled=\\'true\\']')) {
+  if (disabled(control)) {
     why = 'stayed disabled';
     return null;
   }
