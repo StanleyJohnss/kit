@@ -306,9 +306,9 @@ recorded() {
 # Sets hist, space-joined (names have no spaces), to the history after the switch from
 # $previous to $release that kit kept. A history whose last line is not $previous, as with no
 # file, or after a switch by hand or by an older kit, starts again from the chain of
-# releases/NAME.previous back from $previous. Then a deploy appends RELEASE; a rollback drops
-# the last line, the release rolled back from, and cuts the lines after RELEASE, or appends it
-# when the history lacks it.
+# releases/NAME.previous back from $previous. Then a deploy appends RELEASE. A rollback cuts the
+# lines after the last RELEASE, the live one among them, or appends RELEASE when the history
+# lacks it, so the live release stays the one a bare rollback goes back to.
 chronicle() {
     hist= last=
     for name in $(recorded); do hist="$hist $name" last=$name; done
@@ -324,17 +324,17 @@ chronicle() {
             name=$older
         done
     fi
-    if [ "$mode" = deploy ]; then
-        hist="$hist $release"
-        return 0
-    fi
-    cut=
-    for name in $hist; do
-        if [ "$name" = "$previous" ]; then break; fi
-        cut="$cut $name"
-        if [ "$name" = "$release" ]; then break; fi
-    done
-    case "$cut " in *" $release "*) hist=$cut ;; *) hist="$cut $release" ;; esac
+    case "$mode $hist " in
+    rollback\ *" $release "*)
+        cut= kept=
+        for name in $hist; do
+            cut="$cut $name"
+            if [ "$name" = "$release" ]; then kept=$cut; fi
+        done
+        hist=$kept
+        ;;
+    *) hist="$hist $release" ;;
+    esac
 }
 
 # Writes hist to BASE/history in one rename, without the releases a prune removed.

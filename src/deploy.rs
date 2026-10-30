@@ -902,11 +902,18 @@ fn rollback(
             // Never by name: the newest older release may be the one rolled back from.
             None => listing.rollback().cloned().with_context(|| {
                 let host = &target.host;
+                let current = &listing.current;
                 match &listing.live {
-                    Some(live) => format!(
+                    Some(live) if listing.releases.contains(live) => format!(
                         "{host}: no record of the release before {live}: name one (kit deploy list)"
                     ),
-                    None => format!("{host}: nothing is live: name a release (kit deploy list)"),
+                    _ if current.is_empty() => {
+                        format!("{host}: nothing is live: name a release (kit deploy list)")
+                    }
+                    _ => format!(
+                        "{host}: current points at {current:?}, not at a release kit lists: \
+                         name one (kit deploy list)"
+                    ),
                 }
             })?,
         };
@@ -1731,12 +1738,16 @@ impl Remote<'_> {
         releases.sort();
         let history = names("history ").filter(|name| releases.contains(name)).collect();
         let (live, before) = (answer(&stdout, "live "), answer(&stdout, "before "));
-        Ok(Listing { live, before, history, releases })
+        let current = stdout.lines().find_map(|line| line.strip_prefix("live "));
+        let current = current.unwrap_or_default().trim().to_owned();
+        Ok(Listing { current, live, before, history, releases })
     }
 }
 
 /// What `list` answers about the host.
 struct Listing {
+    /// What `current` points at, as the host answered it: empty when nothing is live.
+    current: String,
     live: Option<String>,
     /// The release live before the live one was deployed, from `releases/LIVE.previous`.
     before: Option<String>,
@@ -2144,6 +2155,16 @@ exit "$code"
         assert_eq!(bench.releases(), listed);
         assert_eq!(bench.history(), names(&[&first, &second, &fourth]));
         assert!(others.iter().all(|dir| dir.is_dir()));
+        // A rollback by name to the release rolled back from keeps the one that was live: a
+        // bare rollback returns to it, and the next deploy's prune keeps it.
+        assert_eq!(bench.rollback(&target).unwrap().name(), second.name());
+        let remote = bench.remote(&target, &calm);
+        rollback(&remote, Some(&fourth.name()), Duration::from_secs(1), &|_| {}).unwrap();
+        assert_eq!(bench.history(), names(&[&first, &second, &fourth]));
+        assert_eq!(bench.rollback(&target).unwrap().name(), second.name());
+        let fifth = bench.deploy(&target, "5");
+        assert_eq!(fifth.removed, vec![fourth.name()]);
+        assert_eq!(bench.history(), names(&[&first, &second, &fifth]));
         assert_eq!(bench.rollback(&target).unwrap().name(), second.name());
         assert_eq!(bench.rollback(&target).unwrap().name(), first.name());
         // The first release has none before it: `0-old` is no release to go back to. The
@@ -2310,12 +2331,6 @@ exit "$code"
         let second = bench.deploy(&target, "2");
         let third = bench.deploy(&target, "3");
         assert_eq!(bench.history(), names(&[&first, &second, &third]));
-        // deploy list marks the release a bare rollback picks.
-        let listing = bench.remote(&target, &calm).list().unwrap();
-        let lines = [first.name(), format!("{} rollback", second.name()), third.name() + " live"];
-        assert_eq!(listing.lines(), lines);
-        assert_eq!(listing.json()["rollback"], second.name());
-        assert_eq!(listing.json()["history"], serde_json::json!(bench.history()));
         // A bare rollback walks the history back, one release a time.
         let rolled = bench.rollback(&target).unwrap();
         assert_eq!((rolled.previous.clone(), rolled.name()), (Some(third.name()), second.name()));
@@ -2323,12 +2338,9 @@ exit "$code"
         let kept = format!("verdict ok\ndone kept {}\n", second.name());
         assert!(bench.state().ends_with(&kept), "{}", bench.state());
         assert_eq!(bench.history(), names(&[&first, &second]));
-        // A rollback to a release named drops the one rolled back from, so a bare rollback
-        // after it goes on back rather than forward.
+        // A rollback by name to a release in the history cuts the lines after it.
         let remote = bench.remote(&target, &calm);
-        rollback(&remote, Some(&third.name()), Duration::from_secs(1), &|_| {}).unwrap();
-        assert_eq!(bench.history(), names(&[&first, &third]));
-        assert_eq!(bench.rollback(&target).unwrap().name(), first.name());
+        rollback(&remote, Some(&first.name()), Duration::from_secs(1), &|_| {}).unwrap();
         assert_eq!(bench.live(), (format!("releases/{}", first.name()), "1".into()));
         assert_eq!(bench.history(), names(&[&first]));
         // Without a history, the release live before the deploy: here the first.
@@ -2349,11 +2361,11 @@ exit "$code"
         );
         assert_eq!(none.failure.as_deref(), Some(record.as_str()));
         assert_eq!(bench.live().1, "5");
-        // A rollback to a release named is a switch the history records.
+        // A rollback by name to a release outside the history appends it after the live one.
         let wanted = third.name();
         let remote = bench.remote(&target, &calm);
         rollback(&remote, Some(&wanted), Duration::from_secs(1), &|_| {}).unwrap();
-        assert_eq!(bench.history(), names(&[&third]));
+        assert_eq!(bench.history(), names(&[&fifth, &third]));
         // A rollback whose health check fails goes back to the release that was live, keeps
         // the one it tried, and leaves the history.
         let failing =
@@ -2366,7 +2378,7 @@ exit "$code"
         assert!(failed.rolled_back && failed.settled);
         assert_eq!(bench.live().1, "3");
         assert!(bench.releases().contains(&fifth.name()));
-        assert_eq!(bench.history(), names(&[&third]));
+        assert_eq!(bench.history(), names(&[&fifth, &third]));
         assert!(!bench.locked());
         fs::remove_dir_all(&bench.dir).unwrap();
     }

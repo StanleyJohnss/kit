@@ -3063,15 +3063,18 @@ line, the last the release kit left live, without the releases that are gone. A 
 last line is not the release that was live, as when there is none or the host cannot read it,
 or after a switch by hand or by an older kit, starts again from the chain of
 `releases/NAME.previous` back from the release that was live. Then a deploy appends its
-release; a rollback drops the last line, the release rolled back from, and cuts the lines
-after RELEASE, or appends RELEASE when the history lacks it. A switch back leaves the history
+release. A rollback cuts the lines after the last RELEASE, the release rolled back from among
+them, or appends RELEASE when the history lacks it, so a bare rollback after a rollback by name
+to a newer release returns to the release that was live. A switch back leaves the history
 as it was. `rollback` without RELEASE picks the line before the live one in the history, when
 its last line is the live one; else the one live before the live one was deployed
 (`releases/LIVE.previous`), the line before it once the chain restarts the history. When that
 names no release that exists, it fails with `HOST: no record of the release before LIVE: name
-one (kit deploy list)`, or `HOST: nothing is live: name a release (kit deploy list)`: kit never
-picks by name, since the newest older release may be the one rolled back from. So each bare
-rollback goes one release further back. It runs the same transaction with that
+one (kit deploy list)`; with no `current`, `HOST: nothing is live: name a release (kit deploy
+list)`; with `current` pointing elsewhere, `HOST: current points at "NAME", not at a release
+kit lists: name one (kit deploy list)`. kit never picks by name, since the newest older
+release may be the one rolled back from. So each bare rollback goes one release further back.
+It runs the same transaction with that
 release: a failed
 `after` or health check, or a signal, switches back to the release that was live and keeps the
 one it tried, and exits 1, or 128 + the signal. Every call is `ssh -o BatchMode=yes -o
