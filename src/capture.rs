@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 
 use crate::img;
 use crate::output::{short, usage};
+use crate::process::{self, End};
 use crate::project::{Project, default_out, new_log};
 
 /// The output file: `--out`, replaced if it exists and is not a symbolic link, or a new log
@@ -106,6 +107,41 @@ fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> 
         if newline.is_some() {
             return Ok(true);
         }
+    }
+}
+
+/// What `process::finish` returned for a program writing to the log at `path`, once kit has
+/// put back the signal handlers `signals` replaced, so a signal from here on, also while kit
+/// reads a long log, stops kit at once. A signal caught before, also when finish failed, exits
+/// with 128 + the signal. Returns the program's status, None after a timeout, and the seconds.
+pub fn settle(
+    path: &Path,
+    signals: process::Signals,
+    finished: Result<(End, ExitStatus, f64)>,
+) -> Result<(Option<ExitStatus>, f64)> {
+    drop(signals);
+    let signal = process::interrupted();
+    if signal != 0 {
+        interrupted(path, signal);
+    }
+    let (end, status, seconds) = finished?;
+    match end {
+        End::Exited => Ok((Some(status), seconds)),
+        End::TimedOut => Ok((None, seconds)),
+        // The signal check above has exited already.
+        End::Interrupted => interrupted(path, process::interrupted()),
+    }
+}
+
+/// How a program `settle` returned ended, for the summary line: `exit 101 after 42.3s`,
+/// `killed by signal 9 after 0.1s` or, after a timeout, `stopped after 540s`.
+pub fn ended(status: Option<ExitStatus>, seconds: f64, timeout: u64) -> String {
+    match status {
+        None => format!("stopped after {timeout}s"),
+        Some(status) => match status.code() {
+            Some(code) => format!("exit {code} after {seconds:.1}s"),
+            None => format!("{} after {seconds:.1}s", signalled(status)),
+        },
     }
 }
 

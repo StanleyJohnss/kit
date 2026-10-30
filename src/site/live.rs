@@ -19,7 +19,8 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use url::Url;
 
-use super::{Report, SITEMAPS, joined, locs, moved};
+use super::{Report, SITEMAPS, locs, moved};
+use crate::process;
 
 /// Redirects from http:// or the www twin to the site; a longer chain is a problem.
 const MOST_HOPS: usize = 2;
@@ -49,7 +50,7 @@ struct Live {
 /// host.
 pub fn check(
     site: &Url,
-    listed: &[String],
+    listed: &[Url],
     indexable: bool,
     timeout: Duration,
 ) -> Result<Vec<Report>> {
@@ -69,6 +70,9 @@ pub fn check(
     let client = builder.tls_backend_preconfigured(tls).build()?;
     let live = Live { client, site: site.clone(), timeout };
     let mut reports = reports(&live, site, listed, indexable)?;
+    if process::interrupted() != 0 {
+        anyhow::bail!("interrupted");
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let expiry = certificates.expiry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for (host, (expires, date)) in expiry.iter() {
@@ -90,7 +94,7 @@ fn on_host(url: &str, host: &str) -> bool {
     url.scheme() == "https" && name.trim_start_matches('[').trim_end_matches(']') == host
 }
 
-fn reports(live: &Live, site: &Url, listed: &[String], indexable: bool) -> Result<Vec<Report>> {
+fn reports(live: &Live, site: &Url, listed: &[Url], indexable: bool) -> Result<Vec<Report>> {
     let mut reports: Vec<Report> = live.entries().iter().map(|from| live.entry(from)).collect();
     let (robots, named) = live.robots(indexable);
     // Nothing else answers when robots.txt did not load.
@@ -127,7 +131,7 @@ fn reports(live: &Live, site: &Url, listed: &[String], indexable: bool) -> Resul
     let mut urls = match listed.is_empty() {
         // A loc that is not a URL is reported with the sitemap as off the site.
         true => pages.iter().filter_map(|loc| moved(site, loc).ok()).collect(),
-        false => joined(site, listed)?,
+        false => listed.to_vec(),
     };
     if urls.is_empty() {
         urls.push(site.clone());
@@ -145,11 +149,13 @@ impl Live {
         let mut done: Vec<(usize, Report)> = thread::scope(|scope| {
             let worker = || {
                 let mut done = Vec::new();
-                loop {
+                // A signal caught for a dev server kit started ends the checks early.
+                while process::interrupted() == 0 {
                     let at = next.fetch_add(1, Ordering::Relaxed);
                     let Some(url) = urls.get(at) else { return done };
                     done.push((at, self.page(url, indexable, &images)));
                 }
+                done
             };
             let workers: Vec<_> =
                 (0..PARALLEL.min(urls.len())).map(|_| scope.spawn(worker)).collect();

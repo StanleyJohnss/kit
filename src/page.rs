@@ -121,23 +121,50 @@ fn strings<'de, D: serde::Deserializer<'de>>(
         .collect()
 }
 
-/// The table of `strings`, with the names and values Chromium accepts as cookies: no `;`,
-/// control characters or whitespace at the ends, and no `=` in a name.
+/// The name prefixes, in any case, of the cookies Chromium takes only as Secure.
+const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
+
+/// The name prefixes, in any case, of the cookies Chromium takes only as HttpOnly.
+const HTTP_ONLY_PREFIXES: [&str; 2] = ["__Http-", "__Host-Http-"];
+
+/// Whether `text` starts with one of `prefixes`, in any case, as Chromium compares them.
+fn prefixed(text: &str, prefixes: &[&str]) -> bool {
+    let starts = |prefix: &&str| {
+        text.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    prefixes.iter().any(starts)
+}
+
+/// The table of `strings`, with the names and values Chromium's `Network.setCookies` accepts
+/// on any origin, as Chromium 1248 answered: no `;` or ASCII control character (a tab
+/// included), no space at the ends, no `=` in a name, 4096 bytes at most together, and a value
+/// without a name that is neither empty, nor holds `=`, nor starts with a Secure prefix.
+/// Other Unicode controls and spaces, U+0085 and U+00A0 among them, pass.
 fn cookies<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<(String, String)>, D::Error> {
     let cookies = strings(deserializer)?;
     let bad = |text: &str| {
-        text.contains(';') || text.chars().any(char::is_control) || text.trim() != text
+        text.contains(';')
+            || text.chars().any(|char| char.is_ascii_control())
+            || text.starts_with(' ')
+            || text.ends_with(' ')
     };
     for (name, value) in &cookies {
         let problem = if bad(name) || name.contains('=') {
-            "the name must have no `=`, `;`, control characters or whitespace at its ends"
+            "the name must have no `=`, `;`, ASCII control characters or spaces at its ends"
         } else if bad(value) {
-            "the value must have no `;`, control characters or whitespace at its ends"
+            "the value must have no `;`, ASCII control characters or spaces at its ends"
+        } else if name.len() + value.len() > 4096 {
+            "the name and value must fit in 4096 bytes"
+        } else if name.is_empty() && value.is_empty() {
+            "a cookie without a name needs a value"
+        } else if name.is_empty() && (value.contains('=') || prefixed(value, &SECURE_PREFIXES)) {
+            "a cookie without a name needs a value without `=` that does not start with __Secure-, __Host- or __Http-"
         } else {
             continue;
         };
+        let name = if name.is_empty() { "\"\"" } else { name };
         return Err(serde::de::Error::custom(format!("{name}: {problem}")));
     }
     Ok(cookies)
@@ -754,14 +781,22 @@ impl Watch {
     }
 }
 
-/// Sets the cookies of the setup for the origin of an http or https `load.url`, for the whole
-/// site, before the page loads. They are Secure on the origins a browser trusts, https and
-/// loopback, so `__Secure-` and `__Host-` names work there.
-async fn set_cookies(page: &chromiumoxide::Page, load: &Load) -> Result<(), Stop> {
-    let cookies = &load.setup.cookies;
-    let Ok(url) = url::Url::parse(&load.url) else { return Ok(()) };
-    if cookies.is_empty() || !matches!(url.scheme(), "http" | "https") {
-        return Ok(());
+/// A cookie of the setup as the page at one URL gets it.
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    /// Set on the origins a browser trusts, https and loopback.
+    pub secure: bool,
+    /// Set for the names Chromium takes only as HttpOnly.
+    pub http_only: bool,
+}
+
+/// The setup's cookies for the page at `url`, none unless it is http or https. A name with a
+/// Secure prefix on another origin exits 2, since Chromium refuses it there.
+pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
+    let Ok(url) = url::Url::parse(url) else { return Ok(Vec::new()) };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Ok(Vec::new());
     }
     let secure = url.scheme() == "https"
         || match url.host() {
@@ -770,9 +805,43 @@ async fn set_cookies(page: &chromiumoxide::Page, load: &Load) -> Result<(), Stop
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             None => false,
         };
-    let cookies = cookies.iter().map(|(name, value)| {
+    let cookie = |(name, value): &(String, String)| {
+        if !secure && prefixed(name, &SECURE_PREFIXES) {
+            let origin = url.origin().ascii_serialization();
+            let error =
+                format!("[page] cookies: {name} needs https or a loopback host, not {origin}");
+            return Err(usage(error));
+        }
+        let http_only = prefixed(name, &HTTP_ONLY_PREFIXES);
+        Ok(Cookie { name: name.clone(), value: value.clone(), secure, http_only })
+    };
+    setup.cookies.iter().map(cookie).collect()
+}
+
+/// Exits 2 when Chromium would refuse a cookie of the setup on a page at one of `urls`: the
+/// browser commands call it before anything else they do. The answer depends on the origin
+/// alone, so each origin is checked once.
+pub fn check_cookies<'a>(setup: &Setup, urls: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut origins = HashSet::new();
+    for url in urls {
+        let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
+        if origins.insert(origin.unwrap_or_default()) {
+            cookies_for(setup, url)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sets the cookies of the setup for the origin of an http or https `load.url`, for the whole
+/// site, before the page loads.
+async fn set_cookies(page: &chromiumoxide::Page, load: &Load) -> Result<(), Stop> {
+    let cookies = cookies_for(&load.setup, &load.url).map_err(Stop::Failed)?;
+    if cookies.is_empty() {
+        return Ok(());
+    }
+    let cookies = cookies.iter().map(|Cookie { name, value, secure, http_only }| {
         let cookie = CookieParam::builder().name(name).value(value).url(&load.url).path("/");
-        let cookie = cookie.secure(secure);
+        let cookie = cookie.secure(*secure).http_only(*http_only);
         cookie.build().map_err(|error| Stop::Failed(anyhow!("[page] cookies: {name}: {error}")))
     });
     let cookies = cookies.collect::<Result<Vec<_>, Stop>>()?;
@@ -833,14 +902,130 @@ async fn ready(
 }
 
 /// `shown(node)`: whether an element is visible, as Playwright's `visible` state: a box that is
-/// not empty and no `visibility: hidden`.
+/// not empty and no `visibility: hidden`. An element with `display: contents` has no box, and
+/// is visible when a child element is or a child text has a box.
 pub const SHOWN: &str = "  const shown = (node) => {
+    const style = getComputedStyle(node);
+    if (style.display === 'contents') {
+      return [...node.childNodes].some((child) => {
+        if (child.nodeType === Node.ELEMENT_NODE) return shown(child);
+        if (child.nodeType !== Node.TEXT_NODE) return false;
+        const range = node.ownerDocument.createRange();
+        range.selectNode(child);
+        const box = range.getBoundingClientRect();
+        return box.width > 0 && box.height > 0;
+      });
+    }
     const box = node.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+    return box.width > 0 && box.height > 0 && style.visibility !== 'hidden';
   };";
 
-/// Waits until an element that matches `selector` is visible, as `SHOWN` says. With `watch` it
-/// stops once a navigation starts, so that it does not wait on a page kit has not followed yet.
+/// `up(node)`, an element's parent in the composed tree: its parent element, or the host of the
+/// shadow root it tops. `deep(css)`: the elements that match a selector list, the document's
+/// matches first, as `querySelectorAll` gives them, then those in open shadow roots, as
+/// Playwright's CSS engine finds them: a descendant combinator and `>` go up the composed tree
+/// (`x-form button`), while `+` and `~` stay inside one tree. A selector kit cannot split
+/// gives the document's matches only and sets `unsearched`, a note for the failure message.
+pub const DEEP: &str = r#"  const up = (node) => node.parentElement ?? node.parentNode?.host ?? null;
+  let unsearched = null;
+  const deep = (css) => {
+    const found = [...document.querySelectorAll(css)];
+    // Each complex selector as its compounds, each with the combinator before it.
+    const lists = [];
+    let steps = [];
+    let part = '';
+    let how = null;
+    let depth = 0;
+    let quote = null;
+    const push = () => {
+      if (part) steps.push({ css: part, how });
+      if (part) how = null;
+      part = '';
+    };
+    for (let at = 0; at < css.length; at++) {
+      const char = css[at];
+      if (char === '\\') {
+        // A hex escape takes up to six digits and one space after them.
+        const hex = /^[0-9a-fA-F]{1,6}\s?/.exec(css.slice(at + 1));
+        const length = hex ? hex[0].length : 1;
+        part += css.slice(at, at + 1 + length);
+        at += length;
+        continue;
+      }
+      if (quote) {
+        if (char === quote) quote = null;
+      } else if (char === '"' || char === "'") {
+        quote = char;
+      } else if (char === '[' || char === '(') {
+        depth++;
+      } else if (char === ']' || char === ')') {
+        depth--;
+      } else if (!depth && char === ',') {
+        push();
+        lists.push(steps);
+        [steps, how] = [[], null];
+        continue;
+      } else if (!depth && /\s/.test(char)) {
+        push();
+        if (steps.length && !how) how = ' ';
+        continue;
+      } else if (!depth && '>+~'.includes(char)) {
+        push();
+        how = char;
+        continue;
+      }
+      part += char;
+    }
+    push();
+    lists.push(steps);
+    try {
+      for (const steps of lists) {
+        if (!steps.length) throw new Error('an empty selector in the list');
+        for (const step of steps) document.documentElement.matches(step.css);
+      }
+    } catch (error) {
+      unsearched = `kit could not split ${css} to search open shadow roots: ${error.message}`;
+      return found;
+    }
+    // Whether a node matches the compounds up to `index`, each answer kept for the call.
+    const memo = lists.map((steps) => steps.map(() => new Map()));
+    const fits = (node, index, list) => {
+      const seen = memo[list][index];
+      if (!seen.has(node)) seen.set(node, test(node, index, list));
+      return seen.get(node);
+    };
+    const test = (node, index, list) => {
+      const steps = lists[list];
+      if (!node.matches(steps[index].css)) return false;
+      if (index === 0) return true;
+      const how = steps[index].how;
+      if (how === '>' || how === '+') {
+        const next = how === '>' ? up(node) : node.previousElementSibling;
+        return !!next && fits(next, index - 1, list);
+      }
+      const next = how === '~' ? (at) => at.previousElementSibling : up;
+      for (let at = next(node); at; at = next(at)) {
+        if (fits(at, index - 1, list)) return true;
+      }
+      return false;
+    };
+    const last = lists.map((steps) => steps[steps.length - 1].css).join(', ');
+    const walk = (root) => {
+      for (const node of root.querySelectorAll('*')) {
+        if (!node.shadowRoot) continue;
+        for (const match of node.shadowRoot.querySelectorAll(last)) {
+          if (lists.some((steps, list) => fits(match, steps.length - 1, list))) found.push(match);
+        }
+        walk(node.shadowRoot);
+      }
+    };
+    walk(document);
+    return found;
+  };"#;
+
+/// Waits until an element that matches `selector`, in the document or an open shadow root, is
+/// visible, as `SHOWN` says. With `watch` it stops once a navigation starts, so that it does not
+/// wait on a page kit has not followed yet.
 pub async fn wait_visible(
     page: &Page,
     watch: Option<&Watch>,
@@ -851,19 +1036,22 @@ pub async fn wait_visible(
     let script = format!(
         "(() => {{
 {SHOWN}
-  const element = document.querySelector({quoted});
-  return !!element && shown(element);
+{DEEP}
+  return [deep({quoted}).some(shown), unsearched];
 }})()"
     );
     loop {
         if watch.is_some_and(|watch| watch.pending().is_some()) {
             return Err(Stop::Reloaded(None));
         }
-        if evaluate::<bool>(page, script.clone()).await? {
+        let (visible, unsearched) =
+            evaluate::<(bool, Option<String>)>(page, script.clone()).await?;
+        if visible {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(Stop::Failed(anyhow!("{selector} did not become visible")));
+            let note = unsearched.map(|note| format!(" ({note})")).unwrap_or_default();
+            return Err(Stop::Failed(anyhow!("{selector} did not become visible{note}")));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -966,5 +1154,42 @@ fn remote_text(object: &RemoteObject) -> String {
         Some(serde_json::Value::String(text)) => text.clone(),
         Some(value) => value.to_string(),
         None => object.description.clone().unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookies_chromium_refuses_exit_2_before_the_browser() {
+        let read = |cookies: &str| toml::from_str::<PageConfig>(&format!("cookies = {cookies}"));
+        let long = format!("{{ a = \"{}\" }}", "x".repeat(4096));
+        let refused = [
+            "{ \"a b \" = \"v\" }",
+            "{ \"a=b\" = \"v\" }",
+            "{ a = \"v\\tw\" }",
+            "{ a = \"v\\u007f\" }",
+            &long,
+            "{ \"\" = \"\" }",
+            "{ \"\" = \"a=b\" }",
+            "{ \"\" = \"__host-x\" }",
+        ];
+        for cookies in refused {
+            assert!(read(cookies).is_err(), "{cookies} was taken");
+        }
+        // Chromium 1248 takes Unicode controls and spaces, at the ends too.
+        for cookies in ["{ \"a b\" = \"\\u00a0v w\\u0085\" }", "{ \"\\u00a0a\" = \"v\" }"] {
+            assert!(read(cookies).is_ok(), "{cookies} was refused");
+        }
+        let config =
+            read("{ \"__Secure-a\" = \"v\", \"__HTTP-b\" = \"v\", \"\" = \"v\" }").unwrap();
+        let setup = Setup { cookies: config.cookies, ..Setup::default() };
+        let error = cookies_for(&setup, "http://example.test/a").err().unwrap();
+        assert!(matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_))));
+        let cookies = cookies_for(&setup, "http://127.0.0.1:4321/").unwrap();
+        let flags: Vec<_> =
+            cookies.iter().map(|cookie| (cookie.secure, cookie.http_only)).collect();
+        assert_eq!(flags, [(true, false), (true, true), (true, false)]);
     }
 }
