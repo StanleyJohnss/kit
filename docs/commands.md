@@ -1767,7 +1767,24 @@ seconds (30 by default):
   64 KiB, so a regular expression may miss a match that spans more of a longer line, and `^`
   does not match where the kept part starts; such a line prints with `…` in front. A marker
   that was already there before the wait ends it at once;
-- `--pid N`: the process has exited; a zombie counts as exited.
+- `--file F --quiet S`: F exists and has kept its size, mtime and inode for S seconds, counted
+  from its mtime or from the check that saw them change, whichever is later, as when a job
+  stops writing its log. A file already quiet when the wait starts ends it at once; to wait for
+  the next write to a file that is old at the start, use `--changed`. With markers, both run in
+  every check and the first to fire ends the wait, the markers once they have read the whole
+  file; the line says which (`quiet for 5s: 48 KB, last line: …`, or the marker);
+- `--pid N`: the process has exited; a zombie counts as exited;
+- `--changed PATH`: the file or directory changed since the wait started. kit keeps a file's
+  size, mtime, inode and, up to 1 MiB, a hash of its content, or a directory's own entries
+  (not their contents) with their type, size, mtime and inode. The line says what changed:
+  `created`, `removed`, `size 1 KB → 3 KB`, `content changed`, `modified` (only the time or
+  the inode), `replaced by a directory`, or for a directory `added a, b; removed c; changed d`,
+  with at most 5 names and then `and N more`;
+- `--ref REF`: the git ref points at another commit than at the first check, appeared or went,
+  in the project's checkout (exit 2 outside one). A local ref is read with `git rev-parse`
+  every check; `origin/NAME` asks origin with `git ls-remote origin refs/heads/NAME` every 5
+  seconds and fetches nothing. A git call that takes longer than 15 seconds or the time left
+  is stopped with its process group.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:
@@ -1777,6 +1794,12 @@ $ kit wait --url http://localhost:4321/
 http://localhost:4321/ answered 200 OK after 2.2s
 $ kit wait --file runtime/dev.log --contains "ready in" --match '(?i)\berror\b' --timeout 10
 runtime/dev.log matches /(?i)\berror\b/ on line 7: Error: listen EADDRINUSE :::4321 after 1.8s
+$ kit wait --file runtime/job.log --quiet 5 --timeout 600
+runtime/job.log quiet for 5s: 48 KB, last line: done in 212s after 214.3s
+$ kit wait --changed dist --timeout 60
+dist added app.js, app.css; removed old.js after 3.1s
+$ kit wait --ref origin/main --timeout 900
+origin/main moved 50db54c → 1a2b3c4 after 312.4s
 ```
 
 The line names the marker found, with its line number and text; kit exits with 0 for any
@@ -1784,14 +1807,20 @@ marker, so the agent reads which one it was. On timeout it exits with 1 and name
 it saw: the status that came back, the connection error, a missing file, a process still
 running, or for markers all of them with the bytes read and the last line that was not blank
 (`no "ready in" or /(?i)\berror\b/ in 114 B, last line: compiling module 6`), with `so far`
-after the size when part of the file was left unread. When the deadline cuts the last
+after the size when part of the file was left unread; `--quiet` adds the size and how long
+ago the file was written, `--changed` says `unchanged` or `missing`, `--ref` the commit it
+points at (`at 50db54c`), `missing`, or git's error. When the deadline cuts the last
 request short and it times out, kit names what the attempt before it saw. `--json` prints
 `target`, `ready`, `seconds` and `last` in both cases, and `marker`, `kind` and `line`: the
 marker found (the text as given, or `/REGEX/`), `text` or `regex`, and its line number, all
-null when no marker ended the wait. `--status` without `--url` and `--contains` or `--match`
-without `--file`, a `--match` that does not parse (kit prints the last line of the parser's
-error, such as `error: unclosed group`) and a `--contains` with a line break exit with 2, and
-so does a `--timeout` too large for the clock.
+null when no marker ended the wait. It also prints `changes`, the list of what `--changed` saw
+change (`added a`, `size 1 KB → 3 KB`), empty otherwise, and `from` and `to`, the full SHAs of
+`--ref` at the first check and at the end, null for a missing ref, and `to` also when the wait
+gave up.
+`--status` without `--url`, `--contains`, `--match` or `--quiet` without `--file`, a `--match`
+that does not parse (kit prints the last line of the parser's error, such as `error: unclosed
+group`), a `--contains` with a line break and a `--changed` PATH kit cannot read exit with 2,
+and so does a `--timeout` too large for the clock.
 
 ## kit site check — site checks
 
