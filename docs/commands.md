@@ -192,8 +192,9 @@ earlier temporary worktrees whose folders are gone and whose kit no longer runs,
 worktrees' entries stay), also after an error, Ctrl-C, SIGTERM or SIGHUP. The bootstrap
 commands run in one process group of their own, so what they leave running in the background
 lives as long as the run: before it removes the worktree, and at once on a signal during the
-bootstrap, kit sends that group SIGTERM and what is left of it SIGKILL 5 s later. A signal
-between two commands starts no further one. The server's log and start lock in kit's state
+bootstrap, kit sends that group SIGTERM and what is left of it SIGKILL 5 s later. A kit that
+dies otherwise, as by SIGKILL, closes a pipe the group's leader reads, and the leader then
+kills the group with SIGKILL. A signal between two commands starts no further one. The server's log and start lock in kit's state
 directory go with the worktree. When the server fails to start there, kit stops what it left
 running first; when that stop fails, they stay with it and kit says so. This worktree's files and checkout stay
 as they were. A run killed with SIGKILL leaves the worktree in `worktrees/` of kit's state
@@ -1211,9 +1212,13 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   4-minute track takes about 1 s.
 
 The film commands share a Chromium started with the switches of `kit shot` plus
-`--allow-file-access-from-files`, which the Sundial, polyshop and ratecard renderers pass so
-that a scene can read its sibling files. polyshop and Sundial also pass `--font-render-hinting=none`, which kit does not, so
-glyph edges may differ by a hair from their renders.
+`--allow-file-access-from-files` and `--font-render-hinting=none`. Every project renderer
+(Sundial, polyshop, ratecard) passes the first, so a scene can read its sibling files; only
+Sundial and polyshop pass the second, so ratecard's frames differ by a hair at glyph edges
+from its own renderer's. In chrome-headless-shell on Linux a Sundial still matches render.mjs's
+pixel for pixel; with system Chrome's new headless mode or on the Mac text may still be drawn
+differently. `kit shot`, `kit probe` and `kit render` keep hinting, so `kit img diff` between a
+film still and a shot of the same HTML shows differences at text edges.
 
 Sources:
 

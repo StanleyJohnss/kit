@@ -345,6 +345,8 @@ fn ffmpeg_command(ffmpeg: &Path, level: &str, args: Vec<OsString>) -> Process {
     let mut command = Process::new(ffmpeg);
     command.args(["-hide_banner", "-nostdin", "-nostats", "-y", "-loglevel", level]);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::null());
+    // It stays in kit's group, so a Ctrl-C reaches it; the guard covers a kit killed alone.
+    crate::process::dies_with_kit(&mut command);
     command
 }
 
