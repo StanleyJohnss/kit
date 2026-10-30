@@ -2788,12 +2788,14 @@ kit: problems on 4 of 22 pages
 - `img: img.logo /a/logo.png did not load`: an image whose current source fired an error
   event and shows nothing. An SVG with only a `viewBox`, which loads with no natural width, an
   image without a source and a lazy image that has not started loading are left out. A URL on
-  the page's origin prints as its path;
+  the page's origin prints as its path. On a page that replaced kit's record of failed loads,
+  a non-SVG image that finished with no natural width counts instead;
 - `link: a "Docs" -> /docs/old/: status 404`: a link (`a` or `area`, outside `[role=img]`
   mockups, hidden or not) to the page's own origin, without its fragment, that does not
   resolve, on each page that has it. After the browser run kit asks each distinct link once
-  over HTTP, 8 at a time, following redirects: HEAD, and GET when HEAD answers 4xx or 5xx,
-  since some servers refuse or mishandle HEAD; the last answer must be 2xx. The pages the
+  over HTTP, 8 at a time, following redirects: HEAD, and GET after a HEAD that failed (a
+  timeout too) or answered 4xx or 5xx, since some servers refuse, mishandle or hang on HEAD;
+  the last answer must be 2xx. The pages the
   browser opened with 2xx or a status it does not know, and the URLs they ended at, count as
   links that resolve; a listed page that answered 404 or failed to open does not, so the pages
   that link to it say so too. A page that redirected to another origin has its links checked
@@ -2806,13 +2808,18 @@ kit: problems on 4 of 22 pages
   publish is checked there; so does an image on any origin when the page names no production
   site and there is no `--live`. Otherwise an image on another origin, such as a CDN, is
   fetched as it is. Each image is fetched once. An image that is not an http(s) URL, such as
-  a `data:` URL, gets `og:image: not an http(s) URL`;
-- the link, image and 404 requests send `[page] cookies` and TARGET's user name and password
-  only to TARGET's own origin, its scheme, host and port: a page that redirected to another
-  host, or from https to http, has its links and image checked without them. `[page] setup`
-  is not replayed for these requests, so a link that needs the login a setup step makes gets
-  the answer a guest gets. A GET that answers 5xx, or fails to connect or send other than by
-  a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
+  a `data:` URL, gets `og:image data:image/png;base64,…: not an http(s) URL`, the value cut
+  to 60 characters;
+- the link, image and 404 requests send TARGET's user name and password to TARGET's origin
+  and to the same host and port upgraded from http to https, never to another host or port
+  and never from https down to http. They send `[page] cookies` where the browser would:
+  to TARGET's host at any scheme and port, and, when TARGET is https or a loopback host
+  (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
+  replayed for these requests, so a link that needs the login a setup step makes gets the
+  answer a guest gets. A GET that answers 5xx or 429, or fails to connect or send other than
+  by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
+  after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1
+  second;
 - `script: TEXT` and `script error: …`: what `[site] script` found, below;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,

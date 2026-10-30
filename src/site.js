@@ -195,8 +195,12 @@
   if (html && !skip.includes('description') && !description) problems.push('description: none');
   if (html && !skip.includes('images')) {
     const failed = globalThis[Symbol.for('kit.failed-images')];
+    // Without kit's record, as when the page replaced it, an image that finished with no width
+    // counts unless it is an SVG.
+    const svg = (src) => /^data:image\/svg/i.test(src) || /\.svg$/i.test(URL.parse(src)?.pathname ?? '');
+    const broken = (image) => (failed ? failed.has(image) : !svg(image.currentSrc));
     for (const image of document.images) {
-      if (!image.currentSrc || !failed?.has(image) || !image.complete || image.naturalWidth > 0) continue;
+      if (!image.currentSrc || !image.complete || image.naturalWidth > 0 || !broken(image)) continue;
       problems.push(`img: ${name(image)} ${shortened(image.currentSrc)} did not load`);
     }
   }

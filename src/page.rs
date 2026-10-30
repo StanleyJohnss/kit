@@ -1269,6 +1269,17 @@ pub struct Cookie {
     pub http_only: bool,
 }
 
+/// Whether the browser trusts `url`'s origin with Secure cookies: https, or a loopback host.
+pub fn trusted_origin(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        || match url.host() {
+            Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+}
+
 /// The setup's cookies for the page at `url`, none unless it is http or https. A name with a
 /// Secure prefix on another origin exits 2, since Chromium refuses it there.
 pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
@@ -1276,13 +1287,7 @@ pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Ok(Vec::new());
     }
-    let secure = parsed.scheme() == "https"
-        || match parsed.host() {
-            Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        };
+    let secure = trusted_origin(&parsed);
     let cookie = |(name, value): &(String, String)| {
         if !secure && prefixed(name, &SECURE_PREFIXES) {
             let origin = parsed.origin().ascii_serialization();

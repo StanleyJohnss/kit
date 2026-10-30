@@ -17,13 +17,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::MultiGzDecoder;
 use reqwest::Method;
-use reqwest::header::{ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::output::{Fail, missing, print_json, short, usage};
+use crate::output::{Fail, cut, missing, print_json, short, usage};
 use crate::page::{self, Load, Setup, Stop, evaluate};
 use crate::{dev, origin, probe, process, slot, tools};
 
@@ -721,8 +721,8 @@ enum Fetch {
 /// has it; each Open Graph image; and a made-up page on `base`, whose report goes last. An
 /// image on the page's production site (the origins of its canonical link, og:url and
 /// --live), or on any origin when the page names none, moves onto the origin the page has, as
-/// a sitemap's URLs do. Only requests to `base`'s own origin (scheme, host and port) carry its
-/// user name and password and the `[page]` cookies.
+/// a sitemap's URLs do. `base`'s user name and password go to its origin and to the same host
+/// and port upgraded from http to https; the `[page]` cookies go where the browser sends them.
 fn fetched(
     base: &Url,
     reports: &mut Vec<Report>,
@@ -733,11 +733,21 @@ fn fetched(
 ) -> Result<()> {
     let loaded: HashSet<&str> =
         found.iter().flat_map(|found| found.loaded.iter().map(String::as_str)).collect();
-    let on_own_origin = |url: &Url| url.origin() == base.origin();
-    // A URL with base's user name and password when it is on base's origin.
+    // Never another host, and never from https down to http.
+    let credentialed = |url: &Url| {
+        let upgraded = base.scheme() == "http" && url.scheme() == "https";
+        let same = url.host() == base.host() && url.port() == base.port();
+        url.origin() == base.origin() || (upgraded && same)
+    };
+    // The cookies were set for base's host, so the browser sends them there at any scheme and
+    // port; set on an origin it trusts (https or loopback) they are Secure, sent only to one.
+    let cookied = |url: &Url| {
+        url.host() == base.host() && (!page::trusted_origin(base) || page::trusted_origin(url))
+    };
+    // A URL with base's user name and password where they may go.
     let on_site = |href: &str| {
         let mut url = Url::parse(href).ok()?;
-        if on_own_origin(&url) {
+        if credentialed(&url) {
             let _ = url.set_username(base.username());
             let _ = url.set_password(base.password());
         }
@@ -751,7 +761,7 @@ fn fetched(
             let not_url = || format!("og:image {og}: not a URL");
             let Some(url) = on_site(og) else { return Some(Err(not_url())) };
             if !matches!(url.scheme(), "http" | "https") {
-                return Some(Err("og:image: not an http(s) URL".to_owned()));
+                return Some(Err(format!("og:image {}: not an http(s) URL", cut(og, 60))));
             }
             let site = found.at.as_ref().filter(|at| at.origin() != base.origin()).unwrap_or(base);
             let home = &found.home;
@@ -789,7 +799,7 @@ fn fetched(
     let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
     let client = http(timeout, setup.locale.as_ref())?.build()?;
     let answers = parallel(&jobs, |(url, fetch)| {
-        ask(&client, url, *fetch, cookies.as_ref().filter(|_| on_own_origin(url)))
+        ask(&client, url, *fetch, cookies.as_ref().filter(|_| cookied(url)))
     });
     if process::interrupted() != 0 {
         bail!("interrupted");
@@ -835,7 +845,7 @@ fn fetched(
 }
 
 /// The status of a request after redirects, when it answered, and what is wrong with it.
-/// `cookies` is the Cookie header for the site's own origin.
+/// `cookies` is the Cookie header for `url`, when the browser would send one.
 fn ask(
     client: &reqwest::blocking::Client,
     url: &Url,
@@ -851,18 +861,23 @@ fn ask(
         request.send().map_err(reqwest::Error::without_url)
     };
     // A busy site, such as astro.build's on-demand pages 8 at a time, answers some with a
-    // passing 500 or drops a connection, so GET asks once more after a server error or a
-    // transient failure; a request that timed out has had its time.
-    let transient = |error: &reqwest::Error| {
-        (error.is_connect() || error.is_request())
-            && !(error.is_timeout() || error.is_redirect() || error.is_builder())
-    };
+    // passing 500 or 429 or drops a connection, so GET asks once more after a server error, a
+    // 429 (after its Retry-After of up to 5 seconds, else 1) or a transient failure; a request
+    // that timed out has had its time.
+    let transient =
+        |error: &reqwest::Error| (error.is_connect() || error.is_request()) && !error.is_timeout();
     let get = || match send(Method::GET) {
-        Ok(response) if response.status().is_server_error() => send(Method::GET),
+        Ok(response) if response.status().is_server_error() || response.status() == 429 => {
+            let after = response.headers().get(RETRY_AFTER).and_then(|value| value.to_str().ok());
+            let after = after.and_then(|after| after.trim().parse::<u64>().ok());
+            std::thread::sleep(Duration::from_secs(after.filter(|&after| after <= 5).unwrap_or(1)));
+            send(Method::GET)
+        }
         Err(error) if transient(&error) => send(Method::GET),
         response => response,
     };
-    // Some servers refuse HEAD or answer it wrongly, so GET's answer counts after an error.
+    // Some servers refuse HEAD, answer it wrongly or hang on it, so GET follows a HEAD that
+    // failed or answered 4xx or 5xx, and its answer counts.
     let response = match fetch {
         Fetch::Link => match send(Method::HEAD) {
             Ok(response)
@@ -870,7 +885,6 @@ fn ask(
             {
                 Ok(response)
             }
-            Err(error) if !transient(&error) => Err(error),
             _ => get(),
         },
         Fetch::Image | Fetch::Missing => get(),
