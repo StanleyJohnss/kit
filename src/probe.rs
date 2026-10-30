@@ -2,8 +2,8 @@
 //! overflow with the elements that cause it, clipped text, buttons whose label wraps and, with
 //! `--contrast`, text of low contrast; notes are text cut with an ellipsis, headings that end
 //! with one word and, at a phone's width, small tap targets and tiny text. `--select` adds the
-//! boxes and computed styles of the elements it names. `--crops` saves a picture of each
-//! finding.
+//! boxes and computed styles of the elements it names, `--ax` the accessibility tree.
+//! `--crops` saves a picture of each finding.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -22,6 +22,8 @@ use crate::page::{self, Load, Page, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::url_stem;
 use crate::{dev, img, slot, tools};
+
+mod ax;
 
 /// The measurements: a function of `{selects, styles, contrasts, phone, crops}` and `SRONLY`
 /// that returns a `Report`.
@@ -76,6 +78,13 @@ pub struct Args {
     /// included; repeat it for more selectors.
     #[arg(long, value_name = "CSS")]
     contrast: Vec<String>,
+    /// Print the accessibility tree of the page.
+    #[arg(long)]
+    ax: bool,
+    /// Print the accessibility tree of the first element that matches a CSS selector, in open
+    /// shadow roots too; implies --ax.
+    #[arg(long, value_name = "CSS")]
+    ax_root: Option<String>,
     /// Wait until an element that matches a CSS selector is visible.
     #[arg(long, value_name = "CSS")]
     wait_for: Option<String>,
@@ -116,6 +125,18 @@ struct Report {
     /// One check per `--contrast` selector.
     contrast: Vec<Contrast>,
     selected: Vec<Selected>,
+    /// The `--ax` tree; none when the `--ax-root` selector matches nothing.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    ax: Option<Vec<ax::Node>>,
+    /// Whether the tree's levels below `ax::LEVELS` were left out.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    ax_cut: bool,
+    /// The `--ax-root` selector that matches nothing.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    ax_unmatched: Option<String>,
+    /// Why that selector was searched in the document alone, as `page::DEEP` says.
+    #[serde(skip)]
+    ax_unsearched: Option<String>,
     /// The page's width and height and its scroll, x and y.
     #[serde(skip_serializing)]
     frame: [f64; 4],
@@ -351,6 +372,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     Answer::Report(report) => *report,
                     Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
                 };
+                if args.ax || args.ax_root.is_some() {
+                    match ax::tree(page, args.ax_root.as_deref()).await? {
+                        ax::Found::Tree(tree) => {
+                            (report.ax, report.ax_cut) = (Some(tree.nodes), tree.cut);
+                        }
+                        ax::Found::Unmatched(note) => {
+                            report.ax_unmatched = args.ax_root.clone();
+                            report.ax_unsearched = note;
+                        }
+                    }
+                }
                 let mut failed = Vec::new();
                 if let Some(dir) = &crops {
                     let stem = dir.join(format!("{stem}-{width}"));
@@ -562,6 +594,7 @@ impl Report {
             + self.contrast.iter().map(|check| check.low.len()).sum::<usize>()
             + self.selected.iter().filter(|selected| selected.elements.is_empty()).count()
             + self.contrast.iter().filter(|check| check.matched == 0).count()
+            + usize::from(self.ax_unmatched.is_some())
     }
 
     /// The overflow line: how far the page scrolls sideways, or that overflow-x on html and
@@ -616,6 +649,11 @@ impl Report {
         }
         for check in self.contrast.iter().filter(|check| check.matched == 0) {
             lines.push(format!("contrast {}: no element matches", check.selector));
+        }
+        if let Some(selector) = &self.ax_unmatched {
+            let note = self.ax_unsearched.as_ref().map(|note| format!(" ({note})"));
+            let note = note.unwrap_or_default();
+            lines.push(format!("ax-root {selector}: no element matches{note}"));
         }
         if self.problems() == 0 {
             lines.push("no problems".into());
@@ -696,15 +734,39 @@ fn capped(lines: &mut Vec<String>, kind: &str, found: impl ExactSizeIterator<Ite
     }
 }
 
-/// One line per finding, each after its width, and each page warning once; or JSON.
+/// One line per finding, each after its width, then the `--ax` tree, and each page warning
+/// once; or JSON.
 fn print(json: bool, probes: &[Probe], styles: &[String]) -> Result<()> {
     if json {
         return print_json(&probes);
     }
     let mut warned = HashSet::new();
+    // The widths whose tree printed whole, with the tree.
+    let mut trees: Vec<(u32, &Vec<ax::Node>, bool)> = Vec::new();
     for probe in probes {
+        let width = probe.width;
         for line in probe.report.lines(styles) {
-            println!("{} {line}", probe.width);
+            println!("{width} {line}");
+        }
+        if let Some(tree) = &probe.report.ax {
+            let cut = probe.report.ax_cut;
+            let same = trees.iter().find(|(_, earlier, was)| *earlier == tree && *was == cut);
+            if tree.is_empty() {
+                println!("{width} ax: no nodes");
+            } else if let Some((earlier, ..)) = same {
+                println!("{width} ax: as at {earlier}");
+            } else {
+                trees.push((width, tree, cut));
+                for node in tree.iter().take(ax::SHOWN) {
+                    println!("{width} ax: {}", node.line());
+                }
+                if tree.len() > ax::SHOWN {
+                    println!("{width} ax: {} more nodes", tree.len() - ax::SHOWN);
+                }
+            }
+            if cut {
+                println!("{width} ax: deeper levels left out");
+            }
         }
         for warning in &probe.warnings {
             if warned.insert(warning) {
