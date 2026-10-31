@@ -586,22 +586,18 @@ impl Browser<'_> {
 
 /// The browser `run` starts.
 pub enum Launch<'a> {
-    /// The shared Chromium at this path, as `browser::run` starts it.
-    Chromium(&'a Path),
+    /// The shared Chromium at this path, as `browser::run` starts it; the timeout bounds its
+    /// start and each call kit makes to it on its own.
+    Chromium(&'a Path, Duration),
     /// A WebKit of the call's own, the build `tools::webkit` found; the command's deadline
     /// bounds its start and each call kit makes on its own.
     Webkit(&'a tools::Found, Instant),
 }
 
-/// Runs `work` with the browser `launch` names. `timeout` bounds Chromium's start and each call
-/// kit makes to it on its own.
-pub fn run<T>(
-    launch: Launch<'_>,
-    timeout: Duration,
-    work: impl AsyncFnOnce(Browser<'_>) -> T,
-) -> Result<T> {
+/// Runs `work` with the browser `launch` names.
+pub fn run<T>(launch: Launch<'_>, work: impl AsyncFnOnce(Browser<'_>) -> T) -> Result<T> {
     match launch {
-        Launch::Chromium(path) => {
+        Launch::Chromium(path, timeout) => {
             browser::run(path, timeout, &[], async |browser| work(browser.into()).await)
         }
         Launch::Webkit(found, deadline) => {
@@ -1337,10 +1333,10 @@ impl Watch {
     }
 
     /// Waits for network idle in the document now shown, as `Net::idle` counts it, after the
-    /// navigation that started after the first `seen` document requests. After `from`, the
+    /// navigations that started after the first `seen` document requests. After `from`, the
     /// document the work runs on, the document must be another one, and none comes when all
-    /// the requests since failed. The navigation failing with no document of its own is an
-    /// error at once, unless it was an abort after `from`.
+    /// the requests since failed. Those navigations failing with no document of their own
+    /// (`Net::failure`) is an error at once, unless it was an abort after `from`.
     async fn idle(
         &self,
         from: Option<Option<String>>,

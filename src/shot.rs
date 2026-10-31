@@ -286,7 +286,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         None => (1, slot::browser(plan.load.timeout)?),
     };
     if let Some(steps) = &plan.steps {
-        let (entries, failure) = page::run(Launch::Chromium(&plan.chromium), plan.load.timeout, {
+        let (entries, failure) = page::run(Launch::Chromium(&plan.chromium, plan.load.timeout), {
             async |browser| steps::run(browser, &plan, steps).await
         })?;
         drop(slot);
@@ -297,8 +297,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
     let halt = AtomicBool::new(false);
-    let launch = Launch::Chromium(&plan.chromium);
-    let (files, failure, also) = page::run(launch, plan.load.timeout, async |browser| {
+    let launch = Launch::Chromium(&plan.chromium, plan.load.timeout);
+    let (files, failure, also) = page::run(launch, async |browser| {
         if plan.compare.is_none() || tabs < 2 {
             let (files, failure) = shoot(browser, &plan, targets, &halt).await;
             return (files, failure, None);

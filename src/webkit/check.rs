@@ -74,7 +74,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let _slot = slot::browser(timeout)?;
     let started = Instant::now();
     let launch = Launch::Webkit(&found, deadline);
-    let (answered, pages) = page::run(launch, timeout, async |browser| {
+    let (answered, pages) = page::run(launch, async |browser| {
         let answered = started.elapsed();
         let pages = page::retry(browser, view, &setup, deadline, async |page| {
             open(page, &args, &setup, timeout, deadline).await

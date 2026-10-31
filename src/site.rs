@@ -501,7 +501,7 @@ impl Browsing {
     fn check_settings(&self) -> Result<()> {
         let probe = || -> Result<Checked> {
             let _slot = slot::browser(self.timeout)?;
-            page::run(Launch::Chromium(&self.chromium.path), self.timeout, async |browser| {
+            page::run(Launch::Chromium(&self.chromium.path, self.timeout), async |browser| {
                 let view = View::new(self.widths[0], 900, None, false, false);
                 let deadline = Instant::now() + self.timeout;
                 page::retry(browser, view, &self.setup, deadline, async |page| {
@@ -555,7 +555,7 @@ fn browse(
         live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
     let slot = slot::browser(timeout)?;
     let (mut reports, found) =
-        page::run(Launch::Chromium(&chromium.path), timeout, async |browser| {
+        page::run(Launch::Chromium(&chromium.path, timeout), async |browser| {
             let (mut reports, mut founds) = (Vec::new(), Vec::new());
             for url in &urls {
                 let mut load = Load {

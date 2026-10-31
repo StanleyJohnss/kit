@@ -190,7 +190,9 @@ impl Tab {
         target: &str,
         expression: String,
     ) -> Result<Value, (Stop, bool)> {
-        let deadline = self.deadline;
+        // A script after the deadline, as `ready`'s once a busy network used the time up or a
+        // --wait-for's extra 5 s, still gets an answer, as Chromium's calls do.
+        let deadline = self.deadline.max(Instant::now() + GRACE);
         let call = |method, params| self.pipe.call_target(proxy, target, method, params, deadline);
         let ran = match call("Runtime.evaluate", json!({ "expression": expression })).await {
             Ok(ran) => ran,
@@ -226,6 +228,9 @@ impl Tab {
     }
 }
 
+/// How long a script kit runs past the command's deadline may take.
+const GRACE: Duration = Duration::from_secs(10);
+
 /// What `listen` keeps of the tab's targets to report WebKit's events as `net::Event`s. A
 /// request id is its target's own, so `listen` names each one with its target.
 #[derive(Default)]
@@ -236,12 +241,17 @@ struct Follow {
     flight: HashMap<String, HashSet<String>>,
     /// The requests in flight network idle leaves out, whose redirects keep their id.
     uncounted: HashSet<String>,
-    /// The main frame's document request of each loader until its navigation commits or fails,
-    /// and those requests until they end.
+    /// The main frame's document request of each loader until its navigation commits or fails.
     documents: HashMap<String, String>,
+    /// The main frame's document requests until they end.
     requests: HashSet<String>,
-    /// The newest provisional target until it commits or its navigation fails.
+    /// The newest provisional target until it commits, its navigation fails or a newer
+    /// navigation starts in another target.
     provisional: Option<String>,
+    /// The document request a provisional target took with it when it went, failed with no
+    /// error of WebKit's own, until provisionalLoadFailed tells that error or another
+    /// navigation starts.
+    lost: Option<String>,
 }
 
 impl Follow {
@@ -276,6 +286,12 @@ impl Follow {
                 if document {
                     self.documents.insert(loader.clone(), id.clone());
                     self.requests.insert(id.clone());
+                    self.lost = None;
+                    // A provisional target that goes after this navigation started elsewhere
+                    // was replaced, not failed.
+                    if self.provisional.as_ref().is_some_and(|provisional| *provisional != target) {
+                        self.provisional = None;
+                    }
                 }
                 vec![Event::Request { id, loader, document }]
             }
@@ -303,6 +319,7 @@ impl Follow {
                 let info = &params["targetInfo"];
                 if info["type"] == "page" && info["isProvisional"] == true {
                     self.provisional = info["targetId"].as_str().map(str::to_owned);
+                    self.lost = None;
                 }
                 Vec::new()
             }
@@ -347,6 +364,7 @@ impl Follow {
                     });
                     documents.push(id);
                 }
+                self.lost = documents.first().cloned();
                 let error = "the new page's web process ended before it showed";
                 let failed = |id| Event::Failed { id, error: error.into(), document: true };
                 events.extend(documents.into_iter().map(failed));
@@ -357,7 +375,8 @@ impl Follow {
             "Playwright.provisionalLoadFailed" => {
                 let loader = params["loaderId"].as_str().unwrap_or_default().to_owned();
                 let error = params["error"].as_str().unwrap_or("failed to load").to_owned();
-                let known = self.documents.remove(&loader);
+                // A navigation `lost` already failed gets WebKit's error in place of kit's.
+                let known = self.documents.remove(&loader).or_else(|| self.lost.take());
                 // The provisional target's navigation failed and was told of, unless the
                 // failure is that of a request in another target.
                 let told = match (&known, &self.provisional) {

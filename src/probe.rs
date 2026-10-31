@@ -364,8 +364,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let stem = url_stem(&load.url);
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
-    let launch = Launch::Chromium(&chromium.path);
-    let (probes, failure) = page::run(launch, load.timeout, async |browser| {
+    let launch = Launch::Chromium(&chromium.path, load.timeout);
+    let (probes, failure) = page::run(launch, async |browser| {
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);

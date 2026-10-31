@@ -152,7 +152,8 @@ pub struct Tab {
     pub(super) pipe: Arc<Pipe>,
     pub(super) state: Arc<State>,
     tabs: Shared,
-    /// The browser's deadline, which bounds the scripts kit runs in the page.
+    /// The browser's deadline, which bounds the scripts kit runs in the page, with a grace for
+    /// those it runs after it.
     pub(super) deadline: Instant,
 }
 
