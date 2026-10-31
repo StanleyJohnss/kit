@@ -23,7 +23,7 @@ use chromiumoxide::cdp::browser_protocol::input::{
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    Headers, InitiatorType, ResourceType, SetCacheDisabledParams, SetCookiesParams,
+    InitiatorType, ResourceType, SetCacheDisabledParams, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
@@ -453,7 +453,8 @@ impl Tab {
                 let url = format!("{}{fragment}", event.request.url);
                 let request = event.network_id.as_ref().map(|id| id.inner().clone());
                 let id = event.request_id.inner().clone();
-                let preflight = preflight(&event.request.method, &event.request.headers);
+                let preflight =
+                    Preflight::asked(&event.request.method, event.request.headers.inner());
                 if paused.send(Paused { id, request, url, preflight }).is_err() {
                     break;
                 }
@@ -461,19 +462,6 @@ impl Tab {
         });
         Ok((Answers { page: page.clone() }, Listening(task)))
     }
-}
-
-/// The CORS preflight a paused request is: an OPTIONS with `Access-Control-Request-Method`,
-/// the one the network stack sends; requestPaused carries no initiator.
-fn preflight(method: &str, headers: &Headers) -> Option<Preflight> {
-    let header = |name: &str| {
-        let headers = headers.inner().as_object()?;
-        let (_, value) = headers.iter().find(|(header, _)| header.eq_ignore_ascii_case(name))?;
-        value.as_str().map(str::to_owned)
-    };
-    let method = header("Access-Control-Request-Method").filter(|_| method == "OPTIONS")?;
-    let (origin, headers) = (header("Origin"), header("Access-Control-Request-Headers"));
-    Some(Preflight { origin, method, headers })
 }
 
 /// Answers to the requests `Tab::intercept` paused, through the Fetch domain.

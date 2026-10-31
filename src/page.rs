@@ -820,10 +820,13 @@ impl Page {
                         return Err(stop);
                     }
                 },
-                Driver::Webkit(_) => {
-                    self.routes.remove();
-                    return Err(Stop::Failed(not_yet("routes")));
-                }
+                Driver::Webkit(tab) => match tab.intercept(sender).await {
+                    Ok((answers, pausing)) => (route::Answers::Webkit(answers), pausing),
+                    Err(stop) => {
+                        self.routes.remove();
+                        return Err(stop);
+                    }
+                },
             };
             self.routes.serve(paused, answers, pausing);
         }
@@ -1774,7 +1777,7 @@ async fn wait_true(page: &Page, expression: &str, deadline: Instant) -> Result<(
 /// Evaluates `script` every 100 ms until `done` takes its value, and gives true then; gives
 /// false once `deadline` passes, also when an evaluation that never ends holds it. With `watch`
 /// it stops once a navigation starts, so that it does not wait on a page kit has not followed.
-async fn poll<T: DeserializeOwned>(
+pub async fn poll<T: DeserializeOwned>(
     page: &Page,
     watch: Option<&Watch>,
     script: &str,

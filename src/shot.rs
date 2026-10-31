@@ -22,6 +22,8 @@ mod compare;
 mod steps;
 
 pub(crate) use steps::navigate;
+/// Reads a steps file, for the hidden `kit webkit-check --routes`.
+pub(crate) use steps::read as read_steps;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -84,6 +86,14 @@ pub struct Args {
     /// With --selector, capture every match, one file each: `-1`, `-2`…
     #[arg(long, requires = "selector")]
     all: bool,
+    /// With --all, name each match's file after the words of this attribute's value, such as
+    /// data-id; a match without one gets its number.
+    #[arg(long, value_name = "ATTR", requires = "all")]
+    name_attr: Option<String>,
+    /// Grow each --selector capture, or a shot step's selector, by PX CSS pixels on each side,
+    /// within the page.
+    #[arg(long, value_name = "PX")]
+    pad: Option<u32>,
     /// Capture a box of the page in CSS pixels; it wins over --full.
     #[arg(long, value_name = "X,Y,W,H", value_parser = clip_box, conflicts_with = "selector")]
     clip: Option<[f64; 4]>,
@@ -249,6 +259,9 @@ struct Plan {
     full: bool,
     selector: Option<String>,
     all: bool,
+    name_attr: Option<String>,
+    /// CSS pixels around a selector's match.
+    pad: f64,
     clip: Option<[f64; 4]>,
     /// The page's changes before the capture.
     prepare: Prepare,
@@ -507,7 +520,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     };
     // The files are named after `url`, and the steps start on `open`.
     let resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
-        let steps = args.steps.as_deref().map(|path| steps::read(path, open, slice)).transpose()?;
+        let steps = args
+            .steps
+            .as_deref()
+            .map(|path| steps::read(path, "--steps", open, slice))
+            .transpose()?;
         // Steps that take no capture need no output directory.
         let (paths, pages) = if args.pages {
             let pages =
@@ -525,6 +542,12 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let (mut steps, paths, mut pages) = resolve(&url, &open, &wanted)?;
     if let Some(steps) = &steps {
         steps.view_deadline(Duration::from_secs(args.timeout))?;
+    }
+    if args.pad.is_some()
+        && args.selector.is_none()
+        && !steps.as_ref().is_some_and(steps::Steps::selects)
+    {
+        return Err(usage("--pad goes with --selector or a shot step with selector"));
     }
     // REF's pages, the current ones, named as they are in their own folder.
     let other_pages = |url: &str, wanted: &[(String, String)]| match &compare {
@@ -620,6 +643,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         full: args.full.or(pick!(full)).unwrap_or(false),
         selector: args.selector,
         all: args.all,
+        name_attr: args.name_attr,
+        pad: args.pad.map_or(0.0, f64::from),
         clip: args.clip,
         prepare: Prepare {
             hide: page::hidden(ctx.project.as_ref()).into_iter().chain(args.hide).collect(),
@@ -893,7 +918,7 @@ async fn capture(
             let error = format!("--hide or [page] hide {selector}: not a CSS selector");
             return Err(Stop::Failed(usage(error)));
         }
-        let shots = screenshot(page, plan, view).await?;
+        let shots = screenshot(page, plan, view, plan.selector.as_deref()).await?;
         let overflow: i64 = evaluate(
             page,
             "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
@@ -908,28 +933,100 @@ async fn capture(
     }
     warnings.extend(visit.errors);
     if !plan.all {
-        return write_capture(&shots[0], warnings, plan, path, files);
+        return write_capture(&shots[0].0, warnings, plan, path, files);
     }
-    // The page's warnings go on the first match's line, and a match file numbered after the
-    // last one is left from an earlier run.
+    // The page's warnings go on the first match's line, and the last one names the numbered
+    // files left from an earlier run.
     let count = shots.len();
-    for (index, bytes) in shots.iter().enumerate() {
+    let slicing = plan.slice.is_some() || plan.look;
+    let paths = match_paths(path, shots.iter().map(|(_, value)| value.as_deref()), slicing);
+    for (index, ((bytes, _), file)) in shots.iter().zip(&paths).enumerate() {
         let mut warnings = if index == 0 { std::mem::take(&mut warnings) } else { Vec::new() };
-        let next = numbered(path, count + 1);
-        if index + 1 == count && next.exists() {
-            let name = next.file_name().unwrap_or_default().to_string_lossy();
-            warnings.push(format!("{name} and later matches are from an earlier run"));
+        if index + 1 == count
+            && let Some(leftover) = leftover(path, &paths)
+        {
+            warnings.push(leftover);
         }
-        write_capture(bytes, warnings, plan, &numbered(path, index + 1), files)?;
+        write_capture(bytes, warnings, plan, file, files)?;
     }
     Ok(())
 }
 
-/// The file of match `number` with `--all`: `<capture name>-<number>` next to it.
-fn numbered(path: &Path, number: usize) -> PathBuf {
+/// The warning about the numbered match files this run did not write, `paths`, that an
+/// earlier one did: those up to the match count or the highest fallback number written, then
+/// the first after it, named with its later ones.
+fn leftover(path: &Path, paths: &[PathBuf]) -> Option<String> {
+    let written: HashSet<&PathBuf> = paths.iter().collect();
+    let numbered = |number: usize| suffixed(path, &number.to_string());
+    let name = |file: &Path| file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // A fallback takes at most one number past the matches' for each number a value took.
+    let count = paths.len();
+    let top = (count..=2 * count).filter(|&number| written.contains(&numbered(number))).max();
+    let top = top.unwrap_or(count);
+    let mut old: Vec<String> = (1..=top)
+        .map(numbered)
+        .filter(|file| !written.contains(file) && file.exists())
+        .map(|file| name(&file))
+        .collect();
+    let next = numbered(top + 1);
+    if next.exists() {
+        old.push(format!("{} and later matches", name(&next)));
+    }
+    let verb = if old.len() == 1 && !next.exists() { "is" } else { "are" };
+    (!old.is_empty()).then(|| format!("{} {verb} from an earlier run", old.join(", ")))
+}
+
+/// The files of the matches with `--all`, `<capture name>-<suffix>` next to it: the words of
+/// the `--name-attr` value, cut to 60 bytes or to what keeps the file name within 255, or the
+/// match's number for a match without one,
+/// with a value of no letters or digits, or one an earlier match took, then the next free
+/// number. With strips (`slicing`) a value ending in `-partN` would share a strip's file, as
+/// the disk compares names, so it gets a number too.
+fn match_paths<'a>(
+    path: &Path,
+    values: impl Iterator<Item = Option<&'a str>>,
+    slicing: bool,
+) -> Vec<PathBuf> {
+    let strip = |name: &str| {
+        name.rsplit_once("-part").is_some_and(|(_, index)| {
+            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
+    // At most 60 bytes, and fewer when the whole file name, with the dash, the extension and a
+    // strip's `-part` and up to five digits, would pass the 255 bytes a file name may have.
+    let stem = path.file_stem().unwrap_or_default().len();
+    let extension = path.extension().unwrap_or_default().len();
+    let strip_room = if slicing { 10 } else { 0 };
+    let room = 255usize.saturating_sub(stem + extension + 2 + strip_room).min(60);
+    let cut = |name: String| {
+        let end = (0..=name.len().min(room)).rev().find(|&end| name.is_char_boundary(end));
+        name[..end.unwrap_or(0)].trim_end_matches('-').to_owned()
+    };
+    let mut taken = HashSet::new();
+    let mut paths = Vec::new();
+    for (index, value) in values.enumerate() {
+        let named = value.map(|value| cut(words(value)));
+        let named = named.filter(|name| {
+            let key = file_key(name);
+            name.chars().any(char::is_alphanumeric)
+                && !(slicing && strip(&key))
+                && !taken.contains(&key)
+        });
+        let suffix = named.unwrap_or_else(|| {
+            let mut numbers = (index + 1..).map(|number| number.to_string());
+            numbers.find(|number| !taken.contains(number)).unwrap_or_default()
+        });
+        taken.insert(file_key(&suffix));
+        paths.push(suffixed(path, &suffix));
+    }
+    paths
+}
+
+/// `<capture name>-<suffix>` next to the capture.
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let extension = path.extension().unwrap_or_default().to_string_lossy();
-    path.with_file_name(format!("{stem}-{number}.{extension}"))
+    path.with_file_name(format!("{stem}-{suffix}.{extension}"))
 }
 
 /// `--sheet`: the captures of one target in `paths`, a column per width and a row per scheme,
@@ -1043,14 +1140,28 @@ const OPEN_ROOTS: &str = "(document) => {
   return roots;
 }";
 
-/// The captures of one view: the matches of `--selector`, the `--clip` box, the whole page or
-/// the viewport.
-async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>, Stop> {
+/// The captures of one view, each with the match's `--name-attr` value: the matches of
+/// `selector` (`--selector`, or a shot step's), grown by `--pad`, the `--clip` box, the whole
+/// page or the viewport.
+async fn screenshot(
+    page: &Page,
+    plan: &Plan,
+    view: View,
+    selector: Option<&str>,
+) -> Result<Vec<(Vec<u8>, Option<String>)>, Stop> {
     let fits_view = |width: f64, height: f64| {
         width <= f64::from(view.width) && height <= f64::from(view.height)
     };
-    if let Some(selector) = &plan.selector {
+    // Whether the rectangle kit captures lies in the viewport at the page's scroll; when it
+    // does not, the capture reaches beyond the viewport.
+    let inside = |clip: &Clip, scroll_x: f64, scroll_y: f64| {
+        clip.x >= scroll_x
+            && clip.y >= scroll_y
+            && fits_view(clip.x + clip.width - scroll_x, clip.y + clip.height - scroll_y)
+    };
+    if let Some(selector) = selector {
         let quoted = serde_json::to_string(selector).unwrap_or_default();
+        let attr = serde_json::to_string(&plan.name_attr).unwrap_or_default();
         let count: usize = if plan.all {
             evaluate(page, format!("document.querySelectorAll({quoted}).length")).await?
         } else {
@@ -1060,6 +1171,8 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
         // scroll to the match and its measure, so that the match is scrolled to and captured
         // where it was measured.
         let freeze = freeze(plan);
+        // The page's size bounds --pad, so it is measured only with one.
+        let padded = plan.pad > 0.0;
         let mut shots = Vec::new();
         for index in 0..count {
             let script = format!(
@@ -1069,11 +1182,13 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
   {freeze};
   element.scrollIntoViewIfNeeded(true);
   const box = element.getBoundingClientRect();
-  return [box.x + scrollX, box.y + scrollY, box.width, box.height];
+  const size = {padded} ? {FULL_PAGE_SIZE} : [0, 0];
+  const value = {attr} === null ? null : element.getAttribute({attr});
+  return [[box.x + scrollX, box.y + scrollY, box.width, box.height, ...size, scrollX, scrollY], value];
 }})()"
             );
-            let found: Option<[f64; 4]> = evaluate(page, script).await?;
-            let [x, y, width, height] =
+            let found: Option<([f64; 8], Option<String>)> = evaluate(page, script).await?;
+            let ([x, y, width, height, page_width, page_height, scroll_x, scroll_y], value) =
                 found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {selector}")))?;
             if width == 0.0 || height == 0.0 {
                 if plan.all {
@@ -1081,11 +1196,15 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
                 }
                 return Err(Stop::Failed(anyhow!("{selector} has no size")));
             }
-            let area = Area::Page {
-                clip: enclosing(x, y, width, height),
-                beyond: !fits_view(width, height),
-            };
-            shots.push(grab(page, plan, area).await?);
+            // --pad stops at the page's edges and never cuts into the match; without it the
+            // page's size is 0 and the box is the match's.
+            let left = x.min((x - plan.pad).max(0.0));
+            let top = y.min((y - plan.pad).max(0.0));
+            let right = (x + width).max((x + width + plan.pad).min(page_width));
+            let bottom = (y + height).max((y + height + plan.pad).min(page_height));
+            let clip = enclosing(left, top, right - left, bottom - top);
+            let beyond = !inside(&clip, scroll_x, scroll_y);
+            shots.push((grab(page, plan, Area::Page { clip, beyond }).await?, value));
         }
         if shots.is_empty() {
             let none = if count == 0 { "no element matches" } else { "no match has a size:" };
@@ -1102,8 +1221,8 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
                  {page_width}×{page_height}"
             )));
         }
-        let inside = x >= left && y >= top && fits_view(x + width - left, y + height - top);
-        Area::Page { clip: Clip { x, y, width, height }, beyond: !inside }
+        let clip = Clip { x, y, width, height };
+        Area::Page { clip, beyond: !inside(&clip, left, top) }
     } else if plan.full {
         let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
         let clip = Clip { x: 0.0, y: 0.0, width, height };
@@ -1111,7 +1230,7 @@ async fn screenshot(page: &Page, plan: &Plan, view: View) -> Result<Vec<Vec<u8>>
     } else {
         Area::Viewport(view)
     };
-    Ok(vec![grab(page, plan, area).await?])
+    Ok(vec![(grab(page, plan, area).await?, None)])
 }
 
 /// The call of `FREEZE` with `--freeze` and `--at`, or nothing.
