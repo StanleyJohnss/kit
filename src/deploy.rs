@@ -297,13 +297,8 @@ impl Outcome {
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let project = ctx.project.as_ref().filter(|project| project.git);
     let project = project.ok_or_else(|| usage("kit deploy runs in a git repository"))?;
-    // Its paths and its archive of HEAD are not written for a sub-project's folder yet.
-    if !project.dir.as_os_str().is_empty() {
-        return Err(usage(format!(
-            "{}: kit deploy runs from a project at the git toplevel",
-            project.root.display()
-        )));
-    }
+    // In a sub-project git runs in its folder, so `paths`, the archive of HEAD and the check
+    // for changes cover that folder alone, relative to it.
     let mut target = Target::new(&project.config.deploy, &project.root)?;
     if matches!(args.command, None | Some(Command::Rollback { .. })) {
         target.prepare()?;
@@ -594,6 +589,32 @@ fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -
 /// untracked files under them, which the deploy leaves out. With a `build` the working tree
 /// must be clean; a `publish` directory leaves nothing out.
 fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool> {
+    // In a sub-project git runs in its folder, `prefix` below the toplevel. Before 2.41 git
+    // archive run there applied .gitattributes and paths outside it wrongly. An untracked
+    // folder would go up as an empty release; a publish directory is packed from disk.
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    if !prefix.is_empty() {
+        if !git_since(root, (2, 41))? {
+            return Err(missing(
+                "kit deploy in a sub-project needs git 2.41 or later, whose git archive applies \
+                 .gitattributes and paths in a subdirectory correctly",
+            ));
+        }
+        if target.publish.is_none() && git(root, &["cat-file", "-e", "HEAD:./"]).is_err() {
+            return Err(usage(format!("{prefix} is not in HEAD: commit the sub-project first")));
+        }
+    }
+    for path in &target.paths {
+        let magic = path.strip_prefix(":(").and_then(|rest| rest.split_once(')'));
+        let top = path.starts_with(":/")
+            || magic.is_some_and(|(words, _)| words.split(',').any(|word| word == "top"));
+        let up = path.split('/').any(|part| part == "..");
+        if up || (top && !prefix.is_empty()) {
+            return Err(usage(format!(
+                "kit.toml: [deploy] paths: {path} reaches outside the project's folder"
+            )));
+        }
+    }
     // git archive takes globs and pathspec magic (`:!docs`) as well; kit checks the plain
     // paths before it reaches the host.
     let plain = |path: &&String| !path.starts_with(':') && !path.contains(['*', '?', '[']);
@@ -603,9 +624,11 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
             return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
         }
     }
-    // The build reads the working tree, so the release would hold changes HEAD lacks.
+    // The build reads the working tree, so the release would hold changes HEAD lacks. `.` is
+    // the project's folder, a sub-project's alone.
     if !target.build.is_empty() {
-        if !git(root, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
+        let status = ["status", "--porcelain", "--untracked-files=normal", "--", "."];
+        if !git(root, &status)?.is_empty() {
             bail!("uncommitted changes would go into the build: commit them first");
         }
         return Ok(false);
@@ -615,13 +638,36 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
     }
     // Untracked files count too, whatever status.showUntrackedFiles says: a build directory
     // git does not ignore stays out as well. Only the deployed paths matter.
+    // Without a path that names a part of the folder, such as with exclusions alone, git status
+    // would look at the whole repository: `.` keeps it to the project's folder.
+    let excluded = |path: &String| {
+        let magic = path.strip_prefix(":(").and_then(|rest| rest.split_once(')'));
+        path.starts_with(":!")
+            || path.starts_with(":^")
+            || magic.is_some_and(|(words, _)| words.split(',').any(|word| word == "exclude"))
+    };
     let mut status = vec!["status", "--porcelain", "--untracked-files=normal", "--"];
     status.extend(target.paths.iter().map(String::as_str));
+    if target.paths.iter().all(excluded) {
+        status.push(".");
+    }
     let uncommitted = !git(root, &status)?.is_empty();
     if uncommitted {
         say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
     }
     Ok(uncommitted)
+}
+
+/// Whether git is `wanted` (major, minor) or later, read from `git version` (`git version
+/// 2.39.5 (Apple Git-154)`).
+fn git_since(root: &Path, wanted: (u32, u32)) -> Result<bool> {
+    let text = git(root, &["version"])?;
+    let number = text.split_whitespace().nth(2).unwrap_or_default();
+    let mut parts = number.split('.').map(|part| part.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => Ok((major, minor) >= wanted),
+        _ => bail!("reading git's version from {text:?}"),
+    }
 }
 
 /// Uploads HEAD as a new release and switches to it in a transaction on the host. Returns the
@@ -2777,6 +2823,58 @@ exit "$code"
         let error = bench.deploy(&Target { after, ..bench.target(None) }, "5").error.unwrap();
         assert!(error.contains("no longer this deploy's") && !error.contains("unlock"), "{error}");
         assert!(bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn sub_project_deploys_its_folder() {
+        let bench = Bench::new("sub");
+        let (repo, sub) = (bench.dir.join("repo"), bench.dir.join("repo/sub"));
+        fs::create_dir_all(sub.join("app")).unwrap();
+        fs::write(repo.join("top"), "top").unwrap();
+        fs::write(sub.join("version"), "1").unwrap();
+        fs::write(sub.join("app/page"), "page").unwrap();
+        bench.git(&["add", "."]);
+        bench.git(&["commit", "-q", "-m", "init"]);
+        // A change outside the sub-project neither stops its build nor counts as left out.
+        fs::write(repo.join("top"), "changed").unwrap();
+        let plain = || Target { after: String::new(), ..bench.target(None) };
+        let built = Target { build: "true".into(), ..plain() };
+        let paths = |paths: &[&str]| Target {
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+            ..plain()
+        };
+        assert!(!check_head(&sub, &built, &|_| {}).unwrap());
+        assert!(!check_head(&sub, &plain(), &|_| {}).unwrap());
+        assert!(!check_head(&sub, &paths(&[":!app"]), &|_| {}).unwrap());
+        // A path that reaches outside the folder exits 2 before the host.
+        for outside in ["../top", ":/top", ":(top)top"] {
+            let error = check_head(&sub, &paths(&[outside]), &|_| {}).unwrap_err().to_string();
+            assert!(error.ends_with("reaches outside the project's folder"), "{outside}: {error}");
+        }
+        // The release holds the folder alone, and its paths are relative to it.
+        let all = plain();
+        let remote = bench.remote(&all, &calm);
+        let whole = deploy(&remote, &sub, false, Duration::from_secs(1), &|_| {}).unwrap();
+        let release = bench.dir.join("host/releases").join(whole.name());
+        assert!(release.join("version").exists() && !release.join("top").exists());
+        thread::sleep(Duration::from_millis(1100));
+        let target = paths(&["app"]);
+        let remote = bench.remote(&target, &calm);
+        let outcome = deploy(&remote, &sub, false, Duration::from_secs(1), &|_| {}).unwrap();
+        assert!(outcome.switched, "{:?}", outcome.failure);
+        let release = bench.dir.join("host/releases").join(outcome.name());
+        assert_eq!(fs::read_to_string(release.join("app/page")).unwrap(), "page");
+        assert!(!release.join("version").exists() && !release.join("top").exists());
+        // A sub-project HEAD lacks would go up as an empty release.
+        fs::create_dir_all(repo.join("new")).unwrap();
+        fs::write(repo.join("new/page"), "new").unwrap();
+        let error = check_head(&repo.join("new"), &plain(), &|_| {}).unwrap_err().to_string();
+        assert!(error.ends_with("commit the sub-project first"), "{error}");
+        // A change inside it counts.
+        fs::write(sub.join("app/page"), "changed").unwrap();
+        assert!(check_head(&sub, &target, &|_| {}).unwrap());
+        assert!(check_head(&sub, &built, &|_| {}).is_err());
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
