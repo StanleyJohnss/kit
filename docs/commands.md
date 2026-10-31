@@ -2328,7 +2328,7 @@ rules of its own, in a separate box PR.
 a git repository on `main`, a first commit, a Gitea repository of the selfhost login's user as
 its origin, and NAME's line in `~/.local/share/claude-launchers/projects`. NAME is up to 100
 ASCII letters, digits, `-`, `_` and `.`, starts with a letter, digit or `_`, and does not end
-with `.git`, `.wiki`, `.rss` or `.atom`. The repository is private unless `--public`.
+with `.git`, `.wiki`, `.rss` or `.atom` in any case. The repository is private unless `--public`.
 
 kit checks everything that can refuse before it writes anything; each refusal exits 2:
 
@@ -2338,8 +2338,9 @@ kit checks everything that can refuse before it writes anything; each refusal ex
 - DIR is a repository whose HEAD is not `main`;
 - Gitea already has OWNER/NAME with commits that local `main` lacks (the head of its default
   branch is not an ancestor of `main`): clone it instead;
-- DIR's origin is neither the repository's `ssh_url` nor its `clone_url`, or DIR has an origin
-  and Gitea has no OWNER/NAME.
+- DIR's origin names another OWNER/NAME (the slug is compared, so `gitea-ssh:OWNER/NAME.git`,
+  `ssh://` with or without `.git`, http and https all pass), or DIR has an origin and Gitea
+  has no OWNER/NAME.
 
 Without tea kit exits 3; a tea without the selfhost login fails with what tea said. The owner
 is the login of `GET user`.
@@ -2367,12 +2368,14 @@ added folio to /home/me/.local/share/claude-launchers/projects
   (`@AGENTS.md`), kit.toml (a header comment only) and .gitignore (`.claude/` and `runtime/`).
   A file that exists is never overwritten; an existing .gitignore only gets the two lines it
   lacks, with or without their slashes, appended (`added .gitignore: runtime/`).
-- A commit `Start NAME: AGENTS.md, CLAUDE.md, .gitignore, kit.toml` of those four files, the
-  ones kit wrote now and the ones still untracked, when they hold staged changes. Other staged
-  files stay out of it.
+- A commit `Start NAME: FILES` of those four files, the ones kit wrote now and the ones HEAD
+  lacks (a run whose commit failed left them in the index only), when they hold staged changes;
+  FILES lists the ones it holds. Other staged files stay out of it.
 - `POST user/repos` unless Gitea has OWNER/NAME; origin set to its `ssh_url` unless DIR has
   one; `git push -u origin main`.
-- NAME appended to the launchers' list unless a line holds it.
+- NAME appended to the launchers' list unless a line holds it. With a DIR other than
+  `~/dev/NAME` kit skips it and says so (`skipped NAME in …`): the launchers open a name as
+  `~/dev/NAME`.
 
 `--json` prints the steps as an array of `{action, what}` at the end.
 

@@ -72,8 +72,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let local = Local::read(&dir)?;
 
-    // Gitea: the owner is the login of tea's selfhost user.
-    let mut repo = Repo::new(name.to_owned(), home.clone())?;
+    // Gitea: the owner is the login of tea's selfhost user. tea reads a `--repo` value that
+    // names a folder as a local repository, and with no value the repository around its cwd,
+    // so the first call names none and runs in /.
+    let mut repo = Repo::new(String::new(), PathBuf::from("/"))?;
     let user = repo.get("user")?;
     let owner = user["login"].as_str().context("GET user: no login")?.to_owned();
     repo.slug = format!("{owner}/{name}");
@@ -129,10 +131,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             steps.add("exists", file);
         }
     }
-    // A file a run before wrote and did not commit is still untracked.
+    // A file a run before wrote and did not commit is still missing from HEAD, though its
+    // `git add` may have put it in the index before the commit failed.
     for file in FILES {
-        let tracked = git(&dir, &["ls-files", "--error-unmatch", "--", file]).is_ok();
-        if !tracked && !commit.contains(&file) && dir.join(file).is_file() {
+        if !commit.contains(&file) && dir.join(file).is_file() && !in_head(&dir, file) {
             commit.push(file);
         }
     }
@@ -142,8 +144,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         git(&dir, &add)?;
         let mut staged = vec!["diff", "--cached", "--name-only", "--"];
         staged.extend(&commit);
-        if !git(&dir, &staged)?.is_empty() {
-            let message = format!("Start {name}: AGENTS.md, CLAUDE.md, .gitignore, kit.toml");
+        let staged = git(&dir, &staged)?;
+        if !staged.is_empty() {
+            let message =
+                format!("Start {name}: {}", staged.lines().collect::<Vec<_>>().join(", "));
             let mut command = vec!["commit", "-q", "-m", &message, "--"];
             command.extend(&commit);
             git(&dir, &command)?;
@@ -175,9 +179,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     steps.add("pushed", format!("main {}", git(&dir, &["rev-parse", "main"])?));
 
     let launchers = home.join(LAUNCHERS);
-    match launcher(&launchers, name)? {
-        true => steps.add("added", format!("{name} to {}", launchers.display())),
-        false => steps.add("exists", format!("{name} in {}", launchers.display())),
+    let shown = launchers.display();
+    if dir != home.join("dev").join(name) {
+        steps.add(
+            "skipped",
+            format!(
+                "{name} in {shown}: the launchers open a name as ~/dev/{name}, not {}",
+                dir.display()
+            ),
+        );
+    } else if launcher(&launchers, name)? {
+        steps.add("added", format!("{name} to {shown}"));
+    } else {
+        steps.add("exists", format!("{name} in {shown}"));
     }
     if ctx.json {
         print_json(&steps.done)?;
@@ -187,7 +201,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
 /// Exits 2 on a name Gitea would refuse or git could take for an option.
 fn check_name(name: &str) -> Result<()> {
-    let reserved = [".git", ".wiki", ".rss", ".atom"].iter().any(|end| name.ends_with(end));
+    // Gitea lowercases a name before it checks the endings.
+    let lower = name.to_ascii_lowercase();
+    let reserved = [".git", ".wiki", ".rss", ".atom"].iter().any(|end| lower.ends_with(end));
     if !name_part(name) || name.starts_with(['-', '.']) || reserved || name.len() > 100 {
         return Err(usage(format!(
             "{name:?}: a name is up to 100 ASCII letters, digits, '-', '_' and '.', starts with \
@@ -232,12 +248,13 @@ impl Local {
         };
         let mut origin = None;
         if git {
-            let head = git_ok(dir, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+            let head =
+                crate::gitea::git(dir, &["symbolic-ref", "-q", "HEAD"]).ok().unwrap_or_default();
             if head != "refs/heads/main" {
                 let head = head.strip_prefix("refs/heads/").unwrap_or("a detached HEAD");
                 return Err(usage(format!("{shown}: on {head}; kit init commits to main")));
             }
-            origin = git_ok(dir, &["remote", "get-url", "origin"]);
+            origin = crate::gitea::git(dir, &["remote", "get-url", "origin"]).ok();
         }
         Ok(Local { dir: dir.to_owned(), exists, git, origin })
     }
@@ -248,8 +265,11 @@ impl Local {
         let shown = self.dir.display();
         let slug = &repo.slug;
         if let Some(origin) = &self.origin {
-            let urls = [&remote["ssh_url"], &remote["clone_url"]];
-            if !urls.iter().any(|url| url.as_str() == Some(origin)) {
+            // Slugs, since one repository has many URLs: scp-like or ssh://, with or without
+            // .git, http or https.
+            let same = crate::project::slug(origin)
+                .is_some_and(|origin| origin.eq_ignore_ascii_case(slug));
+            if !same {
                 return Err(usage(format!("{shown}: origin {origin} is not {slug}")));
             }
         }
@@ -258,8 +278,7 @@ impl Local {
             let head = repo.get(&format!("repos/{slug}/branches/{branch}"))?;
             let sha = head["commit"]["id"].as_str().context("the branch has no commit")?;
             let has = self.git
-                && git_ok(&self.dir, &["merge-base", "--is-ancestor", sha, "refs/heads/main"])
-                    .is_some();
+                && git(&self.dir, &["merge-base", "--is-ancestor", sha, "refs/heads/main"]).is_ok();
             if !has {
                 return Err(usage(format!(
                     "{slug} already has commits that {shown} lacks ({branch} at {sha}): \
@@ -271,9 +290,9 @@ impl Local {
     }
 }
 
-/// The output of a git command, or None when it fails.
-fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
-    git(dir, args).ok()
+/// `file` is in HEAD's tree; false on an unborn HEAD.
+fn in_head(dir: &Path, file: &str) -> bool {
+    git(dir, &["cat-file", "-e", &format!("HEAD:{file}")]).is_ok()
 }
 
 /// The web URL of a repository Gitea answered with.
@@ -343,4 +362,38 @@ fn append(path: &Path, text: &str) -> Result<()> {
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     file.write_all(text.as_bytes()).with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file whose commit failed after `git add` sits in the index only, and a rerun still
+    /// commits it.
+    #[test]
+    fn staged_file_is_not_in_head() {
+        let dir = std::env::temp_dir().join(format!("kit-init-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(dir.join("AGENTS.md"), "# test\n").unwrap();
+        git(&dir, &["add", "--", "AGENTS.md"]).unwrap();
+        assert!(!in_head(&dir, "AGENTS.md"));
+        let commit = [
+            "-c",
+            "user.name=kit",
+            "-c",
+            "user.email=kit@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "start",
+        ];
+        git(&dir, &commit).unwrap();
+        assert!(in_head(&dir, "AGENTS.md"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
