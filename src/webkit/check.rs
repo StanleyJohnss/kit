@@ -3,6 +3,8 @@
 //! value of `--js`, and the load's warnings. It tries WebKit in the page layer until `--engine`
 //! comes, and goes then.
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -11,7 +13,8 @@ use serde_json::Value;
 
 use crate::browser::{self, View};
 use crate::output::{self, usage};
-use crate::page::{self, Launch, Load, Page, Setup, Stop, Watch, clock};
+use crate::page::{self, Engine, Launch, Load, Page, Setup, Stop, Watch, clock};
+use crate::shot;
 use crate::{Ctx, slot, tools};
 
 #[derive(clap::Args)]
@@ -38,6 +41,10 @@ pub struct Args {
     /// An expression to evaluate in each page once it is ready; its value prints as JSON.
     #[arg(long, value_name = "EXPR")]
     js: Option<String>,
+    /// A steps file whose leading `route` steps the tab gets before the first page; the
+    /// other steps are left out.
+    #[arg(long, value_name = "FILE")]
+    routes: Option<PathBuf>,
     /// Seconds the whole check may take: the browser slot, WebKit's start and the pages' loads.
     #[arg(long, default_value_t = 30, value_name = "SECONDS")]
     timeout: u64,
@@ -48,6 +55,8 @@ struct Checked {
     webkit: String,
     answered_ms: u128,
     pages: Vec<Opened>,
+    /// The route steps that answered no request.
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +77,22 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     browser::check_dpr(args.dpr)?;
     let view = View::new(args.width, args.height, args.dpr, args.mobile, args.dark);
     let setup = page::setup(None, Some(args.reduced_motion), &args.time)?;
+    let routes = match &args.routes {
+        Some(path) => Some(shot::read_steps(path, "--routes", &args.urls[0], false, false)?),
+        None => None,
+    };
+    let leading = routes.as_ref().map_or(&[][..], |steps| &steps.leading[..]);
+    let all = routes.as_ref().map_or(&[][..], |steps| &steps.routes[..]);
+    // A leading route WebKit cannot answer, a redirect, exits 2 before WebKit starts; the
+    // later steps never run here.
+    let mut asks = page::Asks { views: vec![view], ..Default::default() };
+    for (number, shown, route) in all {
+        if route.redirects() && leading.iter().any(|first| Arc::ptr_eq(first, route)) {
+            asks.redirects.push(format!("step {number} ({shown})"));
+        }
+    }
+    page::check(&[Engine::Webkit], &asks)?;
+    let tallies: Vec<_> = all.iter().map(|(.., route)| route.tally()).collect();
     let found = tools::webkit().map_err(output::missing)?;
     let timeout = Duration::from_secs(args.timeout);
     let deadline = output::deadline(timeout)?;
@@ -77,14 +102,28 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let (answered, pages) = page::run(launch, async |browser| {
         let answered = started.elapsed();
         let pages = page::retry(browser, view, &setup, deadline, async |page| {
+            // What the routes did in the attempt kit dropped does not count.
+            for ((.., route), tally) in all.iter().zip(&tallies) {
+                route.rewind(*tally);
+            }
+            for route in leading {
+                page.route(route.clone()).await?;
+            }
             open(page, &args, &setup, timeout, deadline).await
         });
         anyhow::Ok((answered, pages.await?))
     })??;
+    let unused =
+        routes.iter().flat_map(|steps| &steps.routes).filter_map(|(number, shown, route)| {
+            let tally = route.tally();
+            (tally.ran && tally.hits == 0)
+                .then(|| format!("step {number} ({shown}): answered no request"))
+        });
     let checked = Checked {
         webkit: tools::webkit_build(&found.path).unwrap_or(found.source),
         answered_ms: answered.as_millis(),
         pages,
+        warnings: unused.collect(),
     };
     if ctx.json {
         return output::print_json(&checked);
@@ -98,6 +137,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         for warning in &page.warnings {
             println!("  warning: {warning}");
         }
+    }
+    for warning in &checked.warnings {
+        println!("warning: {warning}");
     }
     Ok(())
 }

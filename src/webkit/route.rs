@@ -1,0 +1,182 @@
+//! Request interception in a WebKit tab, for `page::route`: once the tab has a route, every
+//! target of the tab, a cross-site navigation's provisional one included, pauses each request,
+//! and `Answers` mocks it, fails it or sends it on.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use base64::Engine as _;
+use futures::future::join_all;
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::pipe::Pipe;
+use super::target::{MISSING, Tab};
+use crate::page::Stop;
+use crate::page::net::Listening;
+use crate::page::route::{Paused, Preflight, Reply};
+
+/// How long WebKit may take to take an answer.
+const ANSWER: Duration = Duration::from_secs(10);
+
+/// The calls that make a target pause its requests or, without `on`, stop: interception, the
+/// cache, which Playwright turns off while routes are on so cached requests reach the routes
+/// too, and the pattern that matches every request. WebKit refuses to turn interception on
+/// twice or to add the same pattern again.
+pub(super) fn interception(on: bool) -> [(&'static str, Value); 3] {
+    let pattern = if on { "Network.addInterception" } else { "Network.removeInterception" };
+    [
+        ("Network.setInterceptionEnabled", json!({ "enabled": on })),
+        ("Network.setResourceCachingDisabled", json!({ "disabled": on })),
+        (pattern, json!({ "url": ".*", "stage": "request", "isRegex": true })),
+    ]
+}
+
+impl Tab {
+    /// Pauses every request of the tab's targets, those to come too, and reports each to
+    /// `paused` until the returned task stops. A request's id is `TARGET/REQUEST`, the one
+    /// `listen` counts it by. On a failure no target pauses requests any more.
+    pub async fn intercept(
+        &self,
+        paused: UnboundedSender<Paused>,
+    ) -> Result<(Answers, Listening), Stop> {
+        let mut events = self.events();
+        let proxy = self.proxy()?.to_owned();
+        // The targets whose setup kit built before get the calls here, until none is left;
+        // then every target set up later pauses its requests from the start.
+        let (mut done, mut took): (Vec<String>, Vec<(String, usize)>) = (Vec::new(), Vec::new());
+        loop {
+            let targets: Vec<String> = {
+                let mut inner = self.state.lock();
+                let left = inner.prepared.iter().filter(|target| !done.contains(target));
+                let left: Vec<String> = left.cloned().collect();
+                if left.is_empty() {
+                    inner.intercepting = true;
+                    break;
+                }
+                left
+            };
+            let calls: Vec<(String, usize)> = targets
+                .iter()
+                .flat_map(|target| (0..3).map(move |index| (target.clone(), index)))
+                .collect();
+            done.extend(targets);
+            let (taken, failed) = self.turn(&proxy, &calls, true, self.deadline).await;
+            took.extend(taken);
+            let Some(error) = failed else { continue };
+            // Undoing the calls WebKit took sends on the requests interception paused
+            // meanwhile; when that fails too, requests may wait with nothing to answer them,
+            // so the page ends.
+            let (_, undo) = self.turn(&proxy, &took, false, Instant::now() + ANSWER).await;
+            return Err(match undo {
+                None => error.into(),
+                Some(undo) => Stop::Failed(anyhow!(
+                    "{error:#}; turning interception back off failed too: {undo:#}"
+                )),
+            });
+        }
+        let task = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let (Some(target), "Network.requestIntercepted") =
+                    (&event.target, event.method.as_str())
+                else {
+                    continue;
+                };
+                let request = &event.params["request"];
+                let id = event.params["requestId"].as_str().unwrap_or_default();
+                let id = format!("{target}/{id}");
+                let url = request["url"].as_str().unwrap_or_default().to_owned();
+                let method = request["method"].as_str().unwrap_or_default();
+                let preflight = Preflight::asked(method, &request["headers"]);
+                let request = Some(id.clone());
+                if paused.send(Paused { id, request, url, preflight }).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((Answers { pipe: self.pipe.clone(), proxy }, Listening(task)))
+    }
+
+    /// Sends each target the call of `interception(on)` at its index, and returns the calls
+    /// WebKit took, with the first failure but that of a target that went meanwhile, which has
+    /// no requests left.
+    async fn turn(
+        &self,
+        proxy: &str,
+        calls: &[(String, usize)],
+        on: bool,
+        deadline: Instant,
+    ) -> (Vec<(String, usize)>, Option<anyhow::Error>) {
+        let sent = calls.iter().map(|(target, index)| {
+            let (method, params) = interception(on)[*index].clone();
+            self.pipe.call_target(proxy, target, method, params, deadline)
+        });
+        let (mut took, mut failure) = (Vec::new(), None);
+        for (call, result) in calls.iter().zip(join_all(sent).await) {
+            match result {
+                Ok(_) => took.push(call.clone()),
+                Err(error) if failure.is_none() && !format!("{error:#}").contains(MISSING) => {
+                    failure = Some(error)
+                }
+                Err(_) => {}
+            }
+        }
+        (took, failure)
+    }
+}
+
+/// Answers to the requests `Tab::intercept` paused, each in the target that paused it.
+#[derive(Clone)]
+pub struct Answers {
+    pipe: Arc<Pipe>,
+    proxy: String,
+}
+
+impl Answers {
+    /// Fulfills the request, fails it as a network error does, or with no reply sends it on.
+    pub async fn answer(&self, paused: &Paused, reply: Option<&Reply>) -> Result<()> {
+        let (target, id) = paused.id.split_once('/').unwrap_or_default();
+        let (method, params) = match reply {
+            None => ("Network.interceptWithRequest", json!({ "requestId": id })),
+            Some(Reply::Abort) => {
+                let params = json!({ "requestId": id, "errorType": "General" });
+                ("Network.interceptRequestWithError", params)
+            }
+            Some(Reply::Fulfill { status, headers, body }) => {
+                // WebKit takes the headers as an object, so names go to lower case, as
+                // Playwright sends them, and a repeated one joins as one value: Set-Cookie's
+                // with a line break, as Playwright joins them, the others with a comma.
+                let mut fields = Map::new();
+                for (name, value) in headers {
+                    let name = name.to_ascii_lowercase();
+                    let glue = if name == "set-cookie" { "\n" } else { ", " };
+                    let joined = match fields.get(&name).and_then(Value::as_str) {
+                        Some(before) => format!("{before}{glue}{value}"),
+                        None => value.clone(),
+                    };
+                    fields.insert(name, joined.into());
+                }
+                let content_type = headers
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+                let mime = content_type.and_then(|(_, value)| value.split(';').next());
+                let reason = reqwest::StatusCode::from_u16(*status).ok();
+                let params = json!({
+                    "requestId": id,
+                    "status": status,
+                    "statusText": reason.and_then(|code| code.canonical_reason()).unwrap_or(""),
+                    "mimeType": mime.map_or("text/plain", str::trim),
+                    "headers": fields,
+                    "base64Encoded": true,
+                    "content": base64::engine::general_purpose::STANDARD.encode(body),
+                });
+                ("Network.interceptRequestWithResponse", params)
+            }
+        };
+        let deadline = Instant::now() + ANSWER;
+        self.pipe.call_target(&self.proxy, target, method, params, deadline).await?;
+        Ok(())
+    }
+}
