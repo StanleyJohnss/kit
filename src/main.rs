@@ -57,6 +57,7 @@ mod webkit;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -164,6 +165,41 @@ pub struct Ctx {
 }
 
 fn main() -> ExitCode {
+    quiet_broken_pipe();
+    match std::panic::catch_unwind(kit_main) {
+        Ok(code) => code,
+        Err(panic) if STDOUT_GONE.load(Ordering::Relaxed) => {
+            // The reader of stdout went away (`kit … | head`): the destructors have run on the
+            // way out, so end as grep and cat do, by SIGPIPE.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                libc::raise(libc::SIGPIPE);
+            }
+            std::panic::resume_unwind(panic)
+        }
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Set when `println!` panicked because stdout's reader is gone.
+static STDOUT_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Rust ignores SIGPIPE, so `println!` into a closed pipe panics with EPIPE. That panic unwinds
+/// silently instead of printing a backtrace notice, and `main` ends by SIGPIPE.
+fn quiet_broken_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload_as_str().unwrap_or_default();
+        let epipe = format!("(os error {})", libc::EPIPE);
+        if message.starts_with("failed printing to stdout") && message.ends_with(&epipe) {
+            STDOUT_GONE.store(true, Ordering::Relaxed);
+            return;
+        }
+        default(info)
+    }));
+}
+
+fn kit_main() -> ExitCode {
     let cli = Cli::parse();
     let ctx = Ctx::new(&cli);
     // The journal feeds kit issue file --last, so that call stays out of it; the keeper is not
