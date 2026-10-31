@@ -282,8 +282,12 @@ impl Tab {
                 if started.map_err(|(stop, _)| stop)? != serde_json::Value::Bool(true) {
                     continue;
                 }
-                let wait = tokio::time::timeout_at(deadline.into(), intercepted.next());
+                // A step that spent its time finding the elements still gets a moment here.
+                let until = deadline.max(Instant::now() + Duration::from_secs(2));
+                let wait = tokio::time::timeout_at(until.into(), intercepted.next());
                 let Ok(Some(event)) = wait.await else {
+                    // Chromium may hold the drag it did not report: the cancel below ends it.
+                    data = Some(DragData::new(Vec::new(), 0));
                     return Err(Stop::Failed(anyhow!("the page started a drag Chromium kept")));
                 };
                 self.drag_event(DispatchDragEventType::DragEnter, at, &event.data).await?;

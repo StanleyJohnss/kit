@@ -1098,12 +1098,12 @@ async fn run_view(
         if run.steps.clipboard {
             tab.allow_clipboard().await?;
         }
+        // The browser's one clipboard may hold an earlier view's or run's text. A blank tab has
+        // no clipboard to empty it through, so the first page that runs steps does it.
+        let cleared = Cell::new(!run.steps.clipboard);
         let warnings = prelude.run(tab, (Instant::now() + timeout).min(deadline)).await?;
         notes.borrow_mut().extend(warnings);
-        for (index, stage) in run.steps.stages.iter().enumerate() {
-            // The browser's one clipboard may hold an earlier view's or run's text, and a blank
-            // tab has no clipboard to empty it through.
-            let clear = index == 0 && run.steps.clipboard;
+        for stage in &run.steps.stages {
             let load = Load {
                 url: stage.url.clone(),
                 wait_for: run.plan.load.wait_for.clone(),
@@ -1116,9 +1116,13 @@ async fn run_view(
             // Whether the stage's steps ended, and the failure of the step that ended them.
             let ended = RefCell::new(None);
             let work = async |page: &Page, watch: &Watch| {
-                if clear {
+                if !cleared.get() {
                     let empty = "navigator.clipboard.writeText('').then(() => true)";
-                    let _: bool = evaluate(page, empty.into()).await?;
+                    if let Err(Stop::Failed(error)) = evaluate::<bool>(page, empty.into()).await {
+                        let note = format!("the clipboard could not be emptied: {error:#}");
+                        notes.borrow_mut().push(note);
+                    }
+                    cleared.set(true);
                 }
                 let result = run.stage(page, watch, stage).await;
                 if let Ok(value) = &result {
@@ -1486,9 +1490,9 @@ impl Run<'_> {
                 page.swipe(inside([x - dx, y - dy]), inside([x + dx, y + dy])).await?;
             }
             Action::Drag(from, to) => {
-                // A target that cannot be reached fails the step before the button goes down,
-                // so the release does not land on the source as a click.
-                let _: [f64; 2] = find(page, Some(watch), to, HOVER, deadline, None).await?;
+                // A missing target fails the step before the button goes down, so the release
+                // does not land on the source as a click.
+                let _: bool = find(page, Some(watch), to, "return true;", deadline, None).await?;
                 let start: [f64; 2] = find(page, Some(watch), from, HOVER, deadline, None).await?;
                 now();
                 page.mouse(start, true).await?;
@@ -1908,7 +1912,8 @@ const CHECK: &str = r#"  // innerText gives a hidden element's whole text and le
       return compare(flat(`${scope.innerText} ${shadowText(scope)}`), 'the text');
     }
     case 'clipboard':
-      return navigator.clipboard.readText().then(
+      // An insecure page has no navigator.clipboard, and the throw fails the check.
+      return (async () => navigator.clipboard.readText())().then(
         (text) => compare(flat(text), 'the clipboard'),
         (error) => [false, `the clipboard cannot be read: ${error.message}`],
       );
