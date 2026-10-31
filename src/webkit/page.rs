@@ -380,13 +380,19 @@ impl Tab {
     }
 
     /// Moves the mouse to a point of the visual viewport of the document the scripts run in and
-    /// presses the left button there (`down`), or lets it go there.
+    /// presses the left button there (`down`), with `DRAG_WATCH` listening for the drag, or lets
+    /// it go there.
     pub async fn mouse(&self, at: [f64; 2], down: bool) -> Result<(), Stop> {
         let at = self.place(at).await?;
         if down {
+            self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
             self.mouse_event("move", at, false).await?;
         }
-        self.mouse_event(if down { "down" } else { "up" }, at, down).await
+        let result = self.mouse_event(if down { "down" } else { "up" }, at, down).await;
+        if !down {
+            let _ = self.evaluate(DRAG_STOP.into()).await;
+        }
+        result
     }
 
     /// Moves the mouse that `mouse` pressed at `from` to `to` in steps and lets it go there, or
@@ -397,36 +403,37 @@ impl Tab {
         if result.is_err() {
             let at = self.state.lock().mouse;
             let _ = self.mouse_event("up", at, false).await;
+            let _ = self.evaluate(DRAG_STOP.into()).await;
         }
-        let _ = self.evaluate("window.kitDragSeen?.(true)".into()).await;
         result
     }
 
-    /// The moves of `drag` and the release. A draggable element under `from` starts WebKit's
-    /// drag session a little after the moves begin, so the release waits for the page's
-    /// dragstart, until `deadline`, and moves to `to` again within the session first.
+    /// The moves of `drag` and the release. A press on a draggable source starts WebKit's drag
+    /// session a little after the moves begin, so the release waits for the page's dragstart,
+    /// until `deadline` and for 2 seconds at least, as Chromium's arm does, and moves to `to`
+    /// again within the session first.
     async fn dragged(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
-        let evaluate = async |script: String| self.evaluate(script).await.map_err(|(stop, _)| stop);
-        let [x, y] = from;
-        let draggable = format!(
-            "(() => {{ let node = document.elementFromPoint({x}, {y}); \
-             while (node && !node.draggable) node = node.parentElement; return !!node; }})()"
-        );
-        let draggable = evaluate(draggable).await? == Value::Bool(true);
-        if draggable {
-            evaluate(DRAG_SEEN.into()).await?;
-        }
         let (from, to) = (self.place(from).await?, self.place(to).await?);
         for at in moves(from, to) {
             self.mouse_event("move", at, true).await?;
         }
-        if draggable {
-            // A document that went away took the watch with it: nothing to wait for.
-            let seen = "window.kitDragSeen?.() ?? true";
-            while evaluate(seen.into()).await? != Value::Bool(true) && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        let until = deadline.max(Instant::now() + Duration::from_secs(2));
+        loop {
+            let seen = self.evaluate(DRAG_READ.into()).await.map_err(|(stop, _)| stop)?;
+            // No watch: the document went away, and the drag with it.
+            match serde_json::from_value::<Option<(bool, bool)>>(seen).ok().flatten() {
+                None | Some((false, _)) => break,
+                Some((true, true)) => {
+                    self.mouse_event("move", to, true).await?;
+                    break;
+                }
+                Some((true, false)) if Instant::now() >= until => {
+                    let error =
+                        anyhow!("the page started no drag from the pressed draggable element");
+                    return Err(Stop::Failed(error));
+                }
+                Some((true, false)) => tokio::time::sleep(Duration::from_millis(20)).await,
             }
-            self.mouse_event("move", to, true).await?;
         }
         self.mouse_event("up", to, false).await
     }
@@ -604,21 +611,40 @@ impl Tab {
     }
 }
 
-/// Notes the page's first `dragstart`: `kitDragSeen()` says whether one came, and
-/// `kitDragSeen(true)` stops listening.
-const DRAG_SEEN: &str = "(() => {
-  let seen = false;
-  const note = () => (seen = true);
-  addEventListener('dragstart', note, { capture: true });
-  window.kitDragSeen = (done) => {
-    if (done) {
-      removeEventListener('dragstart', note, { capture: true });
-      delete window.kitDragSeen;
-    }
-    return seen;
+/// Listens, in the capture phase, for the press `mouse` makes, noting whether it landed in a
+/// drag source (a `draggable="true"` element, a link or an image), and for the page's
+/// `dragstart`. It replaces an earlier watch that was not stopped.
+const DRAG_WATCH: &str = "(() => {
+  window.__kit_drag?.stop();
+  const watch = { source: false, started: false };
+  const down = (event) => {
+    const target = event.composedPath()[0];
+    const node = target instanceof Element ? target : target?.parentElement;
+    watch.source = !!node?.closest('[draggable=\"true\"], a[href], img');
   };
+  const start = () => (watch.started = true);
+  addEventListener('mousedown', down, { capture: true });
+  addEventListener('dragstart', start, { capture: true });
+  watch.stop = () => {
+    removeEventListener('mousedown', down, { capture: true });
+    removeEventListener('dragstart', start, { capture: true });
+    if (window.__kit_drag === watch) delete window.__kit_drag;
+  };
+  window.__kit_drag = watch;
   return true;
 })()";
+
+/// `DRAG_WATCH`'s answers, `[source, started]`, or null without a watch; an answer that
+/// settles the drag also stops the watch.
+const DRAG_READ: &str = "(() => {
+  const watch = window.__kit_drag;
+  if (!watch) return null;
+  if (!watch.source || watch.started) watch.stop();
+  return [watch.source, watch.started];
+})()";
+
+/// Stops `DRAG_WATCH`.
+const DRAG_STOP: &str = "window.__kit_drag?.stop(); true";
 
 /// The target the tab's scripts run in, the frame's execution context while a step is scoped
 /// to one, and the key of `Inner::waiting` its scripts wait under.

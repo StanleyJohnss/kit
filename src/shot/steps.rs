@@ -1829,7 +1829,8 @@ impl Run<'_> {
   try {{ return JSON.stringify(value) ?? String(value); }} catch {{ return String(value); }}
 }})"
         );
-        page::evaluate_reached(page, script).await
+        // WebKit lets only a script run as from a user gesture use the clipboard.
+        page::evaluate_reached_as(page, script, body.contains("clipboard")).await
     }
 
     /// Fixes the page's Date at `clock` in the current document and its same-origin frames, and

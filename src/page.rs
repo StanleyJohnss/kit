@@ -1960,26 +1960,32 @@ pub async fn evaluate<T: DeserializeOwned>(page: &Page, expression: String) -> R
 /// `evaluate`, whose error also says whether the script may have run: false when the message
 /// never left kit or Chromium had no context to run it in, true when, for one, the page
 /// navigated while it ran.
-/// `evaluate` for a script that uses the clipboard: WebKit runs it as from a user gesture,
-/// which it asks for; Chromium's permission is enough there.
-pub async fn evaluate_as_user<T: DeserializeOwned>(
-    page: &Page,
-    expression: String,
-) -> Result<T, Stop> {
-    let value = match &page.driver {
-        Driver::Chromium(tab) => tab.evaluate(expression).await,
-        Driver::Webkit(tab) => tab.evaluate_as(expression, true).await,
-    };
-    let value = value.map_err(|(stop, _)| stop)?;
-    serde_json::from_value(value)
-        .map_err(|error| Stop::Failed(anyhow!("unexpected script result: {error}")))
-}
-
 pub async fn evaluate_reached<T: DeserializeOwned>(
     page: &Page,
     expression: String,
 ) -> Result<T, (Stop, bool)> {
-    let value = page.evaluate(expression).await?;
+    evaluate_reached_as(page, expression, false).await
+}
+
+/// `evaluate` as from a user gesture in WebKit, which lets only such a script use the clipboard.
+pub async fn evaluate_as_user<T: DeserializeOwned>(
+    page: &Page,
+    expression: String,
+) -> Result<T, Stop> {
+    evaluate_reached_as(page, expression, true).await.map_err(|(stop, _)| stop)
+}
+
+/// `evaluate_reached`, as from a user gesture in WebKit when `gesture` says so; Chromium's
+/// clipboard permission needs none.
+pub async fn evaluate_reached_as<T: DeserializeOwned>(
+    page: &Page,
+    expression: String,
+    gesture: bool,
+) -> Result<T, (Stop, bool)> {
+    let value = match (&page.driver, gesture) {
+        (Driver::Webkit(tab), true) => tab.evaluate_as(expression, true).await?,
+        _ => page.evaluate(expression).await?,
+    };
     serde_json::from_value(value)
         .map_err(|error| (Stop::Failed(anyhow!("unexpected script result: {error}")), true))
 }
