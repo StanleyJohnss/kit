@@ -186,6 +186,15 @@ impl<'a> Errors<'a> {
         self.add(line, text, location);
     }
 
+    /// At the end of the cut: a pending finding whose location opens the tail, `next`, is an
+    /// error.
+    fn finish(&mut self, next: Option<&str>) {
+        let located = next.is_some_and(|next| self.matcher.location.is_match(&plain(next)));
+        if let Some((at, finding)) = self.pending.take().filter(|_| located) {
+            self.add(at, finding, false);
+        }
+    }
+
     /// Lists an error line, or counts it past the limit; a location goes with its error, listed
     /// when the error was, past the limit too.
     fn add(&mut self, line: u64, text: String, location: bool) {
@@ -276,6 +285,9 @@ pub fn read_capped(
     })?;
     if lines > keep {
         head.push(format!("[{} lines cut, all of them in {}]", lines - keep, path.display()));
+    }
+    if let Some(errors) = &mut errors {
+        errors.finish(tail.front().map(|(_, line)| line.as_str()));
     }
     let tail = tail.into_iter().map(|(_, line)| shown(&line)).collect();
     let (errors, more) = errors.map_or((Vec::new(), 0), |errors| (errors.found, errors.more));
