@@ -44,6 +44,10 @@ pub struct Args {
     /// An expression to evaluate in each page once it is ready; its value prints as JSON.
     #[arg(long, value_name = "EXPR")]
     js: Option<String>,
+    /// A script added to the tab before the URL of the same place, in place of the one added
+    /// before the URL before it, as a clock step replaces the last one's.
+    #[arg(long, value_name = "JS")]
+    script: Vec<String>,
     /// A steps file whose leading `route` steps the tab gets before the first page; the
     /// other steps are left out.
     #[arg(long, value_name = "FILE")]
@@ -127,7 +131,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     browser::check_sizes(&[args.width], args.height)?;
     browser::check_dpr(args.dpr)?;
     let view = View::new(args.width, args.height, args.dpr, args.mobile, args.dark);
-    let setup = page::setup(None, Some(args.reduced_motion), &args.time)?;
+    if args.script.len() > args.urls.len() {
+        let (scripts, urls) = (args.script.len(), args.urls.len());
+        let urls = if urls == 1 { "1 URL".to_owned() } else { format!("{urls} URLs") };
+        return Err(usage(format!("--script: {scripts} given for {urls}, one per URL at most")));
+    }
+    let setup = page::setup(ctx.project.as_ref(), Some(args.reduced_motion), &args.time)?;
+    page::check_cookies(&setup, Engine::Webkit, args.urls.iter().map(String::as_str))?;
     let routes = match &args.routes {
         Some(path) => Some(shot::read_steps(path, "--routes", &args.urls[0], false, false)?),
         None => None,
@@ -229,8 +239,15 @@ async fn open(
         Ok((title, value, bytes))
     };
     let mut pages = Vec::new();
+    let mut added: Option<String> = None;
     for (index, url) in args.urls.iter().enumerate() {
         at.set(index);
+        if let Some(script) = args.script.get(index) {
+            let id = page.add_script(script.clone()).await?;
+            if let Some(old) = added.replace(id) {
+                page.remove_script(&old).await?;
+            }
+        }
         let load = Load {
             url: url.clone(),
             wait_for: None,
