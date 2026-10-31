@@ -211,9 +211,9 @@ pub struct Steps {
     /// `--clock` in the run's setup, so the first page already sees it.
     pub clock: Option<page::clock::Clock>,
     /// The `route` steps at the start of the file, which each tab gets before its first page.
-    leading: Vec<Arc<Route>>,
+    pub leading: Vec<Arc<Route>>,
     /// Every `route` step with its number and its key and value, for the unused-route warning.
-    routes: Vec<(usize, String, Arc<Route>)>,
+    pub routes: Vec<(usize, String, Arc<Route>)>,
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,

@@ -21,6 +21,9 @@ use crate::{css, dev, process, serve, site, slot, tools};
 mod compare;
 mod steps;
 
+/// Reads a steps file, for the hidden `kit webkit-check --routes`.
+pub(crate) use steps::read as read_steps;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
