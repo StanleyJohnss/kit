@@ -152,7 +152,8 @@ pub struct Tab {
     pub(super) pipe: Arc<Pipe>,
     pub(super) state: Arc<State>,
     tabs: Shared,
-    /// The browser's deadline, which bounds the scripts kit runs in the page.
+    /// The browser's deadline, which bounds the scripts kit runs in the page, with a grace for
+    /// those it runs after it.
     pub(super) deadline: Instant,
 }
 
@@ -340,6 +341,7 @@ impl State {
             ("Page.enable", json!({})),
             ("Page.getResourceTree", json!({})),
             ("Runtime.enable", json!({})),
+            ("Network.enable", json!({})),
             ("Page.overrideUserAgent", json!({ "value": if mobile { IPHONE } else { DESKTOP } })),
             ("Page.setEmulatedMedia", json!({ "media": "" })),
             ("Page.setForcedColors", json!({ "forcedColors": "None" })),

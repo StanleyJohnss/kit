@@ -56,6 +56,7 @@ struct Fields {
     viewport: Option<String>,
     scroll: Option<String>,
     shot: Option<String>,
+    selector: Option<String>,
     expect_visible: Option<String>,
     expect_hidden: Option<String>,
     expect_text: Option<String>,
@@ -116,7 +117,8 @@ enum Action {
     /// To the bottom with `true`, to the top with `false`.
     ScrollEnd(bool),
     ScrollTo(Target),
-    Shot(String),
+    /// The file's name, and the selector that takes the place of `--selector`.
+    Shot(String, Option<String>),
     Check(Check),
     /// Fixes the page's Date from here on: in the current document and in later ones.
     Clock(page::clock::Clock),
@@ -150,7 +152,7 @@ impl Action {
             }
         }
         match self {
-            Action::Visible(css) => vec![css],
+            Action::Visible(css) | Action::Shot(_, Some(css)) => vec![css],
             Action::Click(target)
             | Action::Hover(target)
             | Action::Fill(target, _)
@@ -227,6 +229,29 @@ impl Steps {
         self.stages.iter().map(|stage| stage.url.as_str())
     }
 
+    /// Adds what the steps ask of the engines to the run's `asks`: each viewport step's size at
+    /// every view's device pixel ratio, and the routes that answer with a redirect.
+    pub fn asks(&self, asks: &mut page::Asks) {
+        let mut sized = Vec::new();
+        for step in self.stages.iter().flat_map(|stage| &stage.steps) {
+            if let Action::Viewport(width, height) = step.action {
+                sized.extend(asks.views.iter().map(|&view| View { width, height, ..view }));
+            }
+        }
+        asks.views.extend(sized);
+        for (number, shown, route) in &self.routes {
+            if route.redirects() {
+                asks.redirects.push(format!("step {number} ({shown})"));
+            }
+        }
+    }
+
+    /// Whether a `shot` step names its own selector, which `--pad` grows.
+    pub fn selects(&self) -> bool {
+        let mut steps = self.stages.iter().flat_map(|stage| &stage.steps);
+        steps.any(|step| matches!(step.action, Action::Shot(_, Some(_))))
+    }
+
     /// The end of a view's run, `--timeout` for each stage. A `--timeout` the clock holds once
     /// may be too long for several stages, which exits with 2; `plan` checks it before the
     /// browser starts.
@@ -271,7 +296,7 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
             Action::Open(_)
             | Action::Pause(_)
             | Action::Js(_)
-            | Action::Shot(_)
+            | Action::Shot(_, None)
             | Action::Navigate(_)
             | Action::Viewport(..)
             | Action::Clock(_)
@@ -305,7 +330,7 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                 let url = base.join(&url).map_err(|error| fail(format!("open {url}: {error}")))?;
                 stages.push(Stage { label, url: url.into(), steps: Vec::new() });
             }
-            Action::Shot(name) => {
+            Action::Shot(name, selector) => {
                 if name.is_empty() || name.starts_with('.') || name.contains(['/', '\0']) {
                     return Err(fail(format!("shot {name:?}: not a file name")));
                 }
@@ -327,7 +352,7 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
                     return Err(fail(format!("shot {name:?}: step {taken} writes the same file")));
                 }
                 names.push((key, number));
-                stages.last_mut().unwrap().steps.push(step(Action::Shot(name)));
+                stages.last_mut().unwrap().steps.push(step(Action::Shot(name, selector)));
             }
             Action::Check(Check::Url(glob)) => {
                 let pattern = page::glob::pattern(&base, &glob)
@@ -375,6 +400,7 @@ fn parse(
         viewport,
         scroll,
         shot,
+        selector,
         expect_visible,
         expect_hidden,
         expect_text,
@@ -415,6 +441,7 @@ fn parse(
         (expect_value.is_some(), value.is_some(), "expect-value needs value = TEXT"),
         (select.is_some(), option.is_some(), "select needs option = TEXT"),
         (option.is_some(), select.is_some(), "option goes with select"),
+        (selector.is_some(), shot.is_some(), "selector goes with shot"),
         (
             value.is_some(),
             expect_attr.is_some() || expect_value.is_some(),
@@ -512,7 +539,11 @@ fn parse(
         actions.push(("scroll", quoted(&place), action));
     }
     if let Some(name) = shot {
-        actions.push(("shot", quoted(&name), Action::Shot(name)));
+        let shown = match &selector {
+            Some(css) => format!("{} selector {css:?}", quoted(&name)),
+            None => quoted(&name),
+        };
+        actions.push(("shot", shown, Action::Shot(name, selector)));
     }
     if let Some(moment) = clock {
         let parsed = page::clock::parse(&moment).map_err(|error| format!("clock {error}"))?;
@@ -761,7 +792,8 @@ struct Run<'a> {
     /// The view in messages: `390px` or `390px dark`.
     name: String,
     dir: &'a Path,
-    /// `-WIDTH` with several widths and `-light` or `-dark` with several schemes.
+    /// `-WIDTH` with several widths, `-light` or `-dark` with several schemes, and the
+    /// engine's suffix.
     suffix: String,
     out: &'a RefCell<Vec<Entry>>,
     /// The captures written and where their lines start in `out`: with `--look` a capture's
@@ -822,6 +854,7 @@ pub async fn run(
         if schemes.len() > 1 {
             suffix.push_str(if view.dark { "-dark" } else { "-light" });
         }
+        suffix.push_str(plan.engine.suffix());
         let name = format!("{}px{}", view.width, if view.dark { " dark" } else { "" });
         let view = Cell::new(view);
         let run = Run {
@@ -1314,7 +1347,22 @@ impl Run<'_> {
                               return true;";
                 let _: bool = find(page, Some(watch), target, script, deadline, None).await?;
             }
-            Action::Shot(name) => self.shot(page, name).await?,
+            Action::Shot(name, selector) => {
+                // A step's own element may show up a frame after the step before it. The wait
+                // is for the element the capture takes: the document's first match.
+                if let Some(css) = selector {
+                    let quoted = serde_json::to_string(css).unwrap_or_default();
+                    let script = format!(
+                        "(() => {{\n{SHOWN}\n  const element = document.querySelector({quoted});\n  \
+                         const box = element?.getBoundingClientRect();\n  \
+                         return !!element && box.width > 0 && box.height > 0 && shown(element);\n}})()"
+                    );
+                    if !page::poll(page, Some(watch), &script, deadline, |seen: bool| seen).await? {
+                        return Err(Stop::Failed(anyhow!("{css} did not become visible")));
+                    }
+                }
+                self.shot(page, name, selector.as_deref()).await?
+            }
             Action::Clock(clock) => self.set_clock(page, step, clock).await?,
             Action::Route(route) => page.route(route.clone()).await?,
             Action::Check(check) => {
@@ -1372,10 +1420,11 @@ impl Run<'_> {
     }
 
     /// Takes a capture the way kit shot does and lists it, followed by its strips.
-    async fn shot(&self, page: &Page, name: &str) -> Result<(), Stop> {
+    async fn shot(&self, page: &Page, name: &str, selector: Option<&str>) -> Result<(), Stop> {
         let _: bool = evaluate(page, hide_caret()).await?;
         // --steps excludes --all, so there is one capture.
-        let shots = screenshot(page, self.plan, self.view.get()).await?;
+        let selector = selector.or(self.plan.selector.as_deref());
+        let shots = screenshot(page, self.plan, self.view.get(), selector).await?;
         let overflow: i64 = evaluate(
             page,
             "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
@@ -1389,7 +1438,7 @@ impl Run<'_> {
         let path = self.dir.join(format!("{name}{}.{extension}", self.suffix));
         let mut written = Vec::new();
         self.captures.borrow_mut().push((self.out.borrow().len(), path.clone()));
-        let result = write_capture(&shots[0], warnings, self.plan, &path, &mut written);
+        let result = write_capture(&shots[0].0, warnings, self.plan, &path, &mut written);
         self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
         result.map_err(Stop::Failed)
     }

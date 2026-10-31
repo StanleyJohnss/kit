@@ -374,6 +374,15 @@ Flags, with what agents used in ~480 scratch scripts:
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
   over the `[role=img]` mockups); a match with no size is skipped.
+- `--name-attr ATTR` with `--all` names each match's file after its attribute, as appdock's
+  and vaultly's previews name each card after its `data-id`: `--name-attr data-id` writes
+  `index-1440-hero.png` for `data-id="hero"`. A match without the attribute, with a value of
+  no letters or digits, or with one an earlier match took gets its number, or the next number
+  no other match took.
+- `--pad PX` grows each `--selector` capture, and that of a `shot` step with `selector`, by PX
+  CSS pixels on each side, to show the frame around the element (verifio padded
+  `[data-report]` by 28). The padding stops at the page's edges. Without either selector it
+  exits with 2.
 - `--clip X,Y,W,H` captures a box of the page in CSS pixels from its top left corner, at the
   device pixel ratio: `--clip 0,0,300,200 --dpr 2` is 600×400 pixels (29 scripts). It wins
   over `--full` and does not go with `--selector`. A malformed box, a negative corner or an
@@ -514,8 +523,12 @@ Flags, with what agents used in ~480 scratch scripts:
   `history-studio-empty-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
   the name before the width is cut to 60 characters. With `--all` each match adds `-1`, `-2`…
   in document order after that name, before the strips' `-part1`: `index-1440-1.png`, or
-  `cards-1.png` for `--out cards.png`. When fewer matches than last time are written, the last
-  one warns that the files numbered after it are from an earlier run. Captures and strips are
+  `cards-1.png` for `--out cards.png`. With `--name-attr` a match adds the words of its value
+  instead, cut to 60 bytes, or fewer to keep the file name within 255 (`data-id="Alpha One"` is `index-1440-Alpha-One.png`), or its
+  number; with `--slice` or `--look` a value whose words end in `-part` and digits gets a
+  number too, since a strip of another match has that name. The last match warns about the
+  numbered files an earlier run left that this one did not write: those up to the last number,
+  and the one after it with the later ones. Captures and strips are
   written like the results of `kit img`: through a temporary file, keeping the old file's
   permissions, and through your own symlinks only.
 
@@ -676,11 +689,14 @@ The actions:
 - `scroll = "bottom"` or `"top"` scrolls the page and every element that scrolls vertically;
   `scroll = "CSS"` brings a visible element to the middle of the viewport. Scrolls and the
   scroll of a click happen at once, also on pages with `scroll-behavior: smooth`.
-- `shot = "NAME"` takes a capture the way `kit shot` does (`--full`, `--selector`, `--clip`,
-  `--format` and `--slice` apply; `--all`, `--hide`, `--unstick`, `--freeze`, `--at` and
-  `--freeze-scripts` do not go with `--steps`) and saves `NAME.png` in the `--out` directory. Several widths add
-  `-WIDTH` and several schemes `-light` or `-dark`, so the example writes `chat-light.png`,
-  `chat-dark.png`, `chat-end-light.png` and so on.
+- `shot = "NAME"` takes a capture the way `kit shot` does (`--full`, `--selector`, `--pad`,
+  `--clip`, `--format` and `--slice` apply; `--all`, `--hide`, `--unstick`, `--freeze`, `--at`
+  and `--freeze-scripts` do not go with `--steps`) and saves `NAME.png` in the `--out`
+  directory. Several widths add `-WIDTH` and several schemes `-light` or `-dark`, so the
+  example writes `chat-light.png`, `chat-dark.png`, `chat-end-light.png` and so on. With
+  `selector = "CSS"` the step waits until the document's first match is visible, then
+  captures it in place of `--selector` and `--clip`, so one
+  page load gives shots of different elements (Sundial's design/ui/shoot.mjs took ~20).
 - `clock = "ISO"` fixes the page's `Date` from this step on, as `--clock` does and with its
   formats. The `clock` steps at the start of the file, before any other step, act as
   `--clock` for the whole run, the last one winning, so the first page already sees the
@@ -738,17 +754,18 @@ The actions:
   ```
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
-`timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
+`timeout = MS` in a step that waits for an element (`press` only with `on`, `shot` only with
+`selector`), or in a check,
 sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
 step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
 `expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
-`js`, `shot`, `reload`, `back`, `forward`, `viewport`, `clock`, `route`,
+`js`, `shot` without `selector`, `reload`, `back`, `forward`, `viewport`, `clock`, `route`,
 `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one file, a
 `route` GLOB that `expect-url` would refuse, a `route` with no answer, `abort` with a response
 key, `body` with `body-file`, a `body-file` kit cannot read, a status outside 200 to 599, a
 header name that is not a token, a control character other than tab in a header value or
-`content-type`, a response key without `route`, a `--timeout` too long for the stages, an
+`content-type`, a response key without `route`, `selector` without `shot`, a `--timeout` too long for the stages, an
 `--out` file name and a target that is not a
 URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
 step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
@@ -2367,6 +2384,66 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
 rules of its own, in a separate box PR.
+
+## kit init — a new project
+
+**`kit init NAME [--dir DIR] [--public]`** starts a project: the folder `~/dev/NAME` (or DIR),
+a git repository on `main`, a first commit, a Gitea repository of the selfhost login's user as
+its origin, and NAME's line in `~/.local/share/claude-launchers/projects`. NAME is up to 100
+ASCII letters, digits, `-`, `_` and `.`, starts with a letter, digit or `_`, and does not end
+with `.git`, `.wiki`, `.rss` or `.atom` in any case. The repository is private unless `--public`.
+
+kit checks everything that can refuse before it writes anything; each refusal exits 2:
+
+- a bad NAME;
+- DIR is a file, or lies inside another git repository (DIR itself or its nearest existing
+  parent is checked with `git rev-parse --show-toplevel`);
+- DIR is a repository whose HEAD is not `main`;
+- Gitea already has OWNER/NAME with commits that local `main` lacks (the head of its default
+  branch is not an ancestor of `main`): clone it instead;
+- DIR's origin names another OWNER/NAME or another host than Gitea's (the host of `ssh_url` or
+  `clone_url`, or an ssh alias whose `ssh -G` hostname is one, so `gitea-ssh:OWNER/NAME.git`,
+  `ssh://` with or without `.git`, http and https all pass), or DIR has an origin and Gitea
+  has no OWNER/NAME.
+
+Without tea kit exits 3; a tea without the selfhost login fails with what tea said. The owner
+is the login of `GET user`.
+
+Then come the steps, one line each, `created`, `added` or `exists` for what was already there,
+so a rerun finishes a run that stopped halfway and a folder with files and no origin gets the
+rest:
+
+```
+created /home/me/dev/folio
+created git repository, branch main
+created AGENTS.md
+created CLAUDE.md
+created kit.toml
+created .gitignore
+committed 92e3e4a44f4915ddd26e097987c94d684794d998
+created owner/folio http://gitea.example.com:3030/owner/folio
+added origin ssh://git@gitea.example.com:2222/owner/folio.git
+pushed main 92e3e4a44f4915ddd26e097987c94d684794d998
+added folio to /home/me/.local/share/claude-launchers/projects
+```
+
+- The folder and `git init -b main`, unless DIR is a repository already.
+- AGENTS.md (`# NAME`, that Codex and Claude Code read it, a pointer to `kit`), CLAUDE.md
+  (`@AGENTS.md`), kit.toml (a header comment only) and .gitignore (`.claude/` and `runtime/`).
+  A file that exists is never overwritten; an existing .gitignore only gets the two lines it
+  lacks, with or without their slashes, appended (`added .gitignore: runtime/`). A file git
+  ignores is skipped (`skipped kit.toml: ignored by git`).
+- `git add` of the files kit wrote now and of those HEAD lacks; a file in HEAD with edits of
+  the user's is not added. Then a commit `Start NAME: FILES` of the four whose staged content
+  differs from HEAD, so one a failed commit left staged goes in on the rerun; FILES lists them.
+  Other staged files stay out of it.
+- `POST user/repos` unless Gitea has OWNER/NAME; origin set to its `ssh_url` unless DIR has
+  one; `git push -u origin main`.
+- NAME appended to the launchers' list unless a line holds it. With a DIR other than
+  `~/dev/NAME` (both resolved through symlinks) kit skips it and says so (`skipped NAME in …`): the launchers open a name as
+  `~/dev/NAME`.
+
+`--json` prints the steps as an array of `{action, what}` at the end.
 
 ## kit dev, kit wait — local runs
 
