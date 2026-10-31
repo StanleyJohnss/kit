@@ -47,7 +47,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one.
   Unlike in .gitignore, a pattern without a slash matches from the root: `*.md` takes only
   top-level files, `**/*.md` takes them all.
-  Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
+  Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`. A change
+  to the project's `kit.toml` picks every stage but those with `paths = []`, since it may
+  change a stage's command.
   `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
   slots the stage takes.
 - `timeout = S` replaces the default of `--timeout` for the stage. `env` adds variables to its
@@ -80,7 +82,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   unstaged changes, both names of a rename, and untracked files that git does not ignore. In a
   sub-project only the changes in its own folder count, relative to it as stage paths are, so
   a change to a shared file at the root selects none of its stages. It runs the stages whose
-  paths match one of them; without changes or matches it says so and exits 0.
+  paths match one of them; without changes or matches it says so and exits 0, and without
+  matches it records a run with no stages, so `kit pr merge` knows the diff needs none; with
+  `--on` it uploads nothing and records HEAD as clean on that host, as a run there would.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
   project's runs and have not passed since, kept in `<state>/test/<root hash>.json` (the hash
   of the project root, as `kit dev` names its files, so a sub-project keeps its own): each
@@ -180,21 +184,25 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log`, `note` and, for a failed stage with error lines, `errors` (`line`,
   `text`).
-- In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
-  by the repository's common git directory, so every worktree on the machine writes to one
-  file, under a flock: `time` (UTC), `machine`, `project` (the sub-project's folder below the
-  worktree root, empty at the top), the full `head` SHA, `tree` (`clean`, or
+- In git, each run that ran a stage, and a `--changed` run that matched none, adds a JSON line
+  to `<state>/test/runs-<hash>.jsonl`, keyed by the repository's common git directory, so
+  every worktree on the machine writes to one file, under a flock: `time` (UTC), `machine`,
+  `project` (the sub-project's folder below the worktree root, empty at the top), the full
+  `head` SHA, `tree` (`clean`, or
   `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
   `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
   stages `--all` runs by the kit.toml of the run, or when every stage is manual those of the
   run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
-  them: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
+  them: what `kit pr merge` checks), `rules` (each required stage's `paths`, null without
+  them, and `needs`, so `kit pr merge` asks only for the stages the PR's files pick) and per
+  picked stage `name`, `status` and `seconds`.
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
   is `interrupted` and one whose slots stayed busy or that did not start before the run ended
   is `not run`, neither of which counts as a result of the code; one an error in kit cut short
   is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. A
   stage belongs to its `project`: `lint` in `web` and `lint` in `api` are two stages, and a
-  merge needs the required stages of every project that ran on the SHA. Past 1 MiB the next
-  run drops the file's older half. A failure to write it is a warning. `kit pr open --checks`,
+  merge needs the required stages of every project that ran on the SHA that the PR's files
+  pick, with what they need (see `kit pr`). Past 1 MiB the next run drops the file's older
+  half. A failure to write it is a warning. `kit pr open --checks`,
   `kit pr update --checks` and `kit pr merge` read it.

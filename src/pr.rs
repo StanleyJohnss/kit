@@ -374,9 +374,55 @@ struct Opened {
     head_sha: String,
 }
 
-/// `body` with a new "## Checks" section from `runs`, this machine's kit test runs, on `sha`.
-fn with_checks(runs: &[checks::Run], body: &str, sha: &str) -> String {
-    checks::put_section(body, &checks::section(runs, sha))
+/// `body` with a new "## Checks" section from `runs`, this machine's kit test runs, on `sha`,
+/// for the stages the PR's `diff` needs.
+fn with_checks(runs: &[checks::Run], body: &str, sha: &str, diff: Option<&checks::Diff>) -> String {
+    checks::put_section(body, &checks::section(runs, sha, diff))
+}
+
+/// What `head` changes against `remote_base` (see `pr_files`), with the projects at `head`.
+fn pr_diff(root: &Path, remote_base: Result<String>, head: &str) -> Option<checks::Diff> {
+    let files = pr_files(root, remote_base, head)?;
+    Some(checks::Diff { files, projects: head_projects(root, head) })
+}
+
+/// The projects at `head`: the folders of its tracked kit.toml files, the root only with its
+/// own, each with whether it has `[test.NAME]` stages (a kit.toml kit cannot read counts as
+/// having them). Empty when git cannot list them, so a file falls in no project.
+fn head_projects(root: &Path, head: &str) -> Vec<checks::HeadProject> {
+    let Ok(tree) = git_raw(root, &["ls-tree", "-r", "--name-only", "-z", head]) else {
+        return Vec::new();
+    };
+    let tomls = tree.split('\0').filter(|path| *path == "kit.toml" || path.ends_with("/kit.toml"));
+    let project = |path: &str| {
+        let folder = path.strip_suffix("kit.toml").unwrap_or_default().trim_end_matches('/');
+        let text = git_raw(root, &["show", &format!("{head}:{path}")]);
+        let table = text.ok().and_then(|text| toml::from_str::<toml::Table>(&text).ok());
+        let tested = table.is_none_or(|table| {
+            table.get("test").and_then(|test| test.as_table()).is_some_and(|test| !test.is_empty())
+        });
+        checks::HeadProject { folder: folder.to_owned(), tested }
+    };
+    tomls.map(project).collect()
+}
+
+/// The files `head` changes since its merge base with `remote_base`, the fetched base,
+/// relative to the repository root, both names of a rename. None, after a warning that says
+/// why, when the fetch failed or git cannot tell, so every stage `kit test --all` runs counts.
+fn pr_files(root: &Path, remote_base: Result<String>, head: &str) -> Option<Vec<String>> {
+    let list = remote_base.and_then(|remote_base| {
+        let base = git(root, &["merge-base", &remote_base, head])?;
+        git_raw(root, &["diff", "--name-only", "--no-relative", "--no-renames", "-z", &base, head])
+    });
+    match list {
+        Ok(list) => {
+            Some(list.split('\0').filter(|file| !file.is_empty()).map(str::to_owned).collect())
+        }
+        Err(error) => {
+            eprintln!("kit: warning: cannot list the PR's files: {error:#}; every stage counts");
+            None
+        }
+    }
 }
 
 fn open(
@@ -420,7 +466,8 @@ fn open(
     }
     // Before the push, so records kit cannot read stop it before anything changes.
     if with_checks_section {
-        body = with_checks(&checks::load(root)?, &body, &head_sha);
+        let diff = pr_diff(root, Ok(remote_base.clone()), &head_sha);
+        body = with_checks(&checks::load(root)?, &body, &head_sha, diff.as_ref());
     }
     git(root, &["push", "-q", "-u", "origin", &branch])?;
     let (pr, action) = match find_open(repo, &branch, base)? {
@@ -716,11 +763,27 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
         }
         change["title"] = title.as_str().into();
     }
+    let base = args.base.as_deref().unwrap_or(&pr.base.name);
+    // Fetched once for --template and --checks.
+    let fetched = (args.template || args.checks).then(|| fetch(&repo.root, base));
     if let Some(file) = &args.body_file {
         let mut body = read_text(file)?;
-        if args.template {
-            let base = args.base.as_deref().unwrap_or(&pr.base.name);
-            let remote_base = fetch(&repo.root, base)?;
+        if let Some(fetched) = fetched.as_ref().filter(|_| args.template) {
+            let remote_base = match fetched {
+                Ok(remote_base) => remote_base.clone(),
+                // The template from the last fetch, so the update goes on as --checks does.
+                Err(error) => {
+                    let local = format!("refs/remotes/origin/{base}");
+                    if git(&repo.root, &["rev-parse", "--verify", "--quiet", &local]).is_err() {
+                        bail!("{error:#}");
+                    }
+                    eprintln!(
+                        "kit: warning: cannot fetch origin/{base}: {error:#}; the template comes \
+                         from the last fetch"
+                    );
+                    local
+                }
+            };
             body = fill_template(&repo.root, &remote_base, base, file, &body, args.checks)?;
         }
         change["body"] = body.into();
@@ -730,8 +793,12 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
         change["body"] = replace_once(body, old, new, pr.number)?.into();
     }
     if args.checks {
+        let runs = checks::load(&repo.root)?;
+        // A failed fetch leaves every stage counted, as in the merge.
+        let remote_base = fetched.unwrap_or_else(|| fetch(&repo.root, base));
+        let diff = pr_diff(&repo.root, remote_base, &pr.head.sha);
         let body = change["body"].as_str().or(pr.body.as_deref()).unwrap_or_default();
-        change["body"] = with_checks(&checks::load(&repo.root)?, body, &pr.head.sha).into();
+        change["body"] = with_checks(&runs, body, &pr.head.sha, diff.as_ref()).into();
     }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();
@@ -813,10 +880,17 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
         bail!("#{number} is {}", if pr.merged { "already merged" } else { &pr.state });
     }
     // Before the head check, so the warning also shows on a refusal; the merge goes on.
-    if !checks::load(&repo.root).is_ok_and(|runs| checks::passed(&runs, &typed)) {
-        eprintln!(
-            "kit: warning: kit test on {typed} with a clean tree has not passed every stage of --all"
-        );
+    let diff = pr_diff(&repo.root, fetch(&repo.root, &pr.base.name), &typed);
+    let lacking =
+        checks::load(&repo.root).map(|runs| checks::lacking(&runs, &typed, diff.as_ref()));
+    match lacking {
+        Err(error) => eprintln!("kit: warning: no proof that kit test passed: {error:#}"),
+        Ok(Err(why)) => eprintln!("kit: warning: {why}"),
+        Ok(Ok(lacking)) if !lacking.is_empty() => eprintln!(
+            "kit: warning: kit test on {typed} with a clean tree has not passed: {}",
+            lacking.join(", ")
+        ),
+        Ok(Ok(_)) => {}
     }
     same_head(&typed, &pr.head.sha).map_err(|error| anyhow!("#{number}: {error}"))?;
     // The head kit will merge: the SHA typed, or the update's merge commit on top of it.

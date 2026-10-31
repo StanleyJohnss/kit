@@ -113,8 +113,9 @@ the affected tests. Fresh numbers come from `kit sessions`.
 - `kit` is infrastructure: run the `code-review` skill at `high` before a merge, at `xhigh` for
   `kit deploy`.
 - Tests cover only the commands that merge, delete, deploy or overwrite files (the full-SHA
-  check, the deletions in `task land` and `--drop`, the merge of `task sync`, the switch and
-  the rollback in `deploy`, replace's all or nothing) and the skill text's coverage of the CLI.
+  check and the stages a merge needs, the deletions in `task land` and `--drop`, the merge of
+  `task sync`, the switch and the rollback in `deploy`, replace's all or nothing) and the
+  skill text's coverage of the CLI.
 - Only the owner runs `kit deploy`.
 - Try a branch with `target/debug/kit`. Install from `main` after the merge: on box
   `cargo install --path .` (`~/.cargo/bin` is on PATH), which replaces the `kit` every session
