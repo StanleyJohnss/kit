@@ -50,6 +50,16 @@ struct Fields {
     option: Option<String>,
     check: Option<String>,
     uncheck: Option<String>,
+    swipe: Option<String>,
+    drag: Option<String>,
+    to: Option<String>,
+    distance: Option<f64>,
+    pinch: Option<String>,
+    scale: Option<f64>,
+    upload: Option<String>,
+    files: Option<Vec<PathBuf>>,
+    clipboard: Option<String>,
+    expect_clipboard: Option<String>,
     reload: Option<bool>,
     back: Option<bool>,
     forward: Option<bool>,
@@ -111,6 +121,15 @@ enum Action {
     Select(Target, String),
     /// Checks the checkbox or radio with `true`, unchecks it with `false`.
     Tick(Target, bool),
+    /// A touch across the element's middle in the direction, by the distance or 3/4 of the
+    /// element.
+    Swipe(Target, [f64; 2], Option<f64>),
+    Drag(Target, Target),
+    Pinch(Target, f64),
+    /// The files, absolute paths, for the file input.
+    Upload(Target, Vec<String>),
+    /// Writes the text to the clipboard.
+    Clipboard(String),
     /// Moves by the offset in the history; 0 reloads.
     Navigate(i64),
     Viewport(u32, u32),
@@ -139,7 +158,24 @@ impl Action {
                 | Action::Dispatch(..)
                 | Action::Select(..)
                 | Action::Tick(..)
+                | Action::Swipe(..)
+                | Action::Drag(..)
+                | Action::Pinch(..)
+                | Action::Upload(..)
                 | Action::Navigate(_)
+        )
+    }
+
+    /// Whether the step needs what only Chromium does until WebKit gets it.
+    fn chromium_only(&self) -> bool {
+        matches!(
+            self,
+            Action::Swipe(..)
+                | Action::Drag(..)
+                | Action::Pinch(..)
+                | Action::Upload(..)
+                | Action::Clipboard(_)
+                | Action::Check(Check::Clipboard(..))
         )
     }
 
@@ -159,7 +195,11 @@ impl Action {
             | Action::Dispatch(_, target)
             | Action::Select(target, _)
             | Action::Tick(target, _)
+            | Action::Swipe(target, ..)
+            | Action::Pinch(target, _)
+            | Action::Upload(target, _)
             | Action::ScrollTo(target) => css(target).into_iter().collect(),
+            Action::Drag(from, to) => css(from).into_iter().chain(css(to)).collect(),
             Action::Press(_, on) => on.iter().filter_map(css).collect(),
             Action::Check(
                 Check::Visible(css)
@@ -188,6 +228,8 @@ enum Check {
     Focus(String),
     Attr(String, String, Option<String>),
     Value(String, String),
+    /// The text the clipboard holds, compared as `Text` compares.
+    Clipboard(String, bool),
 }
 
 /// A step of a stage: its label for messages, its number, its key and value, and how long it
@@ -219,6 +261,8 @@ pub struct Steps {
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
+    /// Whether a step writes or reads the clipboard, which each tab then lets its pages do.
+    clipboard: bool,
     /// The selectors of the steps, after the file and step that name them.
     selectors: Vec<(String, String)>,
 }
@@ -230,12 +274,16 @@ impl Steps {
     }
 
     /// Adds what the steps ask of the engines to the run's `asks`: each viewport step's size at
-    /// every view's device pixel ratio, and the routes that answer with a redirect.
+    /// every view's device pixel ratio, the steps only Chromium runs, and the routes that answer
+    /// with a redirect.
     pub fn asks(&self, asks: &mut page::Asks) {
         let mut sized = Vec::new();
         for step in self.stages.iter().flat_map(|stage| &stage.steps) {
             if let Action::Viewport(width, height) = step.action {
                 sized.extend(asks.views.iter().map(|&view| View { width, height, ..view }));
+            }
+            if step.action.chromium_only() {
+                asks.chromium_only.push(step.label.clone());
             }
         }
         asks.views.extend(sized);
@@ -265,8 +313,8 @@ impl Steps {
 
 /// Reads a steps file, which the flag `flag` named. Every mistake in it exits 2 and names the
 /// step. `slice` says that each capture of the one view also writes strips named `-part1`,
-/// `-part2`…
-pub fn read(path: &Path, flag: &str, target: &str, slice: bool) -> Result<Steps> {
+/// `-part2`…, and `mobile` that the views have touch, which `swipe` needs.
+pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) -> Result<Steps> {
     let file_name = path.display();
     let text = std::fs::read_to_string(path)
         .map_err(|error| usage(format!("{flag} {file_name}: {error}")))?;
@@ -280,6 +328,7 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool) -> Result<Steps>
     // Names in lower case, since the Mac's file system ignores case, and their steps.
     let mut names: Vec<(String, usize)> = Vec::new();
     let mut selectors = Vec::new();
+    let mut clipboard = false;
     let dir = path.parent().unwrap_or(Path::new("."));
     for (index, fields) in file.steps.into_iter().enumerate() {
         let number = index + 1;
@@ -293,6 +342,7 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool) -> Result<Steps>
         let label = format!("step {number} ({shown})");
         let step =
             |action| Step { label: label.clone(), number, shown: shown.clone(), action, timeout };
+        clipboard |= matches!(action, Action::Clipboard(_) | Action::Check(Check::Clipboard(..)));
         match action {
             Action::Open(_)
             | Action::Pause(_)
@@ -302,11 +352,15 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool) -> Result<Steps>
             | Action::Viewport(..)
             | Action::Clock(_)
             | Action::Route(_)
+            | Action::Clipboard(_)
                 if timeout.is_some() =>
             {
                 return Err(fail(format!(
                     "timeout goes with checks and steps that wait for an element, not {key}"
                 )));
+            }
+            Action::Swipe(..) if !mobile => {
+                return Err(fail("swipe needs --mobile, which gives the page touch".into()));
             }
             // Before any other step the tab has no page yet, and the first one sees the clock.
             Action::Clock(moment) if stages.len() == 1 && stages[0].steps.is_empty() => {
@@ -369,7 +423,8 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool) -> Result<Steps>
         stages.remove(0);
     }
     let shoots = !names.is_empty();
-    Ok(Steps { on_open: file.on_open, clock, leading, routes, stages, shoots, selectors })
+    let on_open = file.on_open;
+    Ok(Steps { on_open, clock, leading, routes, stages, shoots, clipboard, selectors })
 }
 
 /// The step's key, its value for messages and its action. A route's GLOB resolves against
@@ -395,6 +450,16 @@ fn parse(
         option,
         check,
         uncheck,
+        swipe,
+        drag,
+        to,
+        distance,
+        pinch,
+        scale,
+        upload,
+        files,
+        clipboard,
+        expect_clipboard,
         reload,
         back,
         forward,
@@ -434,7 +499,19 @@ fn parse(
     }
     let pairs = [
         (within.is_some(), expect_text.is_some(), "in goes with expect-text"),
-        (exact.is_some(), expect_text.is_some(), "exact goes with expect-text"),
+        (
+            exact.is_some(),
+            expect_text.is_some() || expect_clipboard.is_some(),
+            "exact goes with expect-text and expect-clipboard",
+        ),
+        (to.is_some(), swipe.is_some() || drag.is_some(), "to goes with swipe and drag"),
+        (swipe.is_some(), to.is_some(), "swipe needs to = left, right, up or down"),
+        (drag.is_some(), to.is_some(), "drag needs to = CSS, where it drops"),
+        (distance.is_some(), swipe.is_some(), "distance goes with swipe"),
+        (pinch.is_some(), scale.is_some(), "pinch needs scale = F"),
+        (scale.is_some(), pinch.is_some(), "scale goes with pinch"),
+        (upload.is_some(), files.is_some(), "upload needs files = [\"PATH\", ...]"),
+        (files.is_some(), upload.is_some(), "files goes with upload"),
         (count.is_some(), expect_count.is_some(), "count goes with expect-count"),
         (attr.is_some(), expect_attr.is_some(), "attr goes with expect-attr"),
         (expect_count.is_some(), count.is_some(), "expect-count needs count = N"),
@@ -513,6 +590,51 @@ fn parse(
             actions.push((key, quoted(&css), Action::Tick(Target::Css(css), state)));
         }
     }
+    let positive = |value: f64| value > 0.0 && value.is_finite();
+    if let (Some(css), Some(way)) = (swipe, &to) {
+        let direction = match way.as_str() {
+            "left" => [-1.0, 0.0],
+            "right" => [1.0, 0.0],
+            "up" => [0.0, -1.0],
+            "down" => [0.0, 1.0],
+            _ => return Err(format!("swipe to {way:?}: not left, right, up or down")),
+        };
+        if let Some(distance) = distance.filter(|&distance| !positive(distance)) {
+            return Err(format!("distance {distance}: not a length in pixels above 0"));
+        }
+        let shown = format!("{} {way}", quoted(&css));
+        actions.push(("swipe", shown, Action::Swipe(Target::Css(css), direction, distance)));
+    }
+    if let (Some(css), Some(to)) = (drag, to) {
+        let shown = format!("{} to {to:?}", quoted(&css));
+        actions.push(("drag", shown, Action::Drag(Target::Css(css), Target::Css(to))));
+    }
+    if let (Some(css), Some(scale)) = (pinch, scale) {
+        if !positive(scale) {
+            return Err(format!("scale {scale}: not a zoom factor above 0"));
+        }
+        let shown = format!("{} {scale}", quoted(&css));
+        actions.push(("pinch", shown, Action::Pinch(Target::Css(css), scale)));
+    }
+    if let (Some(css), Some(files)) = (upload, files) {
+        if files.is_empty() {
+            return Err("files is empty: name the files to upload".into());
+        }
+        // Chromium takes absolute paths.
+        let paths = files.iter().map(|file| {
+            let path = dir.join(file);
+            let real = path.canonicalize().map_err(|error| error.to_string());
+            let real =
+                real.and_then(|real| real.is_file().then_some(real).ok_or("not a file".into()));
+            real.map(|real| real.to_string_lossy().into_owned())
+                .map_err(|error| format!("files: {}: {error}", path.display()))
+        });
+        let paths = paths.collect::<Result<Vec<_>, _>>()?;
+        actions.push(("upload", quoted(&css), Action::Upload(Target::Css(css), paths)));
+    }
+    if let Some(text) = clipboard {
+        actions.push(("clipboard", quoted(&text), Action::Clipboard(text)));
+    }
     for (key, given, offset) in [("reload", reload, 0), ("back", back, -1), ("forward", forward, 1)]
     {
         match given {
@@ -576,6 +698,14 @@ fn parse(
         }
         check("expect-text", shown, Check::Text(text, within, exact));
     }
+    if let Some(text) = expect_clipboard {
+        let exact = exact.unwrap_or(false);
+        if !exact && flat(&text).is_empty() {
+            return Err("expect-clipboard is blank: with exact = true it checks for none".into());
+        }
+        let shown = format!("{}{}", quoted(&flat(&text)), if exact { " exact" } else { "" });
+        check("expect-clipboard", shown, Check::Clipboard(text, exact));
+    }
     if let Some(url) = expect_url {
         check("expect-url", quoted(&url), Check::Url(url));
     }
@@ -599,8 +729,9 @@ fn parse(
     match actions.len() {
         1 => Ok(actions.pop().unwrap()),
         0 => Err("no action: use open, wait, js, click, click-text, hover, fill, press, \
-                  dispatch, select, check, uncheck, reload, back, forward, viewport, scroll, \
-                  shot, clock, route or an expect- check"
+                  dispatch, select, check, uncheck, swipe, drag, pinch, upload, clipboard, \
+                  reload, back, forward, viewport, scroll, shot, clock, route or an expect- \
+                  check"
             .into()),
         _ => {
             let keys: Vec<&str> = actions.iter().map(|(key, ..)| *key).collect();
@@ -964,6 +1095,12 @@ async fn run_view(
         for route in &run.steps.leading {
             tab.route(route.clone()).await?;
         }
+        if run.steps.clipboard {
+            tab.allow_clipboard().await?;
+        }
+        // The browser's one clipboard may hold an earlier view's or run's text. A blank tab has
+        // no clipboard to empty it through, so the first page that runs steps does it.
+        let cleared = Cell::new(!run.steps.clipboard);
         let warnings = prelude.run(tab, (Instant::now() + timeout).min(deadline)).await?;
         notes.borrow_mut().extend(warnings);
         for stage in &run.steps.stages {
@@ -979,6 +1116,14 @@ async fn run_view(
             // Whether the stage's steps ended, and the failure of the step that ended them.
             let ended = RefCell::new(None);
             let work = async |page: &Page, watch: &Watch| {
+                if !cleared.get() {
+                    let empty = "navigator.clipboard.writeText('').then(() => true)";
+                    if let Err(Stop::Failed(error)) = evaluate::<bool>(page, empty.into()).await {
+                        let note = format!("the clipboard could not be emptied: {error:#}");
+                        notes.borrow_mut().push(note);
+                    }
+                    cleared.set(true);
+                }
                 let result = run.stage(page, watch, stage).await;
                 if let Ok(value) = &result {
                     ended.replace(Some(value.as_ref().err().map(|error| format!("{error:#}"))));
@@ -1333,6 +1478,58 @@ impl Run<'_> {
             Action::Tick(target, checked) => {
                 tick(page, watch, target, *checked, deadline, step.timeout, now).await?
             }
+            Action::Swipe(target, [right, down], distance) => {
+                let [x, y, width, height, wide, high]: [f64; 6] =
+                    find(page, Some(watch), target, SWIPE, deadline, None).await?;
+                let length = distance.unwrap_or(0.75 * if *down == 0.0 { width } else { height });
+                let [dx, dy] = [right, down].map(|way| way * length / 2.0);
+                // The finger stays on the screen.
+                let [right, bottom] = [wide, high].map(|side| (side - 1.0).max(0.0));
+                let inside = |[x, y]: [f64; 2]| [x.clamp(0.0, right), y.clamp(0.0, bottom)];
+                now();
+                page.swipe(inside([x - dx, y - dy]), inside([x + dx, y + dy])).await?;
+            }
+            Action::Drag(from, to) => {
+                // A missing target fails the step before the button goes down, so the release
+                // does not land on the source as a click.
+                let _: bool = find(page, Some(watch), to, "return true;", deadline, None).await?;
+                let start: [f64; 2] = find(page, Some(watch), from, HOVER, deadline, None).await?;
+                now();
+                page.mouse(start, true).await?;
+                // As Playwright's dragTo, the drop target scrolls into view once the mouse is down.
+                let end = find(page, Some(watch), to, HOVER, deadline, None).await;
+                let end: [f64; 2] = match end {
+                    Ok(end) => end,
+                    Err(stop) => {
+                        let _ = page.mouse(start, false).await;
+                        return Err(stop);
+                    }
+                };
+                page.drag(start, end, deadline).await?;
+            }
+            Action::Pinch(target, scale) => {
+                let [x, y, ..]: [f64; 6] =
+                    find(page, Some(watch), target, SWIPE, deadline, None).await?;
+                now();
+                page.pinch([x, y], *scale).await?;
+            }
+            Action::Upload(target, files) => {
+                let script = UPLOAD.replace("FILES", &files.len().to_string());
+                let error: String =
+                    find(page, Some(watch), target, &script, deadline, None).await?;
+                if !error.is_empty() {
+                    return Err(Stop::Failed(anyhow!(error)));
+                }
+                now();
+                let input = "(() => { const input = window.kitUpload; \
+                             delete window.kitUpload; return input; })()";
+                page.upload(input.into(), files.clone()).await?;
+            }
+            Action::Clipboard(text) => {
+                let text = serde_json::to_string(text).unwrap_or_default();
+                let script = format!("navigator.clipboard.writeText({text}).then(() => true)");
+                let _: bool = evaluate(page, script).await?;
+            }
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
                 let view = View { width: *width, height: *height, ..self.view.get() };
@@ -1646,9 +1843,17 @@ async fn expect(
         Check::Value(css, value) => {
             serde_json::json!({ "kind": "value", "css": css, "value": value })
         }
+        Check::Clipboard(text, exact) => {
+            serde_json::json!({ "kind": "clipboard", "text": text, "exact": exact })
+        }
+    };
+    // Only the clipboard is read through a promise.
+    let (wrap, wait) = match check {
+        Check::Clipboard(..) => ("async ", "await "),
+        _ => ("", ""),
     };
     let script = format!(
-        "(() => {{\n  const check = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n  const seen = (() => {{\n{CHECK}\n}})();\n  if (!seen[0] && unsearched) seen[1] += ` (${{unsearched}})`;\n  return seen;\n}})()"
+        "({wrap}() => {{\n  const check = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n  const seen = {wait}(() => {{\n{CHECK}\n}})();\n  if (!seen[0] && unsearched) seen[1] += ` (${{unsearched}})`;\n  return seen;\n}})()"
     );
     loop {
         if watch.pending().is_some() {
@@ -1681,6 +1886,18 @@ const CHECK: &str = r#"  // innerText gives a hidden element's whole text and le
     return parts.join(' ');
   };
   const matches = (count) => (count === 1 ? '1 match' : `${count} matches`);
+  // Whether `text`, its spaces flat, holds check.text as expect-text compares, and what kit saw.
+  const compare = (text, what) => {
+    const wanted = flat(check.text);
+    if (check.exact) {
+      const seen = `"${cut(text, 120)}"`;
+      return text === wanted ? [true, seen] : [false, `${what} is ${seen}`];
+    }
+    const at = text.toLowerCase().indexOf(wanted.toLowerCase());
+    if (at < 0) return [false, `${what} is "${cut(text, 120)}"`];
+    const from = Math.max(0, at - 20);
+    return [true, `"${from ? '…' : ''}${cut(text.slice(from), wanted.length + 40)}"`];
+  };
   switch (check.kind) {
     case 'visible': {
       const found = deep(check.css);
@@ -1699,17 +1916,14 @@ const CHECK: &str = r#"  // innerText gives a hidden element's whole text and le
       const scope = check.in ? deep(check.in)[0] : document.body;
       if (!scope) return [false, `no match for ${check.in}`];
       if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
-      const wanted = flat(check.text);
-      const text = flat(`${scope.innerText} ${shadowText(scope)}`);
-      if (check.exact) {
-        const seen = `"${cut(text, 120)}"`;
-        return text === wanted ? [true, seen] : [false, `the text is ${seen}`];
-      }
-      const at = text.toLowerCase().indexOf(wanted.toLowerCase());
-      if (at < 0) return [false, `the text is "${cut(text, 120)}"`];
-      const from = Math.max(0, at - 20);
-      return [true, `"${from ? '…' : ''}${cut(text.slice(from), wanted.length + 40)}"`];
+      return compare(flat(`${scope.innerText} ${shadowText(scope)}`), 'the text');
     }
+    case 'clipboard':
+      // An insecure page has no navigator.clipboard, and the throw fails the check.
+      return (async () => navigator.clipboard.readText())().then(
+        (text) => compare(flat(text), 'the clipboard'),
+        (error) => [false, `the clipboard cannot be read: ${error.message}`],
+      );
     case 'url':
       return [new RegExp(check.pattern).test(location.href), location.href];
     case 'count': {
@@ -1825,6 +2039,28 @@ const CLICK: &str = "if (!shown(element)) return null;
 /// enabled element.
 const HOVER: &str = "if (!shown(element)) return null;
   return point();";
+
+/// The middle of a visible element for a finger, as `HOVER` finds it, and the element's and the
+/// visual viewport's width and height, all in CSS pixels of the visual viewport: touch events
+/// take its CSS pixels at any zoom.
+const SWIPE: &str = "if (!shown(element)) return null;
+  const at = point();
+  const box = element.getBoundingClientRect();
+  const view = visualViewport;
+  return at && [...at.map((side) => side / view.scale), box.width, box.height, view.width, view.height];";
+
+/// Keeps a file input, shown or not, as `kitUpload` for its files once it is enabled; the
+/// value is an error or empty. FILES is the number of files.
+const UPLOAD: &str = "if (!(element instanceof HTMLInputElement) || element.type !== 'file') {
+    return `${describe(element)} is not a file input`;
+  }
+  if (FILES > 1 && !element.multiple) return `${describe(element)} takes one file, not FILES`;
+  if (element.matches(':disabled')) {
+    why = 'stayed disabled';
+    return null;
+  }
+  window.kitUpload = element;
+  return '';";
 
 /// `point()`: where a click on `element` lands in the pixels of the visual viewport, which
 /// input events take and a zoomed-out mobile page moves, or null with `why`.
@@ -1946,8 +2182,17 @@ mod tests {
         let stages = vec![stage(), stage()];
         let selectors = Vec::new();
         let (leading, routes) = (Vec::new(), Vec::new());
-        let steps =
-            Steps { on_open: None, clock: None, leading, routes, stages, shoots: false, selectors };
+        let (shoots, clipboard) = (false, false);
+        let steps = Steps {
+            on_open: None,
+            clock: None,
+            leading,
+            routes,
+            stages,
+            shoots,
+            clipboard,
+            selectors,
+        };
         let error = steps.view_deadline(timeout).unwrap_err();
         assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
     }

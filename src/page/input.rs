@@ -77,13 +77,97 @@ pub struct KeyEvent {
     pub key: &'static KeyDefinition,
     pub modifiers: Modifiers,
     pub text: Option<&'static str>,
+    /// The Mac editing commands the key's down event carries, such as `selectAll:` for Meta+A:
+    /// a browser on the Mac edits text through them, not through the key alone.
+    pub commands: Vec<&'static str>,
+}
+
+/// Playwright's macEditingCommands (playwright-core 1.63.0): a shortcut, its modifiers in the
+/// order Shift, Control, Alt, Meta and the key's code, then its commands.
+const MAC_COMMANDS: &str = "
+Backspace=deleteBackward: Enter=insertNewline: NumpadEnter=insertNewline: Escape=cancelOperation:
+ArrowUp=moveUp: ArrowDown=moveDown: ArrowLeft=moveLeft: ArrowRight=moveRight: F5=complete:
+Delete=deleteForward: Home=scrollToBeginningOfDocument: End=scrollToEndOfDocument:
+PageUp=scrollPageUp: PageDown=scrollPageDown: Shift+Backspace=deleteBackward:
+Shift+Enter=insertNewline: Shift+NumpadEnter=insertNewline: Shift+Escape=cancelOperation:
+Shift+ArrowUp=moveUpAndModifySelection: Shift+ArrowDown=moveDownAndModifySelection:
+Shift+ArrowLeft=moveLeftAndModifySelection: Shift+ArrowRight=moveRightAndModifySelection:
+Shift+F5=complete: Shift+Delete=deleteForward:
+Shift+Home=moveToBeginningOfDocumentAndModifySelection:
+Shift+End=moveToEndOfDocumentAndModifySelection: Shift+PageUp=pageUpAndModifySelection:
+Shift+PageDown=pageDownAndModifySelection: Shift+Numpad5=delete: Control+Tab=selectNextKeyView:
+Control+Enter=insertLineBreak: Control+NumpadEnter=insertLineBreak:
+Control+Quote=insertSingleQuoteIgnoringSubstitution: Control+KeyA=moveToBeginningOfParagraph:
+Control+KeyB=moveBackward: Control+KeyD=deleteForward: Control+KeyE=moveToEndOfParagraph:
+Control+KeyF=moveForward: Control+KeyH=deleteBackward: Control+KeyK=deleteToEndOfParagraph:
+Control+KeyL=centerSelectionInVisibleArea: Control+KeyN=moveDown:
+Control+KeyO=insertNewlineIgnoringFieldEditor:,moveBackward: Control+KeyP=moveUp:
+Control+KeyT=transpose: Control+KeyV=pageDown: Control+KeyY=yank:
+Control+Backspace=deleteBackwardByDecomposingPreviousCharacter: Control+ArrowUp=scrollPageUp:
+Control+ArrowDown=scrollPageDown: Control+ArrowLeft=moveToLeftEndOfLine:
+Control+ArrowRight=moveToRightEndOfLine: Shift+Control+Enter=insertLineBreak:
+Shift+Control+NumpadEnter=insertLineBreak: Shift+Control+Tab=selectPreviousKeyView:
+Shift+Control+Quote=insertDoubleQuoteIgnoringSubstitution:
+Shift+Control+KeyA=moveToBeginningOfParagraphAndModifySelection:
+Shift+Control+KeyB=moveBackwardAndModifySelection:
+Shift+Control+KeyE=moveToEndOfParagraphAndModifySelection:
+Shift+Control+KeyF=moveForwardAndModifySelection: Shift+Control+KeyN=moveDownAndModifySelection:
+Shift+Control+KeyP=moveUpAndModifySelection: Shift+Control+KeyV=pageDownAndModifySelection:
+Shift+Control+Backspace=deleteBackwardByDecomposingPreviousCharacter:
+Shift+Control+ArrowUp=scrollPageUp: Shift+Control+ArrowDown=scrollPageDown:
+Shift+Control+ArrowLeft=moveToLeftEndOfLineAndModifySelection:
+Shift+Control+ArrowRight=moveToRightEndOfLineAndModifySelection: Alt+Backspace=deleteWordBackward:
+Alt+Enter=insertNewlineIgnoringFieldEditor: Alt+NumpadEnter=insertNewlineIgnoringFieldEditor:
+Alt+Escape=complete: Alt+ArrowUp=moveBackward:,moveToBeginningOfParagraph:
+Alt+ArrowDown=moveForward:,moveToEndOfParagraph: Alt+ArrowLeft=moveWordLeft:
+Alt+ArrowRight=moveWordRight: Alt+Delete=deleteWordForward: Alt+PageUp=pageUp:
+Alt+PageDown=pageDown: Shift+Alt+Backspace=deleteWordBackward:
+Shift+Alt+Enter=insertNewlineIgnoringFieldEditor:
+Shift+Alt+NumpadEnter=insertNewlineIgnoringFieldEditor: Shift+Alt+Escape=complete:
+Shift+Alt+ArrowUp=moveParagraphBackwardAndModifySelection:
+Shift+Alt+ArrowDown=moveParagraphForwardAndModifySelection:
+Shift+Alt+ArrowLeft=moveWordLeftAndModifySelection:
+Shift+Alt+ArrowRight=moveWordRightAndModifySelection: Shift+Alt+Delete=deleteWordForward:
+Shift+Alt+PageUp=pageUp: Shift+Alt+PageDown=pageDown: Control+Alt+KeyB=moveWordBackward:
+Control+Alt+KeyF=moveWordForward: Control+Alt+Backspace=deleteWordBackward:
+Shift+Control+Alt+KeyB=moveWordBackwardAndModifySelection:
+Shift+Control+Alt+KeyF=moveWordForwardAndModifySelection:
+Shift+Control+Alt+Backspace=deleteWordBackward: Meta+NumpadSubtract=cancel:
+Meta+Backspace=deleteToBeginningOfLine: Meta+ArrowUp=moveToBeginningOfDocument:
+Meta+ArrowDown=moveToEndOfDocument: Meta+ArrowLeft=moveToLeftEndOfLine:
+Meta+ArrowRight=moveToRightEndOfLine: Shift+Meta+NumpadSubtract=cancel:
+Shift+Meta+Backspace=deleteToBeginningOfLine:
+Shift+Meta+ArrowUp=moveToBeginningOfDocumentAndModifySelection:
+Shift+Meta+ArrowDown=moveToEndOfDocumentAndModifySelection:
+Shift+Meta+ArrowLeft=moveToLeftEndOfLineAndModifySelection:
+Shift+Meta+ArrowRight=moveToRightEndOfLineAndModifySelection: Meta+KeyA=selectAll: Meta+KeyC=copy:
+Meta+KeyX=cut: Meta+KeyV=paste: Meta+KeyZ=undo: Shift+Meta+KeyZ=redo:
+";
+
+/// The Mac editing commands of the key with `code` pressed with the modifiers `held`, as
+/// Playwright sends them on the Mac; none on other systems, whose browsers edit by the keys.
+fn mac_commands(held: u8, code: &str) -> Vec<&'static str> {
+    if !crate::tools::MAC {
+        return Vec::new();
+    }
+    // Shift, Control, Alt and Meta, as kit's bits 8, 2, 1 and 4.
+    let order = [(SHIFT, "Shift"), (2, "Control"), (1, "Alt"), (4, "Meta")];
+    let mut shortcut: Vec<&str> =
+        order.iter().filter(|(bit, _)| held & bit != 0).map(|(_, name)| *name).collect();
+    shortcut.push(code);
+    let shortcut = format!("{}=", shortcut.join("+"));
+    let found = MAC_COMMANDS.split_whitespace().find_map(|entry| entry.strip_prefix(&shortcut));
+    found.map(|commands| commands.split(',').collect()).unwrap_or_default()
 }
 
 /// The events that press `combo` in the focused element: the modifiers go down in order, the
 /// key goes down and up, and the modifiers come up in reverse. A key held with Control, Alt or
 /// Meta types no text.
 pub fn key_events(combo: &Combo) -> Vec<KeyEvent> {
-    let event = |kind, key, held, text| KeyEvent { kind, key, modifiers: Modifiers(held), text };
+    let event = |kind, key, held, text| {
+        let commands = Vec::new();
+        KeyEvent { kind, key, modifiers: Modifiers(held), text, commands }
+    };
     let mut events = Vec::new();
     let mut held = 0;
     for &(bit, key) in &combo.modifiers {
@@ -94,7 +178,8 @@ pub fn key_events(combo: &Combo) -> Vec<KeyEvent> {
     let typed = key.text.or((key.key.chars().count() == 1).then_some(key.key));
     let typed = typed.filter(|_| held & !SHIFT == 0);
     let down = if typed.is_some() { KeyKind::Down } else { KeyKind::RawDown };
-    events.push(event(down, key, held, typed));
+    events
+        .push(KeyEvent { commands: mac_commands(held, key.code), ..event(down, key, held, typed) });
     events.push(event(KeyKind::Up, key, held, None));
     for &(bit, key) in combo.modifiers.iter().rev() {
         held &= !bit;

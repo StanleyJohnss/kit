@@ -129,7 +129,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let view = View::new(args.width, args.height, args.dpr, args.mobile, args.dark);
     let setup = page::setup(None, Some(args.reduced_motion), &args.time)?;
     let routes = match &args.routes {
-        Some(path) => Some(shot::read_steps(path, "--routes", &args.urls[0], false)?),
+        Some(path) => Some(shot::read_steps(path, "--routes", &args.urls[0], false, false)?),
         None => None,
     };
     let leading = routes.as_ref().map_or(&[][..], |steps| &steps.leading[..]);
