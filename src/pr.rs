@@ -58,12 +58,15 @@ pub enum Command {
     Comment(CommentArgs),
     /// Merge a PR at the full head SHA your checks ran on.
     Merge(MergeArgs),
-    /// Close a PR without merging it, after a comment with --comment.
+    /// Close a PR without merging it, after a comment with --comment or --body.
     Close {
         number: u64,
         /// Comment with this file's text before closing.
         #[arg(long, value_name = "FILE", visible_alias = "body-file")]
         comment: Option<PathBuf>,
+        /// Comment with this text before closing, instead of --comment.
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with = "comment")]
+        body: Option<String>,
     },
 }
 
@@ -276,8 +279,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             Ok(())
         }
         Command::Merge(args) => merge(ctx, &repo, args),
-        Command::Close { number, comment: file } => {
-            let text = file.as_deref().map(read_text).transpose()?;
+        Command::Close { number, comment: file, body } => {
+            let text = gitea::optional_text(body, file.as_deref())?;
             close(&repo, number, text.as_deref())?.print(ctx.json)
         }
     }

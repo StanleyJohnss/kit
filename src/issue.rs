@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::gitea::{
-    CommentArgs, Done, Repo, User, comment, comment_command, comments, git, minute, print_comments,
-    read_text, replace_once,
+    Body, CommentArgs, Done, Repo, User, comment, comment_command, comments, git, minute,
+    optional_text, print_comments, read_text, replace_once,
 };
 use crate::output::{print_json, usage};
 use crate::shell::quote;
@@ -42,19 +42,22 @@ pub enum Command {
     Comment(CommentArgs),
     /// Change one place in the body, guarded by the content_version kit reads first.
     Edit(EditArgs),
-    /// Close an issue, after a comment with --comment.
+    /// Close an issue, after a comment with --comment or --body.
     Close {
         number: u64,
         /// Comment with this file's text before closing.
         #[arg(long, value_name = "FILE", visible_alias = "body-file")]
         comment: Option<PathBuf>,
+        /// Comment with this text before closing, instead of --comment.
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with = "comment")]
+        body: Option<String>,
     },
     /// Open an issue.
     New {
         #[arg(long)]
         title: String,
-        #[arg(long, value_name = "FILE")]
-        body_file: PathBuf,
+        #[command(flatten)]
+        body: Body,
     },
     /// File a bug found outside the task, unless similar open issues exist.
     File(FileArgs),
@@ -188,8 +191,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 .print(ctx.json)
         }
         Command::Edit(args) => edit(ctx, &repo, args),
-        Command::Close { number, comment: file } => {
-            let text = file.as_deref().map(read_text).transpose()?;
+        Command::Close { number, comment: file, body } => {
+            let text = optional_text(body, file.as_deref())?;
             let issue = read(&repo, number)?;
             if issue.state != "open" {
                 bail!("#{number} is already {}", issue.state);
@@ -208,8 +211,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 })?;
             done(&issue, "closed", url).print(ctx.json)
         }
-        Command::New { title, body_file } => {
-            let body = read_text(&body_file)?;
+        Command::New { title, body } => {
+            let body = body.text()?;
             let new = json!({ "title": title, "body": body });
             let issue = repo.send("POST", "repos/{owner}/{repo}/issues", &new)?;
             let issue: Issue = serde_json::from_value(issue).context("reading the new issue")?;
@@ -519,7 +522,7 @@ fn report(done: Done, appended: Appended, json: bool) -> Result<()> {
 }
 
 /// kit's own repository in Gitea.
-const KIT_REPO: &str = "owner/toolkit";
+const KIT_REPO: &str = kit_repo!();
 
 /// Whether `slug` is kit's own repository: another owner's `toolkit` gets no host name or
 /// project root.
