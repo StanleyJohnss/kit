@@ -48,6 +48,8 @@ transcript study AGENTS.md describes.
   state `kit pr` checks, and the transcripts `kit sessions` reads. The project's settings, the
   dev server's and test stages' directory and `runtime/kit/` are the sub-project's.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
+  When the reader of stdout goes away (`kit … | head`), kit ends quietly by SIGPIPE, as `grep`
+  does: status 141 in the shell.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
   exit 2, except `kit doctor`, which reports it, `kit sessions`, which does not read it,
   `kit dev serve` and `kit skill`, which do not look for a project, and the other commands that

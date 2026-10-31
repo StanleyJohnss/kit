@@ -216,8 +216,9 @@ recently updated one in any state, and
   `origin/BASE`, so the branch of a squash merge stays;
 - removes `runtime/NAME/` when it exists, git ignores it, and land removed the task's worktree
   or there was none; keeps it when that worktree stays for any reason (it may belong to a
-  later task) or another one has the branch, when any worktree lies in it (an agent's worktree
-  of another branch made at `runtime/NAME/`), when the current directory is inside it, or when
+  later task) or another one has the branch, when it holds a git checkout (a `.git` up to two
+  levels down, such as a worktree or clone an agent made there, or a worktree of the repository
+  at any depth), when the current directory is inside it, or when
   it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
   directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,

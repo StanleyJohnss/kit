@@ -1520,13 +1520,13 @@ fn remove_runtime(task: &Task, cwd: &Path, worktree_stays: bool, others: &[PathB
         step("kept", relative, Some("its worktree stays".into()))
     } else if let Some(path) = others.first() {
         step("kept", relative, Some(format!("{branch} is checked out in {}", path.display())))
-    } else if let Some(reason) = holds_worktree(root, &runtime) {
-        step("kept", relative, Some(reason))
     } else if resolved(cwd).starts_with(resolved(&runtime)) {
         step("kept", relative, Some("the current directory is inside it".into()))
     } else if link(&root.join("runtime")) || link(&runtime) {
         // git check-ignore refuses a path beyond a symbolic link.
         step("kept", relative, Some("a symbolic link".into()))
+    } else if let Some(reason) = holds_checkout(root, &runtime) {
+        step("kept", relative, Some(reason))
     } else if git(root, &["check-ignore", "-q", &relative]).is_err() {
         step("kept", relative, Some("git does not ignore it".into()))
     } else {
@@ -1537,13 +1537,32 @@ fn remove_runtime(task: &Task, cwd: &Path, worktree_stays: bool, others: &[PathB
     }
 }
 
-/// Why `dir` must stay because a linked worktree is at it or inside it, such as another task's
-/// worktree an agent made at runtime/NAME; a worktree whose folder is gone does not count.
-fn holds_worktree(root: &Path, dir: &Path) -> Option<String> {
+/// Why `dir` must stay because it holds a git checkout with work of its own: a `.git` at it or
+/// up to two levels below (another branch's worktree or a clone an agent made at runtime/NAME),
+/// or a worktree of this repository git lists anywhere inside it. A listed worktree whose
+/// folder is gone does not count.
+fn holds_checkout(root: &Path, dir: &Path) -> Option<String> {
+    let mut level = vec![dir.to_owned()];
+    for depth in 0..3 {
+        let mut next = Vec::new();
+        for folder in level {
+            if fs::symlink_metadata(folder.join(".git")).is_ok() {
+                return Some(format!("it holds the git checkout {}", folder.display()));
+            }
+            if depth == 2 {
+                continue;
+            }
+            for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    next.push(entry.path());
+                }
+            }
+        }
+        level = next;
+    }
     let dir = resolved(dir);
-    let list = match worktrees(root) {
-        Ok(list) => list,
-        Err(error) => return Some(format!("listing the worktrees: {error}")),
+    let Ok(list) = worktrees(root) else {
+        return Some("git cannot list the worktrees".into());
     };
     let inside = list.into_iter().skip(1).find(|worktree| {
         fs::symlink_metadata(&worktree.path).is_ok() && resolved(&worktree.path).starts_with(&dir)
