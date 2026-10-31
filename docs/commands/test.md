@@ -189,12 +189,15 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
   stages `--all` runs by the kit.toml of the run, or when every stage is manual those of the
   run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
-  them: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
+  them: what `kit pr merge` checks), `rules` (each required stage's `paths`, null without
+  them, and `needs`, so `kit pr merge` asks only for the stages the PR's files pick) and per
+  picked stage `name`, `status` and `seconds`.
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
   is `interrupted` and one whose slots stayed busy or that did not start before the run ended
   is `not run`, neither of which counts as a result of the code; one an error in kit cut short
   is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. A
   stage belongs to its `project`: `lint` in `web` and `lint` in `api` are two stages, and a
-  merge needs the required stages of every project that ran on the SHA. Past 1 MiB the next
+  merge needs the required stages of every project that ran on the SHA that the PR's files
+  pick, with what they need (see `kit pr`). Past 1 MiB the next
   run drops the file's older half. A failure to write it is a warning. `kit pr open --checks`,
   `kit pr update --checks` and `kit pr merge` read it.

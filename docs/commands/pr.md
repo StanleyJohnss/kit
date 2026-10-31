@@ -61,9 +61,14 @@ or the one `--base` names.
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed, failed or was cut short by an error in kit (`error`) on the
 head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
-machine, and each stage that `kit test --all` runs, by the kit.toml of those runs, without such
-a result, with the status it last had there (`skipped`, `interrupted` or `not run`, also when
-no run lists it). A stage of a sub-project is named with its folder (`- web: lint ok …`),
+machine, and each stage the PR needs without such a result, with the status it last had there
+(`skipped`, `interrupted` or `not run`, also when no run lists it). The stages a PR needs are
+those `kit test --all` runs, by the kit.toml of those runs, whose `paths` match a file the PR
+changes (`git diff --name-only` from the merge base of `origin/BASE` and the head, both names
+of a rename, a sub-project's paths taken below its folder), those without `paths` or with
+`paths = []`, and the stages these need. The others that have no result go on one line,
+`Not needed by the diff: fmt, clippy, test.` A record from before kit wrote the paths, or a
+head git cannot diff, needs every stage `--all` runs. A stage of a sub-project is named with its folder (`- web: lint ok …`),
 and a stage name in two sub-projects is two stages. Runs on the
 SHA with a dirty tree are counted in one line and nothing more; without any run the section
 says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
@@ -96,7 +101,7 @@ exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a s
 tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's options (`--title`,
 `--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
 left out. `--title` and `--base` combine with each other and with either of the other two.
-`--checks` puts the `## Checks` section for the head Gitea reports into the body, the new one
+`--checks` puts the `## Checks` section for the head Gitea reports, against the base, into the body, the new one
 when `--body-file` or `--replace` gives it, and combines with every option but `--from-base`.
 `--json` prints the updated PR's fields as `kit pr show --json` does, line counts and `draft`
 included.
@@ -192,12 +197,17 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   A head that moves while kit waits stops it;
-- prints `kit: warning: kit test on FULLSHA with a clean tree has not passed every stage of
-  --all` on stderr, before the head check, and merges anyway, unless the runs `kit test`
-  recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
-  `--all` runs is `ok`, and no stage's newest result is a failure or an `error`. A subset run
-  (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
-  section of the SHA shows the same newest results and the required stages without one. With
+- prints a warning on stderr, before the head check, and merges anyway, unless the runs
+  `kit test` recorded on FULLSHA with a clean tree add up to a pass: the newest result of every
+  stage the PR needs (above, with the files FULLSHA changes against the fetched base) is `ok`,
+  and no stage's newest result is a failure or an `error`. The warning names what is missing,
+  `kit: warning: kit test on FULLSHA with a clean tree has not passed: test not run, fmt
+  FAILED`, or says `no kit test run on FULLSHA with a clean tree`. A subset run (`--changed`,
+  `--profile`, `--rerun-failed`) counts with the others, so a docs PR whose `kit test
+  --changed` passed the docs stage merges without a warning. On 2026-10-31 all four merges
+  of docs-only PRs warned for fmt, clippy and test, whose paths their diffs did not touch. The
+  `## Checks` section of the SHA shows the same newest results and the needed stages without
+  one. With
   `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
   merge commit Gitea's update makes was never tested, and kit accepts it only as a merge of
   FULLSHA and the base's head;

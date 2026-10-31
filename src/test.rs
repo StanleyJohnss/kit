@@ -236,27 +236,34 @@ impl<'de> Deserialize<'de> for TestConfig {
     }
 }
 
-/// A stage's path globs, relative to the project root; None when the stage sets none.
+/// A stage's path globs, relative to the project root, with the patterns they came from; None
+/// when the stage sets none.
 #[derive(Debug, Default)]
-struct Globs(Option<GlobSet>);
+struct Globs(Option<(Vec<String>, GlobSet)>);
 
 impl<'de> Deserialize<'de> for Globs {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Globs, D::Error> {
-        let mut set = GlobSetBuilder::new();
-        for pattern in Vec::<String>::deserialize(deserializer)? {
-            // `*` stays within a directory and `**` crosses them. Unlike .gitignore, a pattern
-            // without a slash is matched from the root: `*.md` takes only top-level files.
-            let glob = GlobBuilder::new(&pattern).literal_separator(true).build();
-            set.add(glob.map_err(de::Error::custom)?);
-        }
-        set.build().map(|set| Globs(Some(set))).map_err(de::Error::custom)
+        let patterns = Vec::<String>::deserialize(deserializer)?;
+        let set = glob_set(&patterns).map_err(de::Error::custom)?;
+        Ok(Globs(Some((patterns, set))))
     }
+}
+
+/// The set `--changed` matches files against: `*` stays within a directory and `**` crosses
+/// them. Unlike .gitignore, a pattern without a slash is matched from the root: `*.md` takes
+/// only top-level files. `kit pr merge` builds the same set from a run's record.
+pub fn glob_set(patterns: &[String]) -> Result<GlobSet, globset::Error> {
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        set.add(GlobBuilder::new(pattern).literal_separator(true).build()?);
+    }
+    set.build()
 }
 
 impl Globs {
     fn matches(&self, files: &[String]) -> bool {
         match &self.0 {
-            Some(set) => files.iter().any(|file| set.is_match(file)),
+            Some((_, set)) => files.iter().any(|file| set.is_match(file)),
             None => !files.is_empty(),
         }
     }
@@ -656,9 +663,9 @@ fn own_dir(base: PathBuf, shared: bool, root: &Path, name: &str) -> PathBuf {
 
 /// Adds the run to the repository's record that `kit pr` reads, under the project's folder
 /// `project`; a failure is a warning. A tree that changed while the stages ran is not the one
-/// they saw, so it counts as dirty. The picked stages that did not start are `not run`, and
-/// `required` names what `--all` runs. A run `on` another host names that host as the machine
-/// and keeps the tree it uploaded.
+/// they saw, so it counts as dirty. The picked stages that did not start are `not run`,
+/// `required` names what `--all` runs and `rules` what picks each of those. A run `on` another
+/// host names that host as the machine and keeps the tree it uploaded.
 #[allow(clippy::too_many_arguments)]
 fn remember(
     root: &Path,
@@ -682,9 +689,18 @@ fn remember(
         base: args.base.clone(),
     };
     let (stages, required) = (stage_runs(picked, results), required(all, args.profile.as_deref()));
+    let rules = all
+        .iter()
+        .filter(|stage| required.contains(&stage.name))
+        .map(|stage| {
+            let paths = stage.paths.0.as_ref().map(|(patterns, _)| patterns.clone());
+            (stage.name.clone(), checks::Rule { paths, needs: stage.needs.clone() })
+        })
+        .collect();
     let (time, machine) = (stamp(true), on.map_or_else(checks::machine, str::to_owned));
     let project = project.to_owned();
-    let run = checks::Run { time, machine, project, head, tree, selection, required, stages };
+    let run =
+        checks::Run { time, machine, project, head, tree, selection, required, rules, stages };
     if let Err(error) = checks::append(root, &run) {
         let _ = writeln!(io::stderr(), "kit: {error:#}");
     }

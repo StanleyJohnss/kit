@@ -74,7 +74,7 @@ Gitea commands take the repository from origin and go through tea, with no `--lo
 - `kit pr ls [--state open|closed|all]`: PRs, newest first, one line each.
 - `kit pr comment N --body-file F [--edit ID]`: a PR comment, or your comment ID rewritten.
 - `kit pr close N [--comment F]`: closes a PR unmerged.
-- `kit pr merge N --head FULLSHA [--wait] [--update]`: FULLSHA is the 40-character head your own checks ran on, never one read back from the server; it warns, and merges anyway, unless `kit test` runs on it with a clean tree passed every stage `--all` runs.
+- `kit pr merge N --head FULLSHA [--wait] [--update]`: FULLSHA is the 40-character head your own checks ran on, never one read back from the server; it warns, and merges anyway, unless `kit test` runs on it with a clean tree passed each `--all` stage whose paths the diff touches, and its needs.
 - `kit issue ls [--state S] [--label L] [--query TEXT]`: issues, newest first, one line each.
 - `kit issue show N [--comments]`: state, title, URL, body and comments.
 - `kit issue comment N --body-file F [--edit ID]`: a comment, or your comment ID rewritten.
