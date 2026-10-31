@@ -34,12 +34,12 @@ together with `--`, or neither a SCRIPT nor a word after `--`, exits 2. kit's fl
 - `--dir DIR` runs the script or program in DIR on the host. A relative DIR, `~` and one
   starting with `~/` are in `$HOME`: kit makes each an absolute path (`cd -- "$HOME"/'DIR'`), so
   CDPATH never applies. `~USER` and `~USER/DIR`, such as `~deploy/app`, are in USER's home
-  directory on the host. An empty DIR and one holding a newline exit 2. kit puts
-  `cd -- DIR || exit; ` before the rest, so a DIR that does not exist or cannot be entered
-  fails with the host's error (`sh: 1: cd: can't cd to /x`) and its code before anything
-  runs. A bash script gets it on its first line before `{ `, which bash parses
-  with the script, so the line numbers stay. A Python script, which reads itself from stdin as
-  without `--dir`, gets the cd in the remote command, `sh -c 'cd -- DIR || exit; exec python3 -'`
+  directory on the host; another DIR starting with `~`, such as `~0` or `~a@b`, an empty DIR
+  and one holding a newline exit 2. kit puts `CDPATH= cd -- DIR || exit; ` before the rest,
+  so a DIR that does not exist or cannot be entered fails with the host's error
+  (`sh: 1: cd: can't cd to /x`) and its code before anything runs. A bash script gets it on
+  its first line before `{ `, which bash parses with the script, so the line numbers stay. A Python script, which reads itself from stdin as
+  without `--dir`, gets the cd in the remote command, `sh -c 'CDPATH= cd -- DIR || exit; exec python3 -'`
   (with the shebang's options before the `-`), which `interpreter` then shows. The login shell
   parses this command, DIR in it included, so a Python script with `--dir` needs a POSIX login
   shell. With `--sudo` the cd runs as root too, as part of what sudo runs (`sudo -n -- sh -c '…'` for Python): DIR may

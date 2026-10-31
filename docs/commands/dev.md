@@ -208,7 +208,9 @@ seconds (30 by default):
 - `--host ALIAS` with `--url`, `--port`, `--file` (with its markers, `--nonempty` and
   `--tail`), `--pid` or `--gone`: the same check runs on the host (an alias from
   `~/.ssh/config`, or `USER@HOST`) every 2 seconds, as POSIX sh that kit builds and quotes and
-  feeds to `sh -s` over ssh, as `kit ssh read` does; it only reads. Each ssh call runs with
+  feeds to `sh -s` over ssh, as `kit ssh read` does; it only reads. A relative `--file`, or
+  one starting with `~/`, is in the ssh user's home directory, and one starting with `~USER/`
+  in USER's. Each ssh call runs with
   `BatchMode=yes` in a process group of its own, is bounded by the time left and connects
   within `ConnectTimeout` of at most 10 seconds; after an answer, none starts with less than
   a second left. The checks share one connection: the first ssh starts a master

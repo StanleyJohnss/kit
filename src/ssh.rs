@@ -67,8 +67,8 @@ pub struct RunArgs {
     #[arg(last = true, value_name = "PROGRAM")]
     command: Vec<OsString>,
     /// Run in this directory on the host; a relative one is in the home directory, as ~ and one
-    /// starting with ~/ are, root's with --sudo, which runs the cd as root too. ~USER, an empty
-    /// DIR and one with a newline exit 2. For a Python script the cd goes into the remote
+    /// starting with ~/ are, root's with --sudo, which runs the cd as root too. ~USER/DIR is in
+    /// USER's home; a ~ word that is not a user name, an empty DIR and one with a newline exit 2. For a Python script the cd goes into the remote
     /// command, which the login shell reads, so it needs a POSIX login shell.
     #[arg(long, value_name = "DIR")]
     dir: Option<String>,
@@ -415,11 +415,19 @@ fn cd_prefix(dir: Option<&str>) -> Result<String> {
         return Err(usage(format!("--dir {dir:?}: a newline is not allowed")));
     }
     let word = match dir.strip_prefix('~') {
+        Some(rest) if !rest.is_empty() && !rest.starts_with('/') => {
+            let user = rest.split('/').next().unwrap_or_default();
+            if !user_name(user) {
+                return Err(usage(format!("--dir {dir:?}: {user:?} is not a user name")));
+            }
+            remote_path(dir)
+        }
         Some(_) => remote_path(dir),
         None if dir.starts_with('/') => quote(dir),
         None => format!("\"$HOME\"/{}", quote(dir)),
     };
-    Ok(format!("cd -- {word} || exit; "))
+    // A ~USER whose user the host lacks stays relative: CDPATH must not move it.
+    Ok(format!("CDPATH= cd -- {word} || exit; "))
 }
 
 /// The start of a remote command that runs the rest as root, failing where sudo would ask for
@@ -659,15 +667,22 @@ fn container(args: &ReadArgs, name: &str) -> String {
 /// PATH as one word for the host's shell. The local shell expands an unquoted ~ to the local
 /// home; a quoted one is the host's, so a leading ~ becomes `"$HOME"`. `~USER` and `~USER/`
 /// stay unquoted, which the host's shell expands to USER's home, with the rest quoted after the
-/// slash; a USER with other characters than a user name has stays a literal path.
+/// slash; any other `~` word, such as `~0` (bash's directory stack) or `~a@b`, stays a literal
+/// path.
+/// Whether `user` is a portable user name: a letter or `_`, then letters, digits, `.`, `_`, `-`.
+fn user_name(user: &str) -> bool {
+    let mut bytes = user.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 pub fn remote_path(path: &str) -> String {
     let Some(rest) = path.strip_prefix('~') else {
         return quote(path);
     };
     let (user, after) =
         rest.split_once('/').map_or((rest, None), |(user, after)| (user, Some(after)));
-    let named = user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    if !named || user.starts_with('-') {
+    if !user.is_empty() && !user_name(user) {
         return quote(path);
     }
     let home = if user.is_empty() { "\"$HOME\"".to_owned() } else { format!("~{user}") };
