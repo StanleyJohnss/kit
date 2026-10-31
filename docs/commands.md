@@ -523,7 +523,7 @@ Flags, with what agents used in ~480 scratch scripts:
   the name before the width is cut to 60 characters. With `--all` each match adds `-1`, `-2`…
   in document order after that name, before the strips' `-part1`: `index-1440-1.png`, or
   `cards-1.png` for `--out cards.png`. With `--name-attr` a match adds the words of its value
-  instead, cut to 60 bytes (`data-id="Alpha One"` is `index-1440-Alpha-One.png`), or its
+  instead, cut to 60 bytes, or fewer to keep the file name within 255 (`data-id="Alpha One"` is `index-1440-Alpha-One.png`), or its
   number; with `--slice` or `--look` a value whose words end in `-part` and digits gets a
   number too, since a strip of another match has that name. The last match warns about the
   numbered files an earlier run left that this one did not write: those up to the last number,
@@ -693,8 +693,8 @@ The actions:
   and `--freeze-scripts` do not go with `--steps`) and saves `NAME.png` in the `--out`
   directory. Several widths add `-WIDTH` and several schemes `-light` or `-dark`, so the
   example writes `chat-light.png`, `chat-dark.png`, `chat-end-light.png` and so on. With
-  `selector = "CSS"` the step waits until a match is visible, as `wait = "CSS"` does, then
-  captures the first match of its own selector in place of `--selector` and `--clip`, so one
+  `selector = "CSS"` the step waits until the document's first match is visible, then
+  captures it in place of `--selector` and `--clip`, so one
   page load gives shots of different elements (Sundial's design/ui/shoot.mjs took ~20).
 - `clock = "ISO"` fixes the page's `Date` from this step on, as `--clock` does and with its
   formats. The `clock` steps at the start of the file, before any other step, act as

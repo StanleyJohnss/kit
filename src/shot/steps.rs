@@ -1348,9 +1348,18 @@ impl Run<'_> {
                 let _: bool = find(page, Some(watch), target, script, deadline, None).await?;
             }
             Action::Shot(name, selector) => {
-                // A step's own element may show up a frame after the step before it.
+                // A step's own element may show up a frame after the step before it. The wait
+                // is for the element the capture takes: the document's first match.
                 if let Some(css) = selector {
-                    page::wait_visible(page, Some(watch), css, deadline).await?;
+                    let quoted = serde_json::to_string(css).unwrap_or_default();
+                    let script = format!(
+                        "(() => {{\n{SHOWN}\n  const element = document.querySelector({quoted});\n  \
+                         const box = element?.getBoundingClientRect();\n  \
+                         return !!element && box.width > 0 && box.height > 0 && shown(element);\n}})()"
+                    );
+                    if !page::poll(page, Some(watch), &script, deadline, |seen: bool| seen).await? {
+                        return Err(Stop::Failed(anyhow!("{css} did not become visible")));
+                    }
                 }
                 self.shot(page, name, selector.as_deref()).await?
             }

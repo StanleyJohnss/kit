@@ -969,7 +969,8 @@ fn leftover(path: &Path, paths: &[PathBuf]) -> Option<String> {
 }
 
 /// The files of the matches with `--all`, `<capture name>-<suffix>` next to it: the words of
-/// the `--name-attr` value, cut to 60 bytes, or the match's number for a match without one,
+/// the `--name-attr` value, cut to 60 bytes or to what keeps the file name within 255, or the
+/// match's number for a match without one,
 /// with a value of no letters or digits, or one an earlier match took, then the next free
 /// number. With strips (`slicing`) a value ending in `-partN` would share a strip's file, as
 /// the disk compares names, so it gets a number too.
@@ -983,9 +984,14 @@ fn match_paths<'a>(
             !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
         })
     };
-    // 60 bytes, so a long stem of non-ASCII letters still leaves the file name under 255.
+    // At most 60 bytes, and fewer when the whole file name, with the dash, the extension and a
+    // strip's `-part` and up to five digits, would pass the 255 bytes a file name may have.
+    let stem = path.file_stem().unwrap_or_default().len();
+    let extension = path.extension().unwrap_or_default().len();
+    let strip_room = if slicing { 10 } else { 0 };
+    let room = 255usize.saturating_sub(stem + extension + 2 + strip_room).min(60);
     let cut = |name: String| {
-        let end = (0..=name.len().min(60)).rev().find(|&end| name.is_char_boundary(end));
+        let end = (0..=name.len().min(room)).rev().find(|&end| name.is_char_boundary(end));
         name[..end.unwrap_or(0)].trim_end_matches('-').to_owned()
     };
     let mut taken = HashSet::new();
@@ -1138,6 +1144,13 @@ async fn screenshot(
     let fits_view = |width: f64, height: f64| {
         width <= f64::from(view.width) && height <= f64::from(view.height)
     };
+    // Whether the rectangle kit captures lies in the viewport at the page's scroll; when it
+    // does not, the capture reaches beyond the viewport.
+    let inside = |clip: &Clip, scroll_x: f64, scroll_y: f64| {
+        clip.x >= scroll_x
+            && clip.y >= scroll_y
+            && fits_view(clip.x + clip.width - scroll_x, clip.y + clip.height - scroll_y)
+    };
     if let Some(selector) = selector {
         let quoted = serde_json::to_string(selector).unwrap_or_default();
         let attr = serde_json::to_string(&plan.name_attr).unwrap_or_default();
@@ -1175,23 +1188,15 @@ async fn screenshot(
                 }
                 return Err(Stop::Failed(anyhow!("{selector} has no size")));
             }
-            let area = if padded {
-                // --pad stops at the page's edges and never cuts into the match. The page was
-                // scrolled to the match alone, so the padding may reach past the viewport.
-                let left = x.min((x - plan.pad).max(0.0));
-                let top = y.min((y - plan.pad).max(0.0));
-                let right = (x + width).max((x + width + plan.pad).min(page_width));
-                let bottom = (y + height).max((y + height + plan.pad).min(page_height));
-                let inside = left >= scroll_x
-                    && top >= scroll_y
-                    && fits_view(right - scroll_x, bottom - scroll_y);
-                let clip = enclosing(left, top, right - left, bottom - top);
-                Area::Page { clip, beyond: !inside }
-            } else {
-                let clip = enclosing(x, y, width, height);
-                Area::Page { clip, beyond: !fits_view(width, height) }
-            };
-            shots.push((grab(page, plan, area).await?, value));
+            // --pad stops at the page's edges and never cuts into the match; without it the
+            // page's size is 0 and the box is the match's.
+            let left = x.min((x - plan.pad).max(0.0));
+            let top = y.min((y - plan.pad).max(0.0));
+            let right = (x + width).max((x + width + plan.pad).min(page_width));
+            let bottom = (y + height).max((y + height + plan.pad).min(page_height));
+            let clip = enclosing(left, top, right - left, bottom - top);
+            let beyond = !inside(&clip, scroll_x, scroll_y);
+            shots.push((grab(page, plan, Area::Page { clip, beyond }).await?, value));
         }
         if shots.is_empty() {
             let none = if count == 0 { "no element matches" } else { "no match has a size:" };
@@ -1208,8 +1213,8 @@ async fn screenshot(
                  {page_width}×{page_height}"
             )));
         }
-        let inside = x >= left && y >= top && fits_view(x + width - left, y + height - top);
-        Area::Page { clip: Clip { x, y, width, height }, beyond: !inside }
+        let clip = Clip { x, y, width, height };
+        Area::Page { clip, beyond: !inside(&clip, left, top) }
     } else if plan.full {
         let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
         let clip = Clip { x: 0.0, y: 0.0, width, height };
