@@ -94,7 +94,8 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
    `pr show`, `issue show`, `ssh run` without `--write`, `ssh read` in every mode, `--ls`,
    `--status`, `--disk`, `--ps` and `--grep` included, `ssh diff`, `task sync --check`,
    `sessions grep`, `cmds`, `scripts` and `show`, `slots`, `db query`) must fall unambiguously
-   under the auto-mode rule "Read-Only Inspection".
+   under the auto-mode rule "Read-Only Inspection". On a production host the box rules still
+   decide which reads need the owner's go-ahead (`ssh read --ps` and `--grep`, `db query --host`).
 6. **Results** go to `--out`. The default is:
    - `$CLAUDE_JOB_DIR/tmp/kit/` when the variable is set;
    - otherwise the project's `runtime/kit/` when `runtime/` is in `.gitignore` (so in box,
