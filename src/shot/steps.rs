@@ -8,14 +8,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use chromiumoxide::cdp::browser_protocol::input::{
-    DispatchKeyEventParams, DispatchKeyEventType, InsertTextParams,
-};
-use chromiumoxide::cdp::browser_protocol::page::{
-    GetNavigationHistoryParams, NavigateToHistoryEntryParams, ReloadParams,
-};
-use chromiumoxide::keys::{KeyDefinition, get_key_definition};
-use chromiumoxide::layout::Point;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -23,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{Plan, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
+use crate::page::input::Combo;
 use crate::page::route::{Reply, Route};
 use crate::page::{self, Browser, DEEP, Load, Page, SHOWN, Stop, Watch, evaluate};
 
@@ -470,7 +463,7 @@ fn parse(
         actions.push(("fill", quoted(&css), Action::Fill(Target::Css(css), text)));
     }
     if let Some(key) = press {
-        if combo(&key).is_none() {
+        if Combo::parse(&key).is_none() {
             return Err(format!(
                 "press {key:?}: not a key name such as Enter, Tab or ArrowDown, or a combo such \
                  as Control+A or Shift+Tab"
@@ -1254,13 +1247,13 @@ impl Run<'_> {
                 let [x, y]: [f64; 2] =
                     find(page, Some(watch), target, CLICK, deadline, None).await?;
                 now();
-                page.cdp()?.click(Point::new(x, y)).await?;
+                page.click(x, y).await?;
             }
             Action::Hover(target) => {
                 let [x, y]: [f64; 2] =
                     find(page, Some(watch), target, HOVER, deadline, None).await?;
                 now();
-                page.cdp()?.move_mouse(Point::new(x, y)).await?;
+                page.hover(x, y).await?;
             }
             Action::Fill(target, text) => {
                 // Clearing a field deletes its text in the script that finds it.
@@ -1272,7 +1265,7 @@ impl Run<'_> {
                 let _: bool = find(page, Some(watch), target, &script, deadline, fires).await?;
                 now();
                 if !text.is_empty() {
-                    page.cdp()?.execute(InsertTextParams::new(text.clone())).await?;
+                    page.insert_text(text).await?;
                 }
             }
             Action::Press(key, on) => {
@@ -1281,7 +1274,8 @@ impl Run<'_> {
                     let _: bool = find(page, Some(watch), target, script, deadline, None).await?;
                 }
                 now();
-                press(page, key).await?;
+                let combo = Combo::parse(key).ok_or_else(|| anyhow!("{key}: not a key"))?;
+                page.press(&combo).await?;
             }
             // The script that finds the element fires the event, so the step acted once it ran.
             Action::Dispatch(event, target) => {
@@ -1401,88 +1395,6 @@ impl Run<'_> {
     }
 }
 
-/// A key such as `Enter`, or a combo such as `Control+A` or `Shift+Tab`: the modifiers'
-/// names with their bits, and the key.
-fn combo(text: &str) -> Option<(Vec<(&'static str, i64)>, &'static KeyDefinition)> {
-    let (modifiers, key) = match text.strip_suffix("++") {
-        Some(modifiers) => (modifiers, "+"),
-        None => match text.rsplit_once('+') {
-            Some((modifiers, key)) if !key.is_empty() => (modifiers, key),
-            _ => ("", text),
-        },
-    };
-    let modifiers = (!modifiers.is_empty()).then(|| modifiers.split('+')).into_iter().flatten();
-    let modifiers = modifiers
-        .map(|name| {
-            let bit = match name {
-                "Alt" => 1,
-                "Control" => 2,
-                "Meta" => 4,
-                "Shift" => 8,
-                _ => return None,
-            };
-            Some((get_key_definition(name)?.key, bit))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some((modifiers, get_key_definition(key)?))
-}
-
-/// Presses a key or a combo in the focused element: the modifiers go down in order, the key
-/// goes down and up, and the modifiers come up in reverse. A key held with Control, Alt or Meta
-/// types no text.
-async fn press(page: &Page, text: &str) -> Result<(), Stop> {
-    let (modifiers, key) = combo(text).ok_or_else(|| anyhow!("{text}: not a key"))?;
-    let event = |kind, key: &KeyDefinition, bits: i64, text: Option<&str>| {
-        let mut event = DispatchKeyEventParams::builder()
-            .r#type(kind)
-            .key(key.key)
-            .code(key.code)
-            .windows_virtual_key_code(key.key_code)
-            .native_virtual_key_code(key.key_code)
-            .modifiers(bits);
-        if let Some(text) = text {
-            event = event.text(text);
-        }
-        event.build().map_err(|error| Stop::Failed(anyhow!(error)))
-    };
-    let mut bits = 0;
-    for (name, bit) in &modifiers {
-        bits |= bit;
-        let key = get_key_definition(name).expect("combo checked the name");
-        page.cdp()?.execute(event(DispatchKeyEventType::RawKeyDown, key, bits, None)?).await?;
-    }
-    let key = if bits & 8 != 0 { shifted(key) } else { key };
-    let typed = key.text.or((key.key.chars().count() == 1).then_some(key.key));
-    let typed = typed.filter(|_| bits & !8 == 0);
-    let down = if typed.is_some() {
-        DispatchKeyEventType::KeyDown
-    } else {
-        DispatchKeyEventType::RawKeyDown
-    };
-    page.cdp()?.execute(event(down, key, bits, typed)?).await?;
-    page.cdp()?.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
-    for (name, bit) in modifiers.iter().rev() {
-        bits &= !bit;
-        let key = get_key_definition(name).expect("combo checked the name");
-        page.cdp()?.execute(event(DispatchKeyEventType::KeyUp, key, bits, None)?).await?;
-    }
-    Ok(())
-}
-
-/// The key Shift makes of a letter or a symbol on a US keyboard: `a` gives `A`, `1` gives `!`.
-fn shifted(key: &'static KeyDefinition) -> &'static KeyDefinition {
-    const PLAIN: &str = "`1234567890-=[]\\;',./";
-    const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
-    let mut chars = key.key.chars();
-    let (Some(char), None) = (chars.next(), chars.next()) else { return key };
-    let shift = if char.is_ascii_lowercase() {
-        Some(char.to_ascii_uppercase())
-    } else {
-        PLAIN.find(char).and_then(|at| SHIFTED.chars().nth(at))
-    };
-    shift.and_then(|char| get_key_definition(char.to_string())).unwrap_or(key)
-}
-
 /// What `check` and `uncheck` see of a checkbox or radio: its state, where to click to change
 /// it, or why it is not one.
 #[derive(Deserialize)]
@@ -1513,7 +1425,7 @@ async fn tick(
     }
     let Some([x, y]) = seen.point else { return Ok(()) };
     acting();
-    page.cdp()?.click(Point::new(x, y)).await?;
+    page.click(x, y).await?;
     // The control CHECKABLE kept, which a new document does not have; it stays until the state
     // is the wanted one or the control left the document. Once it did, the target is found
     // again.
@@ -1576,19 +1488,7 @@ async fn tick(
 /// Reloads the page or moves in its history, and waits until the navigation starts, or for a
 /// move within the document, until the page shows the entry's URL.
 async fn navigate(page: &Page, watch: &Watch, offset: i64, deadline: Instant) -> Result<(), Stop> {
-    let target = if offset == 0 {
-        page.cdp()?.execute(ReloadParams::default()).await?;
-        None
-    } else {
-        let history = page.cdp()?.execute(GetNavigationHistoryParams::default()).await?.result;
-        let index = usize::try_from(history.current_index + offset).ok();
-        let Some(entry) = index.and_then(|index| history.entries.get(index)) else {
-            let way = if offset < 0 { "back" } else { "forward" };
-            return Err(Stop::Failed(anyhow!("there is no page to go {way} to")));
-        };
-        page.cdp()?.execute(NavigateToHistoryEntryParams::new(entry.id)).await?;
-        Some(entry.url.clone())
-    };
+    let target = page.go(offset).await?;
     loop {
         if watch.pending().is_some() {
             return Ok(());

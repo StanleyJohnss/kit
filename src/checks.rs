@@ -53,7 +53,7 @@ pub struct StageRun {
     pub seconds: f64,
 }
 
-const CLEAN: &str = "clean";
+pub const CLEAN: &str = "clean";
 
 /// The full HEAD SHA and the tree state of the worktree at `root`.
 pub fn state(root: &Path) -> Result<(String, String)> {
