@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -344,28 +345,27 @@ impl Tab {
         let arrival = match offset {
             0 => None,
             _ => {
-                let id = self.evaluate(MOVE.into()).await.map_err(|(stop, _)| stop)?;
-                Some(format!("window.kitMoved === {id}"))
+                // Unique across the tab's documents, so one restored from the back/forward
+                // cache holds no mark of this move already.
+                let id = MOVES.fetch_add(1, Ordering::Relaxed);
+                let name = format!("kitMoved{}", std::process::id());
+                let mark = format!(
+                    "addEventListener('popstate', () => {{ window.{name} = {id}; }}, {{ once: true }}); true"
+                );
+                self.evaluate(mark).await.map_err(|(stop, _)| stop)?;
+                Some(format!("window.{name} === {id}"))
             }
         };
-        let proxy = self.proxy().map_err(Stop::Failed)?;
-        let target = self.state.lock().current.clone();
-        let target = target.ok_or_else(|| Stop::Failed(anyhow!("WebKit shows no page")))?;
-        let deadline = self.deadline.max(Instant::now() + GRACE);
-        let Err(error) = self.pipe.call_target(proxy, &target, method, json!({}), deadline).await
-        else {
-            return Ok(arrival);
-        };
-        let text = format!("{error:#}");
-        if text.contains("Failed to go") {
-            return Err(Stop::Failed(anyhow!("there is no page to go {way} to")));
+        match self.call_target(method, json!({})).await {
+            Ok(_) => Ok(arrival),
+            Err(Stop::Failed(error)) if format!("{error:#}").contains("Failed to go") => {
+                Err(Stop::Failed(anyhow!("there is no page to go {way} to")))
+            }
+            // A move to a page of another site may commit a new target before the call is
+            // answered: the move happened.
+            Err(Stop::Reloaded(None)) => Ok(arrival),
+            Err(stop) => Err(stop),
         }
-        // A move to a page of another site swaps the web process, and its target with it,
-        // before the call is answered: the move happened.
-        if text.contains(MISSING) {
-            return Ok(arrival);
-        }
-        Err(self.lost(&target, error).await)
     }
 
     /// Sets the viewport, screen and device pixel ratio to the view's, in the current target
@@ -405,13 +405,10 @@ impl Tab {
     }
 }
 
-/// Counts the history moves kit makes in the document and marks the next popstate with this
-/// one's number, which it returns. A listener of an earlier move that never came runs first.
-const MOVE: &str = "(() => {
-  const id = (window.kitMoves = (window.kitMoves || 0) + 1);
-  addEventListener('popstate', () => { window.kitMoved = id; }, { once: true });
-  return id;
-})()";
+/// The number of kit's next history move, unique in the run: `go` marks the next popstate
+/// with it in a global named for the process. A listener of an earlier move that never came
+/// runs first.
+static MOVES: AtomicU64 = AtomicU64::new(1);
 
 /// Playwright's macEditingCommands (playwright-core 1.63, coreBundle.js line 35643): a key's
 /// code after the modifiers held, then the editing commands it runs on the Mac.

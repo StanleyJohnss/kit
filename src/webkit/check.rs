@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -264,11 +264,12 @@ async fn act(
     deadline: Instant,
 ) -> Result<(), Stop> {
     let center = async |css: &str| {
-        let css = serde_json::to_string(css).unwrap_or_default();
+        let selector = serde_json::to_string(css).unwrap_or_default();
         let script = format!(
-            "(() => {{ const e = document.querySelector({css}); e.scrollIntoView({{ block: 'center' }}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
+            "(() => {{ const e = document.querySelector({selector}); if (!e) return null; e.scrollIntoView({{ block: 'center' }}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
         );
-        page::evaluate::<[f64; 2]>(page, script).await
+        let found: Option<[f64; 2]> = page::evaluate(page, script).await?;
+        found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {css}")))
     };
     match action {
         Act::Click(css) => {
@@ -277,23 +278,44 @@ async fn act(
         }
         Act::Hover(css) => {
             let [x, y] = center(css).await?;
-            page.hover(x, y).await?;
+            return page.hover(x, y).await;
         }
-        Act::Type(text) => page.insert_text(text).await?,
+        Act::Type(text) => return page.insert_text(text).await,
         Act::Press(key) => page.press(&Combo::parse(key).expect("parse_act checked it")).await?,
         Act::Navigate(offset) => shot::navigate(page, watch, *offset, deadline).await?,
         Act::Viewport(width, height) => {
             let resized = View { width: *width, height: *height, ..view.get() };
             page.resize(resized).await?;
             view.set(resized);
+            return Ok(());
         }
     }
-    // A link or a form starts its navigation at once, and its page is followed, as a step's is.
+    // A link or a form starts its navigation at once, and its page is followed, as a step's is:
+    // one that replaces it while kit waits is followed in turn, never by replaying the actions.
     let until = Instant::now() + Duration::from_millis(50);
     while watch.pending().is_none() && Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    watch.follow(page, deadline).await.map(drop)
+    for _ in 0..5 {
+        if watch.pending().is_none() {
+            return Ok(());
+        }
+        match watch.follow(page, deadline).await {
+            Ok(_) => {}
+            Err(Stop::Reloaded(None)) => {
+                let until = Instant::now() + Duration::from_secs(1);
+                while watch.pending().is_none() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if watch.pending().is_none() {
+                    let error = anyhow!("the page went away while kit waited for it");
+                    return Err(Stop::Failed(error));
+                }
+            }
+            Err(stop) => return Err(stop),
+        }
+    }
+    Err(Stop::Failed(anyhow!("the page navigated more than 5 times in a row")))
 }
 
 /// Captures the page into `out` as `--full`, `--clip` and `--selector` say, and returns the
