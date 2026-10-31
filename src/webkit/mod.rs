@@ -1,14 +1,13 @@
 //! WebKit, a Playwright build driven over its inspector pipe. Unlike the shared Chromium, every
 //! call starts a WebKit of its own and ends it before it returns: no keeper and no pidfile.
 
-pub mod check;
 mod page;
 pub mod pipe;
 mod route;
 mod target;
 
 use std::process::Command;
-use std::time::Instant;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -23,11 +22,11 @@ pub use self::target::{Browser, Tab};
 
 /// Starts the WebKit `found` names with the proxy from the environment, runs `work` with it and
 /// closes it. Ctrl-C, SIGTERM and SIGHUP close it too, and kit then exits with 128 + the signal.
-/// `deadline` bounds each call kit makes on its own, such as a page target's setup; `work`
-/// bounds its own calls.
+/// `browser::call_timeout(timeout)` bounds each call kit makes on its own, such as a page
+/// target's setup, as for Chromium; `work` bounds its own waits.
 pub fn run<T>(
     found: &Found,
-    deadline: Instant,
+    timeout: Duration,
     work: impl AsyncFnOnce(&Browser) -> T,
 ) -> Result<T> {
     let mut command = Command::new(&found.path);
@@ -39,7 +38,7 @@ pub fn run<T>(
         if process::interrupted() != 0 {
             browser::interrupted(128 + process::interrupted());
         }
-        let browser = Browser::launch(Pipe::spawn(command)?, deadline);
+        let browser = Browser::launch(Pipe::spawn(command)?, browser::call_timeout(timeout));
         let work = async {
             browser.enable().await?;
             anyhow::Ok(work(&browser).await)

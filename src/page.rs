@@ -547,13 +547,6 @@ impl From<CdpError> for Stop {
     }
 }
 
-/// What a WebKit page cannot do yet.
-const NOT_YET: &str = "not yet under WebKit";
-
-fn not_yet(what: &str) -> anyhow::Error {
-    anyhow!("{what}: {NOT_YET}")
-}
-
 /// The browser a command's pages open in.
 #[derive(Clone, Copy)]
 pub enum Browser<'a> {
@@ -588,9 +581,37 @@ pub enum Launch<'a> {
     /// The shared Chromium at this path, as `browser::run` starts it; the timeout bounds its
     /// start and each call kit makes to it on its own.
     Chromium(&'a Path, Duration),
-    /// A WebKit of the call's own, the build `tools::webkit` found; the command's deadline
-    /// bounds its start and each call kit makes on its own.
-    Webkit(&'a tools::Found, Instant),
+    /// A WebKit of the call's own, the build `tools::webkit` found; the timeout bounds its start
+    /// and each call kit makes on its own.
+    Webkit(&'a tools::Found, Duration),
+}
+
+impl Launch<'_> {
+    /// The launch of `engine` from the browser `find` gave for it.
+    pub fn new(engine: Engine, found: &tools::Found, timeout: Duration) -> Launch<'_> {
+        match engine {
+            Engine::Chromium => Launch::Chromium(&found.path, timeout),
+            Engine::Webkit => Launch::Webkit(found, timeout),
+        }
+    }
+}
+
+/// The engines a command runs for `--engine`, one after the other: Chromium alone when none is
+/// given, else each given one once, Chromium first.
+pub fn engines(given: &[Engine]) -> Vec<Engine> {
+    if given.is_empty() {
+        return vec![Engine::Chromium];
+    }
+    [Engine::Chromium, Engine::Webkit].into_iter().filter(|engine| given.contains(engine)).collect()
+}
+
+/// The browser of `engine`; a missing one exits 3.
+pub fn find(engine: Engine) -> Result<tools::Found> {
+    let found = match engine {
+        Engine::Chromium => tools::chromium(),
+        Engine::Webkit => tools::webkit(),
+    };
+    found.map_err(crate::output::missing)
 }
 
 /// Runs `work` with the browser `launch` names.
@@ -599,8 +620,8 @@ pub fn run<T>(launch: Launch<'_>, work: impl AsyncFnOnce(Browser<'_>) -> T) -> R
         Launch::Chromium(path, timeout) => {
             browser::run(path, timeout, &[], async |browser| work(browser.into()).await)
         }
-        Launch::Webkit(found, deadline) => {
-            webkit::run(found, deadline, async |browser| work(Browser::Webkit(browser)).await)
+        Launch::Webkit(found, timeout) => {
+            webkit::run(found, timeout, async |browser| work(Browser::Webkit(browser)).await)
         }
     }
 }
@@ -663,7 +684,7 @@ impl Page {
     pub fn cdp(&self) -> Result<&chromiumoxide::Page, Stop> {
         match &self.driver {
             Driver::Chromium(tab) => Ok(&tab.page),
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("this Chromium-only step"))),
+            Driver::Webkit(_) => Err(Stop::Failed(anyhow!("this step works on Chromium only"))),
         }
     }
 

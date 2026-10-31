@@ -13,17 +13,13 @@ use serde::Deserialize;
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
-use crate::output::{FileResult, file_line, missing, print_files, usage};
+use crate::output::{Fail, FileResult, file_line, print_files, usage};
 use crate::page::{self, Area, Browser, Clip, Engine, Grab, Launch, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
 use crate::{css, dev, process, serve, site, slot, tools};
 
 mod compare;
 mod steps;
-
-pub(crate) use steps::navigate;
-/// Reads a steps file, for the hidden `kit webkit-check --routes`.
-pub(crate) use steps::read as read_steps;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -147,6 +143,10 @@ pub struct Args {
     /// per width and scheme, print its checks and save the captures it names.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at", "freeze_scripts", "pages"])]
     steps: Option<PathBuf>,
+    /// Browser engines, comma-separated or repeated: chromium, webkit or both, one after the
+    /// other; WebKit's captures end in -webkit [default: chromium].
+    #[arg(long, value_delimiter = ',', ignore_case = true)]
+    engine: Vec<Engine>,
     /// Seconds to wait for a browser slot, the page and network idle; --wait-for and --wait-js
     /// get at least 5 more.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
@@ -250,10 +250,9 @@ pub struct Preset {
 
 /// Everything one run needs, resolved from the flags, the preset, `[shot]` and the defaults.
 struct Plan {
-    /// Found before a dev server starts, so a missing browser costs no start.
-    chromium: PathBuf,
-    /// The engine the captures, the sheet and the steps' captures are named for.
-    engine: Engine,
+    /// The engines in the order they run, each with its browser, found before a dev server
+    /// starts, so a missing browser costs no start.
+    browsers: Vec<(Engine, tools::Found)>,
     load: Load,
     views: Vec<View>,
     full: bool,
@@ -302,50 +301,87 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Some(slot) => (2, slot),
         None => (1, slot::browser(plan.load.timeout)?),
     };
+    // The engines run one after the other under the one slot, Chromium first. kit closes its
+    // contexts in the shared Chromium before WebKit starts, and the Chromium itself stays under
+    // its keeper, which stops it once it idles. A failed capture or step does not keep the next
+    // engine from running; a browser that fails to start ends the run after what those before
+    // it did.
+    let timeout = plan.load.timeout;
     if let Some(steps) = &plan.steps {
-        let (entries, failure) = page::run(Launch::Chromium(&plan.chromium, plan.load.timeout), {
-            async |browser| steps::run(browser, &plan, steps).await
-        })?;
+        let (mut entries, mut failures) = (Vec::new(), Vec::new());
+        for &(engine, ref found) in &plan.browsers {
+            let launch = Launch::new(engine, found, timeout);
+            match page::run(launch, async |browser| steps::run(browser, &plan, steps, engine).await)
+            {
+                Ok(Ok((more, failure))) => {
+                    entries.extend(more);
+                    failures.extend(failure);
+                }
+                Err(error) if entries.is_empty() && failures.is_empty() => return Err(error),
+                // An error that stops every view, as a bad selector, stops every engine too.
+                Ok(Err(error)) | Err(error) => {
+                    failures.push(error);
+                    break;
+                }
+            }
+        }
         drop(slot);
-        return steps::print(ctx.json, &entries, failure);
+        return steps::print(ctx.json, &entries, worst(failures));
     }
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
-    let halt = AtomicBool::new(false);
-    let launch = Launch::Chromium(&plan.chromium, plan.load.timeout);
-    let (files, failure, also) = page::run(launch, async |browser| {
-        if plan.compare.is_none() || tabs < 2 {
-            let (files, failure) = shoot(browser, &plan, targets, &halt).await;
-            return (files, failure, None);
+    let (mut files, mut failures) = (Vec::new(), Vec::new());
+    // The captures the engines before took, which the last one's sheet needs.
+    let mut written = HashSet::new();
+    for &(engine, ref found) in &plan.browsers {
+        let (halt, earlier, mut captured) = (AtomicBool::new(false), &written, Vec::new());
+        let shot = page::run(Launch::new(engine, found, timeout), async |browser| {
+            if plan.compare.is_none() || tabs < 2 {
+                let into = &mut captured;
+                let (files, failure) =
+                    shoot(browser, &plan, targets, engine, earlier, into, &halt).await;
+                return (files, failure, None);
+            }
+            // The two sides at once, each page in a context of its own, listed current first. A
+            // failure on one side stops the other after its capture under way.
+            let (current, other) = targets.split_at(plan.current);
+            let (current, other) = futures::future::join(
+                shoot(browser, &plan, current, engine, earlier, &mut Vec::new(), &halt),
+                shoot(browser, &plan, other, engine, earlier, &mut Vec::new(), &halt),
+            )
+            .await;
+            let (mut files, failure) = current;
+            files.extend(other.0);
+            // When both sides failed, the current side's error comes first and REF's follows.
+            (files, failure, other.1)
+        });
+        match shot {
+            Ok((more, failure, also)) => {
+                written.extend(captured);
+                files.extend(more);
+                failures.extend(failure.into_iter().chain(also));
+                // A comparison with a failed capture compares nothing, so the run ends here.
+                if plan.compare.is_some() && !failures.is_empty() {
+                    break;
+                }
+            }
+            Err(error) if files.is_empty() && failures.is_empty() => return Err(error),
+            Err(error) => {
+                failures.push(error);
+                break;
+            }
         }
-        // The two sides at once, each page in a context of its own, listed current first. A
-        // failure on one side stops the other after its capture under way.
-        let (current, other) = targets.split_at(plan.current);
-        let (current, other) = futures::future::join(
-            shoot(browser, &plan, current, &halt),
-            shoot(browser, &plan, other, &halt),
-        )
-        .await;
-        let (mut files, failure) = current;
-        files.extend(other.0);
-        // When both sides failed, the current side's error ends the run and REF's goes too.
-        match (failure, other.1) {
-            (Some(failure), also) => (files, Some(failure), also),
-            (None, failure) => (files, failure, None),
-        }
-    })?;
+    }
     drop(slot);
+    let failure = worst(failures);
     if let Some(compare) = plan.compare.take() {
         // The servers and the worktree go before the comparison, which prints instead of the
         // captures but for those with warnings.
         drop((plan.other.take(), plan.server.take()));
         if let Some(failure) = failure {
             print_files(ctx.json, &files)?;
-            if let Some(also) = also {
-                let _ = writeln!(std::io::stderr(), "kit: {also:#}");
-            }
             return Err(failure);
         }
         let warned: Vec<_> = files.into_iter().filter(|file| !file.warnings.is_empty()).collect();
@@ -367,12 +403,33 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
-/// Captures each target's views, then its sheet, until a capture fails here or `halt` says one
-/// failed beside it. The files written before a failure are listed with it.
+/// The error a run with `failures` exits with: the first with an exit code of its own, such as
+/// a usage error's 2, else the first. The others go to stderr.
+fn worst(mut failures: Vec<anyhow::Error>) -> Option<anyhow::Error> {
+    let typed = failures.iter().position(|error| error.downcast_ref::<Fail>().is_some());
+    let chosen = (!failures.is_empty()).then(|| failures.remove(typed.unwrap_or(0)))?;
+    for other in failures {
+        let _ = writeln!(std::io::stderr(), "kit: {other:#}");
+    }
+    Some(chosen)
+}
+
+/// What the lines of `engine` add after the view when two engines run: ` webkit`.
+fn engine_tag(plan: &Plan, engine: Engine) -> String {
+    if plan.browsers.len() > 1 { format!(" {}", engine.name()) } else { String::new() }
+}
+
+/// Captures each target's views in `engine` and adds their paths to `captured`, then after the
+/// last engine's the target's sheet, once the engines before took theirs (`earlier`), until a
+/// capture fails here or `halt` says one failed beside it. `targets` hold Chromium's names. The
+/// files written before a failure are listed with it.
 async fn shoot(
     browser: Browser<'_>,
     plan: &Plan,
     targets: &[(String, Vec<PathBuf>)],
+    engine: Engine,
+    earlier: &HashSet<PathBuf>,
+    captured: &mut Vec<PathBuf>,
     halt: &AtomicBool,
 ) -> (Vec<FileResult>, Option<anyhow::Error>) {
     let mut files = Vec::new();
@@ -380,6 +437,9 @@ async fn shoot(
         halt.store(true, Ordering::Relaxed);
         (files, Some(error))
     };
+    let tag = engine_tag(plan, engine);
+    let (before, last) = plan.browsers.split_at(plan.browsers.len() - 1);
+    let last = last[0].0 == engine;
     for (url, paths) in targets {
         let load = Load { url: url.clone(), ..plan.load.clone() };
         let page = if plan.pages.is_empty() { String::new() } else { format!("{url} ") };
@@ -387,13 +447,26 @@ async fn shoot(
             if halt.load(Ordering::Relaxed) {
                 return (files, None);
             }
-            if let Err(error) = capture(browser, plan, &load, view, path, &mut files).await {
+            let path = engine_path(path, engine);
+            if let Err(error) = capture(browser, plan, &load, view, &path, &mut files).await {
                 let scheme = if view.dark { " dark" } else { "" };
-                let context = format!("{page}{}px{scheme}", view.width);
+                let context = format!("{page}{}px{scheme}{tag}", view.width);
                 return failed(files, error.context(context));
             }
+            captured.push(path);
         }
-        if plan.sheet {
+        // A capture an engine before did not write leaves the target without its sheet.
+        let missed = before.iter().find(|&&(engine, _)| {
+            !paths.iter().all(|path| earlier.contains(&engine_path(path, engine)))
+        });
+        if plan.sheet
+            && last
+            && let Some(&(missed, _)) = missed
+        {
+            let name = missed.name();
+            let _ =
+                writeln!(std::io::stderr(), "kit: {page}sheet left out: {name} failed a capture");
+        } else if plan.sheet && last {
             match sheet(plan, paths) {
                 Ok(sheet) => files.push(sheet),
                 Err(error) => return failed(files, error.context(format!("{page}sheet"))),
@@ -499,8 +572,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         None => args.out.as_deref().map(|out| (out, named.is_some())),
     };
     let several_schemes = schemes.len() > 1;
-    // The engine the captures are named for; no --engine yet, so Chromium's names.
-    let engine = Engine::Chromium;
+    let engines = page::engines(&args.engine);
     // With several views every file name ends in the view's suffix, after the strips'.
     let slice = (args.slice.is_some() || args.look) && views.len() == 1;
     let source = args.pages.then(|| listed_pages(ctx, args.serve.as_deref())).transpose()?;
@@ -522,15 +594,15 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
         let read = |path| steps::read(path, "--steps", open, slice, mobile);
         let steps = args.steps.as_deref().map(read).transpose()?;
-        // Steps that take no capture need no output directory.
+        // Steps that take no capture need no output directory. The files are Chromium's names,
+        // which each engine's come from.
         let (paths, pages) = if args.pages {
-            let pages =
-                page_files(ctx, url, wanted, from, out, &views, several_schemes, engine, format)?;
+            let pages = page_files(ctx, url, wanted, from, out, &views, several_schemes, format)?;
             (Vec::new(), pages)
         } else if steps.as_ref().is_some_and(|steps| !steps.shoots) {
             (Vec::new(), Vec::new())
         } else {
-            (output_paths(ctx, out, url, "", &views, several_schemes, engine, format)?, Vec::new())
+            (output_paths(ctx, out, url, "", &views, several_schemes, format)?, Vec::new())
         };
         Ok((steps, paths, pages))
     };
@@ -539,6 +611,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let (mut steps, paths, mut pages) = resolve(&url, &open, &wanted)?;
     if let Some(steps) = &steps {
         steps.view_deadline(Duration::from_secs(args.timeout))?;
+        if engines.len() > 1 {
+            steps.check_engines(&views, args.slice.is_some() || args.look)?;
+        }
     }
     if args.pad.is_some()
         && args.selector.is_none()
@@ -550,7 +625,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let other_pages = |url: &str, wanted: &[(String, String)]| match &compare {
         Some(compare) => {
             let out = Some((compare.other.as_path(), false));
-            page_files(ctx, url, wanted, from, out, &views, several_schemes, engine, format)
+            page_files(ctx, url, wanted, from, out, &views, several_schemes, format)
         }
         None => Ok(Vec::new()),
     };
@@ -570,18 +645,18 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     setup.freeze_scripts = args.freeze_scripts;
     let opened: Vec<&str> = steps.as_ref().map_or(vec![&open], |steps| steps.urls().collect());
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
-    page::check_cookies(&setup, engine, opened.into_iter().chain(listed))?;
-    // What the engines cannot do exits 2 here, before a browser or server starts. Chromium
-    // does all a run asks.
-    let engines = [engine];
-    if engines.contains(&Engine::Webkit) {
-        let mut asks = page::Asks { views: views.clone(), clip: args.clip, ..Default::default() };
-        if let Some(steps) = &steps {
-            steps.asks(&mut asks);
-        }
-        page::check(&engines, &asks)?;
+    let urls: Vec<&str> = opened.into_iter().chain(listed).collect();
+    for &engine in &engines {
+        page::check_cookies(&setup, engine, urls.iter().copied())?;
     }
-    let chromium = tools::chromium().map_err(missing)?.path;
+    // What the engines cannot do exits 2 here, before a browser or server starts.
+    let mut asks = page::Asks { views: views.clone(), clip: args.clip, ..Default::default() };
+    if let Some(steps) = &steps {
+        steps.asks(&mut asks);
+    }
+    page::check(&engines, &asks)?;
+    let browsers: Vec<_> =
+        engines.iter().map(|&engine| Ok((engine, page::find(engine)?))).collect::<Result<_>>()?;
     let files = paths.iter().chain(pages.iter().chain(&others).flat_map(|(_, files)| files));
     let mut dirs: HashSet<_> =
         files.filter_map(|file| file.parent()).map(Path::to_path_buf).collect();
@@ -633,8 +708,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         setup,
     };
     Ok(Plan {
-        chromium,
-        engine,
+        browsers,
         load,
         views,
         full: args.full.or(pick!(full)).unwrap_or(false),
@@ -772,7 +846,6 @@ fn page_files(
     out: Option<(&Path, bool)>,
     views: &[View],
     several_schemes: bool,
-    engine: Engine,
     format: Format,
 ) -> Result<Vec<(String, Vec<PathBuf>)>> {
     let base = site::site_url(base)
@@ -783,7 +856,7 @@ fn page_files(
         let url = page::on_site(&base, path)
             .ok_or_else(|| usage(format!("{from}: {path} is not a path")))?;
         let url = url.to_string();
-        let files = output_paths(ctx, out, &url, suffix, views, several_schemes, engine, format)?;
+        let files = output_paths(ctx, out, &url, suffix, views, several_schemes, format)?;
         for file in &files {
             let key = file_key(&file.to_string_lossy());
             if let Some((other, earlier)) = owners.insert(key, (path, file.clone())) {
@@ -833,7 +906,6 @@ fn output_paths(
     suffix: &str,
     views: &[View],
     several_schemes: bool,
-    engine: Engine,
     format: Format,
 ) -> Result<Vec<PathBuf>> {
     let (dir, stem, extension) = match out {
@@ -855,18 +927,27 @@ fn output_paths(
     {
         return Ok(vec![dir.join(out.file_name().unwrap_or_default())]);
     }
-    let paths = views.iter().map(|&view| {
-        dir.join(format!("{stem}{}.{extension}", view_suffix(view, several_schemes, engine)))
-    });
+    let paths = views
+        .iter()
+        .map(|&view| dir.join(format!("{stem}{}.{extension}", view_suffix(view, several_schemes))));
     Ok(paths.collect())
 }
 
-/// What a capture's name gets after its stem for the view and engine: `-WIDTH`, the scheme
-/// unless it is a single light one, and `-webkit` for WebKit. The sheet strips it again.
-fn view_suffix(view: View, several_schemes: bool, engine: Engine) -> String {
+/// What a capture's name gets after its stem for the view: `-WIDTH`, and the scheme unless it
+/// is a single light one. The sheet strips it again.
+fn view_suffix(view: View, several_schemes: bool) -> String {
     let scheme = scheme_name(view.dark, several_schemes);
     let scheme = scheme.map_or(String::new(), |name| format!("-{name}"));
-    format!("-{}{scheme}{}", view.width, engine.suffix())
+    format!("-{}{scheme}", view.width)
+}
+
+/// The file of a capture in `engine` whose Chromium name is `path`: WebKit's ends its stem in
+/// `-webkit`, so the strips and matches named after it carry it too.
+fn engine_path(path: &Path, engine: Engine) -> PathBuf {
+    match engine {
+        Engine::Chromium => path.to_path_buf(),
+        Engine::Webkit => suffixed(path, "webkit"),
+    }
 }
 
 /// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, the query's words
@@ -1026,27 +1107,32 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!("{stem}-{suffix}.{extension}"))
 }
 
-/// `--sheet`: the captures of one target in `paths`, a column per width and a row per scheme,
-/// in `<name>-sheet.png` next to them (`-sheet-webkit.png` for WebKit), where the name is the
-/// first capture's without its `view_suffix`.
+/// `--sheet`: the captures of one target, whose Chromium names are `paths`, a column per width
+/// and engine and a row per scheme, in `<name>-sheet.png` next to them (`-sheet-webkit.png`
+/// when WebKit runs alone), where the name is the first capture's without its `view_suffix`.
 fn sheet(plan: &Plan, paths: &[PathBuf]) -> Result<FileResult> {
-    let engine = plan.engine;
+    let engines: Vec<Engine> = plan.browsers.iter().map(|&(engine, _)| engine).collect();
     let schemes = plan.views.iter().filter(|view| view.width == plan.views[0].width).count();
     let mut captures = Vec::new();
     for row in 0..schemes {
         for (view, path) in plan.views.iter().zip(paths).skip(row).step_by(schemes) {
-            let label = match scheme_name(view.dark, schemes > 1) {
-                Some(scheme) => format!("{} {scheme}", view.width),
-                None => view.width.to_string(),
-            };
-            captures.push(img::Capture { path: path.clone(), dpr: view.dpr, label });
+            for &engine in &engines {
+                let label = match scheme_name(view.dark, schemes > 1) {
+                    Some(scheme) => format!("{} {scheme}", view.width),
+                    None => view.width.to_string(),
+                };
+                let label = format!("{label}{}", engine_tag(plan, engine));
+                let path = engine_path(path, engine);
+                captures.push(img::Capture { path, dpr: view.dpr, label });
+            }
         }
     }
-    let suffix = view_suffix(plan.views[0], schemes > 1, engine);
+    let suffix = view_suffix(plan.views[0], schemes > 1);
     let stem = paths[0].file_stem().unwrap_or_default().to_string_lossy();
     let stem = stem.strip_suffix(&suffix).unwrap_or(&stem);
-    let path = paths[0].with_file_name(format!("{stem}-sheet{}.png", engine.suffix()));
-    img::capture_sheet(captures, plan.views.len() / schemes, &path)
+    let alone = if engines == [Engine::Webkit] { Engine::Webkit } else { Engine::Chromium };
+    let path = paths[0].with_file_name(format!("{stem}-sheet{}.png", alone.suffix()));
+    img::capture_sheet(captures, plan.views.len() / schemes * engines.len(), &path)
 }
 
 /// The scheme in a capture's name and sheet label: none for a single light scheme.

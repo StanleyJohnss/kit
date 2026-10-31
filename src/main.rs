@@ -125,9 +125,6 @@ enum Command {
     /// Run the shared Chromium until it stands idle; the browser commands start it.
     #[command(name = "browser-keeper", hide = true)]
     BrowserKeeper(browser::KeeperArgs),
-    /// Open a page in WebKit and print its title, to try the WebKit transport.
-    #[command(name = "webkit-check", hide = true)]
-    WebkitCheck(webkit::check::Args),
     /// Replace text, a regular expression or a Markdown section in files, all or nothing.
     Replace(replace::Args),
     /// Search and count the transcripts of Claude Code and Codex.
@@ -166,7 +163,6 @@ fn main() -> ExitCode {
         Command::Test(args) => test::run(&ctx, args),
         Command::Deploy(args) => deploy::run(&ctx, args),
         Command::BrowserKeeper(args) => browser::keep(args),
-        Command::WebkitCheck(args) => webkit::check::run(&ctx, args),
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
     });
@@ -212,8 +208,7 @@ impl Ctx {
                 | Command::Ssh(_)
                 | Command::Wait(_)
                 | Command::Dev(dev::Command::Stop { .. } | dev::Command::Ls { .. })
-                | Command::Film(_)
-                | Command::WebkitCheck(_) => {
+                | Command::Film(_) => {
                     eprintln!("kit: warning: {}: {error}; not read here", path.display());
                 }
                 _ => return Err(output::usage(format!("{}: {error}", path.display()))),
