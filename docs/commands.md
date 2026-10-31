@@ -639,6 +639,21 @@ and `>` cross from an element at the top of a shadow root to its host, so `x-for
 finds a button in the shadow root of `x-form`, while `+` and `~` stay inside one tree.
 `click-text` finds text in open shadow roots too.
 
+`frame = "CSS"` runs a step in the document of the first iframe that matches, of the page's
+origin or another: `js`, `wait = "CSS"`, the checks of elements and text, and the steps that act
+on an element (`press` only with `on`). `frame = ["#app", "#editor"]` names a frame inside a
+frame, one selector per level from the page down. The step waits, within its own limit, for the
+frame to show up and commit and load its own document, and scrolls a frame that still shows the
+blank document while it asks for another into view once, so a `loading="lazy"` one loads; the
+step's selectors, its script and `kit` read the frame's document;
+clicks, hovers, drags, swipes and pinches land on the page at the point the frame shows, and
+fail when that point is off the screen or another element of a parent document covers it there,
+`the frame's element stayed covered by div#modal`. A frame that does not show up fails the step,
+`no frame with #editor showed up`, or for a check prints FAIL, and so does a frame of another
+site that Chromium runs in a process of its own, which kit cannot reach. The output names the
+frame, `step 3 (click "#save" frame "#app")`. A step whose frame loads a new document before the
+step acted runs again in it.
+
 The actions:
 
 - `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
@@ -649,6 +664,15 @@ The actions:
   The steps before the first `open` run on the target, opened the same way; a file that starts
   with `open`, after its leading `clock` and `route` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
+- `wait-response = "GLOB"`, with `status = N` (200 to 599) if the status matters, waits until a
+  response of the page or the frames in its process whose URL matches GLOB, read as in
+  `expect-url`, came after the step before it started, or since the page opened for a stage's
+  first step; a redirect, such as a form POST's 303, and a response a `route` gives count, and a
+  frame Chromium runs in a process of its own is not seen. So `click` and then
+  `wait-response = "**/api/save"` waits for the request the click made, even one that answered
+  before the wait began. It is a wait, not a check: a miss fails the step and names the last five
+  responses, `no response with status 200 matched since the step before started; the last ones:
+  http://localhost:4321/api/save 500`.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width`, `kit.height` and `kit.mobile`; `on-open` is the same. The step waits for the
   function, and its exception fails the step. A value other than `undefined` prints on a line
@@ -777,8 +801,7 @@ The actions:
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` and `upload` only for
 it to exist. `timeout = MS` in a step that waits for an element (`press` only with `on`, `shot`
-only with `selector`), or in a check,
-sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
+only with `selector`), in a `wait-response` or in a check, sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
 step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
 `expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
@@ -790,8 +813,10 @@ not know its line; so do a key or combo `press` does not know, a blank `click-te
 `route` GLOB that `expect-url` would refuse, a `route` with no answer, `abort` with a response
 key, `body` with `body-file`, a `body-file` kit cannot read, a status outside 200 to 599, a
 header name that is not a token, a control character other than tab in a header value or
-`content-type`, a response key without `route`, `selector` without `shot`, a `--timeout` too long for the stages, an
-`--out` file name and a target that is not a
+`content-type`, a response key without `route` (`status` goes with `wait-response` too), a
+`wait-response` GLOB that `expect-url` would refuse, a `frame` on a step that takes none, a blank
+frame selector or `frame = []`, `selector` without `shot`, a `--timeout` too long for the
+stages, an `--out` file name and a target that is not a
 URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
 step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
