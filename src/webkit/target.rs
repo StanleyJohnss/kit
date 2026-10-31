@@ -296,11 +296,13 @@ impl State {
                     tokio::spawn(start(pipe, state, target, deadline, paused, provisional));
                 }
             }
-            // A dialog holds the page's scripts until it is answered: dismiss it, as Playwright
-            // does when no one listens.
+            // A dialog holds the page's scripts until it is answered. As Playwright does when no
+            // one listens, a beforeunload one is accepted, so the navigation goes on, and any
+            // other dismissed.
             "Dialog.javascriptDialogOpening" => {
                 if let Some(proxy) = self.proxy.get().cloned() {
-                    let (pipe, answer) = (pipe.clone(), json!({ "accept": false }));
+                    let accept = params["type"] == "beforeunload";
+                    let (pipe, answer) = (pipe.clone(), json!({ "accept": accept }));
                     let deadline = Instant::now() + Duration::from_secs(5);
                     tokio::spawn(async move {
                         let method = "Dialog.handleJavaScriptDialog";

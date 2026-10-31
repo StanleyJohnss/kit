@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::browser::{self, View};
 use crate::output::{self, usage};
-use crate::page::{self, Launch, Load, Page, Setup, Stop, Watch, clock};
+use crate::page::{self, Engine, Launch, Load, Page, Setup, Stop, Watch, clock};
 use crate::{Ctx, slot, tools};
 
 #[derive(clap::Args)]
@@ -71,7 +71,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     browser::check_sizes(&[args.width], args.height)?;
     browser::check_dpr(args.dpr)?;
     let view = View::new(args.width, args.height, args.dpr, args.mobile, args.dark);
+    if args.script.len() > args.urls.len() {
+        let (scripts, urls) = (args.script.len(), args.urls.len());
+        return Err(usage(format!(
+            "--script: {scripts} given for {urls} URLs, one per URL at most"
+        )));
+    }
     let setup = page::setup(ctx.project.as_ref(), Some(args.reduced_motion), &args.time)?;
+    page::check_cookies(&setup, Engine::Webkit, args.urls.iter().map(String::as_str))?;
     let found = tools::webkit().map_err(output::missing)?;
     let timeout = Duration::from_secs(args.timeout);
     let deadline = output::deadline(timeout)?;

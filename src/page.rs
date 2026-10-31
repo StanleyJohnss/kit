@@ -204,13 +204,13 @@ fn strings<'de, D: serde::Deserializer<'de>>(
 }
 
 /// The name prefixes, in any case, of the cookies Chromium takes only as Secure.
-pub const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
+const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
 
 /// The name prefixes, in any case, of the cookies Chromium takes only as HttpOnly.
 const HTTP_ONLY_PREFIXES: [&str; 2] = ["__Http-", "__Host-Http-"];
 
 /// Whether `text` starts with one of `prefixes`, in any case, as Chromium compares them.
-pub fn prefixed(text: &str, prefixes: &[&str]) -> bool {
+fn prefixed(text: &str, prefixes: &[&str]) -> bool {
     let starts = |prefix: &&str| {
         text.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
     };
@@ -525,16 +525,13 @@ pub enum Stop {
 impl From<anyhow::Error> for Stop {
     fn from(error: anyhow::Error) -> Stop {
         let text = format!("{error:#}");
-        // A script that awaits while the page navigates ends with "Inspected target navigated";
-        // a call to a WebKit target a navigation replaced ends with "Missing target for given
-        // targetId".
+        // A script that awaits while the page navigates ends with "Inspected target navigated".
         let reloaded = [
             "context was destroyed",
             "Cannot find context",
             "Cannot find default execution context",
             "frame was detached",
             "Inspected target navigated",
-            "Missing target for given targetId",
         ];
         if reloaded.iter().any(|sign| text.contains(sign)) {
             Stop::Reloaded(None)
@@ -1135,7 +1132,7 @@ async fn open_with<T>(
 ) -> Result<Visit<T>, Stop> {
     let net = Arc::new(Mutex::new(Net::default()));
     let _listening = page.listen(net.clone()).await?;
-    let cookies = cookies_for(&load.setup, &load.url).map_err(Stop::Failed)?;
+    let cookies = cookies_for(&load.setup, page.engine(), &load.url).map_err(Stop::Failed)?;
     page.set_cookies(&cookies).await.map_err(Stop::Failed)?;
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
@@ -1393,7 +1390,7 @@ pub struct Cookie {
     pub url: String,
     pub name: String,
     pub value: String,
-    /// Set on the origins a browser trusts, https and loopback.
+    /// Set on the origins the engine sends Secure cookies to: https, and loopback in Chromium.
     pub secure: bool,
     /// Set for the names Chromium takes only as HttpOnly.
     pub http_only: bool,
@@ -1410,19 +1407,30 @@ pub fn trusted_origin(url: &url::Url) -> bool {
         }
 }
 
-/// The setup's cookies for the page at `url`, none unless it is http or https. A name with a
-/// Secure prefix on another origin exits 2, since Chromium refuses it there.
-pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
+/// The setup's cookies for the page at `url` in `engine`, none unless it is http or https.
+/// Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
+/// Playwright sets them; a name with a Secure prefix on another origin exits 2, since the
+/// engine refuses or never sends it there.
+pub fn cookies_for(setup: &Setup, engine: Engine, url: &str) -> Result<Vec<Cookie>> {
     let Ok(parsed) = url::Url::parse(url) else { return Ok(Vec::new()) };
     if !matches!(parsed.scheme(), "http" | "https") {
         return Ok(Vec::new());
     }
-    let secure = trusted_origin(&parsed);
+    let secure = match engine {
+        Engine::Chromium => trusted_origin(&parsed),
+        Engine::Webkit => parsed.scheme() == "https",
+    };
     let cookie = |(name, value): &(String, String)| {
         if !secure && prefixed(name, &SECURE_PREFIXES) {
             let origin = parsed.origin().ascii_serialization();
-            let error =
-                format!("[page] cookies: {name} needs https or a loopback host, not {origin}");
+            let error = match engine {
+                Engine::Chromium => {
+                    format!("[page] cookies: {name} needs https or a loopback host, not {origin}")
+                }
+                Engine::Webkit => {
+                    format!("[page] cookies: {name} needs https under WebKit, not {origin}")
+                }
+            };
             return Err(usage(error));
         }
         let http_only = prefixed(name, &HTTP_ONLY_PREFIXES);
@@ -1432,15 +1440,19 @@ pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
     setup.cookies.iter().map(cookie).collect()
 }
 
-/// Exits 2 when Chromium would refuse a cookie of the setup on a page at one of `urls`: the
-/// browser commands call it before anything else they do. The answer depends on the origin
-/// alone, so each origin is checked once.
-pub fn check_cookies<'a>(setup: &Setup, urls: impl IntoIterator<Item = &'a str>) -> Result<()> {
+/// Exits 2 when `engine` would refuse or never send a cookie of the setup on a page at one of
+/// `urls`: the browser commands call it before anything else they do. The answer depends on
+/// the origin alone, so each origin is checked once.
+pub fn check_cookies<'a>(
+    setup: &Setup,
+    engine: Engine,
+    urls: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
     let mut origins = HashSet::new();
     for url in urls {
         let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
         if origins.insert(origin.unwrap_or_default()) {
-            cookies_for(setup, url)?;
+            cookies_for(setup, engine, url)?;
         }
     }
     Ok(())
@@ -1850,9 +1862,9 @@ mod tests {
         let config =
             read("{ \"__Secure-a\" = \"v\", \"__HTTP-b\" = \"v\", \"\" = \"v\" }").unwrap();
         let setup = Setup { cookies: config.cookies, ..Setup::default() };
-        let error = cookies_for(&setup, "http://example.test/a").err().unwrap();
+        let error = cookies_for(&setup, Engine::Chromium, "http://example.test/a").err().unwrap();
         assert!(matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_))));
-        let cookies = cookies_for(&setup, "http://127.0.0.1:4321/").unwrap();
+        let cookies = cookies_for(&setup, Engine::Chromium, "http://127.0.0.1:4321/").unwrap();
         let flags: Vec<_> =
             cookies.iter().map(|cookie| (cookie.secure, cookie.http_only)).collect();
         assert_eq!(flags, [(true, false), (true, true), (true, false)]);

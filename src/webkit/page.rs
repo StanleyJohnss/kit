@@ -14,9 +14,8 @@ use tokio::sync::oneshot;
 
 use super::pipe::Event as Message;
 use super::target::{MISSING, State, Tab, UNSET};
-use crate::output::usage;
 use crate::page::net::{Event, Listening, Net};
-use crate::page::{self, Cookie, Shown, Stop};
+use crate::page::{Cookie, Shown, Stop};
 
 impl Tab {
     /// Opens `url` and waits for its load event, as Chromium's goto does. Neither `deadline`
@@ -107,23 +106,15 @@ impl Tab {
     }
 
     /// Sets `cookies` in the tab's context for the host of each one's URL, before the page
-    /// loads, as Playwright does for a cookie given with a URL. WebKit sends a Secure cookie over
-    /// https alone, never to a loopback host over http, so a cookie is Secure only on https, and
-    /// one whose name needs Secure exits 2 on another origin.
+    /// loads, as Playwright does for a cookie given with a URL; `page::cookies_for` decides
+    /// which are Secure under WebKit.
     pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
         if cookies.is_empty() {
             return Ok(());
         }
         let mut set = Vec::new();
-        for Cookie { url, name, value, http_only, .. } in cookies {
+        for Cookie { url, name, value, secure, http_only } in cookies {
             let url = url::Url::parse(url)?;
-            let secure = url.scheme() == "https";
-            if !secure && page::prefixed(name, &page::SECURE_PREFIXES) {
-                let origin = url.origin().ascii_serialization();
-                let error =
-                    format!("[page] cookies: {name} needs https under WebKit, not {origin}");
-                return Err(usage(error));
-            }
             let host = url.host_str().unwrap_or_default();
             set.push(json!({ "name": name, "value": value, "domain": host, "path": "/", "secure": secure, "httpOnly": http_only, "session": true, "sameSite": "Lax" }));
         }
@@ -134,7 +125,8 @@ impl Tab {
     }
 
     /// Adds a script that runs before the page's own in every later document of the tab, after
-    /// the setup's, and returns its id for `remove_script`.
+    /// the setup's, and returns its id for `remove_script`. A script WebKit did not take is
+    /// taken back from the targets that took it, as far as they answer.
     pub async fn add_script(&self, source: String) -> Result<String> {
         let id = {
             let mut inner = self.state.lock();
@@ -143,7 +135,11 @@ impl Tab {
             inner.scripts.push((id.clone(), source));
             id
         };
-        self.bootstrap().await?;
+        if let Err(error) = self.bootstrap().await {
+            self.state.lock().scripts.retain(|(added, _)| *added != id);
+            let _ = self.bootstrap().await;
+            return Err(error);
+        }
         Ok(id)
     }
 
@@ -322,9 +318,9 @@ struct Follow {
     /// error of WebKit's own, until provisionalLoadFailed tells that error or another
     /// navigation starts.
     lost: Option<String>,
-    /// The error line of the last console message, which WebKit counts again when the next
-    /// one repeats it.
-    repeated: Option<String>,
+    /// The error line of each target's last console message, when it was an error, which
+    /// WebKit counts again when the target's next message repeats it.
+    repeated: HashMap<String, String>,
 }
 
 impl Follow {
@@ -414,6 +410,7 @@ impl Follow {
             "Target.targetDestroyed" => {
                 let gone = params["targetId"].as_str().unwrap_or_default();
                 self.main.remove(gone);
+                self.repeated.remove(gone);
                 let flight = self.flight.remove(gone).unwrap_or_default();
                 let prefix = format!("{gone}/");
                 self.uncounted.retain(|id| !id.starts_with(&prefix));
@@ -473,12 +470,18 @@ impl Follow {
                 events.push(Event::Failed { id, error, document: true });
                 events
             }
-            "Console.messageAdded" => {
-                self.repeated = error_line(&params["message"]);
-                self.repeated.clone().map(Event::Error).into_iter().collect()
-            }
+            "Console.messageAdded" => match error_line(&params["message"]) {
+                Some(line) => {
+                    self.repeated.insert(target, line.clone());
+                    vec![Event::Error(line)]
+                }
+                None => {
+                    self.repeated.remove(&target);
+                    Vec::new()
+                }
+            },
             "Console.messageRepeatCountUpdated" => {
-                self.repeated.clone().map(Event::Error).into_iter().collect()
+                self.repeated.get(&target).cloned().map(Event::Error).into_iter().collect()
             }
             _ => Vec::new(),
         }
@@ -500,10 +503,13 @@ fn error_line(message: &Value) -> Option<String> {
         }
         // The text holds the first argument alone.
         Some("console-api") => {
-            let part = |object: &Value| match &object["value"] {
-                Value::String(text) => text.clone(),
-                Value::Null => object["description"].as_str().unwrap_or_default().to_owned(),
-                value => value.to_string(),
+            // As Chromium's `remote_text`: a value that is there, null among them, else the
+            // description.
+            let part = |object: &Value| match object.get("value") {
+                Some(Value::String(text)) => text.clone(),
+                Some(value) => value.to_string(),
+                None if object["subtype"] == "null" => "null".to_owned(),
+                None => object["description"].as_str().unwrap_or_default().to_owned(),
             };
             let parameters = message["parameters"].as_array();
             let parts = parameters
