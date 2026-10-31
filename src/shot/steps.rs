@@ -1707,12 +1707,18 @@ impl Run<'_> {
             Action::Drag(from, to) => {
                 // A missing target fails the step before the button goes down, so the release
                 // does not land on the source as a click.
-                let _: bool = find(page, Some(watch), to, "return true;", deadline, None).await?;
-                let start: [f64; 2] = find(page, Some(watch), from, HOVER, deadline, None).await?;
+                // The drop target first, then the source if it is off screen, so that both
+                // stay in view while the mouse is down where they fit together.
+                // A target the page shows only once the mouse is down need only exist yet.
+                let near = "if (shown(element)) point(true);\n  return true;";
+                let _: bool = find(page, Some(watch), to, near, deadline, None).await?;
+                let start: [f64; 2] =
+                    find(page, Some(watch), from, HOVER_IF_NEEDED, deadline, None).await?;
                 now();
                 page.mouse(start, true).await?;
-                // As Playwright's dragTo, the drop target scrolls into view once the mouse is down.
-                let end = find(page, Some(watch), to, HOVER, deadline, None).await;
+                // As Playwright's dragTo, the drop target scrolls into view once the mouse is
+                // down, here only when it is off screen.
+                let end = find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await;
                 let end: [f64; 2] = match end {
                     Ok(end) => end,
                     Err(stop) => {
@@ -2285,6 +2291,13 @@ const CLICK: &str = "if (!shown(element)) return null;
 const HOVER: &str = "if (!shown(element)) return null;
   return point();";
 
+/// `HOVER` that scrolls only when the middle of the element is off screen or covered, and then
+/// as little as it can; in a frame it centres as `HOVER` does. A drag thereby keeps its source
+/// and drop target on screen together when they fit, since Chromium starts no drag after the
+/// page scrolled under the pressed mouse.
+const HOVER_IF_NEEDED: &str = "if (!shown(element)) return null;
+  return point(true);";
+
 /// The middle of a visible element for a finger, as `HOVER` finds it, and the element's and the
 /// visual viewport's width and height, all in CSS pixels of the visual viewport: touch events
 /// take its CSS pixels at any zoom.
@@ -2309,8 +2322,21 @@ const UPLOAD: &str = "if (!(element instanceof HTMLInputElement) || element.type
 
 /// `point()`: where a click on `element` lands in the pixels of the visual viewport, which
 /// input events take and a zoomed-out mobile page moves, or null with `why`.
-const POINT: &str = "  const point = () => {
+const POINT: &str = "  const point = (needed = false) => {
+    // `needed` scrolls as little as it can: not at all when the middle is already reachable,
+    // then to the nearest edge, and only then to the middle as without it. A frame's own
+    // viewport does not show whether the frame is on screen, so a frame always centres.
+    if (needed && window === window.top) {
+      const at = reach();
+      if (at) return at;
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      const near = reach();
+      if (near) return near;
+    }
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    return reach();
+  };
+  const reach = () => {
     // The first box with an area, as Playwright clicks the first quad: the middle of the
     // bounding box of a link that wraps can fall between its lines.
     const boxes = [...element.getClientRects()].filter((box) => box.width > 0 && box.height > 0);
