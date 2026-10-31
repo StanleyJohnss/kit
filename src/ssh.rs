@@ -67,9 +67,10 @@ pub struct RunArgs {
     #[arg(last = true, value_name = "PROGRAM")]
     command: Vec<OsString>,
     /// Run in this directory on the host; a relative one is in the home directory, as ~ and one
-    /// starting with ~/ are, root's with --sudo, which runs the cd as root too. ~USER, an empty
-    /// DIR and one with a newline exit 2. For a Python script the cd goes into the remote
-    /// command, which the login shell reads, so it needs a POSIX login shell.
+    /// starting with ~/ are, root's with --sudo, which runs the cd as root too. ~USER/DIR is in
+    /// USER's home; a ~ word that is not a user name, an empty DIR and one with a newline exit
+    /// 2. For a Python script the cd goes into the remote command, which the login shell reads,
+    /// so it needs a POSIX login shell.
     #[arg(long, value_name = "DIR")]
     dir: Option<String>,
     /// Save the output to this file [default: ssh/ALIAS-TIME.log in kit's output directory].
@@ -398,12 +399,12 @@ fn script_input(path: &Path, cd: &str) -> Result<(String, Vec<u8>)> {
     Ok((format!("sh -c {}", quote(&format!("{cd}exec {interpreter}"))), script))
 }
 
-/// `cd -- DIR || exit; ` for `--dir`, or nothing without it, so a DIR that cannot be entered
-/// fails with the host's error before anything else runs. A relative DIR is in `$HOME`, as `~`
-/// and one starting with `~/` are, so all three are in root's home under a sudo that sets HOME,
-/// as its default does; the path is absolute, so CDPATH never applies. `~USER`, an empty DIR
-/// and a newline, which would move bash's line numbers off the script's lines and, for Python,
-/// land in the command the login shell parses, exit 2.
+/// `CDPATH= cd -- DIR || exit; ` for `--dir`, or nothing without it, so a DIR that cannot be
+/// entered fails with the host's error before anything else runs. A relative DIR is in `$HOME`,
+/// as `~` and one starting with `~/` are, so all three are in root's home under a sudo that
+/// sets HOME, as its default does. `~USER` is USER's home. A `~` word that is not a user name,
+/// an empty DIR and a newline, which would move bash's line numbers off the script's lines
+/// and, for Python, land in the command the login shell parses, exit 2.
 fn cd_prefix(dir: Option<&str>) -> Result<String> {
     let Some(dir) = dir else {
         return Ok(String::new());
@@ -416,13 +417,18 @@ fn cd_prefix(dir: Option<&str>) -> Result<String> {
     }
     let word = match dir.strip_prefix('~') {
         Some(rest) if !rest.is_empty() && !rest.starts_with('/') => {
-            return Err(usage(format!("--dir {dir:?}: only ~ and ~/ name a home directory")));
+            let user = rest.split('/').next().unwrap_or_default();
+            if !user_name(user) {
+                return Err(usage(format!("--dir {dir:?}: {user:?} is not a user name")));
+            }
+            remote_path(dir)
         }
         Some(_) => remote_path(dir),
         None if dir.starts_with('/') => quote(dir),
         None => format!("\"$HOME\"/{}", quote(dir)),
     };
-    Ok(format!("cd -- {word} || exit; "))
+    // A ~USER whose user the host lacks stays relative: CDPATH must not move it.
+    Ok(format!("CDPATH= cd -- {word} || exit; "))
 }
 
 /// The start of a remote command that runs the rest as root, failing where sudo would ask for
@@ -660,13 +666,34 @@ fn container(args: &ReadArgs, name: &str) -> String {
 }
 
 /// PATH as one word for the host's shell. The local shell expands an unquoted ~ to the local
-/// home; a quoted one is the host's, so a leading ~ becomes `"$HOME"`.
+/// home; a quoted one is the host's, so a leading ~ becomes `"$HOME"`. `~USER` and `~USER/`
+/// stay unquoted, which the host's shell expands to USER's home, with the rest quoted after the
+/// slash; any other `~` word, such as `~0` (bash's directory stack) or `~a@b`, stays a literal
+/// path.
 pub fn remote_path(path: &str) -> String {
-    match path.strip_prefix('~') {
-        Some("") => "\"$HOME\"".to_string(),
-        Some(rest) if rest.starts_with('/') => format!("\"$HOME\"{}", quote(rest)),
-        _ => quote(path),
+    let Some(rest) = path.strip_prefix('~') else {
+        return quote(path);
+    };
+    let (user, after) =
+        rest.split_once('/').map_or((rest, None), |(user, after)| (user, Some(after)));
+    if !user.is_empty() && !user_name(user) {
+        return quote(path);
     }
+    let home = if user.is_empty() { "\"$HOME\"".to_owned() } else { format!("~{user}") };
+    match after {
+        None => home,
+        Some("") => format!("{home}/"),
+        Some(after) => format!("{home}/{}", quote(after)),
+    }
+}
+
+/// Whether `user` is a user name the host's shell expands after `~`: letters, digits, `.`, `_`
+/// and `-`, not starting with `-`, and not digits alone, which bash reads as its directory
+/// stack.
+fn user_name(user: &str) -> bool {
+    let allowed = user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let digits = user.bytes().all(|b| b.is_ascii_digit());
+    !user.is_empty() && allowed && !digits && !user.starts_with('-')
 }
 
 /// The start of a remote sh script whose messages must be English: `LC_MESSAGES=C`, while an
@@ -782,7 +809,7 @@ fn ls(args: &ReadArgs, path: &str) -> String {
     let command = format!(
         "export QUOTING_STYLE=literal\n\
          if [ -d {path} ]; then\n\
-         cd -- {path} && find . -xdev -mindepth 1 -maxdepth {depth} -exec {stat} {{}} +\n\
+         CDPATH= cd -- {path} && find . -xdev -mindepth 1 -maxdepth {depth} -exec {stat} {{}} +\n\
          else {stat} -- {path}; fi"
     );
     let sed = r#"sed -E -e "s/ '(.*)' -> '(.*)'\$/ \1 -> \2/" -e 's/ ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}):[0-9.]+ [-+][0-9]{4} (\.\/)?/ \1 /'"#;

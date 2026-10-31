@@ -52,7 +52,7 @@ const SCRIPT: &str = r#"d=$1
 command -v sha256sum >/dev/null || { echo 'sha256sum not found' >&2; exit 3; }
 if [ -d "$d" ]; then
   [ -r "$d" ] && [ -x "$d" ] || { printf 'kit:unreadable-dir\0'; exit 0; }
-  cd -- "$d" || exit 1
+  CDPATH= cd -- "$d" || exit 1
   printf 'kit:dir\0'
   find . -name .git -prune -o -type d \
     -exec sh -c '[ -r "$1" ] && [ -x "$1" ] && exit 1; printf "kit:unreadable %s\0" "${1#./}"' sh {} \; \
