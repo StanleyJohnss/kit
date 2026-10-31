@@ -657,7 +657,9 @@ The actions:
   Control, Shift, Alt and Meta with one, joined with `+` (`Control+A`, `Shift+Tab`, `Meta+K`),
   in the focused element, or in the element of `on = "CSS"` after focusing it. Shift with a
   letter or a symbol gives the shifted key of a US keyboard: `Shift+a` types `A`, `Shift+1`
-  types `!`.
+  types `!`. On the Mac a key carries the editing commands of Playwright's macEditingCommands,
+  as Chromium there edits text by them: `Meta+A` selects all, `Meta+Z` and `Shift+Meta+Z` undo
+  and redo, `Meta+ArrowLeft` goes to the start of the line, `Alt+Backspace` deletes a word.
 - `select = "CSS"` with `option = "..."` picks the option of a select whose value or label is
   the text, with input and change events, once the select is enabled and holds the option
   enabled. `check = "CSS"` and `uncheck = "CSS"` click a checkbox or radio (an input, an
@@ -667,6 +669,22 @@ The actions:
   sets `aria-checked` after a request passes; a click that navigates, as on a checkbox whose
   change submits its form, is done.
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
+- `swipe = "CSS"` with `to = "left"`, `"right"`, `"up"` or `"down"` touches the visible element
+  and moves the finger that way in ten moves a frame apart, centred on its middle, over
+  `distance = PX` or 3/4 of its width or height, then lifts it: touch and pointer events, as a
+  carousel or a sheet takes them. It needs `--mobile`, which gives the page touch.
+- `drag = "CSS"` with `to = "CSS"` presses the mouse in the middle of the visible element,
+  brings the second one into view, moves there in ten moves and lets go, as Playwright's
+  `dragTo` does. A `draggable` element's HTML drag goes on as `dragenter`, `dragover` and
+  `drop` with the data its `dragstart` set.
+- `pinch = "CSS"` with `scale = F` pinches at the middle of the visible element until the
+  page's zoom changed by F (2 zooms in, 0.5 out), with or without `--mobile`.
+- `upload = "CSS"` with `files = ["PATH", ...]`, relative to the steps file, sets the files of
+  a file input, shown or not, once it is enabled; the input gets its input and change events.
+  Several files need its `multiple`, or the step fails.
+- `clipboard = "..."` writes the text to the clipboard, which a paste (`press = "Control+V"`)
+  then types. A file with `clipboard` or `expect-clipboard` lets its pages read and write the
+  clipboard, as a user who allowed it would.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
   as back to a `#fragment`, waits for no load.
@@ -736,14 +754,17 @@ The actions:
   shot = "feed-loading"
   ```
 
-A step waits up to `--timeout` for its element to be visible; `dispatch` only for it to exist.
+A step waits up to `--timeout` for its element to be visible; `dispatch` and `upload` only for
+it to exist.
 `timeout = MS` in a step that waits for an element (`press` only with `on`), or in a check,
 sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
 step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
 `expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
-`js`, `shot`, `reload`, `back`, `forward`, `viewport`, `clock`, `route`,
+`js`, `shot`, `reload`, `back`, `forward`, `viewport`, `clock`, `route`, `clipboard`,
 `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one file, a
+`swipe` without `--mobile` or with another `to`, a `distance` or `scale` not above 0, an
+`upload` file kit cannot find, a blank `expect-clipboard` without `exact = true`, a
 `route` GLOB that `expect-url` would refuse, a `route` with no answer, `abort` with a response
 key, `body` with `body-file`, a `body-file` kit cannot read, a status outside 200 to 599, a
 header name that is not a token, a control character other than tab in a header value or
@@ -762,7 +783,8 @@ exists; a failed `on-open` names the open it followed, `393px, on-open after ste
 
 kit follows every navigation of the main frame during the steps, whether a link, a form, a
 script or a dev server started it: a step that already acted (clicked, hovered, typed, pressed,
-dispatched, selected, checked, ran its `js` or moved in the history) owns the navigation, and kit
+dispatched, selected, checked, swiped, dragged, pinched, uploaded, ran its `js` or moved in the
+history) owns the navigation, and kit
 waits until the new page is ready as after `open`, runs `on-open` and goes on with the next step,
 while a step cut short before it acted, such as a check, `wait = "CSS"` or a click still waiting
 for its element, runs again on the new page; so does a step that fails before it acted while a
@@ -826,6 +848,9 @@ or text, as Playwright decides.
   text of open shadow roots follows the element's own in both forms, not where its host
   stands (`Total due 12 €` for `Total <x-price> due` with `12 €` in its shadow root), and a
   hidden `in` element has none. FAIL prints the first 120 characters of the text searched.
+- `expect-clipboard = "..."`: the clipboard's text contains the string, or with
+  `exact = true` equals it, as `expect-text` compares; a copy button's text, a `clipboard`
+  step's or a cut's. FAIL prints the first 120 characters of the clipboard.
 - `expect-url = "GLOB"`: the page's whole URL matches GLOB as Playwright's `page.route` and
   `waitForURL` read it. `*` matches within a path segment, `**` across `/`, `**/` any number
   of whole segments and `{a,b}` either word; `\` escapes the next character, and `?` and the

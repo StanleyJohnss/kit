@@ -504,7 +504,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     };
     // The files are named after `url`, and the steps start on `open`.
     let resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
-        let steps = args.steps.as_deref().map(|path| steps::read(path, open, slice)).transpose()?;
+        let read = |path| steps::read(path, open, slice, mobile);
+        let steps = args.steps.as_deref().map(read).transpose()?;
         // Steps that take no capture need no output directory.
         let (paths, pages) = if args.pages {
             let pages =

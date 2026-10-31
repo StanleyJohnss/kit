@@ -703,6 +703,54 @@ impl Page {
         }
     }
 
+    /// Moves the mouse to a point of the visual viewport and presses the left button there
+    /// (`down`), or lets it go there.
+    pub async fn mouse(&self, at: [f64; 2], down: bool) -> Result<(), Stop> {
+        use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
+        match &self.driver {
+            Driver::Chromium(tab) if down => {
+                tab.mouse(Kind::MouseMoved, at, false).await?;
+                tab.mouse(Kind::MousePressed, at, true).await
+            }
+            Driver::Chromium(tab) => tab.mouse(Kind::MouseReleased, at, false).await,
+        }
+    }
+
+    /// Moves the mouse that `mouse` pressed at `from` to `to` and lets it go there.
+    pub async fn drag(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.drag(from, to).await,
+        }
+    }
+
+    /// Swipes a finger from `from` to `to`, points of the visual viewport.
+    pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.swipe(from, to).await,
+        }
+    }
+
+    /// Pinches at a point of the visual viewport, zooming by `scale`.
+    pub async fn pinch(&self, at: [f64; 2], scale: f64) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.pinch(at, scale).await,
+        }
+    }
+
+    /// Sets `files`, absolute paths, as the files of the file input `expression` gives.
+    pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.upload(expression, files).await,
+        }
+    }
+
+    /// Lets the page read and write the clipboard, in this document and later ones.
+    pub async fn allow_clipboard(&self) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.allow_clipboard().await,
+        }
+    }
+
     /// Types `text` into the focused element as one input, as a paste or an IME does.
     pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
         match &self.driver {
