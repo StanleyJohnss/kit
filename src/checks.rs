@@ -243,35 +243,25 @@ fn newest<'a>(runs: &'a [Run], sha: &str, files: Option<&[String]>) -> Newest<'a
     Newest { results, missing, not_needed, required: any }
 }
 
-/// The `required` stages the PR's `files` need, in their order: those whose paths match a
-/// file of their project, those without paths or with `paths = []` or without a rule, and the
-/// stages these need.
+/// The `required` stages the PR's `files` need, in their order: those `picks` takes and the
+/// stages these need, as `kit test --changed` adds them.
 fn needed<'a>(
     required: &[(&'a str, &'a str)],
     rules: &BTreeMap<(&str, &str), &'a Rule>,
     files: &[String],
 ) -> Vec<(&'a str, &'a str)> {
-    let mut needed: Vec<(&str, &str)> = required
-        .iter()
-        .copied()
-        .filter(|want| picks(rules.get(want).copied(), want.0, files))
-        .collect();
-    let mut at = 0;
-    while let Some(&want) = needed.get(at) {
-        for need in rules.get(&want).map_or(&[][..], |rule| &rule.needs) {
-            let found = required.iter().find(|other| **other == (want.0, need.as_str()));
-            if let Some(&other) = found.filter(|other| !needed.contains(other)) {
-                needed.push(other);
-            }
-        }
-        at += 1;
-    }
-    required.iter().copied().filter(|want| needed.contains(want)).collect()
+    let picked = |want: &(&str, &str)| picks(rules.get(want).copied(), want.0, files);
+    let needs = |want: &(&str, &str), other: &(&str, &str)| {
+        let rule = rules.get(want);
+        want.0 == other.0 && rule.is_some_and(|rule| rule.needs.iter().any(|need| need == other.1))
+    };
+    crate::test::with_needs_by(required, picked, needs).into_iter().copied().collect()
 }
 
-/// Whether `rule` picks its stage of the project in the folder `project` for `files`, as
-/// `kit test --changed` does; a stage without paths, with `paths = []` or without a rule is
-/// always picked, and so is one whose globs do not build.
+/// Whether `rule` picks its stage of the project in the folder `project` for the PR's `files`:
+/// as `kit test --changed` picks it in that project, a change to its kit.toml included, except
+/// that a stage with `paths = []`, which `--changed` leaves to `--all`, is always picked, as is
+/// one without paths, without a rule or whose globs do not build.
 fn picks(rule: Option<&Rule>, project: &str, files: &[String]) -> bool {
     let Some(paths) = rule.and_then(|rule| rule.paths.as_ref()).filter(|paths| !paths.is_empty())
     else {
@@ -281,7 +271,9 @@ fn picks(rule: Option<&Rule>, project: &str, files: &[String]) -> bool {
         return true;
     };
     let folder = if project.is_empty() { String::new() } else { format!("{project}/") };
-    files.iter().filter_map(|file| file.strip_prefix(&folder)).any(|file| set.is_match(file))
+    let files: Vec<String> =
+        files.iter().filter_map(|file| file.strip_prefix(&folder)).map(str::to_owned).collect();
+    crate::test::touches(Some(&set), &files)
 }
 
 /// A stage's identity across runs: its project's folder and its name.
@@ -300,23 +292,27 @@ fn stage_name(project: &str, name: &str) -> String {
 /// What keeps the runs on `sha` with a clean tree from being the proof `kit pr merge` takes:
 /// each stage the PR's `files` need (all required ones when None) without an `ok` as its
 /// newest result, and any other stage whose newest result is a failure or an `error`, as
-/// `name status`; empty for a pass. None when no such run requires a stage. The stages may pass
-/// in several runs.
-pub fn lacking(runs: &[Run], sha: &str, files: Option<&[String]>) -> Option<Vec<String>> {
+/// `name status`; empty for a pass. When no such run requires a stage, why: there is none, or
+/// an older kit wrote them. The stages may pass in several runs.
+pub fn lacking(runs: &[Run], sha: &str, files: Option<&[String]>) -> Result<Vec<String>, String> {
     let newest = newest(runs, sha, files);
     if !newest.required {
-        return None;
+        if runs.iter().any(|run| run.head == sha && run.tree == CLEAN) {
+            return Err(format!(
+                "the kit test runs on {sha} with a clean tree are from a kit that did not record \
+                 the stages a merge needs: run kit test again"
+            ));
+        }
+        return Err(format!("no kit test run on {sha} with a clean tree"));
     }
     let failed = newest.results.iter().filter(|(stage, _)| stage.status != "ok");
     let failed =
         failed.map(|(stage, run)| (run.project.as_str(), stage.name.as_str(), status(stage)));
     let missing = newest.missing.into_iter();
-    Some(
-        failed
-            .chain(missing)
-            .map(|(project, name, status)| format!("{} {status}", stage_name(project, name)))
-            .collect(),
-    )
+    Ok(failed
+        .chain(missing)
+        .map(|(project, name, status)| format!("{} {status}", stage_name(project, name)))
+        .collect())
 }
 
 /// How the Checks section and the merge warning name a stage's result.
@@ -341,6 +337,9 @@ pub fn section(runs: &[Run], sha: &str, files: Option<&[String]>) -> String {
         text.push_str(&format!("No `kit test` run on {sha} on {}.\n", machine()));
     } else if results.is_empty() && missing.is_empty() && not_needed.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha} with a clean tree.\n"));
+    } else if results.is_empty() && missing.is_empty() {
+        // A `--changed` run that matched no stage, on a diff that needs none.
+        text.push_str(&format!("`kit test` on {sha}, clean tree: the diff needs no stage.\n"));
     } else {
         text.push_str(&format!("`kit test` on {sha}, clean tree:\n\n"));
         for (stage, run) in &results {
@@ -351,13 +350,13 @@ pub fn section(runs: &[Run], sha: &str, files: Option<&[String]>) -> String {
         for (project, name, status) in missing {
             text.push_str(&format!("- {} {status}\n", stage_name(project, name)));
         }
-        let unrun = not_needed.iter().filter(|&&(project, name)| {
-            !results.iter().any(|(stage, run)| key(run, &stage.name) == (project, name))
-        });
-        let unrun: Vec<String> = unrun.map(|&(project, name)| stage_name(project, name)).collect();
-        if !unrun.is_empty() {
-            text.push_str(&format!("\nNot needed by the diff: {}.\n", unrun.join(", ")));
-        }
+    }
+    let unrun = not_needed.iter().filter(|&&(project, name)| {
+        !results.iter().any(|(stage, run)| key(run, &stage.name) == (project, name))
+    });
+    let unrun: Vec<String> = unrun.map(|&(project, name)| stage_name(project, name)).collect();
+    if !unrun.is_empty() {
+        text.push_str(&format!("\nNot needed by the diff: {}.\n", unrun.join(", ")));
     }
     match dirty {
         0 => {}
@@ -438,7 +437,7 @@ mod tests {
     }
 
     fn passed(runs: &[Run], sha: &str) -> bool {
-        lacking(runs, sha, None).is_some_and(|lacking| lacking.is_empty())
+        lacking(runs, sha, None).is_ok_and(|lacking| lacking.is_empty())
     }
 
     #[test]
@@ -470,6 +469,9 @@ mod tests {
         // A stage's needs come along; `*.md` stays at the top, and `src/` is the top's own.
         assert_eq!(lacking(&["src/main.rs", "web/README.md"]), ["build not run", "test not run"]);
         assert_eq!(lacking(&["web/src/app.ts"]), ["web: e2e not run"]);
+        // A change to a project's kit.toml needs all of its stages.
+        assert_eq!(lacking(&["kit.toml"]), ["build not run", "test not run"]);
+        assert_eq!(lacking(&["web/kit.toml"]), ["web: e2e not run"]);
         // Without the PR's files, or in a record without rules, every required stage counts.
         assert_eq!(super::lacking(&runs, A, None).unwrap().len(), 3);
         let old = run(A, CLEAN, &[("docs", "ok")]);
@@ -479,6 +481,16 @@ mod tests {
         let text = section(&runs, A, Some(&files));
         assert!(text.contains("- docs ok") && !text.contains("- test"));
         assert!(text.contains("Not needed by the diff: build, test, web: e2e."));
+        // A `--changed` run that matched no stage is the proof for a diff that needs none.
+        let mut none = run(A, CLEAN, &[]);
+        none.required = vec!["test".into()];
+        none.rules = BTreeMap::from([("test".into(), rule(Some(&["src/**"]), &[]))]);
+        let (none, files) = ([none], vec![".gitignore".to_owned()]);
+        assert!(super::lacking(&none, A, Some(&files)).unwrap().is_empty());
+        let text = section(&none, A, Some(&files));
+        assert!(
+            text.contains("clean tree: the diff needs no stage.\n\nNot needed by the diff: test.")
+        );
     }
 
     #[test]
@@ -490,6 +502,10 @@ mod tests {
         assert!(!passed(&[run(A, CLEAN, &[("fmt", "ok"), ("test", "failed")])], A));
         assert!(!passed(&[run(A, CLEAN, &[("fmt", "failed"), ("test", "skipped")])], A));
         assert!(!passed(&[run(A, CLEAN, &[])], A));
+        // Clean runs from a kit that did not record the required stages say so.
+        let old = Run { required: Vec::new(), ..run(A, CLEAN, &ok) };
+        assert!(lacking(&[old], A, None).unwrap_err().contains("did not record"));
+        assert!(lacking(&[], A, None).unwrap_err().starts_with("no kit test run"));
         // An earlier failure does not undo a later run that passed.
         assert!(passed(&[run(A, CLEAN, &[("test", "failed")]), run(A, CLEAN, &ok)], A));
         // A later error in kit leaves the stage unproven.

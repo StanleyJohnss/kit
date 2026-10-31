@@ -63,24 +63,30 @@ repository, each stage that passed, failed or was cut short by an error in kit (
 head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
 machine, and each stage the PR needs without such a result, with the status it last had there
 (`skipped`, `interrupted` or `not run`, also when no run lists it). The stages a PR needs are
-those `kit test --all` runs, by the kit.toml of those runs, whose `paths` match a file the PR
-changes (`git diff --name-only` from the merge base of `origin/BASE` and the head, both names
-of a rename, a sub-project's paths taken below its folder), those without `paths` or with
-`paths = []`, and the stages these need. The others that have no result go on one line,
-`Not needed by the diff: fmt, clippy, test.` A record from before kit wrote the paths, or a
-head git cannot diff, needs every stage `--all` runs. A stage of a sub-project is named with its folder (`- web: lint ok …`),
-and a stage name in two sub-projects is two stages. Runs on the
-SHA with a dirty tree are counted in one line and nothing more; without any run the section
-says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
-machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
-Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence
-and an HTML comment (from a line that starts with `<!--` to the first `-->`), is replaced up to
-the next `#` heading of level 1 or 2 outside them; a heading underlined with `=` or `-`
-does not end it. The rest of the body stays byte for byte. kit takes as the Checks heading
-`##`, a space or tab, then `Checks` in any case, with closing `#`s or not (`## checks`,
-`##  Checks ##`). Without one the section goes at the end, after a blank line. The section and
-that blank line take the line ending of the heading they replace, or else of the body's last
-line.
+those `kit test --all` runs, by the kit.toml of those runs, that `kit test --changed` picks
+for the files the PR changes (`git diff --name-only` from the merge base of `origin/BASE` and
+the head, both names of a rename, a sub-project's files taken below its folder): those whose
+`paths` match one, every stage of a project whose kit.toml changed, and the stages these
+need. Stages without `paths` and with `paths = []` are always needed, although `--changed`
+leaves the second kind to `--all`. The others that have no result go on one line,
+`Not needed by the diff: fmt, clippy, test.` A `--changed` run that matched no stage records
+the stages it did not need, so a diff that needs none shows that line after
+`` `kit test` on SHA, clean tree: the diff needs no stage. `` A record from before kit wrote
+the paths needs every stage `--all` runs, and so does a PR whose files kit cannot list, after
+the warning `kit: warning: cannot list the PR's files: REASON; every stage counts` (the base
+cannot be fetched, or the head is not in the local repository). A stage of a sub-project is
+named with its folder (`- web: lint ok …`), and a stage name in two sub-projects is two
+stages. Runs on the SHA with a dirty tree are counted in one line and nothing more; without
+any run the section says so and names the machine (``No `kit test` run on SHA on box.``). The
+records stay on the machine that ran the tests, so the section shows this machine's runs
+only: `--checks` on the Mac replaces the section box wrote. A Checks heading already in the
+body, outside a code fence and an HTML comment (from a line that starts with `<!--` to the
+first `-->`), is replaced up to the next `#` heading of level 1 or 2 outside them; a heading
+underlined with `=` or `-` does not end it. The rest of the body stays byte for byte. kit
+takes as the Checks heading `##`, a space or tab, then `Checks` in any case, with closing `#`s
+or not (`## checks`, `##  Checks ##`). Without one the section goes at the end, after a blank
+line. The section and that blank line take the line ending of the heading they replace, or
+else of the body's last line.
 
 ```
 ## Checks
@@ -94,17 +100,19 @@ line.
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
 **`kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B |
---checks | --from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
-overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
-exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
-`--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
-tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's options (`--title`,
-`--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
-left out. `--title` and `--base` combine with each other and with either of the other two.
-`--checks` puts the `## Checks` section for the head Gitea reports, against the base, into the body, the new one
-when `--body-file` or `--replace` gives it, and combines with every option but `--from-base`.
-`--json` prints the updated PR's fields as `kit pr show --json` does, line counts and `draft`
-included.
+--checks | --from-base`** reads the PR first and sends its `content_version`, so a concurrent
+edit fails instead of being overwritten (only 65 of 157 edits by hand passed it). An empty
+`--title` exits 2. `--replace` refuses with exit 2 an `OLD` that is empty, not in the body, or
+in it more than once, and a second `--replace`. `OLD` and `NEW` may start with `-`, as a
+checklist item does (`--replace '- [ ] tests' '- [x] tests'`), so an `OLD` or `NEW` that is
+one of the command's options (`--title`, `--base`, `--body-file`, `--replace`, `--json`, also
+as `--base=B`) exits 2: it means NEW was left out. `--title` and `--base` combine with each
+other and with either of the other two. `--checks` puts the `## Checks` section for the head
+Gitea reports, against the base (the one `--base` names, if given, fetched once with
+`--template`; a fetch that fails counts every stage, with the warning above), into the body,
+the new one when `--body-file` or `--replace` gives it, and combines with every option but
+`--from-base`. `--json` prints the updated PR's fields as `kit pr show --json` does, line
+counts and `draft` included.
 
 `--from-base` merges the base into the PR's branch on the server, Gitea's
 `pulls/N/update?style=merge` (`POST pulls/N/update` ran 40 times on box), after the other
@@ -202,12 +210,13 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   stage the PR needs (above, with the files FULLSHA changes against the fetched base) is `ok`,
   and no stage's newest result is a failure or an `error`. The warning names what is missing,
   `kit: warning: kit test on FULLSHA with a clean tree has not passed: test not run, fmt
-  FAILED`, or says `no kit test run on FULLSHA with a clean tree`. A subset run (`--changed`,
-  `--profile`, `--rerun-failed`) counts with the others, so a docs PR whose `kit test
-  --changed` passed the docs stage merges without a warning. On 2026-10-31 all four merges
-  of docs-only PRs warned for fmt, clippy and test, whose paths their diffs did not touch. The
-  `## Checks` section of the SHA shows the same newest results and the needed stages without
-  one. With
+  FAILED`, or says `no kit test run on FULLSHA with a clean tree`, or, when the clean runs
+  come from a kit that did not record the stages a merge needs, says that and to run
+  `kit test` again. A subset run (`--changed`, `--profile`, `--rerun-failed`) counts with the
+  others, so a docs PR whose `kit test --changed` passed the docs stage merges without a
+  warning, and so does one whose `--changed` matched no stage, unless a stage has
+  `paths = []`. The `## Checks` section of the SHA shows the same newest results and the
+  needed stages without one. With
   `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
   merge commit Gitea's update makes was never tested, and kit accepts it only as a merge of
   FULLSHA and the base's head;
