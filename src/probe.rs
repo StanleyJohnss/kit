@@ -936,10 +936,12 @@ fn print(json: bool, probes: &[Probe], styles: &[String]) -> Result<()> {
             }
         }
         for warning in &probe.warnings {
-            if warned.insert(warning) {
-                // A warning both engines raised names neither.
-                let other = |other: &Probe| other.engine != probe.engine;
-                let both = probes.iter().any(|it| other(it) && it.warnings.contains(warning));
+            // A warning both engines raised at the width names neither. Each prints once, at the
+            // first width that has it: an untagged one once in all, a tagged one once per engine.
+            let other = |it: &Probe| it.engine != probe.engine && it.width == probe.width;
+            let both = probes.iter().any(|it| other(it) && it.warnings.contains(warning));
+            let engine = (!both).then_some(probe.engine);
+            if warned.insert((engine, warning)) {
                 let at = if both { probe.width.to_string() } else { width.to_owned() };
                 println!("{at} warning: {}", short(warning));
             }

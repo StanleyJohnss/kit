@@ -1010,7 +1010,8 @@ Flags:
 - `--engine chromium,webkit`, comma-separated or repeated: the browser engines, as in `kit shot`.
   Chromium is the default; both run one after the other under one browser slot, Chromium
   first, each at every width. With both, each line names its engine after the width
-  (`390 webkit wraps: …`), and a page warning both engines raised prints once without one.
+  (`390 webkit wraps: …`), and a page warning both engines raised at a width prints once
+  without one.
   `differs:` lines follow all of them, up to 20 per width and then `differs: 390 N more`. A
   finding and a `--select` match pair with the other engine's of the same kind and element
   (the first with the first), and a pair whose numbers differ prints both on one line:
@@ -2926,12 +2927,13 @@ the width when the line has one (`/ 390 webkit overflow 28px: div +28`), else fi
 once for each, as does a status only one engine got (`/ webkit status 500`). axe-core audits in
 the first engine alone, Chromium when both run, and its lines name no engine. The blank-page
 check of the settings runs in each engine, so a setting only WebKit refuses, such as a time
-zone, exits with 2 before a server starts. The link, Open Graph and 404 requests go over HTTP
-once, for the links either engine saw; a listed page counts as a link that resolves only when
-every engine loaded it. A missing WebKit exits with 3 and another engine name with 2. A WebKit
-that fails to start, or stops the check with a mistake of the run, ends it after Chromium's
-reports, which print, and kit exits with its error. Only the Linux WebKit build (2359, on box)
-has been tried; the Mac's is unverified.
+zone, exits with 2 and a WebKit that does not start ends the check with its error, both before
+a server starts. The link, Open Graph and 404 requests go over HTTP once, for the links either
+engine saw; a listed page counts as a link that resolves only when every engine loaded it. A
+missing WebKit exits with 3 and another engine name with 2. A WebKit that fails later, or stops
+the check with a mistake of the run, ends it after Chromium's reports, which print without the
+`--live` checks, and kit exits with its error. Only the Linux WebKit build (2359, on box) has
+been tried; the Mac's is unverified.
 
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--serve[=NAME]` checks the
 project's dev server NAME of `[dev.servers]` (`web`, the `[dev]` command, by default) in its

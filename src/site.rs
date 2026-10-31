@@ -382,7 +382,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         groups.push((base, reports));
     }
     drop(served);
-    if let Some(((live, listed), origin)) = live.zip(live_pages).zip(origin) {
+    // An engine that failed ends the run after the reports, without the live checks.
+    if failure.is_none()
+        && let Some(((live, listed), origin)) = live.zip(live_pages).zip(origin)
+    {
         // A signal caught while the server ran ends the run before and between live checks.
         if process::interrupted() != 0 {
             bail!("interrupted");
@@ -505,17 +508,15 @@ impl Browsing {
         let phone = |width| View::new(width, 900, None, width < browser::PHONE, false);
         let views = widths.iter().map(|&width| phone(width)).collect();
         page::check(&engines, &page::Asks { views, ..Default::default() })?;
-        let browsers = engines
-            .iter()
-            .map(|&engine| Ok((engine, page::find(engine)?)))
-            .collect::<Result<_>>()?;
+        let browsers = page::browsers(&engines)?;
         Ok(Browsing { widths, browsers, setup, script, timeout, skip, hatch })
     }
 
     /// Runs the checks once on a blank page, before a server starts or a sitemap is fetched, so
-    /// a pattern or selector the page cannot use exits 2 with nothing listening. Any other
-    /// failure is a warning and leaves the settings to the pages. Each engine runs them, so a
-    /// setting only one refuses, as a time zone, exits 2 as well.
+    /// a pattern or selector the page cannot use exits 2 with nothing listening, and a browser
+    /// that does not start ends the check with its error. Any other failure is a warning and
+    /// leaves the settings to the pages. Each engine runs them, so a setting only one refuses,
+    /// as a time zone, exits 2 as well.
     fn check_settings(&self) -> Result<()> {
         for (engine, found) in &self.browsers {
             self.check_in(*engine, found)?;
@@ -525,7 +526,7 @@ impl Browsing {
 
     /// `check_settings` in one engine.
     fn check_in(&self, engine: Engine, found: &tools::Found) -> Result<()> {
-        let probe = || -> Result<Checked> {
+        let probe = || -> Result<Result<Checked>> {
             let _slot = slot::browser(self.timeout)?;
             page::run(Launch::new(engine, found, self.timeout), async |browser| {
                 let view = View::new(self.widths[0], 900, None, false, false);
@@ -552,9 +553,11 @@ impl Browsing {
                     checked(evaluate(page, self.script.clone()).await?)
                 })
                 .await
-            })?
+            })
         };
-        match probe() {
+        // A browser that does not start, or no slot, fails the pages too, so it ends the check
+        // here, before a server starts.
+        match probe()? {
             Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => Err(error),
             Err(error) => {
                 let tag = page::engine_tag(&self.browsers, engine);
@@ -629,7 +632,7 @@ fn browse(
                     });
                     let visit = match visit.await {
                         Ok(visit) => visit,
-                        // A setting Chromium refused, such as the time zone, is no problem of the
+                        // A setting an engine refused, such as the time zone, is no problem of the
                         // page: it stops the check with exit 2.
                         Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
                             return Err(error);
