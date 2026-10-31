@@ -9,7 +9,6 @@ use std::ffi::OsString;
 use std::fs::{self, File, FileType};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -59,9 +58,6 @@ const REMOTE: Duration = Duration::from_secs(5);
 /// How often `--ref` reads a local ref, and `--changed` hashes a file whose size, mtime and
 /// inode stay the same.
 const LOCAL: Duration = Duration::from_secs(1);
-
-/// How long kit reads what git wrote after it exited, as output an ssh master holds open.
-const GRACE: Duration = Duration::from_millis(200);
 
 /// The most names of changed entries the line of `--changed` lists.
 const NAMES: usize = 5;
@@ -415,7 +411,7 @@ impl Target {
             }
             let branch = name.strip_prefix("origin/").map(str::to_owned);
             let root = project.repo_root().to_owned();
-            let ssh = branch.as_ref().and_then(|_| ssh_command(&root));
+            let ssh = branch.as_ref().and_then(|_| crate::gitea::batch_ssh(&root));
             return Ok(Target::Ref(GitRef { name, branch, root, ssh, seen: Mutex::default() }));
         }
         if let Some(url) = args.url {
@@ -1065,9 +1061,8 @@ impl GitRef {
     }
 
     /// The commit the ref points at, None when it is missing: `git rev-parse`, or for
-    /// `origin/NAME` `git ls-remote`, which never prompts. Its group is killed when `limit`
-    /// passes while git runs, and output still open GRACE after git exited, as an ssh
-    /// master's, is dropped. A call cut short gives NO_ANSWER, or with `answered` false git's
+    /// `origin/NAME` `git ls-remote`, which never prompts, through `process::run_bounded`
+    /// within `limit`. A call cut short gives NO_ANSWER, or with `answered` false git's
     /// first error line before it.
     fn read(&self, limit: Duration, answered: bool) -> Result<Option<String>, String> {
         let mut command = Command::new("git");
@@ -1082,52 +1077,12 @@ impl GitRef {
         if let Some(ssh) = self.ssh {
             command.env("GIT_SSH_COMMAND", ssh);
         }
-        command.current_dir(&self.root).stdin(Stdio::null());
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = process::own_group(&mut command)
-            .spawn()
-            .map_err(|error| format!("starting git: {error}"))?;
-        // The pipes are read without blocking on this thread, so dropping them ends the reads.
-        let (mut out_pipe, mut err_pipe) = (child.stdout.take(), child.stderr.take());
-        let fds =
-            [out_pipe.as_ref().map(AsRawFd::as_raw_fd), err_pipe.as_ref().map(AsRawFd::as_raw_fd)];
-        fds.into_iter().flatten().for_each(nonblocking);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let until = Instant::now() + limit;
-        let mut exited = None;
-        let status = loop {
-            let stop = exited.map_or(until, |(_, at)| at + GRACE);
-            gather(&mut out_pipe, &mut out, stop);
-            gather(&mut err_pipe, &mut err, stop);
-            match exited {
-                Some((status, at)) => {
-                    let closed = out_pipe.is_none() && err_pipe.is_none();
-                    if closed || Instant::now() >= at + GRACE {
-                        break Some(status);
-                    }
-                }
-                None => match child.try_wait() {
-                    Ok(Some(status)) => {
-                        exited = Some((status, Instant::now()));
-                        continue;
-                    }
-                    Ok(None) if Instant::now() < until => {}
-                    // Only a git not yet reaped holds its group id, so only then is it signalled.
-                    Ok(None) => {
-                        process::signal_group(child.id() as i32, libc::SIGKILL);
-                        let _ = child.wait();
-                        gather(&mut err_pipe, &mut err, Instant::now());
-                        break None;
-                    }
-                    Err(error) => return Err(format!("git: {error}")),
-                },
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
-        // The first line names the cause, such as ssh's refused connection.
-        let said = err.lines().map(str::trim).find(|line| !line.is_empty());
-        let Some(status) = status else {
+        command.current_dir(&self.root);
+        let ran = process::run_bounded(&mut command, limit)
+            .map_err(|error| format!("running git: {error}"))?;
+        let (out, err) = (String::from_utf8_lossy(&ran.out), String::from_utf8_lossy(&ran.err));
+        let said = ran.said();
+        let Some(status) = ran.status else {
             return Err(match said {
                 Some(said) if !answered => format!("git: {said}; {NO_ANSWER}"),
                 _ => NO_ANSWER.into(),
@@ -1148,50 +1103,6 @@ impl GitRef {
         }
     }
 }
-
-/// Sets O_NONBLOCK on `fd`.
-fn nonblocking(fd: RawFd) {
-    // SAFETY: fcntl on a pipe kit owns changes only its flags.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
-}
-
-/// Moves what a non-blocking `pipe` holds now into `bytes`, a chunk at least and no more once
-/// `stop` has passed, so a writer that floods it cannot hold kit; drops the pipe at its end.
-fn gather(pipe: &mut Option<impl Read>, bytes: &mut Vec<u8>, stop: Instant) {
-    let mut chunk = [0; 4096];
-    while let Some(reader) = pipe {
-        match reader.read(&mut chunk) {
-            Ok(read @ 1..) => {
-                bytes.extend_from_slice(&chunk[..read]);
-                if Instant::now() >= stop {
-                    return;
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return,
-            _ => *pipe = None,
-        }
-    }
-}
-
-/// `ssh -o BatchMode=yes`, so ssh under `git ls-remote` fails at once where it would ask for
-/// a password or a new host key; None when GIT_SSH_COMMAND, GIT_SSH or core.sshCommand
-/// already says which ssh runs.
-fn ssh_command(root: &Path) -> Option<&'static str> {
-    if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
-        return None;
-    }
-    let mut config = Command::new("git");
-    config.args(["config", "--get", "core.sshCommand"]).current_dir(root).stdin(Stdio::null());
-    let set = config.output().is_ok_and(|output| output.status.success());
-    (!set).then_some("ssh -o BatchMode=yes")
-}
-
 /// An http:// or https:// URL.
 pub fn http_url(url: &str) -> bool {
     let scheme = url::Url::parse(url).map(|parsed| parsed.scheme().to_owned());

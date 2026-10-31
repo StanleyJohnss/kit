@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::output::{missing, print_json, usage};
-use crate::tools;
+use crate::{process, tools};
 
 /// The Gitea repository of the project's origin.
 pub struct Repo {
@@ -392,19 +392,91 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     git_raw(dir, args).map(|out| out.trim().to_owned())
 }
 
-/// The output of a git command in `dir` as it is, or an error with what git said.
+/// The longest a git call that reaches origin (fetch, push, ls-remote) may take: a stalled
+/// proxy or ssh connection would otherwise block kit for good.
+const GIT_REMOTE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Set once a call to origin got no answer: later ones in the run fail at once.
+static ORIGIN_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The output of a git command in `dir` as it is, or an error with what git said. A call that
+/// reaches origin never prompts and runs through `process::run_bounded` within
+/// `GIT_REMOTE_TIMEOUT`, which stops its process group, ssh included.
 pub fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|_| missing("git is not on PATH"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("git {}: {}", args.join(" "), stderr.trim()));
+    let mut command = Command::new("git");
+    command.args(args).current_dir(dir);
+    let what = || format!("git {}", args.join(" "));
+    let (status, out, err) = if matches!(args.first(), Some(&("fetch" | "push" | "ls-remote"))) {
+        if ORIGIN_SILENT.load(std::sync::atomic::Ordering::SeqCst) {
+            let seconds = GIT_REMOTE_TIMEOUT.as_secs();
+            let message =
+                format!("{}: not run, origin gave no answer in {seconds}s before", what());
+            return Err(NoAnswer(message).into());
+        }
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(ssh) = batch_ssh(dir) {
+            command.env("GIT_SSH_COMMAND", ssh);
+        }
+        // git runs out of kit's group: a Ctrl-C or SIGTERM to kit stops it here, and so does
+        // one caught before, which kit has not acted on yet.
+        let signals = process::Signals::catch();
+        let ran = process::run_bounded(&mut command, GIT_REMOTE_TIMEOUT);
+        // Restored first, so a signal after the check takes its old action instead of none.
+        drop(signals);
+        let signal = process::interrupted();
+        if signal != 0 {
+            let _ = writeln!(std::io::stderr(), "kit: interrupted: {}", what());
+            crate::journal::finish(128 + signal);
+            std::process::exit(128 + signal);
+        }
+        let ran = ran.map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => missing("git is not on PATH"),
+            _ => anyhow!("{}: {error}", what()),
+        })?;
+        let Some(status) = ran.status else {
+            ORIGIN_SILENT.store(true, std::sync::atomic::Ordering::SeqCst);
+            let said = ran.said().map(|said| format!(" ({said})")).unwrap_or_default();
+            let seconds = GIT_REMOTE_TIMEOUT.as_secs();
+            return Err(
+                NoAnswer(format!("{}: no answer in {seconds}s{said}, stopped", what())).into()
+            );
+        };
+        (status, ran.out, ran.err)
+    } else {
+        let output =
+            command.stdin(Stdio::null()).output().map_err(|_| missing("git is not on PATH"))?;
+        (output.status, output.stdout, output.stderr)
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err);
+        return Err(anyhow!("{}: {}", what(), stderr.trim()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// A git call to origin that `GIT_REMOTE_TIMEOUT` stopped: what it did on the server is unknown.
+#[derive(Debug)]
+pub struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// `ssh -o BatchMode=yes`, so ssh under git fails at once where it would ask for a password or
+/// a new host key; None when GIT_SSH_COMMAND, GIT_SSH or core.sshCommand already says which
+/// ssh runs.
+pub fn batch_ssh(root: &Path) -> Option<&'static str> {
+    if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
+        return None;
+    }
+    let mut config = Command::new("git");
+    config.args(["config", "--get", "core.sshCommand"]).current_dir(root).stdin(Stdio::null());
+    let set = config.output().is_ok_and(|output| output.status.success());
+    (!set).then_some("ssh -o BatchMode=yes")
 }
 
 /// Fetches `branch` from origin into `refs/remotes/origin/BRANCH` and returns that ref.

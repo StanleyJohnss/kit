@@ -939,3 +939,100 @@ fn info(pid: i32) -> Option<Info> {
         started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
     })
 }
+
+/// What `run_bounded` saw: the leader's status, None when the limit passed or a signal came and
+/// its group was killed, and what it wrote.
+pub struct Bounded {
+    pub status: Option<ExitStatus>,
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+}
+
+impl Bounded {
+    /// The first line it wrote to stderr, which names the cause, such as ssh's refused
+    /// connection.
+    pub fn said(&self) -> Option<String> {
+        let err = String::from_utf8_lossy(&self.err);
+        err.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned)
+    }
+}
+
+/// How long kit reads what a program wrote after it exited, as output an ssh master holds open.
+const OUTPUT_GRACE: Duration = Duration::from_millis(200);
+
+/// Runs `command`, with stdin from /dev/null and its output read without blocking, as the
+/// leader of a process group of its own, until it exits, `limit` passes or a `Signals` guard
+/// catches a signal (`interrupted` is set); then SIGKILL ends the group. Output still open `OUTPUT_GRACE` after the leader exited, as an ssh master's, is
+/// dropped, and what the leader left running goes on. Spawn on the thread that waits, as
+/// `own_group` asks.
+pub fn run_bounded(command: &mut Command, limit: Duration) -> io::Result<Bounded> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = own_group(command).spawn()?;
+    // The pipes are read without blocking on this thread, so dropping them ends the reads.
+    let (mut out_pipe, mut err_pipe) = (child.stdout.take(), child.stderr.take());
+    let fds =
+        [out_pipe.as_ref().map(AsRawFd::as_raw_fd), err_pipe.as_ref().map(AsRawFd::as_raw_fd)];
+    fds.into_iter().flatten().for_each(nonblocking);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let until = Instant::now() + limit;
+    let mut exited = None;
+    let status = loop {
+        let stop = exited.map_or(until, |(_, at)| at + OUTPUT_GRACE);
+        gather(&mut out_pipe, &mut out, stop);
+        gather(&mut err_pipe, &mut err, stop);
+        match exited {
+            Some((status, at)) => {
+                let closed = out_pipe.is_none() && err_pipe.is_none();
+                if closed || Instant::now() >= at + OUTPUT_GRACE {
+                    break Some(status);
+                }
+            }
+            None => match child.try_wait()? {
+                Some(status) => {
+                    exited = Some((status, Instant::now()));
+                    continue;
+                }
+                None if Instant::now() < until && interrupted() == 0 => {}
+                // Only a leader not yet reaped holds its group id, so only then is it signalled.
+                None => {
+                    signal_group(child.id() as i32, libc::SIGKILL);
+                    let _ = child.wait();
+                    gather(&mut err_pipe, &mut err, Instant::now());
+                    break None;
+                }
+            },
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    Ok(Bounded { status, out, err })
+}
+
+/// Sets O_NONBLOCK on `fd`.
+fn nonblocking(fd: std::os::fd::RawFd) {
+    // SAFETY: fcntl on a pipe kit owns changes only its flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Moves what a non-blocking `pipe` holds now into `bytes`, a chunk at least and no more once
+/// `stop` has passed, so a writer that floods it cannot hold kit; drops the pipe at its end.
+fn gather(pipe: &mut Option<impl io::Read>, bytes: &mut Vec<u8>, stop: Instant) {
+    let mut chunk = [0; 4096];
+    while let Some(reader) = pipe {
+        match reader.read(&mut chunk) {
+            Ok(read @ 1..) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                if Instant::now() >= stop {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+            _ => *pipe = None,
+        }
+    }
+}
