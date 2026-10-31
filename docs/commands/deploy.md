@@ -10,8 +10,10 @@ refuses while a switch still runs on the host. A release is a directory in `rele
 a name kit gives, `YYYYMMDDTHHMMSSZ-SHA`: `list`, `rollback` and pruning see no other.
 In a sub-project (a folder below the git toplevel with its own `kit.toml`) `kit deploy` covers
 that folder alone: `paths`, `build`, `publish` and `health_cacert` are relative to it, the
-release holds HEAD's files below it with paths relative to it, and the check for uncommitted
-changes looks only at it.
+release holds HEAD's files below it with paths relative to it (`kit ssh diff` compares it with
+`HEAD:FOLDER`), and the check for uncommitted changes looks only at it, also for a `build`
+that reads files outside it. It needs git 2.41 or later, whose `git archive` packs the folder
+it runs in, and a folder HEAD holds; a `paths` entry with `..`, `:/` or `:(top)` exits 2.
 
 ```toml
 [deploy]
