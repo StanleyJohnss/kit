@@ -38,7 +38,8 @@ use chromiumoxide::cdp::browser_protocol::page::{
     RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams, Viewport,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
-    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
+    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown,
+    RemoteObject, RemoteObjectSubtype,
 };
 use chromiumoxide::error::CdpError;
 use chromiumoxide::layout::Point;
@@ -696,6 +697,8 @@ fn remote_text(object: &RemoteObject) -> String {
     match &object.value {
         Some(serde_json::Value::String(text)) => text.clone(),
         Some(value) => value.to_string(),
+        // A null's value reads back as none, and it has no description.
+        None if object.subtype == Some(RemoteObjectSubtype::Null) => "null".to_owned(),
         None => object.description.clone().unwrap_or_default(),
     }
 }

@@ -135,9 +135,13 @@ impl Tab {
             inner.scripts.push((id.clone(), source));
             id
         };
-        if let Err(error) = self.bootstrap().await {
+        let deadline = self.deadline.max(Instant::now() + GRACE);
+        if let Err(error) = self.bootstrap(deadline).await {
             self.state.lock().scripts.retain(|(added, _)| *added != id);
-            let _ = self.bootstrap().await;
+            // A WebKit that did not answer in time will not answer the rollback either.
+            if !format!("{error:#}").contains(TIMED_OUT) {
+                let _ = self.bootstrap(Instant::now() + Duration::from_secs(2)).await;
+            }
             return Err(error);
         }
         Ok(id)
@@ -146,19 +150,18 @@ impl Tab {
     /// Removes a script `add_script` added, so later documents no longer run it.
     pub async fn remove_script(&self, id: &str) -> Result<()> {
         self.state.lock().scripts.retain(|(added, _)| added != id);
-        self.bootstrap().await
+        self.bootstrap(self.deadline.max(Instant::now() + GRACE)).await
     }
 
     /// Gives every target of the tab, a provisional one too, the bootstrap script with the
-    /// scripts added now. WebKit keeps one such script per target, so each change sends it
-    /// whole; a target that is gone needs none.
-    async fn bootstrap(&self) -> Result<()> {
+    /// scripts added now, answered by `deadline`. WebKit keeps one such script per target, so
+    /// each change sends it whole; a target that is gone needs none.
+    async fn bootstrap(&self, deadline: Instant) -> Result<()> {
         let proxy = self.proxy()?;
         let (source, targets) = {
             let inner = self.state.lock();
             (self.state.source(&inner), inner.targets.iter().cloned().collect::<Vec<_>>())
         };
-        let deadline = self.deadline.max(Instant::now() + GRACE);
         let send = async |target: String| {
             let params = json!({ "source": source });
             let method = "Page.setBootstrapScript";
@@ -296,6 +299,9 @@ impl Tab {
 
 /// How long a script kit runs past the command's deadline may take.
 const GRACE: Duration = Duration::from_secs(10);
+
+/// The pipe's error for a call WebKit did not answer by its deadline.
+const TIMED_OUT: &str = "WebKit did not answer";
 
 /// What `listen` keeps of the tab's targets to report WebKit's events as `net::Event`s. A
 /// request id is its target's own, so `listen` names each one with its target.
@@ -503,13 +509,16 @@ fn error_line(message: &Value) -> Option<String> {
         }
         // The text holds the first argument alone.
         Some("console-api") => {
-            // As Chromium's `remote_text`: a value that is there, null among them, else the
-            // description.
-            let part = |object: &Value| match object.get("value") {
-                Some(Value::String(text)) => text.clone(),
-                Some(value) => value.to_string(),
-                None if object["subtype"] == "null" => "null".to_owned(),
-                None => object["description"].as_str().unwrap_or_default().to_owned(),
+            // As Chromium's `remote_text`: a string, else the description, which NaN and the
+            // infinities have with a null value, else the value; null without either.
+            let part = |object: &Value| match (object.get("value"), object["description"].as_str())
+            {
+                (Some(Value::String(text)), _) => text.clone(),
+                (_, Some(description)) => description.to_owned(),
+                (Some(Value::Null), None) => "null".to_owned(),
+                (Some(value), None) => value.to_string(),
+                (None, None) if object["subtype"] == "null" => "null".to_owned(),
+                (None, None) => String::new(),
             };
             let parameters = message["parameters"].as_array();
             let parts = parameters

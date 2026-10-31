@@ -1472,15 +1472,11 @@ pub fn cookies_for(setup: &Setup, engine: Engine, url: &str) -> Result<Vec<Cooki
     let cookie = |(name, value): &(String, String)| {
         if !secure && prefixed(name, &SECURE_PREFIXES) {
             let origin = parsed.origin().ascii_serialization();
-            let error = match engine {
-                Engine::Chromium => {
-                    format!("[page] cookies: {name} needs https or a loopback host, not {origin}")
-                }
-                Engine::Webkit => {
-                    format!("[page] cookies: {name} needs https under WebKit, not {origin}")
-                }
+            let needs = match engine {
+                Engine::Chromium => "https or a loopback host",
+                Engine::Webkit => "https under WebKit",
             };
-            return Err(usage(error));
+            return Err(usage(format!("[page] cookies: {name} needs {needs}, not {origin}")));
         }
         let http_only = prefixed(name, &HTTP_ONLY_PREFIXES);
         let (url, name, value) = (url.to_owned(), name.clone(), value.clone());
