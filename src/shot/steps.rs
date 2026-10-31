@@ -228,7 +228,7 @@ impl Steps {
     }
 
     /// Adds what the steps ask of the engines to the run's `asks`: each viewport step's size at
-    /// every view's device pixel ratio.
+    /// every view's device pixel ratio, and the routes that answer with a redirect.
     pub fn asks(&self, asks: &mut page::Asks) {
         let mut sized = Vec::new();
         for step in self.stages.iter().flat_map(|stage| &stage.steps) {
@@ -237,6 +237,11 @@ impl Steps {
             }
         }
         asks.views.extend(sized);
+        for (number, shown, route) in &self.routes {
+            if route.redirects() {
+                asks.redirects.push(format!("step {number} ({shown})"));
+            }
+        }
     }
 
     /// The end of a view's run, `--timeout` for each stage. A `--timeout` the clock holds once
@@ -773,7 +778,8 @@ struct Run<'a> {
     /// The view in messages: `390px` or `390px dark`.
     name: String,
     dir: &'a Path,
-    /// `-WIDTH` with several widths and `-light` or `-dark` with several schemes.
+    /// `-WIDTH` with several widths, `-light` or `-dark` with several schemes, and the
+    /// engine's suffix.
     suffix: String,
     out: &'a RefCell<Vec<Entry>>,
     /// The captures written and where their lines start in `out`: with `--look` a capture's
@@ -834,6 +840,7 @@ pub async fn run(
         if schemes.len() > 1 {
             suffix.push_str(if view.dark { "-dark" } else { "-light" });
         }
+        suffix.push_str(browser.engine().suffix());
         let name = format!("{}px{}", view.width, if view.dark { " dark" } else { "" });
         let view = Cell::new(view);
         let run = Run {

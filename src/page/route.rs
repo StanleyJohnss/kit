@@ -43,6 +43,11 @@ impl Route {
         Ok(Route { pattern, reply, delay, tally: Mutex::default() })
     }
 
+    /// Whether the route answers with a 3xx status, which WebKit's interception cannot.
+    pub fn redirects(&self) -> bool {
+        matches!(self.reply, Some(Reply::Fulfill { status: 300..=399, .. }))
+    }
+
     /// What the route did so far.
     pub fn tally(&self) -> Tally {
         self.tally.lock().unwrap().0

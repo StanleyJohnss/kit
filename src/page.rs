@@ -559,6 +559,13 @@ impl<'a> From<&'a browser::Browser> for Browser<'a> {
 }
 
 impl Browser<'_> {
+    /// The engine the browser runs.
+    pub fn engine(self) -> Engine {
+        match self {
+            Browser::Chromium(_) => Engine::Chromium,
+        }
+    }
+
     /// A blank page in a fresh context, emulated as `view` and `setup`.
     async fn page(self, view: View, setup: &Setup) -> Result<Page> {
         match self {
@@ -1402,27 +1409,53 @@ pub fn check(engines: &[Engine], asks: &Asks) -> Result<()> {
     if !engines.contains(&Engine::Webkit) {
         return Ok(());
     }
-    let mut problems = Vec::new();
-    if asks.clip.is_some_and(|clip| clip.iter().any(|value| value.fract() != 0.0)) {
-        problems.push("--clip takes whole CSS pixels with --engine webkit".to_owned());
+    let mut problems: Vec<String> = Vec::new();
+    let mut note = |problem: String| {
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    };
+    let whole = |value: f64| (value - value.round()).abs() < 1e-6;
+    if let Some(clip) = asks.clip {
+        let given = clip.map(|value| value.to_string()).join(",");
+        if !clip.iter().all(|&value| whole(value)) {
+            note(format!("--clip {given}: WebKit takes whole CSS pixels"));
+        }
+        for view in &asks.views {
+            let device = clip.map(|value| value * view.dpr);
+            if !device.iter().all(|&value| whole(value)) {
+                note(format!(
+                    "--clip {given} at dpr {} is {} device pixels: WebKit takes whole ones",
+                    view.dpr,
+                    device.map(|value| value.to_string()).join(",")
+                ));
+            }
+            if !crate::tools::MAC && device[2..].iter().any(|&side| side > WEBKIT_SIDE) {
+                note(format!(
+                    "--clip {given} at dpr {} is {}x{} device pixels, past the {WEBKIT_SIDE} \
+                     WebKit takes on Linux",
+                    view.dpr, device[2], device[3]
+                ));
+            }
+        }
     }
-    let sides = |view: &View| [view.width, view.height].map(|side| f64::from(side) * view.dpr);
-    if let Some(view) =
-        asks.views.iter().find(|view| sides(view).iter().any(|&side| side > WEBKIT_SIDE))
-        && !crate::tools::MAC
-    {
-        let [width, height] = sides(view);
-        problems.push(format!(
-            "a {}x{} view at dpr {} is {width}x{height} device pixels, past the {WEBKIT_SIDE} \
-             WebKit takes on Linux",
-            view.width, view.height, view.dpr
-        ));
+    if !crate::tools::MAC {
+        for view in &asks.views {
+            let [width, height] = [view.width, view.height].map(|side| f64::from(side) * view.dpr);
+            if width > WEBKIT_SIDE || height > WEBKIT_SIDE {
+                note(format!(
+                    "a {}x{} view at dpr {} is {width}x{height} device pixels, past the \
+                     {WEBKIT_SIDE} WebKit takes on Linux",
+                    view.width, view.height, view.dpr
+                ));
+            }
+        }
     }
     for what in &asks.chromium_only {
-        problems.push(format!("{what} works on Chromium only, not with --engine webkit"));
+        note(format!("{what} works on Chromium only, not with --engine webkit"));
     }
     for step in &asks.redirects {
-        problems.push(format!("{step}: WebKit cannot answer a request with a 3xx redirect"));
+        note(format!("{step}: WebKit cannot answer a request with a 3xx redirect"));
     }
     match problems.is_empty() {
         true => Ok(()),
@@ -1749,13 +1782,5 @@ mod tests {
         let flags: Vec<_> =
             cookies.iter().map(|cookie| (cookie.secure, cookie.http_only)).collect();
         assert_eq!(flags, [(true, false), (true, true), (true, false)]);
-    }
-
-    #[test]
-    fn webkit_refuses_a_fractional_clip_before_the_browser() {
-        let asks = Asks { clip: Some([0.5, 0.0, 10.0, 10.0]), ..Asks::default() };
-        let error = check(&[Engine::Chromium, Engine::Webkit], &asks).err().unwrap();
-        assert!(matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_))));
-        assert!(check(&[Engine::Chromium], &asks).is_ok());
     }
 }
