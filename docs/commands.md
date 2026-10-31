@@ -684,20 +684,24 @@ The actions:
 - `dispatch = "input"` with `on = "CSS"` sends a bubbling event to the element.
 - `swipe = "CSS"` with `to = "left"`, `"right"`, `"up"` or `"down"` touches the visible element
   and moves the finger that way in ten moves a frame apart, centred on its middle, over
-  `distance = PX` or 3/4 of its width or height, then lifts it: touch and pointer events, as a
-  carousel or a sheet takes them. It needs `--mobile`, which gives the page touch.
-- `drag = "CSS"` with `to = "CSS"` presses the mouse in the middle of the visible element,
-  brings the second one into view, moves there in ten moves and lets go, as Playwright's
-  `dragTo` does. A `draggable` element's HTML drag goes on as `dragenter`, `dragover` and
-  `drop` with the data its `dragstart` set.
+  `distance = PX` (CSS pixels, at any zoom) or 3/4 of its width or height, kept inside the
+  screen, then lifts it: touch and pointer events, as a carousel or a sheet takes them. It
+  needs `--mobile`, which gives the page touch.
+- `drag = "CSS"` with `to = "CSS"` presses the mouse in the middle of the visible element once
+  the second one can be reached, brings that one into view, moves there in ten moves and lets
+  go, as Playwright's `dragTo` does; a move that fails lets go where the mouse got to. A
+  `draggable` element's HTML drag goes on as `dragenter`, `dragover` and `drop` with the data
+  its `dragstart` set.
 - `pinch = "CSS"` with `scale = F` pinches at the middle of the visible element until the
   page's zoom changed by F (2 zooms in, 0.5 out), with or without `--mobile`.
 - `upload = "CSS"` with `files = ["PATH", ...]`, relative to the steps file, sets the files of
   a file input, shown or not, once it is enabled; the input gets its input and change events.
   Several files need its `multiple`, or the step fails.
-- `clipboard = "..."` writes the text to the clipboard, which a paste (`press = "Control+V"`)
-  then types. A file with `clipboard` or `expect-clipboard` lets its pages read and write the
-  clipboard, as a user who allowed it would.
+- `clipboard = "..."` writes the text to the clipboard, which a paste then types:
+  `press = "Control+V"` on Linux, `press = "Meta+V"` on the Mac. A file with `clipboard` or
+  `expect-clipboard` lets its pages read and write the clipboard, as a user who allowed it
+  would, and empties it at the start of each view. The browser has one clipboard for all its
+  tabs, so another kit run in the same browser at the same time may overwrite it.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
   as back to a `#fragment`, waits for no load.

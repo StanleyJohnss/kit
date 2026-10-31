@@ -764,9 +764,10 @@ impl Page {
         tab.mouse(kind, at, down).await
     }
 
-    /// Moves the mouse that `mouse` pressed at `from` to `to` and lets it go there.
-    pub async fn drag(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
-        self.chromium("drag")?.drag(from, to).await
+    /// Moves the mouse that `mouse` pressed at `from` to `to` and lets it go there, or where it
+    /// got to when a move fails; a drag the page started waits for Chromium until `deadline`.
+    pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
+        self.chromium("drag")?.drag(from, to, deadline).await
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.

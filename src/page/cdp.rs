@@ -264,23 +264,25 @@ impl Tab {
     /// Moves the pressed mouse from `from` to `to` in `MOVES` steps and lets it go there, as
     /// Playwright's dragTo does. A drag the page starts, as a `draggable` element does, goes on
     /// as drag events, since headless Chromium runs no drag of its own.
-    pub async fn drag(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
-        let mut intercepted = self.page.event_listener::<EventDragIntercepted>().await?;
-        self.page.execute(SetInterceptDragsParams::new(true)).await?;
+    pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
+        let (mut last, mut data): (_, Option<DragData>) = (from, None);
         let result = async {
+            let mut intercepted = self.page.event_listener::<EventDragIntercepted>().await?;
+            self.page.execute(SetInterceptDragsParams::new(true)).await?;
             self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
-            let mut data: Option<DragData> = None;
             for at in moves(from, to) {
                 if let Some(data) = &data {
                     self.drag_event(DispatchDragEventType::DragOver, at, data).await?;
+                    last = at;
                     continue;
                 }
                 self.mouse(DispatchMouseEventType::MouseMoved, at, true).await?;
+                last = at;
                 let started = self.evaluate("window.kitDragged?.() ?? false".into()).await;
                 if started.map_err(|(stop, _)| stop)? != serde_json::Value::Bool(true) {
                     continue;
                 }
-                let wait = tokio::time::timeout(Duration::from_secs(5), intercepted.next());
+                let wait = tokio::time::timeout_at(deadline.into(), intercepted.next());
                 let Ok(Some(event)) = wait.await else {
                     return Err(Stop::Failed(anyhow!("the page started a drag Chromium kept")));
                 };
@@ -293,6 +295,13 @@ impl Tab {
             }
         }
         .await;
+        // A drag cut short lets the button go where the mouse got to.
+        if result.is_err() {
+            if let Some(data) = &data {
+                let _ = self.drag_event(DispatchDragEventType::DragCancel, last, data).await;
+            }
+            let _ = self.mouse(DispatchMouseEventType::MouseReleased, last, false).await;
+        }
         let _ = self.evaluate("window.kitDragged?.(true)".into()).await;
         let _ = self.page.execute(SetInterceptDragsParams::new(false)).await;
         result

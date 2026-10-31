@@ -1100,7 +1100,10 @@ async fn run_view(
         }
         let warnings = prelude.run(tab, (Instant::now() + timeout).min(deadline)).await?;
         notes.borrow_mut().extend(warnings);
-        for stage in &run.steps.stages {
+        for (index, stage) in run.steps.stages.iter().enumerate() {
+            // The browser's one clipboard may hold an earlier view's or run's text, and a blank
+            // tab has no clipboard to empty it through.
+            let clear = index == 0 && run.steps.clipboard;
             let load = Load {
                 url: stage.url.clone(),
                 wait_for: run.plan.load.wait_for.clone(),
@@ -1113,6 +1116,10 @@ async fn run_view(
             // Whether the stage's steps ended, and the failure of the step that ended them.
             let ended = RefCell::new(None);
             let work = async |page: &Page, watch: &Watch| {
+                if clear {
+                    let empty = "navigator.clipboard.writeText('').then(() => true)";
+                    let _: bool = evaluate(page, empty.into()).await?;
+                }
                 let result = run.stage(page, watch, stage).await;
                 if let Ok(value) = &result {
                     ended.replace(Some(value.as_ref().err().map(|error| format!("{error:#}"))));
@@ -1468,14 +1475,20 @@ impl Run<'_> {
                 tick(page, watch, target, *checked, deadline, step.timeout, now).await?
             }
             Action::Swipe(target, [right, down], distance) => {
-                let [x, y, width, height]: [f64; 4] =
+                let [x, y, width, height, wide, high]: [f64; 6] =
                     find(page, Some(watch), target, SWIPE, deadline, None).await?;
                 let length = distance.unwrap_or(0.75 * if *down == 0.0 { width } else { height });
-                let [dx, dy] = [right * length / 2.0, down * length / 2.0];
+                let [dx, dy] = [right, down].map(|way| way * length / 2.0);
+                // The finger stays on the screen.
+                let [right, bottom] = [wide, high].map(|side| (side - 1.0).max(0.0));
+                let inside = |[x, y]: [f64; 2]| [x.clamp(0.0, right), y.clamp(0.0, bottom)];
                 now();
-                page.swipe([x - dx, y - dy], [x + dx, y + dy]).await?;
+                page.swipe(inside([x - dx, y - dy]), inside([x + dx, y + dy])).await?;
             }
             Action::Drag(from, to) => {
+                // A target that cannot be reached fails the step before the button goes down,
+                // so the release does not land on the source as a click.
+                let _: [f64; 2] = find(page, Some(watch), to, HOVER, deadline, None).await?;
                 let start: [f64; 2] = find(page, Some(watch), from, HOVER, deadline, None).await?;
                 now();
                 page.mouse(start, true).await?;
@@ -1488,12 +1501,13 @@ impl Run<'_> {
                         return Err(stop);
                     }
                 };
-                page.drag(start, end).await?;
+                page.drag(start, end, deadline).await?;
             }
             Action::Pinch(target, scale) => {
-                let at: [f64; 2] = find(page, Some(watch), target, HOVER, deadline, None).await?;
+                let [x, y, ..]: [f64; 6] =
+                    find(page, Some(watch), target, SWIPE, deadline, None).await?;
                 now();
-                page.pinch(at, *scale).await?;
+                page.pinch([x, y], *scale).await?;
             }
             Action::Upload(target, files) => {
                 let script = UPLOAD.replace("FILES", &files.len().to_string());
@@ -1822,8 +1836,13 @@ async fn expect(
             serde_json::json!({ "kind": "clipboard", "text": text, "exact": exact })
         }
     };
+    // Only the clipboard is read through a promise.
+    let (wrap, wait) = match check {
+        Check::Clipboard(..) => ("async ", "await "),
+        _ => ("", ""),
+    };
     let script = format!(
-        "(async () => {{\n  const check = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n  const seen = await (async () => {{\n{CHECK}\n}})();\n  if (!seen[0] && unsearched) seen[1] += ` (${{unsearched}})`;\n  return seen;\n}})()"
+        "({wrap}() => {{\n  const check = {json};\n{SHOWN}\n{DEEP}\n{DESCRIBE}\n  const seen = {wait}(() => {{\n{CHECK}\n}})();\n  if (!seen[0] && unsearched) seen[1] += ` (${{unsearched}})`;\n  return seen;\n}})()"
     );
     loop {
         if watch.pending().is_some() {
@@ -1888,13 +1907,11 @@ const CHECK: &str = r#"  // innerText gives a hidden element's whole text and le
       if (!rendered(scope)) return [false, `${describe(scope)} is hidden`];
       return compare(flat(`${scope.innerText} ${shadowText(scope)}`), 'the text');
     }
-    case 'clipboard': {
-      try {
-        return compare(flat(await navigator.clipboard.readText()), 'the clipboard');
-      } catch (error) {
-        return [false, `the clipboard cannot be read: ${error.message}`];
-      }
-    }
+    case 'clipboard':
+      return navigator.clipboard.readText().then(
+        (text) => compare(flat(text), 'the clipboard'),
+        (error) => [false, `the clipboard cannot be read: ${error.message}`],
+      );
     case 'url':
       return [new RegExp(check.pattern).test(location.href), location.href];
     case 'count': {
@@ -2011,11 +2028,14 @@ const CLICK: &str = "if (!shown(element)) return null;
 const HOVER: &str = "if (!shown(element)) return null;
   return point();";
 
-/// The middle of a visible element for a finger, as `HOVER`, and its width and height.
+/// The middle of a visible element for a finger, as `HOVER` finds it, and the element's and the
+/// visual viewport's width and height, all in CSS pixels of the visual viewport: touch events
+/// take its CSS pixels at any zoom.
 const SWIPE: &str = "if (!shown(element)) return null;
   const at = point();
   const box = element.getBoundingClientRect();
-  return at && [...at, box.width * visualViewport.scale, box.height * visualViewport.scale];";
+  const view = visualViewport;
+  return at && [...at.map((side) => side / view.scale), box.width, box.height, view.width, view.height];";
 
 /// Keeps a file input, shown or not, as `kitUpload` for its files once it is enabled; the
 /// value is an error or empty. FILES is the number of files.
