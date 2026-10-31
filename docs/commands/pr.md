@@ -370,10 +370,11 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
     (`https://user:pass@host` as `https://***@host`; a path's `@` may be masked too);
   - the value of each `-H` or `--header` argument, its name kept (`Name: ***`);
   - credential headers anywhere: `Authorization:`, `Proxy-Authorization:`, `Cookie:`,
-    `Set-Cookie:`, `Password:`, `Passwd:`, `Secret:` and any name that joins a secret's word
-    below to another with `-` or `_` (`X-Api-Key:`, `auth_token:`), the value to the end of the
-    line; a lone word such as `token:` or `authentication:` stays, so a message such as
-    `reading the tea token: …` keeps its cause;
+    `Set-Cookie:`, any name holding `secret`, `password`, `passwd`, `pwd`, `api_key`, `api-key`
+    or `access_key` (`Api-Key:`, `X-Api-Key:`), and any name that joins `token` or `auth` to
+    another word with `-` or `_` (`X-Auth-Token:`, `auth_token:`), the value to the end of the
+    line; a lone `token:` or `authentication:` stays, so a message such as `reading the tea
+    token: …` keeps its cause;
   - `NAME=value` where NAME holds `token`, `secret`, `password`, `passwd`, `pwd`, `api_key`,
     `api-key`, `access_key` or `auth`, in arguments, environment words and URL queries, the
     value to white space or a quote (`?token=abc&b=2` as `?token=***`);

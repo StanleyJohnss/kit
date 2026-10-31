@@ -569,8 +569,11 @@ impl Last {
     /// line and last stderr lines.
     fn new(project: &str, entry: journal::Entry) -> Last {
         let entry = entry.redacted();
-        let command: Vec<String> =
+        let mut command: Vec<String> =
             std::iter::once("kit".into()).chain(entry.args.iter().map(|arg| word(arg))).collect();
+        if entry.more > 0 {
+            command.push(format!("…{} more", entry.more));
+        }
         let command = command.join(" ");
         let time = journal::local_time(entry.time);
         let mut lines = vec![format!("$ {command}")];

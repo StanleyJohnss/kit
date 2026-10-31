@@ -27,7 +27,7 @@ const LINES: usize = 20;
 const LINE_CHARS: usize = 400;
 /// The characters an entry keeps of each argument, so a long `--body` or `--sql` stays small,
 /// and the arguments it keeps, so a call over many paths stays small too.
-pub const ARG_CHARS: usize = 300;
+const ARG_CHARS: usize = 300;
 const ARGS: usize = 100;
 /// The newest entries the journal keeps, within this many bytes.
 const ENTRIES: usize = 100;
@@ -45,9 +45,12 @@ pub struct Entry {
     pub time: u64,
     /// The arguments after the program's name, secrets masked, each cut to `ARG_CHARS`.
     pub args: Vec<String>,
-    /// Whether an argument was cut.
+    /// Whether an argument was cut, or arguments were left out.
     #[serde(default)]
     pub cut: bool,
+    /// The arguments left out past the first `ARGS`.
+    #[serde(default)]
+    pub more: usize,
     pub exit: i32,
     pub project: Option<Place>,
     pub stderr: Vec<String>,
@@ -106,6 +109,7 @@ pub fn start(project: Option<&Project>) {
         time: 0,
         args: Vec::new(),
         cut: false,
+        more: 0,
         exit: 0,
         project: Some(Place {
             name: project.name.clone(),
@@ -131,12 +135,9 @@ pub fn finish(code: i32) {
     // Masked before the cut, which could otherwise split a secret from what marks it.
     let args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
     let mut args = mask_args(args.collect());
-    entry.cut = args.len() > ARGS || args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
-    if args.len() > ARGS {
-        let more = args.len() - ARGS;
-        args.truncate(ARGS);
-        args.push(format!("…{more} more"));
-    }
+    entry.more = args.len().saturating_sub(ARGS);
+    args.truncate(ARGS);
+    entry.cut = entry.more > 0 || args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
     entry.args = args.iter().map(|arg| cut(arg, ARG_CHARS)).collect();
     entry.stderr = TAIL.lock().map(|tail| tail.iter().cloned().collect()).unwrap_or_default();
     let _ = write(&entry);
@@ -239,12 +240,14 @@ const SECRET: &str = r"(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?
 static URL_USER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^\s"'`]*@"#).expect("the pattern compiles")
 });
-/// A header that carries a credential, and its value to the end of the line or a quote. A name
-/// built of a secret's word alone is masked only as `password`, `passwd` or `secret`, so a
-/// message such as `reading the tea token: …` keeps its cause.
+/// A header that carries a credential, and its value to the end of the line or a quote. `token`
+/// and `auth` count only joined to another word by `-` or `_`, so a message such as `reading
+/// the tea token: …` or `authentication: …` keeps its cause.
 static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    let strong = r"(?:secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key)";
+    let weak = r"(?:token|auth)";
     let name = format!(
-        r"(?:proxy-)?authorization|(?:set-)?cookie|passw(?:or)?d|secret|[a-z0-9]*[_-][a-z0-9_-]*{SECRET}[a-z0-9_-]*|[a-z0-9_-]*{SECRET}[a-z0-9]*[_-][a-z0-9_-]*"
+        r"(?:proxy-)?authorization|(?:set-)?cookie|[a-z0-9_-]*{strong}[a-z0-9_-]*|[a-z0-9]*[_-][a-z0-9_-]*{weak}[a-z0-9_-]*|[a-z0-9_-]*{weak}[a-z0-9]*[_-][a-z0-9_-]*"
     );
     Regex::new(&format!(r#"(?i)\b({name})([ \t]*:[ \t]*)[^\s"'][^\r\n"']*"#))
         .expect("the pattern compiles")
@@ -350,7 +353,7 @@ mod tests {
             mask("kit: GET http://u@h:80/ failed; Proxy-Authorization: Basic eA== was refused"),
             "kit: GET http://***@h:80/ failed; Proxy-Authorization: ***"
         );
-        let cause = "kit: reading the tea token: No such file; X-Api-Key: k";
-        assert_eq!(mask(cause), "kit: reading the tea token: No such file; X-Api-Key: ***");
+        let cause = "kit: reading the tea token: No such file; Api-Key: k";
+        assert_eq!(mask(cause), "kit: reading the tea token: No such file; Api-Key: ***");
     }
 }
