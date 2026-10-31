@@ -533,8 +533,8 @@ fn context(ctx: &Ctx, appended: &mut Appended) {
 /// its command line, exit code, time and last stderr lines. Exits 2 when there is none.
 fn last_failure(ctx: &Ctx, appended: &mut Appended) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| usage("--last: not in a project"))?;
-    let entry = journal::last_failure(&project.name).context("reading kit's journal")?;
-    let Some(entry) = entry else {
+    let entry = journal::last_failure(project).context("reading kit's journal")?;
+    let Some(entry) = entry.map(journal::Entry::redacted) else {
         return Err(usage(format!(
             "--last: no failed kit call recorded in {} on this machine; nothing was filed",
             project.name
@@ -571,10 +571,14 @@ fn last_failure(ctx: &Ctx, appended: &mut Appended) -> Result<()> {
     Ok(())
 }
 
-/// `arg` as a shell reads it back, quoted only when it has to be.
+/// `arg` as a shell reads it back, quoted only when it has to be. A word that starts with `=`,
+/// `:` or another character outside `[A-Za-z0-9_./-]` is quoted too: zsh expands a leading
+/// `=` into a program's path.
 fn word(arg: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c);
-    if !arg.is_empty() && arg.chars().all(plain) { arg.to_owned() } else { quote(arg) }
+    let first = |c: char| c.is_ascii_alphanumeric() || "_./-".contains(c);
+    let bare = arg.starts_with(first) && arg.chars().all(plain);
+    if bare { arg.to_owned() } else { quote(arg) }
 }
 
 /// Where the bug was found: the current project's slug, or its name without an origin, and

@@ -1,5 +1,6 @@
 /// kit's `eprintln!`, which shadows std's in every module declared below: it also keeps the
-/// line for the journal of kit's calls (journal.rs), and does not panic when stderr is gone.
+/// line for the journal of kit's failed calls (journal.rs), and does not panic when stderr is
+/// gone.
 macro_rules! eprintln {
     () => {
         $crate::journal::eprint(::std::format_args!(""))

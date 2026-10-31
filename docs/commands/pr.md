@@ -314,24 +314,34 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   prints it after the result line as `appended: kit …; system …; host …; project …`, and
   `--json` adds it as the `appended` object.
 - `--last` adds, above that list, the newest kit call that failed (exited other than 0) in the
-  current project on this machine: a line with the project, host, local time and exit code,
-  and a `text` block with `$ kit ARGS` and the call's last stderr lines. It goes to any
-  repository. kit prints `appended: the failed call kit ARGS (exit N at TIME, N stderr
-  lines)`, and `--json` adds `appended.last` (`command`, `exit`, `time`, `root`, `stderr`).
-  Outside a project, or with no failure recorded, it exits 2 and files nothing.
-- The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600): one JSON line per
-  call with its arguments, exit code, time, project (name and root) and last 20 lines of
-  stderr, 400 characters each at most. A project is matched by name, so a repository's
-  worktrees share their failures. Past 200 entries or 256 KiB kit drops the oldest down to
-  three quarters of that, under the flock `<state>/journal.lock`; a kit that cannot take it in
-  2 s leaves its entry out. `kit issue file` itself, the hidden browser keeper and calls that
-  clap refuses (bad arguments, `--help`, `--version`) stay out, and so does a call that panics;
-  an interrupted call is in with its exit code, 128 plus the signal. The stderr lines are
-  those kit itself writes with `eprintln!`, which main.rs replaces for every module so it also
-  keeps the line, its final error among them. Lines kit writes with `writeln!` to stderr
-  (`kit: interrupted` and some warnings) and the stderr of programs it runs are not kept: kit
-  never redirects its own stderr, so a server, browser or ssh master it leaves running holds
-  no pipe of kit's. Writing the journal never changes kit's output or exit code.
+  current project on this machine: a line with the project, host, local time it ended and exit
+  code, and a `text` block with `$ kit ARGS` and the call's last stderr lines. It goes to any
+  repository, so it masks secrets first: the user info of URLs in the arguments and stderr
+  lines (`https://user:pass@host` as `https://***@host`) and the value of each `--header`
+  (`Name: ***`). An argument that starts with a character outside `[A-Za-z0-9_./-]` (zsh
+  expands a leading `=`) or holds other than `[A-Za-z0-9_./:=@%+,-]` is single-quoted. kit
+  prints `appended: the failed call kit ARGS (exit N at TIME, N stderr lines)`, and `--json`
+  adds `appended.last` (`command`, `exit`, `time`, `root`, `stderr`). Outside a project, or
+  with no failure recorded, it exits 2 and files nothing.
+- The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600), which keeps only
+  failed calls: a call that exits 0 neither reads nor writes it, and the failures of one
+  project survive the successes of every other on the machine. One JSON line per failure
+  holds its arguments (300 characters each at most, then `…`), exit code, the time it ended,
+  project (name, root and origin's slug) and last 20 lines of stderr, 400 characters each at
+  most. A project is matched by name and, when the entry and the project both have one, by
+  slug, so two repositories' sub-projects named alike stay apart and a repository's worktrees,
+  named after its main worktree, share their failures. Past 100 entries or 256 KiB kit drops
+  the oldest down to three quarters of that, under the flock `<state>/journal.lock`; a kit
+  that cannot take it in 2 s leaves its entry out. A journal that is not valid UTF-8, such as
+  one a kit killed mid-write left, is read with the bad bytes replaced, so it stays bounded.
+  `kit issue file` itself, the hidden browser keeper and calls that clap refuses (bad
+  arguments, `--help`, `--version`) stay out, and so does a call that panics; an interrupted
+  call is in with its exit code, 128 plus the signal. The stderr lines are those kit itself
+  writes with `eprintln!`, which main.rs replaces for every module so it also keeps the line,
+  its final error among them. Lines kit writes with `writeln!` to stderr (`kit: interrupted`
+  and some warnings) and the stderr of programs it runs are not kept: kit never redirects its
+  own stderr, so a server, browser or ssh master it leaves running holds no pipe of kit's.
+  Writing the journal never changes kit's output or exit code.
 
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
