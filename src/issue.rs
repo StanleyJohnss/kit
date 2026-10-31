@@ -78,11 +78,15 @@ impl State {
 }
 
 #[derive(clap::Args)]
+#[command(group = clap::ArgGroup::new("text").required(true))]
 pub struct FileArgs {
     #[arg(long)]
     title: String,
-    #[arg(long, value_name = "FILE")]
-    body_file: PathBuf,
+    /// The body's text, instead of --body-file.
+    #[arg(long, value_name = "TEXT", group = "text", allow_hyphen_values = true)]
+    body: Option<String>,
+    #[arg(long, value_name = "FILE", group = "text")]
+    body_file: Option<PathBuf>,
     /// REPO of origin's owner, or OWNER/REPO; by default origin's repository.
     #[arg(long, value_name = "NAME")]
     repo: Option<String>,
@@ -394,12 +398,31 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     if title.is_empty() {
         return Err(usage("--title is empty"));
     }
-    let text = read_text(&args.body_file)?;
-    let body = format!("{}\n\n---\n{}\n", text.trim_end(), footer(ctx));
+    let text = match (args.body, &args.body_file) {
+        (Some(text), _) => text,
+        (None, Some(file)) => read_text(file)?,
+        (None, None) => unreachable!("clap requires --body or --body-file"),
+    };
+    if text.trim().is_empty() {
+        return Err(match &args.body_file {
+            Some(file) => usage(format!("--body-file {} is empty", file.display())),
+            None => usage("--body is empty"),
+        });
+    }
+    // An issue about kit names the build, the machine and the project, so its reader need not
+    // reproduce the bug to learn which kit hit it.
+    let context = is_toolkit(&repo.slug).then(|| context(ctx));
+    let block = context.as_ref().map(|items| {
+        let lines: String =
+            items.iter().map(|(name, value)| format!("- {name}: {value}\n")).collect();
+        format!("{lines}\n")
+    });
+    let body =
+        format!("{}\n\n---\n{}{}\n", text.trim_end(), block.unwrap_or_default(), footer(ctx));
     if let Some(number) = args.to {
         read(repo, number)?;
         let body = format!("**{}**\n\n{body}", escape(&title));
-        return comment(repo, number, &body)?.print(ctx.json);
+        return report(comment(repo, number, &body)?, context, ctx.json);
     }
     let _lock =
         slot::issue_file(&repo.slug, Duration::from_secs(args.timeout)).map_err(|error| {
@@ -442,7 +465,53 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     }
     let issue = repo.send("POST", "repos/{owner}/{repo}/issues", &new)?;
     let issue: Issue = serde_json::from_value(issue).context("reading the new issue")?;
-    done(&issue, "created", warning).print(ctx.json)
+    report(done(&issue, "created", warning), context, ctx.json)
+}
+
+/// Lines about the call that `kit issue file` adds to the text, each a name and a value.
+type Appended = Vec<(&'static str, String)>;
+
+/// What `kit issue file` did, then what it added to the text: in a line of its own, or as the
+/// `appended` object with `--json`.
+fn report(done: Done, appended: Option<Appended>, json: bool) -> Result<()> {
+    if json {
+        let mut value = serde_json::to_value(&done)?;
+        if let Some(items) = appended {
+            let items = items.into_iter().map(|(name, text)| (name.to_owned(), text.into()));
+            value["appended"] = Value::Object(items.collect());
+        }
+        return print_json(&value);
+    }
+    done.print(false)?;
+    if let Some(items) = appended {
+        let items: Vec<String> =
+            items.iter().map(|(name, value)| format!("{name} {value}")).collect();
+        println!("appended: {}", items.join("; "));
+    }
+    Ok(())
+}
+
+/// kit's own repository in Gitea.
+const KIT_REPO: &str = "owner/toolkit";
+
+/// Whether `slug` is kit's own repository: another owner's `toolkit` gets no host name or
+/// project root.
+fn is_toolkit(slug: &str) -> bool {
+    slug.eq_ignore_ascii_case(KIT_REPO)
+}
+
+/// The kit that files, the system and host it runs on, and the project it ran in.
+fn context(ctx: &Ctx) -> Appended {
+    let project = match &ctx.project {
+        Some(project) => format!("{} at {}", project.name, project.root.display()),
+        None => "none".into(),
+    };
+    vec![
+        ("kit", crate::VERSION.to_owned()),
+        ("system", format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+        ("host", crate::checks::machine()),
+        ("project", project),
+    ]
 }
 
 /// Where the bug was found: the current project's slug, or its name without an origin, and

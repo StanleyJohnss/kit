@@ -50,8 +50,16 @@ use clap::{Parser, Subcommand};
 
 use crate::project::{Project, absolute};
 
+/// kit's version and the commit it was built from, marked when the sources differed from it
+/// (build.rs).
+pub const VERSION: &str = env!("KIT_VERSION");
+/// That commit's full SHA, or empty for a build outside git.
+pub const COMMIT: &str = env!("KIT_COMMIT");
+/// Whether the sources differed from the commit.
+pub const DIRTY: bool = !env!("KIT_DIRTY").is_empty();
+
 #[derive(Parser)]
-#[command(name = "kit", version, about = "Development tools for Claude and Codex agents")]
+#[command(name = "kit", version = VERSION, about = "Development tools for Claude and Codex agents")]
 struct Cli {
     /// Find the project from DIR instead of the current directory. `kit sessions` also takes a
     /// project's name.
