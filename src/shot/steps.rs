@@ -1709,7 +1709,9 @@ impl Run<'_> {
                 // does not land on the source as a click.
                 // The drop target first, then the source if it is off screen, so that both
                 // stay in view while the mouse is down where they fit together.
-                let _: [f64; 2] = find(page, Some(watch), to, HOVER, deadline, None).await?;
+                // A target the page shows only once the mouse is down need only exist yet.
+                let near = "if (shown(element)) point(true);\n  return true;";
+                let _: bool = find(page, Some(watch), to, near, deadline, None).await?;
                 let start: [f64; 2] =
                     find(page, Some(watch), from, HOVER_IF_NEEDED, deadline, None).await?;
                 now();
@@ -2289,8 +2291,8 @@ const CLICK: &str = "if (!shown(element)) return null;
 const HOVER: &str = "if (!shown(element)) return null;
   return point();";
 
-/// `HOVER` that scrolls only an element not wholly in the layout viewport, as Playwright's
-/// scrollIntoViewIfNeeded: a drag keeps its source and drop target on screen together when
+/// `HOVER` that scrolls only when the middle of the element is off screen or covered, and then
+/// as little as it can, much as Playwright's scrollIntoViewIfNeeded: a drag keeps its source and drop target on screen together when
 /// they fit, since Chromium starts no drag after the page scrolled under the pressed mouse.
 const HOVER_IF_NEEDED: &str = "if (!shown(element)) return null;
   return point(true);";
@@ -2320,12 +2322,20 @@ const UPLOAD: &str = "if (!(element instanceof HTMLInputElement) || element.type
 /// `point()`: where a click on `element` lands in the pixels of the visual viewport, which
 /// input events take and a zoomed-out mobile page moves, or null with `why`.
 const POINT: &str = "  const point = (needed = false) => {
-    const [now, port] = [element.getBoundingClientRect(), visualViewport];
-    const seen = now.left >= port.offsetLeft && now.top >= port.offsetTop
-      && now.right <= port.offsetLeft + port.width && now.bottom <= port.offsetTop + port.height;
-    if (!needed || !seen) {
-      element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    // `needed` scrolls as little as it can: not at all when the middle is already reachable,
+    // then to the nearest edge, and only then to the middle as without it. A frame's own
+    // viewport does not show whether the frame is on screen, so a frame always centres.
+    if (needed && window === window.top) {
+      const at = reach();
+      if (at) return at;
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      const near = reach();
+      if (near) return near;
     }
+    element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    return reach();
+  };
+  const reach = () => {
     // The first box with an area, as Playwright clicks the first quad: the middle of the
     // bounding box of a link that wraps can fall between its lines.
     const boxes = [...element.getClientRects()].filter((box) => box.width > 0 && box.height > 0);
