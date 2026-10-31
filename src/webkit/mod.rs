@@ -7,7 +7,7 @@ pub mod pipe;
 mod target;
 
 use std::process::Command;
-use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Result;
 
@@ -21,11 +21,11 @@ pub use self::target::{Browser, Tab};
 
 /// Starts the WebKit `found` names with the proxy from the environment, runs `work` with it and
 /// closes it. Ctrl-C, SIGTERM and SIGHUP close it too, and kit then exits with 128 + the signal.
-/// `timeout` bounds the start and each call kit makes on its own, such as a page target's
-/// setup; `work` bounds its own calls.
+/// `deadline` bounds each call kit makes on its own, such as a page target's setup; `work`
+/// bounds its own calls.
 pub fn run<T>(
     found: &Found,
-    timeout: Duration,
+    deadline: Instant,
     work: impl AsyncFnOnce(&Browser) -> T,
 ) -> Result<T> {
     let mut command = Command::new(&found.path);
@@ -37,7 +37,7 @@ pub fn run<T>(
         if process::interrupted() != 0 {
             browser::interrupted(128 + process::interrupted());
         }
-        let browser = Browser::launch(Pipe::spawn(command)?, timeout);
+        let browser = Browser::launch(Pipe::spawn(command)?, deadline);
         let work = async {
             browser.enable().await?;
             anyhow::Ok(work(&browser).await)

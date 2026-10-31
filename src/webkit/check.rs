@@ -3,7 +3,6 @@
 //! value of `--js`, and the load's warnings. It tries WebKit in the page layer until `--engine`
 //! comes, and goes then.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -12,7 +11,7 @@ use serde_json::Value;
 
 use crate::browser::{self, View};
 use crate::output::{self, usage};
-use crate::page::{self, Engine, Load, Page, Setup, Stop, Watch, clock};
+use crate::page::{self, Launch, Load, Page, Setup, Stop, Watch, clock};
 use crate::{Ctx, slot, tools};
 
 #[derive(clap::Args)]
@@ -74,8 +73,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let deadline = output::deadline(timeout)?;
     let _slot = slot::browser(timeout)?;
     let started = Instant::now();
-    // WebKit needs no Chromium.
-    let (answered, pages) = page::run(Engine::Webkit, Path::new(""), timeout, async |browser| {
+    let launch = Launch::Webkit(&found, deadline);
+    let (answered, pages) = page::run(launch, timeout, async |browser| {
         let answered = started.elapsed();
         let pages = page::retry(browser, view, &setup, deadline, async |page| {
             open(page, &args, &setup, timeout, deadline).await

@@ -54,10 +54,16 @@ impl Tab {
                 UNSET if ours(&provisional) => {
                     bail!("{url}: {}", params["error"].as_str().unwrap_or_default())
                 }
-                // A provisional target that goes is a navigation that failed, which
-                // provisionalLoadFailed tells.
                 "Target.targetDestroyed" if current() => {
                     bail!("{url}: the page's web process ended")
+                }
+                // The newest provisional target going before it commits is a navigation that
+                // failed, which provisionalLoadFailed does not always tell; `listen` reports
+                // its failure.
+                "Target.targetDestroyed"
+                    if target.is_some() && target == provisional.as_deref() =>
+                {
+                    return Ok(());
                 }
                 // A failure that names another navigation's loader is not this one's.
                 "Playwright.provisionalLoadFailed"
@@ -184,7 +190,7 @@ impl Tab {
         target: &str,
         expression: String,
     ) -> Result<Value, (Stop, bool)> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = self.deadline;
         let call = |method, params| self.pipe.call_target(proxy, target, method, params, deadline);
         let ran = match call("Runtime.evaluate", json!({ "expression": expression })).await {
             Ok(ran) => ran,
@@ -228,10 +234,14 @@ struct Follow {
     main: HashMap<String, (String, String)>,
     /// The counted requests in flight in each target.
     flight: HashMap<String, HashSet<String>>,
-    /// The requests network idle leaves out, whose redirects keep their id.
+    /// The requests in flight network idle leaves out, whose redirects keep their id.
     uncounted: HashSet<String>,
-    /// The main frame's document request of each loader.
+    /// The main frame's document request of each loader until its navigation commits or fails,
+    /// and those requests until they end.
     documents: HashMap<String, String>,
+    requests: HashSet<String>,
+    /// The newest provisional target until it commits or its navigation fails.
+    provisional: Option<String>,
 }
 
 impl Follow {
@@ -265,11 +275,14 @@ impl Follow {
                     && frame.is_some_and(|frame| params["frameId"].as_str() == Some(&frame));
                 if document {
                     self.documents.insert(loader.clone(), id.clone());
+                    self.requests.insert(id.clone());
                 }
                 vec![Event::Request { id, loader, document }]
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
+                self.uncounted.remove(&id);
                 let ended = self.flight.get_mut(&target).is_some_and(|flight| flight.remove(&id));
+                let document = self.requests.remove(&id);
                 if !ended {
                     return Vec::new();
                 }
@@ -277,14 +290,27 @@ impl Follow {
                     return vec![Event::Finished(id)];
                 }
                 let error = params["errorText"].as_str().unwrap_or("failed").to_owned();
-                let document = self.documents.values().any(|request| *request == id);
                 vec![Event::Failed { id, error, document }]
             }
             "Page.frameNavigated" if params["frame"].get("parentId").is_none() => {
                 let field = |key: &str| params["frame"][key].as_str().unwrap_or_default();
                 let (frame, loader) = (field("id").to_owned(), field("loaderId").to_owned());
+                self.documents.remove(&loader);
                 self.main.insert(target, (frame, loader.clone()));
                 vec![Event::Document(loader)]
+            }
+            "Target.targetCreated" => {
+                let info = &params["targetInfo"];
+                if info["type"] == "page" && info["isProvisional"] == true {
+                    self.provisional = info["targetId"].as_str().map(str::to_owned);
+                }
+                Vec::new()
+            }
+            "Target.didCommitProvisionalTarget" => {
+                if self.provisional.as_deref() == params["newTargetId"].as_str() {
+                    self.provisional = None;
+                }
+                Vec::new()
             }
             "Page.loadEventFired" => match self.main.get(&target) {
                 Some((frame, loader)) if params["frameId"].as_str() == Some(frame) => {
@@ -293,27 +319,64 @@ impl Follow {
                 _ => Vec::new(),
             },
             // The requests of a target that is gone are over, whether WebKit ends them or not.
+            // The newest provisional target going before it commits is a navigation that
+            // failed, which provisionalLoadFailed does not always tell.
             "Target.targetDestroyed" => {
                 let gone = params["targetId"].as_str().unwrap_or_default();
                 self.main.remove(gone);
                 let flight = self.flight.remove(gone).unwrap_or_default();
-                flight.into_iter().map(Event::Finished).collect()
+                let prefix = format!("{gone}/");
+                self.uncounted.retain(|id| !id.starts_with(&prefix));
+                self.requests.retain(|id| !id.starts_with(&prefix));
+                let mut documents: Vec<String> =
+                    self.documents.values().filter(|id| id.starts_with(&prefix)).cloned().collect();
+                self.documents.retain(|_, id| !id.starts_with(&prefix));
+                if self.provisional.as_deref() != Some(gone) {
+                    return flight.into_iter().map(Event::Finished).collect();
+                }
+                self.provisional = None;
+                let others = flight.into_iter().filter(|id| !documents.contains(id));
+                let mut events: Vec<Event> = others.map(Event::Finished).collect();
+                // A navigation whose document request never started, as for provisionalLoadFailed.
+                if documents.is_empty() {
+                    let id = format!("{prefix}navigation");
+                    events.push(Event::Request {
+                        id: id.clone(),
+                        loader: String::new(),
+                        document: true,
+                    });
+                    documents.push(id);
+                }
+                let error = "the new page's web process ended before it showed";
+                let failed = |id| Event::Failed { id, error: error.into(), document: true };
+                events.extend(documents.into_iter().map(failed));
+                events
             }
             // A navigation may fail before its document request starts, as one to a
             // restricted port does, so its failure then stands in for that request.
             "Playwright.provisionalLoadFailed" => {
                 let loader = params["loaderId"].as_str().unwrap_or_default().to_owned();
                 let error = params["error"].as_str().unwrap_or("failed to load").to_owned();
+                let known = self.documents.remove(&loader);
+                // The provisional target's navigation failed and was told of, unless the
+                // failure is that of a request in another target.
+                let told = match (&known, &self.provisional) {
+                    (Some(id), Some(target)) => id.starts_with(&format!("{target}/")),
+                    _ => true,
+                };
+                if told {
+                    self.provisional = None;
+                }
                 let mut events = Vec::new();
-                let id = match self.documents.get(&loader) {
-                    Some(id) => id.clone(),
+                let id = match known {
+                    Some(id) => id,
                     None => {
                         let id = format!("{loader}/navigation");
-                        self.documents.insert(loader.clone(), id.clone());
                         events.push(Event::Request { id: id.clone(), loader, document: true });
                         id
                     }
                 };
+                self.requests.remove(&id);
                 self.flight.values_mut().for_each(|flight| _ = flight.remove(&id));
                 events.push(Event::Failed { id, error, document: true });
                 events

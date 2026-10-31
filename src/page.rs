@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::browser::{self, View};
-use crate::output::{self, usage};
+use crate::output::usage;
 use crate::project::{Project, absolute};
 use crate::{tools, webkit};
 
@@ -547,7 +547,7 @@ impl From<CdpError> for Stop {
 }
 
 /// What a WebKit page cannot do yet: kit drives it for navigation and scripts alone so far.
-pub const NOT_YET: &str = "not yet under WebKit";
+const NOT_YET: &str = "not yet under WebKit";
 
 fn not_yet(what: &str) -> anyhow::Error {
     anyhow!("{what}: {NOT_YET}")
@@ -580,22 +580,28 @@ impl Browser<'_> {
     }
 }
 
-/// Runs `work` with `engine`: the shared Chromium at `chromium`, as `browser::run` does, or a
-/// WebKit of the call's own, which a missing build exits 3 for. `timeout` bounds the start and
-/// each call kit makes on its own.
+/// The browser `run` starts.
+pub enum Launch<'a> {
+    /// The shared Chromium at this path, as `browser::run` starts it.
+    Chromium(&'a Path),
+    /// A WebKit of the call's own, the build `tools::webkit` found; the command's deadline
+    /// bounds its start and each call kit makes on its own.
+    Webkit(&'a tools::Found, Instant),
+}
+
+/// Runs `work` with the browser `launch` names. `timeout` bounds Chromium's start and each call
+/// kit makes to it on its own.
 pub fn run<T>(
-    engine: Engine,
-    chromium: &Path,
+    launch: Launch<'_>,
     timeout: Duration,
     work: impl AsyncFnOnce(Browser<'_>) -> T,
 ) -> Result<T> {
-    match engine {
-        Engine::Chromium => {
-            browser::run(chromium, timeout, &[], async |browser| work(browser.into()).await)
+    match launch {
+        Launch::Chromium(path) => {
+            browser::run(path, timeout, &[], async |browser| work(browser.into()).await)
         }
-        Engine::Webkit => {
-            let found = tools::webkit().map_err(output::missing)?;
-            webkit::run(&found, timeout, async |browser| work(Browser::Webkit(browser)).await)
+        Launch::Webkit(found, deadline) => {
+            webkit::run(found, deadline, async |browser| work(Browser::Webkit(browser)).await)
         }
     }
 }
@@ -1108,6 +1114,8 @@ async fn open_with<T>(
     };
     let shown = shown?;
     let same_document = same_document(&shown.url, &load.url);
+    // The navigation below is the first document request after these.
+    let seen = net.lock().unwrap().requested();
     if same_document {
         // chromiumoxide's goto, and any Page.navigate sent through it, waits for a load that a
         // fragment never brings, so the page moves itself, and the hashchange handlers run.
@@ -1136,8 +1144,7 @@ async fn open_with<T>(
     let document = if same_document {
         Some(shown.document)
     } else {
-        // A navigation that failed and kept the old document brought no new one.
-        watch.idle(None, deadline, &load.bare_url()).await?.or(Some(shown.document))
+        watch.idle(None, seen, deadline, &load.bare_url()).await?
     };
     *watch.document.lock().unwrap() = (document, watch.net.lock().unwrap().requested());
     let ready = match watch.ready(page, deadline, &load.bare_url()).await {
@@ -1211,13 +1218,13 @@ impl Watch {
     /// Waits until the document of the pending navigation is ready as after `open`: network
     /// idle, the element to wait for, fonts and the pause. Returns false when no navigation is
     /// pending, or when its requests all ended without a document, as a `mailto:` link, a
-    /// download or an answer with no content do.
+    /// download or an answer with no content do. One that failed otherwise is an error.
     pub async fn follow(&self, page: &Page, deadline: Instant) -> Result<bool, Stop> {
         if self.pending().is_none() {
             return Ok(false);
         }
         let (document, seen) = self.document.lock().unwrap().clone();
-        let Some(document) = self.idle(Some((document, seen)), deadline, "the new page").await?
+        let Some(document) = self.idle(Some(document), seen, deadline, "the new page").await?
         else {
             return Ok(false);
         };
@@ -1295,24 +1302,32 @@ impl Watch {
         }
     }
 
-    /// Waits for network idle in the document now shown, as `Net::idle` counts it. After
-    /// `from`, the document and the count of requests the work runs on, the document must be
-    /// another one, and none comes when all the requests since failed.
+    /// Waits for network idle in the document now shown, as `Net::idle` counts it, after the
+    /// navigation that started after the first `seen` document requests. After `from`, the
+    /// document the work runs on, the document must be another one, and none comes when all
+    /// the requests since failed. The navigation failing with no document of its own is an
+    /// error at once, unless it was an abort after `from`.
     async fn idle(
         &self,
-        from: Option<(Option<String>, usize)>,
+        from: Option<Option<String>>,
+        seen: usize,
         deadline: Instant,
         name: &str,
     ) -> Result<Option<String>, Stop> {
         loop {
-            let (current, idle, failed) = {
+            let (current, idle, failed, failure) = {
                 let net = self.net.lock().unwrap();
-                let failed = from.as_ref().and_then(|(_, seen)| net.all_failed_since(*seen));
-                (net.current(), net.idle(), failed)
+                let failed = from.as_ref().and_then(|_| net.all_failed_since(seen));
+                (net.current(), net.idle(), failed, net.failure(seen))
             };
+            // WebKit keeps the old document when a navigation fails, so its failure, unlike
+            // Chromium's error page, has no network of its own to wait for.
+            if let Some(error) = failure.filter(|error| from.is_none() || !Net::aborted(error)) {
+                return Err(Stop::Failed(anyhow!("{name} did not load: {error}")));
+            }
             let new = match &from {
-                Some((document, _)) if current != *document => true,
-                Some((_, seen)) => {
+                Some(document) if current != *document => true,
+                Some(_) => {
                     if let Some(count) = failed {
                         self.document.lock().unwrap().1 = seen + count;
                         return Ok(None);
@@ -1413,8 +1428,8 @@ fn same_document(shown: &str, url: &str) -> bool {
     shown == url
 }
 
-/// The steps once the network is idle: a navigation that failed, the element to wait for,
-/// fonts and the pause. `name` is the page in messages.
+/// The steps once the network is idle: Chromium's error page, the element to wait for, fonts
+/// and the pause. `name` is the page in messages.
 async fn ready(
     page: &Page,
     load: &Load,
@@ -1423,12 +1438,8 @@ async fn ready(
     warnings: &Mutex<Vec<String>>,
     name: &str,
 ) -> Result<(), Stop> {
-    // A navigation that fails keeps WebKit's old document, and shows Chromium's error page,
+    // A navigation that fails after chromiumoxide stopped waiting shows Chromium's error page,
     // which is empty in the headless shell, so the error comes from the Network events.
-    let failure = net.lock().unwrap().failure();
-    if let Some(error) = failure {
-        return Err(Stop::Failed(anyhow!("{name} did not load: {error}")));
-    }
     let location: String = evaluate(page, "location.href".into()).await?;
     if location.starts_with("chrome-error:") {
         let error = net.lock().unwrap().navigation_error();

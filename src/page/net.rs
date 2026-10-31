@@ -164,14 +164,8 @@ impl Net {
 
     /// Whether the network of the document the main frame shows is idle, Playwright's rule:
     /// its load event fired, or its own document request failed, and no request but the held
-    /// ones has been in flight for 500 ms since it committed. A navigation that failed and
-    /// left the old document in place, as WebKit's do, is idle 500 ms after the last request.
+    /// ones has been in flight for 500 ms since it committed.
     pub fn idle(&self) -> bool {
-        if self.failure().is_some() {
-            let started = self.documents.last().map(|(.., at)| *at);
-            let quiet = started.and_then(|started| self.quiet_since(started));
-            return quiet.is_some_and(|quiet| quiet >= QUIET);
-        }
         let Some((loader, committed)) = &self.current else { return false };
         let ours = |(id, from, _): &(String, String, Instant)| {
             from == loader && self.failed.contains_key(id)
@@ -216,14 +210,24 @@ impl Net {
         failed.cloned()
     }
 
-    /// The error of a navigation that failed and kept the document the main frame showed: its
-    /// last document request failed and brought no document. Chromium shows an error page
-    /// instead, a document of the request's own.
-    pub fn failure(&self) -> Option<String> {
-        let (id, loader, _) = self.documents.last()?;
+    /// The error of the navigation that started after the first `seen` document requests of the
+    /// main frame, when its document request failed and brought no document: WebKit keeps the
+    /// old document then, and so does Chromium for an abort. Chromium shows an error page for
+    /// any other failure, a document of the request's own.
+    pub fn failure(&self, seen: usize) -> Option<String> {
+        let (id, loader, _) = self.documents.get(seen)?;
         let error = self.failed.get(id)?;
         let came = self.current.as_ref().is_some_and(|(current, _)| current == loader);
         (!came).then(|| error.clone())
+    }
+
+    /// Whether a navigation's `error` is an abort, which brings no document by design: an answer
+    /// with no content, a download, `window.stop()` or a newer navigation. Chromium calls it
+    /// `net::ERR_ABORTED`, WebKit "Frame load interrupted" or "Load request cancelled".
+    pub fn aborted(error: &str) -> bool {
+        error == "net::ERR_ABORTED"
+            || error.starts_with("Frame load interrupted")
+            || error == "Load request cancelled"
     }
 
     /// The page errors and console errors, in the order they came.
@@ -238,5 +242,28 @@ pub struct Listening(pub(crate) JoinHandle<()>);
 impl Drop for Listening {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A navigation the page started after the one kit waited for, aborted with no document as
+    /// a download is, is not that one's failure; the one waited for failing is.
+    #[test]
+    fn failure_is_the_waited_navigations() {
+        let mut net = Net::default();
+        let request =
+            |id: &str| Event::Request { id: id.into(), loader: id.into(), document: true };
+        let failed =
+            |id: &str| Event::Failed { id: id.into(), error: "failed".into(), document: true };
+        net.apply(request("a"));
+        net.apply(Event::Document("a".into()));
+        net.apply(Event::Finished("a".into()));
+        net.apply(request("b"));
+        net.apply(failed("b"));
+        assert_eq!(net.failure(0), None);
+        assert_eq!(net.failure(1).as_deref(), Some("failed"));
     }
 }
