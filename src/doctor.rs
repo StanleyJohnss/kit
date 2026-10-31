@@ -25,6 +25,7 @@ struct Tool {
 
 #[derive(Serialize)]
 struct Report {
+    kit: Build,
     tools: Vec<Tool>,
     project: Option<ProjectInfo>,
     out: PathBuf,
@@ -35,6 +36,17 @@ struct Report {
     proxy: Option<String>,
     proxy_from: Option<&'static str>,
     no_proxy: Option<String>,
+}
+
+/// The running kit: its version, the commit it was built from and its path.
+#[derive(Serialize)]
+struct Build {
+    version: &'static str,
+    /// The full SHA, or None for a build outside git.
+    commit: Option<&'static str>,
+    /// The sources differed from the commit.
+    dirty: bool,
+    path: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -76,6 +88,12 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     let state = state_dir().map_err(|error| error.to_string());
     let proxy = tools::proxy();
     let report = Report {
+        kit: Build {
+            version: env!("CARGO_PKG_VERSION"),
+            commit: Some(crate::COMMIT).filter(|sha| !sha.is_empty()),
+            dirty: crate::DIRTY,
+            path: std::env::current_exe().ok(),
+        },
         project: ctx.project.as_ref().map(|project| ProjectInfo {
             root: project.root.clone(),
             sub_project_of: project
@@ -177,6 +195,8 @@ fn tool(
 }
 
 fn print_text(report: &Report) {
+    let path = report.kit.path.as_ref().map(|path| format!(" {}", path.display()));
+    println!("{:<9} {}{}", "kit", crate::VERSION, path.unwrap_or_default());
     for tool in &report.tools {
         match (&tool.path, &tool.missing) {
             (Some(path), _) => {

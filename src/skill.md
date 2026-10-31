@@ -10,7 +10,7 @@ every flag, `kit --version` names the build. When a case needs a little more tha
 does, fill the gap through its hatch instead of a scratch script: a `js` step or `on-open` in a
 steps file, `[page] init` and `setup`, `--wait-js`, `[site] script`, a `route` step's
 `body-file`, a `kit test` stage, `kit run`, `kit wait --until`. File what the hatch had to
-cover with `kit issue file --repo toolkit --title TEXT --body-file FILE`.
+cover with `kit issue file --repo toolkit --title TEXT --body TEXT`.
 
 ## Pages and images
 
@@ -81,7 +81,7 @@ Gitea commands take the repository from origin and go through tea, with no `--lo
 - `kit issue edit N --replace OLD NEW | --tick TEXT`: one change to the body, or a checklist item ticked.
 - `kit issue close N [--comment F]`: closes, after a comment.
 - `kit issue new --title T --body-file F`: a new issue.
-- `kit issue file --title T --body-file F [--repo NAME] [--label L] [--to N | --new]`: a bug found outside the task, unless similar open issues exist.
+- `kit issue file --title T --body TEXT | --body-file F [--repo NAME] [--label L] [--to N | --new]`: a bug found outside the task, unless similar open issues exist; adds kit's build and host for toolkit.
 - `kit task start NAME [--from REF] [--sparse PATTERN]`: the worktree `.claude/worktrees/NAME` on a new branch from origin's default branch, or REF, with `[task]` bootstrap.
 - `kit task sync [NAME]`: merges origin's default branch into the task's branch; `kit task sync --check [BRANCH...] [--onto REF]` only says whether each merges cleanly, instead of `git merge-tree` by hand.
 - `kit task candidate [NAME] [--onto REF]`: HEAD merged with origin's default branch, or REF, in a detached worktree, to test what the PR would merge before merging it.
