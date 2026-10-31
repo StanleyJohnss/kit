@@ -281,17 +281,31 @@ pub fn sh(
     command: &str,
     limit: Duration,
 ) -> Result<Option<Result<(i32, String), String>>> {
-    let (path, mut file) = temp_file(&std::env::temp_dir())?;
-    let input = File::open(&path);
-    fs::remove_file(&path)?;
-    let input = input.with_context(|| format!("reading {}", path.display()))?;
-    file.write_all(&grouped(command))?;
-    let input = Stdio::from(input);
+    let input = sh_input(command)?;
     let answer = exchange(ssh, host, options, "sh -s", input, true, false, limit, Stop::Leader)?;
     Ok(answer.map(|answer| match answer.status.code() {
         Some(code) => Ok((code, String::from_utf8_lossy(&answer.stdout).into_owned())),
         None => Err(format!("ssh {}", signalled(answer.status))),
     }))
+}
+
+/// ssh's arguments, after the program, that run `command` on `host`: BatchMode, so ssh fails
+/// at once where it would ask for a password or a new host key, `options`, and no terminal.
+pub(crate) fn ssh_args(options: &[String], host: &str, command: &str) -> Vec<String> {
+    let words = ["-o", "BatchMode=yes"].map(str::to_owned).into_iter().chain(options.to_vec());
+    let end = ["-T", "--", host, command].map(str::to_owned);
+    words.chain(end).collect()
+}
+
+/// `command` as the stdin of `sh -s` (see `grouped`), from an unlinked file, which ssh reads at
+/// its own pace.
+pub(crate) fn sh_input(command: &str) -> Result<Stdio> {
+    let (path, mut file) = temp_file(&std::env::temp_dir())?;
+    let input = File::open(&path);
+    fs::remove_file(&path)?;
+    let input = input.with_context(|| format!("reading {}", path.display()))?;
+    file.write_all(&grouped(command))?;
+    Ok(Stdio::from(input))
 }
 
 /// Stops the ssh of reads that a killed kit left (see `spawn_ssh`).
@@ -344,7 +358,7 @@ const SUDO: &str = "sudo -n -- ";
 /// Whether `sudo -n` exited `code` because it needs a password, with `last` its output's last
 /// line: sudo's `a password is required` or sudo-rs's `interactive authentication is required`,
 /// after `sudo: ` or `sudo-rs: `, matched in English only.
-fn sudo_refused(code: i32, last: Option<&str>) -> bool {
+pub(crate) fn sudo_refused(code: i32, last: Option<&str>) -> bool {
     let refusals = ["a password is required", "interactive authentication is required"];
     let message = last
         .map(str::trim_end)
@@ -899,7 +913,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let errors = file.try_clone()?;
     let mut command = Process::new(ssh);
     command
-        .args(["-o", "BatchMode=yes", "-T", "--", &job.host, &job.interpreter])
+        .args(ssh_args(&[], &job.host, &job.interpreter))
         .stdin(Stdio::piped())
         .stdout(file)
         .stderr(errors);
@@ -1085,9 +1099,7 @@ fn exchange(
         None => streams[0].1.try_clone()?,
     };
     let mut ssh = Process::new(ssh);
-    ssh.args(["-o", "BatchMode=yes"])
-        .args(options)
-        .args(["-T", "--", host, command])
+    ssh.args(ssh_args(options, host, command))
         .stdin(input)
         .stdout(streams[0].1.try_clone()?)
         .stderr(errors);
