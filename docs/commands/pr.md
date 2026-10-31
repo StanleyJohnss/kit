@@ -15,8 +15,9 @@ kit's process group, so a Ctrl-C ends it with kit. The git calls that reach orig
 GIT_SSH_COMMAND, GIT_SSH or core.sshCommand names another ssh) and stop with their process
 group, ssh included, after 180 seconds in all: `git fetch -q origin …: no answer in 180s
 (FIRST ERROR LINE), stopped`, exit 1, also for a transfer that was still moving; push such a
-one with git itself. A call cut short is not followed by another to origin, and a branch
-deletion cut short is reported as kept with a note that it may have gone through. They run
+one with git itself. After a call cut short, the run's later calls to origin fail at once
+(`not run, origin gave no answer in 180s before`), and a branch deletion cut short is
+reported as kept with a note that it may have gone through. They run
 in a group of their own: a SIGINT, SIGTERM or SIGHUP to kit stops it and exits 128 + the
 signal, and on Linux they die with kit.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There

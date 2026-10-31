@@ -392,9 +392,12 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     git_raw(dir, args).map(|out| out.trim().to_owned())
 }
 
-/// The longest a git call that reaches origin (fetch, push, ls-remote, pull) may take: a stalled
+/// The longest a git call that reaches origin (fetch, push, ls-remote) may take: a stalled
 /// proxy or ssh connection would otherwise block kit for good.
 const GIT_REMOTE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Set once a call to origin got no answer: later ones in the run fail at once.
+static ORIGIN_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The output of a git command in `dir` as it is, or an error with what git said. A call that
 /// reaches origin never prompts and runs through `process::run_bounded` within
@@ -404,26 +407,34 @@ pub fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
     command.args(args).current_dir(dir);
     let what = || format!("git {}", args.join(" "));
     let (status, out, err) = if matches!(args.first(), Some(&("fetch" | "push" | "ls-remote"))) {
+        if ORIGIN_SILENT.load(std::sync::atomic::Ordering::SeqCst) {
+            let seconds = GIT_REMOTE_TIMEOUT.as_secs();
+            let message =
+                format!("{}: not run, origin gave no answer in {seconds}s before", what());
+            return Err(NoAnswer(message).into());
+        }
         command.env("GIT_TERMINAL_PROMPT", "0");
         if let Some(ssh) = batch_ssh(dir) {
             command.env("GIT_SSH_COMMAND", ssh);
         }
-        // git runs out of kit's group: a Ctrl-C or SIGTERM to kit stops it here.
+        // git runs out of kit's group: a Ctrl-C or SIGTERM to kit stops it here, and so does
+        // one caught before, which kit has not acted on yet.
         let signals = process::Signals::catch();
-        let caught = process::caught_count();
-        let ran = process::run_bounded(&mut command, GIT_REMOTE_TIMEOUT, caught);
+        let ran = process::run_bounded(&mut command, GIT_REMOTE_TIMEOUT);
+        // Restored first, so a signal after the check takes its old action instead of none.
+        drop(signals);
         let signal = process::interrupted();
-        if process::caught_count() > caught && signal != 0 {
+        if signal != 0 {
             let _ = writeln!(std::io::stderr(), "kit: interrupted: {}", what());
             crate::journal::finish(128 + signal);
             std::process::exit(128 + signal);
         }
-        drop(signals);
         let ran = ran.map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => missing("git is not on PATH"),
             _ => anyhow!("{}: {error}", what()),
         })?;
         let Some(status) = ran.status else {
+            ORIGIN_SILENT.store(true, std::sync::atomic::Ordering::SeqCst);
             let said = ran.said().map(|said| format!(" ({said})")).unwrap_or_default();
             let seconds = GIT_REMOTE_TIMEOUT.as_secs();
             return Err(

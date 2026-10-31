@@ -940,8 +940,8 @@ fn info(pid: i32) -> Option<Info> {
     })
 }
 
-/// What `run_bounded` saw: the leader's status, None when the limit passed and its group was
-/// killed, and what it wrote.
+/// What `run_bounded` saw: the leader's status, None when the limit passed or a signal came and
+/// its group was killed, and what it wrote.
 pub struct Bounded {
     pub status: Option<ExitStatus>,
     pub out: Vec<u8>,
@@ -961,11 +961,11 @@ impl Bounded {
 const OUTPUT_GRACE: Duration = Duration::from_millis(200);
 
 /// Runs `command`, with stdin from /dev/null and its output read without blocking, as the
-/// leader of a process group of its own, until it exits, `limit` passes or `caught_count`
-/// grows past `caught` (a signal `Signals` caught); then SIGKILL ends the group. Output still open `OUTPUT_GRACE` after the leader exited, as an ssh master's, is
+/// leader of a process group of its own, until it exits, `limit` passes or a `Signals` guard
+/// catches a signal (`interrupted` is set); then SIGKILL ends the group. Output still open `OUTPUT_GRACE` after the leader exited, as an ssh master's, is
 /// dropped, and what the leader left running goes on. Spawn on the thread that waits, as
 /// `own_group` asks.
-pub fn run_bounded(command: &mut Command, limit: Duration, caught: u32) -> io::Result<Bounded> {
+pub fn run_bounded(command: &mut Command, limit: Duration) -> io::Result<Bounded> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = own_group(command).spawn()?;
     // The pipes are read without blocking on this thread, so dropping them ends the reads.
@@ -992,7 +992,7 @@ pub fn run_bounded(command: &mut Command, limit: Duration, caught: u32) -> io::R
                     exited = Some((status, Instant::now()));
                     continue;
                 }
-                None if Instant::now() < until && caught_count() <= caught => {}
+                None if Instant::now() < until && interrupted() == 0 => {}
                 // Only a leader not yet reaped holds its group id, so only then is it signalled.
                 None => {
                     signal_group(child.id() as i32, libc::SIGKILL);

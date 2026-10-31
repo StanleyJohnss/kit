@@ -1078,7 +1078,7 @@ impl GitRef {
             command.env("GIT_SSH_COMMAND", ssh);
         }
         command.current_dir(&self.root);
-        let ran = process::run_bounded(&mut command, limit, process::caught_count())
+        let ran = process::run_bounded(&mut command, limit)
             .map_err(|error| format!("running git: {error}"))?;
         let (out, err) = (String::from_utf8_lossy(&ran.out), String::from_utf8_lossy(&ran.err));
         let said = ran.said();
