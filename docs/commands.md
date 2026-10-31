@@ -6,9 +6,11 @@ come from the transcript study described there.
 
 ## Common flags and files
 
-- `--project DIR` finds the project from DIR instead of the current directory (`kit sessions`
-  also takes a project's name, and reads only that project's transcripts); `--json` prints the
-  results as JSON. Both go before or after the command, and for `kit run` before its program.
+- `--project DIR` finds the project from DIR instead of the current directory. `kit sessions`
+  also takes a project's name: its `grep`, `cmds` and `scripts` read the transcripts of that
+  project, else of the project around the current directory, and with `--all` (or outside any
+  project) of every project. `--json` prints the results as JSON. Both go before or after the
+  command, and for `kit run` before its program.
 - The project root is the nearest directory with a `kit.toml` from the current directory up to
   the worktree root (`git rev-parse --show-toplevel`), else the worktree root, so a linked
   worktree is a project of its own and a folder of a monorepo, such as `landings/sundial`, can
@@ -22,11 +24,11 @@ come from the transcript study described there.
   dev server's and test stages' directory and `runtime/kit/` are the sub-project's.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
-  exit 2, except `kit doctor`, which reports it, `kit sessions`, which does not read it, and
-  the other commands that never read it, which print a warning, so a stray broken `kit.toml`
-  in a folder does not stop them: `kit pr`, `kit issue`, `kit replace`, `kit img`,
-  `kit gallery`, `kit run`, `kit ssh`, `kit wait`, `kit dev stop`, `kit dev ls` and
-  `kit film`. Keys:
+  exit 2, except `kit doctor`, which reports it, `kit sessions`, which does not read it,
+  `kit dev serve`, which does not look for a project, and the other commands that never read
+  it, which print a warning, so a stray broken `kit.toml` in a folder does not stop them:
+  `kit pr`, `kit issue`, `kit init`, `kit replace`, `kit img`, `kit gallery`, `kit run`,
+  `kit ssh`, `kit wait`, `kit dev stop`, `kit dev ls` and `kit film`. Keys:
   - `name`: the project name, for the consent key among others;
   - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
     included), `kit probe` and `kit site check` put in place before the page's scripts run
@@ -135,7 +137,8 @@ come from the transcript study described there.
     sitemap; any other string exits 2. `pages` in `[dev.servers.NAME]` takes its place for that
     server;
   - `[shot]`: defaults and presets of `kit shot`;
-  - `[dev]`: the dev server of `kit dev`;
+  - `[dev]`: the dev server of `kit dev`, its `command` and `ready` path, and
+    `[dev.servers.NAME]`, more servers of the same shape with their own `pages`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
   - `[db]`: the `container`, `host`, `os_user`, `database` and `user` of `kit db query`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
@@ -144,8 +147,8 @@ come from the transcript study described there.
     whether search engines may index the live site (by default `true`), `skip`, the browser
     checks it leaves out, `script`, a project's own check run in each page, and
     `[[site.expect]]`, the status and headers paths of the live site must answer;
-  - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
-    `kit task`;
+  - `[task]`: the branch prefix, sparse patterns, bootstrap, worktrees directory and, in a
+    repository without an origin, the base branch of `kit task`;
   - `[test.NAME]`: the stages of `kit test`;
   - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
     relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
@@ -2562,7 +2565,7 @@ added folio to /home/me/.local/share/claude-launchers/projects
 
 `--json` prints the steps as an array of `{action, what}` at the end.
 
-## kit dev, kit wait — local runs
+## kit dev, kit wait, kit port, kit slots — local runs
 
 **`kit dev start [NAME]`** starts the project's dev server on a free port, waits until it
 answers and prints its URL:

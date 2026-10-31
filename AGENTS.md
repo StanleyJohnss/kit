@@ -2,10 +2,11 @@
 
 `kit` is a shared development CLI written in Rust. It replaces the scripts that Claude and Codex
 agents write again in every project: screenshots, layout probes, image operations, galleries of
-options, asset and video rendering, Gitea pull requests and issues, task worktrees, dev servers
-and waits, site checks, test selection, remote scripts and deploys. Codex and Claude Code both
-read this file on top of their global instructions. The command specification is
-[docs/commands.md](docs/commands.md).
+options, asset and video rendering, Gitea pull requests and issues, task worktrees, project
+bootstrap, dev servers and waits, site checks, build and test output, test selection, text
+replacement, remote scripts and deploys, database reads and transcript search. Codex and
+Claude Code both read this file on top of their global instructions. The command specification
+is [docs/commands.md](docs/commands.md).
 
 ## Purpose
 
@@ -90,8 +91,11 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
    - 2: bad arguments;
    - 3: missing environment (browser, ffmpeg, tea).
 5. **Reads and writes are separate subcommands.** Reading commands (`shot`, `probe`, `img`,
-   `pr show`, `issue show`, `ssh run` without `--write`) must fall unambiguously under the
-   auto-mode rule "Read-Only Inspection".
+   `pr show`, `issue show`, `ssh run` without `--write`, `ssh read` in every mode, `--ls`,
+   `--status`, `--disk`, `--ps` and `--grep` included, `ssh diff`, `task sync --check`,
+   `sessions grep`, `cmds`, `scripts` and `show`, `slots`, `db query`) must fall unambiguously
+   under the auto-mode rule "Read-Only Inspection". On a production host the box rules still
+   decide which reads need the owner's go-ahead (`ssh read --ps` and `--grep`, `db query --host`).
 6. **Results** go to `--out`. The default is:
    - `$CLAUDE_JOB_DIR/tmp/kit/` when the variable is set;
    - otherwise the project's `runtime/kit/` when `runtime/` is in `.gitignore` (so in box,
@@ -103,9 +107,9 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
 7. **Images inside the binary:** the `image` crate, `resvg` for SVG. Pillow, ImageMagick, sharp
    and `sips` are not needed.
 8. **The only external dependencies are two browser engines and ffmpeg**, besides git, tea
-   and ssh. Chromium is the default engine and WebKit the second; Safari and Firefox stay out
-   (the owner's decision of 2026-10-30: Safari runs only on Apple systems, and box works
-   without the Mac).
+   and ssh, and psql or docker for `kit db query`. Chromium is the default engine and WebKit
+   the second; Safari and Firefox stay out (the owner's decision of 2026-10-30: Safari runs
+   only on Apple systems, and box works without the Mac).
    - Chromium is driven over CDP with `chromiumoxide` 0.9.1 and shared per machine (Plan step
      2). The binary is looked up in order: `KIT_CHROMIUM`; the Playwright cache, on Linux
      `~/.cache/ms-playwright/chromium_headless_shell-*` (box has 1243 and 1248), on the Mac
@@ -137,11 +141,14 @@ their name (`edit_dockerfiles.py`, `edit_compose.py`, `replace_section.py`; `rep
     are written three times: in `verify.py`, in box's `suite.sh` and in acme-mascot's
     `blender.sh`.
 13. **Project settings** live in `kit.toml` at the project root:
-    - the dev server command and the path that shows it is ready;
+    - the dev server command and the path that shows it is ready, and more named servers;
     - widths and pages;
-    - the cookie consent, localStorage items, cookies, reduced motion, selectors to hide;
-    - the branch prefix, sparse patterns, bootstrap commands;
-    - forbidden words, test stages.
+    - the cookie consent, localStorage items, cookies, reduced motion, the clock, time zone and
+      locale, an init script, setup pages and requests, selectors to hide;
+    - the branch prefix, sparse patterns, bootstrap commands, worktrees directory, base branch;
+    - the site check's forbidden words and other settings, test stages;
+    - the deploy host, the database `kit db query` reads, the project's own locks for
+      `kit slots`.
 
     Without the file `kit` runs on defaults.
 14. **Don't duplicate box.** Box already has `show` (opens a file, port or URL for the owner),
@@ -249,8 +256,9 @@ calls (109,603 against 27,200 in the window), so compare each machine with itsel
 
 - `kit` is infrastructure: run the `code-review` skill at `high` before a merge, at `xhigh` for
   `kit deploy`.
-- Tests cover only the commands that merge, delete or deploy: the full-SHA check, the deletions
-  in `task land`, the switch and the rollback in `deploy`.
+- Tests cover only the commands that merge, delete, deploy or overwrite files: the full-SHA
+  check, the deletions in `task land` (and `--drop`), the merge of `task sync`, the switch and
+  the rollback in `deploy`, and replace's all or nothing.
 - Only the owner runs `kit deploy`.
 - Try a branch with `target/debug/kit`. `cargo install --path .` replaces the `kit` every
   session on box uses, so run it from `main` after the merge.
