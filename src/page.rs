@@ -774,7 +774,7 @@ impl Page {
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => {
-                let [x, y] = tab.place([x, y], false).await?;
+                let [x, y] = tab.place([x, y]).await?;
                 tab.click(x, y).await
             }
             Driver::Webkit(tab) => {
@@ -788,7 +788,7 @@ impl Page {
     pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => {
-                let [x, y] = tab.place([x, y], false).await?;
+                let [x, y] = tab.place([x, y]).await?;
                 tab.hover(x, y).await
             }
             Driver::Webkit(tab) => {
@@ -806,7 +806,7 @@ impl Page {
             Driver::Chromium(tab) => tab,
             Driver::Webkit(tab) => return tab.mouse(at, down).await,
         };
-        let at = tab.place(at, false).await?;
+        let at = tab.place(at).await?;
         if down {
             tab.mouse(Kind::MouseMoved, at, false).await?;
         }
@@ -821,7 +821,7 @@ impl Page {
             Driver::Chromium(tab) => tab,
             Driver::Webkit(tab) => return tab.drag(from, to, deadline).await,
         };
-        let (from, to) = (tab.place(from, false).await?, tab.place(to, false).await?);
+        let (from, to) = (tab.place(from).await?, tab.place(to).await?);
         tab.drag(from, to, deadline).await
     }
 
@@ -831,7 +831,7 @@ impl Page {
             Driver::Chromium(tab) => tab,
             Driver::Webkit(tab) => return tab.swipe(from, to).await,
         };
-        let (from, to) = (tab.place(from, true).await?, tab.place(to, true).await?);
+        let (from, to) = (tab.place(from).await?, tab.place(to).await?);
         tab.swipe(from, to).await
     }
 
@@ -841,7 +841,7 @@ impl Page {
         let Driver::Chromium(tab) = &self.driver else {
             return Err(Stop::Failed(anyhow!("pinch works on Chromium only")));
         };
-        tab.pinch(tab.place(at, true).await?, scale).await
+        tab.pinch(tab.place(at).await?, scale).await
     }
 
     /// Runs the page's scripts and input in the document of the frame `frames` names, a frame

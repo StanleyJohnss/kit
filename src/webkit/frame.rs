@@ -144,6 +144,6 @@ impl Tab {
         let held = async |holder: &String, [x, y]: [f64; 2]| {
             self.call(holder, HOLDER_BOX, vec![x.into(), y.into()]).await
         };
-        through(&holders, at, true, held).await
+        through(&holders, at, held).await
     }
 }
