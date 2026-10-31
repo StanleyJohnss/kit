@@ -33,10 +33,11 @@ together with `--`, or neither a SCRIPT nor a word after `--`, exits 2. kit's fl
   program that is not found exits 127 with sh's `not found`. The program's stdin is empty.
 - `--dir DIR` runs the script or program in DIR on the host. A relative DIR, `~` and one
   starting with `~/` are in `$HOME`: kit makes each an absolute path (`cd -- "$HOME"/'DIR'`), so
-  CDPATH never applies. Any other DIR starting with `~`, such as `~deploy/app`, exits 2, as an
-  empty one and one holding a newline do. kit puts `cd -- DIR || exit; ` before the rest, so a DIR that does not exist
-  or cannot be entered fails with the host's error (`sh: 1: cd: can't cd to /x`) and its code
-  before anything runs. A bash script gets it on its first line before `{ `, which bash parses
+  CDPATH never applies. `~USER` and `~USER/DIR`, such as `~deploy/app`, are in USER's home
+  directory on the host. An empty DIR and one holding a newline exit 2. kit puts
+  `cd -- DIR || exit; ` before the rest, so a DIR that does not exist or cannot be entered
+  fails with the host's error (`sh: 1: cd: can't cd to /x`) and its code before anything
+  runs. A bash script gets it on its first line before `{ `, which bash parses
   with the script, so the line numbers stay. A Python script, which reads itself from stdin as
   without `--dir`, gets the cd in the remote command, `sh -c 'cd -- DIR || exit; exec python3 -'`
   (with the shebang's options before the `-`), which `interpreter` then shows. The login shell
@@ -130,8 +131,8 @@ is 50, or 5 journal entries for each `--status` unit:
   and stderr together. With `--grep` kit checks the container exists, then keeps the last N
   lines of `docker logs` through `grep -E`, which reads the whole log since `--since`.
 - `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
-  path, or one starting with `~/`, is in the ssh user's home directory; the same holds for
-  `--ls` and `--disk`. A directory with `--grep` runs `grep -rnIE -e REGEX -- DIR`, which
+  path, or one starting with `~/`, is in the ssh user's home directory, and one starting with
+  `~USER/` in USER's; the same holds for `--ls` and `--disk`. A directory with `--grep` runs `grep -rnIE -e REGEX -- DIR`, which
   skips binary files with GNU grep (BusyBox grep searches them too), and prints the first N matches, not the last, as `path:line: text`,
   then `(more matches; the first N shown)` when there were more; grep stops there. grep
   searches every filesystem below DIR, `/proc` and `/sys` too, which BusyBox grep cannot
@@ -244,7 +245,8 @@ to a host. It is a write by its name, so it takes no `--write`.
   missing one, and two LOCALs with the same name. kit checks every LOCAL before the first one
   goes. With several LOCALs, REMOTE ends in `/`, else kit exits 2; a REMOTE ending in `/` is a
   directory on the host that takes each file under its own name. A relative REMOTE, or one
-  starting with `~/`, is in the ssh user's home directory. A target that is a directory on the
+  starting with `~/`, is in the ssh user's home directory, and one starting with `~USER/` in
+  USER's. A target that is a directory on the
   host fails, with a hint to end REMOTE with `/` when it does not. For a user other than root
   a REMOTE that is a link is followed, as scp does: kit replaces the file it points to and the
   link stays. Root, through `--sudo` or a root login (the script asks `id -u`), follows no
@@ -309,7 +311,7 @@ on the host, so auto mode can take it for a read.
   are left out. A REF git does not know, a PATH not in it or with `..`, a file PATH that
   `export-ignore` leaves out or that is a link, and a LOCAL that is missing exit 2.
 - REMOTE is a path on the host; a relative path, or one starting with `~/`, is in the ssh
-  user's home directory. kit runs a POSIX sh script through `ssh -o BatchMode=yes -T`, so a
+  user's home directory, and one starting with `~USER/` in USER's. kit runs a POSIX sh script through `ssh -o BatchMode=yes -T`, so a
   host without bash runs it too. It only reads and tests each entry itself: for a directory
   it walks `find . -name .git -prune -o -type d -exec sh -c … \; -prune -o -type f -exec …`,
   so it leaves out `.git` and links, reports each directory the ssh user may not list or

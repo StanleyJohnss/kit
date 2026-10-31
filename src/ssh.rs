@@ -401,8 +401,8 @@ fn script_input(path: &Path, cd: &str) -> Result<(String, Vec<u8>)> {
 /// `cd -- DIR || exit; ` for `--dir`, or nothing without it, so a DIR that cannot be entered
 /// fails with the host's error before anything else runs. A relative DIR is in `$HOME`, as `~`
 /// and one starting with `~/` are, so all three are in root's home under a sudo that sets HOME,
-/// as its default does; the path is absolute, so CDPATH never applies. `~USER`, an empty DIR
-/// and a newline, which would move bash's line numbers off the script's lines and, for Python,
+/// as its default does; the path is absolute, so CDPATH never applies. `~USER` is USER's home.
+/// An empty DIR and a newline, which would move bash's line numbers off the script's lines and, for Python,
 /// land in the command the login shell parses, exit 2.
 fn cd_prefix(dir: Option<&str>) -> Result<String> {
     let Some(dir) = dir else {
@@ -415,9 +415,6 @@ fn cd_prefix(dir: Option<&str>) -> Result<String> {
         return Err(usage(format!("--dir {dir:?}: a newline is not allowed")));
     }
     let word = match dir.strip_prefix('~') {
-        Some(rest) if !rest.is_empty() && !rest.starts_with('/') => {
-            return Err(usage(format!("--dir {dir:?}: only ~ and ~/ name a home directory")));
-        }
         Some(_) => remote_path(dir),
         None if dir.starts_with('/') => quote(dir),
         None => format!("\"$HOME\"/{}", quote(dir)),
@@ -660,12 +657,24 @@ fn container(args: &ReadArgs, name: &str) -> String {
 }
 
 /// PATH as one word for the host's shell. The local shell expands an unquoted ~ to the local
-/// home; a quoted one is the host's, so a leading ~ becomes `"$HOME"`.
+/// home; a quoted one is the host's, so a leading ~ becomes `"$HOME"`. `~USER` and `~USER/`
+/// stay unquoted, which the host's shell expands to USER's home, with the rest quoted after the
+/// slash; a USER with other characters than a user name has stays a literal path.
 pub fn remote_path(path: &str) -> String {
-    match path.strip_prefix('~') {
-        Some("") => "\"$HOME\"".to_string(),
-        Some(rest) if rest.starts_with('/') => format!("\"$HOME\"{}", quote(rest)),
-        _ => quote(path),
+    let Some(rest) = path.strip_prefix('~') else {
+        return quote(path);
+    };
+    let (user, after) =
+        rest.split_once('/').map_or((rest, None), |(user, after)| (user, Some(after)));
+    let named = user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if !named || user.starts_with('-') {
+        return quote(path);
+    }
+    let home = if user.is_empty() { "\"$HOME\"".to_owned() } else { format!("~{user}") };
+    match after {
+        None => home,
+        Some("") => format!("{home}/"),
+        Some(after) => format!("{home}/{}", quote(after)),
     }
 }
 
@@ -782,7 +791,7 @@ fn ls(args: &ReadArgs, path: &str) -> String {
     let command = format!(
         "export QUOTING_STYLE=literal\n\
          if [ -d {path} ]; then\n\
-         cd -- {path} && find . -xdev -mindepth 1 -maxdepth {depth} -exec {stat} {{}} +\n\
+         CDPATH= cd -- {path} && find . -xdev -mindepth 1 -maxdepth {depth} -exec {stat} {{}} +\n\
          else {stat} -- {path}; fi"
     );
     let sed = r#"sed -E -e "s/ '(.*)' -> '(.*)'\$/ \1 -> \2/" -e 's/ ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}):[0-9.]+ [-+][0-9]{4} (\.\/)?/ \1 /'"#;
