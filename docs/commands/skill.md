@@ -15,15 +15,18 @@ A PR that adds or changes a command or flag changes its line in `src/skill.md` i
 diff. A test in `cargo test` (the `test` stage of `kit test`) reads the text's code spans line
 by line and fails when:
 
-- a command, such as `kit pr merge`, has no span that starts with it;
-- a long flag of a command is in none of the spans that document it: a span that starts with
-  the command and goes on (`kit img slice FILE... --scale 0.5`), a span that starts with a flag
-  in a line holding such a span, or, in a line without one, a flag's span in a line that names
-  the command alone (`` `--clock ISO` on `kit shot` ``) or as a sibling after one
-  (`` `kit film render`, `stills` and `sound` take `--param` ``);
-- a code span wraps to the next line, or the text reaches 16,000 bytes: every session that
-  loads the skill reads all of it.
+- a command, such as `kit pr merge`, is in no span that documents it, or one of its long
+  flags is in none of them. A span that starts with the command and goes on documents it
+  (`kit img slice FILE... --scale 0.5`). A line without such a span documents the flags of
+  its head, the part before its first `: ` outside a span, for each command the head names
+  alone (`` `--clock ISO` on `kit shot`: ``) or as a sibling after a subcommand
+  (`` `kit film render`, `stills` and `sound` take `--param` ``). Prose after the head, or
+  after a usage span, documents nothing;
+- a line has an odd number of backticks (a span that wraps, a fence or a double backtick,
+  which the text does without), or the text reaches 16,000 bytes: every session that loads
+  the skill reads all of it.
 
 `--help`, `--version`, `--json`, `--project`, `--out` and `--timeout`, which most commands
-share, are named once at the top. Hidden commands, and groups such as `kit pr` without flags of
-their own, are left out.
+share, are named once at the top. Hidden commands are left out, and so are groups such as
+`kit pr` that need a subcommand and have no flags of their own; `kit deploy`, which runs
+alone, is checked.

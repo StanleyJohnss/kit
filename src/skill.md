@@ -15,7 +15,7 @@ cover with `kit issue file --repo toolkit --title TEXT --body-file FILE`.
 ## Pages and images
 
 - `kit shot URL|FILE|host:port [--width 1440,390] [--height H] [--dpr N] [--full] [--scheme light,dark] [--mobile] [--selector CSS [--pad PX] [--all [--name-attr ATTR]]] [--clip X,Y,W,H] [--hide CSS] [--css FILE] [--unstick] [--freeze | --freeze-scripts | --at MS] [--slice PX] [--format png|jpeg[:Q]] [--preset NAME] [--reduced-motion]`: screenshots that wait for the network and fonts, set `[page]` consent, storage, cookies and `init` from `kit.toml` before the page's scripts, and warn about overflow and page errors; look at the files it prints.
-- `kit shot ... --look`: captures sized for your own eyes (DPR 1, strips you see whole), and `--sheet`: one labelled sheet of every width and scheme; read these instead of full-size captures.
+- `kit shot ... --look | --sheet`: captures sized for your own eyes (DPR 1, strips you see whole), or one labelled sheet of every width and scheme; read these instead of full-size captures.
 - `kit shot /path --serve[=NAME]`: the same on the worktree's dev server, started and stopped by kit.
 - `kit shot --pages [--base URL] [--max-pages N] --serve --compare REF`: every `[page] pages` path on this worktree and on REF (a temporary worktree and server), with the diff of the pages that changed; exits 1 on differences.
 - `--wait-for CSS`, `--wait-js EXPR` and `--settle MS` on `kit shot` and `kit probe`: wait for an element, an expression or quiet time after the fonts.
@@ -85,12 +85,12 @@ Gitea commands take the repository from origin and go through tea, with no `--lo
 - `kit task start NAME [--from REF] [--sparse PATTERN]`: the worktree `.claude/worktrees/NAME` on a new branch from origin's default branch, or REF, with `[task]` bootstrap.
 - `kit task sync [NAME]`: merges origin's default branch into the task's branch; `kit task sync --check [BRANCH...] [--onto REF]` only says whether each merges cleanly, instead of `git merge-tree` by hand.
 - `kit task candidate [NAME] [--onto REF]`: HEAD merged with origin's default branch, or REF, in a detached worktree, to test what the PR would merge before merging it.
-- `kit task land NAME`: after the PR merged, from outside the worktree, deletes the branches, the worktree and `runtime/NAME/` where safe; `kept` lines say why not. `--drop` closes the PR and deletes the work unmerged: only after the owner chose to drop that work.
+- `kit task land NAME [--drop]`: after the PR merged, from outside the worktree, deletes the branches, the worktree and `runtime/NAME/` where safe; `kept` lines say why not. `--drop` closes the PR and deletes the work unmerged: only after the owner chose to drop that work.
 
 ## Servers and transcripts
 
 - `kit ssh run ALIAS SCRIPT [--write] [--sudo] [--timeout 60] [--lines 80]`: a local bash or Python script on a host, output saved and its head and tail printed; pass `--write` whenever it changes the host, `--sudo` to run it as root through `sudo -n`.
-- `kit ssh read ALIAS --unit U [--user] | --status U... | --container C | --file PATH | --ls PATH [--depth N] | --disk[=PATH] | --ps | --containers [--since 2h] [--until TIME] [--grep RE [-i]] [--lines N]`: a journal, unit states, a docker log, a file (with `--grep` every file under a directory), a listing, disks and memory, processes or containers on a host, read only, with kit doing the quoting; instead of `ssh HOST journalctl ... | grep | tail`, `ls`, `df`, `du`, `ps` or `docker ps`; `--ignore-case` is `-i`.
+- `kit ssh read ALIAS --unit U [--user] | --status U... | --container C | --file PATH | --ls PATH [--depth N] | --disk[=PATH] | --ps | --containers [--since 2h] [--until TIME] [--grep RE [-i | --ignore-case]] [--lines N]`: a journal, unit states, a docker log, a file (with `--grep` every file under a directory), a listing, disks and memory, processes or containers on a host, read only, with kit doing the quoting; instead of `ssh HOST journalctl ... | grep | tail`, `ls`, `df`, `du`, `ps` or `docker ps`.
 - `kit ssh put ALIAS LOCAL... REMOTE [--mode 0644] [--sudo]`: copies files to a host, each replaced whole, instead of `scp`; it is a write.
 - `kit ssh diff ALIAS REMOTE [REF:]LOCAL [--lines N]`: which files on a host differ from the working tree or a commit, read only.
 - `kit deploy`: publishes HEAD to `[deploy]` in `kit.toml` as a release; the host switches `current`, runs `after` and keeps the release only when kit's health check confirms it, otherwise switches back and lets the lock go by itself, even when kit dies; only the owner runs it.

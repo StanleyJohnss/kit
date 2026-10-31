@@ -38,7 +38,8 @@ mod tests {
     const MOST_BYTES: usize = 16_000;
 
     /// Each visible command path, `kit pr merge`, with its long flags but the shared ones; a
-    /// group such as `kit pr` only when it has flags of its own.
+    /// group such as `kit pr` only when it runs without a subcommand, as `kit deploy` does, or
+    /// has flags of its own.
     fn commands(command: &clap::Command, path: &str, all: &mut BTreeMap<String, Vec<String>>) {
         let flags: Vec<String> = command
             .get_arguments()
@@ -47,7 +48,8 @@ mod tests {
             .filter(|long| !SHARED.contains(long))
             .map(|long| format!("--{long}"))
             .collect();
-        if !command.has_subcommands() || !flags.is_empty() {
+        let runs = !command.has_subcommands() || !command.is_subcommand_required_set();
+        if runs || !flags.is_empty() {
             all.insert(path.to_owned(), flags);
         }
         for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
@@ -79,41 +81,58 @@ mod tests {
         })
     }
 
+    /// The code spans of `text`, the odd parts between backticks.
+    fn spans(text: &str) -> impl Iterator<Item = &str> {
+        text.split('`').skip(1).step_by(2)
+    }
+
+    /// The part of `line` before its first `: ` outside a code span, which names what the rest
+    /// of the line describes; the whole line when it has none.
+    fn head(line: &str) -> &str {
+        let mut at = 0;
+        for (index, part) in line.split('`').enumerate() {
+            if let Some(colon) = part.find(": ").filter(|_| index % 2 == 0) {
+                return &line[..at + colon];
+            }
+            at += part.len() + 1;
+        }
+        line
+    }
+
     /// The flags the text documents for each command. A code span that starts with a command
-    /// and goes on, such as `kit img slice FILE... --height 2400`, documents that command, and
-    /// the line's spans that start with a flag document the commands of such spans in it. A
-    /// line without such a span documents its flags for each command it names alone, such as
-    /// `` `--clock ISO` on `kit shot` and `kit probe` ``, or as a sibling after one, such as
-    /// `` `kit film render`, `stills` and `sound` take `--param` ``.
+    /// and goes on, such as `kit img slice FILE... --height 2400`, documents that command. A
+    /// line without such a span documents the flags of its head for each command the head
+    /// names, alone, as in `` `--clock ISO` on `kit shot` and `kit probe`: ``, or as a sibling
+    /// after a subcommand, as in `` `kit film render`, `stills` and `sound` take `--param` ``.
     fn documented(all: &BTreeMap<String, Vec<String>>) -> BTreeMap<&str, BTreeSet<&'static str>> {
         let mut found: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for line in TEXT.lines() {
-            let spans: Vec<&str> = line.split('`').skip(1).step_by(2).collect();
-            let mut usage = Vec::new();
+            let mut usage = false;
+            for span in spans(line) {
+                if let Some(path) = path_of(span, all).filter(|path| path.len() < span.len()) {
+                    usage = true;
+                    found.entry(path).or_default().extend(flags(span));
+                }
+            }
+            if usage {
+                continue;
+            }
             let mut named = Vec::new();
             let mut loose = Vec::new();
             let mut group: Option<&str> = None;
-            for span in &spans {
-                match path_of(span, all) {
-                    Some(path) if path.len() == span.len() => {
-                        named.push(path);
-                        group = path.rsplit_once(' ').map(|(group, _)| group);
-                    }
-                    Some(path) => {
-                        usage.push(path);
-                        found.entry(path).or_default().extend(flags(span));
-                    }
-                    None if span.starts_with("--") => loose.extend(flags(span)),
-                    None => {
-                        let sibling = group.map(|group| format!("{group} {span}"));
-                        if let Some(path) = sibling.and_then(|path| all.get_key_value(&path)) {
-                            named.push(path.0.as_str());
-                        }
-                    }
+            for span in spans(head(line)) {
+                if let Some(path) = path_of(span, all) {
+                    named.push(path);
+                    // `kit` is no group: `test` after `kit shot` is not `kit test`.
+                    group = path.rsplit_once(' ').map(|(group, _)| group).filter(|g| *g != "kit");
+                } else if span.starts_with("--") {
+                    loose.extend(flags(span));
+                } else if let Some(group) = group {
+                    let sibling = all.get_key_value(&format!("{group} {span}"));
+                    named.extend(sibling.map(|(path, _)| path.as_str()));
                 }
             }
-            let owners = if usage.is_empty() { named } else { usage };
-            for path in owners {
+            for path in named {
                 found.entry(path).or_default().extend(loose.iter().copied());
             }
         }
@@ -122,9 +141,10 @@ mod tests {
 
     #[test]
     fn the_text_names_every_command_and_flag() {
-        // The spans are read line by line, so none may wrap.
+        // The spans are read line by line, so none may wrap; fences and double backticks, which
+        // the text has no use for, would read as wrapping too.
         let odd = TEXT.lines().find(|line| line.matches('`').count() % 2 == 1);
-        assert!(odd.is_none(), "a code span wraps after: {odd:?}");
+        assert!(odd.is_none(), "a code span wraps, or a fence or `` starts, in: {odd:?}");
         let mut all = BTreeMap::new();
         for top in crate::Cli::command().get_subcommands().filter(|top| !top.is_hide_set()) {
             commands(top, &format!("kit {}", top.get_name()), &mut all);
