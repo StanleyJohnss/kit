@@ -210,6 +210,18 @@ impl Steps {
         self.stages.iter().map(|stage| stage.url.as_str())
     }
 
+    /// Adds what the steps ask of the engines to the run's `asks`: each viewport step's size at
+    /// every view's device pixel ratio.
+    pub fn asks(&self, asks: &mut page::Asks) {
+        let mut sized = Vec::new();
+        for step in self.stages.iter().flat_map(|stage| &stage.steps) {
+            if let Action::Viewport(width, height) = step.action {
+                sized.extend(asks.views.iter().map(|&view| View { width, height, ..view }));
+            }
+        }
+        asks.views.extend(sized);
+    }
+
     /// The end of a view's run, `--timeout` for each stage. A `--timeout` the clock holds once
     /// may be too long for several stages, which exits with 2; `plan` checks it before the
     /// browser starts.

@@ -45,7 +45,6 @@ impl Engine {
     }
 
     /// What a capture's name gets for the engine: Chromium's names stay as they are.
-    #[allow(dead_code, reason = "--engine names its captures with it")]
     pub fn suffix(self) -> &'static str {
         match self {
             Engine::Chromium => "",
@@ -1353,6 +1352,55 @@ pub fn check_cookies<'a>(setup: &Setup, urls: impl IntoIterator<Item = &'a str>)
     Ok(())
 }
 
+/// The largest device-pixel side a WebKit view takes on Linux.
+const WEBKIT_SIDE: f64 = 32767.0;
+
+/// What a run asks of its engines, gathered in the plan, so `check` refuses what an engine
+/// cannot do before any browser or server starts.
+#[derive(Default)]
+pub struct Asks {
+    /// The views the run opens, the steps' viewport sizes included.
+    pub views: Vec<View>,
+    pub clip: Option<[f64; 4]>,
+    /// The flags and steps only Chromium has, as their messages name them.
+    pub chromium_only: Vec<String>,
+    /// The route steps that answer with a 3xx status.
+    pub redirects: Vec<String>,
+}
+
+/// Exits 2 when one of `engines` cannot do what `asks` holds, naming every such ask.
+pub fn check(engines: &[Engine], asks: &Asks) -> Result<()> {
+    if !engines.contains(&Engine::Webkit) {
+        return Ok(());
+    }
+    let mut problems = Vec::new();
+    if asks.clip.is_some_and(|clip| clip.iter().any(|value| value.fract() != 0.0)) {
+        problems.push("--clip takes whole CSS pixels with --engine webkit".to_owned());
+    }
+    let sides = |view: &View| [view.width, view.height].map(|side| f64::from(side) * view.dpr);
+    if let Some(view) =
+        asks.views.iter().find(|view| sides(view).iter().any(|&side| side > WEBKIT_SIDE))
+        && !crate::tools::MAC
+    {
+        let [width, height] = sides(view);
+        problems.push(format!(
+            "a {}x{} view at dpr {} is {width}x{height} device pixels, past the {WEBKIT_SIDE} \
+             WebKit takes on Linux",
+            view.width, view.height, view.dpr
+        ));
+    }
+    for what in &asks.chromium_only {
+        problems.push(format!("{what} works on Chromium only, not with --engine webkit"));
+    }
+    for step in &asks.redirects {
+        problems.push(format!("{step}: WebKit cannot answer a request with a 3xx redirect"));
+    }
+    match problems.is_empty() {
+        true => Ok(()),
+        false => Err(usage(problems.join("; "))),
+    }
+}
+
 /// Whether opening `url` from `shown` is a fragment navigation within the document, as Chromium
 /// decides it: a #fragment in `url` and the same URL otherwise.
 fn same_document(shown: &str, url: &str) -> bool {
@@ -1672,5 +1720,13 @@ mod tests {
         let flags: Vec<_> =
             cookies.iter().map(|cookie| (cookie.secure, cookie.http_only)).collect();
         assert_eq!(flags, [(true, false), (true, true), (true, false)]);
+    }
+
+    #[test]
+    fn webkit_refuses_a_fractional_clip_before_the_browser() {
+        let asks = Asks { clip: Some([0.5, 0.0, 10.0, 10.0]), ..Asks::default() };
+        let error = check(&[Engine::Chromium, Engine::Webkit], &asks).err().unwrap();
+        assert!(matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_))));
+        assert!(check(&[Engine::Chromium], &asks).is_ok());
     }
 }
