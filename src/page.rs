@@ -31,6 +31,10 @@ use route::{Route, Routing};
 /// The pause once fonts have loaded, unless a command is told otherwise.
 pub const SETTLE: Duration = Duration::from_millis(400);
 
+/// How long a step waits for the document request of a page that announced it is leaving: a
+/// `beforeunload` that runs longer, or a leave that never sends one, no longer holds it.
+const LEAVING: Duration = Duration::from_secs(2);
+
 /// A browser engine kit drives.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1380,6 +1384,13 @@ impl Watch {
         };
         let replaced = current.is_some() && current != document;
         requested.or(replaced.then(Instant::now))
+    }
+
+    /// Whether the page announced it is leaving its document within the last `LEAVING` and its
+    /// document request has not started yet, as WebKit does before a slow `beforeunload` ends.
+    pub fn leaving(&self) -> bool {
+        let at = self.net.lock().unwrap().leaving();
+        at.is_some_and(|at| at.elapsed() < LEAVING)
     }
 
     /// Whether a response the page got from `since` on, or since it opened, has a URL and

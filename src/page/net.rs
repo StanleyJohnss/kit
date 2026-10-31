@@ -55,6 +55,10 @@ pub enum Event {
         url: String,
         status: u16,
     },
+    /// The main frame is about to leave its document (true), before its document request
+    /// starts, which a slow `beforeunload` delays; or it stays after all (false): the
+    /// navigation was cancelled or stayed within the document. Only WebKit reports it.
+    Leaving(bool),
 }
 
 /// The bookkeeping of one open, fed by the engine's events.
@@ -87,6 +91,8 @@ pub struct Net {
     errors: Vec<String>,
     /// The responses, with their URL and status and when they came.
     responses: Vec<(String, u16, Instant)>,
+    /// When the main frame last announced it is leaving, until its document request starts.
+    leaving: Option<Instant>,
 }
 
 impl Net {
@@ -110,10 +116,14 @@ impl Net {
                     !over
                 });
                 *current = Some((loader, Instant::now()));
+                self.leaving = None;
             }
             Event::Load(loader) => drop(self.loaded.insert(loader)),
             Event::Request { id, loader, document } => {
                 let early = self.early.remove(&id);
+                if document {
+                    self.leaving = None;
+                }
                 if document && !self.documents.iter().any(|(request, ..)| *request == id) {
                     self.documents.push((id.clone(), loader.clone(), Instant::now()));
                     if let Some(error) = early {
@@ -148,6 +158,9 @@ impl Net {
             }
             Event::Error(line) => self.errors.push(line),
             Event::Response { url, status } => self.responses.push((url, status, Instant::now())),
+            // A leave that never sent a request must not date a later one.
+            Event::Leaving(true) => self.leaving = Some(Instant::now()),
+            Event::Leaving(false) => self.leaving = None,
         }
     }
 
@@ -227,6 +240,12 @@ impl Net {
     /// How many document requests of the main frame have started.
     pub fn requested(&self) -> usize {
         self.documents.len()
+    }
+
+    /// When the main frame last announced it is leaving its document, while its document
+    /// request has not started yet.
+    pub fn leaving(&self) -> Option<Instant> {
+        self.leaving
     }
 
     /// When the main frame's document request at `index`, counted from 0, started.
