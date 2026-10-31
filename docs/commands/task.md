@@ -1,0 +1,266 @@
+# kit task — the task lifecycle
+
+Gitea calls go through tea as [pr.md](pr.md) describes.
+
+A task is NAME (letters, digits, `.`, `_`, `-`) on the branch PREFIX+NAME in its worktree,
+`.claude/worktrees/NAME` of the main checkout unless `[task] worktrees` names another.
+`[task]` in `kit.toml` sets it up:
+
+```toml
+[task]
+branch_prefix = "agent/"        # default: none
+sparse = ["/src/", "/*.toml"]   # git sparse-checkout set --no-cone; default: everything
+bootstrap = ["pnpm install"]    # sh -c in the new worktree, in order
+worktrees = "~/.codex/worktrees/{name}/app"   # default: ".claude/worktrees"
+base = "trunk"                  # without an origin; default: main, else master
+```
+
+`worktrees` is relative to the main checkout, absolute or under `~/`; `{name}` in it stands for
+NAME, and without one the worktree is `DIR/NAME`. It counts only in the `kit.toml` around the
+current directory: a checkout without one uses `.claude/worktrees`, even when origin's
+`kit.toml` sets another. `sync` and `land` look for the task's worktree there, so land keeps the
+worktree of a task started before the setting changed. A path at the main checkout or above it
+exits 2; paths are compared with symbolic links resolved. When land or `--drop` removes the
+worktree, it also removes the folders of the path below the first part with `{name}` that this
+leaves empty, such as `t1/` of `~/.codex/worktrees/t1/app`, unless the current directory is in
+one.
+
+In a sub-project (a folder with its own `kit.toml`) the task commands read the sub-project's
+`[task]`, so run start, land and sync for its tasks from inside it: from the top they would
+take the top's `branch_prefix` and `worktrees`. The task's worktree is still a worktree of the
+whole repository, and `worktrees` stays relative to the main checkout. `sparse` patterns are
+relative to the repository root, so a sub-project lists its own folder
+(`/landings/sundial/`). `bootstrap` runs in the sub-project's folder of the new worktree. When
+that folder is not in the new worktree, start exits 2 with the cause git gives: when the
+commit lacks the folder (`git cat-file -e REF:FOLDER` fails), `landings/new is not in
+origin/main: commit it (and push it, for a branch of origin), or pass another --from REF`,
+else `the sparse patterns leave landings/new out`. It removes the worktree and the branch it
+made. `kit task candidate` exits 2 the same way (`commit it`) and keeps its worktree, as its
+other failures do, and `kit shot --compare` exits 2 (`... or compare another REF`) and removes
+its temporary worktree. start and candidate print the sub-project's folder in the new
+worktree, where its task commands run, on a line `project: FOLDER`, and as `project` in
+`--json`.
+
+In a repository without an origin (`git remote get-url origin` fails) the task commands work
+locally, at the top and in a sub-project alike. The base is the local branch `[task] base`
+names, else `main`, else `master`, whatever the main checkout has checked out. A `[task] base`
+that does not exist exits 2; when none of them exists, the commands that need the base (start
+without `--from`, sync, `sync --check` and candidate without `--onto`, land) exit 2 asking for
+`[task] base`. start branches from it without a fetch, takes `[task]` from the checkout, and
+records the commit it started from in git's config as `branch.BRANCH.kitStart` (with an origin
+too; a failure to record it removes the new worktree and branch). sync merges the base (git's
+message `Merge branch 'main' into feat/x`) and moves `kitStart` along when the branch had no
+commits of its own; `sync --check` and candidate default `--onto` to it. land needs no Gitea
+and no PR: the task merged when its branch's tip, or without a branch its worktree's HEAD, is
+in the base and differs from `kitStart` (a branch kit did not start has none). A task with no
+commits of its own exits 1 with `t1 has no commits of its own; use --drop to remove it`, an
+unmerged one deletes nothing and exits 1. land prints `skipped origin/BRANCH: no origin`,
+removes the worktree when its HEAD is in the base and deletes the local branch, by the rules
+below; with neither a branch nor a worktree it still removes `runtime/NAME/` and the
+candidate and prints what it skipped, and without `runtime/NAME/` either it exits 1 with
+`BRANCH has no branch or worktree to land`. `--drop` skips the PR and the remote branch with
+`no origin`, and keeps a detached worktree only when its HEAD is outside the local branch;
+when no base exists it drops only a branch kit started. An `origin/X` for `--from` or `--onto`
+exits 2. `kit pr` and `kit issue` still exit 2 without an origin.
+
+**`kit task start NAME [--from REF] [--sparse PATTERN]...`**
+
+- refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore
+  it (with the hint to add its first folder, such as `.claude/`, to `.gitignore`), when the
+  worktree directory or the branch exists; it checks the worktree before it reaches origin,
+  and the branch too with a `kit.toml`;
+- reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
+  creates the worktree on a new branch from `origin/DEFAULT`, without upstream (`kit pr open`
+  sets it when it pushes); git creates the folders above the worktree;
+- with `--from REF`, branches from REF instead: `origin/X` is fetched first (exit 2 when origin
+  answers without a branch X), `origin/HEAD` is origin's default branch, anything else is a
+  local branch, a tag or a SHA (exit 2 when it names no commit);
+- in a checkout without `kit.toml`, takes `[task]` from `origin/DEFAULT:kit.toml`, except
+  `worktrees`, with `--from` too, since the checkout may predate it (box's main checkout named
+  a task `kit-adoption` instead of `feat/kit-adoption`), and the defaults when origin has none
+  either;
+- with `sparse` or `--sparse` patterns (the option adds to the setting, for this worktree
+  only), adds the worktree with `--no-checkout`, runs `sparse-checkout set --no-cone` with the
+  patterns and then checks the branch out, as acme needs; when either fails, it removes the new
+  worktree and branch, so a rerun can start afresh, and exits 1 (2 when the sub-project's
+  folder is missing);
+- runs the `bootstrap` commands with their output on stderr; a failing one exits 1 and leaves
+  the worktree in place;
+- prints the worktree's path and the branch, with `--from` the base and its short SHA, and in
+  a sub-project a line `project:` with its folder in the worktree (`--json` has `path`, the
+  base, REF or origin's default branch, the head SHA, and `project` in a sub-project):
+
+```
+/home/me/dev/app/.claude/worktrees/demo ag/demo
+/home/me/dev/app/.claude/worktrees/fix ag/fix from origin/release f3ca107
+/home/me/dev/site/.claude/worktrees/hero lp/hero
+project: /home/me/dev/site/.claude/worktrees/hero/landings/sundial
+```
+
+**`kit task sync [NAME]`** merges origin's default branch into the task's branch, in the
+task's worktree or by default the current one. On box agents merged origin/main
+into task branches by hand 354 times and worked through conflicts in 368 commands; marker greps,
+`resolve.py` and `git merge-tree` ran ~530 times. It
+
+- refuses with exit 2 on a detached HEAD, on origin's default branch, when a merge is already
+  in progress, or when NAME has no worktree; with tracked changes (`git diff HEAD`) it exits 1
+  listing them, and never stashes;
+- reads origin's default branch from `git ls-remote --symref origin HEAD`, as `start` does,
+  fetches it and merges the fetched commit with `git merge --no-edit` and git's usual message (`Merge remote-tracking branch 'origin/main' into feat/x`); a branch
+  without commits of its own fast-forwards. It never rebases, since the branch is published,
+  and never pushes;
+- prints `up to date` when the branch has every commit already, or one line with the count of
+  commits merged and of files the merge changed;
+- on conflicts leaves the merge in progress to resolve, prints one line per unmerged file with
+  the line ranges of its conflict markers (as long as the file's `conflict-marker-size`
+  attribute, 7 by default), or the kind of conflict where it has none
+  (`deleted by them`, `added by us`, a binary file's `both modified`), and exits 1;
+- `--json` prints `branch`, `onto`, the full `sha`, `commits`, `files` and `conflicts` (`path`,
+  `kind`, `lines` as `[start, end]` pairs).
+
+```
+merged origin/main 3f2a9c1 into feat/x: 12 commits, 30 files
+conflict src/app.rs: 40-52, 300-310
+conflict docs/old.md: deleted by them
+```
+
+**`kit task sync --check [BRANCH...] [--onto REF]`** predicts the same merge without making it:
+for the current branch, or each BRANCH, `git merge-tree --write-tree` (git 2.38+) merges it with
+origin's default branch, fetched, or REF. BRANCH is a branch, any commit, or a task NAME: a
+BRANCH that names no commit stands for `branch_prefix` + NAME, the prefix taken as `start`
+takes it (the `kit.toml` around the current directory, else origin's). `origin/X` as REF is fetched
+first, and `origin/HEAD` is origin's default branch; a branch origin lacks exits 2, a fetch that
+fails otherwise (network, access) exits 1 with git's error. It writes only objects, so the
+worktree, the index, HEAD and the branches stay as they were. It prints one line per branch:
+the conflicted files, `clean` with how many commits it is behind, or `error:` with git's one-line
+reason for a branch git refuses to merge (unrelated histories), and goes on with the others.
+It exits 1 when any branch conflicts or fails; an unknown BRANCH or REF exits 2, a git older
+than 2.38 exits 1 once, naming the version it needs. `--json` prints an array of
+`branch`, `onto`, `behind`, `conflicts` and `error`.
+
+```
+feat/x clean, 3 behind origin/main
+feat/y conflicts with origin/main: src/app.rs, docs/old.md
+```
+
+**`kit task candidate [NAME] [--onto REF]`** builds what the task's PR would merge into, to
+test it before the merge, without touching the task's branch or worktree: acme's
+`candidate_merge.py` ran ~245 times in 45 days. It merges origin's default branch, fetched, or
+REF (taken as `sync --check` takes it) into the current worktree's HEAD with
+`git merge-tree --write-tree`, commits the merged tree with `git commit-tree` (two parents, no
+ref, kit's identity, no signature) and checks the commit out on a detached HEAD at
+`<state>/candidate/HASH/NAME`, where `<state>` is kit's state directory and HASH that of the
+git directory the repository's worktrees share: outside every worktree, one folder per
+repository, the same path from any of its worktrees and jobs. It uses the `[task]` sparse
+patterns and bootstrap commands of the `kit.toml` around the current directory, as `start`
+does. NAME is by default the current branch without its `branch_prefix`, with `/` turned into
+`-` (`feat/x` gives `x`, `fix/x` gives `fix-x`); on a detached HEAD it is required. A candidate
+is kit's scratch: kit replaces and removes it by force, with what was changed or added in it.
+It
+
+- takes HEAD only, and warns on stderr when `git status --porcelain` lists changes or untracked
+  files;
+- on conflicts, or a merge git refuses (unrelated histories), prints the line `sync --check`
+  prints (`--json`: its object), builds nothing and exits 1; a previous candidate stays as it
+  was;
+- replaces kit's previous candidate at the same path, a detached worktree of this repository,
+  with `git worktree remove --force --force`; it refuses with exit 2, removing nothing, when
+  the current directory is inside it, or when the folder there is no worktree of this
+  repository or has a branch checked out;
+- a failing bootstrap command exits 1 and leaves the candidate in place;
+- prints the path, the branch and HEAD, REF and its commit, and the merged tree, and in a
+  sub-project a line `project:` with its folder in the candidate; `--json` has `path`,
+  `project` in a sub-project, `branch`, the full `head`, `onto`, `onto_sha`, `tree` and
+  `commit`.
+
+```
+/home/me/.local/state/kit/candidate/3f9c0a1e2b4d5c6f/x candidate of feat/x a2afc32 + origin/main 546495d: tree 8ce96e8
+```
+
+`kit task land NAME` and `--drop` remove the task's candidate, the detached worktree at that
+path for NAME, by force, when they remove the task's worktree or it has none, and print
+`deleted candidate PATH`; when the task's worktree stays, or the current directory is inside
+the candidate, they print `kept candidate PATH` with the reason. A candidate of a task whose
+worktree went outside kit stays until `git worktree remove --force` or the next candidate of
+that NAME.
+
+**`kit task land NAME`** cleans up after the task's PR merged. The task's branch is the one
+checked out in the task's worktree, or on a detached HEAD the `branch_prefix` of that
+worktree's `kit.toml` (only that key is read) plus NAME; only without those does the `kit.toml`
+around the current directory count, or origin's when that directory has none, as in `start`,
+because a main
+checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
+`feat/NAME`. land finds the open PR from the branch in this repository, or else the most
+recently updated one in any state, and
+
+- refuses with exit 2 when the current directory is inside the task's worktree (6 times
+  removing it broke the cwd) or when the branch is origin's default branch or the one the main
+  checkout is on, and with exit 1, deleting nothing, when the PR is not merged;
+- runs `git fetch --prune origin`;
+- deletes the remote branch only when `git ls-remote --heads` still shows it (13 times the
+  deletion failed because the server had already deleted it), and only at the PR's merged head
+  or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
+  push in between keeps the branch;
+- removes the task's worktree (a detached HEAD too), and no other,
+  only when its HEAD, as git records it, is in the PR's head; one whose folder was deleted by
+  hand, which `git worktree list` shows as prunable, is the task's too and loses only git's
+  entry, so the worktree of a later task with the same name
+  stays once it has commits of its own (one started from a base that fast-forwarded to the
+  PR's head, with no commits yet, is removed); a PR head missing locally
+  (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
+  `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
+  ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
+- keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
+  naming it, and then keeps the local branch and `runtime/NAME/` too;
+- deletes the local branch only after `git merge-base --is-ancestor` finds it in
+  `origin/BASE`, so the branch of a squash merge stays;
+- removes `runtime/NAME/` when it exists, git ignores it, and land removed the task's worktree
+  or there was none; keeps it when that worktree stays for any reason (it may belong to a
+  later task) or another one has the branch, when the current directory is inside it, or when
+  it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
+  directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
+- prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
+  and exits 1 when something was kept:
+
+```
+skipped origin/kit-pr: not on origin
+deleted /home/me/dev/toolkit/.claude/worktrees/kit-pr
+deleted branch kit-pr
+deleted runtime/kit-pr/
+```
+
+**`kit task land NAME --drop`** removes a task whose work was dropped (an option the owner
+turned down, a PR closed unmerged), unmerged as it is. It throws work away, so run it only after
+the owner chose to drop that work. The task's branch is PREFIX+NAME as `start` named it, by
+the `kit.toml` around the current directory, else origin's, whatever the worktree has checked
+out or its own `kit.toml` says. Before it closes or deletes anything it decides what refuses
+and what stays; a worktree whose folder is gone holds nothing to lose. It
+
+- refuses, deleting nothing, as `land` does when the current directory is inside the task's
+  worktree or the branch is origin's default branch or the main checkout's (exit 2), when the
+  task's worktree has another branch checked out (exit 2), and when that worktree has changes
+  or untracked files, which it lists (exit 1); ignored files go with the worktree, as in
+  `land`;
+- closes the open PR from the branch, if there is one, as `kit pr close` does, and prints
+  `closed #N URL`; a merged or closed PR stays as it is;
+- deletes the remote branch at the SHA `git ls-remote` showed, with `--force-with-lease`, so a
+  push in between keeps it;
+- removes the task's worktree with `git worktree remove`, without `--force`; a detached HEAD
+  goes only when it is in the local branch or the remote tip it deletes (fetched first when it
+  is not here), and the line names its SHA; any other detached HEAD keeps the worktree, and with it `runtime/NAME/`, since it
+  may hold a later task with the same name;
+- deletes the local branch with `git branch -D`;
+- keeps another worktree with the branch checked out, and then the local branch and
+  `runtime/NAME/`, and treats `runtime/NAME/` by `land`'s rules otherwise;
+- names each deleted branch's tip, so `git push origin SHA:refs/heads/BRANCH` or `git branch
+  BRANCH SHA` restores it, and exits 1 when something was kept:
+
+```
+closed #12 http://gitea.example.com:3030/owner/toolkit/pulls/12
+deleted origin/option-b at 4f1c2e0a9b8d7c6e5f4a3b2c1d0e9f8a7b6c5d4e
+deleted /home/me/dev/toolkit/.claude/worktrees/option-b
+deleted branch option-b at 4f1c2e0a9b8d7c6e5f4a3b2c1d0e9f8a7b6c5d4e
+deleted runtime/option-b/
+```
+
+General cleanup stays with `box-hygiene`.
