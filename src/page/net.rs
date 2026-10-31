@@ -28,14 +28,15 @@ pub enum Event {
         document: bool,
     },
     Finished(String),
-    /// The response to a `fetch` or XHR came with a Content-Length of this many bytes.
+    /// The response to a `fetch` or XHR came with a Content-Length of this many bytes, and
+    /// no Content-Encoding.
     /// Chromium ends such a request only once the page reads its body, so one whose whole body
     /// came (`Data`) counts as ended.
     Length {
         id: String,
         bytes: u64,
     },
-    /// This many bytes of a request's body came, as sent (encoded).
+    /// This many bytes of a request's body came.
     Data {
         id: String,
         bytes: u64,
@@ -138,6 +139,8 @@ impl Net {
                 }
             }
             Event::Finished(id) => self.end(id),
+            // A report that comes after the request's end leaves nothing behind.
+            Event::Length { id, .. } | Event::Data { id, .. } if self.ended.contains(&id) => {}
             Event::Length { id, bytes } => {
                 self.length.insert(id.clone(), bytes);
                 self.whole(id);
@@ -166,8 +169,9 @@ impl Net {
 
     /// Ends a fetch or XHR once its whole body came, though the page has not read it.
     fn whole(&mut self, id: String) {
-        let (Some(length), Some(got)) = (self.length.get(&id), self.got.get(&id)) else { return };
-        if got >= length && !self.ended.contains(&id) {
+        let Some(length) = self.length.get(&id) else { return };
+        // An empty body sends no part.
+        if self.got.get(&id).copied().unwrap_or_default() >= *length {
             self.end(id);
         }
     }

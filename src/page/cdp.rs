@@ -771,17 +771,24 @@ impl Tab {
             // Net end it when the whole body came.
             let fetch = matches!(event.r#type, ResourceType::Fetch | ResourceType::Xhr);
             let headers = event.response.headers.inner().as_object();
-            let length = headers.filter(|_| fetch).and_then(|headers| {
+            let header = |wanted: &str| {
+                let headers = headers?;
                 let (_, value) =
-                    headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))?;
-                value.as_str()?.trim().parse::<u64>().ok()
-            });
+                    headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(wanted))?;
+                value.as_str().map(str::trim)
+            };
+            // Without a Content-Encoding the body bytes Chromium counts are the ones sent.
+            let plain = header("Content-Encoding")
+                .is_none_or(|coding| coding.is_empty() || coding.eq_ignore_ascii_case("identity"));
+            let length = header("Content-Length").filter(|_| fetch && plain);
+            let length = length.and_then(|length| length.parse::<u64>().ok());
             let id = event.request_id.inner().clone();
             let length = length.map(|bytes| Event::Length { id, bytes });
             futures::stream::iter([Some(response(&event.response)), length])
         });
         let data = page.event_listener::<EventDataReceived>().await?.map(|event| {
-            let bytes = u64::try_from(event.encoded_data_length).unwrap_or_default();
+            // The body's bytes: encodedDataLength also counts HTTP/2 and QUIC framing.
+            let bytes = u64::try_from(event.data_length).unwrap_or_default();
             (bytes > 0).then(|| Event::Data { id: event.request_id.inner().clone(), bytes })
         });
         // A redirect's response comes only with the request it redirects to. Chromium's own
