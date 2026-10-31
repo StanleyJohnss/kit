@@ -30,6 +30,7 @@ mod sessions;
 mod shell;
 mod shot;
 mod site;
+mod skill;
 mod slot;
 mod slots;
 mod soundtrack;
@@ -68,6 +69,9 @@ struct Cli {
 enum Command {
     /// Show the browser, ffmpeg, tea and git kit finds, the project and the output directory.
     Doctor,
+    /// Print the kit skill for agents: what kit is, its output and exit codes, and one line per
+    /// command with its flags.
+    Skill,
     /// Screenshot a URL or a local HTML file at one or more widths and color schemes.
     Shot(shot::Args),
     /// Measure a page's layout at several widths: overflow, clipped text, wrapping buttons.
@@ -142,6 +146,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = Ctx::new(&cli).and_then(|ctx| match cli.command {
         Command::Doctor => doctor::run(&ctx),
+        Command::Skill => skill::run(ctx.json),
         Command::Shot(args) => shot::run(&ctx, args),
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
@@ -171,8 +176,9 @@ fn main() -> ExitCode {
 
 impl Ctx {
     fn new(cli: &Cli) -> anyhow::Result<Ctx> {
-        // The keeper needs no project, and a broken kit.toml around its directory must not stop it.
-        if matches!(cli.command, Command::BrowserKeeper(_)) {
+        // The keeper and the skill text need no project, and a broken kit.toml around the
+        // directory, or a --project that names none, must not stop them.
+        if matches!(cli.command, Command::BrowserKeeper(_) | Command::Skill) {
             return Ok(Ctx { json: cli.json, project: None });
         }
         let cwd = std::env::current_dir().context("reading the current directory")?;

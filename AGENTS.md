@@ -112,9 +112,9 @@ the affected tests. Fresh numbers come from `kit sessions`.
 
 - `kit` is infrastructure: run the `code-review` skill at `high` before a merge, at `xhigh` for
   `kit deploy`.
-- Tests cover only the commands that merge, delete, deploy or overwrite files: the full-SHA
-  check, the deletions in `task land` (and `--drop`), the merge of `task sync`, the switch and
-  the rollback in `deploy`, and replace's all or nothing.
+- Tests cover only the commands that merge, delete, deploy or overwrite files (the full-SHA
+  check, the deletions in `task land` and `--drop`, the merge of `task sync`, the switch and
+  the rollback in `deploy`, replace's all or nothing) and the skill text's coverage of the CLI.
 - Only the owner runs `kit deploy`.
 - Try a branch with `target/debug/kit`. Install from `main` after the merge: on box
   `cargo install --path .` (`~/.cargo/bin` is on PATH), which replaces the `kit` every session
@@ -124,7 +124,9 @@ the affected tests. Fresh numbers come from `kit sessions`.
 - docs/commands.md holds what the commands share and an index of docs/commands/, one file per
   command. A doc stays under 40,000 bytes and this file under 10,000 (`kit test` stage `docs`):
   split a doc by topic rather than raise a limit.
-- A merged command or flag that agents should use goes into the `kit` skill in agent-config.
+- A new or changed command or flag goes into the skill text, `src/skill.md`, which `kit skill`
+  prints, in the PR that makes it, instead of into agent-config; `cargo test` fails on a
+  command or flag the text lacks.
 - The check of kit's adoption against the 2026-10-29 baseline is #234, due on 2026-11-12.
 
 ## Code
