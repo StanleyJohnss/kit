@@ -20,6 +20,7 @@ use crate::project::{Project, absolute};
 pub mod cdp;
 pub mod clock;
 pub mod glob;
+pub mod input;
 pub mod net;
 
 use net::{Listening, Net};
@@ -681,6 +682,42 @@ impl Page {
     pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.capture(area, grab).await,
+        }
+    }
+
+    /// Clicks the left button at a point of the visual viewport, in CSS pixels.
+    pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.click(x, y).await,
+        }
+    }
+
+    /// Moves the mouse to a point of the visual viewport, in CSS pixels.
+    pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.hover(x, y).await,
+        }
+    }
+
+    /// Types `text` into the focused element as one input, as a paste or an IME does.
+    pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.insert_text(text).await,
+        }
+    }
+
+    /// Presses `combo` in the focused element.
+    pub async fn press(&self, combo: &input::Combo) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.press(combo).await,
+        }
+    }
+
+    /// Reloads the page when `offset` is 0, or moves that many entries in its history (-1 is
+    /// back), and returns the URL the page will show when the engine tells it.
+    pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.go(offset).await,
         }
     }
 

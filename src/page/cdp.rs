@@ -13,6 +13,9 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
     SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetLocaleOverrideParams,
     SetTimezoneOverrideParams, SetTouchEmulationEnabledParams, SetUserAgentOverrideParams,
 };
+use chromiumoxide::cdp::browser_protocol::input::{
+    DispatchKeyEventParams, DispatchKeyEventType, InsertTextParams,
+};
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, InitiatorType,
@@ -21,15 +24,18 @@ use chromiumoxide::cdp::browser_protocol::network::{
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
     EventLifecycleEvent, FontFamilies, GetFrameTreeParams, GetLayoutMetricsParams,
+    GetNavigationHistoryParams, NavigateToHistoryEntryParams, ReloadParams,
     RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams, Viewport,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
     ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
 };
 use chromiumoxide::error::CdpError;
+use chromiumoxide::layout::Point;
 use futures::StreamExt;
 use futures::stream::select_all;
 
+use super::input::{self, Combo, KeyKind};
 use super::net::{Event, Listening, Net};
 use super::{Area, Clip, Cookie, Engine, Grab, Setup, Shown, Stop};
 use crate::browser::{self, View};
@@ -174,6 +180,66 @@ impl Tab {
         base64::engine::general_purpose::STANDARD
             .decode(AsRef::<str>::as_ref(&data))
             .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))
+    }
+
+    /// Clicks the left button at a point of the visual viewport.
+    pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
+        self.page.click(Point::new(x, y)).await?;
+        Ok(())
+    }
+
+    /// Moves the mouse to a point of the visual viewport.
+    pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
+        self.page.move_mouse(Point::new(x, y)).await?;
+        Ok(())
+    }
+
+    /// Types `text` into the focused element as one input.
+    pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
+        self.page.execute(InsertTextParams::new(text)).await?;
+        Ok(())
+    }
+
+    /// Sends `combo`'s key events.
+    pub async fn press(&self, combo: &Combo) -> Result<(), Stop> {
+        for event in input::key_events(combo) {
+            let kind = match event.kind {
+                KeyKind::RawDown => DispatchKeyEventType::RawKeyDown,
+                KeyKind::Down => DispatchKeyEventType::KeyDown,
+                KeyKind::Up => DispatchKeyEventType::KeyUp,
+            };
+            let key = event.key;
+            let mut params = DispatchKeyEventParams::builder()
+                .r#type(kind)
+                .key(key.key)
+                .code(key.code)
+                .windows_virtual_key_code(key.key_code)
+                .native_virtual_key_code(key.key_code)
+                .modifiers(event.modifiers.cdp());
+            if let Some(text) = event.text {
+                params = params.text(text);
+            }
+            let params = params.build().map_err(|error| Stop::Failed(anyhow!(error)))?;
+            self.page.execute(params).await?;
+        }
+        Ok(())
+    }
+
+    /// Reloads the page when `offset` is 0, or moves that many entries in its history, and
+    /// returns the URL of the entry it moves to.
+    pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
+        if offset == 0 {
+            self.page.execute(ReloadParams::default()).await?;
+            return Ok(None);
+        }
+        let history = self.page.execute(GetNavigationHistoryParams::default()).await?.result;
+        let index = usize::try_from(history.current_index + offset).ok();
+        let Some(entry) = index.and_then(|index| history.entries.get(index)) else {
+            let way = if offset < 0 { "back" } else { "forward" };
+            return Err(Stop::Failed(anyhow!("there is no page to go {way} to")));
+        };
+        self.page.execute(NavigateToHistoryEntryParams::new(entry.id)).await?;
+        Ok(Some(entry.url.clone()))
     }
 
     /// Sets `cookies` for the whole site of each one's URL, before the page loads.
