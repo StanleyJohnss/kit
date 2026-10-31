@@ -1,21 +1,25 @@
 //! What kit does in a WebKit tab's current target: navigate, report the documents and requests
-//! to `page::net`, tell the document it shows and evaluate scripts. The methods match
-//! `page::Page`'s.
+//! to `page::net`, tell the document it shows, evaluate scripts, capture, send input, move in
+//! the history and resize. The methods match `page::Page`'s.
 
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
 use futures::future::{Either, select};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::pipe::Event as Message;
 use super::target::{MISSING, State, Tab, UNSET};
+use crate::browser::View;
+use crate::page::input::{self, Combo, KeyKind};
 use crate::page::net::{Event, Listening, Net};
-use crate::page::{Shown, Stop};
+use crate::page::{Area, Grab, Shown, Stop, WEBKIT_SIDE};
+use crate::tools;
 
 impl Tab {
     /// Opens `url` and waits for its load event, as Chromium's goto does. Neither `deadline`
@@ -227,6 +231,173 @@ impl Tab {
         Ok(settled["result"].get("value").cloned().unwrap_or(Value::Null))
     }
 }
+
+/// Captures, input, history moves and resizes, as Playwright sends them: the input to the page
+/// proxy, the rest to the current target.
+impl Tab {
+    /// Captures `area` as `grab` says, at the view's device pixel ratio. WebKit takes whole CSS
+    /// pixels. Its viewport rectangle is in the view's pixels, at the current scroll and the
+    /// page's zoom, as Playwright gives it.
+    pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
+        let (system, rect) = match area {
+            Area::Page { clip, .. } => ("Page", [clip.x, clip.y, clip.width, clip.height]),
+            Area::Viewport(view) => {
+                ("Viewport", [0.0, 0.0, f64::from(view.width), f64::from(view.height)])
+            }
+        };
+        let [x, y, width, height] = rect.map(|value| value.round() as i64);
+        let dpr = self.state.view().dpr;
+        let device = [width, height].map(|side| (side as f64 * dpr).ceil());
+        if !tools::MAC && device.iter().any(|&side| side > WEBKIT_SIDE) {
+            return Err(Stop::Failed(anyhow!(
+                "the capture is {}x{} device pixels, past the {WEBKIT_SIDE} WebKit takes on Linux",
+                device[0],
+                device[1]
+            )));
+        }
+        let mut params =
+            json!({ "x": x, "y": y, "width": width, "height": height, "coordinateSystem": system });
+        if let Grab::Jpeg(quality) = grab {
+            params["format"] = "jpeg".into();
+            params["quality"] = quality.into();
+        }
+        let shot = self.call_target("Page.snapshotRect", params).await?;
+        let data = shot["dataURL"].as_str().and_then(|url| url.split_once(','));
+        let data = data.ok_or_else(|| Stop::Failed(anyhow!("WebKit gave no screenshot")))?.1;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))
+    }
+
+    /// Clicks the left button at a point of the visual viewport, or taps it in a phone's view.
+    pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
+        let (x, y) = (x.round() as i64, y.round() as i64);
+        if self.state.view().mobile {
+            let tap = json!({ "x": x, "y": y, "modifiers": 0 });
+            return self.call_proxy("Input.dispatchTapEvent", tap).await;
+        }
+        for (kind, button, buttons) in [("move", "none", 0), ("down", "left", 1), ("up", "left", 0)]
+        {
+            let mut event = json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "modifiers": 0 });
+            if kind != "move" {
+                event["clickCount"] = 1.into();
+            }
+            self.call_proxy("Input.dispatchMouseEvent", event).await?;
+        }
+        Ok(())
+    }
+
+    /// Moves the mouse to a point of the visual viewport.
+    pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
+        let (x, y) = (x.round() as i64, y.round() as i64);
+        let event = json!({ "type": "move", "x": x, "y": y, "button": "none", "buttons": 0, "modifiers": 0 });
+        self.call_proxy("Input.dispatchMouseEvent", event).await
+    }
+
+    /// Types `text` into the focused element as one input.
+    pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
+        self.call_target("Page.insertText", json!({ "text": text })).await.map(drop)
+    }
+
+    /// Sends `combo`'s key events. On the Mac a key down also names the editing commands it
+    /// runs, as Playwright does there: WebKit on the Mac runs none by itself.
+    pub async fn press(&self, combo: &Combo) -> Result<(), Stop> {
+        for event in input::key_events(combo) {
+            let key = event.key;
+            let kind = if event.kind == KeyKind::Up { "keyUp" } else { "keyDown" };
+            let mut params = json!({
+                "type": kind,
+                "modifiers": event.modifiers.webkit(),
+                "key": key.key,
+                "code": key.code,
+                "windowsVirtualKeyCode": key.key_code,
+                "isKeypad": key.code.starts_with("Numpad"),
+            });
+            if let Some(text) = event.text {
+                params["text"] = text.into();
+                params["unmodifiedText"] = text.into();
+            }
+            if cfg!(target_os = "macos") && event.kind != KeyKind::Up {
+                let shortcut = format!("{}{}", event.modifiers.prefix(), key.code);
+                let commands = MAC_COMMANDS.lines().find_map(|line| {
+                    let mut words = line.split(' ');
+                    (words.next() == Some(&shortcut)).then(|| words.collect::<Vec<_>>())
+                });
+                if let Some(commands) = commands {
+                    params["macCommands"] = commands.into();
+                }
+            }
+            self.call_proxy("Input.dispatchKeyEvent", params).await?;
+        }
+        Ok(())
+    }
+
+    /// Reloads the page when `offset` is 0, or moves one entry back or forward in its history.
+    /// WebKit does not tell the entry's URL, so this returns None.
+    pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
+        let (method, way) = match offset {
+            0 => ("Page.reload", ""),
+            -1 => ("Page.goBack", "back"),
+            1 => ("Page.goForward", "forward"),
+            _ => return Err(Stop::Failed(anyhow!("WebKit moves one history entry at a time"))),
+        };
+        match self.call_target(method, json!({})).await {
+            Err(Stop::Failed(error)) if format!("{error:#}").contains("Failed to go") => {
+                Err(Stop::Failed(anyhow!("there is no page to go {way} to")))
+            }
+            gone => gone.map(|_| None),
+        }
+    }
+
+    /// Sets the viewport, screen and device pixel ratio to the view's, in the current target
+    /// and in those that come later.
+    pub async fn resize(&self, view: View) -> Result<()> {
+        self.state.set_view(view);
+        let View { width, height, dpr, mobile, .. } = view;
+        let proxy = self.proxy()?;
+        let deadline = self.deadline.max(Instant::now() + GRACE);
+        let metrics = json!({ "width": width, "height": height, "fixedLayout": mobile, "deviceScaleFactor": dpr });
+        self.pipe
+            .call_proxy(proxy, "Emulation.setDeviceMetricsOverride", metrics, deadline)
+            .await?;
+        if mobile {
+            let angle = json!({ "angle": if width > height { 90 } else { 0 } });
+            self.pipe
+                .call_proxy(proxy, "Emulation.setOrientationOverride", angle, deadline)
+                .await?;
+        }
+        let target = self.state.lock().current.clone().context("WebKit shows no page")?;
+        let screen = json!({ "width": width, "height": height });
+        self.pipe
+            .call_target(proxy, &target, "Page.setScreenSizeOverride", screen, deadline)
+            .await?;
+        Ok(())
+    }
+
+    /// A call to the page proxy, answered by the command's deadline or within its grace.
+    async fn call_proxy(&self, method: &str, params: Value) -> Result<(), Stop> {
+        let proxy = self.proxy().map_err(Stop::Failed)?;
+        let deadline = self.deadline.max(Instant::now() + GRACE);
+        self.pipe.call_proxy(proxy, method, params, deadline).await.map_err(stop)?;
+        Ok(())
+    }
+
+    /// A call to the current target, answered by the command's deadline or within its grace.
+    async fn call_target(&self, method: &str, params: Value) -> Result<Value, Stop> {
+        let proxy = self.proxy().map_err(Stop::Failed)?;
+        let target = self.state.lock().current.clone();
+        let target = target.ok_or_else(|| Stop::Failed(anyhow!("WebKit shows no page")))?;
+        let deadline = self.deadline.max(Instant::now() + GRACE);
+        match self.pipe.call_target(proxy, &target, method, params, deadline).await {
+            Ok(answer) => Ok(answer),
+            Err(error) => Err(self.lost(&target, error).await),
+        }
+    }
+}
+
+/// Playwright's macEditingCommands (playwright-core 1.63, coreBundle.js line 35643): a key's
+/// code after the modifiers held, then the editing commands it runs on the Mac.
+const MAC_COMMANDS: &str = include_str!("mac_commands.txt");
 
 /// How long a script kit runs past the command's deadline may take.
 const GRACE: Duration = Duration::from_secs(10);

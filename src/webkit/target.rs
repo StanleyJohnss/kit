@@ -123,7 +123,7 @@ impl Browser {
         let state = Arc::new(State {
             context,
             proxy: OnceLock::new(),
-            view,
+            view: Mutex::new(view),
             reduced_motion: setup.reduced_motion,
             timezone: setup.timezone.clone(),
             // One throwing script, or one that ends in a `//` comment, leaves the next whole.
@@ -213,7 +213,8 @@ impl Tab {
 pub(super) struct State {
     context: String,
     proxy: OnceLock<String>,
-    view: View,
+    /// The view as last set, which a new target gets: a resize changes it.
+    view: Mutex<View>,
     reduced_motion: bool,
     timezone: Option<Zone>,
     /// Playwright's prelude and the page scripts, each in a block of its own, as one source.
@@ -270,6 +271,16 @@ impl Inner {
 impl State {
     pub(super) fn lock(&self) -> MutexGuard<'_, Inner> {
         lock(&self.inner)
+    }
+
+    /// The view the tab is emulated as now.
+    pub(super) fn view(&self) -> View {
+        *lock(&self.view)
+    }
+
+    /// Keeps `view` for the targets that come later.
+    pub(super) fn set_view(&self, view: View) {
+        *lock(&self.view) = view;
     }
 
     /// Follows the tab's targets and documents, then hands the event to the listeners.
@@ -334,7 +345,7 @@ impl State {
         first: bool,
         deadline: Instant,
     ) -> Result<Document> {
-        let View { width, height, dpr, mobile, dark } = self.view;
+        let View { width, height, dpr, mobile, dark } = self.view();
         // The main frame comes in getResourceTree's answer, sent right after Page.enable.
         const TREE: usize = 1;
         let mut calls = vec![

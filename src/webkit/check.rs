@@ -1,17 +1,22 @@
 //! The hidden `kit webkit-check URL...`: opens pages one after another in a WebKit tab emulated
 //! as the flags say, as the browser commands open theirs, and prints each one's title, the
-//! value of `--js`, and the load's warnings. It tries WebKit in the page layer until `--engine`
+//! value of `--js`, and the load's warnings. `--act` acts in the last page and `--out` captures
+//! it. It tries WebKit in the page layer until `--engine`
 //! comes, and goes then.
 
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::browser::{self, View};
 use crate::output::{self, usage};
-use crate::page::{self, Launch, Load, Page, Setup, Stop, Watch, clock};
+use crate::page::input::Combo;
+use crate::page::{self, Area, Clip, Grab, Launch, Load, Page, Setup, Stop, Watch, clock};
+use crate::shot;
 use crate::{Ctx, slot, tools};
 
 #[derive(clap::Args)]
@@ -41,6 +46,52 @@ pub struct Args {
     /// Seconds the whole check may take: the browser slot, WebKit's start and the pages' loads.
     #[arg(long, default_value_t = 30, value_name = "SECONDS")]
     timeout: u64,
+    /// What to do in the last page once it is ready, before `--js`, in order: `click:CSS`,
+    /// `hover:CSS`, `type:TEXT`, `press:KEY`, `back`, `forward`, `reload` or `viewport:WxH`.
+    #[arg(long = "act", value_name = "ACTION", value_parser = parse_act)]
+    acts: Vec<Act>,
+    /// Captures the last page into this file after `--js`: the viewport, or as the flags below
+    /// say. A .jpg file is JPEG of quality 80.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Captures the whole page.
+    #[arg(long, requires = "out")]
+    full: bool,
+    /// Captures this box of the page, in CSS pixels.
+    #[arg(long, value_name = "X,Y,W,H", value_parser = shot::clip_box, requires = "out", conflicts_with = "full")]
+    clip: Option<[f64; 4]>,
+    /// Captures the first element that matches, scrolled into view.
+    #[arg(long, value_name = "CSS", requires = "out", conflicts_with_all = ["full", "clip"])]
+    selector: Option<String>,
+}
+
+#[derive(Clone)]
+enum Act {
+    Click(String),
+    Hover(String),
+    Type(String),
+    Press(String),
+    Navigate(i64),
+    Viewport(u32, u32),
+}
+
+fn parse_act(text: &str) -> Result<Act, String> {
+    let (kind, value) = text.split_once(':').unwrap_or((text, ""));
+    let value = value.to_owned();
+    match kind {
+        "click" => Ok(Act::Click(value)),
+        "hover" => Ok(Act::Hover(value)),
+        "type" => Ok(Act::Type(value)),
+        "press" if Combo::parse(&value).is_some() => Ok(Act::Press(value)),
+        "reload" => Ok(Act::Navigate(0)),
+        "back" => Ok(Act::Navigate(-1)),
+        "forward" => Ok(Act::Navigate(1)),
+        "viewport" => match value.split_once('x').map(|(w, h)| (w.parse(), h.parse())) {
+            Some((Ok(width), Ok(height))) => Ok(Act::Viewport(width, height)),
+            _ => Err(format!("{text}: not viewport:WxH")),
+        },
+        _ => Err(format!("{text}: not an action")),
+    }
 }
 
 #[derive(Serialize)]
@@ -58,6 +109,8 @@ struct Opened {
     ready_ms: u128,
     value: Option<Value>,
     warnings: Vec<String>,
+    /// The capture's bytes.
+    bytes: Option<usize>,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -77,7 +130,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let (answered, pages) = page::run(launch, async |browser| {
         let answered = started.elapsed();
         let pages = page::retry(browser, view, &setup, deadline, async |page| {
-            open(page, &args, &setup, timeout, deadline).await
+            open(page, &args, &setup, view, timeout, deadline).await
         });
         anyhow::Ok((answered, pages.await?))
     })??;
@@ -95,6 +148,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         if let Some(value) = &page.value {
             println!("  {value}");
         }
+        if let (Some(out), Some(bytes)) = (&args.out, page.bytes) {
+            println!("  {} {bytes} bytes", out.display());
+        }
         for warning in &page.warnings {
             println!("  warning: {warning}");
         }
@@ -103,24 +159,38 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 }
 
 /// Opens each URL in `page` as the browser commands do, and reads the URL the page shows, its
-/// title and `--js`.
+/// title and `--js`; in the last page it acts first and captures last.
 async fn open(
     page: &Page,
     args: &Args,
     setup: &Setup,
+    view: View,
     timeout: Duration,
     deadline: Instant,
 ) -> Result<Vec<Opened>, Stop> {
-    let read = async |page: &Page, _: &Watch| {
+    let last = args.urls.len() - 1;
+    let at = Cell::new(0);
+    let view = Cell::new(view);
+    let read = async |page: &Page, watch: &Watch| {
+        if at.get() == last {
+            for action in &args.acts {
+                act(page, watch, action, &view, deadline).await?;
+            }
+        }
         let title: String = page::evaluate(page, "document.title".into()).await?;
         let value = match &args.js {
             Some(js) => Some(page::evaluate::<Value>(page, js.clone()).await?),
             None => None,
         };
-        Ok((title, value))
+        let bytes = match &args.out {
+            Some(out) if at.get() == last => Some(capture(page, args, out, view.get()).await?),
+            _ => None,
+        };
+        Ok((title, value, bytes))
     };
     let mut pages = Vec::new();
-    for url in &args.urls {
+    for (index, url) in args.urls.iter().enumerate() {
+        at.set(index);
         let load = Load {
             url: url.clone(),
             wait_for: None,
@@ -131,7 +201,7 @@ async fn open(
         };
         let loading = Instant::now();
         let visit = page::open(page, &load, deadline, &read).await?;
-        let ((title, value), mut warnings) = (visit.value, visit.warnings);
+        let ((title, value, bytes), mut warnings) = (visit.value, visit.warnings);
         warnings.extend(visit.errors);
         pages.push(Opened {
             url: page.url().await.unwrap_or_else(|| url.clone()),
@@ -139,7 +209,74 @@ async fn open(
             ready_ms: loading.elapsed().as_millis(),
             value,
             warnings,
+            bytes,
         });
     }
     Ok(pages)
+}
+
+/// Does `action` in the page as a step does; `view` is the one the page is emulated as.
+async fn act(
+    page: &Page,
+    watch: &Watch,
+    action: &Act,
+    view: &Cell<View>,
+    deadline: Instant,
+) -> Result<(), Stop> {
+    let center = async |css: &str| {
+        let css = serde_json::to_string(css).unwrap_or_default();
+        let script = format!(
+            "(() => {{ const e = document.querySelector({css}); e.scrollIntoView({{ block: 'center' }}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
+        );
+        page::evaluate::<[f64; 2]>(page, script).await
+    };
+    match action {
+        Act::Click(css) => {
+            let [x, y] = center(css).await?;
+            page.click(x, y).await
+        }
+        Act::Hover(css) => {
+            let [x, y] = center(css).await?;
+            page.hover(x, y).await
+        }
+        Act::Type(text) => page.insert_text(text).await,
+        Act::Press(key) => page.press(&Combo::parse(key).expect("parse_act checked it")).await,
+        Act::Navigate(offset) => {
+            shot::navigate(page, watch, *offset, deadline).await?;
+            watch.follow(page, deadline).await.map(drop)
+        }
+        Act::Viewport(width, height) => {
+            let resized = View { width: *width, height: *height, ..view.get() };
+            page.resize(resized).await.map_err(Stop::Failed)?;
+            view.set(resized);
+            Ok(())
+        }
+    }
+}
+
+/// Captures the page into `out` as `--full`, `--clip` and `--selector` say, and returns the
+/// bytes written.
+async fn capture(page: &Page, args: &Args, out: &Path, view: View) -> Result<usize, Stop> {
+    let root = "document.documentElement";
+    let area = if let Some([x, y, width, height]) = args.clip {
+        Area::Page { clip: Clip { x, y, width, height }, beyond: true }
+    } else if let Some(css) = &args.selector {
+        let css = serde_json::to_string(css).unwrap_or_default();
+        let script = format!(
+            "(() => {{ const e = document.querySelector({css}); e.scrollIntoView({{ block: 'center' }}); const r = e.getBoundingClientRect(); return [r.x + scrollX, r.y + scrollY, r.width, r.height]; }})()"
+        );
+        let [x, y, width, height] = page::evaluate::<[f64; 4]>(page, script).await?;
+        Area::Page { clip: Clip { x, y, width, height }, beyond: true }
+    } else if args.full {
+        let script = format!("[{root}.scrollWidth, {root}.scrollHeight]");
+        let [width, height] = page::evaluate::<[f64; 2]>(page, script).await?;
+        Area::Page { clip: Clip { x: 0.0, y: 0.0, width, height }, beyond: true }
+    } else {
+        Area::Viewport(view)
+    };
+    let jpeg = out.extension().is_some_and(|extension| extension == "jpg");
+    let data = page.capture(area, if jpeg { Grab::Jpeg(80) } else { Grab::Png }).await?;
+    std::fs::write(out, &data)
+        .map_err(|error| Stop::Failed(anyhow!("{}: {error}", out.display())))?;
+    Ok(data.len())
 }

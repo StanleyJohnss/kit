@@ -21,6 +21,8 @@ use crate::{css, dev, process, serve, site, slot, tools};
 mod compare;
 mod steps;
 
+pub(crate) use steps::navigate;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
@@ -178,7 +180,7 @@ fn capture_format(text: &str) -> Result<Format, String> {
 }
 
 /// `--clip X,Y,W,H`: a box with a corner at 0 or more and a width and height above 0.
-fn clip_box(text: &str) -> Result<[f64; 4], String> {
+pub(crate) fn clip_box(text: &str) -> Result<[f64; 4], String> {
     let [x, y, width, height] = img::four::<f64>(text)?;
     if [x, y, width, height].iter().any(|part| !part.is_finite())
         || x < 0.0

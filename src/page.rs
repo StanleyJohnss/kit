@@ -547,7 +547,7 @@ impl From<CdpError> for Stop {
     }
 }
 
-/// What a WebKit page cannot do yet: kit drives it for navigation and scripts alone so far.
+/// What a WebKit page cannot do yet.
 const NOT_YET: &str = "not yet under WebKit";
 
 fn not_yet(what: &str) -> anyhow::Error {
@@ -716,7 +716,7 @@ impl Page {
     pub async fn resize(&self, view: View) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.resize(view).await,
-            Driver::Webkit(_) => Err(not_yet("changing the viewport")),
+            Driver::Webkit(tab) => tab.resize(view).await,
         }
     }
 
@@ -724,7 +724,7 @@ impl Page {
     pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.capture(area, grab).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("captures"))),
+            Driver::Webkit(tab) => tab.capture(area, grab).await,
         }
     }
 
@@ -732,7 +732,7 @@ impl Page {
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.click(x, y).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("clicks"))),
+            Driver::Webkit(tab) => tab.click(x, y).await,
         }
     }
 
@@ -740,7 +740,7 @@ impl Page {
     pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.hover(x, y).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("hovers"))),
+            Driver::Webkit(tab) => tab.hover(x, y).await,
         }
     }
 
@@ -748,7 +748,7 @@ impl Page {
     pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.insert_text(text).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("typing"))),
+            Driver::Webkit(tab) => tab.insert_text(text).await,
         }
     }
 
@@ -756,7 +756,7 @@ impl Page {
     pub async fn press(&self, combo: &input::Combo) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.press(combo).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("key presses"))),
+            Driver::Webkit(tab) => tab.press(combo).await,
         }
     }
 
@@ -765,7 +765,7 @@ impl Page {
     pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.go(offset).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("reloads and history moves"))),
+            Driver::Webkit(tab) => tab.go(offset).await,
         }
     }
 
@@ -1444,7 +1444,7 @@ pub fn check_cookies<'a>(setup: &Setup, urls: impl IntoIterator<Item = &'a str>)
 }
 
 /// The largest device-pixel side a WebKit view takes on Linux.
-const WEBKIT_SIDE: f64 = 32767.0;
+pub const WEBKIT_SIDE: f64 = 32767.0;
 
 /// What a run asks of its engines, gathered in the plan, so `check` refuses what an engine
 /// cannot do before any browser or server starts.

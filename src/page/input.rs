@@ -18,9 +18,15 @@ impl Modifiers {
     }
 
     /// WebKit's mask: Shift 1, Control 2, Alt 4, Meta 8.
-    #[allow(dead_code, reason = "WebKit's arm of press maps the modifiers with it")]
     pub fn webkit(self) -> i64 {
         self.mask([4, 2, 8, 1])
+    }
+
+    /// The modifiers held as Playwright's macEditingCommands names them before a key's code,
+    /// in its order: `Shift+Control+Alt+Meta+`.
+    pub fn prefix(self) -> String {
+        let order = [3, 1, 0, 2].into_iter().filter(|&at| self.0 & 1 << at != 0);
+        order.map(|at| format!("{}+", NAMES[at])).collect()
     }
 
     /// The sum of the bits `masks` gives, in the order of NAMES, for the modifiers held.
