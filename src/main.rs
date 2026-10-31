@@ -104,7 +104,8 @@ enum Command {
     /// disks there, or copy files to it.
     #[command(subcommand)]
     Ssh(ssh::Command),
-    /// Site checks: every page's response, errors, sideways overflow and text.
+    /// Site checks: every page's response, errors, sideways overflow and text; a status sweep
+    /// over URLs.
     #[command(subcommand)]
     Site(site::Command),
     /// Gitea issues: show, comment, edit, close, open and file.

@@ -1,6 +1,8 @@
 //! `kit test`: runs the test stages from `kit.toml`, picked by the files a change touches, each
 //! in its own process group under the machine's test slots, with a log per stage.
 
+mod remote;
+
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
 use std::fmt;
@@ -63,6 +65,10 @@ pub struct Args {
     /// own `timeout` [default: 600].
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
+    /// Run the stages on this host (an ~/.ssh/config alias or USER@HOST), in a temporary
+    /// folder with HEAD's tree, removed after the run.
+    #[arg(long, value_name = "ALIAS")]
+    on: Option<String>,
 }
 
 /// What a stage runs without `--timeout` and its own `timeout`.
@@ -332,6 +338,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if args.changed && !project.git {
         return Err(usage("--changed needs a git checkout"));
     }
+    let host = args.on.as_deref().map(|alias| remote::host(alias, project.git)).transpose()?;
     let root = &project.root;
     let all = &project.config.test.stages;
     if all.is_empty() {
@@ -406,6 +413,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         ("KIT_TEST_BASE", diffed.map(Into::into)),
     ];
     let stages = with_needs(all, &stages);
+    if let Some(host) = &host {
+        host.check(&stages)?;
+    }
     // The project lock's key: the git directory all worktrees share, or the root without git.
     let lock_key = match stages.iter().any(|stage| stage.lock.is_some()) {
         true if project.git => Some(checks::repository_hash(root)?),
@@ -424,6 +434,30 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
+    // On another host the stages run on HEAD's tree exactly, so the record says clean.
+    let upload = match &host {
+        Some(host) => {
+            let timeout = Duration::from_secs(args.timeout.unwrap_or(TIMEOUT));
+            let upload = host.upload(project.repo_root(), &project.dir, timeout)?;
+            if !ctx.json {
+                println!(
+                    "uploaded HEAD {} to {}:{}",
+                    &upload.head[..12],
+                    upload.alias(),
+                    upload.dir()
+                );
+            }
+            if before.as_ref().is_some_and(|(_, tree)| tree != checks::CLEAN) {
+                let _ = writeln!(io::stderr(), "kit: warning: uncommitted changes stay here");
+            }
+            Some(upload)
+        }
+        None => None,
+    };
+    let before = match &upload {
+        Some(upload) => Some((upload.head.clone(), checks::CLEAN.to_owned())),
+        None => before,
+    };
     let (dir, _held) = {
         let _dirs = dirs_lock(&base)?;
         let (dir, held, dirs) = run_dir(&base)?;
@@ -480,10 +514,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 let key = format!("{pids}{}-{}", std::process::id(), stage.name);
                 let timeout = Duration::from_secs(args.timeout(stage));
                 let send = send.clone();
-                let (lock_key, vars) = (lock_key.as_deref(), &vars);
+                let (lock_key, vars, upload) = (lock_key.as_deref(), &vars, upload.as_ref());
                 scope.spawn(move || {
                     // A panic still reports, or the loop would wait for this stage forever.
-                    let stage_run = || run_stage(stage, root, &log, &key, lock_key, vars, timeout);
+                    let stage_run = || match upload {
+                        Some(upload) => {
+                            upload.run_stage(stage, &log, &key, lock_key, vars, timeout)
+                        }
+                        None => run_stage(stage, root, &log, &key, lock_key, vars, timeout),
+                    };
                     let outcome = panic::catch_unwind(AssertUnwindSafe(stage_run))
                         .unwrap_or_else(|_| Err(anyhow!("the stage's thread panicked")));
                     let _ = send.send((index, log, outcome));
@@ -542,7 +581,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let recorded = record(&state, root, &dir, all, &results);
     if let Some(before) = before {
         let folder = project.dir.to_string_lossy();
-        remember(project.repo_root(), &folder, before, &args, all, &stages, &results);
+        let on = upload.as_ref().map(|upload| upload.alias());
+        remember(project.repo_root(), &folder, on, before, &args, all, &stages, &results);
     }
     if let Some(error) = error {
         return Err(error);
@@ -617,10 +657,13 @@ fn own_dir(base: PathBuf, shared: bool, root: &Path, name: &str) -> PathBuf {
 /// Adds the run to the repository's record that `kit pr` reads, under the project's folder
 /// `project`; a failure is a warning. A tree that changed while the stages ran is not the one
 /// they saw, so it counts as dirty. The picked stages that did not start are `not run`, and
-/// `required` names what `--all` runs.
+/// `required` names what `--all` runs. A run `on` another host names that host as the machine
+/// and keeps the tree it uploaded.
+#[allow(clippy::too_many_arguments)]
 fn remember(
     root: &Path,
     project: &str,
+    on: Option<&str>,
     (head, tree): (String, String),
     args: &Args,
     all: &[Stage],
@@ -630,17 +673,16 @@ fn remember(
     if results.is_empty() {
         return;
     }
-    let tree = match checks::state(root) {
-        Ok(after) if after.0 == head && after.1 == tree => tree,
-        _ => "dirty, changed during the run".to_owned(),
-    };
+    let same = |after: (String, String)| after.0 == head && after.1 == tree;
+    let changed = on.is_none() && !checks::state(root).is_ok_and(same);
+    let tree = if changed { "dirty, changed during the run".to_owned() } else { tree };
     let selection = checks::Selection {
         pick: args.pick().to_owned(),
         profile: args.profile.clone(),
         base: args.base.clone(),
     };
     let (stages, required) = (stage_runs(picked, results), required(all, args.profile.as_deref()));
-    let (time, machine) = (stamp(true), checks::machine());
+    let (time, machine) = (stamp(true), on.map_or_else(checks::machine, str::to_owned));
     let project = project.to_owned();
     let run = checks::Run { time, machine, project, head, tree, selection, required, stages };
     if let Err(error) = checks::append(root, &run) {
@@ -1022,13 +1064,36 @@ fn run_stage(
         );
     }
     let (end, status, seconds) = finished?;
+    outcome(stage, log, &file, end, status, seconds, timeout)
+}
+
+/// The result of `stage` from how its run ended, with a closing line in its `log`, open as
+/// `file`.
+fn outcome(
+    stage: &Stage,
+    log: &Path,
+    file: &File,
+    end: End,
+    status: std::process::ExitStatus,
+    seconds: f64,
+    timeout: Duration,
+) -> Result<StageResult> {
+    let result = |status, seconds, note| StageResult {
+        name: stage.name.clone(),
+        status,
+        seconds,
+        log: Some(log.to_owned()),
+        note,
+        recorded: None,
+        errors: Vec::new(),
+    };
     let what = match (&end, status.code(), status.signal()) {
         (End::Interrupted, ..) => "interrupted".to_owned(),
         (End::TimedOut, ..) => "timed out".to_owned(),
         (End::Exited, Some(code), _) => format!("exit {code}"),
         (End::Exited, None, signal) => format!("signal {}", signal.unwrap_or_default()),
     };
-    let _ = writeln!(&file, "\nkit: {what} after {seconds:.1}s");
+    let _ = writeln!(&*file, "\nkit: {what} after {seconds:.1}s");
     // The first error lines of the log, none when it can't be read.
     let errors = || capture::error_lines(log, 10).unwrap_or_default();
     let failed = |note| StageResult { errors: errors(), ..result("failed", seconds, note) };

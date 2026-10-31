@@ -20,6 +20,7 @@ use crate::project::{Project, absolute};
 pub mod cdp;
 pub mod clock;
 pub mod glob;
+pub mod input;
 pub mod net;
 
 use net::{Listening, Net};
@@ -89,7 +90,49 @@ pub struct PageConfig {
     /// The paths of the project's pages: `kit site check` takes them instead of the sitemap's,
     /// and `kit shot --pages` shoots them.
     #[serde(default)]
-    pub pages: Vec<String>,
+    pub pages: Pages,
+}
+
+/// `pages` in `[page]` or `[dev.servers.NAME]`: a list of paths, or `"sitemap"`, the pages of
+/// the site's sitemap.
+#[derive(Debug)]
+pub enum Pages {
+    List(Vec<String>),
+    Sitemap,
+}
+
+impl Default for Pages {
+    fn default() -> Pages {
+        Pages::List(Vec::new())
+    }
+}
+
+impl Pages {
+    /// The listed paths; none for the sitemap, which `kit site check` reads without a list.
+    pub fn listed(&self) -> &[String] {
+        match self {
+            Pages::List(paths) => paths,
+            Pages::Sitemap => &[],
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Pages {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged, expecting = "a list of paths or \"sitemap\"")]
+        enum Raw {
+            List(Vec<String>),
+            Word(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::List(paths) => Ok(Pages::List(paths)),
+            Raw::Word(word) if word == "sitemap" => Ok(Pages::Sitemap),
+            Raw::Word(word) => Err(serde::de::Error::custom(format!(
+                "pages = {word:?}: a list of paths or \"sitemap\""
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -639,6 +682,42 @@ impl Page {
     pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.capture(area, grab).await,
+        }
+    }
+
+    /// Clicks the left button at a point of the visual viewport, in CSS pixels.
+    pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.click(x, y).await,
+        }
+    }
+
+    /// Moves the mouse to a point of the visual viewport, in CSS pixels.
+    pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.hover(x, y).await,
+        }
+    }
+
+    /// Types `text` into the focused element as one input, as a paste or an IME does.
+    pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.insert_text(text).await,
+        }
+    }
+
+    /// Presses `combo` in the focused element.
+    pub async fn press(&self, combo: &input::Combo) -> Result<(), Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.press(combo).await,
+        }
+    }
+
+    /// Reloads the page when `offset` is 0, or moves that many entries in its history (-1 is
+    /// back), and returns the URL the page will show when the engine tells it.
+    pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.go(offset).await,
         }
     }
 
@@ -1227,6 +1306,17 @@ pub struct Cookie {
     pub http_only: bool,
 }
 
+/// Whether the browser trusts `url`'s origin with Secure cookies: https, or a loopback host.
+pub fn trusted_origin(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        || match url.host() {
+            Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+}
+
 /// The setup's cookies for the page at `url`, none unless it is http or https. A name with a
 /// Secure prefix on another origin exits 2, since Chromium refuses it there.
 pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
@@ -1234,13 +1324,7 @@ pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Ok(Vec::new());
     }
-    let secure = parsed.scheme() == "https"
-        || match parsed.host() {
-            Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        };
+    let secure = trusted_origin(&parsed);
     let cookie = |(name, value): &(String, String)| {
         if !secure && prefixed(name, &SECURE_PREFIXES) {
             let origin = parsed.origin().ascii_serialization();

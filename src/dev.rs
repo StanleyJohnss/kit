@@ -49,6 +49,9 @@ pub struct DevConfig {
 struct ServerConfig {
     command: String,
     ready: Option<String>,
+    /// The pages `--pages --serve=NAME` and `kit site check --serve=NAME` take in place of
+    /// `[page] pages`.
+    pages: Option<page::Pages>,
 }
 
 #[derive(clap::Subcommand)]
@@ -229,6 +232,17 @@ pub fn served_project<'a>(ctx: &'a Ctx, name: &str) -> Result<&'a Project> {
     Ok(project)
 }
 
+/// The pages of server `name`: its `pages` in `[dev.servers.NAME]`, else `[page] pages`; and
+/// the key they come from, for messages.
+pub fn pages<'a>(project: &'a Project, name: &str) -> (&'a page::Pages, String) {
+    // `web` is `[dev]`, so a `[dev.servers.web]`, which `--serve` refuses, gives no pages.
+    let server = project.config.dev.servers.get(name).filter(|_| name != DEFAULT);
+    match server.and_then(|server| server.pages.as_ref()) {
+        Some(pages) => (pages, format!("[dev.servers.{name}] pages")),
+        None => (&project.config.page.pages, "[page] pages".into()),
+    }
+}
+
 /// Starts the project's server `name`, or takes the one the worktree runs, for a command that
 /// opens `path` on it.
 pub fn serve(ctx: &Ctx, name: &str, path: &str) -> Result<Served> {
@@ -383,7 +397,7 @@ fn ready_or_stop(
 /// Waits until `url` answers 200, while the server runs. A request may take all the time left,
 /// since a page compiled on its first request can take longer than kit wait's 5 seconds.
 fn until_ready(record: &Record, url: &str, deadline: Instant, timeout: u64) -> Result<()> {
-    let target = Arc::new(wait::Target::url(url.to_owned(), Some(200))?);
+    let target = Arc::new(wait::Target::url(url.to_owned(), Some(200), vec![])?);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let checked = check(&target, left);
@@ -609,6 +623,14 @@ fn spec(project: &Project, name: &str) -> Result<(Option<String>, String)> {
     } else {
         let server = dev.servers.get(name);
         let server = server.ok_or_else(|| usage(format!("no [dev.servers.{name}] in kit.toml")))?;
+        // An empty list would quietly take the sitemap in site check.
+        if let Some(page::Pages::List(paths)) = &server.pages
+            && paths.is_empty()
+        {
+            return Err(usage(format!(
+                "[dev.servers.{name}] pages is empty: list paths, or leave it out for [page] pages"
+            )));
+        }
         (Some(server.command.clone()), server.ready.clone())
     };
     if let Some(command) = command.as_ref().filter(|command| !command.contains("{port}")) {
