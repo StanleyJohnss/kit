@@ -771,7 +771,8 @@ fn parse(
     if let Some(glob) = wait_response {
         let fail = |error: String| format!("wait-response {glob:?}: {error}");
         let pattern = page::glob::pattern(base, &glob).map_err(fail)?;
-        let pattern = regex::Regex::new(&pattern).map_err(|error| fail(error.to_string()))?;
+        let pattern =
+            regex::Regex::new(&pattern).map_err(|error| fail(output::regex_error(error)))?;
         // A 1xx status is never a response's last.
         if let Some(status) = awaited.filter(|status| !(200..=599).contains(status)) {
             return Err(format!("status {status}: not an HTTP status from 200 to 599"));

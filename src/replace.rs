@@ -20,7 +20,7 @@ use regex::bytes::Regex;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::output::{missing, print_json, usage};
-use crate::{Ctx, img, slot};
+use crate::{Ctx, img, output, slot};
 
 #[derive(clap::Args)]
 #[command(group(
@@ -432,7 +432,8 @@ impl Pair {
             let edit = Edit::Text { old: old.into_bytes(), new: new.into_bytes() };
             return Ok(Pair { edit, count, label });
         }
-        let old = Regex::new(&old).map_err(|error| fail(format!("--regex: {error}")))?;
+        let old = Regex::new(&old)
+            .map_err(|error| fail(format!("--regex: {}", output::regex_error(error))))?;
         check_groups(&old, &new).map_err(|error| fail(error.to_string()))?;
         Ok(Pair { edit: Edit::Regex { old, new: new.into_bytes() }, count, label })
     }

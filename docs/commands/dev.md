@@ -161,7 +161,8 @@ seconds (30 by default):
   `empty` while it does not). It combines with markers, which a non-empty file needs anyway,
   and with `--quiet`, which then also needs a byte;
 - `--file F --tail N` (1 to 200): after the result line, ready or not, kit prints the file's
-  last N lines, read from at most its last 64 KiB per line, each cut to 200 characters; when
+  last N lines, read from at most its last 64 KiB per line, each cut to 200 characters without
+  escape sequences; when
   kit gives up they come before its error line on stderr;
 - `--pid N`: the process has exited; a zombie counts as exited;
 - `--gone REGEX`: no process of this user has a command line matching REGEX, anywhere in it

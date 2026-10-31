@@ -127,3 +127,11 @@ pub fn cut(line: &str, chars: usize) -> String {
         None => line.to_owned(),
     }
 }
+
+/// The one line saying why a regular expression does not parse: regex draws a diagram above
+/// its error, and the last line says what is wrong.
+pub fn regex_error(error: regex::Error) -> String {
+    let error = error.to_string();
+    let what = error.lines().rfind(|line| !line.trim().is_empty()).unwrap_or_default().trim();
+    what.strip_prefix("error: ").unwrap_or(what).to_owned()
+}

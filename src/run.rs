@@ -62,6 +62,8 @@ struct Outcome {
     /// The error lines of the cut middle of a failed program's output, which the text output
     /// prints under the cut line.
     errors: Vec<ErrorLine>,
+    /// The error lines past the limit, which the text output counts.
+    more_errors: u64,
 }
 
 /// Runs the program in `dir`, the `--project` value as given, or in the current directory.
@@ -118,7 +120,7 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
     forgotten?;
     // A program that exited 0 has no errors to show.
     let failed = status.is_none_or(|status| !status.success());
-    let capped = read_capped(&path, args.lines, failed.then_some(&*ERRORS))?;
+    let capped = read_capped(&path, args.lines, failed.then_some(&*ERRORS), true)?;
     let outcome = Outcome {
         program: lossy(program),
         args: all[1..].to_vec(),
@@ -132,6 +134,7 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
         lines: capped.lines,
         shown: capped.shown(),
         errors: capped.errors.clone(),
+        more_errors: capped.more,
     };
     if ctx.json {
         print_json(&outcome)?;

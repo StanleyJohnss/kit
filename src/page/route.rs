@@ -40,7 +40,7 @@ impl Route {
         reply: Option<Reply>,
         delay: Option<Duration>,
     ) -> Result<Route, String> {
-        let pattern = regex::Regex::new(pattern).map_err(|error| error.to_string())?;
+        let pattern = regex::Regex::new(pattern).map_err(crate::output::regex_error)?;
         Ok(Route { pattern, reply, delay, tally: Mutex::default() })
     }
 

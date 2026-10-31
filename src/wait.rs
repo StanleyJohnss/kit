@@ -24,11 +24,11 @@ use memchr::memmem;
 use regex::bytes::Regex;
 use serde::Serialize;
 
-use crate::capture::signalled;
+use crate::capture::{self, signalled};
 use crate::output::{Fail, deadline, missing, print_json, short, size, usage};
 use crate::process::{End, Stop};
 use crate::project::{default_out, new_log, stamp, words};
-use crate::{Ctx, dev, process, run, tools};
+use crate::{Ctx, dev, output, process, run, tools};
 
 mod host;
 
@@ -717,7 +717,7 @@ fn last_lines(path: &Path, count: usize) -> Vec<String> {
         .enumerate()
         .map(|(index, line)| {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let line = short(&String::from_utf8_lossy(line));
+            let line = capture::plain(&String::from_utf8_lossy(line));
             if cut && index == 0 { format!("…{line}") } else { line }
         })
         .collect()
@@ -725,12 +725,8 @@ fn last_lines(path: &Path, count: usize) -> Vec<String> {
 
 /// A regular expression a flag gives; one that does not parse exits with 2.
 fn regex(flag: &str, pattern: &str) -> Result<Regex> {
-    // regex draws a diagram above the error; its last line says what is wrong.
-    Regex::new(pattern).map_err(|error| {
-        let error = error.to_string();
-        let what = error.lines().rfind(|line| !line.trim().is_empty());
-        usage(format!("{flag} {pattern}: {}", what.unwrap_or_default().trim()))
-    })
+    Regex::new(pattern)
+        .map_err(|error| usage(format!("{flag} {pattern}: {}", output::regex_error(error))))
 }
 
 impl Until {

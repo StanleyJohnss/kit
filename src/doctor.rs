@@ -175,8 +175,9 @@ fn tool(
     version: Version,
 ) -> Tool {
     // No command needs WebKit, psql or docker unless asked for it, so their absence is no
-    // reason to exit 3.
-    let optional = matches!(version, Version::WebkitBuild) || matches!(name, "psql" | "docker");
+    // reason to exit 3; a KIT_WEBKIT that is set asks for WebKit.
+    let optional = matches!(version, Version::WebkitBuild) && tools::webkit_asked().is_none()
+        || matches!(name, "psql" | "docker");
     match found {
         Ok((path, source)) => Tool {
             name,

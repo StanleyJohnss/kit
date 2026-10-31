@@ -25,8 +25,9 @@ the agent to run the build again.
   program failed (an exit other than 0, a signal or the timeout), kit prints under the line
   that names the file the cut lines that report an error, with their line numbers in the file
   (`  1234: error[E0425]: ...`), at most a quarter of `--lines` and at least 10, then
-  `[N more error lines in FILE]` for the rest. kit strips terminal colour codes from them
-  before it matches and prints them. The patterns cover cargo and rustc (`error:`,
+  `[N more error lines in FILE]` for the rest. kit strips terminal escape sequences
+  (colours, charset switches) from every line it prints, and from error lines before it
+  matches them. The patterns cover cargo and rustc (`error:`,
   `error[E…]:`, the `--> file:line` right after one, `panicked at`), Python (`Traceback`,
   `…Error:`, pytest's `E   ` and `FAILED`), Jest and Playwright (indented `Error:`), go
   (`--- FAIL:`, `file.go:line:col:`), tsc (`error TS…:`), eslint, gcc and clang
@@ -66,4 +67,4 @@ cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-2
   file without execute permission, exits 1. `--json` prints `program`, `args`, `cwd`, `exit`,
   `signal` (the one that killed the program), `timed_out`, `seconds`, `output`, `lines`,
   `bytes`, the `shown` lines (without the error lines) and the cut middle's `errors` (`line`,
-  `text`).
+  `text`), with `more_errors` past their limit.

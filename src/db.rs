@@ -295,7 +295,7 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     let (finished, forgotten) = runner.watch(&mut child, until, stop)?;
     let (status, seconds) = settle(&path, signals, finished)?;
     forgotten?;
-    let capped = read_capped(&path, args.lines, None)?;
+    let capped = read_capped(&path, args.lines, None, false)?;
     let exit = status.and_then(|status| status.code());
     // GNU timeout exits 124, or 137 after its SIGKILL at the limit; busybox's, in Alpine
     // images, passes on psql's exit. A failure at the limit counts: `timeout`, the server's
