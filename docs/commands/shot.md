@@ -351,8 +351,9 @@ Each capture:
 2. waits for network idle, which kit counts by Playwright's rule: the document now shown has
    fired its load event, or failed to load, and no request of the page's frames or their
    CORS preflights has been in flight for 500 ms since it came. Favicons, event streams,
-   WebSockets and the requests of workers do not count, and the requests of the documents
-   it replaced end when it comes;
+   WebSockets and the requests of workers do not count, the requests of the documents it
+   replaced end when it comes, and in Chromium a `fetch` or XHR ends once as many bytes as
+   its Content-Length came, since Chromium reports its end only when the page reads its body;
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
    page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
    again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
