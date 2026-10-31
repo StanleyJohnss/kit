@@ -1520,6 +1520,8 @@ fn remove_runtime(task: &Task, cwd: &Path, worktree_stays: bool, others: &[PathB
         step("kept", relative, Some("its worktree stays".into()))
     } else if let Some(path) = others.first() {
         step("kept", relative, Some(format!("{branch} is checked out in {}", path.display())))
+    } else if let Some(reason) = holds_worktree(root, &runtime) {
+        step("kept", relative, Some(reason))
     } else if resolved(cwd).starts_with(resolved(&runtime)) {
         step("kept", relative, Some("the current directory is inside it".into()))
     } else if link(&root.join("runtime")) || link(&runtime) {
@@ -1533,6 +1535,20 @@ fn remove_runtime(task: &Task, cwd: &Path, worktree_stays: bool, others: &[PathB
             Err(error) => step("kept", relative, Some(error.to_string())),
         }
     }
+}
+
+/// Why `dir` must stay because a linked worktree is at it or inside it, such as another task's
+/// worktree an agent made at runtime/NAME; a worktree whose folder is gone does not count.
+fn holds_worktree(root: &Path, dir: &Path) -> Option<String> {
+    let dir = resolved(dir);
+    let list = match worktrees(root) {
+        Ok(list) => list,
+        Err(error) => return Some(format!("listing the worktrees: {error}")),
+    };
+    let inside = list.into_iter().skip(1).find(|worktree| {
+        fs::symlink_metadata(&worktree.path).is_ok() && resolved(&worktree.path).starts_with(&dir)
+    })?;
+    Some(format!("it holds the worktree {}", inside.path.display()))
 }
 
 /// What `task sync` did: `commits` of `onto` at `sha` merged into `branch`, changing `files`, or
@@ -2454,6 +2470,19 @@ mod tests {
         let (local, remote) = fixture.branches();
         assert!(local.is_empty() && !remote.contains("t1"));
         assert!(!fixture.worktree.exists() && !fixture.task.root.join("runtime/t1").exists());
+    }
+
+    #[test]
+    fn runtime_holding_another_worktree_stays() {
+        let fixture = fixture("drop-runtime-worktree", false);
+        let root = &fixture.task.root;
+        fs::remove_dir_all(root.join("runtime/t1")).unwrap();
+        run(root, &["worktree", "add", "-q", "-b", "other", "runtime/t1", "main"]);
+        fs::write(root.join("runtime/t1/draft"), "unsaved").unwrap();
+        let steps = discard(&fixture.task, &fixture.dir, &Base::Origin, closed).unwrap();
+        let last = steps.last().unwrap();
+        assert_eq!((last.action, last.what.as_str()), ("kept", "runtime/t1/"));
+        assert!(root.join("runtime/t1/draft").exists());
     }
 
     #[test]
