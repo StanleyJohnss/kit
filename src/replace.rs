@@ -111,8 +111,12 @@ struct Change {
     /// The replacements of each pair, in order, shown only when a call has several pairs.
     #[serde(skip_serializing_if = "single")]
     pairs: Vec<usize>,
+    /// Matches whose replacements left the text as it was, so kit does not write the file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unchanged: bool,
+    /// The new text of a file kit writes; None for a file without matches or an unchanged one.
     #[serde(skip)]
-    text: Vec<u8>,
+    text: Option<Vec<u8>>,
     #[serde(skip)]
     stamp: Stamp,
     /// The hash of the text kit read, for a write that left the stamp as it was.
@@ -166,7 +170,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // After a failed rename only the files already written show.
     let shown: Vec<&Change> = match written {
         Written::Some(files) => {
-            changes.iter().filter(|change| change.count > 0).take(files).collect()
+            changes.iter().filter(|change| change.text.is_some()).take(files).collect()
         }
         _ => changes
             .iter()
@@ -180,11 +184,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     } else {
         for change in &shown {
             let path = change.path.display();
+            let note = if change.unchanged { ", text unchanged, not written" } else { "" };
             if single(&change.pairs) {
-                println!("{path}: {}", change.count);
+                println!("{path}: {}{note}", change.count);
             } else {
                 let counts: Vec<String> = change.pairs.iter().map(usize::to_string).collect();
-                println!("{path}: {} (pairs: {})", change.count, counts.join(", "));
+                println!("{path}: {} (pairs: {}){note}", change.count, counts.join(", "));
             }
         }
         let files = shown.iter().filter(|change| change.count > 0).count();
@@ -213,7 +218,7 @@ fn replace(
 ) -> Result<(Vec<Change>, Written, Option<anyhow::Error>)> {
     let mut changes = Vec::new();
     for target in targets {
-        let (mut data, stamp) = read(&target.path)?;
+        let (data, stamp) = read(&target.path)?;
         if pairs.iter().any(|pair| matches!(pair.edit, Edit::Section { .. }))
             && target.named
             && std::str::from_utf8(&data).is_err()
@@ -225,19 +230,21 @@ fn replace(
         }
         let hash = hash(&data);
         let mut counts = Vec::with_capacity(pairs.len());
+        let mut text: Option<Vec<u8>> = None;
         for pair in pairs {
-            let (count, text) = pair.edit.apply(data);
+            let (count, edited) = pair.edit.apply(text.as_deref().unwrap_or(&data));
             counts.push(count);
-            data = text;
+            text = edited.or(text);
         }
         let count = counts.iter().sum();
-        // Only the files that change keep their text until the write.
-        if count == 0 {
-            data = Vec::new();
-        }
+        // Pairs that undo each other leave the file as it was: kit does not write it, so it
+        // keeps its inode and hard links. Only the files that change keep their text.
+        let unchanged = text.as_ref().is_some_and(|text| *text == data);
+        let text = text.filter(|_| !unchanged);
         let path = target.path.clone();
         let named = target.named;
-        changes.push(Change { path, named, count, pairs: counts, text: data, stamp, hash });
+        let pairs = counts;
+        changes.push(Change { path, named, count, pairs, unchanged, text, stamp, hash });
     }
     let problems: Vec<String> = pairs
         .iter()
@@ -246,7 +253,7 @@ fn replace(
             let problem = mismatch(&changes, index, pair)?;
             Some(match pairs.len() {
                 1 => problem,
-                _ => format!("pair {} '{}': {problem}", index + 1, pair.label),
+                _ => format!("{}: {problem}", pair_name(index, &pair.label)),
             })
         })
         .collect();
@@ -254,9 +261,11 @@ fn replace(
         let error = anyhow!("nothing written: {}", problems.join("; "));
         return Ok((changes, Written::None, Some(error)));
     }
+    let written: Vec<&Change> = changes.iter().filter(|change| change.text.is_some()).collect();
     let mut staged = Vec::new();
-    for change in changes.iter().filter(|change| change.count > 0) {
-        match img::stage_file(&change.path, |mut file| Ok(file.write_all(&change.text)?)) {
+    for change in &written {
+        let text = change.text.as_deref().unwrap_or_default();
+        match img::stage_file(&change.path, |mut file| Ok(file.write_all(text)?)) {
             Ok(file) => staged.push(file),
             // Dropping the staged files removes their temporary files.
             Err(error) => {
@@ -265,7 +274,6 @@ fn replace(
         }
     }
     // Another program may have written a file since kit read it; its edit would be lost.
-    let written: Vec<&Change> = changes.iter().filter(|change| change.count > 0).collect();
     if let Some(change) = written.iter().find(|change| !unchanged(change, true)) {
         let error = anyhow!("nothing written: {} changed while kit ran", change.path.display());
         return Ok((changes, Written::None, Some(error)));
@@ -333,7 +341,8 @@ impl Pair {
         if let Some(path) = &args.pairs {
             return Pair::from_file(path, args.count, args.regex);
         }
-        let news = texts(&args.new, &args.new_file, "--new")?;
+        // --section conflicts with --pairs, so the hint goes only to a call without it.
+        let news = texts(&args.new, &args.new_file, "--new", args.section.is_none())?;
         if let Some(heading) = &args.section {
             let [new] = <[String; 1]>::try_from(news)
                 .map_err(|_| usage("--section takes one --new or --new-file"))?;
@@ -348,7 +357,7 @@ impl Pair {
                 label,
             }]);
         }
-        let olds = texts(&args.old, &args.old_file, "--old")?;
+        let olds = texts(&args.old, &args.old_file, "--old", true)?;
         if olds.len() != news.len() {
             let (olds, news) = (olds.len(), news.len());
             return Err(usage(format!(
@@ -394,17 +403,18 @@ impl Pair {
         count: Option<usize>,
         regex: bool,
     ) -> Result<Pair> {
+        let first = old.lines().map(str::trim).find(|line| !line.is_empty());
+        let mut label = first.unwrap_or_default().to_owned();
+        if let Some((cut, _)) = label.char_indices().nth(60) {
+            label.truncate(cut);
+            label.push('…');
+        }
         let fail = |problem: String| match several {
-            true => usage(format!("pair {}: {problem}", index + 1)),
+            true => usage(format!("{}: {problem}", pair_name(index, &label))),
             false => usage(problem),
         };
         if old.is_empty() {
             return Err(fail("the old text is empty".to_owned()));
-        }
-        let mut label: String = old.lines().next().unwrap_or_default().trim().to_owned();
-        if let Some((cut, _)) = label.char_indices().nth(60) {
-            label.truncate(cut);
-            label.push('…');
         }
         if !regex {
             let edit = Edit::Text { old: old.into_bytes(), new: new.into_bytes() };
@@ -416,26 +426,35 @@ impl Pair {
     }
 }
 
+/// How errors name a pair when a call has several: its number and the first line of its old
+/// text that is not blank.
+fn pair_name(index: usize, label: &str) -> String {
+    format!("pair {} '{label}'", index + 1)
+}
+
 /// The texts of one side of the pairs: the --old (or --new) values, or the texts of the
-/// --old-file (or --new-file) files, in order; the two forms do not mix in one call.
-fn texts(values: &[String], files: &[PathBuf], flag: &str) -> Result<Vec<String>> {
+/// --old-file (or --new-file) files, in order; the two forms do not mix in one call, and
+/// `hint` points to --pairs instead.
+fn texts(values: &[String], files: &[PathBuf], flag: &str, hint: bool) -> Result<Vec<String>> {
     match (values.is_empty(), files.is_empty()) {
         (_, true) => Ok(values.to_vec()),
         (true, false) => files.iter().map(|path| read_text(path)).collect(),
         (false, false) => {
-            Err(usage(format!("{flag} and {flag}-file do not mix in one call; use --pairs FILE")))
+            let hint = if hint { "; use --pairs FILE" } else { "" };
+            Err(usage(format!("{flag} and {flag}-file do not mix in one call{hint}")))
         }
     }
 }
 
 impl Edit {
-    /// The number of matches in `data` and the text with them replaced, or `data` as it was.
-    fn apply(&self, data: Vec<u8>) -> (usize, Vec<u8>) {
+    /// The number of matches in `data` and the text with them replaced, or None when nothing
+    /// was replaced.
+    fn apply(&self, data: &[u8]) -> (usize, Option<Vec<u8>>) {
         match self {
             Edit::Text { old, new } => {
-                let found: Vec<usize> = memmem::find_iter(&data, old).collect();
+                let found: Vec<usize> = memmem::find_iter(data, old).collect();
                 if found.is_empty() {
-                    return (0, data);
+                    return (0, None);
                 }
                 let mut text = Vec::with_capacity(data.len() + found.len() * new.len());
                 let mut last = 0;
@@ -445,25 +464,24 @@ impl Edit {
                     last = start + old.len();
                 }
                 text.extend_from_slice(&data[last..]);
-                (found.len(), text)
+                (found.len(), Some(text))
             }
             Edit::Regex { old, new } => {
-                let count = old.find_iter(&data).count();
+                let count = old.find_iter(data).count();
                 if count == 0 {
-                    return (0, data);
+                    return (0, None);
                 }
-                (count, old.replace_all(&data, new.as_slice()).into_owned())
+                (count, Some(old.replace_all(data, new.as_slice()).into_owned()))
             }
             Edit::Section { heading, level, new } => {
-                let text = match String::from_utf8(data) {
-                    Ok(text) => text,
-                    Err(error) => return (0, error.into_bytes()),
+                let Ok(text) = std::str::from_utf8(data) else {
+                    return (0, None);
                 };
-                let found = sections(&text, heading, *level);
+                let found = sections(text, heading, *level);
                 let Some(range) = found.first().filter(|_| found.len() == 1) else {
-                    return (found.len(), text.into_bytes());
+                    return (found.len(), None);
                 };
-                let mut text = text;
+                let mut text = text.to_owned();
                 // A file with CRLF line endings gets the new text with them too.
                 let new = new.trim_end();
                 let new = if text.contains("\r\n") {
@@ -472,7 +490,7 @@ impl Edit {
                     new.to_owned()
                 };
                 text.replace_range(range.clone(), &new);
-                (1, text.into_bytes())
+                (1, Some(text.into_bytes()))
             }
         }
     }
