@@ -889,6 +889,9 @@ fn error_line(message: &Value) -> Option<String> {
         return None;
     }
     let text = message["text"].as_str().unwrap_or_default();
+    if kits_frame_read(message, text) {
+        return None;
+    }
     match message["source"].as_str() {
         Some("javascript") => {
             let text = text.strip_prefix("Unhandled Promise Rejection: ").unwrap_or(text);
@@ -918,6 +921,19 @@ fn error_line(message: &Value) -> Option<String> {
             Some(format!("console error: {text}{url}"))
         }
     }
+}
+
+/// Whether the message is WebKit's security error for a read of a cross-origin frame made by
+/// kit's own scripts (the caret rule, the focus check, the clock), which log it even inside
+/// `try` (#227). Their code has no URL, so no frame of the stack has one but a host function's; a read by the
+/// page's own code has the page's or a script's URL in its stack.
+fn kits_frame_read(message: &Value, text: &str) -> bool {
+    let frames = message["stackTrace"]["callFrames"].as_array().map(Vec::as_slice);
+    let urls = || frames.unwrap_or_default().iter().map(|frame| frame["url"].as_str());
+    // A host function's frame, such as a JSON.parse reviver's caller, reads "[native code]".
+    text.starts_with("Blocked a frame with origin ")
+        && urls().any(|url| url == Some(""))
+        && urls().all(|url| matches!(url, Some("" | "[native code]")))
 }
 
 fn ended() -> Stop {
