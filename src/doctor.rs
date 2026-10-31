@@ -60,6 +60,8 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         ("ffprobe", program("ffprobe"), Version::Arg("-version")),
         ("tea", program("tea"), Version::Arg("--version")),
         ("git", program("git"), Version::Arg("--version")),
+        ("psql", program("psql"), Version::Arg("--version")),
+        ("docker", program("docker"), Version::Arg("--version")),
     ];
     // Each version probe may take up to its 5-second limit, so they run side by side.
     let tools = thread::scope(|scope| {
@@ -133,6 +135,8 @@ pub fn install_hint(name: &str) -> String {
         "tea" if tools::MAC => {
             "brew install tea, then set up the selfhost login (~/.codex/docs/gitea.md)".into()
         }
+        "psql" if tools::MAC => "brew install libpq && brew link --force libpq".into(),
+        "psql" => "sudo box-admin apt-install postgresql-client".into(),
         _ => format!("install {name}"),
     }
 }
@@ -151,8 +155,9 @@ fn tool(
     found: Result<(PathBuf, Option<String>), String>,
     version: Version,
 ) -> Tool {
-    // No command needs WebKit unless asked for it, so its absence is no reason to exit 3.
-    let optional = matches!(version, Version::WebkitBuild);
+    // No command needs WebKit, psql or docker unless asked for it, so their absence is no
+    // reason to exit 3.
+    let optional = matches!(version, Version::WebkitBuild) || matches!(name, "psql" | "docker");
     match found {
         Ok((path, source)) => Tool {
             name,

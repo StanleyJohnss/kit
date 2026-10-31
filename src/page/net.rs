@@ -38,6 +38,11 @@ pub enum Event {
     },
     /// A line of the visit's errors: `page error: …` or `console error: …`.
     Error(String),
+    /// The response to a request of one of the page's frames came, with its URL and status.
+    Response {
+        url: String,
+        status: u16,
+    },
 }
 
 /// The bookkeeping of one open, fed by the engine's events.
@@ -64,6 +69,8 @@ pub struct Net {
     /// The requests that ended, since their end may come before their start.
     ended: HashSet<String>,
     errors: Vec<String>,
+    /// The responses, with their URL and status and when they came.
+    responses: Vec<(String, u16, Instant)>,
 }
 
 impl Net {
@@ -116,6 +123,7 @@ impl Net {
                 self.end(id);
             }
             Event::Error(line) => self.errors.push(line),
+            Event::Response { url, status } => self.responses.push((url, status, Instant::now())),
         }
     }
 
@@ -240,6 +248,31 @@ impl Net {
             || error.starts_with("The URL can’t be shown")
             || error.starts_with("Plug-in handled load")
             || error.to_lowercase().contains("cancelled")
+    }
+
+    /// The URLs and statuses of the responses that came from `since` on, or of all, in order.
+    fn came(&self, since: Option<Instant>) -> impl DoubleEndedIterator<Item = (&str, u16)> {
+        let after = move |at: &Instant| since.is_none_or(|since| *at >= since);
+        let came = self.responses.iter().filter(move |(.., at)| after(at));
+        came.map(|(url, status, _)| (url.as_str(), *status))
+    }
+
+    /// Whether a response that came from `since` on, or any, has a URL and status `wanted`
+    /// takes.
+    pub fn responded(&self, since: Option<Instant>, wanted: impl Fn(&str, u16) -> bool) -> bool {
+        self.came(since).any(|(url, status)| wanted(url, status))
+    }
+
+    /// The URLs and statuses of the last `count` responses that came from `since` on, in order.
+    pub fn last_responses(&self, since: Option<Instant>, count: usize) -> Vec<(String, u16)> {
+        let mut last: Vec<_> = self
+            .came(since)
+            .rev()
+            .take(count)
+            .map(|(url, status)| (url.to_owned(), status))
+            .collect();
+        last.reverse();
+        last
     }
 
     /// The page errors and console errors, in the order they came.

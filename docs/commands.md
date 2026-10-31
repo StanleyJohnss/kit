@@ -137,6 +137,7 @@ come from the transcript study described there.
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
+  - `[db]`: the `container`, `database` and `user` of `kit db query`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
     `dashes`, whether it reports dashes, `widths`, the widths it checks, `indexable`,
@@ -209,14 +210,14 @@ come from the transcript study described there.
 
 ## kit doctor
 
-One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git): version, path and, for
+One line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git, psql, docker): version, path and, for
 Chromium and WebKit, where the path came from. WebKit's version is the build number from its
 directory's name, because running `pw_run.sh` starts a browser. Then the project (name, root,
 Gitea slug, `kit.toml`; `sub-project of TOPLEVEL` and `sub_project_of` in `--json` for a
 sub-project), the output directory and why it was chosen, the state directory and
 the proxy. A missing program gets a line with what to install, and the command exits with 3.
-WebKit is optional: a missing WebKit gets `missing (optional)` and `"optional": true` in
-`--json` but no exit 3; a command that needs it exits 3 itself.
+WebKit, psql and docker are optional: a missing one gets `missing (optional)` and
+`"optional": true` in `--json` but no exit 3; a command that needs it exits 3 itself.
 
 ## kit shot — screenshots
 
@@ -663,6 +664,21 @@ and `>` cross from an element at the top of a shadow root to its host, so `x-for
 finds a button in the shadow root of `x-form`, while `+` and `~` stay inside one tree.
 `click-text` finds text in open shadow roots too.
 
+`frame = "CSS"` runs a step in the document of the first iframe that matches, of the page's
+origin or another: `js`, `wait = "CSS"`, the checks of elements and text, and the steps that act
+on an element (`press` only with `on`). `frame = ["#app", "#editor"]` names a frame inside a
+frame, one selector per level from the page down. The step waits, within its own limit, for the
+frame to show up and commit and load its own document, and scrolls a frame that still shows the
+blank document while it asks for another into view once, so a `loading="lazy"` one loads; the
+step's selectors, its script and `kit` read the frame's document;
+clicks, hovers, drags, swipes and pinches land on the page at the point the frame shows, and
+fail when that point is off the screen or another element of a parent document covers it there,
+`the frame's element stayed covered by div#modal`. A frame that does not show up fails the step,
+`no frame with #editor showed up`, or for a check prints FAIL, and so does a frame of another
+site that Chromium runs in a process of its own, which kit cannot reach. The output names the
+frame, `step 3 (click "#save" frame "#app")`. A step whose frame loads a new document before the
+step acted runs again in it.
+
 The actions:
 
 - `open = URL`: a URL relative to the target. The page is ready as in a plain capture: network
@@ -673,6 +689,15 @@ The actions:
   The steps before the first `open` run on the target, opened the same way; a file that starts
   with `open`, after its leading `clock` and `route` steps if any, does not load the target.
 - `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
+- `wait-response = "GLOB"`, with `status = N` (200 to 599) if the status matters, waits until a
+  response of the page or the frames in its process whose URL matches GLOB, read as in
+  `expect-url`, came after the step before it started, or since the page opened for a stage's
+  first step; a redirect, such as a form POST's 303, and a response a `route` gives count, and a
+  frame Chromium runs in a process of its own is not seen. So `click` and then
+  `wait-response = "**/api/save"` waits for the request the click made, even one that answered
+  before the wait began. It is a wait, not a check: a miss fails the step and names the last five
+  responses, `no response with status 200 matched since the step before started; the last ones:
+  http://localhost:4321/api/save 500`.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width`, `kit.height` and `kit.mobile`; `on-open` is the same. The step waits for the
   function, and its exception fails the step. A value other than `undefined` prints on a line
@@ -802,8 +827,7 @@ The actions:
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` and `upload` only for
 it to exist. `timeout = MS` in a step that waits for an element (`press` only with `on`, `shot`
-only with `selector`), or in a check,
-sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
+only with `selector`), in a `wait-response` or in a check, sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
 step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
 `expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
@@ -815,8 +839,10 @@ not know its line; so do a key or combo `press` does not know, a blank `click-te
 `route` GLOB that `expect-url` would refuse, a `route` with no answer, `abort` with a response
 key, `body` with `body-file`, a `body-file` kit cannot read, a status outside 200 to 599, a
 header name that is not a token, a control character other than tab in a header value or
-`content-type`, a response key without `route`, `selector` without `shot`, a `--timeout` too long for the stages, an
-`--out` file name and a target that is not a
+`content-type`, a response key without `route` (`status` goes with `wait-response` too), a
+`wait-response` GLOB that `expect-url` would refuse, a `frame` on a step that takes none, a blank
+frame selector or `frame = []`, `selector` without `shot`, a `--timeout` too long for the
+stages, an `--out` file name and a target that is not a
 URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
 step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that
@@ -4439,3 +4465,133 @@ transaction to the host, or the lock call failed) and `log`; for `rollback`, `re
 `unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.
+
+## kit db query — read-only SQL
+
+**`db query (--sql SQL | --file F) [--container C] [--database D] [--user U] [--out F]
+[--timeout 60] [--lines 80]`** runs SQL with psql against PostgreSQL, on this machine or in a
+docker container, saves its whole output and prints its first and last lines, as `kit run`
+does.
+
+- `[db]` in `kit.toml` gives `container`, `database` and `user`; each flag overrides its key.
+  With neither a key nor one of the three flags kit exits 2, and so does an empty value or a
+  container name that starts with `-`, naming the flag or the key (`kit.toml: [db] database`).
+  `--container C` runs `docker exec C timeout ... SECONDS psql ...`, without it kit
+  runs the `psql` on PATH, with the `PG*` variables of kit's environment. kit needs psql 9.6
+  or newer (versions such as `18beta1` count), and `timeout` in a container: it runs
+  `psql --version` first, in a container under `timeout`, and exits 3 when psql, docker or
+  `timeout` is missing or psql is older, naming what to install. A container docker cannot run
+  in exits 1 with docker's message (`No such container: C`). `kit doctor` lists psql and
+  docker. The database and the role go into psql's connection string quoted, so a name with
+  spaces or quotes stays a name.
+- **The role is the boundary.** The connection takes the role `pg_read_all_data` from its
+  start (`options='-c role=pg_read_all_data'`), so it is the session's own role, which
+  `RESET ROLE` returns to; `SET ROLE NONE` would give the connecting role back, so kit refuses
+  `role`, `reset` and `discard` in the SQL (below). `pg_read_all_data` (PostgreSQL 14 and
+  newer) may read every table, view and sequence and write none, and a superuser that takes it
+  loses its superuser rights: rows that row-level security hides, settings only a superuser may
+  read and other sessions' query texts in `pg_stat_activity` stay hidden. kit first asks, in a
+  psql session of its own, whether the connecting role is a superuser and whether it can take
+  `pg_read_all_data`:
+  - it can (a superuser, or a member of the role, on PostgreSQL 14 or newer): the SQL runs as
+    `pg_read_all_data`, and the summary says `read as pg_read_all_data`. A `$user` entry of
+    `search_path` is replaced with the connecting role's name, quoted, so its own schema is
+    found as before;
+  - it cannot and is a superuser (PostgreSQL 13 and older): kit exits 2 with
+    `the role is a superuser and the server has no pg_read_all_data for it to take: kit needs
+    PostgreSQL 14 or newer, or a role that is not a superuser`;
+  - it cannot and is no superuser: kit warns
+    `kit: warning: postgres: the role cannot take pg_read_all_data, so the SQL runs with its own
+    privileges`, and the role's privileges are the boundary.
+- **psql does not read the SQL.** kit splits the SQL into statements at the `;` outside strings
+  and comments and gives psql each one in a `-c` of its own, which psql sends to the server as
+  one message without reading it: no statement can hold a psql command, and nothing in one
+  changes how the server reads the rest of it. A statement may hold up to 128 KiB (Linux's
+  limit for one argument), and all of psql's arguments, with about 150 bytes of kit's own for
+  each statement, must fit the system's limit together with kit's environment
+  (`getconf ARG_MAX`, often 2 MiB on Linux, 1 MiB on macOS): kit exits 2 on more, so run fewer
+  or shorter statements at a time. The SQL shows in `ps` while psql runs. psql runs with no
+  `~/.psqlrc` and no password prompt (`-X -w`) and prints rows unaligned with tabs between the
+  fields and no row count. The connection reads UTF-8, makes every transaction read-only by
+  default, sets `statement_timeout` to `--timeout` and keeps `\` literal in plain strings.
+- **One read-only transaction.** kit's own steps run after `BEGIN READ ONLY`, so a pooler that
+  hands out a server per transaction keeps them on the server the statements run on: the
+  `search_path` above, the check below, prepared, and a `SELECT` that sets a setting named for
+  the run, which the SQL cannot know; the `SELECT` gives the transaction its snapshot, so
+  `SET TRANSACTION READ WRITE` fails. An `INSERT`, `UPDATE`, `DELETE`, DDL, `nextval` or a
+  function that writes fails with `ERROR:  cannot execute DELETE in a read-only transaction`.
+  psql stops at the first error, its own ones such as a failed write of `COPY` output included,
+  so the error is the last line and no further statement runs. kit's check runs before the
+  first statement and after each, and stops psql unless the setting is still there, the
+  transaction and the default for new ones are still read-only, `statement_timeout` is still
+  `--timeout`, the role is still the one above and the client encoding and
+  `standard_conforming_strings` are still kit's:
+  - before the first statement, kit exits 1 with `the connection did not get the role and
+    settings kit puts in its startup options, so no statement ran`, as through a pooler such
+    as PgBouncer that drops them (`ignore_startup_parameters`): connect to PostgreSQL itself;
+  - after a statement, kit exits 1 with `a statement left kit's read-only transaction, or
+    changed the role or how the server reads SQL, so psql stopped after it`.
+
+  A statement that left kit's transaction and then failed in the same message, which would
+  take a split kit's lexer got wrong, ends with its error, and every transaction after it is
+  read-only by default. A `ROLLBACK` comes last.
+- Before psql starts, kit refuses with exit 2 what is most likely a mistake, a filter in front
+  of the role and the read-only transaction:
+  - anywhere in the SQL, in strings and comments too, so no difference between kit's reading
+    and the server's can hide them: `role`, `reset`, `discard`, `authorization`,
+    `session_authorization` and `set_config`, which could give the session its own role back;
+    `standard_conforming_strings`, `backslash_quote`, `client_encoding` and `NAMES` after
+    `SET`, `LOCAL` or `SESSION`, which change how the server reads SQL; `READ WRITE`; and
+    `U&'...'` and `U&"..."`. A pair matches with whitespace and comments between its words;
+  - outside strings and comments, read as PostgreSQL reads them (`'...'`, `E'...'` and the
+    strings each continues into across a newline, `$tag$...$tag$`, `--` and nested `/* */`
+    comments, `"..."` identifiers as the words they spell): a `\`, which psql would run as one
+    of its commands at the start of a `-c`; a `/*` comment that does not end; a statement that
+    starts with `BEGIN`, `START`, `COMMIT`, `ROLLBACK`, `END`, `ABORT`, `PREPARE TRANSACTION`,
+    `DO`, `CALL`, `LOCK`, `ANALYZE`, `VACUUM`, `CLUSTER`, `REINDEX`, `CHECKPOINT` or `LOAD`; a
+    `COPY` that writes anywhere but `TO STDOUT`; and, except in a `SHOW`, `commit`,
+    `rollback`, `abort`, `savepoint`, `release`, `prepare`, `execute`, `END WORK`,
+    `END TRANSACTION`, `SESSION CHARACTERISTICS`, the read-only and timeout settings, the
+    functions that run SQL text (`query_to_xml` and its kin, `cursor_to_xml`, `ts_stat`,
+    `ts_rewrite`, `connectby`, every `crosstab*`, `dblink*` and `pg_background*`) and those,
+    named one by one, that signal backends, reload the configuration, rotate the log, switch
+    or replay the WAL, manage replication slots and origins or backups, reset statistics, or
+    write files.
+
+  So `t.end`, `'front-end'`, `CASE ... END`, `name ~ '\d'`, `SHOW transaction_read_only` and
+  `current_setting('default_transaction_read_only')` pass, while a column named `role` is
+  refused.
+- The output, stdout and stderr in order, goes to `--out F`, a new file, else
+  `db/CONTAINER-YYYYMMDD-HHMMSS[-N].log` (`db/local-…` without a container) in kit's output
+  directory. kit prints all the lines when there are at most `--lines`, else the first half and
+  the last half around a line naming the file, then a summary line named by the database,
+  else the container:
+
+```
+$ kit db query --container kit-pg --user postgres --database postgres --sql 'SELECT current_user'
+current_user
+pg_read_all_data
+postgres read as pg_read_all_data exit 0 after 0.1s: 2 lines, 30 B in $CLAUDE_JOB_DIR/tmp/kit/db/kit-pg-20261031-020141.log
+$ kit db query --container kit-pg --user postgres --sql 'SET ROLE postgres'
+kit: kit runs only reads: role could change the role or how the SQL is read; kit refuses it anywhere in the SQL, strings and comments too
+```
+
+- `--timeout` bounds each statement on the server and the whole run, kit's first two psql
+  calls (`psql --version` and the role's session) included; each psql runs in a process group
+  of its own, and at the end of `--timeout` or on Ctrl-C, SIGTERM or SIGHUP kit kills those two
+  at once and prints `psql stopped after 60s, before the SQL ran` or exits with 128 + the
+  signal. The query's psql has a pidfile, as `kit run`'s program does; at the end of
+  `--timeout`, or on Ctrl-C, SIGTERM or SIGHUP, kit sends it SIGINT, on which psql cancels the
+  query on the server, a second SIGINT 0.5 s later, since psql lets one that comes between two
+  statements pass and cancels the next statement on the second, SIGTERM 0.5 s after that and
+  SIGKILL 2 s later. In a container two `timeout`s get the seconds left of `--timeout` when
+  psql starts: they send psql SIGINT then, a second SIGINT 1 s later and SIGKILL 2 s after the
+  first, and kit stops docker itself 4 s after the end of `--timeout`. Ctrl-C, SIGTERM or
+  SIGHUP stop only docker: psql in the container runs on until `timeout` or the server's
+  `statement_timeout` ends it.
+- The exit code is 0 when psql exits 0, else 1 with `kit: postgres: psql exited with 1` (or
+  `docker exited with 1`) on stderr. A run that `timeout` stopped (GNU's exit 124), or that
+  failed after `--timeout` seconds (busybox's `timeout`, in Alpine images, passes on psql's
+  exit), prints `stopped after 60s` in the summary and exits 1. `--json` prints `database`,
+  `user`, `container`, `role` (`pg_read_all_data` or null), `exit`, `timed_out`, `seconds`,
+  `output`, `lines`, `bytes` and the `shown` lines.
