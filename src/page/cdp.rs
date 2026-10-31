@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use chromiumoxide::Page;
-use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
+use chromiumoxide::cdp::browser_protocol::browser::{
+    BrowserContextId, PermissionDescriptor, PermissionSetting, SetPermissionParams,
+};
+use chromiumoxide::cdp::browser_protocol::dom::SetFileInputFilesParams;
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, ScreenOrientation, ScreenOrientationType, SetDeviceMetricsOverrideParams,
     SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetLocaleOverrideParams,
@@ -18,7 +21,10 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
     HeaderEntry, RequestPattern, RequestStage,
 };
 use chromiumoxide::cdp::browser_protocol::input::{
-    DispatchKeyEventParams, DispatchKeyEventType, InsertTextParams,
+    DispatchDragEventParams, DispatchDragEventType, DispatchKeyEventParams, DispatchKeyEventType,
+    DispatchMouseEventParams, DispatchMouseEventType, DispatchTouchEventParams,
+    DispatchTouchEventType, DragData, EventDragIntercepted, InsertTextParams, MouseButton,
+    SetInterceptDragsParams, SynthesizePinchGestureParams, TouchPoint,
 };
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
@@ -225,7 +231,139 @@ impl Tab {
             if let Some(text) = event.text {
                 params = params.text(text);
             }
+            // Chromium takes the commands without the colon and inserts text by the key itself.
+            let commands = event.commands.iter().filter(|command| !command.starts_with("insert"));
+            let commands: Vec<&str> =
+                commands.map(|command| command.trim_end_matches(':')).collect();
+            if !commands.is_empty() {
+                params = params.commands(commands);
+            }
             let params = params.build().map_err(|error| Stop::Failed(anyhow!(error)))?;
+            self.page.execute(params).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends a mouse event of the left button at a point of the visual viewport; `held` says
+    /// the button is down while the mouse moves.
+    pub async fn mouse(
+        &self,
+        kind: DispatchMouseEventType,
+        [x, y]: [f64; 2],
+        held: bool,
+    ) -> Result<(), Stop> {
+        let click = kind != DispatchMouseEventType::MouseMoved;
+        let mut params = DispatchMouseEventParams::new(kind, x, y);
+        params.button = Some(if click || held { MouseButton::Left } else { MouseButton::None });
+        params.buttons = Some(i64::from(held));
+        params.click_count = click.then_some(1);
+        self.page.execute(params).await?;
+        Ok(())
+    }
+
+    /// Moves the pressed mouse from `from` to `to` in `MOVES` steps and lets it go there, as
+    /// Playwright's dragTo does. A drag the page starts, as a `draggable` element does, goes on
+    /// as drag events, since headless Chromium runs no drag of its own.
+    pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
+        let (mut last, mut data): (_, Option<DragData>) = (from, None);
+        let result = async {
+            let mut intercepted = self.page.event_listener::<EventDragIntercepted>().await?;
+            self.page.execute(SetInterceptDragsParams::new(true)).await?;
+            self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
+            for at in moves(from, to) {
+                if let Some(data) = &data {
+                    self.drag_event(DispatchDragEventType::DragOver, at, data).await?;
+                    last = at;
+                    continue;
+                }
+                self.mouse(DispatchMouseEventType::MouseMoved, at, true).await?;
+                last = at;
+                let started = self.evaluate("window.kitDragged?.() ?? false".into()).await;
+                if started.map_err(|(stop, _)| stop)? != serde_json::Value::Bool(true) {
+                    continue;
+                }
+                // A step that spent its time finding the elements still gets a moment here.
+                let until = deadline.max(Instant::now() + Duration::from_secs(2));
+                let wait = tokio::time::timeout_at(until.into(), intercepted.next());
+                let Ok(Some(event)) = wait.await else {
+                    // Chromium may hold the drag it did not report: the cancel below ends it.
+                    data = Some(DragData::new(Vec::new(), 0));
+                    return Err(Stop::Failed(anyhow!("the page started a drag Chromium kept")));
+                };
+                self.drag_event(DispatchDragEventType::DragEnter, at, &event.data).await?;
+                data = Some(event.data.clone());
+            }
+            match &data {
+                Some(data) => self.drag_event(DispatchDragEventType::Drop, to, data).await,
+                None => self.mouse(DispatchMouseEventType::MouseReleased, to, false).await,
+            }
+        }
+        .await;
+        // A drag cut short lets the button go where the mouse got to.
+        if result.is_err() {
+            if let Some(data) = &data {
+                let _ = self.drag_event(DispatchDragEventType::DragCancel, last, data).await;
+            }
+            let _ = self.mouse(DispatchMouseEventType::MouseReleased, last, false).await;
+        }
+        let _ = self.evaluate("window.kitDragged?.(true)".into()).await;
+        let _ = self.page.execute(SetInterceptDragsParams::new(false)).await;
+        result
+    }
+
+    async fn drag_event(
+        &self,
+        kind: DispatchDragEventType,
+        [x, y]: [f64; 2],
+        data: &DragData,
+    ) -> Result<(), Stop> {
+        self.page.execute(DispatchDragEventParams::new(kind, x, y, data.clone())).await?;
+        Ok(())
+    }
+
+    /// Touches the screen at `from`, moves the finger to `to` in `MOVES` steps a frame (16 ms)
+    /// apart and lifts it.
+    pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
+        let touch = |kind, [x, y]: [f64; 2]| DispatchTouchEventParams {
+            r#type: kind,
+            touch_points: vec![TouchPoint::new(x, y)],
+            modifiers: None,
+            timestamp: None,
+        };
+        self.page.execute(touch(DispatchTouchEventType::TouchStart, from)).await?;
+        for at in moves(from, to) {
+            tokio::time::sleep(Duration::from_millis(16)).await;
+            self.page.execute(touch(DispatchTouchEventType::TouchMove, at)).await?;
+        }
+        self.page.execute(TouchEnd { r#type: "touchEnd", touch_points: [] }).await?;
+        Ok(())
+    }
+
+    /// Pinches at a point of the visual viewport until the page's zoom changed by `scale`.
+    pub async fn pinch(&self, [x, y]: [f64; 2], scale: f64) -> Result<(), Stop> {
+        self.page.execute(SynthesizePinchGestureParams::new(x, y, scale)).await?;
+        Ok(())
+    }
+
+    /// Sets the files of the file input `expression` evaluates to, which fires its input and
+    /// change events.
+    pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
+        let reply = self.page.execute(EvaluateParams::new(expression)).await?.result;
+        let Some(id) = reply.result.object_id else {
+            return Err(Stop::Failed(anyhow!("the file input left the page")));
+        };
+        let mut params = SetFileInputFilesParams::new(files);
+        params.object_id = Some(id);
+        self.page.execute(params).await?;
+        Ok(())
+    }
+
+    /// Lets the tab's pages read and write the clipboard.
+    pub async fn allow_clipboard(&self) -> Result<(), Stop> {
+        for name in ["clipboard-read", "clipboard-write"] {
+            let permission = PermissionDescriptor::new(name);
+            let mut params = SetPermissionParams::new(permission, PermissionSetting::Granted);
+            params.browser_context_id = Some(self.context.clone());
             self.page.execute(params).await?;
         }
         Ok(())
@@ -498,6 +636,52 @@ impl From<Clip> for Viewport {
         Viewport { x, y, width, height, scale: 1.0 }
     }
 }
+
+/// Input.dispatchTouchEvent of a touchEnd, with the empty `touchPoints` Chromium requires and
+/// chromiumoxide's own params leave out.
+#[derive(serde::Serialize, Debug)]
+struct TouchEnd {
+    r#type: &'static str,
+    #[serde(rename = "touchPoints")]
+    touch_points: [u8; 0],
+}
+
+impl chromiumoxide::Method for TouchEnd {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        DispatchTouchEventParams::IDENTIFIER.into()
+    }
+}
+
+impl chromiumoxide::Command for TouchEnd {
+    type Response = serde_json::Value;
+}
+
+/// How many moves a drag or a swipe takes.
+const MOVES: u32 = 10;
+
+/// The points of the moves from `from` to `to`, the last one `to`.
+fn moves(from: [f64; 2], to: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
+    (1..=MOVES).map(move |step| {
+        let part = f64::from(step) / f64::from(MOVES);
+        [from[0] + (to[0] - from[0]) * part, from[1] + (to[1] - from[1]) * part]
+    })
+}
+
+/// Notes the page's first `dragstart`, as Playwright's drag manager does: `kitDragged()` says
+/// whether one came that the page did not cancel, and `kitDragged(true)` stops listening.
+const DRAG_WATCH: &str = "(() => {
+  let started = null;
+  const note = (event) => (started ??= event);
+  addEventListener('dragstart', note, { capture: true });
+  window.kitDragged = (done) => {
+    if (done) {
+      removeEventListener('dragstart', note, { capture: true });
+      delete window.kitDragged;
+    }
+    return !!started && !started.defaultPrevented;
+  };
+  return true;
+})()";
 
 fn exception_text(exception: &Option<RemoteObject>, text: &str) -> String {
     exception
