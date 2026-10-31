@@ -407,6 +407,12 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
         (None, Some(file)) => read_text(file)?,
         (None, None) => unreachable!("clap requires --body or --body-file"),
     };
+    if text.trim().is_empty() {
+        return Err(match &args.body_file {
+            Some(file) => usage(format!("--body-file {} is empty", file.display())),
+            None => usage("--body is empty"),
+        });
+    }
     let mut appended = Appended::default();
     if args.last {
         last_failure(ctx, &mut appended)?;
@@ -492,9 +498,13 @@ fn report(done: Done, appended: Appended, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether `slug` is kit's own repository, whoever owns it.
+/// kit's own repository in Gitea.
+const KIT_REPO: &str = "owner/toolkit";
+
+/// Whether `slug` is kit's own repository: another owner's `toolkit` gets no host name or
+/// project root.
 fn is_toolkit(slug: &str) -> bool {
-    slug.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case("toolkit"))
+    slug.eq_ignore_ascii_case(KIT_REPO)
 }
 
 /// The kit that files, the system and host it runs on, and the project it ran in.
