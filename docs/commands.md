@@ -1013,6 +1013,26 @@ Flags:
   and 1440 with 390 26 times); a width given twice is measured once. `--height` is 900,
   `--mobile` emulates a phone, and the device pixel ratio is 2 under 600 px, as in `kit shot`.
   `--reduced-motion`, `--clock`, `--timezone` and `--locale` work as in `kit shot`.
+- `--engine chromium,webkit`, comma-separated or repeated: the browser engines, as in `kit shot`.
+  Chromium is the default; both run one after the other under one browser slot, Chromium
+  first, each at every width. With both, each line names its engine after the width
+  (`390 webkit wraps: …`), and a page warning both engines raised at a width prints once
+  without one.
+  `differs:` lines follow all of them, up to 20 per width and then `differs: 390 N more`. A
+  finding and a `--select` match pair with the other engine's of the same kind and element
+  (the first with the first), and a pair whose numbers differ prints both on one line:
+  `differs: 390 target: a "Terms" chromium 18x16 webkit 20x22`, and for a match its box rounded
+  to whole pixels, `differs: 390 .card: div.card chromium 16,320 328x210 webkit 16,322
+  328x214`. A finding or match one engine lacks prints on its own:
+  `differs: 390 chromium only: overflow 31px: div.table +31`. They leave the exit code alone.
+  WebKit's crops end their name in `-webkit`
+  (`pricing-390-webkit-3.png`). `--ax`, `--ax-root` and `--cls` work on Chromium only and exit
+  with 2 with WebKit before any browser or server starts. A failed width in Chromium does not
+  keep WebKit from running, unless the failure is a mistake of the run, such as a selector the
+  page cannot parse; kit prints what both engines measured and exits with the first error that
+  has an exit code of its own, else the first. A WebKit that fails to start ends the run after
+  Chromium's lines, and a missing one exits with 3. Only the Linux WebKit build (2359, on box)
+  has been tried; the Mac's is unverified.
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--contrast CSS`, repeated for more selectors: the contrast of the shown text inside the
@@ -1104,7 +1124,7 @@ Flags:
   with the warning `the page stopped answering after kit's work, so a reload could not be
   ruled out`.
 
-Each finding is a line that starts with its width:
+Each finding is a line that starts with its width, and with two engines the engine:
 
 ```
 390 overflow 31px: section.pricing +31, div.table +15
@@ -1196,7 +1216,9 @@ padded `<caption>`), or by a `clip-path: inset(...)` of 50% or more. `<html>` an
 never are, as an app shell's of no height with `overflow: hidden`. A width without problems
 prints `no problems`, and a warning about the page (page and console errors, a busy network) prints
 once, at the first width that has it. The text output shows 10 findings of a kind per width;
-`--json` prints all of them, as an array with one object per width: `width`, `overflow`,
+`--json` prints all of them, as an array with one object per width and engine: `width`,
+`engine` (`chromium` or `webkit`), with two engines on WebKit's objects `differs`, the text of
+the width's `differs:` lines after the width, `overflow`,
 `culprits`, `clipped`, `ellipsis`, `wraps`, `orphans`, `targets` (`element`, `text`,
 `width`, `height`), `tiny` (`element`, `text`, `size`), `contrast` (one object per selector:
 `selector`, `matched`, the count of elements it matches, `low`, with `element`, `text`,
@@ -2887,12 +2909,12 @@ whose `held` is false, among them.
 ## kit site check — site checks
 
 `kit site check [TARGET | --serve[=NAME]] [--live URL [--resolve HOST:IP] [--cacert FILE]
-[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--engine chromium,webkit] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
 page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
 `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
 does `--width` without TARGET or `--serve`. A width under 600 emulates a phone: isMobile and
-touch at device pixel ratio 2. A page without `<meta name="viewport">` then lays out 980 pixels
+touch at device pixel ratio 2, and in WebKit the iPhone user agent as well. A page without `<meta name="viewport">` then lays out 980 pixels
 wide, as on a phone, and gets the problem `viewport: no <meta name="viewport">, …`. A phone-only
 site, such as box's Mini App, takes its own width:
 
@@ -2901,6 +2923,23 @@ site, such as box's Mini App, takes its own width:
 widths = [393]
 dashes = false
 ```
+
+`--engine chromium,webkit`, comma-separated or repeated, checks the pages in the browser
+engines given, as in `kit shot`: Chromium by default, both one after the other under one
+browser slot, Chromium first, each page at every width. The pages are listed once. A problem or
+warning both engines found prints once as it is; one that only one engine found names it after
+the width when the line has one (`/ 390 webkit overflow 28px: div +28`), else first
+(`/about/ webkit console error: …`), so a problem whose text differs between the engines prints
+once for each, as does a status only one engine got (`/ webkit status 500`). axe-core audits in
+the first engine alone, Chromium when both run, and its lines name no engine. The blank-page
+check of the settings runs in each engine, so a setting only WebKit refuses, such as a time
+zone, exits with 2 and a WebKit that does not start ends the check with its error, both before
+a server starts. The link, Open Graph and 404 requests go over HTTP once, for the links either
+engine saw; a listed page counts as a link that resolves only when every engine loaded it. A
+missing WebKit exits with 3 and another engine name with 2. A WebKit that fails later, or stops
+the check with a mistake of the run, ends it after Chromium's reports, which print without the
+`--live` checks, and kit exits with its error. Only the Linux WebKit build (2359, on box) has
+been tried; the Mac's is unverified.
 
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--serve[=NAME]` checks the
 project's dev server NAME of `[dev.servers]` (`web`, the `[dev]` command, by default) in its
