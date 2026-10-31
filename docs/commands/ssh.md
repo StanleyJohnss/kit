@@ -1,8 +1,11 @@
 # kit ssh run, kit ssh read, kit ssh put, kit ssh diff — servers
 
-**`ssh run ALIAS SCRIPT [--write] [--sudo] [--out F] [--timeout 60] [--lines 80]`** runs a local script
-on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
-`-` or holds a space exits 2, so it cannot pass an ssh option.
+**`ssh run ALIAS [--dir DIR] [--write] [--sudo] [--out F] [--timeout 60] [--lines 80] SCRIPT`**
+runs a local script on a host, and **`ssh run ALIAS [flags] -- PROGRAM [ARGS...]`** runs a
+program there with no local file. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that
+is empty, starts with `-` or holds a space exits 2, so it cannot pass an ssh option. A SCRIPT
+together with `--`, or neither a SCRIPT nor a word after `--`, exits 2. kit's flags go before
+`--`: every word after it belongs to PROGRAM.
 
 - The script goes through stdin to `ssh -o BatchMode=yes -T -- ALIAS bash -O extglob -s`, or
   `python3 -` for a `python` or `python3` shebang (`#!/usr/bin/env python3`) or a `.py` file
@@ -22,6 +25,22 @@ on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empt
   expanded in it: use a function instead. `python3 -` reads the whole script before it runs
   it too. BatchMode makes
   ssh fail at once where it would ask for a password or to accept a new host key.
+- `-- PROGRAM [ARGS...]` sends `{ 'PROGRAM' 'ARG'... }` through stdin to `sh -s`, as
+  `ssh read` sends its commands, with each word single-quoted and each `'` in it written `'\''`:
+  sh reads every word back byte for byte, spaces, quotes, `$`, globs, newlines, bytes that are
+  not UTF-8 and empty words included, and the login shell, which parses only `sh -s`, never sees
+  them. No shell syntax applies to the words: for a pipe or `&&` pass `-- sh -c 'SCRIPT'`. A
+  program that is not found exits 127 with sh's `not found`. The program's stdin is empty.
+- `--dir DIR` runs the script or program in DIR on the host. A relative DIR, or one starting
+  with `~/`, is in `$HOME`. kit puts `cd -- DIR || exit` before the rest, so a DIR that does
+  not exist or cannot be entered fails with the host's error (`sh: 1: cd: can't cd to /x`) and
+  its code before anything runs. A bash script gets `cd -- DIR || exit; { ` on its first line,
+  which bash parses with the script, so the line numbers stay. A Python script, which reads
+  itself from stdin, runs as `sh -s` that does the cd and then gives `python3 -` the script as a
+  quoted heredoc, whose delimiter `KIT_EOF` gets `_` added until no line of the script is it;
+  `interpreter` then says `sh -s`. With `--sudo` the cd runs as root too, as part of what sudo
+  runs: DIR may be one only root can enter, and `$HOME`, so a relative or `~/` DIR, is root's
+  where sudo sets HOME, as its default `env_reset` does.
 - stdout and stderr go to one file: `--out F`, a new file, else
   `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-sudo][-N].log` in kit's output directory, with ALIAS's runs of
   letters, digits and `_` joined by `-` (`deploy@web.example.com` gives
@@ -59,12 +78,13 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   only removes the pidfile. The script on the host gets no signal from this either and runs
   until it ends or writes to the closed connection. A `--write` ssh gets no pidfile, so the
   next kit call does not stop a `--write` ssh that a killed kit left.
-- The exit code is 0 when the script exits 0, else 1 with the script's code on stderr; ssh's
-  255 means no connection or login, or a script that exited 255. `--json` prints `host`,
-  `script`, `interpreter`, `write`, `sudo`, `exit`, `timed_out`, `seconds`, `output`, `lines`,
-  `bytes` and the `shown` lines.
-- `--sudo` runs the script as root: the remote command becomes
-  `sudo -n -- bash -O extglob -s` or `sudo -n -- python3 -`. The summary line says
+- The exit code is 0 when the script or program exits 0, else 1 with its code on stderr
+  (`the script exited with N`, `the command exited with N`); ssh's 255 means no connection or
+  login, or a script that exited 255. `--json` prints `host`, `script` or `command` (the quoted
+  words of PROGRAM and ARGS), `dir` with `--dir`, `interpreter`, `write`, `sudo`, `exit`,
+  `timed_out`, `seconds`, `output`, `lines`, `bytes` and the `shown` lines.
+- `--sudo` runs the script or program as root: the remote command becomes
+  `sudo -n -- bash -O extglob -s`, `sudo -n -- python3 -` or `sudo -n -- sh -s`. The summary line says
   `web write sudo exit 0 …` (or `read sudo`), `--json` has `sudo: true`, and the log name ends
   in `-sudo`. `-n` makes sudo fail rather than ask: when it needs a password, kit exits 1 with
   `HOST: sudo needs a password (sudo -n)`. kit knows that case by the English message as the

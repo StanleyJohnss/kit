@@ -10,8 +10,10 @@
 mod diff;
 mod put;
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::thread;
@@ -35,7 +37,8 @@ const PREFIX: &str = "ssh-";
 #[derive(clap::Subcommand)]
 #[allow(clippy::large_enum_variant, reason = "parsed once per run")]
 pub enum Command {
-    /// Run a bash or Python script on a host and save its output; reads unless --write.
+    /// Run a bash or Python script, or a program given after `--`, on a host and save its
+    /// output; reads unless --write.
     Run(RunArgs),
     /// Print the last lines of a unit's journal, a docker container's log or a file on a host,
     /// or list a directory, the disks and the memory, units' states, the processes or the
@@ -49,12 +52,24 @@ pub enum Command {
 }
 
 #[derive(clap::Args)]
+#[command(group = clap::ArgGroup::new("what").required(true).args(["script", "command"]))]
+// clap names the required group before ALIAS.
+#[command(override_usage = "kit ssh run [OPTIONS] <ALIAS> <SCRIPT>\n       \
+                            kit ssh run [OPTIONS] <ALIAS> -- <PROGRAM> [ARGS]...")]
 pub struct RunArgs {
     /// The host: an alias from ~/.ssh/config, or USER@HOST.
     alias: String,
     /// The script: Python for a python or python3 shebang, or a .py file without a shebang;
     /// bash otherwise.
-    script: PathBuf,
+    script: Option<PathBuf>,
+    /// Instead of a script, the program to run on the host and its arguments, after `--`: each
+    /// one word there, quoted by kit.
+    #[arg(last = true, value_name = "PROGRAM")]
+    command: Vec<OsString>,
+    /// Run in this directory on the host; a relative one or one starting with ~/ is in the home
+    /// directory, root's with --sudo, which runs the cd as root too.
+    #[arg(long, value_name = "DIR")]
+    dir: Option<String>,
     /// Save the output to this file [default: ssh/ALIAS-TIME.log in kit's output directory].
     #[arg(long, value_name = "FILE")]
     out: Option<PathBuf>,
@@ -64,10 +79,11 @@ pub struct RunArgs {
     /// Lines of output to print: the first half and the last half.
     #[arg(long, default_value_t = 80, value_parser = clap::value_parser!(u64).range(2..))]
     lines: u64,
-    /// The script changes the host. Without it the run declares it only reads.
+    /// The script or program changes the host. Without it the run declares it only reads.
     #[arg(long)]
     write: bool,
-    /// Run the script as root through `sudo -n`, which fails rather than ask for a password.
+    /// Run the script or program as root through `sudo -n`, which fails rather than ask for a
+    /// password.
     #[arg(long)]
     sudo: bool,
 }
@@ -230,9 +246,12 @@ struct Outcome {
     /// The local script of `kit ssh run`.
     #[serde(skip_serializing_if = "Option::is_none")]
     script: Option<PathBuf>,
-    /// The commands `kit ssh read` ran.
+    /// The commands `kit ssh read` ran, or the PROGRAM and arguments of `kit ssh run`, quoted.
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<String>,
+    /// The `--dir` of `kit ssh run`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dir: Option<String>,
     interpreter: String,
     write: bool,
     sudo: bool,
@@ -264,8 +283,8 @@ pub fn host_name(host: &str) -> bool {
 
 /// POSIX sh commands as the input of `sh -s`, in a group, which sh parses whole before it runs
 /// any of it, so a command that reads stdin cannot eat the lines after it.
-fn grouped(command: &str) -> Vec<u8> {
-    [b"{ ", command.as_bytes(), b"\n}\n"].concat()
+fn grouped(command: &[u8]) -> Vec<u8> {
+    [b"{ ", command, b"\n}\n"].concat()
 }
 
 /// Runs `command`, POSIX sh that only reads, on `host` through `sh -s`, as `kit ssh read` runs
@@ -304,7 +323,7 @@ pub(crate) fn sh_input(command: &str) -> Result<Stdio> {
     let input = File::open(&path);
     fs::remove_file(&path)?;
     let input = input.with_context(|| format!("reading {}", path.display()))?;
-    file.write_all(&grouped(command))?;
+    file.write_all(&grouped(command.as_bytes()))?;
     Ok(Stdio::from(input))
 }
 
@@ -317,26 +336,39 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     if !host_name(&args.alias) {
         return Err(usage(format!("{:?}: not a host", args.alias)));
     }
-    let script = fs::read(&args.script)
-        .map_err(|error| usage(format!("{}: {error}", args.script.display())))?;
-    let interpreter = interpreter(&args.script, &script)?;
-    let script = if interpreter.starts_with("bash") {
-        // bash parses a group whole before it runs any of it, so a command in the script that
-        // reads stdin cannot eat the lines after it, and a script cut short in transfer is a
-        // syntax error rather than run in part. `{ ` with no newline keeps the line numbers in
-        // bash's errors and `$LINENO`, and turns a shebang into a comment.
-        [b"{ ", &script[..], b"\n}\n"].concat()
-    } else {
-        script
+    if args.dir.as_deref() == Some("") {
+        return Err(usage("--dir: empty"));
+    }
+    // The cd fails with the host's error before anything else runs.
+    let cd = args.dir.as_deref().map(|dir| format!("cd -- {} || exit", dir_word(dir)));
+    let (interpreter, input, command) = match &args.script {
+        Some(path) => {
+            let (interpreter, input) = script_input(path, cd.as_deref())?;
+            (interpreter, input, None)
+        }
+        None => {
+            // Each word single-quoted, which sh reads back byte for byte. The words go through
+            // stdin, so the login shell, which parses the remote command, never sees them.
+            let words: Vec<Vec<u8>> =
+                args.command.iter().map(|word| quote_bytes(word.as_bytes())).collect();
+            let line = words.join(&b' ');
+            let body = match &cd {
+                Some(cd) => [cd.as_bytes(), b"\n", &line].concat(),
+                None => line.clone(),
+            };
+            let text = String::from_utf8_lossy(&line).into_owned();
+            ("sh -s".to_string(), grouped(&body), Some(text))
+        }
     };
     let out = args.out.clone();
     let host = args.alias.clone();
     let job = Job {
         host: args.alias,
-        script: Some(args.script),
-        command: None,
+        script: args.script,
+        command,
+        dir: args.dir,
         interpreter: if args.sudo { format!("{SUDO}{interpreter}") } else { interpreter },
-        input: script,
+        input,
         write: args.write,
         sudo: args.sudo,
         timeout: args.timeout,
@@ -349,6 +381,54 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         }
         _ => result,
     }
+}
+
+/// The remote command that runs the script at `path`, and the input to feed it, which runs `cd`
+/// first when given.
+fn script_input(path: &Path, cd: Option<&str>) -> Result<(String, Vec<u8>)> {
+    let script = fs::read(path).map_err(|error| usage(format!("{}: {error}", path.display())))?;
+    let interpreter = interpreter(path, &script)?;
+    if interpreter.starts_with("bash") {
+        // bash parses a group whole before it runs any of it, so a command in the script that
+        // reads stdin cannot eat the lines after it, and a script cut short in transfer is a
+        // syntax error rather than run in part. `{ ` with no newline keeps the line numbers in
+        // bash's errors and `$LINENO`, and turns a shebang into a comment; so does the cd on
+        // the same line, which bash parses with the group.
+        let cd = cd.map(|cd| format!("{cd}; ")).unwrap_or_default();
+        return Ok((interpreter, [cd.as_bytes(), b"{ ", &script, b"\n}\n"].concat()));
+    }
+    let Some(cd) = cd else {
+        return Ok((interpreter, script));
+    };
+    // Python reads its script from stdin, so sh runs the cd and hands python the script as a
+    // quoted heredoc, which sh passes on unchanged; the delimiter is no line of the script.
+    let mut end = "KIT_EOF".to_string();
+    while script.split(|&byte| byte == b'\n').any(|line| line == end.as_bytes()) {
+        end.push('_');
+    }
+    let newline: &[u8] = if script.is_empty() || script.ends_with(b"\n") { b"" } else { b"\n" };
+    let head = format!("{cd}\n{interpreter} <<'{end}'\n");
+    let body = [head.as_bytes(), &script, newline, end.as_bytes()].concat();
+    Ok(("sh -s".to_string(), grouped(&body)))
+}
+
+/// `--dir` as one word for the host's shell. A relative DIR is in `$HOME`, as one starting with
+/// `~/` is, so both are in root's home under a sudo that sets HOME, as its default does.
+fn dir_word(dir: &str) -> String {
+    if dir.starts_with(['/', '~']) { remote_path(dir) } else { format!("\"$HOME\"/{}", quote(dir)) }
+}
+
+/// A word that sh reads back as `bytes`: single-quoted, each `'` as `'\''`.
+fn quote_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut word = vec![b'\''];
+    for &byte in bytes {
+        match byte {
+            b'\'' => word.extend_from_slice(br"'\''"),
+            _ => word.push(byte),
+        }
+    }
+    word.push(b'\'');
+    word
 }
 
 /// The start of a remote command that runs the rest as root, failing where sudo would ask for
@@ -395,8 +475,9 @@ fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
     let job = Job {
         host: host.clone(),
         script: None,
-        input: grouped(&command),
+        input: grouped(command.as_bytes()),
         command: Some(command),
+        dir: None,
         interpreter: "sh -s".to_string(),
         write: false,
         sudo: false,
@@ -854,8 +935,10 @@ struct Job {
     host: String,
     /// The local script of `kit ssh run`.
     script: Option<PathBuf>,
-    /// The commands `kit ssh read` built.
+    /// The commands `kit ssh read` built, or the PROGRAM and arguments of `kit ssh run`.
     command: Option<String>,
+    /// The `--dir` of `kit ssh run`.
+    dir: Option<String>,
     interpreter: String,
     input: Vec<u8>,
     write: bool,
@@ -940,6 +1023,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
         host: job.host,
         script: job.script,
         command: job.command,
+        dir: job.dir,
         interpreter: job.interpreter,
         write: job.write,
         sudo: job.sudo,
