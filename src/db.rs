@@ -42,13 +42,9 @@ const LONGEST_STATEMENT: usize = 128 * 1024 - 1;
 /// USAGE on every schema, and no other privilege (PostgreSQL 14 and newer).
 const READER: &str = "pg_read_all_data";
 
-/// Seconds after `--timeout` at which kit stops docker itself, when `timeout` in the container,
-/// which sends SIGKILL 1 s after its limit, did not end psql.
-const CONTAINER_GRACE: u64 = 3;
-
-/// The `timeout` words that bound psql in a container, before the seconds: SIGINT, on which
-/// psql cancels its query, then SIGKILL, since psql lets a SIGINT pass between its `-c`s.
-const TIMEOUT: [&str; 5] = ["timeout", "-s", "INT", "-k", "1"];
+/// Seconds after `--timeout` at which kit stops docker itself, when the `timeout`s in the
+/// container, which send SIGKILL 2 s after the limit, did not end psql.
+const CONTAINER_GRACE: u64 = 4;
 
 /// Bytes kept free of the system's limit on a program's arguments and environment.
 const ARGS_MARGIN: usize = 16 * 1024;
@@ -202,11 +198,11 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     }
     let conninfo = conninfo(database.as_deref(), user.as_deref(), &limit, role);
     let marker = marker();
-    let psql = psql(&conninfo, role, &marker, &statements);
+    let psql = psql(&conninfo, role, &marker, limit.seconds, &statements);
     // The longest `timeout` seconds stand in for the real ones, set below.
     let longest = match &target {
         Target::Local => psql.clone(),
-        Target::Container(name) => container_words(name, &limit.seconds.to_string(), psql.clone()),
+        Target::Container(name) => container_words(name, limit.seconds, psql.clone()),
     };
     check_size(&longest)?;
     let stem = match &target {
@@ -223,7 +219,7 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     }
     let all = match &target {
         Target::Local => psql,
-        Target::Container(name) => container_words(name, &seconds_left(limit.end), psql),
+        Target::Container(name) => container_words(name, seconds_left(limit.end), psql),
     };
     let mut command = Process::new(&file);
     command.args(&all[1..]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -334,18 +330,23 @@ fn setting(flag: Option<String>, key: Option<&String>, name: &str) -> Result<Opt
     Ok(Some(value))
 }
 
-/// `docker exec NAME timeout -s INT -k 5 SECONDS` and `psql`.
-fn container_words(name: &str, seconds: &str, psql: Vec<String>) -> Vec<String> {
-    let docker = ["docker", "exec", name];
-    let words = docker.into_iter().chain(TIMEOUT).chain([seconds]).map(str::to_owned);
-    words.chain(psql).collect()
+/// `docker exec NAME timeout -s INT -k 1 SECONDS+1 timeout -s INT -k 2 SECONDS psql ...`: SIGINT
+/// at SECONDS, on which psql cancels its query, a second one a second later, since psql lets a
+/// SIGINT that comes between two `-c`s pass and cancels the next statement on the second, and
+/// SIGKILL at SECONDS+2. The outer `timeout` sends its SIGINT on to the inner one, which has
+/// begun its SIGKILL countdown by then and passes it to psql.
+fn container_words(name: &str, seconds: u64, psql: Vec<String>) -> Vec<String> {
+    let (inner, outer) = (seconds.to_string(), (seconds + 1).to_string());
+    let words = ["docker", "exec", name, "timeout", "-s", "INT", "-k", "1", &outer];
+    let words = words.into_iter().chain(["timeout", "-s", "INT", "-k", "2", &inner]);
+    words.map(str::to_owned).chain(psql).collect()
 }
 
 /// The whole seconds until `end`, at least 1: what is left of `--timeout`.
-fn seconds_left(end: Instant) -> String {
+fn seconds_left(end: Instant) -> u64 {
     let left = end.saturating_duration_since(Instant::now());
     let rounded = left.as_secs() + u64::from(left.subsec_nanos() > 0);
-    rounded.max(1).to_string()
+    rounded.max(1)
 }
 
 /// A word for this run that the SQL cannot guess: the name of the setting the end check reads.
@@ -451,7 +452,7 @@ fn probe(
 ) -> Result<(Option<i32>, String)> {
     let words = match target {
         Target::Local => psql,
-        Target::Container(name) => container_words(name, &seconds_left(limit.end), psql),
+        Target::Container(name) => container_words(name, seconds_left(limit.end), psql),
     };
     let mut command = Process::new(file);
     command.args(&words[1..]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -529,26 +530,39 @@ fn conninfo(
 /// psql's words: no psqlrc, no password prompt, tab-separated rows without a footer, a stop at
 /// the first error. psql sends each `-c` to the server as one message without reading it, so no
 /// statement holds a psql command, and nothing in one changes how the server reads the rest of
-/// it. kit's steps run with their output thrown away: with `role`, `$user` in search_path set
-/// to the connecting role's name, since `$user` would name the role; the check, prepared;
-/// `BEGIN READ ONLY`; `kit.MARKER` set in the transaction. The check runs once before the first
-/// statement and once after each, and stops psql, quoting the marker, unless the setting is
-/// still there, the transaction read-only, the role kit's, and the client encoding and
-/// standard_conforming_strings, which decide how the server reads the next statement,
-/// unchanged. The `ROLLBACK` comes last.
-fn psql(conninfo: &str, role: Option<&str>, marker: &str, statements: &[&str]) -> Vec<String> {
+/// it. kit's steps run with their output thrown away, after `BEGIN READ ONLY`, so a pooler that
+/// hands out a server per transaction keeps them on the one the statements run on: with `role`,
+/// `$user` in search_path set to the connecting role's name, since `$user` would name the role;
+/// the check, prepared; `kit.MARKER` set in the transaction. The check runs once before the
+/// first statement and once after each, and stops psql, quoting the marker, unless the setting
+/// is still there, the transaction and the default read-only, statement_timeout `timeout`
+/// seconds, the role kit's, and the client encoding and standard_conforming_strings, which
+/// decide how the server reads the next statement, unchanged. The `ROLLBACK` comes last.
+fn psql(
+    conninfo: &str,
+    role: Option<&str>,
+    marker: &str,
+    timeout: u64,
+    statements: &[&str],
+) -> Vec<String> {
     let user = role.map_or("session_user".to_owned(), |role| format!("'{role}'"));
+    let setting =
+        |name: &str| format!("pg_catalog.current_setting('{name}') OPERATOR(pg_catalog.=)");
+    let mine = format!("pg_catalog.current_setting('kit.{marker}', true)");
     // Not constant, so the planner leaves the cast to run time, where it fails only when
     // something changed and then quotes the marker and the tag $1.
     let prepare = format!(
         "PREPARE {marker}(text) AS SELECT CASE \
-         WHEN pg_catalog.current_setting('kit.{marker}', true) = 'on' \
-         AND pg_catalog.current_setting('client_encoding') = 'UTF8' \
-         AND pg_catalog.current_setting('standard_conforming_strings') = 'on' \
-         AND pg_catalog.current_setting('transaction_read_only') = 'on' \
-         AND current_user = {user} THEN 1 \
-         ELSE pg_catalog.concat('{marker}', $1, '-', \
-         pg_catalog.current_setting('kit.{marker}', true))::pg_catalog.int4 END"
+         WHEN {mine} OPERATOR(pg_catalog.=) 'on' \
+         AND {} 'UTF8' AND {} 'on' AND {} 'on' AND {} 'on' \
+         AND pg_catalog.current_setting('statement_timeout')::pg_catalog.interval \
+         OPERATOR(pg_catalog.=) '{timeout}s'::pg_catalog.interval \
+         AND current_user OPERATOR(pg_catalog.=) {user} THEN 1 \
+         ELSE pg_catalog.concat('{marker}', $1, '-', {mine})::pg_catalog.int4 END",
+        setting("client_encoding"),
+        setting("standard_conforming_strings"),
+        setting("transaction_read_only"),
+        setting("default_transaction_read_only"),
     );
     // A SELECT, so the transaction has its snapshot and no statement can make it read-write.
     let set = format!("SELECT pg_catalog.set_config('kit.{marker}', 'on', true)");
@@ -557,12 +571,12 @@ fn psql(conninfo: &str, role: Option<&str>, marker: &str, statements: &[&str]) -
     let words = ["psql", "-X", "-q", "-w", "-A", "-F", "\t", "-P", "footer=off"];
     let mut words: Vec<&str> = words
         .into_iter()
-        .chain(["-v", "ON_ERROR_STOP=1", conninfo, "-c", "\\o /dev/null"])
+        .chain(["-v", "ON_ERROR_STOP=1", conninfo, "-c", "\\o /dev/null", "-c", "BEGIN READ ONLY"])
         .collect();
     if role.is_some() {
         words.extend(["-c", SEARCH_PATH]);
     }
-    words.extend(["-c", &prepare, "-c", "BEGIN READ ONLY", "-c", &set, "-c", &first]);
+    words.extend(["-c", &prepare, "-c", &set, "-c", &first]);
     for statement in statements {
         words.extend(["-c", "\\o", "-c", statement, "-c", "\\o /dev/null", "-c", &check]);
     }
@@ -621,27 +635,25 @@ const FIRST: &[&str] = &[
 
 /// Words refused anywhere in the SQL, in strings and comments too, so no difference between
 /// kit's lexer and the server's can hide them: those that change the role back to the
-/// connecting one, make a transaction read-write, or change how the server reads SQL.
+/// connecting one, or change how the server reads SQL.
 const RAW: &[&str] = &[
     "authorization",
     "backslash_quote",
     "client_encoding",
-    "default_transaction_read_only",
     "discard",
     "reset",
     "role",
     "session_authorization",
     "set_config",
     "standard_conforming_strings",
-    "transaction_read_only",
 ];
 
 /// Pairs refused anywhere with only whitespace or comments between them.
 const RAW_PAIRS: &[(&str, &str)] =
     &[("read", "write"), ("set", "names"), ("local", "names"), ("session", "names")];
 
-/// Words refused outside strings and comments, except in a `SHOW`: those that leave the
-/// transaction or lift its timeouts, `EXECUTE` and the functions that run SQL text, and
+/// Words refused outside strings and comments, except in a `SHOW`: those that leave or unlock
+/// the transaction or lift its timeouts, `EXECUTE` and the functions that run SQL text, and
 /// those that act outside the transaction, which a read-only one still runs (PostgreSQL 18 runs
 /// them in one).
 const NAMES: &[&str] = &[
@@ -650,6 +662,7 @@ const NAMES: &[&str] = &[
     "connectby",
     "cursor_to_xml",
     "cursor_to_xmlschema",
+    "default_transaction_read_only",
     "execute",
     "idle_in_transaction_session_timeout",
     "lo_export",
@@ -709,6 +722,7 @@ const NAMES: &[&str] = &[
     "rollback",
     "savepoint",
     "statement_timeout",
+    "transaction_read_only",
     "transaction_timeout",
     "ts_rewrite",
     "ts_stat",
@@ -824,10 +838,7 @@ fn raw(sql: &str) -> Result<(), String> {
     for (from, to) in words {
         let word = &text[from..to];
         if RAW.contains(&word) {
-            return Err(format!(
-                "{word} could change the role, unlock the transaction or change how the SQL is \
-                 read; {why}"
-            ));
+            return Err(format!("{word} could change the role or how the SQL is read; {why}"));
         }
         // The word after the whitespace and comments that follow, not one inside a comment.
         let next = to + blank(&s[to..]);
@@ -1058,6 +1069,7 @@ mod tests {
             // Words and pairs anywhere, strings and comments too, comments between pairs.
             "SELECT 'set_config'",
             "SET TRANSACTION READ /* x */ WRITE",
+            "SET TRANSACTION READ /* /* */ */ WRITE",
             "SET LOCAL NAMES 'SJIS'",
         ];
         for sql in refused {
@@ -1068,7 +1080,8 @@ mod tests {
             "SELECT E'\\'; LOCK t; --'",
             "SELECT 'front-end', CASE WHEN a THEN 'x' /* c */ END FROM t",
             "COPY (SELECT 1) TO STDOUT WITH (FORMAT csv)",
-            "SHOW statement_timeout",
+            "SHOW transaction_read_only",
+            "SELECT pg_catalog.current_setting('default_transaction_read_only')",
             "SELECT read /* c */ , write, names FROM t -- read\n WHERE name ~ '\\d'",
         ];
         for sql in passed {
