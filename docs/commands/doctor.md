@@ -7,9 +7,9 @@ build: `kit 0.1.0 (commit SHA)`, `(commit SHA, dirty)` when the sources (`src`, 
 git does not ignore other than editor and merge leftovers (vim's `.sw?`, Emacs' `#*#` and
 `.#*`, `~`, `.orig`, `.rej`, `.bak`, `.tmp`, JetBrains' `___jb_tmp___` and `___jb_old___`,
 `.DS_Store`), or could not be read, or `(commit unknown)` for a build outside a git checkout;
-`version` in `--json` is the version alone (`0.1.0`), with the commit and `dirty` in their own fields. `build.rs`
-reads it with `git`, `GIT_OPTIONAL_LOCKS=0` and without the variables a git hook sets that
-point git at a repository (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+`version` in `--json` is the version alone (`0.1.0`), with the commit and `dirty` in their
+own fields. `build.rs` reads it with `git`, `GIT_OPTIONAL_LOCKS=0` and without the variables a
+git hook sets that point git at a repository (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
 `GIT_OBJECT_DIRECTORY`…); `GIT_CONFIG_*` settings still apply. It reruns when the sources,
 `.gitignore`, `info/exclude`, HEAD, its reflog, the branch's ref, `packed-refs` or `reftable/`
 change, so a commit or an edit changes the version; a nested `.gitignore` or a global excludes
