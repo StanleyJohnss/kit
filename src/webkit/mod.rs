@@ -4,6 +4,7 @@
 pub mod check;
 mod page;
 pub mod pipe;
+mod route;
 mod target;
 
 use std::process::Command;
@@ -17,6 +18,7 @@ use crate::process;
 use crate::tools::{self, Found};
 
 use self::pipe::Pipe;
+pub use self::route::Answers;
 pub use self::target::{Browser, Tab};
 
 /// Starts the WebKit `found` names with the proxy from the environment, runs `work` with it and

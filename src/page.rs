@@ -744,6 +744,52 @@ impl Page {
         }
     }
 
+    /// The Chromium tab of a step only Chromium runs, which `check` keeps from WebKit runs.
+    fn chromium(&self, what: &str) -> Result<&cdp::Tab, Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => Ok(tab),
+            Driver::Webkit(_) => Err(Stop::Failed(anyhow!("{what} works on Chromium only"))),
+        }
+    }
+
+    /// Moves the mouse to a point of the visual viewport and presses the left button there
+    /// (`down`), or lets it go there.
+    pub async fn mouse(&self, at: [f64; 2], down: bool) -> Result<(), Stop> {
+        use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
+        let tab = self.chromium("drag")?;
+        if down {
+            tab.mouse(Kind::MouseMoved, at, false).await?;
+        }
+        let kind = if down { Kind::MousePressed } else { Kind::MouseReleased };
+        tab.mouse(kind, at, down).await
+    }
+
+    /// Moves the mouse that `mouse` pressed at `from` to `to` and lets it go there, or where it
+    /// got to when a move fails; a drag the page started waits for Chromium until `deadline`.
+    pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
+        self.chromium("drag")?.drag(from, to, deadline).await
+    }
+
+    /// Swipes a finger from `from` to `to`, points of the visual viewport.
+    pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
+        self.chromium("swipe")?.swipe(from, to).await
+    }
+
+    /// Pinches at a point of the visual viewport, zooming by `scale`.
+    pub async fn pinch(&self, at: [f64; 2], scale: f64) -> Result<(), Stop> {
+        self.chromium("pinch")?.pinch(at, scale).await
+    }
+
+    /// Sets `files`, absolute paths, as the files of the file input `expression` gives.
+    pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
+        self.chromium("upload")?.upload(expression, files).await
+    }
+
+    /// Lets the page read and write the clipboard, in this document and later ones.
+    pub async fn allow_clipboard(&self) -> Result<(), Stop> {
+        self.chromium("clipboard")?.allow_clipboard().await
+    }
+
     /// Types `text` into the focused element as one input, as a paste or an IME does.
     pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
         match &self.driver {
@@ -820,10 +866,13 @@ impl Page {
                         return Err(stop);
                     }
                 },
-                Driver::Webkit(_) => {
-                    self.routes.remove();
-                    return Err(Stop::Failed(not_yet("routes")));
-                }
+                Driver::Webkit(tab) => match tab.intercept(sender).await {
+                    Ok((answers, pausing)) => (route::Answers::Webkit(answers), pausing),
+                    Err(stop) => {
+                        self.routes.remove();
+                        return Err(stop);
+                    }
+                },
             };
             self.routes.serve(paused, answers, pausing);
         }
