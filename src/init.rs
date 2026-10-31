@@ -105,8 +105,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             steps.add("created", "git repository, branch main");
         }
     }
-    let mut commit: Vec<&str> = Vec::new();
-    for file in FILES {
+    // A file git ignores is no project file, and `git add` would refuse it on every rerun.
+    // check-ignore does not report a file in the index.
+    let (ignored, kept): (Vec<&str>, Vec<&str>) =
+        FILES.into_iter().partition(|file| git(&dir, &["check-ignore", "-q", "--", file]).is_ok());
+    for file in ignored {
+        steps.add("skipped", format!("{file}: ignored by git"));
+    }
+    // What this run wrote, and a file HEAD lacks (one a run before wrote, or the folder had),
+    // get added; a file in HEAD with edits of the user's does not.
+    let mut add: Vec<&str> = Vec::new();
+    for &file in &kept {
         let path = dir.join(file);
         let text = match file {
             "AGENTS.md" => agents(name),
@@ -117,40 +126,34 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         if !path.exists() {
             fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
             steps.add("created", file);
-            commit.push(file);
+            add.push(file);
         } else if file == ".gitignore" {
             let added = ignore(&path)?;
             match added.is_empty() {
                 true => steps.add("exists", file),
                 false => {
                     steps.add("added", format!("{file}: {}", added.join(" ")));
-                    commit.push(file);
+                    add.push(file);
                 }
             }
         } else {
             steps.add("exists", file);
         }
-    }
-    // A file a run before wrote and did not commit is still missing from HEAD, though its
-    // `git add` may have put it in the index before the commit failed.
-    for file in FILES {
-        if !commit.contains(&file) && dir.join(file).is_file() && !in_head(&dir, file) {
-            commit.push(file);
+        if !add.contains(&file) && path.is_file() && !in_head(&dir, file) {
+            add.push(file);
         }
     }
-    if !commit.is_empty() {
-        let mut add = vec!["add", "--"];
-        add.extend(&commit);
-        git(&dir, &add)?;
-        let mut staged = vec!["diff", "--cached", "--name-only", "--"];
-        staged.extend(&commit);
-        let staged = git(&dir, &staged)?;
+    if !add.is_empty() {
+        git(&dir, &[&["add", "--"], &add[..]].concat())?;
+    }
+    // The commit holds the kit files whose staged content differs from HEAD (on an unborn HEAD,
+    // all staged ones), so one a failed commit left staged goes in too, and no other file.
+    if !kept.is_empty() {
+        let staged = git(&dir, &[&["diff", "--cached", "--name-only", "--"], &kept[..]].concat())?;
+        let staged: Vec<&str> = staged.lines().collect();
         if !staged.is_empty() {
-            let message =
-                format!("Start {name}: {}", staged.lines().collect::<Vec<_>>().join(", "));
-            let mut command = vec!["commit", "-q", "-m", &message, "--"];
-            command.extend(&commit);
-            git(&dir, &command)?;
+            let message = format!("Start {name}: {}", staged.join(", "));
+            git(&dir, &[&["commit", "-q", "-m", &message, "--"], &staged[..]].concat())?;
             steps.add("committed", git(&dir, &["rev-parse", "HEAD"])?);
         }
     }
@@ -180,7 +183,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
     let launchers = home.join(LAUNCHERS);
     let shown = launchers.display();
-    if dir != home.join("dev").join(name) {
+    let real = |dir: PathBuf| fs::canonicalize(&dir).unwrap_or(dir);
+    if real(dir.clone()) != real(home.join("dev").join(name)) {
         steps.add(
             "skipped",
             format!(
@@ -238,7 +242,7 @@ impl Local {
             Err(error) if error.downcast_ref::<Fail>().is_some() => return Err(error),
             Err(_) => None,
         };
-        let git = match top {
+        let is_repo = match top {
             None => false,
             Some(top) if exists && fs::canonicalize(dir).is_ok_and(|dir| dir == top) => true,
             Some(top) => {
@@ -247,16 +251,15 @@ impl Local {
             }
         };
         let mut origin = None;
-        if git {
-            let head =
-                crate::gitea::git(dir, &["symbolic-ref", "-q", "HEAD"]).ok().unwrap_or_default();
+        if is_repo {
+            let head = git(dir, &["symbolic-ref", "-q", "HEAD"]).ok().unwrap_or_default();
             if head != "refs/heads/main" {
                 let head = head.strip_prefix("refs/heads/").unwrap_or("a detached HEAD");
                 return Err(usage(format!("{shown}: on {head}; kit init commits to main")));
             }
-            origin = crate::gitea::git(dir, &["remote", "get-url", "origin"]).ok();
+            origin = git(dir, &["remote", "get-url", "origin"]).ok();
         }
-        Ok(Local { dir: dir.to_owned(), exists, git, origin })
+        Ok(Local { dir: dir.to_owned(), exists, git: is_repo, origin })
     }
 
     /// Exits 2 when the Gitea repository `remote` has commits local main lacks, or origin
@@ -265,12 +268,20 @@ impl Local {
         let shown = self.dir.display();
         let slug = &repo.slug;
         if let Some(origin) = &self.origin {
-            // Slugs, since one repository has many URLs: scp-like or ssh://, with or without
-            // .git, http or https.
+            // Slug and host, since one repository has many URLs: scp-like or ssh://, with or
+            // without .git, http or https, and an ssh alias of Gitea's host.
             let same = crate::project::slug(origin)
                 .is_some_and(|origin| origin.eq_ignore_ascii_case(slug));
-            if !same {
-                return Err(usage(format!("{shown}: origin {origin} is not {slug}")));
+            let hosts: Vec<String> = [&remote["ssh_url"], &remote["clone_url"]]
+                .into_iter()
+                .filter_map(|url| url_host(url.as_str()?))
+                .collect();
+            let on_gitea = url_host(origin).is_some_and(|host| {
+                hosts.contains(&host)
+                    || ssh_hostname(&host).is_some_and(|name| hosts.contains(&name))
+            });
+            if !same || !on_gitea {
+                return Err(usage(format!("{shown}: origin {origin} is not Gitea's {slug}")));
             }
         }
         if remote["empty"].as_bool() == Some(false) {
@@ -293,6 +304,38 @@ impl Local {
 /// `file` is in HEAD's tree; false on an unborn HEAD.
 fn in_head(dir: &Path, file: &str) -> bool {
     git(dir, &["cat-file", "-e", &format!("HEAD:{file}")]).is_ok()
+}
+
+/// The host of a git URL, lowercased: `scheme://user@host:port/path` or scp-like
+/// `user@host:path`.
+fn url_host(url: &str) -> Option<String> {
+    let authority = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next()?,
+        None => url.split_once(':')?.0,
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match host.strip_prefix('[') {
+        Some(ip) => ip.split(']').next()?,
+        None => host.split(':').next()?,
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// The host name ssh's config gives `host` (`ssh -G`, which connects nowhere), such as the
+/// address behind an alias like gitea-ssh.
+fn ssh_hostname(host: &str) -> Option<String> {
+    if !crate::ssh::host_name(host) {
+        return None;
+    }
+    let output = std::process::Command::new("ssh")
+        .args(["-G", "--", host])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let name = text.lines().find_map(|line| line.strip_prefix("hostname "))?;
+    Some(name.trim().to_ascii_lowercase())
 }
 
 /// The web URL of a repository Gitea answered with.

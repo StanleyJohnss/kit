@@ -2383,7 +2383,8 @@ kit checks everything that can refuse before it writes anything; each refusal ex
 - DIR is a repository whose HEAD is not `main`;
 - Gitea already has OWNER/NAME with commits that local `main` lacks (the head of its default
   branch is not an ancestor of `main`): clone it instead;
-- DIR's origin names another OWNER/NAME (the slug is compared, so `gitea-ssh:OWNER/NAME.git`,
+- DIR's origin names another OWNER/NAME or another host than Gitea's (the host of `ssh_url` or
+  `clone_url`, or an ssh alias whose `ssh -G` hostname is one, so `gitea-ssh:OWNER/NAME.git`,
   `ssh://` with or without `.git`, http and https all pass), or DIR has an origin and Gitea
   has no OWNER/NAME.
 
@@ -2412,14 +2413,16 @@ added folio to /home/me/.local/share/claude-launchers/projects
 - AGENTS.md (`# NAME`, that Codex and Claude Code read it, a pointer to `kit`), CLAUDE.md
   (`@AGENTS.md`), kit.toml (a header comment only) and .gitignore (`.claude/` and `runtime/`).
   A file that exists is never overwritten; an existing .gitignore only gets the two lines it
-  lacks, with or without their slashes, appended (`added .gitignore: runtime/`).
-- A commit `Start NAME: FILES` of those four files, the ones kit wrote now and the ones HEAD
-  lacks (a run whose commit failed left them in the index only), when they hold staged changes;
-  FILES lists the ones it holds. Other staged files stay out of it.
+  lacks, with or without their slashes, appended (`added .gitignore: runtime/`). A file git
+  ignores is skipped (`skipped kit.toml: ignored by git`).
+- `git add` of the files kit wrote now and of those HEAD lacks; a file in HEAD with edits of
+  the user's is not added. Then a commit `Start NAME: FILES` of the four whose staged content
+  differs from HEAD, so one a failed commit left staged goes in on the rerun; FILES lists them.
+  Other staged files stay out of it.
 - `POST user/repos` unless Gitea has OWNER/NAME; origin set to its `ssh_url` unless DIR has
   one; `git push -u origin main`.
 - NAME appended to the launchers' list unless a line holds it. With a DIR other than
-  `~/dev/NAME` kit skips it and says so (`skipped NAME in …`): the launchers open a name as
+  `~/dev/NAME` (both resolved through symlinks) kit skips it and says so (`skipped NAME in …`): the launchers open a name as
   `~/dev/NAME`.
 
 `--json` prints the steps as an array of `{action, what}` at the end.
