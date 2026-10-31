@@ -70,8 +70,9 @@ enum Edit {
     Section { heading: String, level: usize, new: String },
 }
 
-/// One edit of a call, the matches it must find in all files together, and the first line of
-/// its old text that names it in a failure.
+/// One edit of a call, the matches it must find in all files together, and the label that
+/// names it in a failure: the first non-blank line of its old text, quoted, or the escaped
+/// text when it has no such line.
 struct Pair {
     edit: Edit,
     count: Option<usize>,
@@ -112,8 +113,8 @@ struct Change {
     #[serde(skip_serializing_if = "single")]
     pairs: Vec<usize>,
     /// Matches whose replacements left the text as it was, so kit does not write the file.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    unchanged: bool,
+    #[serde(rename = "unchanged", skip_serializing_if = "std::ops::Not::not")]
+    same_text: bool,
     /// The new text of a file kit writes; None for a file without matches or an unchanged one.
     #[serde(skip)]
     text: Option<Vec<u8>>,
@@ -177,14 +178,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             .filter(|change| change.count > 0 || (failure.is_some() && change.named))
             .collect(),
     };
-    let total = shown.iter().map(|change| change.count).sum();
+    // The total counts only the files kit writes, or would write, so pairs that undo each
+    // other do not read as edits.
+    let edited: Vec<&&Change> = shown.iter().filter(|change| change.text.is_some()).collect();
+    let total = edited.iter().map(|change| change.count).sum();
     let written = written != Written::None;
     if ctx.json {
         print_json(&Report { files: shown, total, written })?;
     } else {
         for change in &shown {
             let path = change.path.display();
-            let note = if change.unchanged { ", text unchanged, not written" } else { "" };
+            // A failed call writes nothing, so the note would tell nothing.
+            let note = match change.same_text && failure.is_none() {
+                true => ", text unchanged, not written",
+                false => "",
+            };
             if single(&change.pairs) {
                 println!("{path}: {}{note}", change.count);
             } else {
@@ -192,7 +200,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 println!("{path}: {} (pairs: {}){note}", change.count, counts.join(", "));
             }
         }
-        let files = shown.iter().filter(|change| change.count > 0).count();
+        let files = edited.len();
         let plural = if files == 1 { "" } else { "s" };
         println!("total: {total} in {files} file{plural}");
     }
@@ -239,12 +247,12 @@ fn replace(
         let count = counts.iter().sum();
         // Pairs that undo each other leave the file as it was: kit does not write it, so it
         // keeps its inode and hard links. Only the files that change keep their text.
-        let unchanged = text.as_ref().is_some_and(|text| *text == data);
-        let text = text.filter(|_| !unchanged);
+        let same_text = text.as_ref().is_some_and(|text| *text == data);
+        let text = text.filter(|_| !same_text);
         let path = target.path.clone();
         let named = target.named;
         let pairs = counts;
-        changes.push(Change { path, named, count, pairs, unchanged, text, stamp, hash });
+        changes.push(Change { path, named, count, pairs, same_text, text, stamp, hash });
     }
     let problems: Vec<String> = pairs
         .iter()
@@ -261,10 +269,14 @@ fn replace(
         let error = anyhow!("nothing written: {}", problems.join("; "));
         return Ok((changes, Written::None, Some(error)));
     }
-    let written: Vec<&Change> = changes.iter().filter(|change| change.text.is_some()).collect();
+    let written: Vec<(&Change, &[u8])> =
+        changes.iter().filter_map(|change| Some((change, change.text.as_deref()?))).collect();
+    // Pairs that left every file's text as it was write nothing.
+    if written.is_empty() {
+        return Ok((changes, Written::None, None));
+    }
     let mut staged = Vec::new();
-    for change in &written {
-        let text = change.text.as_deref().unwrap_or_default();
+    for &(change, text) in &written {
         match img::stage_file(&change.path, |mut file| Ok(file.write_all(text)?)) {
             Ok(file) => staged.push(file),
             // Dropping the staged files removes their temporary files.
@@ -274,14 +286,14 @@ fn replace(
         }
     }
     // Another program may have written a file since kit read it; its edit would be lost.
-    if let Some(change) = written.iter().find(|change| !unchanged(change, true)) {
+    if let Some((change, _)) = written.iter().find(|(change, _)| !unchanged(change, true)) {
         let error = anyhow!("nothing written: {} changed while kit ran", change.path.display());
         return Ok((changes, Written::None, Some(error)));
     }
     // The stamp is checked once more right before each rename, which takes far less time than
     // reading every file again.
     let mut failure = None;
-    for (index, (file, change)) in staged.into_iter().zip(&written).enumerate() {
+    for (index, (file, &(change, _))) in staged.into_iter().zip(&written).enumerate() {
         let result = if unchanged(change, false) {
             file.commit().map(drop)
         } else {
@@ -350,7 +362,7 @@ impl Pair {
             let Some(level) = heading_level(&heading) else {
                 return Err(usage(format!("--section '{heading}': not a heading like '## Name'")));
             };
-            let label = heading.clone();
+            let label = format!("'{heading}'");
             return Ok(vec![Pair {
                 edit: Edit::Section { heading, level, new },
                 count: None,
@@ -403,12 +415,12 @@ impl Pair {
         count: Option<usize>,
         regex: bool,
     ) -> Result<Pair> {
+        // An old text of blank lines only shows its escapes, such as "\n  ".
         let first = old.lines().map(str::trim).find(|line| !line.is_empty());
-        let mut label = first.unwrap_or_default().to_owned();
-        if let Some((cut, _)) = label.char_indices().nth(60) {
-            label.truncate(cut);
-            label.push('…');
-        }
+        let label = match first {
+            Some(line) => format!("'{}'", cut(line, 60)),
+            None => cut(&format!("{old:?}"), 40),
+        };
         let fail = |problem: String| match several {
             true => usage(format!("{}: {problem}", pair_name(index, &label))),
             false => usage(problem),
@@ -426,10 +438,17 @@ impl Pair {
     }
 }
 
-/// How errors name a pair when a call has several: its number and the first line of its old
-/// text that is not blank.
+/// How errors name a pair when a call has several: its number and its label.
 fn pair_name(index: usize, label: &str) -> String {
-    format!("pair {} '{label}'", index + 1)
+    format!("pair {} {label}", index + 1)
+}
+
+/// `text` cut to `max` characters, with `…` when it was longer.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
 }
 
 /// The texts of one side of the pairs: the --old (or --new) values, or the texts of the

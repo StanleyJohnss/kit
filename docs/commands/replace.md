@@ -41,8 +41,8 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   right after the opening quotes is dropped and the one before the closing quotes is kept,
   so the pair above replaces the line with its newline. Literal `'...'` strings keep
   backslashes as they are. A file that is not valid TOML, or has a key that is unknown,
-  missing or of the wrong type, exits 2 with the file and the line; a file without
-  `[[pair]]` exits 2 with the file. `--pairs` takes no `--old`, `--new` or their `-file`
+  missing or of the wrong type, exits 2 with the file and the line where the TOML parser
+  reports one; a file without `[[pair]]` exits 2 with the file. `--pairs` takes no `--old`, `--new` or their `-file`
   forms.
 - **`kit replace DOC.md --section '## Heading' (--new TEXT | --new-file F)`** replaces the
   section from the heading line to the last line that is not blank before the next heading of
@@ -77,8 +77,9 @@ one in each named file and in all files together; with `--section`, one heading 
 at least one in each named file. Otherwise kit writes nothing, prints the count of each named
 file and each file with matches, and exits 1. The error names the file; with `--count`, the
 files with matches. With several pairs it names each pair that missed by its number and the
-first line of its old text that is not blank, trimmed, as do the exit-2 errors of a pair, and
-each file line adds the replacements of each pair, in order:
+first line of its old text that is not blank, trimmed (an old text of blank lines only shows
+escaped, such as `"\n  "`), as do the exit-2 errors of a pair, and each file line adds the
+replacements of each pair, in order:
 
 ```
 $ kit replace a.txt b.txt --old alpha --new ALPHA
@@ -95,15 +96,16 @@ kit: nothing written: pair 2 'beta': a.txt: expected 1 matches, found 0
 
 On success it prints `path: N` per file with matches, with `(pairs: …)` when the call has
 several, and a total. A file whose text ends up as it was, such as with `--old a --new b --old
-b --new a`, is not written, so it keeps its inode and hard links; its line ends with
-`, text unchanged, not written`. kit writes every changed file to a
+b --new a`, is not written, so it keeps its inode and hard links; on success its line ends
+with `, text unchanged, not written`. The total counts only the files kit writes, or would
+write, and their matches. kit writes every changed file to a
 temporary file next to it, as `kit img` does, and renames them over the files only when all
 are written; a write that fails, such as a read-only folder or a full disk, removes the
 temporary files, writes nothing and exits 1, and so does a failure of the first rename. If a
 rename fails after others, kit lists the files it wrote before the error. `--json` prints the
 files with their counts (and a `pairs` array of each pair's count when the call has several,
 and `"unchanged": true` for a file whose text ended up as it was), the total and whether kit
-wrote them; bytes of a file name that are
+wrote any file; bytes of a file name that are
 not UTF-8 show as U+FFFD.
 
 The rename makes each changed file a new file of the user who runs kit. It keeps the old
