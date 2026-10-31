@@ -2,16 +2,16 @@
 
 [test.fmt]
 command = "cargo fmt --check"
-paths = ["src/**", "rustfmt.toml"]
+paths = ["src/**", "build.rs", "rustfmt.toml"]
 
 [test.clippy]
 command = "cargo clippy --all-targets -- -D warnings"
-paths = ["src/**", "vendor/**", "Cargo.*"]
+paths = ["src/**", "vendor/**", "build.rs", "Cargo.*"]
 timeout = 1200
 
 [test.test]
 command = "cargo test"
-paths = ["src/**", "vendor/**", "Cargo.*"]
+paths = ["src/**", "vendor/**", "build.rs", "Cargo.*"]
 timeout = 1200
 
 [test.docs]
