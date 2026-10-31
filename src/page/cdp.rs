@@ -29,9 +29,9 @@ use chromiumoxide::cdp::browser_protocol::input::{
 };
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    EventResponseReceived, InitiatorType, ResourceType, Response, SetCacheDisabledParams,
-    SetCookiesParams,
+    CookieParam, ErrorReason, EventDataReceived, EventLoadingFailed, EventLoadingFinished,
+    EventRequestWillBeSent, EventResponseReceived, InitiatorType, ResourceType, Response,
+    SetCacheDisabledParams, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
@@ -766,7 +766,12 @@ impl Tab {
             Event::Response { url: response.url.clone(), status }
         };
         let responses = page.event_listener::<EventResponseReceived>().await?;
-        let responses = responses.map(move |event| Some(response(&event.response)));
+        let responses = responses.flat_map(move |event| {
+            let id = event.request_id.inner().clone();
+            futures::stream::iter([Some(response(&event.response)), Some(Event::Received(id))])
+        });
+        let data = page.event_listener::<EventDataReceived>().await?;
+        let data = data.map(|event| Some(Event::Received(event.request_id.inner().clone())));
         // A redirect's response comes only with the request it redirects to. Chromium's own
         // redirects, such as an HSTS upgrade, say why in Non-Authoritative-Reason: no server
         // sent them.
@@ -816,6 +821,7 @@ impl Tab {
             failed.boxed(),
             finished.boxed(),
             responses.boxed(),
+            data.boxed(),
             redirects.boxed(),
             lifecycle.boxed(),
             thrown.boxed(),
