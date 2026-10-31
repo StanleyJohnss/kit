@@ -247,6 +247,30 @@ pub(super) struct Inner {
     /// routes then.
     pub prepared: HashSet<String>,
     listeners: Vec<mpsc::UnboundedSender<Event>>,
+    /// The main world's execution context of the newest document of each frame, by
+    /// `frame_key`.
+    pub contexts: HashMap<String, i64>,
+    /// The frame the tab's scripts and input go to while a step scoped to one runs.
+    pub frame: Option<Frame>,
+    /// Where kit last put the mouse, in the page's visual viewport.
+    pub mouse: [f64; 2],
+}
+
+/// A frame's document: the target it is in, its key in `Inner::waiting` (the target, then the
+/// ids of the frames from the outermost to it), its execution context, and the frame elements
+/// that hold it from the top document down, each an object of its parent's document in the
+/// object group `group`.
+pub(super) struct Frame {
+    pub target: String,
+    pub key: String,
+    pub context: i64,
+    pub holders: Vec<String>,
+    pub group: String,
+}
+
+/// What names a frame of a target in `Inner::contexts`.
+pub(super) fn frame_key(target: &str, frame: &str) -> String {
+    format!("{target} {frame}")
 }
 
 /// The document a main frame shows.
@@ -268,9 +292,24 @@ impl Inner {
         self.listeners.retain(|listener| listener.send(event.clone()).is_ok());
     }
 
-    /// Fails the scripts that run in `target`, whose document went away.
+    /// Fails the scripts that run in `target`, whose document went away, with those of its
+    /// frames.
     fn gone(&mut self, target: &str) {
-        let (gone, kept) = self.waiting.drain(..).partition(|(waits, _)| waits == target);
+        let inside = format!("{target} ");
+        self.fail(|waits| waits == target || waits.starts_with(&inside));
+    }
+
+    /// Fails the scripts that run in `frame` of `target` or in a frame inside it, whose
+    /// document went away or that left the page.
+    fn frame_gone(&mut self, target: &str, frame: &str) {
+        let inside = format!("{target} ");
+        self.fail(|waits| {
+            waits.strip_prefix(&inside).is_some_and(|chain| chain.split(' ').any(|id| id == frame))
+        });
+    }
+
+    fn fail(&mut self, hit: impl Fn(&str) -> bool) {
+        let (gone, kept) = self.waiting.drain(..).partition(|(waits, _)| hit(waits));
         self.waiting = kept;
         for (_, sender) in gone {
             let _ = sender.send(());
@@ -340,6 +379,8 @@ impl State {
                     inner.targets.remove(target);
                     inner.prepared.remove(target);
                     inner.documents.remove(target);
+                    let inside = format!("{target} ");
+                    inner.contexts.retain(|key, _| !key.starts_with(&inside));
                     inner.gone(target);
                 }
             }
@@ -352,6 +393,28 @@ impl State {
                         inner.gone(target);
                     }
                     inner.documents.insert(target.clone(), document);
+                }
+            }
+            // A frame's new document ends the scripts that ran in its old one and in the frames
+            // inside it, as does a frame leaving the page, which takes its context along.
+            "Page.frameNavigated" => {
+                if let (Some(target), Some(frame)) = (&event.target, params["frame"]["id"].as_str())
+                {
+                    inner.frame_gone(target, frame);
+                }
+            }
+            "Page.frameDetached" => {
+                if let (Some(target), Some(frame)) = (&event.target, params["frameId"].as_str()) {
+                    inner.contexts.remove(&frame_key(target, frame));
+                    inner.frame_gone(target, frame);
+                }
+            }
+            "Runtime.executionContextCreated" if params["context"]["type"] == "normal" => {
+                let context = &params["context"];
+                if let (Some(target), Some(frame), Some(id)) =
+                    (&event.target, context["frameId"].as_str(), context["id"].as_i64())
+                {
+                    inner.contexts.insert(frame_key(target, frame), id);
                 }
             }
             "Page.navigatedWithinDocument" => {

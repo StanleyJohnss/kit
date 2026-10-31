@@ -114,23 +114,23 @@ enum Shows {
 }
 
 /// Gives each look for a frame its own object group, released once kit no longer holds it.
-static GROUPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GROUPS: AtomicU64 = AtomicU64::new(0);
 
 /// Finds the frame element `css` names in a document: the element, `missing` or `not a frame`.
-const FRAME: &str = "  const frame = deep(css)[0];
+pub(crate) const FRAME: &str = "  const frame = deep(css)[0];
   if (!frame) return 'missing';
   if (frame.localName !== 'iframe' && frame.localName !== 'frame') return 'not a frame';
   return frame;";
 
 /// Whether a frame element loads a document of its own, which the blank one a frame shows
 /// until then is not.
-const LOADS: &str = "function () {
+pub(crate) const LOADS: &str = "function () {
   const src = this.getAttribute('src') ?? '';
   return this.hasAttribute('srcdoc') || (src !== '' && this.src !== 'about:blank');
 }";
 
 /// Brings a frame element into view, which a `loading=lazy` frame needs before it loads.
-const NEAR: &str = "function () {
+pub(crate) const NEAR: &str = "function () {
   this.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
 }";
 
@@ -138,7 +138,7 @@ const NEAR: &str = "function () {
 /// box's origin in its document's viewport, that viewport's visual viewport (offset, zoom, width
 /// and height), and what its document shows at the point instead of the frame element: null
 /// when it is the frame element, empty when nothing is there.
-const HOLDER_BOX: &str = "function (x, y) {
+pub(crate) const HOLDER_BOX: &str = "function (x, y) {
   const box = this.getBoundingClientRect();
   const style = getComputedStyle(this);
   const left = box.left + this.clientLeft + parseFloat(style.paddingLeft);
@@ -320,37 +320,12 @@ impl Tab {
     /// zoom, as the mouse takes it. A point of a frame that its parents' documents do not show
     /// there, being off the screen or under another element, fails.
     pub async fn place(&self, at: [f64; 2], touch: bool) -> Result<[f64; 2], Stop> {
-        type Seen = (f64, f64, f64, f64, f64, f64, f64, Option<String>);
         let holders = self.frame.lock().unwrap().as_ref().map(|frame| frame.holders.clone());
         let Some(holders) = holders else { return Ok(at) };
-        let [mut x, mut y] = at;
-        let mut top = None;
-        // From the innermost frame out, each frame element's document hit-tests the point.
-        for holder in holders.iter().rev() {
-            let value = self.call(holder, HOLDER_BOX, vec![x.into(), y.into()]).await?;
-            let seen = value.and_then(|value| serde_json::from_value::<Seen>(value).ok());
-            let Some(seen) = seen else {
-                return Err(Stop::Failed(anyhow!("the frame left the page")));
-            };
-            let why = match seen.7.as_deref() {
-                None => None,
-                Some("") => Some("stayed outside the viewport".to_owned()),
-                Some(cover) => Some(format!("stayed covered by {cover}")),
-            };
-            if let Some(why) = why {
-                return Err(Stop::Failed(anyhow!("the frame's element {why}")));
-            }
-            x += seen.0;
-            y += seen.1;
-            top = Some(seen);
-        }
-        let Some((_, _, left, up, scale, width, height, _)) = top else { return Ok(at) };
-        let [x, y] = [x - left, y - up];
-        if x < 0.0 || y < 0.0 || x >= width || y >= height {
-            return Err(Stop::Failed(anyhow!("the frame's element stayed outside the viewport")));
-        }
-        let scale = if touch { 1.0 } else { scale };
-        Ok([x * scale, y * scale])
+        let held = async |holder: &RemoteObjectId, [x, y]: [f64; 2]| {
+            self.call(holder, HOLDER_BOX, vec![x.into(), y.into()]).await
+        };
+        through(&holders, at, touch, held).await
     }
 
     pub(crate) async fn emulate(&self, view: View, setup: &Setup) -> Result<()> {
@@ -945,11 +920,53 @@ impl chromiumoxide::Command for TouchEnd {
 const MOVES: u32 = 10;
 
 /// The points of the moves from `from` to `to`, the last one `to`.
-fn moves(from: [f64; 2], to: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
+pub(crate) fn moves(from: [f64; 2], to: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
     (1..=MOVES).map(move |step| {
         let part = f64::from(step) / f64::from(MOVES);
         [from[0] + (to[0] - from[0]) * part, from[1] + (to[1] - from[1]) * part]
     })
+}
+
+/// `at`, a point of the visual viewport of the innermost frame `holders` hold, as a point of the
+/// page's visual viewport, in its CSS pixels for a `touch`, else scaled by its zoom. `held`
+/// calls `HOLDER_BOX` on a frame element with a point of its document. A point of a frame that
+/// its parents' documents do not show there, being off the screen or under another element,
+/// fails.
+pub(crate) async fn through<H>(
+    holders: &[H],
+    at: [f64; 2],
+    touch: bool,
+    held: impl AsyncFn(&H, [f64; 2]) -> Result<Option<serde_json::Value>, Stop>,
+) -> Result<[f64; 2], Stop> {
+    type Seen = (f64, f64, f64, f64, f64, f64, f64, Option<String>);
+    let [mut x, mut y] = at;
+    let mut top = None;
+    // From the innermost frame out, each frame element's document hit-tests the point.
+    for holder in holders.iter().rev() {
+        let value = held(holder, [x, y]).await?;
+        let seen = value.and_then(|value| serde_json::from_value::<Seen>(value).ok());
+        let Some(seen) = seen else {
+            return Err(Stop::Failed(anyhow!("the frame left the page")));
+        };
+        let why = match seen.7.as_deref() {
+            None => None,
+            Some("") => Some("stayed outside the viewport".to_owned()),
+            Some(cover) => Some(format!("stayed covered by {cover}")),
+        };
+        if let Some(why) = why {
+            return Err(Stop::Failed(anyhow!("the frame's element {why}")));
+        }
+        x += seen.0;
+        y += seen.1;
+        top = Some(seen);
+    }
+    let Some((_, _, left, up, scale, width, height, _)) = top else { return Ok(at) };
+    let [x, y] = [x - left, y - up];
+    if x < 0.0 || y < 0.0 || x >= width || y >= height {
+        return Err(Stop::Failed(anyhow!("the frame's element stayed outside the viewport")));
+    }
+    let scale = if touch { 1.0 } else { scale };
+    Ok([x * scale, y * scale])
 }
 
 /// Notes the page's first `dragstart`, as Playwright's drag manager does: `kitDragged()` says

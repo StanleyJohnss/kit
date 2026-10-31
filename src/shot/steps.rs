@@ -178,18 +178,9 @@ impl Action {
         )
     }
 
-    /// Whether the step needs what only Chromium does until WebKit gets it.
+    /// Whether the step needs what only Chromium does: WebKit's protocol has no pinch gesture.
     fn chromium_only(&self) -> bool {
-        matches!(
-            self,
-            Action::Swipe(..)
-                | Action::Drag(..)
-                | Action::Pinch(..)
-                | Action::Upload(..)
-                | Action::Clipboard(_)
-                | Action::Check(Check::Clipboard(..))
-                | Action::WaitResponse(..)
-        )
+        matches!(self, Action::Pinch(..))
     }
 
     /// Whether the step names an element or runs a script, so that it can run in a frame.
@@ -322,7 +313,7 @@ impl Steps {
             if let Action::Viewport(width, height) = step.action {
                 sized.extend(asks.views.iter().map(|&view| View { width, height, ..view }));
             }
-            if step.action.chromium_only() || !step.frame.is_empty() {
+            if step.action.chromium_only() {
                 asks.chromium_only.push(step.label.clone());
             }
         }
@@ -1264,7 +1255,8 @@ async fn run_view(
             let work = async |page: &Page, watch: &Watch| {
                 if !cleared.get() {
                     let empty = "navigator.clipboard.writeText('').then(() => true)";
-                    if let Err(Stop::Failed(error)) = evaluate::<bool>(page, empty.into()).await {
+                    let emptied = page::evaluate_as_user::<bool>(page, empty.into()).await;
+                    if let Err(Stop::Failed(error)) = emptied {
                         let note = format!("the clipboard could not be emptied: {error:#}");
                         notes.borrow_mut().push(note);
                     }
@@ -1751,7 +1743,7 @@ impl Run<'_> {
             Action::Clipboard(text) => {
                 let text = serde_json::to_string(text).unwrap_or_default();
                 let script = format!("navigator.clipboard.writeText({text}).then(() => true)");
-                let _: bool = evaluate(page, script).await?;
+                let _: bool = page::evaluate_as_user(page, script).await?;
             }
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
@@ -1837,7 +1829,8 @@ impl Run<'_> {
   try {{ return JSON.stringify(value) ?? String(value); }} catch {{ return String(value); }}
 }})"
         );
-        page::evaluate_reached(page, script).await
+        // WebKit lets only a script run as from a user gesture use the clipboard.
+        page::evaluate_reached_as(page, script, body.contains("clipboard")).await
     }
 
     /// Fixes the page's Date at `clock` in the current document and its same-origin frames, and
@@ -2108,7 +2101,10 @@ async fn expect(
         if watch.pending().is_some() {
             return Err(Stop::Reloaded(None));
         }
-        let (holds, seen) = evaluate::<(bool, String)>(page, script.clone()).await?;
+        let (holds, seen): (bool, String) = match check {
+            Check::Clipboard(..) => page::evaluate_as_user(page, script.clone()).await?,
+            _ => evaluate(page, script.clone()).await?,
+        };
         if holds || Instant::now() >= deadline {
             return Ok((holds, seen));
         }

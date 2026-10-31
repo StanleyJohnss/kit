@@ -1,6 +1,7 @@
 //! WebKit, a Playwright build driven over its inspector pipe. Unlike the shared Chromium, every
 //! call starts a WebKit of its own and ends it before it returns: no keeper and no pidfile.
 
+mod frame;
 mod page;
 pub mod pipe;
 mod route;

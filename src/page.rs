@@ -649,11 +649,14 @@ enum Driver {
 }
 
 /// A page whose scripts and input go to a frame's document until this is dropped.
-pub struct InFrame<'a>(&'a cdp::Tab);
+pub struct InFrame<'a>(&'a Page);
 
 impl Drop for InFrame<'_> {
     fn drop(&mut self) {
-        self.0.leave();
+        match &self.0.driver {
+            Driver::Chromium(tab) => tab.leave(),
+            Driver::Webkit(tab) => tab.leave(),
+        }
     }
 }
 
@@ -774,7 +777,10 @@ impl Page {
                 let [x, y] = tab.place([x, y], false).await?;
                 tab.click(x, y).await
             }
-            Driver::Webkit(tab) => tab.click(x, y).await,
+            Driver::Webkit(tab) => {
+                let [x, y] = tab.place([x, y]).await?;
+                tab.click(x, y).await
+            }
         }
     }
 
@@ -785,15 +791,10 @@ impl Page {
                 let [x, y] = tab.place([x, y], false).await?;
                 tab.hover(x, y).await
             }
-            Driver::Webkit(tab) => tab.hover(x, y).await,
-        }
-    }
-
-    /// The Chromium tab of a step only Chromium runs, which `check` keeps from WebKit runs.
-    fn chromium(&self, what: &str) -> Result<&cdp::Tab, Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => Ok(tab),
-            Driver::Webkit(_) => Err(Stop::Failed(anyhow!("{what} works on Chromium only"))),
+            Driver::Webkit(tab) => {
+                let [x, y] = tab.place([x, y]).await?;
+                tab.hover(x, y).await
+            }
         }
     }
 
@@ -801,7 +802,10 @@ impl Page {
     /// (`down`), or lets it go there.
     pub async fn mouse(&self, at: [f64; 2], down: bool) -> Result<(), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
-        let tab = self.chromium("drag")?;
+        let tab = match &self.driver {
+            Driver::Chromium(tab) => tab,
+            Driver::Webkit(tab) => return tab.mouse(at, down).await,
+        };
         let at = tab.place(at, false).await?;
         if down {
             tab.mouse(Kind::MouseMoved, at, false).await?;
@@ -813,21 +817,30 @@ impl Page {
     /// Moves the mouse that `mouse` pressed at `from` to `to` and lets it go there, or where it
     /// got to when a move fails; a drag the page started waits for Chromium until `deadline`.
     pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
-        let tab = self.chromium("drag")?;
+        let tab = match &self.driver {
+            Driver::Chromium(tab) => tab,
+            Driver::Webkit(tab) => return tab.drag(from, to, deadline).await,
+        };
         let (from, to) = (tab.place(from, false).await?, tab.place(to, false).await?);
         tab.drag(from, to, deadline).await
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.
     pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
-        let tab = self.chromium("swipe")?;
+        let tab = match &self.driver {
+            Driver::Chromium(tab) => tab,
+            Driver::Webkit(tab) => return tab.swipe(from, to).await,
+        };
         let (from, to) = (tab.place(from, true).await?, tab.place(to, true).await?);
         tab.swipe(from, to).await
     }
 
-    /// Pinches at a point of the visual viewport, zooming by `scale`.
+    /// Pinches at a point of the visual viewport, zooming by `scale`. WebKit has no pinch
+    /// gesture, and `check` keeps the step from WebKit runs.
     pub async fn pinch(&self, at: [f64; 2], scale: f64) -> Result<(), Stop> {
-        let tab = self.chromium("pinch")?;
+        let Driver::Chromium(tab) = &self.driver else {
+            return Err(Stop::Failed(anyhow!("pinch works on Chromium only")));
+        };
         tab.pinch(tab.place(at, true).await?, scale).await
     }
 
@@ -839,19 +852,27 @@ impl Page {
         frames: &[String],
         deadline: Instant,
     ) -> Result<InFrame<'_>, Stop> {
-        let tab = self.chromium("frame")?;
-        tab.enter(frames, deadline).await?;
-        Ok(InFrame(tab))
+        match &self.driver {
+            Driver::Chromium(tab) => tab.enter(frames, deadline).await?,
+            Driver::Webkit(tab) => tab.enter(frames, deadline).await?,
+        }
+        Ok(InFrame(self))
     }
 
     /// Sets `files`, absolute paths, as the files of the file input `expression` gives.
     pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
-        self.chromium("upload")?.upload(expression, files).await
+        match &self.driver {
+            Driver::Chromium(tab) => tab.upload(expression, files).await,
+            Driver::Webkit(tab) => tab.upload(expression, files).await,
+        }
     }
 
     /// Lets the page read and write the clipboard, in this document and later ones.
     pub async fn allow_clipboard(&self) -> Result<(), Stop> {
-        self.chromium("clipboard")?.allow_clipboard().await
+        match &self.driver {
+            Driver::Chromium(tab) => tab.allow_clipboard().await,
+            Driver::Webkit(tab) => tab.allow_clipboard().await,
+        }
     }
 
     /// Types `text` into the focused element as one input, as a paste or an IME does.
@@ -1953,7 +1974,28 @@ pub async fn evaluate_reached<T: DeserializeOwned>(
     page: &Page,
     expression: String,
 ) -> Result<T, (Stop, bool)> {
-    let value = page.evaluate(expression).await?;
+    evaluate_reached_as(page, expression, false).await
+}
+
+/// `evaluate` as from a user gesture in WebKit, which lets only such a script use the clipboard.
+pub async fn evaluate_as_user<T: DeserializeOwned>(
+    page: &Page,
+    expression: String,
+) -> Result<T, Stop> {
+    evaluate_reached_as(page, expression, true).await.map_err(|(stop, _)| stop)
+}
+
+/// `evaluate_reached`, as from a user gesture in WebKit when `gesture` says so; Chromium's
+/// clipboard permission needs none.
+pub async fn evaluate_reached_as<T: DeserializeOwned>(
+    page: &Page,
+    expression: String,
+    gesture: bool,
+) -> Result<T, (Stop, bool)> {
+    let value = match (&page.driver, gesture) {
+        (Driver::Webkit(tab), true) => tab.evaluate_as(expression, true).await?,
+        _ => page.evaluate(expression).await?,
+    };
     serde_json::from_value(value)
         .map_err(|error| (Stop::Failed(anyhow!("unexpected script result: {error}")), true))
 }
