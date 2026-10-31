@@ -578,14 +578,10 @@ impl Last {
         // A fence longer than any run of backticks inside it.
         let longest = lines.iter().flat_map(|line| line.split(|c| c != '`')).map(str::len).max();
         let fence = "`".repeat(longest.unwrap_or(0).max(2) + 1);
-        // A cut argument ends with `…`, so the command line cannot be run as it stands.
-        let cut = if entry.cut {
-            format!(" Arguments over {} characters are cut at `…`.", journal::ARG_CHARS)
-        } else {
-            String::new()
-        };
+        // A shortened command line cannot be run as it stands.
+        let cut = if entry.cut { " The command line is shortened at `…`." } else { "" };
         let markdown = format!(
-            "The last kit call that failed in {project}, at {time}, exit {}:{cut}\n\n\
+            "A kit call failed in {project} at {time}, exit {}:{cut}\n\n\
              {fence}text\n{}\n{fence}\n\n",
             entry.exit,
             lines.join("\n")
@@ -610,38 +606,52 @@ impl Last {
     }
 }
 
+/// The failed calls `kit issue file --last` shows, so a kit bug stays in reach after a check or
+/// two that failed since.
+const SHOWN: usize = 3;
+
 /// The current project's name and its failed kit calls on this machine, newest first.
-fn failures(ctx: &Ctx) -> Result<(&str, Vec<Last>)> {
+fn failures(ctx: &Ctx) -> Result<(&str, impl Iterator<Item = Last>)> {
     let project = ctx.project.as_ref().ok_or_else(|| usage("--last: not in a project"))?;
     let entries = journal::failures(project).context("reading kit's journal")?;
     let name = project.name.as_str();
-    Ok((name, entries.into_iter().map(|entry| Last::new(name, entry)).collect()))
+    Ok((name, entries.into_iter().map(move |entry| Last::new(name, entry))))
 }
 
-/// `kit issue file --last` without an ID: the newest failed call as it would be filed, with its
-/// ID. Files nothing, and exits 2 when there is no such call.
+/// `kit issue file --last` without an ID: the newest failed calls as they would be filed, each
+/// with its ID. Files nothing, and exits 2 when there is no such call.
 fn preview(ctx: &Ctx) -> Result<()> {
     let (project, failures) = failures(ctx)?;
-    let Some(last) = failures.into_iter().next() else {
+    let shown: Vec<Last> = failures.take(SHOWN).collect();
+    if shown.is_empty() {
         return Err(usage(format!(
             "--last: no failed kit call recorded in {project} on this machine"
         )));
-    };
-    if ctx.json {
-        let mut value = last.json();
-        value["markdown"] = last.markdown.into();
-        return print_json(&value);
     }
-    println!("{}", last.markdown.trim_end());
-    println!("nothing filed: check the text above, then add --last {} to file it", last.id);
+    if ctx.json {
+        let values: Vec<Value> = shown
+            .into_iter()
+            .map(|last| {
+                let mut value = last.json();
+                value["markdown"] = last.markdown.into();
+                value
+            })
+            .collect();
+        return print_json(&values);
+    }
+    for last in &shown {
+        println!("{}", last.markdown.trim_end());
+        println!("--last {}\n", last.id);
+    }
+    println!("nothing filed: check the text, then add --last ID of the call to file it");
     Ok(())
 }
 
 /// The failed call of the current project whose ID is `id`; exits 2 when none has it.
 fn pinned(ctx: &Ctx, id: &str) -> Result<Last> {
-    let (project, failures) = failures(ctx)?;
+    let (project, mut failures) = failures(ctx)?;
     let id = id.to_ascii_lowercase();
-    failures.into_iter().find(|last| last.id == id).ok_or_else(|| {
+    failures.find(|last| last.id == id).ok_or_else(|| {
         usage(format!(
             "--last {id}: no failed kit call in {project} on this machine has this ID; see the \
              newest with kit issue file --last; nothing was filed"

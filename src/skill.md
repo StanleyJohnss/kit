@@ -81,7 +81,7 @@ Gitea commands take the repository from origin and go through tea, with no `--lo
 - `kit issue edit N --replace OLD NEW | --tick TEXT`: one change to the body, or a checklist item ticked.
 - `kit issue close N [--comment F]`: closes, after a comment.
 - `kit issue new --title T --body-file F`: a new issue.
-- `kit issue file --title T --body TEXT | --body-file F [--repo NAME] [--label L] [--to N | --new] [--last ID]`: a bug found outside the task, unless similar open issues exist; adds kit's build and host for toolkit. `kit issue file --last` prints your last failed kit call with its ID and files nothing; `--last ID` adds it.
+- `kit issue file --title T --body TEXT | --body-file F [--repo NAME] [--label L] [--to N | --new] [--last ID]`: a bug found outside the task, unless similar open issues exist; adds kit's build and host for toolkit. `kit issue file --last` prints your last three failed kit calls with their IDs and files nothing; `--last ID` adds one.
 - `kit task start NAME [--from REF] [--sparse PATTERN]`: the worktree `.claude/worktrees/NAME` on a new branch from origin's default branch, or REF, with `[task]` bootstrap.
 - `kit task sync [NAME]`: merges origin's default branch into the task's branch; `kit task sync --check [BRANCH...] [--onto REF]` only says whether each merges cleanly, instead of `git merge-tree` by hand.
 - `kit task candidate [NAME] [--onto REF]`: HEAD merged with origin's default branch, or REF, in a detached worktree, to test what the PR would merge before merging it.

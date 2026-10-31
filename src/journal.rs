@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -25,8 +25,10 @@ use crate::slot;
 /// The stderr lines an entry keeps, and the characters it keeps of each.
 const LINES: usize = 20;
 const LINE_CHARS: usize = 400;
-/// The characters an entry keeps of each argument, so a long `--body` or `--sql` stays small.
+/// The characters an entry keeps of each argument, so a long `--body` or `--sql` stays small,
+/// and the arguments it keeps, so a call over many paths stays small too.
 pub const ARG_CHARS: usize = 300;
+const ARGS: usize = 100;
 /// The newest entries the journal keeps, within this many bytes.
 const ENTRIES: usize = 100;
 const BYTES: usize = 256 * 1024;
@@ -96,14 +98,16 @@ fn cut(text: &str, chars: usize) -> String {
     }
 }
 
-/// Starts journaling this call in `project`.
+/// Starts journaling this call in `project`. A call outside a project is left out, since
+/// `--last` reads only the current project's calls.
 pub fn start(project: Option<&Project>) {
+    let Some(project) = project else { return };
     let entry = Entry {
         time: 0,
         args: Vec::new(),
         cut: false,
         exit: 0,
-        project: project.map(|project| Place {
+        project: Some(Place {
             name: project.name.clone(),
             root: project.root.clone(),
             slug: project.slug.clone(),
@@ -126,8 +130,13 @@ pub fn finish(code: i32) {
     entry.exit = code;
     // Masked before the cut, which could otherwise split a secret from what marks it.
     let args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
-    let args = mask_args(args.collect());
-    entry.cut = args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
+    let mut args = mask_args(args.collect());
+    entry.cut = args.len() > ARGS || args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
+    if args.len() > ARGS {
+        let more = args.len() - ARGS;
+        args.truncate(ARGS);
+        args.push(format!("…{more} more"));
+    }
     entry.args = args.iter().map(|arg| cut(arg, ARG_CHARS)).collect();
     entry.stderr = TAIL.lock().map(|tail| tail.iter().cloned().collect()).unwrap_or_default();
     let _ = write(&entry);
@@ -162,11 +171,14 @@ fn write(entry: &Entry) -> io::Result<()> {
     // Another kit holds the lock only while it writes; one that stalls costs this entry, not
     // the call's time.
     let deadline = Instant::now() + Duration::from_secs(2);
-    while lock.try_lock().is_err() {
-        if Instant::now() >= deadline {
-            return Ok(());
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            Err(_) => return Ok(()),
         }
-        thread::sleep(Duration::from_millis(20));
     }
     let mut line = serde_json::to_string(entry)? + "\n";
     let old = read()?;
@@ -227,16 +239,21 @@ const SECRET: &str = r"(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?
 static URL_USER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^\s"'`]*@"#).expect("the pattern compiles")
 });
-/// A header that carries a credential, and its value to the end of the line or a quote.
+/// A header that carries a credential, and its value to the end of the line or a quote. A name
+/// built of a secret's word alone is masked only as `password`, `passwd` or `secret`, so a
+/// message such as `reading the tea token: …` keeps its cause.
 static HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    let name = format!(r"(?:proxy-)?authorization|(?:set-)?cookie|[a-z0-9_-]*{SECRET}[a-z0-9_-]*");
+    let name = format!(
+        r"(?:proxy-)?authorization|(?:set-)?cookie|passw(?:or)?d|secret|[a-z0-9]*[_-][a-z0-9_-]*{SECRET}[a-z0-9_-]*|[a-z0-9_-]*{SECRET}[a-z0-9]*[_-][a-z0-9_-]*"
+    );
     Regex::new(&format!(r#"(?i)\b({name})([ \t]*:[ \t]*)[^\s"'][^\r\n"']*"#))
         .expect("the pattern compiles")
 });
-/// `NAME=value` with a secret's name: an option, an environment word or a URL's query.
+/// `NAME=value` with a secret's name: an option, an environment word or a URL's query. The value
+/// runs to white space or a quote, so a URL's later query parameters are masked with it.
 static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
     let name = format!(r"[A-Za-z0-9_.-]*{SECRET}[A-Za-z0-9_.-]*");
-    Regex::new(&format!(r#"(?i)({name}=)[^\s&"'#;]+"#)).expect("the pattern compiles")
+    Regex::new(&format!(r#"(?i)({name}=)[^\s"']+"#)).expect("the pattern compiles")
 });
 /// An option whose value is a secret, given as the next argument.
 static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
@@ -320,7 +337,8 @@ mod tests {
             ("hunter2", "***"),
             ("--api-key=abc", "--api-key=***"),
             ("GITHUB_TOKEN=abc", "GITHUB_TOKEN=***"),
-            ("https://h.example/x?a=1&token=abc&b=2", "https://h.example/x?a=1&token=***&b=2"),
+            ("https://h.example/x?a=1&token=abc&b=2", "https://h.example/x?a=1&token=***"),
+            ("DB_PASSWORD=ab#cd;ef", "DB_PASSWORD=***"),
             ("cookie: s=1", "cookie: ***"),
             ("--title", "--title"),
             ("plain X-Custom: v", "plain X-Custom: v"),
@@ -332,5 +350,7 @@ mod tests {
             mask("kit: GET http://u@h:80/ failed; Proxy-Authorization: Basic eA== was refused"),
             "kit: GET http://***@h:80/ failed; Proxy-Authorization: ***"
         );
+        let cause = "kit: reading the tea token: No such file; X-Api-Key: k";
+        assert_eq!(mask(cause), "kit: reading the tea token: No such file; X-Api-Key: ***");
     }
 }
