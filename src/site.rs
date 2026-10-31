@@ -23,8 +23,8 @@ use url::Url;
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::output::{Fail, cut, missing, print_json, short, usage};
-use crate::page::{self, Launch, Load, Setup, Stop, evaluate};
+use crate::output::{Fail, cut, print_json, short, usage};
+use crate::page::{self, Engine, Launch, Load, Setup, Stop, evaluate};
 use crate::{dev, origin, probe, process, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, allow, exclude, dashes}` and
@@ -141,6 +141,10 @@ pub struct Args {
     /// 1440,390,360].
     #[arg(long, value_delimiter = ',')]
     width: Vec<u32>,
+    /// Browser engines, comma-separated or repeated: chromium, webkit or both, one after the
+    /// other; with both a problem one engine alone found names it [default: chromium].
+    #[arg(long, value_delimiter = ',', ignore_case = true)]
+    engine: Vec<Engine>,
     /// Seconds to wait for a browser slot, a sitemap, and each page and its network idle.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -356,8 +360,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 target.iter().chain(target_pages.iter().flatten()).map(Url::to_string).collect()
             }
         };
-        let browsed = browsed.iter().map(String::as_str);
-        page::check_cookies(&browsing.setup, page::Engine::Chromium, browsed)?;
+        for &(engine, _) in &browsing.browsers {
+            page::check_cookies(&browsing.setup, engine, browsed.iter().map(String::as_str))?;
+        }
         browsing.check_settings()?;
     }
     // Kept until the browser checks end, when a server kit started stops.
@@ -448,11 +453,11 @@ fn pages_on(base: &Url, paths: &[String], listed: &[String]) -> Result<Vec<Url>>
     Ok(urls)
 }
 
-/// What the browser checks need, made before a dev server starts: the widths, Chromium, the
-/// page setup and the check script.
+/// What the browser checks need, made before a dev server starts: the widths, the engines with
+/// their browsers in the order they run, the page setup and the check script.
 struct Browsing {
     widths: Vec<u32>,
-    chromium: tools::Found,
+    browsers: Vec<(Engine, tools::Found)>,
     setup: Setup,
     script: String,
     timeout: Duration,
@@ -492,8 +497,15 @@ impl Browsing {
             return Err(usage("[site] script: empty"));
         }
         let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
-        let chromium = tools::chromium().map_err(missing)?;
-        Ok(Browsing { widths, chromium, setup, script, timeout, skip, hatch })
+        let engines = page::engines(&args.engine);
+        let phone = |width| View::new(width, 900, None, width < browser::PHONE, false);
+        let views = widths.iter().map(|&width| phone(width)).collect();
+        page::check(&engines, &page::Asks { views, ..Default::default() })?;
+        let browsers = engines
+            .iter()
+            .map(|&engine| Ok((engine, page::find(engine)?)))
+            .collect::<Result<_>>()?;
+        Ok(Browsing { widths, browsers, setup, script, timeout, skip, hatch })
     }
 
     /// Runs the checks once on a blank page, before a server starts or a sitemap is fetched, so
@@ -502,7 +514,8 @@ impl Browsing {
     fn check_settings(&self) -> Result<()> {
         let probe = || -> Result<Checked> {
             let _slot = slot::browser(self.timeout)?;
-            page::run(Launch::Chromium(&self.chromium.path, self.timeout), async |browser| {
+            let (engine, found) = &self.browsers[0];
+            page::run(Launch::new(*engine, found, self.timeout), async |browser| {
                 let view = View::new(self.widths[0], 900, None, false, false);
                 let deadline = Instant::now() + self.timeout;
                 page::retry(browser, view, &self.setup, deadline, async |page| {
@@ -549,14 +562,14 @@ fn browse(
     most: usize,
     live: Option<&Url>,
 ) -> Result<Vec<Report>> {
-    let Browsing { widths, chromium, setup, script, timeout, skip, hatch } = browsing;
+    let Browsing { widths, browsers, setup, script, timeout, skip, hatch } = browsing;
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
     // The production site's origin of --live, beside those each page names.
     let live: Vec<String> =
         live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
-    let slot = slot::browser(timeout)?;
-    let (mut reports, found) =
-        page::run(Launch::Chromium(&chromium.path, timeout), async |browser| {
+    // One engine's reports and what its pages give to fetch; axe audits when `audit`.
+    let check = |launch: Launch<'_>, audit: bool| {
+        page::run(launch, async |browser| {
             let (mut reports, mut founds) = (Vec::new(), Vec::new());
             for url in &urls {
                 let mut load = Load {
@@ -567,7 +580,8 @@ fn browse(
                     timeout,
                     setup: setup.clone(),
                 };
-                load.setup.scripts.extend([AXE.to_owned(), FAILED_IMAGES.to_owned()]);
+                load.setup.scripts.extend(audit.then(|| AXE.to_owned()));
+                load.setup.scripts.push(FAILED_IMAGES.to_owned());
                 let mut report = Report::new(bare(url).as_str());
                 let mut found = Found { home: live.clone(), ..Found::default() };
                 // Each axe line with the widths that found it, and the widths audited.
@@ -586,9 +600,12 @@ fn browse(
                             ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
                         // A failed audit, such as the page's own axe-core already running, is one
                         // problem and keeps what the width found.
-                        let axe: Vec<String> = match evaluate(page, AUDIT.to_owned()).await {
-                            Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
-                            axe => axe?,
+                        let axe: Vec<String> = match audit {
+                            false => vec![],
+                            true => match evaluate(page, AUDIT.to_owned()).await {
+                                Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
+                                axe => axe?,
+                            },
                         };
                         let own: Vec<String> = match &hatch {
                             Some(hatch) => evaluate(page, hatch.clone()).await?,
@@ -673,13 +690,93 @@ fn browse(
                 founds.push(found);
             }
             anyhow::Ok((reports, founds))
-        })??;
+        })
+    };
+    // The engines check every page one after the other under the one slot, Chromium first, and
+    // axe audits in the first alone.
+    let slot = slot::browser(timeout)?;
+    let mut runs = Vec::new();
+    for (index, &(engine, ref found)) in browsers.iter().enumerate() {
+        runs.push((engine, check(Launch::new(engine, found, timeout), index == 0)??));
+    }
     drop(slot);
+    let (mut reports, found) = merge(runs);
     fetched(base, &mut reports, found, &skip, &setup, timeout)?;
     if let Some(first) = reports.first_mut() {
         first.warnings.extend(notes);
     }
     Ok(reports)
+}
+
+/// One engine's reports and what its pages give to fetch, one of each per page.
+type Pages = (Vec<Report>, Vec<Found>);
+
+/// One report and one `Found` per page from the engines' runs, each in the pages' order. A
+/// problem or warning every engine found prints as it is, one only some found once per engine
+/// with its name (`390 webkit overflow …`, `webkit console error: …`); axe audited in the
+/// first engine alone, so its lines stay as they are.
+fn merge(runs: Vec<(Engine, Pages)>) -> Pages {
+    let mut runs = runs.into_iter();
+    let Some((first, (mut reports, mut founds))) = runs.next() else {
+        return (Vec::new(), Vec::new());
+    };
+    let others: Vec<_> = runs.collect();
+    if others.is_empty() {
+        return (reports, founds);
+    }
+    let tagged = |lists: Vec<(Engine, Vec<String>)>| {
+        let mut lines = Vec::new();
+        for (engine, list) in &lists {
+            for line in list {
+                let shared =
+                    line.starts_with("axe ") || lists.iter().all(|(_, other)| other.contains(line));
+                once(&mut lines, if shared { line.clone() } else { tag(line, *engine) });
+            }
+        }
+        lines
+    };
+    for (index, report) in reports.iter_mut().enumerate() {
+        let theirs = |of: fn(&Report) -> &Vec<String>| {
+            others.iter().map(move |(engine, (reports, _))| (*engine, of(&reports[index]).clone()))
+        };
+        let problems = std::mem::take(&mut report.problems);
+        report.problems =
+            tagged([(first, problems)].into_iter().chain(theirs(|r| &r.problems)).collect());
+        let warnings = std::mem::take(&mut report.warnings);
+        report.warnings =
+            tagged([(first, warnings)].into_iter().chain(theirs(|r| &r.warnings)).collect());
+        for (_, (reports, _)) in &others {
+            report.status = report.status.or(reports[index].status);
+        }
+    }
+    for (_, (_, theirs)) in others {
+        for (found, other) in founds.iter_mut().zip(theirs) {
+            for (href, link) in other.links {
+                if !found.links.iter().any(|(known, _)| *known == href) {
+                    found.links.push((href, link));
+                }
+            }
+            found.og = found.og.take().or(other.og);
+            for origin in other.home {
+                once(&mut found.home, origin);
+            }
+            for url in other.loaded {
+                once(&mut found.loaded, url);
+            }
+            found.at = found.at.take().or(other.at);
+        }
+    }
+    (reports, founds)
+}
+
+/// A problem line with `engine` after its width, else before it.
+fn tag(line: &str, engine: Engine) -> String {
+    match line.split_once(' ') {
+        Some((width, rest)) if width.parse::<u32>().is_ok() => {
+            format!("{width} {} {rest}", engine.name())
+        }
+        _ => format!("{} {line}", engine.name()),
+    }
 }
 
 /// The start of the line of a failed audit.

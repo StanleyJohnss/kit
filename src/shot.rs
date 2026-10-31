@@ -405,7 +405,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
 /// The error a run with `failures` exits with: the first with an exit code of its own, such as
 /// a usage error's 2, else the first. The others go to stderr.
-fn worst(mut failures: Vec<anyhow::Error>) -> Option<anyhow::Error> {
+pub(crate) fn worst(mut failures: Vec<anyhow::Error>) -> Option<anyhow::Error> {
     let typed = failures.iter().position(|error| error.downcast_ref::<Fail>().is_some());
     let chosen = (!failures.is_empty()).then(|| failures.remove(typed.unwrap_or(0)))?;
     for other in failures {

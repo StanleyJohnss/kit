@@ -15,11 +15,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::output::{missing, print_json, short, usage};
-use crate::page::{self, Clip, Grab, Launch, Load, Page, Stop, evaluate};
+use crate::output::{Fail, print_json, short, usage};
+use crate::page::{self, Clip, Engine, Grab, Launch, Load, Page, Stop, evaluate};
 use crate::project::default_out;
-use crate::shot::url_stem;
-use crate::{dev, img, slot, tools};
+use crate::shot::{url_stem, worst};
+use crate::{dev, img, slot};
 
 mod ax;
 mod cls;
@@ -111,6 +111,10 @@ pub struct Args {
     /// The directory for --crops [default: probe/ in kit's output directory].
     #[arg(long, value_name = "DIR", requires = "crops")]
     out: Option<PathBuf>,
+    /// Browser engines, comma-separated or repeated: chromium, webkit or both, one after the
+    /// other; with both each line names its engine, then differs: lines [default: chromium].
+    #[arg(long, value_delimiter = ',', ignore_case = true)]
+    engine: Vec<Engine>,
 }
 
 /// What the script finds at one width.
@@ -298,13 +302,20 @@ enum Answer {
     Report(Box<Report>),
 }
 
-/// One width: the report and the warnings about its page.
+/// One width in one engine: the report and the warnings about its page.
 #[derive(Serialize)]
 struct Probe {
     width: u32,
+    engine: Engine,
     #[serde(flatten)]
     report: Report,
     warnings: Vec<String>,
+    /// With two engines, on WebKit's: what it found or measured otherwise than Chromium.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    differs: Vec<String>,
+    /// What its lines start with: `390`, or `390 webkit` when two engines run.
+    #[serde(skip)]
+    label: String,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -335,7 +346,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if args.cls {
         setup.scripts.push(cls::observe());
     }
-    page::check_cookies(&setup, page::Engine::Chromium, [target.as_str()])?;
+    let engines = page::engines(&args.engine);
+    for &engine in &engines {
+        page::check_cookies(&setup, engine, [target.as_str()])?;
+    }
+    let views = widths.iter().map(|&width| View::new(width, args.height, None, args.mobile, false));
+    let mut asks = page::Asks { views: views.collect(), ..Default::default() };
+    let only = [(args.ax, "--ax"), (args.ax_root.is_some(), "--ax-root"), (args.cls, "--cls")];
+    asks.chromium_only =
+        only.iter().filter(|(on, _)| *on).map(|(_, flag)| flag.to_string()).collect();
+    page::check(&engines, &asks)?;
     let crops = match (&args.out, args.crops) {
         (Some(out), _) => {
             let out = img::shown(out)?;
@@ -349,7 +369,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         (None, true) => Some(default_out(ctx.project.as_ref(), "probe")?),
         (None, false) => None,
     };
-    let chromium = tools::chromium().map_err(missing)?;
+    let browsers: Vec<_> =
+        engines.iter().map(|&engine| Ok((engine, page::find(engine)?))).collect::<Result<_>>()?;
     // Kept to the end of the run, when a server kit started stops.
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
     let load = Load {
@@ -362,10 +383,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let stem = url_stem(&load.url);
-    let slot = slot::browser(load.timeout)?;
-    // The widths measured before a failure are printed too.
-    let launch = Launch::Chromium(&chromium.path, load.timeout);
-    let (probes, failure) = page::run(launch, async |browser| {
+    let two = browsers.len() > 1;
+    // One engine's widths, those measured before a failure included.
+    let measure = async |browser: page::Browser<'_>, engine: Engine| {
+        let tag = if two { format!(" {}", engine.name()) } else { String::new() };
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);
@@ -406,7 +427,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     if args.cls {
                         early = Some(cls::load(page, deadline).await?);
                     }
-                    let stem = dir.join(format!("{stem}-{width}"));
+                    let stem = dir.join(format!("{stem}-{width}{}", engine.suffix()));
                     failed = take_crops(page, &mut report, view, &stem, deadline).await?;
                 }
                 if args.cls {
@@ -422,21 +443,47 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     let mut warnings = visit.warnings;
                     warnings.extend(visit.errors);
                     warnings.extend(failed);
-                    probes.push(Probe { width, report, warnings });
+                    let (label, differs) = (format!("{width}{tag}"), Vec::new());
+                    probes.push(Probe { width, engine, report, warnings, differs, label });
                 }
-                Err(error) => return (probes, Some(error.context(format!("{width}px")))),
+                Err(error) => return (probes, Some(error.context(format!("{width}px{tag}")))),
             }
         }
         (probes, None)
-    })?;
+    };
+    // The engines run one after the other under the one slot, Chromium first, as in kit shot.
+    // A failure in one does not keep the next from running, unless it is a mistake of the run,
+    // as a selector the page cannot parse, or a browser that fails to start.
+    let slot = slot::browser(load.timeout)?;
+    let (mut probes, mut failures) = (Vec::new(), Vec::new());
+    for &(engine, ref found) in &browsers {
+        let launch = Launch::new(engine, found, load.timeout);
+        match page::run(launch, async |browser| measure(browser, engine).await) {
+            Ok((more, failure)) => {
+                probes.extend(more);
+                let ends = failure.as_ref().is_some_and(|error| error.is::<Fail>());
+                failures.extend(failure);
+                if ends {
+                    break;
+                }
+            }
+            Err(error) if probes.is_empty() && failures.is_empty() => return Err(error),
+            Err(error) => {
+                failures.push(error);
+                break;
+            }
+        }
+    }
     drop(slot);
+    differ(&mut probes, crops.as_deref());
     print(ctx.json, &probes, &styles)?;
-    if let Some(error) = failure {
+    if let Some(error) = worst(failures) {
         return Err(error);
     }
     let failing = probes.iter().filter(|probe| probe.report.problems() > 0).count();
     if failing > 0 {
-        bail!("layout problems at {failing} of {} widths", probes.len());
+        let engines = if two { " over both engines" } else { "" };
+        bail!("layout problems at {failing} of {} widths{engines}", probes.len());
     }
     Ok(())
 }
@@ -642,8 +689,8 @@ impl Report {
         Some(with_crop(line, crop))
     }
 
-    /// The lines of one width, without the width.
-    fn lines(&self, styles: &[String]) -> Vec<String> {
+    /// The problems and notes of one width, without the width.
+    fn findings(&self) -> Vec<String> {
         let mut lines: Vec<String> = self.overflow().into_iter().collect();
         let cut = |kind: &str, found: &Cut| {
             let line = format!("{kind}: {} {:?} by {}px", found.element, found.text, found.cut);
@@ -715,6 +762,12 @@ impl Report {
                 "contrast: {unmeasured} {texts} not measured (background image, gradient, transparent or non-plain fill)"
             ));
         }
+        lines
+    }
+
+    /// The lines of one width, without the width: the findings, then the --select boxes.
+    fn lines(&self, styles: &[String]) -> Vec<String> {
+        let mut lines = self.findings();
         for selected in &self.selected {
             let measured = selected.elements.iter().map(|element| {
                 let mut line = format!(
@@ -760,17 +813,68 @@ fn capped(lines: &mut Vec<String>, kind: &str, found: impl ExactSizeIterator<Ite
     }
 }
 
+/// Gives WebKit's probe of each width Chromium measured too what differs from Chromium's: each
+/// finding one engine has and the other lacks, and each `--select` match whose box, rounded to
+/// whole pixels, differs or that one engine lacks. `crops` holds the paths that end lines.
+fn differ(probes: &mut [Probe], crops: Option<&Path>) {
+    let findings = |probe: &Probe| {
+        let mut lines = probe.report.findings();
+        if let Some(dir) = crops {
+            let crop = format!(" {}/", dir.display());
+            for line in &mut lines {
+                if let Some(at) = line.find(&crop) {
+                    line.truncate(at);
+                }
+            }
+        }
+        lines.retain(|line| line != "no problems");
+        lines
+    };
+    let rounded = |found: &Measured| {
+        let [x, y, width, height] = [found.x, found.y, found.width, found.height].map(f64::round);
+        format!("{x},{y} {width}x{height}")
+    };
+    for index in 0..probes.len() {
+        let webkit = &probes[index];
+        let same = |probe: &&Probe| probe.engine == Engine::Chromium && probe.width == webkit.width;
+        let Some(chromium) = probes.iter().find(same).filter(|_| webkit.engine == Engine::Webkit)
+        else {
+            continue;
+        };
+        let (ours, theirs) = (findings(webkit), findings(chromium));
+        let only = |lines: &[String], other: &[String], engine: &str| {
+            let lines = lines.iter().filter(|line| !other.contains(line));
+            lines.map(|line| format!("{engine} only: {line}")).collect::<Vec<_>>()
+        };
+        let mut differs = only(&theirs, &ours, "chromium");
+        differs.extend(only(&ours, &theirs, "webkit"));
+        for (ours, theirs) in webkit.report.selected.iter().zip(&chromium.report.selected) {
+            for at in 0..ours.elements.len().max(theirs.elements.len()) {
+                let [mine, other] = [ours, theirs].map(|selected| selected.elements.get(at));
+                let boxes = [other, mine].map(|found| found.map(rounded));
+                if boxes[0] != boxes[1] {
+                    let element = other.or(mine).map_or("", |found| found.element.as_str());
+                    let [other, mine] = boxes.map(|found| found.unwrap_or_else(|| "none".into()));
+                    let selector = &ours.selector;
+                    differs.push(format!("{selector}: {element} chromium {other} webkit {mine}"));
+                }
+            }
+        }
+        probes[index].differs = differs;
+    }
+}
+
 /// One line per finding, each after its width, then the `--ax` tree, and each page warning
-/// once; or JSON.
+/// once, then the `differs:` lines; or JSON.
 fn print(json: bool, probes: &[Probe], styles: &[String]) -> Result<()> {
     if json {
         return print_json(&probes);
     }
     let mut warned = HashSet::new();
     // The widths whose tree printed whole, with the tree.
-    let mut trees: Vec<(u32, &Vec<ax::Node>, bool)> = Vec::new();
+    let mut trees: Vec<(&str, &Vec<ax::Node>, bool)> = Vec::new();
     for probe in probes {
-        let width = probe.width;
+        let width = probe.label.as_str();
         for line in probe.report.lines(styles) {
             println!("{width} {line}");
         }
@@ -796,8 +900,13 @@ fn print(json: bool, probes: &[Probe], styles: &[String]) -> Result<()> {
         }
         for warning in &probe.warnings {
             if warned.insert(warning) {
-                println!("{} warning: {}", probe.width, short(warning));
+                println!("{width} warning: {}", short(warning));
             }
+        }
+    }
+    for probe in probes {
+        for line in &probe.differs {
+            println!("differs: {} {line}", probe.width);
         }
     }
     Ok(())
