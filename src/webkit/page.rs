@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use futures::future::{Either, select};
+use futures::future::{Either, select, try_join_all};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::pipe::Event as Message;
 use super::target::{MISSING, State, Tab, UNSET};
 use crate::page::net::{Event, Listening, Net};
-use crate::page::{Shown, Stop};
+use crate::page::{Cookie, Shown, Stop};
 
 impl Tab {
     /// Opens `url` and waits for its load event, as Chromium's goto does. Neither `deadline`
@@ -103,6 +103,75 @@ impl Tab {
                 reports.into_iter().for_each(|event| net.apply(event));
             }
         }))
+    }
+
+    /// Sets `cookies` in the tab's context for the host of each one's URL, before the page
+    /// loads, as Playwright does for a cookie given with a URL; `page::cookies_for` decides
+    /// which are Secure under WebKit.
+    pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let mut set = Vec::new();
+        for Cookie { url, name, value, secure, http_only } in cookies {
+            let url = url::Url::parse(url)?;
+            let host = url.host_str().unwrap_or_default();
+            set.push(json!({ "name": name, "value": value, "domain": host, "path": "/", "secure": secure, "httpOnly": http_only, "session": true, "sameSite": "Lax" }));
+        }
+        let params = json!({ "browserContextId": self.state.context, "cookies": set });
+        let set = self.pipe.call("Playwright.setCookies", params, self.deadline).await;
+        set.map_err(|error| anyhow!("[page] cookies: {error:#}"))?;
+        Ok(())
+    }
+
+    /// Adds a script that runs before the page's own in every later document of the tab, after
+    /// the setup's, and returns its id for `remove_script`. A script WebKit did not take is
+    /// taken back from the targets that took it, as far as they answer.
+    pub async fn add_script(&self, source: String) -> Result<String> {
+        let id = {
+            let mut inner = self.state.lock();
+            inner.added += 1;
+            let id = inner.added.to_string();
+            inner.scripts.push((id.clone(), source));
+            id
+        };
+        let deadline = self.deadline.max(Instant::now() + GRACE);
+        if let Err(error) = self.bootstrap(deadline).await {
+            self.state.lock().scripts.retain(|(added, _)| *added != id);
+            // A WebKit that did not answer in time will not answer the rollback either.
+            if !format!("{error:#}").contains(TIMED_OUT) {
+                let _ = self.bootstrap(Instant::now() + Duration::from_secs(2)).await;
+            }
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    /// Removes a script `add_script` added, so later documents no longer run it.
+    pub async fn remove_script(&self, id: &str) -> Result<()> {
+        self.state.lock().scripts.retain(|(added, _)| added != id);
+        self.bootstrap(self.deadline.max(Instant::now() + GRACE)).await
+    }
+
+    /// Gives every target of the tab, a provisional one too, the bootstrap script with the
+    /// scripts added now, answered by `deadline`. WebKit keeps one such script per target, so
+    /// each change sends it whole; a target that is gone needs none.
+    async fn bootstrap(&self, deadline: Instant) -> Result<()> {
+        let proxy = self.proxy()?;
+        let (source, targets) = {
+            let inner = self.state.lock();
+            (self.state.source(&inner), inner.targets.iter().cloned().collect::<Vec<_>>())
+        };
+        let send = async |target: String| {
+            let params = json!({ "source": source });
+            let method = "Page.setBootstrapScript";
+            match self.pipe.call_target(proxy, &target, method, params, deadline).await {
+                Err(error) if !format!("{error:#}").contains(MISSING) => Err(error),
+                _ => Ok(()),
+            }
+        };
+        try_join_all(targets.into_iter().map(send)).await?;
+        Ok(())
     }
 
     /// The URL the current target's main frame shows, as kit last heard of it.
@@ -231,6 +300,9 @@ impl Tab {
 /// How long a script kit runs past the command's deadline may take.
 const GRACE: Duration = Duration::from_secs(10);
 
+/// The pipe's error for a call WebKit did not answer by its deadline.
+const TIMED_OUT: &str = "WebKit did not answer";
+
 /// What `listen` keeps of the tab's targets to report WebKit's events as `net::Event`s. A
 /// request id is its target's own, so `listen` names each one with its target.
 #[derive(Default)]
@@ -252,6 +324,9 @@ struct Follow {
     /// error of WebKit's own, until provisionalLoadFailed tells that error or another
     /// navigation starts.
     lost: Option<String>,
+    /// The error line of each target's last console message, when it was an error, which
+    /// WebKit counts again when the target's next message repeats it.
+    repeated: HashMap<String, String>,
 }
 
 impl Follow {
@@ -341,6 +416,7 @@ impl Follow {
             "Target.targetDestroyed" => {
                 let gone = params["targetId"].as_str().unwrap_or_default();
                 self.main.remove(gone);
+                self.repeated.remove(gone);
                 let flight = self.flight.remove(gone).unwrap_or_default();
                 let prefix = format!("{gone}/");
                 self.uncounted.retain(|id| !id.starts_with(&prefix));
@@ -400,7 +476,59 @@ impl Follow {
                 events.push(Event::Failed { id, error, document: true });
                 events
             }
+            "Console.messageAdded" => match error_line(&params["message"]) {
+                Some(line) => {
+                    self.repeated.insert(target, line.clone());
+                    vec![Event::Error(line)]
+                }
+                None => {
+                    self.repeated.remove(&target);
+                    Vec::new()
+                }
+            },
+            "Console.messageRepeatCountUpdated" => {
+                self.repeated.get(&target).cloned().map(Event::Error).into_iter().collect()
+            }
             _ => Vec::new(),
+        }
+    }
+}
+
+/// A console message of level error as a line of the visit's errors, worded as Chromium's: an
+/// uncaught exception or rejection is a page error, a `console.error` call lists its
+/// arguments, and any other message, such as a resource's 404, names its URL.
+fn error_line(message: &Value) -> Option<String> {
+    if message["level"] != "error" {
+        return None;
+    }
+    let text = message["text"].as_str().unwrap_or_default();
+    match message["source"].as_str() {
+        Some("javascript") => {
+            let text = text.strip_prefix("Unhandled Promise Rejection: ").unwrap_or(text);
+            Some(format!("page error: {text}"))
+        }
+        // The text holds the first argument alone.
+        Some("console-api") => {
+            // As Chromium's `remote_text`: a string, else the description, which NaN and the
+            // infinities have with a null value, else the value; null without either.
+            let part = |object: &Value| match (object.get("value"), object["description"].as_str())
+            {
+                (Some(Value::String(text)), _) => text.clone(),
+                (_, Some(description)) => description.to_owned(),
+                (Some(Value::Null), None) => "null".to_owned(),
+                (Some(value), None) => value.to_string(),
+                (None, None) if object["subtype"] == "null" => "null".to_owned(),
+                (None, None) => String::new(),
+            };
+            let parameters = message["parameters"].as_array();
+            let parts = parameters
+                .map(|parameters| parameters.iter().map(part).collect::<Vec<_>>().join(" "));
+            Some(format!("console error: {}", parts.as_deref().unwrap_or(text)))
+        }
+        _ => {
+            let url = message["url"].as_str().filter(|url| !url.is_empty());
+            let url = url.map(|url| format!(" ({url})")).unwrap_or_default();
+            Some(format!("console error: {text}{url}"))
         }
     }
 }

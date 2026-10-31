@@ -569,7 +569,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     setup.freeze_scripts = args.freeze_scripts;
     let opened: Vec<&str> = steps.as_ref().map_or(vec![&open], |steps| steps.urls().collect());
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
-    page::check_cookies(&setup, opened.into_iter().chain(listed))?;
+    page::check_cookies(&setup, engine, opened.into_iter().chain(listed))?;
     // What the engines cannot do exits 2 here, before a browser or server starts. Chromium
     // does all a run asks.
     let engines = [engine];

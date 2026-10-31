@@ -335,7 +335,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if args.cls {
         setup.scripts.push(cls::observe());
     }
-    page::check_cookies(&setup, [target.as_str()])?;
+    page::check_cookies(&setup, page::Engine::Chromium, [target.as_str()])?;
     let crops = match (&args.out, args.crops) {
         (Some(out), _) => {
             let out = img::shown(out)?;
