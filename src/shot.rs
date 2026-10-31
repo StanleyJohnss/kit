@@ -927,27 +927,52 @@ async fn capture(
     if !plan.all {
         return write_capture(&shots[0].0, warnings, plan, path, files);
     }
-    // The page's warnings go on the first match's line, and with numbered files a match file
-    // numbered after the last one is left from an earlier run.
+    // The page's warnings go on the first match's line, and the last one names the numbered
+    // files left from an earlier run.
     let count = shots.len();
     let slicing = plan.slice.is_some() || plan.look;
     let paths = match_paths(path, shots.iter().map(|(_, value)| value.as_deref()), slicing);
     for (index, ((bytes, _), file)) in shots.iter().zip(&paths).enumerate() {
         let mut warnings = if index == 0 { std::mem::take(&mut warnings) } else { Vec::new() };
-        let next = suffixed(path, &(count + 1).to_string());
-        if index + 1 == count && plan.name_attr.is_none() && next.exists() {
-            let name = next.file_name().unwrap_or_default().to_string_lossy();
-            warnings.push(format!("{name} and later matches are from an earlier run"));
+        if index + 1 == count
+            && let Some(leftover) = leftover(path, &paths)
+        {
+            warnings.push(leftover);
         }
         write_capture(bytes, warnings, plan, file, files)?;
     }
     Ok(())
 }
 
+/// The warning about the numbered match files this run did not write, `paths`, that an
+/// earlier one did: those up to the match count or the highest fallback number written, then
+/// the first after it, named with its later ones.
+fn leftover(path: &Path, paths: &[PathBuf]) -> Option<String> {
+    let written: HashSet<&PathBuf> = paths.iter().collect();
+    let numbered = |number: usize| suffixed(path, &number.to_string());
+    let name = |file: &Path| file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // A fallback takes at most one number past the matches' for each number a value took.
+    let count = paths.len();
+    let top = (count..=2 * count).filter(|&number| written.contains(&numbered(number))).max();
+    let top = top.unwrap_or(count);
+    let mut old: Vec<String> = (1..=top)
+        .map(numbered)
+        .filter(|file| !written.contains(file) && file.exists())
+        .map(|file| name(&file))
+        .collect();
+    let next = numbered(top + 1);
+    if next.exists() {
+        old.push(format!("{} and later matches", name(&next)));
+    }
+    let verb = if old.len() == 1 && !next.exists() { "is" } else { "are" };
+    (!old.is_empty()).then(|| format!("{} {verb} from an earlier run", old.join(", ")))
+}
+
 /// The files of the matches with `--all`, `<capture name>-<suffix>` next to it: the words of
-/// the `--name-attr` value, or the match's number for a match without one, with a value of no
-/// words, or one an earlier match took, then the next free number. With strips (`slicing`) a
-/// value ending in `-partN` would share a strip's file, so it gets a number too.
+/// the `--name-attr` value, cut to 60 bytes, or the match's number for a match without one,
+/// with a value of no letters or digits, or one an earlier match took, then the next free
+/// number. With strips (`slicing`) a value ending in `-partN` would share a strip's file, as
+/// the disk compares names, so it gets a number too.
 fn match_paths<'a>(
     path: &Path,
     values: impl Iterator<Item = Option<&'a str>>,
@@ -958,12 +983,20 @@ fn match_paths<'a>(
             !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
         })
     };
+    // 60 bytes, so a long stem of non-ASCII letters still leaves the file name under 255.
+    let cut = |name: String| {
+        let end = (0..=name.len().min(60)).rev().find(|&end| name.is_char_boundary(end));
+        name[..end.unwrap_or(0)].trim_end_matches('-').to_owned()
+    };
     let mut taken = HashSet::new();
     let mut paths = Vec::new();
     for (index, value) in values.enumerate() {
-        let named = value.map(|value| words(value).chars().take(60).collect::<String>());
+        let named = value.map(|value| cut(words(value)));
         let named = named.filter(|name| {
-            !name.is_empty() && !(slicing && strip(name)) && !taken.contains(&file_key(name))
+            let key = file_key(name);
+            name.chars().any(char::is_alphanumeric)
+                && !(slicing && strip(&key))
+                && !taken.contains(&key)
         });
         let suffix = named.unwrap_or_else(|| {
             let mut numbers = (index + 1..).map(|number| number.to_string());
@@ -1117,6 +1150,8 @@ async fn screenshot(
         // scroll to the match and its measure, so that the match is scrolled to and captured
         // where it was measured.
         let freeze = freeze(plan);
+        // The page's size bounds --pad, so it is measured only with one.
+        let padded = plan.pad > 0.0;
         let mut shots = Vec::new();
         for index in 0..count {
             let script = format!(
@@ -1126,12 +1161,13 @@ async fn screenshot(
   {freeze};
   element.scrollIntoViewIfNeeded(true);
   const box = element.getBoundingClientRect();
+  const size = {padded} ? {FULL_PAGE_SIZE} : [0, 0];
   const value = {attr} === null ? null : element.getAttribute({attr});
-  return [[box.x + scrollX, box.y + scrollY, box.width, box.height, ...{FULL_PAGE_SIZE}], value];
+  return [[box.x + scrollX, box.y + scrollY, box.width, box.height, ...size, scrollX, scrollY], value];
 }})()"
             );
-            let found: Option<([f64; 6], Option<String>)> = evaluate(page, script).await?;
-            let ([x, y, width, height, page_width, page_height], value) =
+            let found: Option<([f64; 8], Option<String>)> = evaluate(page, script).await?;
+            let ([x, y, width, height, page_width, page_height, scroll_x, scroll_y], value) =
                 found.ok_or_else(|| Stop::Failed(anyhow!("no element matches {selector}")))?;
             if width == 0.0 || height == 0.0 {
                 if plan.all {
@@ -1139,15 +1175,21 @@ async fn screenshot(
                 }
                 return Err(Stop::Failed(anyhow!("{selector} has no size")));
             }
-            // --pad stops at the page's edges and never cuts into the match.
-            let left = x.min((x - plan.pad).max(0.0));
-            let top = y.min((y - plan.pad).max(0.0));
-            let right = (x + width).max((x + width + plan.pad).min(page_width));
-            let bottom = (y + height).max((y + height + plan.pad).min(page_height));
-            let (width, height) = (right - left, bottom - top);
-            let area = Area::Page {
-                clip: enclosing(left, top, width, height),
-                beyond: !fits_view(width, height),
+            let area = if padded {
+                // --pad stops at the page's edges and never cuts into the match. The page was
+                // scrolled to the match alone, so the padding may reach past the viewport.
+                let left = x.min((x - plan.pad).max(0.0));
+                let top = y.min((y - plan.pad).max(0.0));
+                let right = (x + width).max((x + width + plan.pad).min(page_width));
+                let bottom = (y + height).max((y + height + plan.pad).min(page_height));
+                let inside = left >= scroll_x
+                    && top >= scroll_y
+                    && fits_view(right - scroll_x, bottom - scroll_y);
+                let clip = enclosing(left, top, right - left, bottom - top);
+                Area::Page { clip, beyond: !inside }
+            } else {
+                let clip = enclosing(x, y, width, height);
+                Area::Page { clip, beyond: !fits_view(width, height) }
             };
             shots.push((grab(page, plan, area).await?, value));
         }

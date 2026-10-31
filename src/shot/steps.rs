@@ -296,7 +296,7 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
             Action::Open(_)
             | Action::Pause(_)
             | Action::Js(_)
-            | Action::Shot(..)
+            | Action::Shot(_, None)
             | Action::Navigate(_)
             | Action::Viewport(..)
             | Action::Clock(_)
@@ -1347,7 +1347,13 @@ impl Run<'_> {
                               return true;";
                 let _: bool = find(page, Some(watch), target, script, deadline, None).await?;
             }
-            Action::Shot(name, selector) => self.shot(page, name, selector.as_deref()).await?,
+            Action::Shot(name, selector) => {
+                // A step's own element may show up a frame after the step before it.
+                if let Some(css) = selector {
+                    page::wait_visible(page, Some(watch), css, deadline).await?;
+                }
+                self.shot(page, name, selector.as_deref()).await?
+            }
             Action::Clock(clock) => self.set_clock(page, step, clock).await?,
             Action::Route(route) => page.route(route.clone()).await?,
             Action::Check(check) => {
