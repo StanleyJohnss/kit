@@ -1195,12 +1195,29 @@ fn hide_caret() -> String {
 /// constructed sheet. A sheet cannot be adopted by another document, so each frame's document
 /// gets its own, made by its own window.
 const HIDE_CARET: &str = "(openRoots) => {
+  // WebKit logs a security error for every read of a cross-origin frame's document, even
+  // inside try, so a frame whose URL has another origin is skipped before the read. A frame
+  // that navigated away from its src since may still log.
+  const reachable = (frame, document) => {
+    if (frame.hasAttribute('sandbox') && !frame.sandbox?.contains('allow-same-origin')) {
+      return false;
+    }
+    if (frame.localName !== 'object' && frame.hasAttribute('srcdoc')) return true;
+    const src = frame.localName === 'object' ? frame.data : frame.src;
+    if (!src || src === 'about:blank') return true;
+    try {
+      return new URL(src).origin === document.defaultView.location.origin;
+    } catch {
+      return false;
+    }
+  };
   const hide = (document) => {
     const sheet = new document.defaultView.CSSStyleSheet();
     sheet.replaceSync('*:not(#kit-caret.kit-caret) { caret-color: transparent !important; }');
     for (const root of openRoots(document)) {
       root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
       for (const frame of root.querySelectorAll('iframe, frame, object')) {
+        if (!reachable(frame, document)) continue;
         try {
           if (frame.contentDocument) hide(frame.contentDocument);
         } catch {}
