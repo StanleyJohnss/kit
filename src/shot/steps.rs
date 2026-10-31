@@ -840,7 +840,7 @@ pub async fn run(
         if schemes.len() > 1 {
             suffix.push_str(if view.dark { "-dark" } else { "-light" });
         }
-        suffix.push_str(browser.engine().suffix());
+        suffix.push_str(plan.engine.suffix());
         let name = format!("{}px{}", view.width, if view.dark { " dark" } else { "" });
         let view = Cell::new(view);
         let run = Run {

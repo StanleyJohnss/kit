@@ -559,13 +559,6 @@ impl<'a> From<&'a browser::Browser> for Browser<'a> {
 }
 
 impl Browser<'_> {
-    /// The engine the browser runs.
-    pub fn engine(self) -> Engine {
-        match self {
-            Browser::Chromium(_) => Engine::Chromium,
-        }
-    }
-
     /// A blank page in a fresh context, emulated as `view` and `setup`.
     async fn page(self, view: View, setup: &Setup) -> Result<Page> {
         match self {
@@ -1404,6 +1397,13 @@ pub struct Asks {
     pub redirects: Vec<String>,
 }
 
+/// A size or ratio in a message, to three decimals without trailing zeros: 0.3, not
+/// 0.30000000000000004.
+fn pixels(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 /// Exits 2 when one of `engines` cannot do what `asks` holds, naming every such ask.
 pub fn check(engines: &[Engine], asks: &Asks) -> Result<()> {
     if !engines.contains(&Engine::Webkit) {
@@ -1416,25 +1416,30 @@ pub fn check(engines: &[Engine], asks: &Asks) -> Result<()> {
         }
     };
     let whole = |value: f64| (value - value.round()).abs() < 1e-6;
+    let list = |values: [f64; 4]| values.map(pixels).join(",");
     if let Some(clip) = asks.clip {
-        let given = clip.map(|value| value.to_string()).join(",");
-        if !clip.iter().all(|&value| whole(value)) {
+        let given = list(clip);
+        // A clip fractional in CSS pixels is the one mistake, whatever the dpr makes of it.
+        let fractional = !clip.iter().all(|&value| whole(value));
+        if fractional {
             note(format!("--clip {given}: WebKit takes whole CSS pixels"));
         }
         for view in &asks.views {
             let device = clip.map(|value| value * view.dpr);
-            if !device.iter().all(|&value| whole(value)) {
+            if !fractional && !device.iter().all(|&value| whole(value)) {
                 note(format!(
                     "--clip {given} at dpr {} is {} device pixels: WebKit takes whole ones",
-                    view.dpr,
-                    device.map(|value| value.to_string()).join(",")
+                    pixels(view.dpr),
+                    list(device)
                 ));
             }
             if !crate::tools::MAC && device[2..].iter().any(|&side| side > WEBKIT_SIDE) {
                 note(format!(
                     "--clip {given} at dpr {} is {}x{} device pixels, past the {WEBKIT_SIDE} \
                      WebKit takes on Linux",
-                    view.dpr, device[2], device[3]
+                    pixels(view.dpr),
+                    pixels(device[2]),
+                    pixels(device[3])
                 ));
             }
         }
@@ -1444,9 +1449,13 @@ pub fn check(engines: &[Engine], asks: &Asks) -> Result<()> {
             let [width, height] = [view.width, view.height].map(|side| f64::from(side) * view.dpr);
             if width > WEBKIT_SIDE || height > WEBKIT_SIDE {
                 note(format!(
-                    "a {}x{} view at dpr {} is {width}x{height} device pixels, past the \
-                     {WEBKIT_SIDE} WebKit takes on Linux",
-                    view.width, view.height, view.dpr
+                    "a {}x{} view at dpr {} is {}x{} device pixels, past the {WEBKIT_SIDE} \
+                     WebKit takes on Linux",
+                    view.width,
+                    view.height,
+                    pixels(view.dpr),
+                    pixels(width),
+                    pixels(height)
                 ));
             }
         }
