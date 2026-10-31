@@ -1387,9 +1387,10 @@ impl Run<'_> {
             if !step.action.acts() {
                 continue;
             }
-            // A link or a form starts its navigation at once, so the next step waits for its page.
+            // A link or a form starts its navigation at once, so the next step waits for its page;
+            // a page that announced it is leaving, until its document request starts.
             let until = Instant::now() + Duration::from_millis(50);
-            while watch.pending().is_none() && Instant::now() < until {
+            while watch.pending().is_none() && (Instant::now() < until || watch.leaving()) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             // A move within the document brings no page to wait for, and on-open runs now. A move

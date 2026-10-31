@@ -709,6 +709,12 @@ struct Follow {
 }
 
 impl Follow {
+    /// Whether the event names the main frame of its target.
+    fn is_main(&self, target: &str, params: &Value) -> bool {
+        let frame = self.main.get(target).map(|(frame, _)| frame.as_str());
+        frame.is_some() && params["frameId"].as_str() == frame
+    }
+
     fn report(&mut self, state: &State, message: &Message) -> Vec<Event> {
         let params = &message.params;
         let target = message.target.clone().unwrap_or_default();
@@ -790,6 +796,17 @@ impl Follow {
                     self.provisional = None;
                 }
                 Vec::new()
+            }
+            // WebKit checks a navigation's policy as soon as it starts, before beforeunload
+            // runs and the document request goes out.
+            "Page.willCheckNavigationPolicy" if self.is_main(&target, params) => {
+                vec![Event::Leaving(true)]
+            }
+            "Page.didCheckNavigationPolicy" if params["cancel"] == true => {
+                if self.is_main(&target, params) { vec![Event::Leaving(false)] } else { Vec::new() }
+            }
+            "Page.navigatedWithinDocument" if self.is_main(&target, params) => {
+                vec![Event::Leaving(false)]
             }
             "Page.loadEventFired" => match self.main.get(&target) {
                 Some((frame, loader)) if params["frameId"].as_str() == Some(frame) => {

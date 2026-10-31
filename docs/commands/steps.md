@@ -279,7 +279,8 @@ http://localhost:4321/ during step 5 (click "button.save"))`, and a failed step 
 `390px, step 6 (click "#send"): no element with #send showed up (after the page navigated to
 ... during step 5 (...))`. A navigation that brings no page, such as a `mailto:` link, changes
 nothing: a step it cut short runs again on the same page. After a step that acts, kit waits 50
-ms for its navigation to start, so the steps that run before a later navigation starts see the
+ms for its navigation to start, and with WebKit up to 2 s more while the page has announced it
+is leaving (its `beforeunload` still running), so the steps that run before a later navigation starts see the
 page it replaces, as a loading state does: before a `shot` of the new page, wait for it with
 `wait = "CSS"` or `expect-url`.
 
