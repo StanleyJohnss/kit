@@ -589,17 +589,18 @@ fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -
 /// untracked files under them, which the deploy leaves out. With a `build` the working tree
 /// must be clean; a `publish` directory leaves nothing out.
 fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool> {
-    // In a sub-project git runs in its folder, `prefix` below the toplevel: git archive packs
-    // that folder alone since git 2.41, and an untracked one as an empty release.
+    // In a sub-project git runs in its folder, `prefix` below the toplevel. Before 2.41 git
+    // archive run there applied .gitattributes and paths outside it wrongly. An untracked
+    // folder would go up as an empty release; a publish directory is packed from disk.
     let prefix = git(root, &["rev-parse", "--show-prefix"])?;
     if !prefix.is_empty() {
         if !git_since(root, (2, 41))? {
-            return Err(usage(
-                "kit deploy in a sub-project needs git 2.41 or later, whose git archive packs \
-                 the folder it runs in",
+            return Err(missing(
+                "kit deploy in a sub-project needs git 2.41 or later, whose git archive applies \
+                 .gitattributes and paths in a subdirectory correctly",
             ));
         }
-        if git(root, &["cat-file", "-e", "HEAD:./"]).is_err() {
+        if target.publish.is_none() && git(root, &["cat-file", "-e", "HEAD:./"]).is_err() {
             return Err(usage(format!("{prefix} is not in HEAD: commit the sub-project first")));
         }
     }
@@ -2848,7 +2849,8 @@ exit "$code"
         assert!(!check_head(&sub, &paths(&[":!app"]), &|_| {}).unwrap());
         // A path that reaches outside the folder exits 2 before the host.
         for outside in ["../top", ":/top", ":(top)top"] {
-            assert!(check_head(&sub, &paths(&[outside]), &|_| {}).is_err(), "{outside}");
+            let error = check_head(&sub, &paths(&[outside]), &|_| {}).unwrap_err().to_string();
+            assert!(error.ends_with("reaches outside the project's folder"), "{outside}: {error}");
         }
         // The release holds the folder alone, and its paths are relative to it.
         let all = plain();
@@ -2867,7 +2869,8 @@ exit "$code"
         // A sub-project HEAD lacks would go up as an empty release.
         fs::create_dir_all(repo.join("new")).unwrap();
         fs::write(repo.join("new/page"), "new").unwrap();
-        assert!(check_head(&repo.join("new"), &plain(), &|_| {}).is_err());
+        let error = check_head(&repo.join("new"), &plain(), &|_| {}).unwrap_err().to_string();
+        assert!(error.ends_with("commit the sub-project first"), "{error}");
         // A change inside it counts.
         fs::write(sub.join("app/page"), "changed").unwrap();
         assert!(check_head(&sub, &target, &|_| {}).unwrap());
