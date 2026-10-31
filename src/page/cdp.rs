@@ -29,9 +29,9 @@ use chromiumoxide::cdp::browser_protocol::input::{
 };
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    EventResponseReceived, InitiatorType, ResourceType, Response, SetCacheDisabledParams,
-    SetCookiesParams,
+    CookieParam, ErrorReason, EventDataReceived, EventLoadingFailed, EventLoadingFinished,
+    EventRequestWillBeSent, EventResponseReceived, InitiatorType, ResourceType, Response,
+    SetCacheDisabledParams, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
@@ -766,7 +766,31 @@ impl Tab {
             Event::Response { url: response.url.clone(), status }
         };
         let responses = page.event_listener::<EventResponseReceived>().await?;
-        let responses = responses.map(move |event| Some(response(&event.response)));
+        let responses = responses.flat_map(move |event| {
+            // Chromium ends a fetch or XHR only once the page reads its body; its length lets
+            // Net end it when the whole body came.
+            let fetch = matches!(event.r#type, ResourceType::Fetch | ResourceType::Xhr);
+            let headers = event.response.headers.inner().as_object();
+            let header = |wanted: &str| {
+                let headers = headers?;
+                let (_, value) =
+                    headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(wanted))?;
+                value.as_str().map(str::trim)
+            };
+            // Without a Content-Encoding the body bytes Chromium counts are the ones sent.
+            let plain = header("Content-Encoding")
+                .is_none_or(|coding| coding.is_empty() || coding.eq_ignore_ascii_case("identity"));
+            let length = header("Content-Length").filter(|_| fetch && plain);
+            let length = length.and_then(|length| length.parse::<u64>().ok());
+            let id = event.request_id.inner().clone();
+            let length = length.map(|bytes| Event::Length { id, bytes });
+            futures::stream::iter([Some(response(&event.response)), length])
+        });
+        let data = page.event_listener::<EventDataReceived>().await?.map(|event| {
+            // The body's bytes: encodedDataLength also counts HTTP/2 and QUIC framing.
+            let bytes = u64::try_from(event.data_length).unwrap_or_default();
+            (bytes > 0).then(|| Event::Data { id: event.request_id.inner().clone(), bytes })
+        });
         // A redirect's response comes only with the request it redirects to. Chromium's own
         // redirects, such as an HSTS upgrade, say why in Non-Authoritative-Reason: no server
         // sent them.
@@ -816,6 +840,7 @@ impl Tab {
             failed.boxed(),
             finished.boxed(),
             responses.boxed(),
+            data.boxed(),
             redirects.boxed(),
             lifecycle.boxed(),
             thrown.boxed(),

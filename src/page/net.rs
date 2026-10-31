@@ -28,6 +28,19 @@ pub enum Event {
         document: bool,
     },
     Finished(String),
+    /// The response to a `fetch` or XHR came with a Content-Length of this many bytes, and
+    /// no Content-Encoding.
+    /// Chromium ends such a request only once the page reads its body, so one whose whole body
+    /// came (`Data`) counts as ended.
+    Length {
+        id: String,
+        bytes: u64,
+    },
+    /// This many bytes of a request's body came.
+    Data {
+        id: String,
+        bytes: u64,
+    },
     /// A request failed with a network error, such as `net::ERR_EMPTY_RESPONSE`. `document`: a
     /// document request. A failure does not name its frame, so Net keeps the error only of a
     /// request its `Request` showed to be a document request of the main frame.
@@ -66,6 +79,10 @@ pub struct Net {
     early: HashMap<String, String>,
     /// The requests in flight, with the document that made each.
     in_flight: HashMap<String, String>,
+    /// The Content-Length of the fetch and XHR requests not yet ended, and the bytes of each
+    /// request's body that came, either of which may come first.
+    length: HashMap<String, u64>,
+    got: HashMap<String, u64>,
     /// The requests a route holds, which do not keep the network busy.
     held: HashSet<String>,
     /// When the set of requests that keep the network busy last changed.
@@ -122,6 +139,16 @@ impl Net {
                 }
             }
             Event::Finished(id) => self.end(id),
+            // A report that comes after the request's end leaves nothing behind.
+            Event::Length { id, .. } | Event::Data { id, .. } if self.ended.contains(&id) => {}
+            Event::Length { id, bytes } => {
+                self.length.insert(id.clone(), bytes);
+                self.whole(id);
+            }
+            Event::Data { id, bytes } => {
+                *self.got.entry(id.clone()).or_default() += bytes;
+                self.whole(id);
+            }
             Event::Failed { id, error, document } => {
                 // A request in flight but not among the documents is another frame's.
                 let main = self.documents.iter().any(|(request, ..)| *request == id);
@@ -140,7 +167,18 @@ impl Net {
         }
     }
 
+    /// Ends a fetch or XHR once its whole body came, though the page has not read it.
+    fn whole(&mut self, id: String) {
+        let Some(length) = self.length.get(&id) else { return };
+        // An empty body sends no part.
+        if self.got.get(&id).copied().unwrap_or_default() >= *length {
+            self.end(id);
+        }
+    }
+
     fn end(&mut self, id: String) {
+        self.length.remove(&id);
+        self.got.remove(&id);
         if self.in_flight.remove(&id).is_some() {
             self.touch(&id);
         }

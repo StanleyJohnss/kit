@@ -937,13 +937,30 @@ fn print(json: bool, probes: &[Probe], styles: &[String]) -> Result<()> {
         }
         for warning in &probe.warnings {
             // A warning both engines raised at the width names neither. Each prints once, at the
-            // first width that has it: an untagged one once in all, a tagged one once per engine.
-            let other = |it: &Probe| it.engine != probe.engine && it.width == probe.width;
-            let both = probes.iter().any(|it| other(it) && it.warnings.contains(warning));
-            let engine = (!both).then_some(probe.engine);
+            // first width that has it, naming every width that has it: an untagged one once in
+            // all, a tagged one once per engine.
+            // The engine that alone raised the warning at a probe's width, or None for both.
+            let alone = |it: &Probe| {
+                let other = |o: &Probe| o.engine != it.engine && o.width == it.width;
+                let both = probes.iter().any(|o| other(o) && o.warnings.contains(warning));
+                (!both).then_some(it.engine)
+            };
+            let engine = alone(probe);
             if warned.insert((engine, warning)) {
-                let at = if both { probe.width.to_string() } else { width.to_owned() };
-                println!("{at} warning: {}", short(warning));
+                let mut widths: Vec<String> = Vec::new();
+                for it in probes.iter().filter(|it| it.warnings.contains(warning)) {
+                    let width = it.width.to_string();
+                    if alone(it) == engine && !widths.contains(&width) {
+                        widths.push(width);
+                    }
+                }
+                // With two engines a probe's label names its engine after the width.
+                let tag = match engine {
+                    Some(_) => probe.label.split_once(' ').map(|(_, tag)| format!(" {tag}")),
+                    None => None,
+                };
+                let (widths, tag) = (widths.join(","), tag.unwrap_or_default());
+                println!("{widths}{tag} warning: {}", short(warning));
             }
         }
     }
