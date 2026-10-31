@@ -170,8 +170,9 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(_) if STDOUT_GONE.load(Ordering::Relaxed) => {
             // The reader of stdout went away (`kit … | head`): the destructors have run on the
-            // way out, so end as grep and cat do, by SIGPIPE, or with its shell status 141 when
-            // an inherited mask keeps the signal pending.
+            // way out, so end as grep and cat do, by SIGPIPE, unblocked first in case an
+            // inherited mask blocks it. The status is the shell's for that death, should the
+            // signal still not end kit.
             unsafe {
                 let mut set: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut set);
@@ -207,6 +208,7 @@ fn quiet_broken_pipe() {
             STDOUT_GONE.store(true, Ordering::Relaxed);
             return;
         }
+        journal::keep(&info.to_string());
         default(info)
     }));
 }

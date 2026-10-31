@@ -1522,13 +1522,14 @@ fn remove_runtime(task: &Task, cwd: &Path, worktree_stays: bool, others: &[PathB
         step("kept", relative, Some(format!("{branch} is checked out in {}", path.display())))
     } else if resolved(cwd).starts_with(resolved(&runtime)) {
         step("kept", relative, Some("the current directory is inside it".into()))
-    } else if link(&root.join("runtime")) || link(&runtime) {
-        // git check-ignore refuses a path beyond a symbolic link.
+    } else if link(&root.join("runtime")) || link(&root.join("runtime").join(&task.name)) {
+        // Without the trailing slash, which lstat would follow. git check-ignore refuses a
+        // path beyond a symbolic link.
         step("kept", relative, Some("a symbolic link".into()))
-    } else if let Some(reason) = holds_checkout(root, &runtime) {
-        step("kept", relative, Some(reason))
     } else if git(root, &["check-ignore", "-q", &relative]).is_err() {
         step("kept", relative, Some("git does not ignore it".into()))
+    } else if let Some(reason) = holds_checkout(root, &runtime) {
+        step("kept", relative, Some(reason))
     } else {
         match fs::remove_dir_all(&runtime) {
             Ok(()) => step("deleted", relative, None),
