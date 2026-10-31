@@ -1522,17 +1522,53 @@ fn remove_runtime(task: &Task, cwd: &Path, worktree_stays: bool, others: &[PathB
         step("kept", relative, Some(format!("{branch} is checked out in {}", path.display())))
     } else if resolved(cwd).starts_with(resolved(&runtime)) {
         step("kept", relative, Some("the current directory is inside it".into()))
-    } else if link(&root.join("runtime")) || link(&runtime) {
-        // git check-ignore refuses a path beyond a symbolic link.
+    } else if link(&root.join("runtime")) || link(&root.join("runtime").join(&task.name)) {
+        // Without the trailing slash, which lstat would follow. git check-ignore refuses a
+        // path beyond a symbolic link.
         step("kept", relative, Some("a symbolic link".into()))
     } else if git(root, &["check-ignore", "-q", &relative]).is_err() {
         step("kept", relative, Some("git does not ignore it".into()))
+    } else if let Some(reason) = holds_checkout(root, &runtime) {
+        step("kept", relative, Some(reason))
     } else {
         match fs::remove_dir_all(&runtime) {
             Ok(()) => step("deleted", relative, None),
             Err(error) => step("kept", relative, Some(error.to_string())),
         }
     }
+}
+
+/// Why `dir` must stay because it holds a git checkout with work of its own: a `.git` at it or
+/// up to two levels below (another branch's worktree or a clone an agent made at runtime/NAME),
+/// or a worktree of this repository git lists anywhere inside it. A listed worktree whose
+/// folder is gone does not count.
+fn holds_checkout(root: &Path, dir: &Path) -> Option<String> {
+    let mut level = vec![dir.to_owned()];
+    for depth in 0..3 {
+        let mut next = Vec::new();
+        for folder in level {
+            if fs::symlink_metadata(folder.join(".git")).is_ok() {
+                return Some(format!("it holds the git checkout {}", folder.display()));
+            }
+            if depth == 2 {
+                continue;
+            }
+            for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    next.push(entry.path());
+                }
+            }
+        }
+        level = next;
+    }
+    let dir = resolved(dir);
+    let Ok(list) = worktrees(root) else {
+        return Some("git cannot list the worktrees".into());
+    };
+    let inside = list.into_iter().skip(1).find(|worktree| {
+        fs::symlink_metadata(&worktree.path).is_ok() && resolved(&worktree.path).starts_with(&dir)
+    })?;
+    Some(format!("it holds the worktree {}", inside.path.display()))
 }
 
 /// What `task sync` did: `commits` of `onto` at `sha` merged into `branch`, changing `files`, or
@@ -2454,6 +2490,19 @@ mod tests {
         let (local, remote) = fixture.branches();
         assert!(local.is_empty() && !remote.contains("t1"));
         assert!(!fixture.worktree.exists() && !fixture.task.root.join("runtime/t1").exists());
+    }
+
+    #[test]
+    fn runtime_holding_another_worktree_stays() {
+        let fixture = fixture("drop-runtime-worktree", false);
+        let root = &fixture.task.root;
+        fs::remove_dir_all(root.join("runtime/t1")).unwrap();
+        run(root, &["worktree", "add", "-q", "-b", "other", "runtime/t1", "main"]);
+        fs::write(root.join("runtime/t1/draft"), "unsaved").unwrap();
+        let steps = discard(&fixture.task, &fixture.dir, &Base::Origin, closed).unwrap();
+        let last = steps.last().unwrap();
+        assert_eq!((last.action, last.what.as_str()), ("kept", "runtime/t1/"));
+        assert!(root.join("runtime/t1/draft").exists());
     }
 
     #[test]

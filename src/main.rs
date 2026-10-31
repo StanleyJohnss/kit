@@ -57,6 +57,7 @@ mod webkit;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -164,6 +165,55 @@ pub struct Ctx {
 }
 
 fn main() -> ExitCode {
+    quiet_broken_pipe();
+    match std::panic::catch_unwind(kit_main) {
+        Ok(code) => code,
+        Err(_) if STDOUT_GONE.load(Ordering::Relaxed) => {
+            // The reader of stdout went away (`kit … | head`): the destructors have run on the
+            // way out, so end as grep and cat do, by SIGPIPE, unblocked first in case an
+            // inherited mask blocks it. The status is the shell's for that death, should the
+            // signal still not end kit.
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGPIPE);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                libc::raise(libc::SIGPIPE);
+            }
+            ExitCode::from(141)
+        }
+        Err(panic) => {
+            // A crash is the call most worth filing with `kit issue file --last`.
+            journal::finish(101);
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
+/// Set when `println!` panicked because stdout's reader is gone.
+static STDOUT_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Rust ignores SIGPIPE, so `println!` into a closed pipe panics with EPIPE. On the main thread
+/// that panic unwinds silently instead of printing a backtrace notice, and `main` ends by
+/// SIGPIPE; another thread's still prints, since only `main` acts on it. The match is on std's
+/// message, the only place the error kind shows.
+fn quiet_broken_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload_as_str().unwrap_or_default();
+        let epipe = format!("(os error {})", libc::EPIPE);
+        let main = std::thread::current().name() == Some("main");
+        if main && message.starts_with("failed printing to stdout") && message.ends_with(&epipe) {
+            STDOUT_GONE.store(true, Ordering::Relaxed);
+            return;
+        }
+        journal::keep(&info.to_string());
+        default(info)
+    }));
+}
+
+fn kit_main() -> ExitCode {
     let cli = Cli::parse();
     let ctx = Ctx::new(&cli);
     // The journal feeds kit issue file --last, so that call stays out of it; the keeper is not

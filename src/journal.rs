@@ -84,6 +84,11 @@ impl Place {
 pub fn eprint(args: fmt::Arguments) {
     let text = args.to_string();
     let _ = writeln!(io::stderr().lock(), "{text}");
+    keep(&text);
+}
+
+/// Keeps text that went to stderr another way, such as a panic's message, for the journal.
+pub fn keep(text: &str) {
     let Ok(mut tail) = TAIL.lock() else { return };
     for line in text.lines() {
         if tail.len() == LINES {
