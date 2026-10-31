@@ -810,10 +810,14 @@ pub fn lineage() -> Vec<i32> {
     chain
 }
 
-/// Every process of the machine from `ps`, which every Mac has, as pid, parent, user and
-/// command line; ps itself is left out. `ww` keeps the command line whole without a terminal.
+/// A process from `ps`: pid, parent, user and command line.
 #[cfg(target_os = "macos")]
-fn ps() -> Result<Vec<(i32, i32, u32, Vec<u8>)>> {
+type PsRow = (i32, i32, u32, Vec<u8>);
+
+/// Every process of the machine from `ps`, which every Mac has; ps itself is left out. `ww`
+/// keeps the command line whole without a terminal.
+#[cfg(target_os = "macos")]
+fn ps() -> Result<Vec<PsRow>> {
     let child = Command::new("ps")
         .args(["-axww", "-o", "pid=,ppid=,uid=,command="])
         .stdin(Stdio::null())
@@ -897,7 +901,8 @@ pub fn start_time(pid: i32) -> Option<u64> {
     info(pid).map(|info| info.started)
 }
 
-/// How long process `pid` has run.
+/// How long process `pid` has run; only `kit slots` on Linux asks.
+#[cfg(target_os = "linux")]
 pub fn running_for(pid: i32) -> Option<Duration> {
     since_start(start_time(pid)?)
 }
