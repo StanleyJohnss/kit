@@ -24,7 +24,7 @@ use url::Url;
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{Fail, cut, missing, print_json, short, usage};
-use crate::page::{self, Load, Setup, Stop, evaluate};
+use crate::page::{self, Launch, Load, Setup, Stop, evaluate};
 use crate::{dev, origin, probe, process, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, allow, exclude, dashes}` and
@@ -501,7 +501,7 @@ impl Browsing {
     fn check_settings(&self) -> Result<()> {
         let probe = || -> Result<Checked> {
             let _slot = slot::browser(self.timeout)?;
-            page::run(&self.chromium.path, self.timeout, async |browser| {
+            page::run(Launch::Chromium(&self.chromium.path, self.timeout), async |browser| {
                 let view = View::new(self.widths[0], 900, None, false, false);
                 let deadline = Instant::now() + self.timeout;
                 page::retry(browser, view, &self.setup, deadline, async |page| {
@@ -554,124 +554,125 @@ fn browse(
     let live: Vec<String> =
         live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
     let slot = slot::browser(timeout)?;
-    let (mut reports, found) = page::run(&chromium.path, timeout, async |browser| {
-        let (mut reports, mut founds) = (Vec::new(), Vec::new());
-        for url in &urls {
-            let mut load = Load {
-                url: url.to_string(),
-                wait_for: None,
-                wait_js: None,
-                settle: page::SETTLE,
-                timeout,
-                setup: setup.clone(),
-            };
-            load.setup.scripts.extend([AXE.to_owned(), FAILED_IMAGES.to_owned()]);
-            let mut report = Report::new(bare(url).as_str());
-            let mut found = Found { home: live.clone(), ..Found::default() };
-            // Each axe line with the widths that found it, and the widths audited.
-            let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
-            // The viewport tag is asked about once, at the first phone width.
-            let mut viewport_asked = false;
-            for &width in &widths {
-                let phone = width < browser::PHONE;
-                let ask_viewport = phone && !viewport_asked;
-                let view = View::new(width, 900, None, phone, false);
-                let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
-                let visit = page::visit(browser, &load, view, async |page| {
-                    let checked = checked(evaluate(page, script.clone()).await?)?;
-                    let overflow = probe::overflow(page).await?;
-                    let no_viewport =
-                        ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
-                    // A failed audit, such as the page's own axe-core already running, is one
-                    // problem and keeps what the width found.
-                    let axe: Vec<String> = match evaluate(page, AUDIT.to_owned()).await {
-                        Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
-                        axe => axe?,
-                    };
-                    let own: Vec<String> = match &hatch {
-                        Some(hatch) => evaluate(page, hatch.clone()).await?,
-                        None => vec![],
-                    };
-                    Ok((checked, overflow, no_viewport, axe, own))
-                });
-                let visit = match visit.await {
-                    Ok(visit) => visit,
-                    // A setting Chromium refused, such as the time zone, is no problem of the
-                    // page: it stops the check with exit 2.
-                    Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
-                        return Err(error);
-                    }
-                    Err(error) => {
-                        report.problems.push(format!("{width} {error:#}"));
-                        break;
-                    }
+    let (mut reports, found) =
+        page::run(Launch::Chromium(&chromium.path, timeout), async |browser| {
+            let (mut reports, mut founds) = (Vec::new(), Vec::new());
+            for url in &urls {
+                let mut load = Load {
+                    url: url.to_string(),
+                    wait_for: None,
+                    wait_js: None,
+                    settle: page::SETTLE,
+                    timeout,
+                    setup: setup.clone(),
                 };
-                let (mut checked, overflow, no_viewport, axe, script) = visit.value;
-                for (href, link) in checked.links.drain(..) {
-                    if !found.links.iter().any(|(known, _)| *known == href) {
-                        found.links.push((href, link));
+                load.setup.scripts.extend([AXE.to_owned(), FAILED_IMAGES.to_owned()]);
+                let mut report = Report::new(bare(url).as_str());
+                let mut found = Found { home: live.clone(), ..Found::default() };
+                // Each axe line with the widths that found it, and the widths audited.
+                let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
+                // The viewport tag is asked about once, at the first phone width.
+                let mut viewport_asked = false;
+                for &width in &widths {
+                    let phone = width < browser::PHONE;
+                    let ask_viewport = phone && !viewport_asked;
+                    let view = View::new(width, 900, None, phone, false);
+                    let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
+                    let visit = page::visit(browser, &load, view, async |page| {
+                        let checked = checked(evaluate(page, script.clone()).await?)?;
+                        let overflow = probe::overflow(page).await?;
+                        let no_viewport =
+                            ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
+                        // A failed audit, such as the page's own axe-core already running, is one
+                        // problem and keeps what the width found.
+                        let axe: Vec<String> = match evaluate(page, AUDIT.to_owned()).await {
+                            Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
+                            axe => axe?,
+                        };
+                        let own: Vec<String> = match &hatch {
+                            Some(hatch) => evaluate(page, hatch.clone()).await?,
+                            None => vec![],
+                        };
+                        Ok((checked, overflow, no_viewport, axe, own))
+                    });
+                    let visit = match visit.await {
+                        Ok(visit) => visit,
+                        // A setting Chromium refused, such as the time zone, is no problem of the
+                        // page: it stops the check with exit 2.
+                        Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            report.problems.push(format!("{width} {error:#}"));
+                            break;
+                        }
+                    };
+                    let (mut checked, overflow, no_viewport, axe, script) = visit.value;
+                    for (href, link) in checked.links.drain(..) {
+                        if !found.links.iter().any(|(known, _)| *known == href) {
+                            found.links.push((href, link));
+                        }
+                    }
+                    found.og = found.og.or(checked.og.take());
+                    if found.at.is_none() {
+                        found.at = Url::parse(&checked.url).ok();
+                    }
+                    for origin in checked.home.drain(..) {
+                        once(&mut found.home, origin);
+                    }
+                    // A page that answered 404 is no link that resolves; status 0 is unknown.
+                    if checked.status == 0 || (200..300).contains(&checked.status) {
+                        once(&mut found.loaded, report.url.clone());
+                        once(&mut found.loaded, checked.url.clone());
+                    }
+                    if report.status.is_none() && checked.status != 0 {
+                        report.status = Some(checked.status);
+                        if checked.status != 200 {
+                            report.problems.push(format!("status {}", checked.status));
+                        }
+                    }
+                    // A page that is missing or failing logs its own load as a console error too,
+                    // with the URL it ended up at after redirects.
+                    let own = [format!("({url})"), format!("({})", checked.url)];
+                    let failed = report.status.is_some_and(|status| status != 200);
+                    let errors = visit.errors.into_iter().filter(|error| {
+                        !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
+                    });
+                    let overflow = overflow.map(|line| format!("{width} {line}"));
+                    for problem in errors.chain(checked.problems).chain(overflow).chain(script) {
+                        once(&mut report.problems, problem);
+                    }
+                    for warning in visit.warnings {
+                        once(&mut report.warnings, warning);
+                    }
+                    // A missing or failing page, such as a bare 404, needs no viewport tag, and a
+                    // later phone width asks again; status 0 is unknown, as for file://.
+                    let usable = checked.status == 0 || (200..300).contains(&checked.status);
+                    viewport_asked |= ask_viewport && usable;
+                    if no_viewport && usable {
+                        once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
+                    }
+                    if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
+                        audited.push(width);
+                    }
+                    // One line per rule, with the first width's elements: the count of elements
+                    // and the first of them often differ between widths.
+                    for line in axe {
+                        match found_axe.iter_mut().find(|(found, _)| group(found) == group(&line)) {
+                            Some((_, at)) if at.last() != Some(&width) => at.push(width),
+                            Some(_) => {}
+                            None => found_axe.push((line, vec![width])),
+                        }
                     }
                 }
-                found.og = found.og.or(checked.og.take());
-                if found.at.is_none() {
-                    found.at = Url::parse(&checked.url).ok();
+                for (line, at) in found_axe {
+                    once(&mut report.problems, at_widths(line, &at, &audited));
                 }
-                for origin in checked.home.drain(..) {
-                    once(&mut found.home, origin);
-                }
-                // A page that answered 404 is no link that resolves; status 0 is unknown.
-                if checked.status == 0 || (200..300).contains(&checked.status) {
-                    once(&mut found.loaded, report.url.clone());
-                    once(&mut found.loaded, checked.url.clone());
-                }
-                if report.status.is_none() && checked.status != 0 {
-                    report.status = Some(checked.status);
-                    if checked.status != 200 {
-                        report.problems.push(format!("status {}", checked.status));
-                    }
-                }
-                // A page that is missing or failing logs its own load as a console error too,
-                // with the URL it ended up at after redirects.
-                let own = [format!("({url})"), format!("({})", checked.url)];
-                let failed = report.status.is_some_and(|status| status != 200);
-                let errors = visit.errors.into_iter().filter(|error| {
-                    !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
-                });
-                let overflow = overflow.map(|line| format!("{width} {line}"));
-                for problem in errors.chain(checked.problems).chain(overflow).chain(script) {
-                    once(&mut report.problems, problem);
-                }
-                for warning in visit.warnings {
-                    once(&mut report.warnings, warning);
-                }
-                // A missing or failing page, such as a bare 404, needs no viewport tag, and a
-                // later phone width asks again; status 0 is unknown, as for file://.
-                let usable = checked.status == 0 || (200..300).contains(&checked.status);
-                viewport_asked |= ask_viewport && usable;
-                if no_viewport && usable {
-                    once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
-                }
-                if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
-                    audited.push(width);
-                }
-                // One line per rule, with the first width's elements: the count of elements
-                // and the first of them often differ between widths.
-                for line in axe {
-                    match found_axe.iter_mut().find(|(found, _)| group(found) == group(&line)) {
-                        Some((_, at)) if at.last() != Some(&width) => at.push(width),
-                        Some(_) => {}
-                        None => found_axe.push((line, vec![width])),
-                    }
-                }
+                reports.push(report);
+                founds.push(found);
             }
-            for (line, at) in found_axe {
-                once(&mut report.problems, at_widths(line, &at, &audited));
-            }
-            reports.push(report);
-            founds.push(found);
-        }
-        anyhow::Ok((reports, founds))
-    })??;
+            anyhow::Ok((reports, founds))
+        })??;
     drop(slot);
     fetched(base, &mut reports, found, &skip, &setup, timeout)?;
     if let Some(first) = reports.first_mut() {

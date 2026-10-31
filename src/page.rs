@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use crate::browser::{self, View};
 use crate::output::usage;
 use crate::project::{Project, absolute};
+use crate::{tools, webkit};
 
 pub mod cdp;
 pub mod clock;
@@ -546,10 +547,18 @@ impl From<CdpError> for Stop {
     }
 }
 
+/// What a WebKit page cannot do yet: kit drives it for navigation and scripts alone so far.
+const NOT_YET: &str = "not yet under WebKit";
+
+fn not_yet(what: &str) -> anyhow::Error {
+    anyhow!("{what}: {NOT_YET}")
+}
+
 /// The browser a command's pages open in.
 #[derive(Clone, Copy)]
 pub enum Browser<'a> {
     Chromium(&'a browser::Browser),
+    Webkit(&'a webkit::Browser),
 }
 
 impl<'a> From<&'a browser::Browser> for Browser<'a> {
@@ -566,17 +575,34 @@ impl Browser<'_> {
                 let driver = Driver::Chromium(browser.page(view, setup).await?);
                 Ok(Page { driver, routes: Routing::default() })
             }
+            Browser::Webkit(browser) => {
+                let driver = Driver::Webkit(browser.page(view, setup).await?);
+                Ok(Page { driver, routes: Routing::default() })
+            }
         }
     }
 }
 
-/// Runs `work` with the shared Chromium at `chromium`, as `browser::run` does.
-pub fn run<T>(
-    chromium: &Path,
-    timeout: Duration,
-    work: impl AsyncFnOnce(Browser<'_>) -> T,
-) -> Result<T> {
-    browser::run(chromium, timeout, &[], async |browser| work(Browser::Chromium(browser)).await)
+/// The browser `run` starts.
+pub enum Launch<'a> {
+    /// The shared Chromium at this path, as `browser::run` starts it; the timeout bounds its
+    /// start and each call kit makes to it on its own.
+    Chromium(&'a Path, Duration),
+    /// A WebKit of the call's own, the build `tools::webkit` found; the command's deadline
+    /// bounds its start and each call kit makes on its own.
+    Webkit(&'a tools::Found, Instant),
+}
+
+/// Runs `work` with the browser `launch` names.
+pub fn run<T>(launch: Launch<'_>, work: impl AsyncFnOnce(Browser<'_>) -> T) -> Result<T> {
+    match launch {
+        Launch::Chromium(path, timeout) => {
+            browser::run(path, timeout, &[], async |browser| work(browser.into()).await)
+        }
+        Launch::Webkit(found, deadline) => {
+            webkit::run(found, deadline, async |browser| work(Browser::Webkit(browser)).await)
+        }
+    }
 }
 
 /// A page in a context of its own, in whichever browser the command runs.
@@ -588,6 +614,7 @@ pub struct Page {
 
 enum Driver {
     Chromium(cdp::Tab),
+    Webkit(webkit::Tab),
 }
 
 /// The document a page's main frame shows: its URL with the #fragment, and the loader that
@@ -627,6 +654,7 @@ impl Page {
     pub fn cdp(&self) -> Result<&chromiumoxide::Page, Stop> {
         match &self.driver {
             Driver::Chromium(tab) => Ok(&tab.page),
+            Driver::Webkit(_) => Err(Stop::Failed(not_yet("this Chromium-only step"))),
         }
     }
 
@@ -634,6 +662,7 @@ impl Page {
     pub async fn url(&self) -> Option<String> {
         match &self.driver {
             Driver::Chromium(tab) => tab.page.url().await.ok().flatten(),
+            Driver::Webkit(tab) => tab.url(),
         }
     }
 
@@ -641,6 +670,9 @@ impl Page {
     pub async fn close(self, browser: Browser<'_>) {
         match (self.driver, browser) {
             (Driver::Chromium(tab), Browser::Chromium(browser)) => tab.close(browser).await,
+            (Driver::Webkit(tab), _) => tab.close().await,
+            // A page closes in the browser it opened in.
+            (Driver::Chromium(_), Browser::Webkit(_)) => {}
         }
     }
 
@@ -649,6 +681,7 @@ impl Page {
     pub async fn evaluate(&self, expression: String) -> Result<serde_json::Value, (Stop, bool)> {
         match &self.driver {
             Driver::Chromium(tab) => tab.evaluate(expression).await,
+            Driver::Webkit(tab) => tab.evaluate(expression).await,
         }
     }
 
@@ -656,6 +689,8 @@ impl Page {
     pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.set_cookies(cookies).await,
+            Driver::Webkit(_) if cookies.is_empty() => Ok(()),
+            Driver::Webkit(_) => Err(not_yet("[page] cookies")),
         }
     }
 
@@ -664,6 +699,7 @@ impl Page {
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.goto(url, deadline).await,
+            Driver::Webkit(tab) => tab.goto(url, deadline).await,
         }
     }
 
@@ -672,6 +708,7 @@ impl Page {
     pub async fn shown(&self, deadline: Instant) -> Option<Result<Shown, Stop>> {
         match &self.driver {
             Driver::Chromium(tab) => tab.shown(deadline).await,
+            Driver::Webkit(tab) => tab.shown(deadline).await,
         }
     }
 
@@ -679,6 +716,7 @@ impl Page {
     pub async fn resize(&self, view: View) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.resize(view).await,
+            Driver::Webkit(_) => Err(not_yet("changing the viewport")),
         }
     }
 
@@ -686,6 +724,7 @@ impl Page {
     pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.capture(area, grab).await,
+            Driver::Webkit(_) => Err(Stop::Failed(not_yet("captures"))),
         }
     }
 
@@ -693,6 +732,7 @@ impl Page {
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.click(x, y).await,
+            Driver::Webkit(_) => Err(Stop::Failed(not_yet("clicks"))),
         }
     }
 
@@ -700,6 +740,15 @@ impl Page {
     pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.hover(x, y).await,
+            Driver::Webkit(_) => Err(Stop::Failed(not_yet("hovers"))),
+        }
+    }
+
+    /// The Chromium tab of a step only Chromium runs, which `check` keeps from WebKit runs.
+    fn chromium(&self, what: &str) -> Result<&cdp::Tab, Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => Ok(tab),
+            Driver::Webkit(_) => Err(Stop::Failed(anyhow!("{what} works on Chromium only"))),
         }
     }
 
@@ -707,54 +756,44 @@ impl Page {
     /// (`down`), or lets it go there.
     pub async fn mouse(&self, at: [f64; 2], down: bool) -> Result<(), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
-        match &self.driver {
-            Driver::Chromium(tab) if down => {
-                tab.mouse(Kind::MouseMoved, at, false).await?;
-                tab.mouse(Kind::MousePressed, at, true).await
-            }
-            Driver::Chromium(tab) => tab.mouse(Kind::MouseReleased, at, false).await,
+        let tab = self.chromium("drag")?;
+        if down {
+            tab.mouse(Kind::MouseMoved, at, false).await?;
         }
+        let kind = if down { Kind::MousePressed } else { Kind::MouseReleased };
+        tab.mouse(kind, at, down).await
     }
 
     /// Moves the mouse that `mouse` pressed at `from` to `to` and lets it go there.
     pub async fn drag(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.drag(from, to).await,
-        }
+        self.chromium("drag")?.drag(from, to).await
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.
     pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.swipe(from, to).await,
-        }
+        self.chromium("swipe")?.swipe(from, to).await
     }
 
     /// Pinches at a point of the visual viewport, zooming by `scale`.
     pub async fn pinch(&self, at: [f64; 2], scale: f64) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.pinch(at, scale).await,
-        }
+        self.chromium("pinch")?.pinch(at, scale).await
     }
 
     /// Sets `files`, absolute paths, as the files of the file input `expression` gives.
     pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.upload(expression, files).await,
-        }
+        self.chromium("upload")?.upload(expression, files).await
     }
 
     /// Lets the page read and write the clipboard, in this document and later ones.
     pub async fn allow_clipboard(&self) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.allow_clipboard().await,
-        }
+        self.chromium("clipboard")?.allow_clipboard().await
     }
 
     /// Types `text` into the focused element as one input, as a paste or an IME does.
     pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.insert_text(text).await,
+            Driver::Webkit(_) => Err(Stop::Failed(not_yet("typing"))),
         }
     }
 
@@ -762,6 +801,7 @@ impl Page {
     pub async fn press(&self, combo: &input::Combo) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.press(combo).await,
+            Driver::Webkit(_) => Err(Stop::Failed(not_yet("key presses"))),
         }
     }
 
@@ -770,6 +810,7 @@ impl Page {
     pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.go(offset).await,
+            Driver::Webkit(_) => Err(Stop::Failed(not_yet("reloads and history moves"))),
         }
     }
 
@@ -777,6 +818,7 @@ impl Page {
     pub fn engine(&self) -> Engine {
         match &self.driver {
             Driver::Chromium(_) => Engine::Chromium,
+            Driver::Webkit(_) => Engine::Webkit,
         }
     }
 
@@ -785,6 +827,7 @@ impl Page {
     pub async fn add_script(&self, source: String) -> Result<String> {
         match &self.driver {
             Driver::Chromium(tab) => tab.add_script(source).await,
+            Driver::Webkit(_) => Err(not_yet("scripts added to a page")),
         }
     }
 
@@ -792,6 +835,7 @@ impl Page {
     pub async fn remove_script(&self, id: &str) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.remove_script(id).await,
+            Driver::Webkit(_) => Err(not_yet("scripts added to a page")),
         }
     }
 
@@ -802,6 +846,7 @@ impl Page {
         self.routes.track(&net);
         match &self.driver {
             Driver::Chromium(tab) => tab.listen(net).await,
+            Driver::Webkit(tab) => Ok(tab.listen(net)),
         }
     }
 
@@ -820,6 +865,10 @@ impl Page {
                         return Err(stop);
                     }
                 },
+                Driver::Webkit(_) => {
+                    self.routes.remove();
+                    return Err(Stop::Failed(not_yet("routes")));
+                }
             };
             self.routes.serve(paused, answers, pausing);
         }
@@ -1139,6 +1188,8 @@ async fn open_with<T>(
     };
     let shown = shown?;
     let same_document = same_document(&shown.url, &load.url);
+    // The navigation below is the first document request after these.
+    let seen = net.lock().unwrap().requested();
     if same_document {
         // chromiumoxide's goto, and any Page.navigate sent through it, waits for a load that a
         // fragment never brings, so the page moves itself, and the hashchange handlers run.
@@ -1167,7 +1218,7 @@ async fn open_with<T>(
     let document = if same_document {
         Some(shown.document)
     } else {
-        watch.idle(None, deadline, &load.bare_url()).await?
+        watch.idle(None, seen, deadline, &load.bare_url()).await?
     };
     *watch.document.lock().unwrap() = (document, watch.net.lock().unwrap().requested());
     let ready = match watch.ready(page, deadline, &load.bare_url()).await {
@@ -1241,13 +1292,13 @@ impl Watch {
     /// Waits until the document of the pending navigation is ready as after `open`: network
     /// idle, the element to wait for, fonts and the pause. Returns false when no navigation is
     /// pending, or when its requests all ended without a document, as a `mailto:` link, a
-    /// download or an answer with no content do.
+    /// download or an answer with no content do. One that failed otherwise is an error.
     pub async fn follow(&self, page: &Page, deadline: Instant) -> Result<bool, Stop> {
         if self.pending().is_none() {
             return Ok(false);
         }
         let (document, seen) = self.document.lock().unwrap().clone();
-        let Some(document) = self.idle(Some((document, seen)), deadline, "the new page").await?
+        let Some(document) = self.idle(Some(document), seen, deadline, "the new page").await?
         else {
             return Ok(false);
         };
@@ -1325,24 +1376,32 @@ impl Watch {
         }
     }
 
-    /// Waits for network idle in the document now shown, as `Net::idle` counts it. After
-    /// `from`, the document and the count of requests the work runs on, the document must be
-    /// another one, and none comes when all the requests since failed.
+    /// Waits for network idle in the document now shown, as `Net::idle` counts it, after the
+    /// navigations that started after the first `seen` document requests. After `from`, the
+    /// document the work runs on, the document must be another one, and none comes when all
+    /// the requests since failed. Those navigations failing with no document of their own
+    /// (`Net::failure`) is an error at once, unless it was an abort after `from`.
     async fn idle(
         &self,
-        from: Option<(Option<String>, usize)>,
+        from: Option<Option<String>>,
+        seen: usize,
         deadline: Instant,
         name: &str,
     ) -> Result<Option<String>, Stop> {
         loop {
-            let (current, idle, failed) = {
+            let (current, idle, failed, failure) = {
                 let net = self.net.lock().unwrap();
-                let failed = from.as_ref().and_then(|(_, seen)| net.all_failed_since(*seen));
-                (net.current(), net.idle(), failed)
+                let failed = from.as_ref().and_then(|_| net.all_failed_since(seen));
+                (net.current(), net.idle(), failed, net.failure(seen))
             };
+            // WebKit keeps the old document when a navigation fails, so its failure, unlike
+            // Chromium's error page, has no network of its own to wait for.
+            if let Some(error) = failure.filter(|error| from.is_none() || !Net::aborted(error)) {
+                return Err(Stop::Failed(anyhow!("{name} did not load: {error}")));
+            }
             let new = match &from {
-                Some((document, _)) if current != *document => true,
-                Some((_, seen)) => {
+                Some(document) if current != *document => true,
+                Some(_) => {
                     if let Some(count) = failed {
                         self.document.lock().unwrap().1 = seen + count;
                         return Ok(None);
@@ -1760,7 +1819,7 @@ async fn wait_true(page: &Page, expression: &str, deadline: Instant) -> Result<(
 /// Evaluates `script` every 100 ms until `done` takes its value, and gives true then; gives
 /// false once `deadline` passes, also when an evaluation that never ends holds it. With `watch`
 /// it stops once a navigation starts, so that it does not wait on a page kit has not followed.
-async fn poll<T: DeserializeOwned>(
+pub async fn poll<T: DeserializeOwned>(
     page: &Page,
     watch: Option<&Watch>,
     script: &str,
