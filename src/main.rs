@@ -10,6 +10,13 @@ macro_rules! eprintln {
     };
 }
 
+/// kit's own repository in Gitea, as a literal for `concat!`.
+macro_rules! kit_repo {
+    () => {
+        "owner/toolkit"
+    };
+}
+
 mod browser;
 mod capture;
 mod checks;

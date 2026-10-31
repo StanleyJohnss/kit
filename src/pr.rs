@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::gitea::{
-    self, CommentArgs, Done, Repo, User, comment_command, comments, fetch, git, git_raw, minute,
-    print_comments, read_text, replace_once,
+    self, CloseComment, CommentArgs, Done, Repo, User, comment_command, comments, fetch, git,
+    git_raw, minute, print_comments, read_text, replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -54,16 +54,15 @@ pub enum Command {
         #[arg(long)]
         body: bool,
     },
-    /// Add a comment with this file's text, or with --edit replace a comment's text.
+    /// Add a comment with --body or --body-file's text, or with --edit replace a comment's text.
     Comment(CommentArgs),
     /// Merge a PR at the full head SHA your checks ran on.
     Merge(MergeArgs),
-    /// Close a PR without merging it, after a comment with --comment.
+    /// Close a PR without merging it, after a comment with --comment or --body.
     Close {
         number: u64,
-        /// Comment with this file's text before closing.
-        #[arg(long, value_name = "FILE", visible_alias = "body-file")]
-        comment: Option<PathBuf>,
+        #[command(flatten)]
+        comment: CloseComment,
     },
 }
 
@@ -276,8 +275,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             Ok(())
         }
         Command::Merge(args) => merge(ctx, &repo, args),
-        Command::Close { number, comment: file } => {
-            let text = file.as_deref().map(read_text).transpose()?;
+        Command::Close { number, comment } => {
+            let text = comment.text()?;
             close(&repo, number, text.as_deref())?.print(ctx.json)
         }
     }

@@ -41,7 +41,7 @@ struct Report {
 /// The running kit: its version, the commit it was built from and its path.
 #[derive(Serialize)]
 struct Build {
-    /// What `kit --version` prints after `kit `: the version, the commit and `dirty`.
+    /// The version alone, as Cargo.toml has it; `commit` and `dirty` carry the rest.
     version: &'static str,
     /// The full SHA, or None for a build outside git.
     commit: Option<&'static str>,
@@ -90,7 +90,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     let proxy = tools::proxy();
     let report = Report {
         kit: Build {
-            version: crate::VERSION,
+            version: env!("CARGO_PKG_VERSION"),
             commit: Some(crate::COMMIT).filter(|sha| !sha.is_empty()),
             dirty: crate::DIRTY,
             path: std::env::current_exe().ok(),

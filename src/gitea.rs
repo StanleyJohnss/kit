@@ -295,8 +295,8 @@ pub fn comment(repo: &Repo, number: u64, text: &str) -> Result<Done> {
 #[derive(clap::Args)]
 pub struct CommentArgs {
     number: u64,
-    #[arg(long, value_name = "FILE", visible_alias = "file")]
-    body_file: PathBuf,
+    #[command(flatten)]
+    body: Body,
     /// Your comment to edit: the number after #issuecomment- in its URL.
     #[arg(long, value_name = "ID")]
     edit: Option<u64>,
@@ -311,8 +311,8 @@ pub fn comment_command(
     args: CommentArgs,
     check: impl FnOnce(&Repo, u64) -> Result<()>,
 ) -> Result<Done> {
-    let CommentArgs { number, body_file, edit } = args;
-    let text = read_text(&body_file)?;
+    let CommentArgs { number, body, edit } = args;
+    let text = body.text()?;
     match check(repo, number) {
         Err(error) if error.to_string().contains(": 404 ") => {
             return Err(usage(format!("#{number} not found in {}", repo.slug)));
@@ -417,6 +417,66 @@ pub fn fetch(dir: &Path, branch: &str) -> Result<String> {
 /// A file's text, or exit 2 naming the file.
 pub fn read_text(file: &Path) -> Result<String> {
     std::fs::read_to_string(file).map_err(|error| usage(format!("{}: {error}", file.display())))
+}
+
+/// A text given inline with `--body`, which needs no scratch file in a worktree-isolated
+/// session, or read from `--body-file`; one of them is required.
+#[derive(clap::Args)]
+#[group(required = true, multiple = false)]
+pub struct Body {
+    /// The text itself, instead of --body-file.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    body: Option<String>,
+    #[arg(long, value_name = "FILE", visible_alias = "file")]
+    body_file: Option<PathBuf>,
+}
+
+impl Body {
+    pub fn text(self) -> Result<String> {
+        let text = optional_text(self.body, self.body_file.as_deref())?;
+        text.ok_or_else(|| usage("--body TEXT or --body-file F is required"))
+    }
+}
+
+/// A comment before a close: `--comment FILE` or `--body TEXT`, or none.
+#[derive(clap::Args)]
+pub struct CloseComment {
+    /// Comment with this file's text before closing.
+    #[arg(long, value_name = "FILE", visible_alias = "body-file")]
+    comment: Option<PathBuf>,
+    /// Comment with this text before closing, instead of --comment.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with = "comment")]
+    body: Option<String>,
+}
+
+impl CloseComment {
+    pub fn text(self) -> Result<Option<String>> {
+        optional_text(self.body, self.comment.as_deref())
+    }
+}
+
+/// The text of an optional `--body TEXT` or `FILE`, which clap keeps from coming both. A body
+/// that is blank, or a lone `--flag` that took a forgotten value's place, exits 2 before any
+/// write; a file is taken as it is.
+pub fn optional_text(body: Option<String>, file: Option<&Path>) -> Result<Option<String>> {
+    match (body, file) {
+        (Some(text), _) => {
+            let rest = text.strip_prefix("--").unwrap_or_default();
+            let flag = rest.starts_with(|c: char| c.is_ascii_lowercase())
+                && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if flag {
+                return Err(usage(format!(
+                    "--body {text}: a flag, not a text; give --body a value"
+                )));
+            }
+            if text.trim().is_empty() {
+                return Err(usage("--body is empty"));
+            }
+            Ok(Some(text))
+        }
+        (None, Some(file)) => read_text(file).map(Some),
+        (None, None) => Ok(None),
+    }
 }
 
 /// The long options of `kit pr update` and `kit issue edit`, global ones included.

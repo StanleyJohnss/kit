@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::gitea::{
-    CommentArgs, Done, Repo, User, comment, comment_command, comments, git, minute, print_comments,
-    read_text, replace_once,
+    Body, CloseComment, CommentArgs, Done, Repo, User, comment, comment_command, comments, git,
+    minute, optional_text, print_comments, replace_once,
 };
 use crate::output::{print_json, usage};
 use crate::shell::quote;
@@ -38,23 +38,22 @@ pub enum Command {
         #[arg(long)]
         comments: bool,
     },
-    /// Add a comment with this file's text, or with --edit replace a comment's text.
+    /// Add a comment with --body or --body-file's text, or with --edit replace a comment's text.
     Comment(CommentArgs),
     /// Change one place in the body, guarded by the content_version kit reads first.
     Edit(EditArgs),
-    /// Close an issue, after a comment with --comment.
+    /// Close an issue, after a comment with --comment or --body.
     Close {
         number: u64,
-        /// Comment with this file's text before closing.
-        #[arg(long, value_name = "FILE", visible_alias = "body-file")]
-        comment: Option<PathBuf>,
+        #[command(flatten)]
+        comment: CloseComment,
     },
     /// Open an issue.
     New {
         #[arg(long)]
         title: String,
-        #[arg(long, value_name = "FILE")]
-        body_file: PathBuf,
+        #[command(flatten)]
+        body: Body,
     },
     /// File a bug found outside the task, unless similar open issues exist.
     File(FileArgs),
@@ -188,8 +187,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 .print(ctx.json)
         }
         Command::Edit(args) => edit(ctx, &repo, args),
-        Command::Close { number, comment: file } => {
-            let text = file.as_deref().map(read_text).transpose()?;
+        Command::Close { number, comment: before } => {
+            let text = before.text()?;
             let issue = read(&repo, number)?;
             if issue.state != "open" {
                 bail!("#{number} is already {}", issue.state);
@@ -208,8 +207,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 })?;
             done(&issue, "closed", url).print(ctx.json)
         }
-        Command::New { title, body_file } => {
-            let body = read_text(&body_file)?;
+        Command::New { title, body } => {
+            let body = body.text()?;
             let new = json!({ "title": title, "body": body });
             let issue = repo.send("POST", "repos/{owner}/{repo}/issues", &new)?;
             let issue: Issue = serde_json::from_value(issue).context("reading the new issue")?;
@@ -413,16 +412,10 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     if title.is_empty() {
         return Err(usage("--title is empty"));
     }
-    let text = match (args.body, &args.body_file) {
-        (Some(text), _) => text,
-        (None, Some(file)) => read_text(file)?,
-        (None, None) => return Err(usage(needs)),
-    };
-    if text.trim().is_empty() {
-        return Err(match &args.body_file {
-            Some(file) => usage(format!("--body-file {} is empty", file.display())),
-            None => usage("--body is empty"),
-        });
+    let text = optional_text(args.body, args.body_file.as_deref())?;
+    let text = text.ok_or_else(|| usage(needs))?;
+    if let (true, Some(file)) = (text.trim().is_empty(), &args.body_file) {
+        return Err(usage(format!("--body-file {} is empty", file.display())));
     }
     let mut appended = Appended::default();
     if let Some(Some(id)) = &args.last {
@@ -519,7 +512,7 @@ fn report(done: Done, appended: Appended, json: bool) -> Result<()> {
 }
 
 /// kit's own repository in Gitea.
-const KIT_REPO: &str = "owner/toolkit";
+const KIT_REPO: &str = kit_repo!();
 
 /// Whether `slug` is kit's own repository: another owner's `toolkit` gets no host name or
 /// project root.
