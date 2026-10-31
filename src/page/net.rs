@@ -38,6 +38,11 @@ pub enum Event {
     },
     /// A line of the visit's errors: `page error: …` or `console error: …`.
     Error(String),
+    /// The response to a request of one of the page's frames came, with its URL and status.
+    Response {
+        url: String,
+        status: u16,
+    },
 }
 
 /// The bookkeeping of one open, fed by the engine's events.
@@ -64,6 +69,8 @@ pub struct Net {
     /// The requests that ended, since their end may come before their start.
     ended: HashSet<String>,
     errors: Vec<String>,
+    /// The responses, with their URL and status and when they came.
+    responses: Vec<(String, u16, Instant)>,
 }
 
 impl Net {
@@ -116,6 +123,7 @@ impl Net {
                 self.end(id);
             }
             Event::Error(line) => self.errors.push(line),
+            Event::Response { url, status } => self.responses.push((url, status, Instant::now())),
         }
     }
 
@@ -240,6 +248,13 @@ impl Net {
             || error.starts_with("The URL can’t be shown")
             || error.starts_with("Plug-in handled load")
             || error.to_lowercase().contains("cancelled")
+    }
+
+    /// The URLs and statuses of the responses that came from `since` on, or of all, in order.
+    pub fn responses(&self, since: Option<Instant>) -> Vec<(String, u16)> {
+        let after = |at: &Instant| since.is_none_or(|since| *at >= since);
+        let came = self.responses.iter().filter(|(.., at)| after(at));
+        came.map(|(url, status, _)| (url.clone(), *status)).collect()
     }
 
     /// The page errors and console errors, in the order they came.

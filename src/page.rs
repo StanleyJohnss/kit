@@ -617,6 +617,15 @@ enum Driver {
     Webkit(webkit::Tab),
 }
 
+/// A page whose scripts and input go to a frame's document until this is dropped.
+pub struct InFrame<'a>(&'a cdp::Tab);
+
+impl Drop for InFrame<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
 /// The document a page's main frame shows: its URL with the #fragment, and the loader that
 /// loaded it.
 pub struct Shown {
@@ -731,7 +740,10 @@ impl Page {
     /// Clicks the left button at a point of the visual viewport, in CSS pixels.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
         match &self.driver {
-            Driver::Chromium(tab) => tab.click(x, y).await,
+            Driver::Chromium(tab) => {
+                let [x, y] = tab.place([x, y], false).await?;
+                tab.click(x, y).await
+            }
             Driver::Webkit(_) => Err(Stop::Failed(not_yet("clicks"))),
         }
     }
@@ -739,7 +751,10 @@ impl Page {
     /// Moves the mouse to a point of the visual viewport, in CSS pixels.
     pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
         match &self.driver {
-            Driver::Chromium(tab) => tab.hover(x, y).await,
+            Driver::Chromium(tab) => {
+                let [x, y] = tab.place([x, y], false).await?;
+                tab.hover(x, y).await
+            }
             Driver::Webkit(_) => Err(Stop::Failed(not_yet("hovers"))),
         }
     }
@@ -757,6 +772,7 @@ impl Page {
     pub async fn mouse(&self, at: [f64; 2], down: bool) -> Result<(), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
         let tab = self.chromium("drag")?;
+        let at = tab.place(at, false).await?;
         if down {
             tab.mouse(Kind::MouseMoved, at, false).await?;
         }
@@ -767,17 +783,35 @@ impl Page {
     /// Moves the mouse that `mouse` pressed at `from` to `to` and lets it go there, or where it
     /// got to when a move fails; a drag the page started waits for Chromium until `deadline`.
     pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
-        self.chromium("drag")?.drag(from, to, deadline).await
+        let tab = self.chromium("drag")?;
+        let (from, to) = (tab.place(from, false).await?, tab.place(to, false).await?);
+        tab.drag(from, to, deadline).await
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.
     pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
-        self.chromium("swipe")?.swipe(from, to).await
+        let tab = self.chromium("swipe")?;
+        let (from, to) = (tab.place(from, true).await?, tab.place(to, true).await?);
+        tab.swipe(from, to).await
     }
 
     /// Pinches at a point of the visual viewport, zooming by `scale`.
     pub async fn pinch(&self, at: [f64; 2], scale: f64) -> Result<(), Stop> {
-        self.chromium("pinch")?.pinch(at, scale).await
+        let tab = self.chromium("pinch")?;
+        tab.pinch(tab.place(at, true).await?, scale).await
+    }
+
+    /// Runs the page's scripts and input in the document of the frame `frames` names, a frame
+    /// element's selector per level from the top document down, until the returned guard is
+    /// dropped. Waits until `deadline` for each frame and its own document, then fails.
+    pub async fn enter_frame(
+        &self,
+        frames: &[String],
+        deadline: Instant,
+    ) -> Result<InFrame<'_>, Stop> {
+        let tab = self.chromium("frame")?;
+        tab.enter(frames, deadline).await?;
+        Ok(InFrame(tab))
     }
 
     /// Sets `files`, absolute paths, as the files of the file input `expression` gives.
@@ -1291,6 +1325,11 @@ impl Watch {
         };
         let replaced = current.is_some() && current != document;
         requested.or(replaced.then(Instant::now))
+    }
+
+    /// The URLs and statuses of the responses the page got from `since` on, or since it opened.
+    pub fn responses(&self, since: Option<Instant>) -> Vec<(String, u16)> {
+        self.net.lock().unwrap().responses(since)
     }
 
     /// Waits until the document of the pending navigation is ready as after `open`: network

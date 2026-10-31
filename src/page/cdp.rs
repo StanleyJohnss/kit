@@ -10,7 +10,7 @@ use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::browser::{
     BrowserContextId, PermissionDescriptor, PermissionSetting, SetPermissionParams,
 };
-use chromiumoxide::cdp::browser_protocol::dom::SetFileInputFilesParams;
+use chromiumoxide::cdp::browser_protocol::dom::{DescribeNodeParams, SetFileInputFilesParams};
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, ScreenOrientation, ScreenOrientationType, SetDeviceMetricsOverrideParams,
     SetEmulatedMediaParams, SetFocusEmulationEnabledParams, SetLocaleOverrideParams,
@@ -29,7 +29,7 @@ use chromiumoxide::cdp::browser_protocol::input::{
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    InitiatorType, ResourceType, SetCacheDisabledParams, SetCookiesParams,
+    EventResponseReceived, InitiatorType, ResourceType, SetCacheDisabledParams, SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
@@ -38,7 +38,8 @@ use chromiumoxide::cdp::browser_protocol::page::{
     RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams, Viewport,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
-    ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
+    CallFunctionOnParams, ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled,
+    EventExceptionThrown, ExecutionContextId, RemoteObject, RemoteObjectId,
 };
 use chromiumoxide::error::CdpError;
 use chromiumoxide::layout::Point;
@@ -86,11 +87,148 @@ fn refused<T>(set: Result<T, CdpError>, sign: &str, from: &str, value: &str) -> 
 pub struct Tab {
     pub(super) page: Page,
     context: BrowserContextId,
+    /// The frame the tab's scripts and input go to while a step scoped to one runs.
+    frame: Mutex<Option<Frame>>,
 }
+
+/// A frame's document: its execution context, and the frame elements that hold it from the top
+/// document down, each an object of its parent's document.
+struct Frame {
+    context: ExecutionContextId,
+    holders: Vec<RemoteObjectId>,
+}
+
+/// Finds the frame element `css` names in a document and gives it once its own document is
+/// there, or why not yet: `missing`, `not a frame` or `loading`.
+const FRAME: &str = "  const frame = deep(css)[0];
+  if (!frame) return 'missing';
+  if (frame.localName !== 'iframe' && frame.localName !== 'frame') return 'not a frame';
+  // A frame shows a blank document of its parent's origin until its own comes; the document of
+  // another origin is not readable, and is its own.
+  let href = null;
+  try { href = frame.contentWindow?.location.href; } catch {}
+  const src = frame.getAttribute('src') ?? '';
+  const loads = frame.hasAttribute('srcdoc') || (src !== '' && frame.src !== 'about:blank');
+  if (href === undefined || (loads && href === 'about:blank')) return 'loading';
+  if (frame.contentDocument?.readyState === 'loading') return 'loading';
+  return frame;";
+
+/// The origin of a frame element's content box in its document's viewport, then that viewport's
+/// visual viewport: its offset, zoom, width and height.
+const HOLDER_BOX: &str = "function () {
+  const box = this.getBoundingClientRect();
+  const style = getComputedStyle(this);
+  const view = visualViewport;
+  return [
+    box.left + this.clientLeft + parseFloat(style.paddingLeft),
+    box.top + this.clientTop + parseFloat(style.paddingTop),
+    view.offsetLeft, view.offsetTop, view.scale, view.width, view.height,
+  ];
+}";
 
 impl Tab {
     pub(crate) fn new(page: Page, context: BrowserContextId) -> Tab {
-        Tab { page, context }
+        Tab { page, context, frame: Mutex::new(None) }
+    }
+
+    /// Sends the tab's scripts and input to the document of the frame that `frames` names, a
+    /// frame element's selector per level from the top document down, once each frame's own
+    /// document is there; until `deadline`, and then fails naming what was missing.
+    pub async fn enter(&self, frames: &[String], deadline: Instant) -> Result<(), Stop> {
+        self.leave();
+        loop {
+            match self.locate(frames).await? {
+                Ok(frame) => {
+                    *self.frame.lock().unwrap() = Some(frame);
+                    return Ok(());
+                }
+                Err(why) if Instant::now() >= deadline => return Err(Stop::Failed(anyhow!(why))),
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    }
+
+    /// Sends the tab's scripts and input to its top document again.
+    pub fn leave(&self) {
+        self.frame.lock().unwrap().take();
+    }
+
+    /// The frame `frames` names, or why it is not there yet.
+    async fn locate(&self, frames: &[String]) -> Result<Result<Frame, String>, Stop> {
+        let (mut context, mut holders) = (None, Vec::new());
+        for css in frames {
+            let quoted = serde_json::to_string(css).unwrap_or_default();
+            let script =
+                format!("(() => {{\n  const css = {quoted};\n{}\n{FRAME}\n}})()", super::DEEP);
+            let mut params = EvaluateParams::new(script);
+            params.context_id = context;
+            let reply = self.page.execute(params).await?.result;
+            if let Some(exception) = reply.exception_details {
+                let text = exception_text(&exception.exception, &exception.text);
+                return Err(Stop::Failed(anyhow!("frame {css}: {text}")));
+            }
+            let Some(holder) = reply.result.object_id else {
+                let why = match reply.result.value.as_ref().and_then(|value| value.as_str()) {
+                    Some("not a frame") => format!("{css} is not an iframe"),
+                    Some("loading") => format!("the frame {css} did not load"),
+                    _ => format!("no frame with {css} showed up"),
+                };
+                return Ok(Err(why));
+            };
+            let describe =
+                DescribeNodeParams { object_id: Some(holder.clone()), ..Default::default() };
+            let node = self.page.execute(describe).await?.result.node;
+            let Some(frame) = node.frame_id else {
+                return Ok(Err(format!("the frame {css} has no document")));
+            };
+            let Some(id) = self.page.frame_execution_context(frame).await? else {
+                return Ok(Err(format!(
+                    "the frame {css} has no document kit can reach: a frame of another site runs \
+                     in a process of its own"
+                )));
+            };
+            context = Some(id);
+            holders.push(holder);
+        }
+        let Some(context) = context else { return Ok(Err("no frame given".into())) };
+        Ok(Ok(Frame { context, holders }))
+    }
+
+    /// The context the tab's scripts run in: the frame's while a step is scoped to one.
+    fn script_context(&self) -> Option<ExecutionContextId> {
+        self.frame.lock().unwrap().as_ref().map(|frame| frame.context)
+    }
+
+    /// `at`, a point of the visual viewport of the document the tab's scripts run in, as a
+    /// point of the tab's visual viewport: in its CSS pixels for a `touch`, else scaled by its
+    /// zoom, as the mouse takes it. A point of a frame outside the tab's viewport fails.
+    pub async fn place(&self, at: [f64; 2], touch: bool) -> Result<[f64; 2], Stop> {
+        let holders = self.frame.lock().unwrap().as_ref().map(|frame| frame.holders.clone());
+        let Some(holders) = holders else { return Ok(at) };
+        let [mut x, mut y] = at;
+        let mut top = [0.0; 7];
+        for (index, holder) in holders.into_iter().enumerate() {
+            let mut params = CallFunctionOnParams::new(HOLDER_BOX);
+            params.object_id = Some(holder);
+            params.return_by_value = Some(true);
+            let value = self.page.execute(params).await?.result.result.value;
+            let value = value.and_then(|value| serde_json::from_value::<[f64; 7]>(value).ok());
+            let Some(seen) = value else {
+                return Err(Stop::Failed(anyhow!("the frame left the page")));
+            };
+            x += seen[0];
+            y += seen[1];
+            if index == 0 {
+                top = seen;
+            }
+        }
+        let [left, up, scale, width, height] = [top[2], top[3], top[4], top[5], top[6]];
+        let [x, y] = [x - left, y - up];
+        if x < 0.0 || y < 0.0 || x >= width || y >= height {
+            return Err(Stop::Failed(anyhow!("the frame's element stayed outside the viewport")));
+        }
+        let scale = if touch { 1.0 } else { scale };
+        Ok([x * scale, y * scale])
     }
 
     pub(crate) async fn emulate(&self, view: View, setup: &Setup) -> Result<()> {
@@ -348,7 +486,9 @@ impl Tab {
     /// Sets the files of the file input `expression` evaluates to, which fires its input and
     /// change events.
     pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
-        let reply = self.page.execute(EvaluateParams::new(expression)).await?.result;
+        let mut params = EvaluateParams::new(expression);
+        params.context_id = self.script_context();
+        let reply = self.page.execute(params).await?.result;
         let Some(id) = reply.result.object_id else {
             return Err(Stop::Failed(anyhow!("the file input left the page")));
         };
@@ -448,16 +588,18 @@ impl Tab {
         }
     }
 
-    /// Evaluates an expression in the current document and returns its value. The error also
-    /// says whether the script may have run: false when the message never left kit or Chromium
-    /// had no context to run it in, true when, for one, the page navigated while it ran.
+    /// Evaluates an expression in the current document, or the frame's that `enter` chose, and
+    /// returns its value. The error also says whether the script may have run: false when the
+    /// message never left kit or Chromium had no context to run it in, true when, for one, the
+    /// page navigated while it ran.
     pub async fn evaluate(&self, expression: String) -> Result<serde_json::Value, (Stop, bool)> {
-        let params = EvaluateParams::builder()
+        let mut params = EvaluateParams::builder()
             .expression(expression)
             .await_promise(true)
             .return_by_value(true)
             .build()
             .map_err(|error| (Stop::Failed(anyhow!(error)), false))?;
+        params.context_id = self.script_context();
         let reply = match self.page.execute(params).await {
             Ok(reply) => reply.result,
             Err(error) => {
@@ -522,6 +664,10 @@ impl Tab {
         let finished = page.event_listener::<EventLoadingFinished>().await?;
         let finished =
             finished.map(|event| Some(Event::Finished(event.request_id.inner().clone())));
+        let responses = page.event_listener::<EventResponseReceived>().await?.map(|event| {
+            let (url, status) = (event.response.url.clone(), event.response.status);
+            Some(Event::Response { url, status: u16::try_from(status).unwrap_or_default() })
+        });
         let lifecycle = page.event_listener::<EventLifecycleEvent>().await?.map(move |event| {
             let loader = event.loader_id.inner().clone();
             match event.name.as_str() {
@@ -557,6 +703,7 @@ impl Tab {
             sent.boxed(),
             failed.boxed(),
             finished.boxed(),
+            responses.boxed(),
             lifecycle.boxed(),
             thrown.boxed(),
             console.boxed(),

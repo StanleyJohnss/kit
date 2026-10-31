@@ -90,6 +90,8 @@ struct Fields {
     headers: Option<BTreeMap<String, String>>,
     abort: Option<bool>,
     delay: Option<u64>,
+    wait_response: Option<String>,
+    frame: Option<Frame>,
     timeout: Option<u64>,
 }
 
@@ -98,6 +100,14 @@ struct Fields {
 enum Wait {
     Millis(u64),
     Visible(String),
+}
+
+/// The frame a step runs in: a frame element's selector, or one per level for nested frames.
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a CSS selector or a list of them")]
+enum Frame {
+    One(String),
+    Nested(Vec<String>),
 }
 
 /// An element a step acts on: the first that matches a selector, or the innermost visible one
@@ -143,6 +153,8 @@ enum Action {
     Clock(page::clock::Clock),
     /// Answers the matching requests of the tab from here on.
     Route(Arc<Route>),
+    /// Waits for a response whose URL matches the pattern, with the status if one is given.
+    WaitResponse(regex::Regex, Option<u16>),
 }
 
 impl Action {
@@ -176,7 +188,32 @@ impl Action {
                 | Action::Upload(..)
                 | Action::Clipboard(_)
                 | Action::Check(Check::Clipboard(..))
+                | Action::WaitResponse(..)
         )
+    }
+
+    /// Whether the step names an element or runs a script, so that it can run in a frame.
+    fn in_frame(&self) -> bool {
+        match self {
+            Action::Press(_, on) => on.is_some(),
+            Action::Check(check) => !matches!(check, Check::Url(_) | Check::Clipboard(..)),
+            _ => matches!(
+                self,
+                Action::Visible(_)
+                    | Action::Js(_)
+                    | Action::Click(_)
+                    | Action::Hover(_)
+                    | Action::Fill(..)
+                    | Action::Dispatch(..)
+                    | Action::Select(..)
+                    | Action::Tick(..)
+                    | Action::Swipe(..)
+                    | Action::Drag(..)
+                    | Action::Pinch(..)
+                    | Action::Upload(..)
+                    | Action::ScrollTo(_)
+            ),
+        }
     }
 
     /// The selectors the step names.
@@ -240,6 +277,9 @@ struct Step {
     shown: String,
     action: Action,
     timeout: Option<Duration>,
+    /// The frame it runs in, a selector per level from the top document down; none for the
+    /// page's own document.
+    frame: Vec<String>,
 }
 
 /// The steps from one open to the next and the URL they start from.
@@ -282,7 +322,7 @@ impl Steps {
             if let Action::Viewport(width, height) = step.action {
                 sized.extend(asks.views.iter().map(|&view| View { width, height, ..view }));
             }
-            if step.action.chromium_only() {
+            if step.action.chromium_only() || !step.frame.is_empty() {
                 asks.chromium_only.push(step.label.clone());
             }
         }
@@ -330,18 +370,45 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     let mut selectors = Vec::new();
     let mut clipboard = false;
     let dir = path.parent().unwrap_or(Path::new("."));
-    for (index, fields) in file.steps.into_iter().enumerate() {
+    for (index, mut fields) in file.steps.into_iter().enumerate() {
         let number = index + 1;
         let fail = |message: String| usage(format!("{file_name}: step {number}: {message}"));
         let timeout = fields.timeout.map(Duration::from_millis);
+        let frame = match fields.frame.take() {
+            Some(Frame::One(css)) => vec![css],
+            Some(Frame::Nested(list)) if list.is_empty() => {
+                return Err(fail("frame = []: name the frame".into()));
+            }
+            Some(Frame::Nested(list)) => list,
+            None => Vec::new(),
+        };
         let (key, value, action) = parse(fields, &base, dir).map_err(fail)?;
-        for css in action.selectors() {
+        if !frame.is_empty() && !action.in_frame() {
+            return Err(fail(format!(
+                "frame goes with js, wait = \"CSS\", checks of elements and steps that act on \
+                 one, not {key}"
+            )));
+        }
+        if frame.iter().any(|css| css.trim().is_empty()) {
+            return Err(fail("frame: a selector is blank".into()));
+        }
+        for css in action.selectors().into_iter().chain(frame.iter().map(String::as_str)) {
             selectors.push((format!("{file_name}: step {number}"), css.to_owned()));
         }
-        let shown = format!("{key}{value}");
+        let mut shown = format!("{key}{value}");
+        if !frame.is_empty() {
+            let quoted: Vec<String> = frame.iter().map(|css| format!("{css:?}")).collect();
+            shown.push_str(&format!(" frame {}", quoted.join(" > ")));
+        }
         let label = format!("step {number} ({shown})");
-        let step =
-            |action| Step { label: label.clone(), number, shown: shown.clone(), action, timeout };
+        let step = |action| Step {
+            label: label.clone(),
+            number,
+            shown: shown.clone(),
+            action,
+            timeout,
+            frame: frame.clone(),
+        };
         clipboard |= matches!(action, Action::Clipboard(_) | Action::Check(Check::Clipboard(..)));
         match action {
             Action::Open(_)
@@ -489,13 +556,21 @@ fn parse(
         headers,
         abort,
         delay,
+        wait_response,
+        frame: _,
         timeout: _,
     } = fields;
+    // `status` is the response's to wait for with wait-response, else the route's answer.
+    let (status, awaited) = match wait_response {
+        Some(_) => (None, status),
+        None => (status, None),
+    };
     let answer = Answer { status, body, body_file, content_type, headers, abort, delay };
     if route.is_none()
         && let Some(key) = answer.keys().first()
     {
-        return Err(format!("{key} goes with route"));
+        let with = if *key == "status" { "route and wait-response" } else { "route" };
+        return Err(format!("{key} goes with {with}"));
     }
     let pairs = [
         (within.is_some(), expect_text.is_some(), "in goes with expect-text"),
@@ -676,6 +751,19 @@ fn parse(
         let route = answer.route(&glob, base, dir).map_err(|error| format!("route {error}"))?;
         actions.push(("route", quoted(&glob), Action::Route(Arc::new(route))));
     }
+    if let Some(glob) = wait_response {
+        let fail = |error: String| format!("wait-response {glob:?}: {error}");
+        let pattern = page::glob::pattern(base, &glob).map_err(fail)?;
+        let pattern = regex::Regex::new(&pattern).map_err(|error| fail(error.to_string()))?;
+        if let Some(status) = awaited.filter(|status| !(100..=599).contains(status)) {
+            return Err(format!("status {status}: not an HTTP status from 100 to 599"));
+        }
+        let shown = match awaited {
+            Some(status) => format!("{} status {status}", quoted(&glob)),
+            None => quoted(&glob),
+        };
+        actions.push(("wait-response", shown, Action::WaitResponse(pattern, awaited)));
+    }
     let mut check = |key, value: String, check| actions.push((key, value, Action::Check(check)));
     if let Some(css) = expect_visible {
         check("expect-visible", quoted(&css), Check::Visible(css));
@@ -730,8 +818,8 @@ fn parse(
         1 => Ok(actions.pop().unwrap()),
         0 => Err("no action: use open, wait, js, click, click-text, hover, fill, press, \
                   dispatch, select, check, uncheck, swipe, drag, pinch, upload, clipboard, \
-                  reload, back, forward, viewport, scroll, shot, clock, route or an expect- \
-                  check"
+                  reload, back, forward, viewport, scroll, shot, clock, route, wait-response or \
+                  an expect- check"
             .into()),
         _ => {
             let keys: Vec<&str> = actions.iter().map(|(key, ..)| *key).collect();
@@ -938,6 +1026,9 @@ struct Run<'a> {
     navigated: RefCell<Option<String>>,
     /// The id of the script of the last `clock` step in the tab, which the next one replaces.
     clock: RefCell<Option<String>>,
+    /// When the step before the one that runs started, None for the stage's first step: the
+    /// responses a `wait-response` step looks at came from then on.
+    since: Cell<Option<Instant>>,
 }
 
 /// How many navigations in a row kit follows during one step or wait before it gives up.
@@ -1001,6 +1092,7 @@ pub async fn run(
             acted: Cell::new(false),
             navigated: RefCell::new(None),
             clock: RefCell::new(None),
+            since: Cell::new(None),
         };
         let errors = match run_view(browser, &run, index == 0).await {
             Ok(errors) => errors,
@@ -1234,10 +1326,13 @@ impl Run<'_> {
         }
         // The step after which on-open runs again for a navigation.
         let mut after = &stage.label;
+        let mut started = None;
         for step in &stage.steps {
             if let Err(error) = self.follow(page, watch, after).await? {
                 return Ok(Err(error));
             }
+            self.since.set(started);
+            started = Some(Instant::now());
             let followed = match self.step(page, watch, step).await? {
                 Ok(followed) => followed,
                 Err(error) => return Ok(Err(anyhow!(self.noted(format!("{error:#}"))))),
@@ -1395,19 +1490,53 @@ impl Run<'_> {
         Ok(Ok(urls))
     }
 
-    /// Runs the step. `acted` says whether it changed the page yet.
+    /// Runs the step, in the document of its frame if it names one. `acted` says whether it
+    /// changed the page yet.
     async fn act(&self, page: &Page, watch: &Watch, step: &Step) -> Result<(), Stop> {
-        let now = || self.acted.set(true);
-        self.acted.set(false);
-        if matches!(step.action, Action::Js(_) | Action::Navigate(_)) {
-            now();
-        }
         let default = if matches!(step.action, Action::Check(_)) {
             CHECK_TIMEOUT
         } else {
             self.plan.load.timeout
         };
         let deadline = Instant::now() + step.timeout.unwrap_or(default);
+        if step.frame.is_empty() {
+            return self.act_in(page, watch, step, deadline).await;
+        }
+        loop {
+            self.acted.set(false);
+            let result = {
+                let _frame = page.enter_frame(&step.frame, deadline).await?;
+                self.act_in(page, watch, step, deadline).await
+            };
+            // The frame's document went away while the page's stayed: a step that acted is
+            // done, and one that had not runs again in the frame's new document.
+            match result {
+                Err(Stop::Reloaded(None)) if watch.pending().is_none() => {
+                    if self.acted.get() {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(Stop::Failed(anyhow!("the frame's document kept changing")));
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Runs the step in the document the page's scripts go to, until `deadline`.
+    async fn act_in(
+        &self,
+        page: &Page,
+        watch: &Watch,
+        step: &Step,
+        deadline: Instant,
+    ) -> Result<(), Stop> {
+        let now = || self.acted.set(true);
+        self.acted.set(false);
+        if matches!(step.action, Action::Js(_) | Action::Navigate(_)) {
+            now();
+        }
         match &step.action {
             Action::Open(_) => unreachable!("read starts a stage at each open"),
             Action::Pause(pause) => tokio::time::sleep(*pause).await,
@@ -1563,6 +1692,36 @@ impl Run<'_> {
             }
             Action::Clock(clock) => self.set_clock(page, step, clock).await?,
             Action::Route(route) => page.route(route.clone()).await?,
+            Action::WaitResponse(pattern, status) => loop {
+                let seen = watch.responses(self.since.get());
+                let wanted = |(url, code): &(String, u16)| {
+                    pattern.is_match(url) && status.is_none_or(|status| status == *code)
+                };
+                if seen.iter().any(wanted) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let with = status.map(|status| format!(" with status {status}"));
+                    let last = seen.iter().rev().take(5).rev();
+                    let last: Vec<String> = last
+                        .map(|(url, code)| format!("{} {code}", output::cut(url, 100)))
+                        .collect();
+                    let from = match self.since.get() {
+                        Some(_) => "since the step before started",
+                        None => "since the page opened",
+                    };
+                    let error = match last.is_empty() {
+                        true => anyhow!("no response came {from}"),
+                        false => anyhow!(
+                            "no response{} matched {from}; the last ones: {}",
+                            with.unwrap_or_default(),
+                            last.join(", ")
+                        ),
+                    };
+                    return Err(Stop::Failed(error));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            },
             Action::Check(check) => {
                 let (holds, mut seen) = match expect(page, watch, check, deadline).await {
                     Err(Stop::Failed(error)) => (false, format!("{error:#}")),
