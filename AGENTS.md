@@ -168,7 +168,9 @@ Each PR is up to ~500 lines and delivers a working step.
    - Acceptance: `kit shot` images match `shot.mjs` images on appdock and vaultly pages (1440
      and 390, `--full`), compared with `kit img diff`.
    - Install: on box `cargo install --path .` (`~/.cargo/bin` is on PATH), on the Mac
-     `cargo install --git` from Gitea (needs rustup).
+     `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git
+     ssh://git@gitea.example.com:2222/owner/toolkit.git --branch main kit` (needs rustup). Cargo's
+     own git client finds no ssh key for Gitea there, so the fetch goes through the git CLI.
 2. One shared browser per machine: one Chromium, a separate context per call, a tab limit,
    shutdown after idling. Measure memory before and after.
 3. `kit pr`, `kit issue`, `kit task`, and a box PR with auto-mode rules for `kit`: the rules
