@@ -24,14 +24,16 @@ the agent to run the build again.
   line naming the file, each line cut to 200 characters, then a summary line. When the
   program failed (an exit other than 0, a signal or the timeout), kit prints under the line
   that names the file the cut lines that report an error, with their line numbers in the file
-  (`  1234: error[E0425]: ...`), at most a quarter of `--lines` and at least 10, then
-  `[N more error lines in FILE]` for the rest. kit strips terminal escape sequences
-  (colours, charset switches) from every line it prints, and from error lines before it
-  matches them. The patterns cover cargo and rustc (`error:`,
+  (`  1234: error[E0425]: ...`), at most a quarter of `--lines` and at least 10, each with
+  the `-->` location that follows it, then `[N more error lines in FILE]` for the rest. kit
+  strips terminal escape sequences (colours, charset switches) from every line it prints, and
+  from error lines before it matches them. The patterns cover cargo and rustc (`error:`,
   `error[E…]:`, the `--> file:line` right after one, `panicked at`), Python (`Traceback`,
-  `…Error:`, pytest's `E   ` and `FAILED`), Jest and Playwright (indented `Error:`), go
-  (`--- FAIL:`, `file.go:line:col:`), tsc (`error TS…:`), eslint, gcc and clang
-  (`: error:`), and the `FAIL` and `ERROR` lines of test runners:
+  `…Error:`, pytest's `E   ` and `FAILED`, and ruff, flake8 and pylint findings,
+  `file:line:col: CODE`, or ruff's `CODE message` when a `-->` follows it), Jest and
+  Playwright (indented `Error:`), go (`--- FAIL:`, `file.go:line:col:`), tsc (`error TS…:`),
+  eslint, gcc and clang (`: error:`), and the `FAIL` and `ERROR` lines of test runners. A
+  `-->` right after an error printed before the cut is listed too:
 
 ```
 $ kit run --lines 10 -- cargo clippy --all-targets -- -D warnings

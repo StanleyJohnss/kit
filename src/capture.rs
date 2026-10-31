@@ -81,6 +81,8 @@ pub struct Matcher {
     /// rustc's `  --> src/main.rs:3:5`, an error line only right after one: every warning has
     /// one too.
     location: Regex,
+    /// ruff's full output, `F401 [*] message`: an error line only when a location follows.
+    finding: Regex,
 }
 
 /// Colour and other terminal escape sequences: CSI, OSC and DCS-like strings, also without
@@ -111,12 +113,15 @@ pub static ERRORS: LazyLock<Matcher> = LazyLock::new(|| Matcher {
         r"^\S+\.go:\d+:\d+: ",
         r"\berror TS\d+:",
         r"^\S+:\d+:\d+: error",
+        // ruff, flake8 and pylint: `file:line:col: CODE message`.
+        r"^\S+:\d+:\d+: [A-Z]+\d+\b",
         r"^\s+\S+:\d+:\d+ - error:",
         r"^\s*\d+:\d+\s+error\s",
         r": error:",
     ])
     .expect("the error patterns compile"),
     location: Regex::new(r"^\s+--> \S+:\d+").expect("the location pattern compiles"),
+    finding: Regex::new(r"^[A-Z]+\d+ \S").expect("the finding pattern compiles"),
 });
 
 /// An error line of a log and its number there, from 1.
@@ -134,26 +139,72 @@ struct Errors<'a> {
     more: u64,
     /// Whether the line checked last matched an error pattern.
     after_error: bool,
+    /// Whether that error is in the list or was printed before the cut.
+    error_listed: bool,
+    /// A line `finding` matched, an error if a location follows it.
+    pending: Option<(u64, String)>,
 }
 
 impl<'a> Errors<'a> {
     fn new(matcher: &'a Matcher, max: usize) -> Errors<'a> {
-        Errors { matcher, max, found: Vec::new(), more: 0, after_error: false }
+        Errors {
+            matcher,
+            max,
+            found: Vec::new(),
+            more: 0,
+            after_error: false,
+            error_listed: false,
+            pending: None,
+        }
+    }
+
+    /// Notes the last line printed before the cut: an error there keeps the location after it.
+    fn last_head_line(&mut self, raw: &str) {
+        let text = plain(raw);
+        self.after_error =
+            self.matcher.errors.is_match(&text) || self.matcher.finding.is_match(&text);
+        self.error_listed = true;
     }
 
     fn check(&mut self, line: u64, raw: &str) {
         let text = plain(raw);
         let error = self.matcher.errors.is_match(&text);
-        let found = error || (self.after_error && self.matcher.location.is_match(&text));
+        let pending = self.pending.take();
+        let location = !error
+            && (self.after_error || pending.is_some())
+            && self.matcher.location.is_match(&text);
+        if let Some((at, finding)) = pending.filter(|_| location) {
+            self.add(at, finding, false);
+        }
         self.after_error = error;
-        if !found {
+        if !error && !location {
+            if self.matcher.finding.is_match(&text) {
+                self.pending = Some((line, text));
+            }
             return;
         }
-        if self.found.len() < self.max {
+        self.add(line, text, location);
+    }
+
+    /// At the end of the cut: a pending finding whose location opens the tail, `next`, is an
+    /// error.
+    fn finish(&mut self, next: Option<&str>) {
+        let located = next.is_some_and(|next| self.matcher.location.is_match(&plain(next)));
+        if let Some((at, finding)) = self.pending.take().filter(|_| located) {
+            self.add(at, finding, false);
+        }
+    }
+
+    /// Lists an error line, or counts it past the limit; a location goes with its error, listed
+    /// when the error was, past the limit too.
+    fn add(&mut self, line: u64, text: String, location: bool) {
+        let listed = if location { self.error_listed } else { self.found.len() < self.max };
+        if listed {
             self.found.push(ErrorLine { line, text });
         } else {
             self.more += 1;
         }
+        self.error_listed = listed;
     }
 }
 
@@ -217,6 +268,9 @@ pub fn read_capped(
     let mut errors = matcher.map(|matcher| Errors::new(matcher, (keep / 4).max(10) as usize));
     let lines = each_line(path, |number, line| {
         if number <= half {
+            if let Some(errors) = errors.as_mut().filter(|_| number == half) {
+                errors.last_head_line(line);
+            }
             head.push(shown(line));
             return true;
         }
@@ -232,17 +286,22 @@ pub fn read_capped(
     if lines > keep {
         head.push(format!("[{} lines cut, all of them in {}]", lines - keep, path.display()));
     }
+    if let Some(errors) = &mut errors {
+        errors.finish(tail.front().map(|(_, line)| line.as_str()));
+    }
     let tail = tail.into_iter().map(|(_, line)| shown(&line)).collect();
     let (errors, more) = errors.map_or((Vec::new(), 0), |errors| (errors.found, errors.more));
     Ok(Capped { lines, head, tail, errors, more })
 }
 
-/// The first `max` lines of the file that `ERRORS` finds, cut to 200 characters.
+/// The first `max` lines of the file that `ERRORS` finds, with the location after the last,
+/// cut to 200 characters.
 pub fn error_lines(path: &Path, max: usize) -> Result<Vec<ErrorLine>> {
     let mut errors = Errors::new(&ERRORS, max);
     each_line(path, |number, line| {
         errors.check(number, line);
-        errors.found.len() < max
+        // One line more after the last listed error, for its location.
+        errors.found.len() < max || errors.after_error && errors.error_listed
     })?;
     Ok(errors.found)
 }
