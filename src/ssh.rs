@@ -281,17 +281,23 @@ pub fn sh(
     command: &str,
     limit: Duration,
 ) -> Result<Option<Result<(i32, String), String>>> {
-    let (path, mut file) = temp_file(&std::env::temp_dir())?;
-    let input = File::open(&path);
-    fs::remove_file(&path)?;
-    let input = input.with_context(|| format!("reading {}", path.display()))?;
-    file.write_all(&grouped(command))?;
-    let input = Stdio::from(input);
+    let input = sh_input(command)?;
     let answer = exchange(ssh, host, options, "sh -s", input, true, false, limit, Stop::Leader)?;
     Ok(answer.map(|answer| match answer.status.code() {
         Some(code) => Ok((code, String::from_utf8_lossy(&answer.stdout).into_owned())),
         None => Err(format!("ssh {}", signalled(answer.status))),
     }))
+}
+
+/// `command` as the stdin of `sh -s` (see `grouped`), from an unlinked file, which ssh reads at
+/// its own pace.
+pub(crate) fn sh_input(command: &str) -> Result<Stdio> {
+    let (path, mut file) = temp_file(&std::env::temp_dir())?;
+    let input = File::open(&path);
+    fs::remove_file(&path)?;
+    let input = input.with_context(|| format!("reading {}", path.display()))?;
+    file.write_all(&grouped(command))?;
+    Ok(Stdio::from(input))
 }
 
 /// Stops the ssh of reads that a killed kit left (see `spawn_ssh`).
@@ -344,7 +350,7 @@ const SUDO: &str = "sudo -n -- ";
 /// Whether `sudo -n` exited `code` because it needs a password, with `last` its output's last
 /// line: sudo's `a password is required` or sudo-rs's `interactive authentication is required`,
 /// after `sudo: ` or `sudo-rs: `, matched in English only.
-fn sudo_refused(code: i32, last: Option<&str>) -> bool {
+pub(crate) fn sudo_refused(code: i32, last: Option<&str>) -> bool {
     let refusals = ["a password is required", "interactive authentication is required"];
     let message = last
         .map(str::trim_end)
