@@ -214,7 +214,7 @@ screen-reader text: text in a box that clips its content and shows none of it, b
 padded `<caption>`), or by a `clip-path: inset(...)` of 50% or more. `<html>` and `<body>`
 never are, as an app shell's of no height with `overflow: hidden`. A width without problems
 prints `no problems`, and a warning about the page (page and console errors, a busy network) prints
-once, at the first width that has it. The text output shows 10 findings of a kind per width;
+once, at the first width that has it, after all the widths that have it (`360,390 warning: …`). The text output shows 10 findings of a kind per width;
 `--json` prints all of them, as an array with one object per width and engine: `width`,
 `engine` (`chromium` or `webkit`), with two engines on WebKit's objects `differs`, the text of
 the width's `differs:` lines after the width, `overflow`,

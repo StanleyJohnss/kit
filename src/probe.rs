@@ -937,13 +937,24 @@ fn print(json: bool, probes: &[Probe], styles: &[String]) -> Result<()> {
         }
         for warning in &probe.warnings {
             // A warning both engines raised at the width names neither. Each prints once, at the
-            // first width that has it: an untagged one once in all, a tagged one once per engine.
+            // first width that has it, naming every width that has it: an untagged one once in
+            // all, a tagged one once per engine.
             let other = |it: &Probe| it.engine != probe.engine && it.width == probe.width;
             let both = probes.iter().any(|it| other(it) && it.warnings.contains(warning));
             let engine = (!both).then_some(probe.engine);
             if warned.insert((engine, warning)) {
-                let at = if both { probe.width.to_string() } else { width.to_owned() };
-                println!("{at} warning: {}", short(warning));
+                let mut at: Vec<String> = Vec::new();
+                for it in probes.iter().filter(|it| it.warnings.contains(warning)) {
+                    let label = match both {
+                        true => it.width.to_string(),
+                        false if it.engine == probe.engine => it.label.clone(),
+                        false => continue,
+                    };
+                    if !at.contains(&label) {
+                        at.push(label);
+                    }
+                }
+                println!("{} warning: {}", at.join(","), short(warning));
             }
         }
     }
