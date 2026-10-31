@@ -763,8 +763,8 @@ The actions:
   `expect-clipboard` lets its pages read and write the clipboard, as a user who allowed it
   would, and empties it at the start of each view. The browser has one clipboard for all its
   tabs, so another kit run in the same browser at the same time may overwrite it. WebKit lets
-  only a script run from a user gesture use the clipboard, so there kit runs its scripts as
-  from one, as Playwright does; the page's own script can use it in the handler of a click.
+  only a script run from a user gesture use the clipboard, so there kit runs its clipboard
+  scripts as from one; the page's own script can use it in the handler of a click.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
   as back to a `#fragment`, waits for no load.

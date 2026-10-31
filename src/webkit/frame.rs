@@ -62,12 +62,12 @@ impl Tab {
     ) -> Result<Result<Frame, String>, Stop> {
         let target = self.state.lock().current.clone();
         let target = target.ok_or_else(|| Stop::Failed(anyhow!("WebKit shows no page")))?;
-        let (mut found, mut holders) = (None, Vec::new());
+        let (mut found, mut holders, mut chain) = (None, Vec::new(), target.clone());
         for css in frames {
             let quoted = serde_json::to_string(css).unwrap_or_default();
             let script = format!("(() => {{\n  const css = {quoted};\n{DEEP}\n{FRAME}\n}})()");
             let mut params = json!({ "expression": script, "objectGroup": group });
-            if let Some((_, context)) = &found {
+            if let Some(context) = &found {
                 params["contextId"] = json!(context);
             }
             let reply = self.call_target("Runtime.evaluate", params).await?;
@@ -83,9 +83,9 @@ impl Tab {
                 return Ok(Err(why));
             };
             let node = self.call_target("DOM.describeNode", json!({ "objectId": holder })).await?;
-            let key = node["contentFrameId"].as_str().map(|frame| frame_key(&target, frame));
-            let context = key.as_ref().and_then(|key| self.state.lock().contexts.get(key).copied());
-            let (Some(key), Some(context)) = (key, context) else {
+            let frame = node["contentFrameId"].as_str().unwrap_or_default().to_owned();
+            let context = self.state.lock().contexts.get(&frame_key(&target, &frame)).copied();
+            let (false, Some(context)) = (frame.is_empty(), context) else {
                 return Ok(Err(format!("the frame {css} did not load")));
             };
             // What the frame shows: its own document, past loading, or the blank one while its
@@ -97,16 +97,16 @@ impl Tab {
                 serde_json::from_value::<(String, String)>(seen["result"]["value"].clone()).ok()
             });
             let loading = match seen {
-                Some((href, _)) if href == "about:blank" => {
-                    if self.call(&holder, LOADS, Vec::new()).await? == Some(Value::Bool(true)) {
-                        if !*scrolled {
-                            self.call(&holder, NEAR, Vec::new()).await?;
-                            *scrolled = true;
-                        }
-                        true
-                    } else {
-                        false
+                Some((href, _))
+                    if href == "about:blank"
+                        && self.call(&holder, LOADS, Vec::new()).await?
+                            == Some(Value::Bool(true)) =>
+                {
+                    if !*scrolled {
+                        self.call(&holder, NEAR, Vec::new()).await?;
+                        *scrolled = true;
                     }
+                    true
                 }
                 Some((_, state)) => state == "loading",
                 None => true,
@@ -114,11 +114,12 @@ impl Tab {
             if loading {
                 return Ok(Err(format!("the frame {css} did not load")));
             }
-            found = Some((key, context));
+            chain = format!("{chain} {frame}");
+            found = Some(context);
             holders.push(holder);
         }
-        let Some((key, context)) = found else { return Ok(Err("no frame given".into())) };
-        Ok(Ok(Frame { target, key, context, holders, group: group.into() }))
+        let Some(context) = found else { return Ok(Err("no frame given".into())) };
+        Ok(Ok(Frame { target, key: chain, context, holders, group: group.into() }))
     }
 
     /// Calls `function` on a frame element with `arguments` and gives its value.

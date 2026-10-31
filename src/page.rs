@@ -809,7 +809,7 @@ impl Page {
     pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
         let tab = match &self.driver {
             Driver::Chromium(tab) => tab,
-            Driver::Webkit(tab) => return tab.drag(from, to).await,
+            Driver::Webkit(tab) => return tab.drag(from, to, deadline).await,
         };
         let (from, to) = (tab.place(from, false).await?, tab.place(to, false).await?);
         tab.drag(from, to, deadline).await
@@ -1960,6 +1960,21 @@ pub async fn evaluate<T: DeserializeOwned>(page: &Page, expression: String) -> R
 /// `evaluate`, whose error also says whether the script may have run: false when the message
 /// never left kit or Chromium had no context to run it in, true when, for one, the page
 /// navigated while it ran.
+/// `evaluate` for a script that uses the clipboard: WebKit runs it as from a user gesture,
+/// which it asks for; Chromium's permission is enough there.
+pub async fn evaluate_as_user<T: DeserializeOwned>(
+    page: &Page,
+    expression: String,
+) -> Result<T, Stop> {
+    let value = match &page.driver {
+        Driver::Chromium(tab) => tab.evaluate(expression).await,
+        Driver::Webkit(tab) => tab.evaluate_as(expression, true).await,
+    };
+    let value = value.map_err(|(stop, _)| stop)?;
+    serde_json::from_value(value)
+        .map_err(|error| Stop::Failed(anyhow!("unexpected script result: {error}")))
+}
+
 pub async fn evaluate_reached<T: DeserializeOwned>(
     page: &Page,
     expression: String,

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::pipe::Event as Message;
-use super::target::{MISSING, State, Tab, UNSET};
+use super::target::{Inner, MISSING, State, Tab, UNSET};
 use crate::browser::View;
 use crate::page::cdp::moves;
 use crate::page::input::{self, Combo, KeyKind};
@@ -198,19 +198,19 @@ impl Tab {
     /// also says whether the script may have run, as Chromium's does. WebKit never answers for a
     /// promise whose document went away, so a new document or the target's end stops the wait.
     pub async fn evaluate(&self, expression: String) -> Result<Value, (Stop, bool)> {
+        self.evaluate_as(expression, false).await
+    }
+
+    /// `evaluate`, as from a user gesture when `gesture` says so, as Playwright's scripts all
+    /// run: WebKit lets only such a script use the clipboard.
+    pub async fn evaluate_as(
+        &self,
+        expression: String,
+        gesture: bool,
+    ) -> Result<Value, (Stop, bool)> {
         let (proxy, target, context, went) = {
             let mut inner = self.state.lock();
-            let target = inner.current.clone();
-            // The current target ending with no commit is a crash.
-            let Some(target) = target.filter(|target| inner.targets.contains(target)) else {
-                return Err((ended(), false));
-            };
-            let (key, context) = match &inner.frame {
-                // The frame's page went away with a cross-site navigation.
-                Some(frame) if frame.target != target => return Err((Stop::Reloaded(None), false)),
-                Some(frame) => (frame.key.clone(), Some(frame.context)),
-                None => (target.clone(), None),
-            };
+            let (target, context, key) = scope(&inner).map_err(|stop| (stop, false))?;
             let (gone, went) = oneshot::channel();
             inner.waiting.retain(|(_, gone)| !gone.is_closed());
             inner.waiting.push((key, gone));
@@ -223,7 +223,8 @@ impl Tab {
             }
         };
         // Dropping the losing call gives up its place among the pipe's pending calls.
-        match select(pin!(self.run(proxy, &target, context, expression)), pin!(went)).await {
+        let run = self.run(proxy, &target, context, expression, gesture);
+        match select(pin!(run), pin!(went)).await {
             Either::Left((value, _)) => value,
             // The router told of the document's end, so it has handled the target's: the
             // current target ending with no commit is a crash, which a retry cannot mend.
@@ -265,18 +266,18 @@ impl Tab {
     /// Runs `expression` in `target`, in the execution context `context` if given, as a script,
     /// as Chromium's Runtime.evaluate takes it, so statements and a trailing `;` work. An object,
     /// a promise among them, comes back through a second call that awaits it, since WebKit's
-    /// Runtime.evaluate cannot await. The script runs as from a user gesture, as Playwright's
-    /// do: WebKit lets only such a script use the clipboard.
+    /// Runtime.evaluate cannot await. `gesture`: as from a user gesture.
     async fn run(
         &self,
         proxy: &str,
         target: &str,
         context: Option<i64>,
         expression: String,
+        gesture: bool,
     ) -> Result<Value, (Stop, bool)> {
         let deadline = self.deadline();
         let call = |method, params| self.pipe.call_target(proxy, target, method, params, deadline);
-        let mut params = json!({ "expression": expression, "emulateUserGesture": true });
+        let mut params = json!({ "expression": expression, "emulateUserGesture": gesture });
         if let Some(context) = context {
             params["contextId"] = context.into();
         }
@@ -354,35 +355,28 @@ impl Tab {
     /// Clicks the left button at a point of the visual viewport, in a phone's view too, as
     /// Chromium's arm and Playwright do.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
-        let (x, y) = (x.round() as i64, y.round() as i64);
-        for (kind, button, buttons) in [("move", "none", 0), ("down", "left", 1), ("up", "left", 0)]
-        {
-            let mut event = json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "modifiers": 0 });
-            if kind != "move" {
-                event["clickCount"] = 1.into();
-            }
-            self.call_proxy("Input.dispatchMouseEvent", event).await?;
-        }
-        Ok(())
+        self.mouse_event("move", [x, y], false).await?;
+        self.mouse_event("down", [x, y], true).await?;
+        self.mouse_event("up", [x, y], false).await
     }
 
     /// Moves the mouse to a point of the visual viewport.
     pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
-        let (x, y) = (x.round() as i64, y.round() as i64);
-        let event = json!({ "type": "move", "x": x, "y": y, "button": "none", "buttons": 0, "modifiers": 0 });
-        self.call_proxy("Input.dispatchMouseEvent", event).await
+        self.mouse_event("move", [x, y], false).await
     }
 
     /// Sends a mouse event of the left button at a point of the visual viewport; `held` says the
     /// button is down while the mouse moves.
-    async fn mouse_event(&self, kind: &str, [x, y]: [f64; 2], held: bool) -> Result<(), Stop> {
+    async fn mouse_event(&self, kind: &str, at: [f64; 2], held: bool) -> Result<(), Stop> {
         let button = if kind == "move" && !held { "none" } else { "left" };
-        let (x, y) = (x.round() as i64, y.round() as i64);
+        let [x, y] = at.map(|value| value.round() as i64);
         let mut event = json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": i64::from(held), "modifiers": 0 });
         if kind != "move" {
             event["clickCount"] = 1.into();
         }
-        self.call_proxy("Input.dispatchMouseEvent", event).await
+        self.call_proxy("Input.dispatchMouseEvent", event).await?;
+        self.state.lock().mouse = at;
+        Ok(())
     }
 
     /// Moves the mouse to a point of the visual viewport of the document the scripts run in and
@@ -395,18 +389,44 @@ impl Tab {
         self.mouse_event(if down { "down" } else { "up" }, at, down).await
     }
 
-    /// Moves the pressed mouse from `from` to `to` in steps and lets it go there, or where it got
-    /// to when a move fails. WebKit runs a drag the page starts, as a `draggable` element does,
-    /// from these events by itself.
-    pub async fn drag(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
+    /// Moves the mouse that `mouse` pressed at `from` to `to` in steps and lets it go there, or
+    /// where it got to when the drag fails. WebKit runs a drag the page starts, as a
+    /// `draggable` element does, from these events by itself.
+    pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
+        let result = self.dragged(from, to, deadline).await;
+        if result.is_err() {
+            let at = self.state.lock().mouse;
+            let _ = self.mouse_event("up", at, false).await;
+        }
+        let _ = self.evaluate("window.kitDragSeen?.(true)".into()).await;
+        result
+    }
+
+    /// The moves of `drag` and the release. A draggable element under `from` starts WebKit's
+    /// drag session a little after the moves begin, so the release waits for the page's
+    /// dragstart, until `deadline`, and moves to `to` again within the session first.
+    async fn dragged(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
+        let evaluate = async |script: String| self.evaluate(script).await.map_err(|(stop, _)| stop);
+        let [x, y] = from;
+        let draggable = format!(
+            "(() => {{ let node = document.elementFromPoint({x}, {y}); \
+             while (node && !node.draggable) node = node.parentElement; return !!node; }})()"
+        );
+        let draggable = evaluate(draggable).await? == Value::Bool(true);
+        if draggable {
+            evaluate(DRAG_SEEN.into()).await?;
+        }
         let (from, to) = (self.place(from).await?, self.place(to).await?);
-        let mut last = from;
         for at in moves(from, to) {
-            if let Err(stop) = self.mouse_event("move", at, true).await {
-                let _ = self.mouse_event("up", last, false).await;
-                return Err(stop);
+            self.mouse_event("move", at, true).await?;
+        }
+        if draggable {
+            // A document that went away took the watch with it: nothing to wait for.
+            let seen = "window.kitDragSeen?.() ?? true";
+            while evaluate(seen.into()).await? != Value::Bool(true) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            last = at;
+            self.mouse_event("move", to, true).await?;
         }
         self.mouse_event("up", to, false).await
     }
@@ -415,8 +435,9 @@ impl Tab {
     /// lifts it there.
     pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
         let (from, to) = (self.place(from).await?, self.place(to).await?);
+        // One finger, the same touch through the gesture.
         let touch = |kind: &str, [x, y]: [f64; 2]| {
-            let point = json!({ "x": x.round() as i64, "y": y.round() as i64 });
+            let point = json!({ "x": x.round() as i64, "y": y.round() as i64, "id": 0 });
             json!({ "type": kind, "touchPoints": [point], "modifiers": 0 })
         };
         self.call_proxy("Input.dispatchTouchEvent", touch("touchStart", from)).await?;
@@ -431,27 +452,40 @@ impl Tab {
     /// document the scripts run in, which fires its input and change events. WebKit's web
     /// process may read only the files kit grants it.
     pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
+        let (target, context, _) = scope(&self.state.lock())?;
+        let proxy = self.proxy().map_err(Stop::Failed)?;
+        let call = async |method: &str, params: Value| {
+            let answer = self.pipe.call_target(proxy, &target, method, params, self.deadline());
+            match answer.await {
+                Ok(answer) => Ok(answer),
+                Err(error) => Err(self.lost(&target, error).await),
+            }
+        };
         let mut params = json!({ "expression": expression });
-        if let Some(frame) = &self.state.lock().frame {
-            params["contextId"] = frame.context.into();
+        if let Some(context) = context {
+            params["contextId"] = context.into();
         }
-        let found = self.call_target("Runtime.evaluate", params).await?;
-        let Some(object) = found["result"]["objectId"].as_str() else {
+        let found = call("Runtime.evaluate", params).await?;
+        let input = &found["result"];
+        if found["wasThrown"] == true {
+            self.release(proxy, &target, input);
+            return Err(thrown(input));
+        }
+        let Some(object) = input["objectId"].as_str() else {
             return Err(Stop::Failed(anyhow!("the file input left the page")));
         };
-        let proxy = self.proxy().map_err(Stop::Failed)?;
         let grant = json!({ "pageProxyId": proxy, "paths": files });
-        self.pipe.call("Playwright.grantFileReadAccess", grant, self.deadline()).await?;
-        let set = json!({ "objectId": object, "paths": files });
-        let result = self.call_target("DOM.setInputFiles", set).await;
-        let release = json!({ "objectId": object });
-        let target = self.state.lock().current.clone().unwrap_or_default();
-        self.pipe.notify_target(proxy, &target, "Runtime.releaseObject", release);
+        let granted = self.pipe.call("Playwright.grantFileReadAccess", grant, self.deadline());
+        let result = match granted.await {
+            Ok(_) => call("DOM.setInputFiles", json!({ "objectId": object, "paths": files })).await,
+            Err(error) => Err(Stop::from(error)),
+        };
+        self.release(proxy, &target, input);
         result.map(drop)
     }
 
-    /// Lets the tab's pages read the clipboard, on every origin; WebKit lets a script write it
-    /// from a user gesture, as kit's scripts run.
+    /// Lets the tab's pages read the clipboard, on every origin; WebKit lets a script use it
+    /// only from a user gesture, as `evaluate_as` runs one.
     pub async fn allow_clipboard(&self) -> Result<(), Stop> {
         let grant = json!({ "origin": "*", "permissions": ["clipboard-read"] });
         self.call_proxy("Emulation.grantPermissions", grant).await
@@ -570,6 +604,38 @@ impl Tab {
     }
 }
 
+/// Notes the page's first `dragstart`: `kitDragSeen()` says whether one came, and
+/// `kitDragSeen(true)` stops listening.
+const DRAG_SEEN: &str = "(() => {
+  let seen = false;
+  const note = () => (seen = true);
+  addEventListener('dragstart', note, { capture: true });
+  window.kitDragSeen = (done) => {
+    if (done) {
+      removeEventListener('dragstart', note, { capture: true });
+      delete window.kitDragSeen;
+    }
+    return seen;
+  };
+  return true;
+})()";
+
+/// The target the tab's scripts run in, the frame's execution context while a step is scoped
+/// to one, and the key of `Inner::waiting` its scripts wait under.
+fn scope(inner: &Inner) -> Result<(String, Option<i64>, String), Stop> {
+    let target = inner.current.clone();
+    // The current target ending with no commit is a crash.
+    let Some(target) = target.filter(|target| inner.targets.contains(target)) else {
+        return Err(ended());
+    };
+    match &inner.frame {
+        // The frame's page went away with a cross-site navigation.
+        Some(frame) if frame.target != target => Err(Stop::Reloaded(None)),
+        Some(frame) => Ok((target, Some(frame.context), frame.key.clone())),
+        None => Ok((target.clone(), None, target)),
+    }
+}
+
 /// The number of kit's next history move, unique in the run: `go` marks the next popstate
 /// with it in a global named for the process. A listener of an earlier move that never came
 /// runs first.
@@ -662,6 +728,9 @@ impl Follow {
                 events
             }
             "Network.responseReceived" => response(&params["response"]).into_iter().collect(),
+            "Network.requestServedFromMemoryCache" => {
+                response(&params["resource"]["response"]).into_iter().collect()
+            }
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 self.uncounted.remove(&id);
                 let ended = self.flight.get_mut(&target).is_some_and(|flight| flight.remove(&id));

@@ -1255,7 +1255,8 @@ async fn run_view(
             let work = async |page: &Page, watch: &Watch| {
                 if !cleared.get() {
                     let empty = "navigator.clipboard.writeText('').then(() => true)";
-                    if let Err(Stop::Failed(error)) = evaluate::<bool>(page, empty.into()).await {
+                    let emptied = page::evaluate_as_user::<bool>(page, empty.into()).await;
+                    if let Err(Stop::Failed(error)) = emptied {
                         let note = format!("the clipboard could not be emptied: {error:#}");
                         notes.borrow_mut().push(note);
                     }
@@ -1742,7 +1743,7 @@ impl Run<'_> {
             Action::Clipboard(text) => {
                 let text = serde_json::to_string(text).unwrap_or_default();
                 let script = format!("navigator.clipboard.writeText({text}).then(() => true)");
-                let _: bool = evaluate(page, script).await?;
+                let _: bool = page::evaluate_as_user(page, script).await?;
             }
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
@@ -2099,7 +2100,10 @@ async fn expect(
         if watch.pending().is_some() {
             return Err(Stop::Reloaded(None));
         }
-        let (holds, seen) = evaluate::<(bool, String)>(page, script.clone()).await?;
+        let (holds, seen): (bool, String) = match check {
+            Check::Clipboard(..) => page::evaluate_as_user(page, script.clone()).await?,
+            _ => evaluate(page, script.clone()).await?,
+        };
         if holds || Instant::now() >= deadline {
             return Ok((holds, seen));
         }
