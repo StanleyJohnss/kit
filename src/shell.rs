@@ -7,6 +7,19 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// `quote` for bytes that need not be UTF-8: a word a POSIX shell reads back as `bytes`.
+pub fn quote_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut word = vec![b'\''];
+    for &byte in bytes {
+        match byte {
+            b'\'' => word.extend_from_slice(br"'\''"),
+            _ => word.push(byte),
+        }
+    }
+    word.push(b'\'');
+    word
+}
+
 /// One simple command: a pipe, `&&`, `||`, `;`, `&`, a parenthesis or a newline ends it. An
 /// array assignment's parentheses (`a=(x y)`) stay inside its word.
 #[derive(Default)]
