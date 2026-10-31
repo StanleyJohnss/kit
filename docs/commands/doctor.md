@@ -3,13 +3,16 @@
 The first line is kit itself: its version, the commit it was built from and the binary's path
 (`kit` in `--json`: `version`, `commit`, `dirty`, `path`). `kit --version` prints the same
 build: `kit 0.1.0 (commit SHA)`, `(commit SHA, dirty)` when the sources (`src`, `vendor`,
-`build.rs`, `Cargo.toml`, `Cargo.lock`) differed from that commit or held untracked files that
-git does not ignore, or `(commit unknown)` for a build outside a git checkout; `version` in
+`build.rs`, `Cargo.toml`, `Cargo.lock`) differed from that commit, held untracked files that
+git does not ignore other than editor and merge leftovers (`.swp`, `.swo`, `~`, `.orig`, `.rej`,
+`.bak`, `.#*`, `.DS_Store`), or could not be read, or `(commit unknown)` for a build outside a git checkout; `version` in
 `--json` is the version alone (`0.1.0`), with the commit and `dirty` in their own fields.
-`build.rs` reads it with `git`, `GIT_OPTIONAL_LOCKS=0` and without the `GIT_DIR`,
-`GIT_INDEX_FILE` and `GIT_WORK_TREE` a git hook sets, and reruns when the sources, HEAD, its
-reflog, the branch's ref or `packed-refs` change, so a commit or an edit changes the version. It does not watch the index, which `git status` refreshes and
-`git add` rewrites, so a build with nothing changed compiles nothing.
+`build.rs` reads it with `git`, `GIT_OPTIONAL_LOCKS=0` and without the variables
+`git rev-parse --local-env-vars` lists (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`…), which a
+git hook sets. It reruns when the sources, `.gitignore`, HEAD, its reflog, the branch's ref,
+`packed-refs` or `reftable/` change, so a commit or an edit changes the version, and on the
+next build after a status it could not read. It does not watch the index, which `git status`
+refreshes and `git add` rewrites, so a build with nothing changed compiles nothing.
 
 Then one line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git, psql, docker): version,
 path and, for Chromium and WebKit, where the path came from. WebKit's version is the build
