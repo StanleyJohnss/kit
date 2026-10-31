@@ -925,16 +925,15 @@ fn error_line(message: &Value) -> Option<String> {
 
 /// Whether the message is WebKit's security error for a read of a cross-origin frame made by
 /// kit's own scripts (the caret rule, the focus check, the clock), which log it even inside
-/// `try` (#227). Their code has no URL, so every frame of the stack has none; a read by the
+/// `try` (#227). Their code has no URL, so no frame of the stack has one but a host function's; a read by the
 /// page's own code has the page's or a script's URL in its stack.
 fn kits_frame_read(message: &Value, text: &str) -> bool {
-    let frames = message["stackTrace"]["callFrames"].as_array();
+    let frames = message["stackTrace"]["callFrames"].as_array().map(Vec::as_slice);
+    let urls = || frames.unwrap_or_default().iter().map(|frame| frame["url"].as_str());
+    // A host function's frame, such as a JSON.parse reviver's caller, reads "[native code]".
     text.starts_with("Blocked a frame with origin ")
-        && message["url"].as_str().unwrap_or_default().is_empty()
-        && frames.is_some_and(|frames| {
-            !frames.is_empty()
-                && frames.iter().all(|frame| frame["url"].as_str().is_some_and(str::is_empty))
-        })
+        && urls().any(|url| url == Some(""))
+        && urls().all(|url| matches!(url, Some("" | "[native code]")))
 }
 
 fn ended() -> Stop {
