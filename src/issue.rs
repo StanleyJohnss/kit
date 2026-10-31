@@ -38,7 +38,7 @@ pub enum Command {
         #[arg(long)]
         comments: bool,
     },
-    /// Add a comment with this file's text, or with --edit replace a comment's text.
+    /// Add a comment with --body or --body-file's text, or with --edit replace a comment's text.
     Comment(CommentArgs),
     /// Change one place in the body, guarded by the content_version kit reads first.
     Edit(EditArgs),

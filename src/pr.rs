@@ -54,7 +54,7 @@ pub enum Command {
         #[arg(long)]
         body: bool,
     },
-    /// Add a comment with this file's text, or with --edit replace a comment's text.
+    /// Add a comment with --body or --body-file's text, or with --edit replace a comment's text.
     Comment(CommentArgs),
     /// Merge a PR at the full head SHA your checks ran on.
     Merge(MergeArgs),
