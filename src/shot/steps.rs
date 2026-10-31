@@ -2,11 +2,13 @@
 //! captures, run in one tab per width and color scheme.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +16,7 @@ use super::{Plan, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
 use crate::page::input::Combo;
+use crate::page::route::{Reply, Route};
 use crate::page::{self, Browser, DEEP, Load, Page, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
@@ -68,6 +71,14 @@ struct Fields {
     expect_value: Option<String>,
     value: Option<String>,
     clock: Option<String>,
+    route: Option<String>,
+    status: Option<u16>,
+    body: Option<String>,
+    body_file: Option<PathBuf>,
+    content_type: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
+    abort: Option<bool>,
+    delay: Option<u64>,
     timeout: Option<u64>,
 }
 
@@ -109,6 +120,8 @@ enum Action {
     Check(Check),
     /// Fixes the page's Date from here on: in the current document and in later ones.
     Clock(page::clock::Clock),
+    /// Answers the matching requests of the tab from here on.
+    Route(Arc<Route>),
 }
 
 impl Action {
@@ -197,6 +210,10 @@ pub struct Steps {
     /// The moment of the last `clock` step at the start of the file, which takes the place of
     /// `--clock` in the run's setup, so the first page already sees it.
     pub clock: Option<page::clock::Clock>,
+    /// The `route` steps at the start of the file, which each tab gets before its first page.
+    leading: Vec<Arc<Route>>,
+    /// Every `route` step with its number and its key and value, for the unused-route warning.
+    routes: Vec<(usize, String, Arc<Route>)>,
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
@@ -245,14 +262,16 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
     let first = Stage { label: "the target".into(), url: target.into(), steps: Vec::new() };
     let mut stages = vec![first];
     let mut clock = None;
+    let (mut leading, mut routes) = (Vec::new(), Vec::new());
     // Names in lower case, since the Mac's file system ignores case, and their steps.
     let mut names: Vec<(String, usize)> = Vec::new();
     let mut selectors = Vec::new();
+    let dir = path.parent().unwrap_or(Path::new("."));
     for (index, fields) in file.steps.into_iter().enumerate() {
         let number = index + 1;
         let fail = |message: String| usage(format!("{file_name}: step {number}: {message}"));
         let timeout = fields.timeout.map(Duration::from_millis);
-        let (key, value, action) = parse(fields).map_err(fail)?;
+        let (key, value, action) = parse(fields, &base, dir).map_err(fail)?;
         for css in action.selectors() {
             selectors.push((format!("{file_name}: step {number}"), css.to_owned()));
         }
@@ -268,6 +287,7 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
             | Action::Navigate(_)
             | Action::Viewport(..)
             | Action::Clock(_)
+            | Action::Route(_)
                 if timeout.is_some() =>
             {
                 return Err(fail(format!(
@@ -277,6 +297,15 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
             // Before any other step the tab has no page yet, and the first one sees the clock.
             Action::Clock(moment) if stages.len() == 1 && stages[0].steps.is_empty() => {
                 clock = Some(moment);
+            }
+            // So are the routes, which then answer the first page's requests too.
+            Action::Route(route) if stages.len() == 1 && stages[0].steps.is_empty() => {
+                routes.push((number, shown.clone(), route.clone()));
+                leading.push(route);
+            }
+            Action::Route(route) => {
+                routes.push((number, shown.clone(), route.clone()));
+                stages.last_mut().unwrap().steps.push(step(Action::Route(route)));
             }
             Action::Press(_, None) if timeout.is_some() => {
                 return Err(fail("timeout goes with press only with on".into()));
@@ -320,17 +349,22 @@ pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
             action => stages.last_mut().unwrap().steps.push(step(action)),
         }
     }
-    // A file that opens its first page itself, after its leading clock steps if any, needs no
-    // load of the target.
+    // A file that opens its first page itself, after its leading clock and route steps if any,
+    // needs no load of the target.
     if stages.len() > 1 && stages[0].steps.is_empty() {
         stages.remove(0);
     }
     let shoots = !names.is_empty();
-    Ok(Steps { on_open: file.on_open, clock, stages, shoots, selectors })
+    Ok(Steps { on_open: file.on_open, clock, leading, routes, stages, shoots, selectors })
 }
 
-/// The step's key, its value for messages and its action.
-fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
+/// The step's key, its value for messages and its action. A route's GLOB resolves against
+/// `base`, and its `body-file` against `dir`, the steps file's folder.
+fn parse(
+    fields: Fields,
+    base: &url::Url,
+    dir: &Path,
+) -> Result<(&'static str, String, Action), String> {
     let Fields {
         open,
         wait,
@@ -367,8 +401,22 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         expect_value,
         value,
         clock,
+        route,
+        status,
+        body,
+        body_file,
+        content_type,
+        headers,
+        abort,
+        delay,
         timeout: _,
     } = fields;
+    let answer = Answer { status, body, body_file, content_type, headers, abort, delay };
+    if route.is_none()
+        && let Some(key) = answer.keys().first()
+    {
+        return Err(format!("{key} goes with route"));
+    }
     let pairs = [
         (within.is_some(), expect_text.is_some(), "in goes with expect-text"),
         (exact.is_some(), expect_text.is_some(), "exact goes with expect-text"),
@@ -482,6 +530,10 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         let parsed = page::clock::parse(&moment).map_err(|error| format!("clock {error}"))?;
         actions.push(("clock", quoted(&moment), Action::Clock(parsed)));
     }
+    if let Some(glob) = route {
+        let route = answer.route(&glob, base, dir).map_err(|error| format!("route {error}"))?;
+        actions.push(("route", quoted(&glob), Action::Route(Arc::new(route))));
+    }
     let mut check = |key, value: String, check| actions.push((key, value, Action::Check(check)));
     if let Some(css) = expect_visible {
         check("expect-visible", quoted(&css), Check::Visible(css));
@@ -528,12 +580,105 @@ fn parse(fields: Fields) -> Result<(&'static str, String, Action), String> {
         1 => Ok(actions.pop().unwrap()),
         0 => Err("no action: use open, wait, js, click, click-text, hover, fill, press, \
                   dispatch, select, check, uncheck, reload, back, forward, viewport, scroll, \
-                  shot, clock or an expect- check"
+                  shot, clock, route or an expect- check"
             .into()),
         _ => {
             let keys: Vec<&str> = actions.iter().map(|(key, ..)| *key).collect();
             Err(format!("one action per step, not {}", keys.join(" and ")))
         }
+    }
+}
+
+/// The keys of a `route` step besides its GLOB: how it answers.
+struct Answer {
+    status: Option<u16>,
+    body: Option<String>,
+    body_file: Option<PathBuf>,
+    content_type: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
+    abort: Option<bool>,
+    delay: Option<u64>,
+}
+
+impl Answer {
+    /// The keys given.
+    fn keys(&self) -> Vec<&'static str> {
+        let keys = [
+            ("status", self.status.is_some()),
+            ("body", self.body.is_some()),
+            ("body-file", self.body_file.is_some()),
+            ("content-type", self.content_type.is_some()),
+            ("headers", self.headers.is_some()),
+            ("abort", self.abort.is_some()),
+            ("delay", self.delay.is_some()),
+        ];
+        keys.into_iter().filter(|(_, given)| *given).map(|(key, _)| key).collect()
+    }
+
+    /// The route for `glob`, resolved against `base` as `expect-url` is: a response when a key
+    /// of one is given, a network error with `abort`, or the network's answer after `delay`.
+    fn route(self, glob: &str, base: &url::Url, dir: &Path) -> Result<Route, String> {
+        let fail = |error: String| format!("{glob:?}: {error}");
+        let pattern = page::glob::pattern(base, glob).map_err(fail)?;
+        let delay = self.delay.map(Duration::from_millis);
+        let responds = self.keys().iter().any(|key| !matches!(*key, "abort" | "delay"));
+        let reply = match self.abort {
+            Some(false) => return Err(fail("abort takes true".into())),
+            Some(true) if responds => {
+                return Err(fail(
+                    "abort goes without status, body, body-file, content-type and headers".into(),
+                ));
+            }
+            Some(true) => Some(Reply::Abort),
+            None if responds => Some(self.fulfill(dir).map_err(fail)?),
+            None if delay.is_some() => None,
+            None => {
+                return Err(fail(
+                    "a route needs status, body, body-file, content-type, headers, abort or delay"
+                        .into(),
+                ));
+            }
+        };
+        Route::new(&pattern, reply, delay).map_err(fail)
+    }
+
+    /// The response: 200 unless `status` says otherwise, the headers, and the body with its
+    /// Content-Type, from `content-type` or else from the extension of `body-file`.
+    fn fulfill(self, dir: &Path) -> Result<Reply, String> {
+        if self.body.is_some() && self.body_file.is_some() {
+            return Err("body goes without body-file".into());
+        }
+        let status = self.status.unwrap_or(200);
+        if !(200..=599).contains(&status) {
+            return Err(format!("status {status}: not an HTTP status from 200 to 599"));
+        }
+        // HTTP's rules, as reqwest checks them: a token as the name, and a value of any bytes
+        // but control characters other than tab, so UTF-8 text passes.
+        let invalid = |value: &str| HeaderValue::from_bytes(value.as_bytes()).is_err();
+        let mut headers = Vec::new();
+        for (name, value) in self.headers.unwrap_or_default() {
+            if HeaderName::from_bytes(name.as_bytes()).is_err() {
+                return Err(format!("headers: {name:?}: not a header name"));
+            }
+            if invalid(&value) {
+                return Err(format!("headers: {name}: {value:?}: not a header value"));
+            }
+            headers.push((name, value));
+        }
+        if let Some(value) = self.content_type.as_deref().filter(|value| invalid(value)) {
+            return Err(format!("content-type {value:?}: not a header value"));
+        }
+        let (body, content_type) = match self.body_file {
+            Some(file) => {
+                let path = dir.join(file);
+                let body = std::fs::read(&path)
+                    .map_err(|error| format!("body-file {}: {error}", path.display()))?;
+                let content_type = crate::serve::content_type(&path).to_owned();
+                (body, Some(self.content_type.unwrap_or(content_type)))
+            }
+            None => (self.body.unwrap_or_default().into_bytes(), self.content_type),
+        };
+        Ok(Reply::fulfill(status, headers, content_type, body))
     }
 }
 
@@ -557,7 +702,8 @@ pub enum Entry {
 pub struct Line {
     /// `ok`, `fail`, `value` or `warning`.
     result: &'static str,
-    view: String,
+    /// None for a line of the whole run, as the unused-route warning.
+    view: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<usize>,
     /// The step's key and value, such as `expect-visible ".modal"`.
@@ -573,11 +719,14 @@ impl Line {
             (Some(number), Some(action)) => format!(" step {number} ({action})"),
             _ => String::new(),
         };
+        let Some(view) = &self.view else {
+            return format!("{}:{step}: {text}", self.result);
+        };
         match self.result {
-            "ok" => format!("OK {}{step}: {text}", self.view),
-            "fail" => format!("FAIL {}{step}: {text}", self.view),
-            "warning" => format!("warning {}: {text}", self.view),
-            _ => format!("{}{step}: {text}", self.view),
+            "ok" => format!("OK {view}{step}: {text}"),
+            "fail" => format!("FAIL {view}{step}: {text}"),
+            "warning" => format!("warning {view}: {text}"),
+            _ => format!("{view}{step}: {text}"),
         }
     }
 }
@@ -706,6 +855,19 @@ pub async fn run(
         };
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
+    // A route step that a failed step before it kept from running says nothing.
+    for (number, shown, route) in &steps.routes {
+        let tally = route.tally();
+        if tally.ran && tally.hits == 0 {
+            out.borrow_mut().push(Entry::Line(Line {
+                result: "warning",
+                view: None,
+                step: Some(*number),
+                action: Some(shown.clone()),
+                text: "answered no request".into(),
+            }));
+        }
+    }
     let failure = match failures.len() {
         0 => None,
         1 => Some(anyhow!(failures.remove(0))),
@@ -757,6 +919,7 @@ async fn run_view(
     // `[page] setup` runs in each tab before the first stage's page.
     let first = run.steps.stages.first().map_or("", |stage| stage.url.as_str());
     let prelude = page::Prelude::new(first, timeout, setup)?;
+    let tallies: Vec<_> = run.steps.routes.iter().map(|(.., route)| route.tally()).collect();
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
         if !checked.get() {
@@ -770,8 +933,15 @@ async fn run_view(
         run.forget(start);
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
-        // The fresh tab has none of the mid-run clock steps' scripts.
+        // The fresh tab has none of the mid-run clock steps' scripts, and none of the routes.
         run.clock.take();
+        // What the routes did in the attempt kit dropped does not count.
+        for ((.., route), tally) in run.steps.routes.iter().zip(&tallies) {
+            route.rewind(*tally);
+        }
+        for route in &run.steps.leading {
+            tab.route(route.clone()).await?;
+        }
         let warnings = prelude.run(tab, (Instant::now() + timeout).min(deadline)).await?;
         notes.borrow_mut().extend(warnings);
         for stage in &run.steps.stages {
@@ -870,7 +1040,7 @@ impl Run<'_> {
         let action = step.map(|step| step.shown.clone());
         let line = Line {
             result,
-            view: self.name.clone(),
+            view: Some(self.name.clone()),
             step: step.map(|step| step.number),
             action,
             text,
@@ -1158,6 +1328,7 @@ impl Run<'_> {
             }
             Action::Shot(name) => self.shot(page, name).await?,
             Action::Clock(clock) => self.set_clock(page, step, clock).await?,
+            Action::Route(route) => page.route(route.clone()).await?,
             Action::Check(check) => {
                 let (holds, mut seen) = match expect(page, watch, check, deadline).await {
                     Err(Stop::Failed(error)) => (false, format!("{error:#}")),
@@ -1729,7 +1900,9 @@ mod tests {
         let stage = || Stage { label: String::new(), url: String::new(), steps: Vec::new() };
         let stages = vec![stage(), stage()];
         let selectors = Vec::new();
-        let steps = Steps { on_open: None, clock: None, stages, shoots: false, selectors };
+        let (leading, routes) = (Vec::new(), Vec::new());
+        let steps =
+            Steps { on_open: None, clock: None, leading, routes, stages, shoots: false, selectors };
         let error = steps.view_deadline(timeout).unwrap_err();
         assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
     }
