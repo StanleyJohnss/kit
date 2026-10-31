@@ -68,8 +68,9 @@ pub struct RunArgs {
     command: Vec<OsString>,
     /// Run in this directory on the host; a relative one is in the home directory, as ~ and one
     /// starting with ~/ are, root's with --sudo, which runs the cd as root too. ~USER/DIR is in
-    /// USER's home; a ~ word that is not a user name, an empty DIR and one with a newline exit 2. For a Python script the cd goes into the remote
-    /// command, which the login shell reads, so it needs a POSIX login shell.
+    /// USER's home; a ~ word that is not a user name, an empty DIR and one with a newline exit
+    /// 2. For a Python script the cd goes into the remote command, which the login shell reads,
+    /// so it needs a POSIX login shell.
     #[arg(long, value_name = "DIR")]
     dir: Option<String>,
     /// Save the output to this file [default: ssh/ALIAS-TIME.log in kit's output directory].
@@ -398,12 +399,12 @@ fn script_input(path: &Path, cd: &str) -> Result<(String, Vec<u8>)> {
     Ok((format!("sh -c {}", quote(&format!("{cd}exec {interpreter}"))), script))
 }
 
-/// `cd -- DIR || exit; ` for `--dir`, or nothing without it, so a DIR that cannot be entered
-/// fails with the host's error before anything else runs. A relative DIR is in `$HOME`, as `~`
-/// and one starting with `~/` are, so all three are in root's home under a sudo that sets HOME,
-/// as its default does; the path is absolute, so CDPATH never applies. `~USER` is USER's home.
-/// An empty DIR and a newline, which would move bash's line numbers off the script's lines and, for Python,
-/// land in the command the login shell parses, exit 2.
+/// `CDPATH= cd -- DIR || exit; ` for `--dir`, or nothing without it, so a DIR that cannot be
+/// entered fails with the host's error before anything else runs. A relative DIR is in `$HOME`,
+/// as `~` and one starting with `~/` are, so all three are in root's home under a sudo that
+/// sets HOME, as its default does. `~USER` is USER's home. A `~` word that is not a user name,
+/// an empty DIR and a newline, which would move bash's line numbers off the script's lines
+/// and, for Python, land in the command the login shell parses, exit 2.
 fn cd_prefix(dir: Option<&str>) -> Result<String> {
     let Some(dir) = dir else {
         return Ok(String::new());
@@ -669,13 +670,6 @@ fn container(args: &ReadArgs, name: &str) -> String {
 /// stay unquoted, which the host's shell expands to USER's home, with the rest quoted after the
 /// slash; any other `~` word, such as `~0` (bash's directory stack) or `~a@b`, stays a literal
 /// path.
-/// Whether `user` is a portable user name: a letter or `_`, then letters, digits, `.`, `_`, `-`.
-fn user_name(user: &str) -> bool {
-    let mut bytes = user.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-
 pub fn remote_path(path: &str) -> String {
     let Some(rest) = path.strip_prefix('~') else {
         return quote(path);
@@ -691,6 +685,15 @@ pub fn remote_path(path: &str) -> String {
         Some("") => format!("{home}/"),
         Some(after) => format!("{home}/{}", quote(after)),
     }
+}
+
+/// Whether `user` is a user name the host's shell expands after `~`: letters, digits, `.`, `_`
+/// and `-`, not starting with `-`, and not digits alone, which bash reads as its directory
+/// stack.
+fn user_name(user: &str) -> bool {
+    let allowed = user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let digits = user.bytes().all(|b| b.is_ascii_digit());
+    !user.is_empty() && allowed && !digits && !user.starts_with('-')
 }
 
 /// The start of a remote sh script whose messages must be English: `LC_MESSAGES=C`, while an

@@ -38,9 +38,10 @@ together with `--`, or neither a SCRIPT nor a word after `--`, exits 2. kit's fl
   and one holding a newline exit 2. kit puts `CDPATH= cd -- DIR || exit; ` before the rest,
   so a DIR that does not exist or cannot be entered fails with the host's error
   (`sh: 1: cd: can't cd to /x`) and its code before anything runs. A bash script gets it on
-  its first line before `{ `, which bash parses with the script, so the line numbers stay. A Python script, which reads itself from stdin as
-  without `--dir`, gets the cd in the remote command, `sh -c 'CDPATH= cd -- DIR || exit; exec python3 -'`
-  (with the shebang's options before the `-`), which `interpreter` then shows. The login shell
+  its first line before `{ `, which bash parses with the script, so the line numbers stay. A
+  Python script, which reads itself from stdin as without `--dir`, gets the cd in the remote
+  command, `sh -c 'CDPATH= cd -- DIR || exit; exec python3 -'` (with the shebang's options
+  before the `-`), which `interpreter` then shows. The login shell
   parses this command, DIR in it included, so a Python script with `--dir` needs a POSIX login
   shell. With `--sudo` the cd runs as root too, as part of what sudo runs (`sudo -n -- sh -c '…'` for Python): DIR may
   be one only root can enter, and `$HOME`, so a relative, `~` or `~/` DIR, is root's where sudo
@@ -132,8 +133,8 @@ is 50, or 5 journal entries for each `--status` unit:
   lines of `docker logs` through `grep -E`, which reads the whole log since `--since`.
 - `--file` runs `tail -n N -- PATH`, or `grep -E -e REGEX -- PATH | tail -n N`. A relative
   path, or one starting with `~/`, is in the ssh user's home directory, and one starting with
-  `~USER/` in USER's; the same holds for `--ls` and `--disk`. A directory with `--grep` runs `grep -rnIE -e REGEX -- DIR`, which
-  skips binary files with GNU grep (BusyBox grep searches them too), and prints the first N matches, not the last, as `path:line: text`,
+  `~USER/` in USER's; the same holds for `--ls` and `--disk`. A directory with `--grep` runs
+  `grep -rnIE -e REGEX -- DIR`, which skips binary files with GNU grep (BusyBox grep searches them too), and prints the first N matches, not the last, as `path:line: text`,
   then `(more matches; the first N shown)` when there were more; grep stops there. grep
   searches every filesystem below DIR, `/proc` and `/sys` too, which BusyBox grep cannot
   exclude, so pick a DIR below them rather than `/`. A directory without `--grep` prints
