@@ -375,8 +375,8 @@ Flags, with what agents used in ~480 scratch scripts:
   Power Mode differ from Safari on a device, so check those there. With WebKit these exit with
   2 before any browser or server starts: a `--clip` in fractions of a CSS pixel or of a device
   pixel, a view or clip wider or taller than 32767 device pixels on Linux, a `route` step with a
-  3xx status, and the steps only Chromium runs (`swipe`, `drag`, `pinch`, `upload`,
-  `clipboard`, `expect-clipboard`, `wait-response` and any step with `frame`). A full page past
+  3xx status, and a `pinch` step, which only Chromium runs: WebKit's protocol has no pinch
+  gesture. Every other step runs in both. A full page past
   32767 device pixels is known only after the load and fails that capture. So does a cookie of
   `[page] cookies` named `__Secure-`, `__Host-` or `__Http-` on a plain `http://` page, even on
   localhost, which Chromium trusts with them. Only the Linux build (2359, on box) has been
@@ -684,7 +684,8 @@ clicks, hovers, drags, swipes and pinches land on the page at the point the fram
 fail when that point is off the screen or another element of a parent document covers it there,
 `the frame's element stayed covered by div#modal`. A frame that does not show up fails the step,
 `no frame with #editor showed up`, or for a check prints FAIL, and so does a frame of another
-site that Chromium runs in a process of its own, which kit cannot reach. The output names the
+site that Chromium runs in a process of its own, which kit cannot reach; WebKit runs every frame
+in the page's process. The output names the
 frame, `step 3 (click "#save" frame "#app")`. A step whose frame loads a new document before the
 step acted runs again in it.
 
@@ -752,7 +753,8 @@ The actions:
   `draggable` element's HTML drag goes on as `dragenter`, `dragover` and `drop` with the data
   its `dragstart` set.
 - `pinch = "CSS"` with `scale = F` pinches at the middle of the visible element until the
-  page's zoom changed by F (2 zooms in, 0.5 out), with or without `--mobile`.
+  page's zoom changed by F (2 zooms in, 0.5 out), with or without `--mobile`. Chromium only:
+  WebKit's protocol has no pinch gesture, so with `--engine webkit` it exits 2.
 - `upload = "CSS"` with `files = ["PATH", ...]`, relative to the steps file, sets the files of
   a file input, shown or not, once it is enabled; the input gets its input and change events.
   Several files need its `multiple`, or the step fails.
@@ -760,7 +762,9 @@ The actions:
   `press = "Control+V"` on Linux, `press = "Meta+V"` on the Mac. A file with `clipboard` or
   `expect-clipboard` lets its pages read and write the clipboard, as a user who allowed it
   would, and empties it at the start of each view. The browser has one clipboard for all its
-  tabs, so another kit run in the same browser at the same time may overwrite it.
+  tabs, so another kit run in the same browser at the same time may overwrite it. WebKit lets
+  only a script run from a user gesture use the clipboard, so there kit runs its scripts as
+  from one, as Playwright does; the page's own script can use it in the handler of a click.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
   as back to a `#fragment`, waits for no load.

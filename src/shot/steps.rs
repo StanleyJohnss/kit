@@ -178,18 +178,9 @@ impl Action {
         )
     }
 
-    /// Whether the step needs what only Chromium does until WebKit gets it.
+    /// Whether the step needs what only Chromium does: WebKit's protocol has no pinch gesture.
     fn chromium_only(&self) -> bool {
-        matches!(
-            self,
-            Action::Swipe(..)
-                | Action::Drag(..)
-                | Action::Pinch(..)
-                | Action::Upload(..)
-                | Action::Clipboard(_)
-                | Action::Check(Check::Clipboard(..))
-                | Action::WaitResponse(..)
-        )
+        matches!(self, Action::Pinch(..))
     }
 
     /// Whether the step names an element or runs a script, so that it can run in a frame.
@@ -322,7 +313,7 @@ impl Steps {
             if let Action::Viewport(width, height) = step.action {
                 sized.extend(asks.views.iter().map(|&view| View { width, height, ..view }));
             }
-            if step.action.chromium_only() || !step.frame.is_empty() {
+            if step.action.chromium_only() {
                 asks.chromium_only.push(step.label.clone());
             }
         }
