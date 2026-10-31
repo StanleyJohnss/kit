@@ -29,9 +29,11 @@ the agent to run the build again.
   (colours, charset switches) from every line it prints, and from error lines before it
   matches them. The patterns cover cargo and rustc (`error:`,
   `error[E…]:`, the `--> file:line` right after one, `panicked at`), Python (`Traceback`,
-  `…Error:`, pytest's `E   ` and `FAILED`), Jest and Playwright (indented `Error:`), go
+  `…Error:`, pytest's `E   ` and `FAILED`, and `file:line:col: CODE` from ruff, flake8 and
+  pylint), Jest and Playwright (indented `Error:`), go
   (`--- FAIL:`, `file.go:line:col:`), tsc (`error TS…:`), eslint, gcc and clang
-  (`: error:`), and the `FAIL` and `ERROR` lines of test runners:
+  (`: error:`), and the `FAIL` and `ERROR` lines of test runners. A `-->` line goes with its
+  error: listed under an error printed before the cut or listed, past the limit too:
 
 ```
 $ kit run --lines 10 -- cargo clippy --all-targets -- -D warnings

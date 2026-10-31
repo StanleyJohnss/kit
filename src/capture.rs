@@ -111,6 +111,8 @@ pub static ERRORS: LazyLock<Matcher> = LazyLock::new(|| Matcher {
         r"^\S+\.go:\d+:\d+: ",
         r"\berror TS\d+:",
         r"^\S+:\d+:\d+: error",
+        // ruff, flake8 and pylint: `file:line:col: CODE message`.
+        r"^\S+:\d+:\d+: [A-Z]+\d+\b",
         r"^\s+\S+:\d+:\d+ - error:",
         r"^\s*\d+:\d+\s+error\s",
         r": error:",
@@ -134,26 +136,37 @@ struct Errors<'a> {
     more: u64,
     /// Whether the line checked last matched an error pattern.
     after_error: bool,
+    /// Whether that error was listed or printed.
+    shown: bool,
 }
 
 impl<'a> Errors<'a> {
     fn new(matcher: &'a Matcher, max: usize) -> Errors<'a> {
-        Errors { matcher, max, found: Vec::new(), more: 0, after_error: false }
+        Errors { matcher, max, found: Vec::new(), more: 0, after_error: false, shown: false }
+    }
+
+    /// Notes a line printed anyway, before the cut: an error there keeps the location after it.
+    fn printed(&mut self, raw: &str) {
+        self.after_error = self.matcher.errors.is_match(&plain(raw));
+        self.shown = true;
     }
 
     fn check(&mut self, line: u64, raw: &str) {
         let text = plain(raw);
         let error = self.matcher.errors.is_match(&text);
-        let found = error || (self.after_error && self.matcher.location.is_match(&text));
+        let location = !error && self.after_error && self.matcher.location.is_match(&text);
         self.after_error = error;
-        if !found {
+        // A location goes with its error: listed when the error was, past the limit too.
+        let listed = if location { self.shown } else { self.found.len() < self.max };
+        if !error && !location {
             return;
         }
-        if self.found.len() < self.max {
+        if listed {
             self.found.push(ErrorLine { line, text });
         } else {
             self.more += 1;
         }
+        self.shown = listed;
     }
 }
 
@@ -217,6 +230,9 @@ pub fn read_capped(
     let mut errors = matcher.map(|matcher| Errors::new(matcher, (keep / 4).max(10) as usize));
     let lines = each_line(path, |number, line| {
         if number <= half {
+            if let Some(errors) = &mut errors {
+                errors.printed(line);
+            }
             head.push(shown(line));
             return true;
         }
