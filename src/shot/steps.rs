@@ -1515,8 +1515,11 @@ impl Run<'_> {
         }
         loop {
             let result = match page.enter_frame(&step.frame, deadline).await {
-                // A check whose frame never came is a check that failed.
-                Err(Stop::Failed(error)) if matches!(step.action, Action::Check(_)) => {
+                // A check whose frame never came is a check that failed, unless the page's
+                // navigation took the frame away: step() follows it and the check runs again.
+                Err(Stop::Failed(error))
+                    if matches!(step.action, Action::Check(_)) && watch.pending().is_none() =>
+                {
                     self.checked(step, false, format!("{error:#}"));
                     return Ok(());
                 }
@@ -1526,10 +1529,14 @@ impl Run<'_> {
             if !matches!(result, Err(Stop::Reloaded(None))) {
                 return result;
             }
-            // The page's own navigation may be reported after the frame's document went away.
-            let until = Instant::now() + Duration::from_secs(1);
+            // The page's own navigation may be reported after the frame's document went away;
+            // the frame's new document showing up first says it was the frame's alone.
+            let until = (Instant::now() + Duration::from_secs(1)).min(deadline);
             while watch.pending().is_none() && Instant::now() < until {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                if page.enter_frame(&step.frame, Instant::now()).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             // Only the frame's document went away: a step that acted is done, and one that had
             // not runs again in the frame's new document.

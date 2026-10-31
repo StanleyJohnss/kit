@@ -643,8 +643,9 @@ finds a button in the shadow root of `x-form`, while `+` and `~` stay inside one
 origin or another: `js`, `wait = "CSS"`, the checks of elements and text, and the steps that act
 on an element (`press` only with `on`). `frame = ["#app", "#editor"]` names a frame inside a
 frame, one selector per level from the page down. The step waits, within its own limit, for the
-frame to show up and commit and load its own document, scrolling a frame that has not into view
-so a `loading="lazy"` one loads, and its selectors, its script and `kit` read that document;
+frame to show up and commit and load its own document, and scrolls a frame that still shows the
+blank document while it asks for another into view once, so a `loading="lazy"` one loads; the
+step's selectors, its script and `kit` read the frame's document;
 clicks, hovers, drags, swipes and pinches land on the page at the point the frame shows, and
 fail when that point is off the screen or another element of a parent document covers it there,
 `the frame's element stayed covered by div#modal`. A frame that does not show up fails the step,
@@ -667,10 +668,10 @@ The actions:
   response of the page or the frames in its process whose URL matches GLOB, read as in
   `expect-url`, came after the step before it started, or since the page opened for a stage's
   first step; a redirect, such as a form POST's 303, and a response a `route` gives count, and a
-  frame Chromium runs in a process of its own is not seen. So `click` and then `wait-response = "**/api/save"` waits for
-  the request the click made, even one that answered before the wait began. It is a wait, not a
-  check: a miss fails the step and names the last five responses,
-  `no response with status 200 matched since the step before started; the last ones:
+  frame Chromium runs in a process of its own is not seen. So `click` and then
+  `wait-response = "**/api/save"` waits for the request the click made, even one that answered
+  before the wait began. It is a wait, not a check: a miss fails the step and names the last five
+  responses, `no response with status 200 matched since the step before started; the last ones:
   http://localhost:4321/api/save 500`.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width`, `kit.height` and `kit.mobile`; `on-open` is the same. The step waits for the
@@ -812,9 +813,10 @@ not know its line; so do a key or combo `press` does not know, a blank `click-te
 `route` GLOB that `expect-url` would refuse, a `route` with no answer, `abort` with a response
 key, `body` with `body-file`, a `body-file` kit cannot read, a status outside 200 to 599, a
 header name that is not a token, a control character other than tab in a header value or
-`content-type`, a response key without `route` (`status` goes with `wait-response` too), a `wait-response` GLOB that `expect-url` would refuse, a `frame` on a step that takes none,
-a blank frame selector or `frame = []`, `selector` without `shot`, a `--timeout` too long for the stages, an
-`--out` file name and a target that is not a
+`content-type`, a response key without `route` (`status` goes with `wait-response` too), a
+`wait-response` GLOB that `expect-url` would refuse, a `frame` on a step that takes none, a blank
+frame selector or `frame = []`, `selector` without `shot`, a `--timeout` too long for the
+stages, an `--out` file name and a target that is not a
 URL. A selector the browser cannot parse exits with 2 once the browser has started, before any
 step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `shot` step writes
 no images and needs no `--out`. Names that

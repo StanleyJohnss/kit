@@ -35,10 +35,11 @@ use chromiumoxide::cdp::browser_protocol::network::{
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
-    EventLifecycleEvent, FontFamilies, GetFrameTreeParams, GetLayoutMetricsParams,
+    EventLifecycleEvent, FontFamilies, FrameId, GetFrameTreeParams, GetLayoutMetricsParams,
     GetNavigationHistoryParams, NavigateToHistoryEntryParams, ReloadParams,
     RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams, Viewport,
 };
+use chromiumoxide::cdp::browser_protocol::target::GetTargetsParams;
 use chromiumoxide::cdp::js_protocol::runtime::{
     CallArgument, CallFunctionOnParams, ConsoleApiCalledType, EvaluateParams,
     EventConsoleApiCalled, EventExceptionThrown, ExecutionContextId, ReleaseObjectGroupParams,
@@ -103,6 +104,15 @@ struct Frame {
     group: String,
 }
 
+/// What a frame shows: its own document, past loading; the blank one while its element asks for
+/// another; or nothing kit can use yet.
+#[derive(PartialEq)]
+enum Shows {
+    Own,
+    Placeholder,
+    Loading,
+}
+
 /// Gives each look for a frame its own object group, released once kit no longer holds it.
 static GROUPS: AtomicU64 = AtomicU64::new(0);
 
@@ -151,9 +161,10 @@ impl Tab {
     /// document is there; until `deadline`, and then fails naming what was missing.
     pub async fn enter(&self, frames: &[String], deadline: Instant) -> Result<(), Stop> {
         self.leave();
+        let mut scrolled = false;
         loop {
             let group = format!("kit-frame-{}", GROUPS.fetch_add(1, Ordering::Relaxed));
-            let found = self.locate(frames, &group).await;
+            let found = self.locate(frames, &group, &mut scrolled).await;
             if let Ok(Ok(frame)) = found {
                 *self.frame.lock().unwrap() = Some(frame);
                 return Ok(());
@@ -167,17 +178,25 @@ impl Tab {
     }
 
     /// Sends the tab's scripts and input to its top document again, and lets the frame
-    /// elements go.
+    /// elements go when a runtime is there to tell Chromium.
     pub fn leave(&self) {
-        if let Some(frame) = self.frame.lock().unwrap().take() {
+        let frame = self.frame.lock().unwrap().take();
+        if let (Some(frame), Ok(runtime)) = (frame, tokio::runtime::Handle::try_current()) {
             let page = self.page.clone();
             let release = ReleaseObjectGroupParams::new(frame.group);
-            tokio::spawn(async move { drop(page.execute(release).await) });
+            runtime.spawn(async move { drop(page.execute(release).await) });
         }
     }
 
     /// The frame `frames` names, its frame elements held in `group`, or why it is not there yet.
-    async fn locate(&self, frames: &[String], group: &str) -> Result<Result<Frame, String>, Stop> {
+    /// A frame that shows the blank document while it asks for another, as a lazy one far from
+    /// the viewport does, is scrolled into view once, which `scrolled` notes.
+    async fn locate(
+        &self,
+        frames: &[String],
+        group: &str,
+        scrolled: &mut bool,
+    ) -> Result<Result<Frame, String>, Stop> {
         let (mut context, mut holders) = (None, Vec::new());
         for css in frames {
             let quoted = serde_json::to_string(css).unwrap_or_default();
@@ -201,22 +220,22 @@ impl Tab {
             let describe =
                 DescribeNodeParams { object_id: Some(holder.clone()), ..Default::default() };
             let node = self.page.execute(describe).await?.result.node;
-            let id = match node.frame_id {
-                Some(frame) => self.page.frame_execution_context(frame).await?,
-                None => None,
+            let Some(frame) = node.frame_id else {
+                return Ok(Err(format!("the frame {css} did not load")));
             };
-            let ready = match id {
-                Some(id) => self.loaded(id, &holder).await?,
-                None => false,
-            };
-            if !ready {
-                self.call(&holder, NEAR, Vec::new()).await?;
-                return Ok(Err(match id {
-                    Some(_) => format!("the frame {css} did not load"),
-                    None => format!(
-                        "the frame {css} has no document kit can reach (a frame Chromium runs \
-                         in a process of its own stays out of reach)"
+            let id = self.page.frame_execution_context(frame.clone()).await?;
+            let shows = self.shows(id, &frame, &holder).await?;
+            if shows != Shows::Own {
+                if shows == Shows::Placeholder && !*scrolled {
+                    self.call(&holder, NEAR, Vec::new()).await?;
+                    *scrolled = true;
+                }
+                let apart = id.is_none() && self.apart(&frame).await;
+                return Ok(Err(match apart {
+                    true => format!(
+                        "the frame {css} runs in a process of its own, which kit cannot reach"
                     ),
+                    false => format!("the frame {css} did not load"),
                 }));
             }
             context = id;
@@ -226,26 +245,52 @@ impl Tab {
         Ok(Ok(Frame { context, holders, group: group.into() }))
     }
 
-    /// Whether the document of context `id` is the frame's own and past loading: not the blank
-    /// one a frame shows until the document its element asks for commits.
-    async fn loaded(&self, id: ExecutionContextId, holder: &RemoteObjectId) -> Result<bool, Stop> {
-        let mut params = EvaluateParams::new("[location.href, document.readyState]");
-        params.context_id = Some(id);
-        params.return_by_value = Some(true);
-        // A context the new document replaced is a frame still loading.
-        let Ok(reply) = self.page.execute(params).await else { return Ok(false) };
-        let value = reply.result.result.value.unwrap_or_default();
-        let Ok((href, state)) = serde_json::from_value::<(String, String)>(value) else {
-            return Ok(false);
+    /// What the frame shows, read in its context `id` or, without one, from the frame tree.
+    async fn shows(
+        &self,
+        id: Option<ExecutionContextId>,
+        frame: &FrameId,
+        holder: &RemoteObjectId,
+    ) -> Result<Shows, Stop> {
+        let (href, state) = match id {
+            Some(id) => {
+                let mut params = EvaluateParams::new("[location.href, document.readyState]");
+                params.context_id = Some(id);
+                params.return_by_value = Some(true);
+                // A context the new document replaced is a frame still loading.
+                let Ok(reply) = self.page.execute(params).await else { return Ok(Shows::Loading) };
+                let value = reply.result.result.value.unwrap_or_default();
+                match serde_json::from_value::<(String, String)>(value) {
+                    Ok(seen) => seen,
+                    Err(_) => return Ok(Shows::Loading),
+                }
+            }
+            None => match self.page.frame_url(frame.clone()).await? {
+                Some(url) => (url, String::new()),
+                None => return Ok(Shows::Loading),
+            },
         };
-        if state == "loading" {
-            return Ok(false);
+        if href == "about:blank" {
+            let loads = self.call(holder, LOADS, Vec::new()).await?;
+            if loads == Some(serde_json::Value::Bool(true)) {
+                return Ok(Shows::Placeholder);
+            }
         }
-        if href != "about:blank" {
-            return Ok(true);
+        if id.is_none() || state == "loading" {
+            return Ok(Shows::Loading);
         }
-        let loads = self.call(holder, LOADS, Vec::new()).await?;
-        Ok(loads != Some(serde_json::Value::Bool(true)))
+        Ok(Shows::Own)
+    }
+
+    /// Whether Chromium runs the frame in a process of its own, as a target of its own.
+    async fn apart(&self, frame: &FrameId) -> bool {
+        let Ok(targets) = self.page.execute(GetTargetsParams::default()).await else {
+            return false;
+        };
+        let targets = targets.result.target_infos;
+        targets
+            .iter()
+            .any(|info| info.r#type == "iframe" && info.target_id.inner() == frame.inner())
     }
 
     /// Calls `function` on a frame element with `arguments` and gives its value.
@@ -747,9 +792,19 @@ impl Tab {
         };
         let responses = page.event_listener::<EventResponseReceived>().await?;
         let responses = responses.map(move |event| Some(response(&event.response)));
-        // A redirect's response comes only with the request it redirects to.
+        // A redirect's response comes only with the request it redirects to. Chromium's own
+        // redirects, such as an HSTS upgrade, say why in Non-Authoritative-Reason: no server
+        // sent them.
+        let internal = |response: &Response| {
+            let headers = response.headers.inner().as_object();
+            let named = |name: &String| name.eq_ignore_ascii_case("Non-Authoritative-Reason");
+            headers.is_some_and(|headers| headers.keys().any(named))
+        };
         let redirects = page.event_listener::<EventRequestWillBeSent>().await?;
-        let redirects = redirects.map(move |event| event.redirect_response.as_ref().map(response));
+        let redirects = redirects.map(move |event| {
+            let redirect = event.redirect_response.as_ref().filter(|found| !internal(found));
+            redirect.map(response)
+        });
         let lifecycle = page.event_listener::<EventLifecycleEvent>().await?.map(move |event| {
             let loader = event.loader_id.inner().clone();
             match event.name.as_str() {
