@@ -4246,57 +4246,64 @@ does.
 - `[db]` in `kit.toml` gives `container`, `database` and `user`; each flag overrides its key.
   With neither a key nor one of the three flags kit exits 2, and so does an empty value or a
   container name that starts with `-`, naming the flag or the key (`kit.toml: [db] database`).
-  `--container C` runs `docker exec -i -e PGCLIENTENCODING=UTF8 C timeout -s INT -k 5 SECONDS
-  psql ...`, without it kit runs the `psql` on PATH, with the `PG*` variables of kit's
-  environment. kit needs psql 9.6 or newer (versions such as `18beta1` count), and `timeout` in
-  a container: it runs `psql --version` first, in a container under the same `timeout`, and
-  exits 3 when psql, docker or `timeout` is missing or psql is older. A container docker
-  cannot run in exits 1 with docker's message (`No such container: C`). `kit doctor` lists psql
-  and docker. The database and the role go into psql's connection string quoted, so a name with
+  `--container C` runs `docker exec -i C timeout -s INT -k 5 SECONDS psql ...`, without it kit
+  runs the `psql` on PATH, with the `PG*` variables of kit's environment. kit needs psql 9.6
+  or newer (versions such as `18beta1` count), and `timeout` in a container: it runs
+  `psql --version` first, in a container under `timeout`, and exits 3 when psql, docker or
+  `timeout` is missing or psql is older, naming what to install. A container docker cannot run
+  in exits 1 with docker's message (`No such container: C`). `kit doctor` lists psql and
+  docker. The database and the role go into psql's connection string quoted, so a name with
   spaces or quotes stays a name.
-- psql runs with no `~/.psqlrc` and no password prompt (`-X -w`) and prints rows unaligned,
-  with tabs between the fields and no row count. The connection makes every transaction
-  read-only by default, sets `statement_timeout` to `--timeout`, keeps `\` literal in plain
-  strings and reads UTF-8, so psql and the server read the SQL as kit's checks do. psql reads
-  the SQL from stdin, so it has no size limit, after `BEGIN READ ONLY` and a `SET LOCAL` of a
+- **The role is the boundary.** Before the SQL, the session takes the role `pg_read_all_data`
+  with `SET ROLE`, for the session and not the transaction, so even a `COMMIT` that got past
+  kit's checks leaves the SQL running as that role. `pg_read_all_data` (PostgreSQL 14 and
+  newer) may read every table, view and sequence and write none, and a superuser that takes it
+  loses its superuser rights. kit first asks, in a psql session of its own, whether the
+  connecting role is a superuser and whether it can take `pg_read_all_data`:
+  - it can (a superuser, or a member of the role, on PostgreSQL 14 or newer): the SQL runs as
+    `pg_read_all_data`, and the summary says `read as pg_read_all_data`;
+  - it cannot and is a superuser (PostgreSQL 13 and older): kit exits 2 with
+    `the role is a superuser and cannot take pg_read_all_data`; grant the role
+    `pg_read_all_data` to a role that may log in, or connect as a role that may only read;
+  - it cannot and is no superuser: the SQL runs with the role's own privileges, which are then
+    the boundary: a role that may write could write after a `COMMIT` that got past kit's
+    checks (the end check below reports it).
+- psql runs with no `~/.psqlrc` and no password prompt (`-X -w`), prints rows unaligned with
+  tabs between the fields and no row count, and stops at the first error, so the SQL's error is
+  the last line. The connection reads UTF-8, makes every transaction read-only by default,
+  sets `statement_timeout` to `--timeout` and keeps `\` literal in plain strings. psql reads the
+  SQL from stdin, so it has no size limit, after `BEGIN READ ONLY` and a `SET LOCAL` of a
   setting named for the run, which the SQL cannot know. An `INSERT`, `UPDATE`, `DELETE`, DDL,
   `nextval` or a function that writes fails with
-  `ERROR:  cannot execute DELETE in a read-only transaction`. After an error the transaction is
-  aborted: the statements after it fail with `current transaction is aborted`, and so does
-  kit's end check, so the SQL's own error is the first `ERROR` in the output. The end check
-  reads the setting back; when it is gone, the SQL left kit's transaction, even if it began
-  another, and kit exits 1 with `the SQL left kit's read-only transaction, so what it ran after
-  that ran outside it`. A `ROLLBACK` comes last.
-- Before psql starts, kit refuses the SQL with exit 2 when it could leave the transaction,
-  make it writable, change how psql or the server read it, lift its timeouts, run SQL text kit
-  cannot read or act outside the transaction. The check is deliberately coarse: these words
-  are refused anywhere in the SQL, in strings and comments too, so no difference between kit's
-  reading and the server's can hide them:
-  - `commit`, `rollback`, `abort`, `savepoint`, `release`, `prepare`, `execute`, `role`,
-    `session_authorization`, `transaction_read_only`, `default_transaction_read_only`,
-    `standard_conforming_strings`, `backslash_quote`, `client_encoding`, `set_config`,
-    `statement_timeout`, `transaction_timeout` and `idle_in_transaction_session_timeout`;
-  - `READ WRITE`, `END WORK`, `END TRANSACTION`, `SESSION AUTHORIZATION`,
-    `SESSION CHARACTERISTICS` and `SET NAMES`, with whitespace or comments between;
-  - `END` where a statement starts: after a `;`, a comment or nothing, while `CASE ... END`
-    follows a value and passes;
-  - the functions that run SQL text (`query_to_xml` and its kin, `cursor_to_xml`, `ts_stat`,
-    `ts_rewrite`, `connectby`, every `crosstab*`, `dblink*` and `pg_background*`) and those,
-    named one by one, that signal backends, reload the configuration, rotate the log, switch
-    or replay the WAL, manage replication slots and origins or backups, reset statistics
-    (`pg_stat_statements_reset` too), or write files (`lo_export`, adminpack's `pg_file_*`);
-  - `u&`, and a `\` anywhere but inside an `E'...'` string (write `E'\\d'` for a `\` in a
-    pattern).
+  `ERROR:  cannot execute DELETE in a read-only transaction`. After the SQL the end check reads
+  the setting back; when it is gone, the SQL left kit's transaction, even if it began another,
+  and kit exits 1 with `the SQL left kit's read-only transaction, so what it ran after that ran
+  outside it`. A `ROLLBACK` comes last.
+- Before psql starts, kit refuses with exit 2 what is most likely a mistake, a filter in front
+  of the role and the read-only transaction:
+  - anywhere in the SQL, in strings and comments too, so no difference between kit's reading
+    and the server's or psql's can hide them: `role`, `reset`, `discard`, `authorization`,
+    `session_authorization` and `set_config`, which could give the session its own role back;
+    `standard_conforming_strings`, `backslash_quote`, `client_encoding` and `SET NAMES`, which
+    change how the SQL is read; `READ WRITE`; `U&'...'` and `U&"..."`; and a `\` anywhere but
+    inside an `E'...'` string (write `E'\\d'` for a `\` in a pattern), which psql could run as
+    one of its commands;
+  - outside strings and comments, read as PostgreSQL and psql read them (`'...'`, `E'...'` and
+    the strings each continues into across a newline, `$tag$...$tag$`, `--` and nested
+    `/* */` comments, `"..."` identifiers as the words they spell): a statement that starts
+    with `BEGIN`, `START`, `COMMIT`, `ROLLBACK`, `END`, `ABORT`, `PREPARE TRANSACTION`, `DO`,
+    `CALL`, `LOCK`, `ANALYZE`, `VACUUM`, `CLUSTER`, `REINDEX`, `CHECKPOINT` or `LOAD`; a `COPY`
+    that writes anywhere but `TO STDOUT`; a psql variable such as `:NAME` (`a[1:n]` passes:
+    psql's own variables are upper case); and, except in a `SHOW`, `commit`, `rollback`,
+    `abort`, `savepoint`, `release`, `prepare`, `execute`, `END WORK`, `END TRANSACTION`,
+    `SESSION CHARACTERISTICS`, the read-only and timeout settings, the functions that run SQL
+    text (`query_to_xml` and its kin, `cursor_to_xml`, `ts_stat`, `ts_rewrite`, `connectby`,
+    every `crosstab*`, `dblink*` and `pg_background*`) and those, named one by one, that
+    signal backends, reload the configuration, rotate the log, switch or replay the WAL,
+    manage replication slots and origins or backups, reset statistics, or write files.
 
-  A lexer that reads the SQL as PostgreSQL and psql do (`'...'`, `E'...'` and the strings each
-  continues into across a newline, `$tag$...$tag$`, `--` and nested `/* */` comments,
-  `"..."` identifiers as the words they spell) then refuses a statement that starts with
-  `BEGIN`, `START`, `COMMIT`, `ROLLBACK`, `END`, `ABORT`, `PREPARE TRANSACTION`, `DO`, `CALL`,
-  `LOCK`, `ANALYZE`, `VACUUM`, `CLUSTER`, `REINDEX`, `CHECKPOINT` or `LOAD`, a `COPY` that
-  writes anywhere but `TO STDOUT`, and a psql variable such as `:NAME` (`a[1:n]` passes: psql's
-  own variables are upper case). A word inside a string is refused too, so rename a column or
-  write the text another way. This guards against mistakes, not against a determined query,
-  and the end check only reports what already ran: the boundary is a role that may only read.
+  So `t.end`, `'front-end'`, `CASE ... END` and `SHOW statement_timeout` pass, while a column
+  named `role` is refused.
 - The output, stdout and stderr in order, goes to `--out F`, a new file, else
   `db/CONTAINER-YYYYMMDD-HHMMSS[-N].log` (`db/local-…` without a container) in kit's output
   directory. kit prints all the lines when there are at most `--lines`, else the first half and
@@ -4304,13 +4311,12 @@ does.
   else the container:
 
 ```
-$ kit db query --container kit-pg --user postgres --database postgres --sql 'SELECT * FROM t'
-id
-1
-2
-postgres read exit 0 after 0.1s: 3 lines, 7 B in $CLAUDE_JOB_DIR/tmp/kit/db/kit-pg-20261031-002917.log
-$ kit db query --container kit-pg --user postgres --sql 'COMMIT; DELETE FROM t'
-kit: kit runs only reads: commit could leave, unlock or reach outside the read-only transaction; kit refuses it anywhere in the SQL, strings and comments too
+$ kit db query --container kit-pg --user postgres --database postgres --sql 'SELECT current_user'
+current_user
+pg_read_all_data
+postgres read as pg_read_all_data exit 0 after 0.1s: 2 lines, 30 B in $CLAUDE_JOB_DIR/tmp/kit/db/kit-pg-20261031-020141.log
+$ kit db query --container kit-pg --user postgres --sql 'SET ROLE postgres'
+kit: kit runs only reads: role could change the role or how the SQL is read; kit refuses it anywhere in the SQL, strings and comments too
 ```
 
 - `--timeout` bounds each statement on the server and the whole run. Locally psql runs in a
@@ -4320,9 +4326,9 @@ kit: kit runs only reads: commit could leave, unlock or reach outside the read-o
   after `--timeout` seconds and SIGKILL 5 s later, and kit stops docker itself at `--timeout`
   + 10 s. Ctrl-C, SIGTERM or SIGHUP stop only docker: psql in the container runs on until
   `timeout` or the server's `statement_timeout` ends it.
-- The exit code is 0 when psql exits 0, else 1 with `kit: postgres: psql exited with 1` (or
-  `docker exited with 1`) on stderr. A run that `timeout` stopped (GNU's exit 124 or 137), or
-  that failed after `--timeout` seconds (busybox's `timeout`, in Alpine images, passes on
-  psql's exit), prints `stopped after 60s` in the summary and exits 1. `--json` prints
-  `database`, `user`, `container`, `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes`
-  and the `shown` lines.
+- The exit code is 0 when psql exits 0, else 1 with `kit: postgres: psql exited with 3` (or
+  `docker exited with 3`) on stderr. A run that `timeout` stopped (GNU's exit 124), or that
+  failed after `--timeout` seconds (busybox's `timeout`, in Alpine images, passes on psql's
+  exit), prints `stopped after 60s` in the summary and exits 1. `--json` prints `database`,
+  `user`, `container`, `role` (`pg_read_all_data` or null), `exit`, `timed_out`, `seconds`,
+  `output`, `lines`, `bytes` and the `shown` lines.
