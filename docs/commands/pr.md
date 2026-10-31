@@ -11,10 +11,14 @@ plain rerun used to work. A second stall fails the command (`no answer in 60s, t
 does a stall of a write, which is never repeated because it may have gone through. A command's
 `--timeout`, such as `kit pr merge`'s, bounds its own waits, not each Gitea call. tea stays in
 kit's process group, so a Ctrl-C ends it with kit. The git calls that reach origin here and in
-`kit task` (fetch, push, ls-remote) never prompt and stop with their process group, ssh
-included, after 180 seconds: `git fetch -q origin …: no answer in 180s (FIRST ERROR LINE),
-stopped`, exit 1. They run in a group of their own, which a Ctrl-C to kit does not reach; on
-Linux they die with kit.
+`kit task` (fetch, push, ls-remote) never prompt (ssh gets `-o BatchMode=yes` unless
+GIT_SSH_COMMAND, GIT_SSH or core.sshCommand names another ssh) and stop with their process
+group, ssh included, after 180 seconds in all: `git fetch -q origin …: no answer in 180s
+(FIRST ERROR LINE), stopped`, exit 1, also for a transfer that was still moving; push such a
+one with git itself. A call cut short is not followed by another to origin, and a branch
+deletion cut short is reported as kept with a note that it may have gone through. They run
+in a group of their own: a SIGINT, SIGTERM or SIGHUP to kit stops it and exits 128 + the
+signal, and on Linux they die with kit.
 Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
 is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
 `kit test` recorded (see `kit test`).

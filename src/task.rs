@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
-use crate::gitea::{Done, Repo, fetch, git};
+use crate::gitea::{Done, NoAnswer, Repo, fetch, git};
 use crate::merge;
 use crate::output::{print_json, usage};
 use crate::pr::{self, Landing};
@@ -557,7 +557,10 @@ fn start(ctx: &Ctx, base: &Base, name: &str, from: Option<&str>, sparse: &[Strin
 fn fetch_branch(dir: &Path, branch: &str, what: &str) -> Result<String> {
     fetch(dir, branch).map_err(|error| {
         // Only origin answering without the branch is a bad name; a network or access failure
-        // is git's error.
+        // is git's error, and an origin that gave no answer is not asked again.
+        if error.is::<NoAnswer>() {
+            return error;
+        }
         let head = format!("refs/heads/{branch}");
         match git(dir, &["ls-remote", "--heads", "origin", &head]) {
             Ok(list) if list.is_empty() => usage(format!("{what}: not on origin")),
@@ -1228,6 +1231,10 @@ fn delete_remote(root: &Path, branch: &str, sha: &str, what: String) -> Step {
     let lease = format!("--force-with-lease=refs/heads/{branch}:{sha}");
     match git(root, &["push", "-q", "origin", &lease, "--delete", branch]) {
         Ok(_) => step("deleted", what, None),
+        Err(error) if error.is::<NoAnswer>() => {
+            let reason = format!("{error}; the delete may have gone through: check git ls-remote");
+            step("kept", what, Some(reason))
+        }
         Err(error) => step("kept", what, Some(error.to_string())),
     }
 }

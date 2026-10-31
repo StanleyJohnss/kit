@@ -403,33 +403,69 @@ pub fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     command.args(args).current_dir(dir);
     let what = || format!("git {}", args.join(" "));
-    let (status, out, err) =
-        if matches!(args.first(), Some(&("fetch" | "push" | "ls-remote" | "pull"))) {
-            command.env("GIT_TERMINAL_PROMPT", "0");
-            let ran =
-                process::run_bounded(&mut command, GIT_REMOTE_TIMEOUT).map_err(
-                    |error| match error.kind() {
-                        std::io::ErrorKind::NotFound => missing("git is not on PATH"),
-                        _ => anyhow!("{}: {error}", what()),
-                    },
-                )?;
-            let Some(status) = ran.status else {
-                let err = String::from_utf8_lossy(&ran.err);
-                let said = err.lines().map(str::trim).find(|line| !line.is_empty());
-                let said = said.map(|said| format!(" ({said})")).unwrap_or_default();
-                bail!("{}: no answer in {}s{said}, stopped", what(), GIT_REMOTE_TIMEOUT.as_secs());
-            };
-            (status, ran.out, ran.err)
-        } else {
-            let output =
-                command.stdin(Stdio::null()).output().map_err(|_| missing("git is not on PATH"))?;
-            (output.status, output.stdout, output.stderr)
+    let (status, out, err) = if matches!(args.first(), Some(&("fetch" | "push" | "ls-remote"))) {
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(ssh) = batch_ssh(dir) {
+            command.env("GIT_SSH_COMMAND", ssh);
+        }
+        // git runs out of kit's group: a Ctrl-C or SIGTERM to kit stops it here.
+        let signals = process::Signals::catch();
+        let caught = process::caught_count();
+        let ran = process::run_bounded(&mut command, GIT_REMOTE_TIMEOUT, caught);
+        let signal = process::interrupted();
+        if process::caught_count() > caught && signal != 0 {
+            let _ = writeln!(std::io::stderr(), "kit: interrupted: {}", what());
+            crate::journal::finish(128 + signal);
+            std::process::exit(128 + signal);
+        }
+        drop(signals);
+        let ran = ran.map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => missing("git is not on PATH"),
+            _ => anyhow!("{}: {error}", what()),
+        })?;
+        let Some(status) = ran.status else {
+            let said = ran.said().map(|said| format!(" ({said})")).unwrap_or_default();
+            let seconds = GIT_REMOTE_TIMEOUT.as_secs();
+            return Err(
+                NoAnswer(format!("{}: no answer in {seconds}s{said}, stopped", what())).into()
+            );
         };
+        (status, ran.out, ran.err)
+    } else {
+        let output =
+            command.stdin(Stdio::null()).output().map_err(|_| missing("git is not on PATH"))?;
+        (output.status, output.stdout, output.stderr)
+    };
     if !status.success() {
         let stderr = String::from_utf8_lossy(&err);
         return Err(anyhow!("{}: {}", what(), stderr.trim()));
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// A git call to origin that `GIT_REMOTE_TIMEOUT` stopped: what it did on the server is unknown.
+#[derive(Debug)]
+pub struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// `ssh -o BatchMode=yes`, so ssh under git fails at once where it would ask for a password or
+/// a new host key; None when GIT_SSH_COMMAND, GIT_SSH or core.sshCommand already says which
+/// ssh runs.
+pub fn batch_ssh(root: &Path) -> Option<&'static str> {
+    if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
+        return None;
+    }
+    let mut config = Command::new("git");
+    config.args(["config", "--get", "core.sshCommand"]).current_dir(root).stdin(Stdio::null());
+    let set = config.output().is_ok_and(|output| output.status.success());
+    (!set).then_some("ssh -o BatchMode=yes")
 }
 
 /// Fetches `branch` from origin into `refs/remotes/origin/BRANCH` and returns that ref.

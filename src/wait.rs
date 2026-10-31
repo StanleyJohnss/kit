@@ -411,7 +411,7 @@ impl Target {
             }
             let branch = name.strip_prefix("origin/").map(str::to_owned);
             let root = project.repo_root().to_owned();
-            let ssh = branch.as_ref().and_then(|_| ssh_command(&root));
+            let ssh = branch.as_ref().and_then(|_| crate::gitea::batch_ssh(&root));
             return Ok(Target::Ref(GitRef { name, branch, root, ssh, seen: Mutex::default() }));
         }
         if let Some(url) = args.url {
@@ -1078,11 +1078,10 @@ impl GitRef {
             command.env("GIT_SSH_COMMAND", ssh);
         }
         command.current_dir(&self.root);
-        let ran = process::run_bounded(&mut command, limit)
+        let ran = process::run_bounded(&mut command, limit, process::caught_count())
             .map_err(|error| format!("running git: {error}"))?;
         let (out, err) = (String::from_utf8_lossy(&ran.out), String::from_utf8_lossy(&ran.err));
-        // The first line names the cause, such as ssh's refused connection.
-        let said = err.lines().map(str::trim).find(|line| !line.is_empty());
+        let said = ran.said();
         let Some(status) = ran.status else {
             return Err(match said {
                 Some(said) if !answered => format!("git: {said}; {NO_ANSWER}"),
@@ -1104,19 +1103,6 @@ impl GitRef {
         }
     }
 }
-/// `ssh -o BatchMode=yes`, so ssh under `git ls-remote` fails at once where it would ask for
-/// a password or a new host key; None when GIT_SSH_COMMAND, GIT_SSH or core.sshCommand
-/// already says which ssh runs.
-fn ssh_command(root: &Path) -> Option<&'static str> {
-    if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
-        return None;
-    }
-    let mut config = Command::new("git");
-    config.args(["config", "--get", "core.sshCommand"]).current_dir(root).stdin(Stdio::null());
-    let set = config.output().is_ok_and(|output| output.status.success());
-    (!set).then_some("ssh -o BatchMode=yes")
-}
-
 /// An http:// or https:// URL.
 pub fn http_url(url: &str) -> bool {
     let scheme = url::Url::parse(url).map(|parsed| parsed.scheme().to_owned());
