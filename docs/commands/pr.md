@@ -280,7 +280,7 @@ $ kit issue ls --state all
   tells). `--body-file F` is another name for `--comment F`.
 - `new --title T --body-file F` opens an issue.
 
-**`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last] [--timeout 100]`**
+**`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last ID] [--timeout 100]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
 issue in 26. The text comes from `--body TEXT` or `--body-file F`, exactly one of them (else
 exit 2), so a worktree-isolated session, which cannot write a file with a heredoc, files in
@@ -338,23 +338,32 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   ran in, or `none`. Any other repository, another owner's `toolkit` included, gets no list at
   all. kit prints it after the result line as `appended: kit …; system …; host …; project …`,
   and `--json` adds it as the `appended` object.
-- `--last` adds, above that list, the newest kit call that failed (exited other than 0) in the
-  current project on this machine: a line with the project, the host (for kit's own
-  repository only, as with the list), the local time it ended and the exit code, and a `text`
-  block with `$ kit ARGS` and the call's last stderr lines. When an argument was cut, the line
-  says that arguments over 300 characters are cut at `…`, so the command is not taken as
-  runnable. An argument that starts with a character outside `[A-Za-z0-9_./-]` (zsh expands a
-  leading `=`) or holds other than `[A-Za-z0-9_./:=@%+,-]` is single-quoted. kit prints
-  `appended: the failed call kit ARGS (exit N at TIME, N stderr lines)`, and `--json` adds
-  `appended.last` (`command`, `exit`, `time`, `root`, `stderr`). Outside a project, or with no
-  failure recorded, it exits 2 and files nothing.
+- `kit issue file --last`, without an ID, files nothing: it prints the newest kit call that
+  failed (exited other than 0) in the current project on this machine as the issue would hold
+  it, then `nothing filed: check the text above, then add --last ID to file it`, and exits 0.
+  It needs neither `--title` nor a text and ignores the other flags; `--json` prints the
+  `appended.last` object below with `markdown`, the text. The ID is the first 8 hex digits of
+  the text's SHA-256.
+- `--last ID` adds, above that list, the project's failed call whose text has that ID, so the
+  issue gets the text the preview showed, even after newer failures. When no call has it (the
+  journal dropped it, or another kit build renders it differently), kit exits 2 and files
+  nothing. The text is a line with the project, the local time the call ended and the exit
+  code, and a `text` block with `$ kit ARGS` and the call's last stderr lines. When an
+  argument was cut, the line says that arguments over 300 characters are cut at `…`, so the
+  command is not taken as runnable. An argument that starts with a character outside
+  `[A-Za-z0-9_./-]` (zsh expands a leading `=`) or holds other than `[A-Za-z0-9_./:=@%+,-]` is
+  single-quoted. kit prints `appended: the failed call kit ARGS (exit N at TIME, N stderr
+  lines)`, and `--json` adds `appended.last` (`id`, `command`, `exit`, `time`, `root`,
+  `stderr`). Outside a project, or with no failure recorded, `--last` exits 2.
 - The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600), which keeps only
   failed calls: a call that exits 0 neither reads nor writes it, and the failures of one
   project survive the successes of every other on the machine. One JSON line per failure
   holds its arguments (300 characters each at most, then `…`), exit code, the time it ended,
   project (name, root and origin's slug) and last 20 lines of stderr, 400 characters each at
-  most. kit masks secrets before it cuts an argument or line and before it writes the
-  journal, so neither the journal nor an issue holds them, case-insensitively:
+  most. Before it cuts an argument or line and before it writes the journal, kit masks the
+  secrets below, case-insensitively. It misses others, such as a quoted value
+  (`password='x'`, `"token": "x"`), `curl -u user:pass` or `mysql -pX`, which the agent
+  catches in the preview. The masked ones are:
   - a URL's user info, from `scheme://` to the last `@` before white space or a quote
     (`https://user:pass@host` as `https://***@host`; a path's `@` may be masked too);
   - the value of each `-H` or `--header` argument, its name kept (`Name: ***`);

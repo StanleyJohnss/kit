@@ -79,10 +79,11 @@ impl State {
 }
 
 #[derive(clap::Args)]
-#[command(group = clap::ArgGroup::new("text").required(true))]
+#[command(group = clap::ArgGroup::new("text"))]
 pub struct FileArgs {
+    /// Required, as --body or --body-file is, unless --last without an ID only previews.
     #[arg(long)]
-    title: String,
+    title: Option<String>,
     /// The body's text, instead of --body-file.
     #[arg(long, value_name = "TEXT", group = "text", allow_hyphen_values = true)]
     body: Option<String>,
@@ -100,9 +101,10 @@ pub struct FileArgs {
     /// Open the issue even when similar ones are open.
     #[arg(long)]
     new: bool,
-    /// Add the newest kit call that failed in this project on this machine.
-    #[arg(long)]
-    last: bool,
+    /// Without ID, print the newest kit call that failed in this project on this machine as
+    /// it would be filed, with its ID, and file nothing; with ID, add that call.
+    #[arg(long, value_name = "ID", num_args = 0..=1)]
+    last: Option<Option<String>>,
     /// Seconds to wait while another kit issue file for the same repository runs.
     #[arg(
         long,
@@ -165,6 +167,12 @@ struct Label {
 }
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    // The preview files nothing, so it needs neither a repository nor tea.
+    if let Command::File(args) = &command
+        && matches!(args.last, Some(None))
+    {
+        return preview(ctx);
+    }
     let repo = match &command {
         Command::File(args) => Repo::named(ctx, args.repo.as_deref())?,
         _ => Repo::find(ctx)?,
@@ -397,15 +405,18 @@ struct Candidate {
 }
 
 fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
+    let needs = "kit issue file needs --title and --body TEXT or --body-file F; only --last \
+                 without an ID previews without them";
+    let title = args.title.ok_or_else(|| usage(needs))?;
     // One line with single spaces, for the issue, the search and the bold line of --to alike.
-    let title = args.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
         return Err(usage("--title is empty"));
     }
     let text = match (args.body, &args.body_file) {
         (Some(text), _) => text,
         (None, Some(file)) => read_text(file)?,
-        (None, None) => unreachable!("clap requires --body or --body-file"),
+        (None, None) => return Err(usage(needs)),
     };
     if text.trim().is_empty() {
         return Err(match &args.body_file {
@@ -414,8 +425,17 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
         });
     }
     let mut appended = Appended::default();
-    if args.last {
-        last_failure(ctx, is_toolkit(&repo.slug), &mut appended)?;
+    if let Some(Some(id)) = &args.last {
+        let last = pinned(ctx, id)?;
+        appended.markdown.push_str(&last.markdown);
+        appended.lines.push(format!(
+            "the failed call {} (exit {} at {}, {} stderr lines)",
+            last.command,
+            last.exit,
+            last.time,
+            last.stderr.len()
+        ));
+        appended.json.insert("last".into(), last.json());
     }
     // An issue about kit names the build, the machine and the project, so its reader need not
     // reproduce the bug to learn which kit hit it.
@@ -529,54 +549,104 @@ fn context(ctx: &Ctx, appended: &mut Appended) {
     appended.lines.push(line.join("; "));
 }
 
-/// The newest kit call that failed in the current project on this machine, from the journal:
-/// its command line, exit code, time and last stderr lines, and the host for kit's own
-/// repository (`kit_repo`). Exits 2 when there is none.
-fn last_failure(ctx: &Ctx, kit_repo: bool, appended: &mut Appended) -> Result<()> {
+/// A failed kit call as `kit issue file --last` files it.
+struct Last {
+    /// The Markdown that goes above the context list.
+    markdown: String,
+    /// The first 8 hex digits of the Markdown's SHA-256, which `--last ID` names, so what is
+    /// filed is what the preview showed.
+    id: String,
+    command: String,
+    exit: i32,
+    time: String,
+    root: Option<PathBuf>,
+    stderr: Vec<String>,
+}
+
+impl Last {
+    /// `entry`, a call in the project named `project`, with its secrets masked again: a line
+    /// with the project, the local time and the exit code, and a `text` block with its command
+    /// line and last stderr lines.
+    fn new(project: &str, entry: journal::Entry) -> Last {
+        let entry = entry.redacted();
+        let command: Vec<String> =
+            std::iter::once("kit".into()).chain(entry.args.iter().map(|arg| word(arg))).collect();
+        let command = command.join(" ");
+        let time = journal::local_time(entry.time);
+        let mut lines = vec![format!("$ {command}")];
+        lines.extend(entry.stderr.iter().cloned());
+        // A fence longer than any run of backticks inside it.
+        let longest = lines.iter().flat_map(|line| line.split(|c| c != '`')).map(str::len).max();
+        let fence = "`".repeat(longest.unwrap_or(0).max(2) + 1);
+        // A cut argument ends with `…`, so the command line cannot be run as it stands.
+        let cut = if entry.cut {
+            format!(" Arguments over {} characters are cut at `…`.", journal::ARG_CHARS)
+        } else {
+            String::new()
+        };
+        let markdown = format!(
+            "The last kit call that failed in {project}, at {time}, exit {}:{cut}\n\n\
+             {fence}text\n{}\n{fence}\n\n",
+            entry.exit,
+            lines.join("\n")
+        );
+        let digest = ring::digest::digest(&ring::digest::SHA256, markdown.as_bytes());
+        let id = digest.as_ref()[..4].iter().map(|byte| format!("{byte:02x}")).collect();
+        Last {
+            markdown,
+            id,
+            command,
+            exit: entry.exit,
+            time,
+            root: entry.project.map(|place| place.root),
+            stderr: entry.stderr,
+        }
+    }
+
+    /// The `appended.last` object of `--json`.
+    fn json(&self) -> Value {
+        json!({ "id": self.id, "command": self.command, "exit": self.exit, "time": self.time,
+                "root": self.root, "stderr": self.stderr })
+    }
+}
+
+/// The current project's name and its failed kit calls on this machine, newest first.
+fn failures(ctx: &Ctx) -> Result<(&str, Vec<Last>)> {
     let project = ctx.project.as_ref().ok_or_else(|| usage("--last: not in a project"))?;
-    let entry = journal::last_failure(project).context("reading kit's journal")?;
-    let Some(entry) = entry.map(journal::Entry::redacted) else {
+    let entries = journal::failures(project).context("reading kit's journal")?;
+    let name = project.name.as_str();
+    Ok((name, entries.into_iter().map(|entry| Last::new(name, entry)).collect()))
+}
+
+/// `kit issue file --last` without an ID: the newest failed call as it would be filed, with its
+/// ID. Files nothing, and exits 2 when there is no such call.
+fn preview(ctx: &Ctx) -> Result<()> {
+    let (project, failures) = failures(ctx)?;
+    let Some(last) = failures.into_iter().next() else {
         return Err(usage(format!(
-            "--last: no failed kit call recorded in {} on this machine; nothing was filed",
-            project.name
+            "--last: no failed kit call recorded in {project} on this machine"
         )));
     };
-    let command: Vec<String> =
-        std::iter::once("kit".into()).chain(entry.args.iter().map(|arg| word(arg))).collect();
-    let command = command.join(" ");
-    let time = journal::local_time(entry.time);
-    let mut lines = vec![format!("$ {command}")];
-    lines.extend(entry.stderr.iter().cloned());
-    // A fence longer than any run of backticks inside it.
-    let longest = lines.iter().flat_map(|line| line.split(|c| c != '`')).map(str::len).max();
-    let fence = "`".repeat(longest.unwrap_or(0).max(2) + 1);
-    // Another repository's reader gets no host name, as with the context list.
-    let host = if kit_repo { format!(" on {}", crate::checks::machine()) } else { String::new() };
-    // A cut argument ends with `…`, so the command line cannot be run as it stands.
-    let cut = if entry.cut {
-        format!(" Arguments over {} characters are cut at `…`.", journal::ARG_CHARS)
-    } else {
-        String::new()
-    };
-    appended.markdown.push_str(&format!(
-        "The last kit call that failed in {}{host}, at {time}, exit {}:{cut}\n\n{fence}text\n{}\n\
-         {fence}\n\n",
-        project.name,
-        entry.exit,
-        lines.join("\n")
-    ));
-    appended.lines.push(format!(
-        "the failed call {command} (exit {} at {time}, {} stderr lines)",
-        entry.exit,
-        entry.stderr.len()
-    ));
-    let root = entry.project.map(|place| place.root);
-    appended.json.insert(
-        "last".into(),
-        json!({ "command": command, "exit": entry.exit, "time": time, "root": root,
-                "stderr": entry.stderr }),
-    );
+    if ctx.json {
+        let mut value = last.json();
+        value["markdown"] = last.markdown.into();
+        return print_json(&value);
+    }
+    println!("{}", last.markdown.trim_end());
+    println!("nothing filed: check the text above, then add --last {} to file it", last.id);
     Ok(())
+}
+
+/// The failed call of the current project whose ID is `id`; exits 2 when none has it.
+fn pinned(ctx: &Ctx, id: &str) -> Result<Last> {
+    let (project, failures) = failures(ctx)?;
+    let id = id.to_ascii_lowercase();
+    failures.into_iter().find(|last| last.id == id).ok_or_else(|| {
+        usage(format!(
+            "--last {id}: no failed kit call in {project} on this machine has this ID; see the \
+             newest with kit issue file --last; nothing was filed"
+        ))
+    })
 }
 
 /// `arg` as a shell reads it back, quoted only when it has to be. A word that starts with `=`,

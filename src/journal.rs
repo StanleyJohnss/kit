@@ -194,13 +194,18 @@ fn write(entry: &Entry) -> io::Result<()> {
     fs::rename(&temp, &path)
 }
 
-/// The newest call in `project` that exited with a code other than 0.
-pub fn last_failure(project: &Project) -> io::Result<Option<Entry>> {
+/// The calls in `project` that exited with a code other than 0, newest first.
+pub fn failures(project: &Project) -> io::Result<Vec<Entry>> {
     let text = read()?;
     // A line cut short by a write in progress fails to parse and is skipped.
-    Ok(text.lines().rev().filter_map(|line| serde_json::from_str::<Entry>(line).ok()).find(
-        |entry| entry.exit != 0 && entry.project.as_ref().is_some_and(|place| place.is(project)),
-    ))
+    Ok(text
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
+        .filter(|entry| {
+            entry.exit != 0 && entry.project.as_ref().is_some_and(|place| place.is(project))
+        })
+        .collect())
 }
 
 impl Entry {
