@@ -1,6 +1,7 @@
 //! The Chromium side of a page: a tab in a browser context of its own, driven over CDP.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,8 @@ use chromiumoxide::cdp::browser_protocol::input::{
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    EventResponseReceived, InitiatorType, ResourceType, SetCacheDisabledParams, SetCookiesParams,
+    EventResponseReceived, InitiatorType, ResourceType, Response, SetCacheDisabledParams,
+    SetCookiesParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
@@ -38,8 +40,9 @@ use chromiumoxide::cdp::browser_protocol::page::{
     RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams, Viewport,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{
-    CallFunctionOnParams, ConsoleApiCalledType, EvaluateParams, EventConsoleApiCalled,
-    EventExceptionThrown, ExecutionContextId, RemoteObject, RemoteObjectId, RemoteObjectSubtype,
+    CallArgument, CallFunctionOnParams, ConsoleApiCalledType, EvaluateParams,
+    EventConsoleApiCalled, EventExceptionThrown, ExecutionContextId, ReleaseObjectGroupParams,
+    RemoteObject, RemoteObjectId, RemoteObjectSubtype,
 };
 use chromiumoxide::error::CdpError;
 use chromiumoxide::layout::Point;
@@ -96,34 +99,46 @@ pub struct Tab {
 struct Frame {
     context: ExecutionContextId,
     holders: Vec<RemoteObjectId>,
+    /// The object group that holds the frame elements.
+    group: String,
 }
 
-/// Finds the frame element `css` names in a document and gives it once its own document is
-/// there, or why not yet: `missing`, `not a frame` or `loading`.
+/// Gives each look for a frame its own object group, released once kit no longer holds it.
+static GROUPS: AtomicU64 = AtomicU64::new(0);
+
+/// Finds the frame element `css` names in a document: the element, `missing` or `not a frame`.
 const FRAME: &str = "  const frame = deep(css)[0];
   if (!frame) return 'missing';
   if (frame.localName !== 'iframe' && frame.localName !== 'frame') return 'not a frame';
-  // A frame shows a blank document of its parent's origin until its own comes; the document of
-  // another origin is not readable, and is its own.
-  let href = null;
-  try { href = frame.contentWindow?.location.href; } catch {}
-  const src = frame.getAttribute('src') ?? '';
-  const loads = frame.hasAttribute('srcdoc') || (src !== '' && frame.src !== 'about:blank');
-  if (href === undefined || (loads && href === 'about:blank')) return 'loading';
-  if (frame.contentDocument?.readyState === 'loading') return 'loading';
   return frame;";
 
-/// The origin of a frame element's content box in its document's viewport, then that viewport's
-/// visual viewport: its offset, zoom, width and height.
-const HOLDER_BOX: &str = "function () {
+/// Whether a frame element loads a document of its own, which the blank one a frame shows
+/// until then is not.
+const LOADS: &str = "function () {
+  const src = this.getAttribute('src') ?? '';
+  return this.hasAttribute('srcdoc') || (src !== '' && this.src !== 'about:blank');
+}";
+
+/// Brings a frame element into view, which a `loading=lazy` frame needs before it loads.
+const NEAR: &str = "function () {
+  this.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+}";
+
+/// For a frame element and a point of its document from the element's content box: the content
+/// box's origin in its document's viewport, that viewport's visual viewport (offset, zoom, width
+/// and height), and what its document shows at the point instead of the frame element: null
+/// when it is the frame element, empty when nothing is there.
+const HOLDER_BOX: &str = "function (x, y) {
   const box = this.getBoundingClientRect();
   const style = getComputedStyle(this);
+  const left = box.left + this.clientLeft + parseFloat(style.paddingLeft);
+  const top = box.top + this.clientTop + parseFloat(style.paddingTop);
+  const root = this.getRootNode();
+  const hit = (root.elementFromPoint ? root : document).elementFromPoint(left + x, top + y);
+  const name = (node) => node.localName + (node.id ? `#${node.id}` : '');
+  const covered = hit === this ? null : hit ? name(hit) : '';
   const view = visualViewport;
-  return [
-    box.left + this.clientLeft + parseFloat(style.paddingLeft),
-    box.top + this.clientTop + parseFloat(style.paddingTop),
-    view.offsetLeft, view.offsetTop, view.scale, view.width, view.height,
-  ];
+  return [left, top, view.offsetLeft, view.offsetTop, view.scale, view.width, view.height, covered];
 }";
 
 impl Tab {
@@ -137,24 +152,32 @@ impl Tab {
     pub async fn enter(&self, frames: &[String], deadline: Instant) -> Result<(), Stop> {
         self.leave();
         loop {
-            match self.locate(frames).await? {
-                Ok(frame) => {
-                    *self.frame.lock().unwrap() = Some(frame);
-                    return Ok(());
-                }
+            let group = format!("kit-frame-{}", GROUPS.fetch_add(1, Ordering::Relaxed));
+            let found = self.locate(frames, &group).await;
+            if let Ok(Ok(frame)) = found {
+                *self.frame.lock().unwrap() = Some(frame);
+                return Ok(());
+            }
+            let _ = self.page.execute(ReleaseObjectGroupParams::new(group)).await;
+            match found? {
                 Err(why) if Instant::now() >= deadline => return Err(Stop::Failed(anyhow!(why))),
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
             }
         }
     }
 
-    /// Sends the tab's scripts and input to its top document again.
+    /// Sends the tab's scripts and input to its top document again, and lets the frame
+    /// elements go.
     pub fn leave(&self) {
-        self.frame.lock().unwrap().take();
+        if let Some(frame) = self.frame.lock().unwrap().take() {
+            let page = self.page.clone();
+            let release = ReleaseObjectGroupParams::new(frame.group);
+            tokio::spawn(async move { drop(page.execute(release).await) });
+        }
     }
 
-    /// The frame `frames` names, or why it is not there yet.
-    async fn locate(&self, frames: &[String]) -> Result<Result<Frame, String>, Stop> {
+    /// The frame `frames` names, its frame elements held in `group`, or why it is not there yet.
+    async fn locate(&self, frames: &[String], group: &str) -> Result<Result<Frame, String>, Stop> {
         let (mut context, mut holders) = (None, Vec::new());
         for css in frames {
             let quoted = serde_json::to_string(css).unwrap_or_default();
@@ -162,6 +185,7 @@ impl Tab {
                 format!("(() => {{\n  const css = {quoted};\n{}\n{FRAME}\n}})()", super::DEEP);
             let mut params = EvaluateParams::new(script);
             params.context_id = context;
+            params.object_group = Some(group.into());
             let reply = self.page.execute(params).await?.result;
             if let Some(exception) = reply.exception_details {
                 let text = exception_text(&exception.exception, &exception.text);
@@ -170,7 +194,6 @@ impl Tab {
             let Some(holder) = reply.result.object_id else {
                 let why = match reply.result.value.as_ref().and_then(|value| value.as_str()) {
                     Some("not a frame") => format!("{css} is not an iframe"),
-                    Some("loading") => format!("the frame {css} did not load"),
                     _ => format!("no frame with {css} showed up"),
                 };
                 return Ok(Err(why));
@@ -178,20 +201,68 @@ impl Tab {
             let describe =
                 DescribeNodeParams { object_id: Some(holder.clone()), ..Default::default() };
             let node = self.page.execute(describe).await?.result.node;
-            let Some(frame) = node.frame_id else {
-                return Ok(Err(format!("the frame {css} has no document")));
+            let id = match node.frame_id {
+                Some(frame) => self.page.frame_execution_context(frame).await?,
+                None => None,
             };
-            let Some(id) = self.page.frame_execution_context(frame).await? else {
-                return Ok(Err(format!(
-                    "the frame {css} has no document kit can reach: a frame of another site runs \
-                     in a process of its own"
-                )));
+            let ready = match id {
+                Some(id) => self.loaded(id, &holder).await?,
+                None => false,
             };
-            context = Some(id);
+            if !ready {
+                self.call(&holder, NEAR, Vec::new()).await?;
+                return Ok(Err(match id {
+                    Some(_) => format!("the frame {css} did not load"),
+                    None => format!(
+                        "the frame {css} has no document kit can reach (a frame Chromium runs \
+                         in a process of its own stays out of reach)"
+                    ),
+                }));
+            }
+            context = id;
             holders.push(holder);
         }
         let Some(context) = context else { return Ok(Err("no frame given".into())) };
-        Ok(Ok(Frame { context, holders }))
+        Ok(Ok(Frame { context, holders, group: group.into() }))
+    }
+
+    /// Whether the document of context `id` is the frame's own and past loading: not the blank
+    /// one a frame shows until the document its element asks for commits.
+    async fn loaded(&self, id: ExecutionContextId, holder: &RemoteObjectId) -> Result<bool, Stop> {
+        let mut params = EvaluateParams::new("[location.href, document.readyState]");
+        params.context_id = Some(id);
+        params.return_by_value = Some(true);
+        // A context the new document replaced is a frame still loading.
+        let Ok(reply) = self.page.execute(params).await else { return Ok(false) };
+        let value = reply.result.result.value.unwrap_or_default();
+        let Ok((href, state)) = serde_json::from_value::<(String, String)>(value) else {
+            return Ok(false);
+        };
+        if state == "loading" {
+            return Ok(false);
+        }
+        if href != "about:blank" {
+            return Ok(true);
+        }
+        let loads = self.call(holder, LOADS, Vec::new()).await?;
+        Ok(loads != Some(serde_json::Value::Bool(true)))
+    }
+
+    /// Calls `function` on a frame element with `arguments` and gives its value.
+    async fn call(
+        &self,
+        holder: &RemoteObjectId,
+        function: &str,
+        arguments: Vec<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>, Stop> {
+        let mut params = CallFunctionOnParams::new(function);
+        params.object_id = Some(holder.clone());
+        let arguments = arguments
+            .into_iter()
+            .map(|value| CallArgument { value: Some(value), ..Default::default() });
+        params.arguments = Some(arguments.collect());
+        params.return_by_value = Some(true);
+        Ok(self.page.execute(params).await?.result.result.value)
     }
 
     /// The context the tab's scripts run in: the frame's while a step is scoped to one.
@@ -201,28 +272,34 @@ impl Tab {
 
     /// `at`, a point of the visual viewport of the document the tab's scripts run in, as a
     /// point of the tab's visual viewport: in its CSS pixels for a `touch`, else scaled by its
-    /// zoom, as the mouse takes it. A point of a frame outside the tab's viewport fails.
+    /// zoom, as the mouse takes it. A point of a frame that its parents' documents do not show
+    /// there, being off the screen or under another element, fails.
     pub async fn place(&self, at: [f64; 2], touch: bool) -> Result<[f64; 2], Stop> {
+        type Seen = (f64, f64, f64, f64, f64, f64, f64, Option<String>);
         let holders = self.frame.lock().unwrap().as_ref().map(|frame| frame.holders.clone());
         let Some(holders) = holders else { return Ok(at) };
         let [mut x, mut y] = at;
-        let mut top = [0.0; 7];
-        for (index, holder) in holders.into_iter().enumerate() {
-            let mut params = CallFunctionOnParams::new(HOLDER_BOX);
-            params.object_id = Some(holder);
-            params.return_by_value = Some(true);
-            let value = self.page.execute(params).await?.result.result.value;
-            let value = value.and_then(|value| serde_json::from_value::<[f64; 7]>(value).ok());
-            let Some(seen) = value else {
+        let mut top = None;
+        // From the innermost frame out, each frame element's document hit-tests the point.
+        for holder in holders.iter().rev() {
+            let value = self.call(holder, HOLDER_BOX, vec![x.into(), y.into()]).await?;
+            let seen = value.and_then(|value| serde_json::from_value::<Seen>(value).ok());
+            let Some(seen) = seen else {
                 return Err(Stop::Failed(anyhow!("the frame left the page")));
             };
-            x += seen[0];
-            y += seen[1];
-            if index == 0 {
-                top = seen;
+            let why = match seen.7.as_deref() {
+                None => None,
+                Some("") => Some("stayed outside the viewport".to_owned()),
+                Some(cover) => Some(format!("stayed covered by {cover}")),
+            };
+            if let Some(why) = why {
+                return Err(Stop::Failed(anyhow!("the frame's element {why}")));
             }
+            x += seen.0;
+            y += seen.1;
+            top = Some(seen);
         }
-        let [left, up, scale, width, height] = [top[2], top[3], top[4], top[5], top[6]];
+        let Some((_, _, left, up, scale, width, height, _)) = top else { return Ok(at) };
         let [x, y] = [x - left, y - up];
         if x < 0.0 || y < 0.0 || x >= width || y >= height {
             return Err(Stop::Failed(anyhow!("the frame's element stayed outside the viewport")));
@@ -664,10 +741,15 @@ impl Tab {
         let finished = page.event_listener::<EventLoadingFinished>().await?;
         let finished =
             finished.map(|event| Some(Event::Finished(event.request_id.inner().clone())));
-        let responses = page.event_listener::<EventResponseReceived>().await?.map(|event| {
-            let (url, status) = (event.response.url.clone(), event.response.status);
-            Some(Event::Response { url, status: u16::try_from(status).unwrap_or_default() })
-        });
+        let response = |response: &Response| {
+            let status = u16::try_from(response.status).unwrap_or_default();
+            Event::Response { url: response.url.clone(), status }
+        };
+        let responses = page.event_listener::<EventResponseReceived>().await?;
+        let responses = responses.map(move |event| Some(response(&event.response)));
+        // A redirect's response comes only with the request it redirects to.
+        let redirects = page.event_listener::<EventRequestWillBeSent>().await?;
+        let redirects = redirects.map(move |event| event.redirect_response.as_ref().map(response));
         let lifecycle = page.event_listener::<EventLifecycleEvent>().await?.map(move |event| {
             let loader = event.loader_id.inner().clone();
             match event.name.as_str() {
@@ -704,6 +786,7 @@ impl Tab {
             failed.boxed(),
             finished.boxed(),
             responses.boxed(),
+            redirects.boxed(),
             lifecycle.boxed(),
             thrown.boxed(),
             console.boxed(),

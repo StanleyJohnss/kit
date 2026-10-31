@@ -755,8 +755,9 @@ fn parse(
         let fail = |error: String| format!("wait-response {glob:?}: {error}");
         let pattern = page::glob::pattern(base, &glob).map_err(fail)?;
         let pattern = regex::Regex::new(&pattern).map_err(|error| fail(error.to_string()))?;
-        if let Some(status) = awaited.filter(|status| !(100..=599).contains(status)) {
-            return Err(format!("status {status}: not an HTTP status from 100 to 599"));
+        // A 1xx status is never a response's last.
+        if let Some(status) = awaited.filter(|status| !(200..=599).contains(status)) {
+            return Err(format!("status {status}: not an HTTP status from 200 to 599"));
         }
         let shown = match awaited {
             Some(status) => format!("{} status {status}", quoted(&glob)),
@@ -1026,9 +1027,6 @@ struct Run<'a> {
     navigated: RefCell<Option<String>>,
     /// The id of the script of the last `clock` step in the tab, which the next one replaces.
     clock: RefCell<Option<String>>,
-    /// When the step before the one that runs started, None for the stage's first step: the
-    /// responses a `wait-response` step looks at came from then on.
-    since: Cell<Option<Instant>>,
 }
 
 /// How many navigations in a row kit follows during one step or wait before it gives up.
@@ -1092,7 +1090,6 @@ pub async fn run(
             acted: Cell::new(false),
             navigated: RefCell::new(None),
             clock: RefCell::new(None),
-            since: Cell::new(None),
         };
         let errors = match run_view(browser, &run, index == 0).await {
             Ok(errors) => errors,
@@ -1331,9 +1328,9 @@ impl Run<'_> {
             if let Err(error) = self.follow(page, watch, after).await? {
                 return Ok(Err(error));
             }
-            self.since.set(started);
-            started = Some(Instant::now());
-            let followed = match self.step(page, watch, step).await? {
+            // A wait-response step looks at the responses from the step before it on.
+            let since = started.replace(Instant::now());
+            let followed = match self.step(page, watch, step, since).await? {
                 Ok(followed) => followed,
                 Err(error) => return Ok(Err(anyhow!(self.noted(format!("{error:#}"))))),
             };
@@ -1372,10 +1369,17 @@ impl Run<'_> {
     /// to `NAVIGATIONS` times; after a navigation that brought no page it runs again on the same
     /// page. A step that fails before it acted while a navigation is pending was cut short by it.
     /// Returns whether kit followed a page; a failed step is the value, named after the step.
-    async fn step(&self, page: &Page, watch: &Watch, step: &Step) -> Result<Result<bool>, Stop> {
+    /// `since`: when the step before it started.
+    async fn step(
+        &self,
+        page: &Page,
+        watch: &Watch,
+        step: &Step,
+        since: Option<Instant>,
+    ) -> Result<Result<bool>, Stop> {
         let (mut urls, mut cuts) = (Vec::new(), 0);
         loop {
-            match self.act(page, watch, step).await {
+            match self.act(page, watch, step, since).await {
                 Ok(()) => return Ok(Ok(!urls.is_empty())),
                 // A navigation may fail a call with another error, as a capture that timed out.
                 Err(Stop::Failed(error)) if self.acted.get() || watch.pending().is_none() => {
@@ -1492,7 +1496,14 @@ impl Run<'_> {
 
     /// Runs the step, in the document of its frame if it names one. `acted` says whether it
     /// changed the page yet.
-    async fn act(&self, page: &Page, watch: &Watch, step: &Step) -> Result<(), Stop> {
+    async fn act(
+        &self,
+        page: &Page,
+        watch: &Watch,
+        step: &Step,
+        since: Option<Instant>,
+    ) -> Result<(), Stop> {
+        self.acted.set(false);
         let default = if matches!(step.action, Action::Check(_)) {
             CHECK_TIMEOUT
         } else {
@@ -1500,40 +1511,59 @@ impl Run<'_> {
         };
         let deadline = Instant::now() + step.timeout.unwrap_or(default);
         if step.frame.is_empty() {
-            return self.act_in(page, watch, step, deadline).await;
+            return self.act_in(page, watch, step, deadline, since).await;
         }
         loop {
-            self.acted.set(false);
-            let result = {
-                let _frame = page.enter_frame(&step.frame, deadline).await?;
-                self.act_in(page, watch, step, deadline).await
-            };
-            // The frame's document went away while the page's stayed: a step that acted is
-            // done, and one that had not runs again in the frame's new document.
-            match result {
-                Err(Stop::Reloaded(None)) if watch.pending().is_none() => {
-                    if self.acted.get() {
-                        return Ok(());
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(Stop::Failed(anyhow!("the frame's document kept changing")));
-                    }
+            let result = match page.enter_frame(&step.frame, deadline).await {
+                // A check whose frame never came is a check that failed.
+                Err(Stop::Failed(error)) if matches!(step.action, Action::Check(_)) => {
+                    self.checked(step, false, format!("{error:#}"));
+                    return Ok(());
                 }
-                result => return result,
+                Err(stop) => Err(stop),
+                Ok(_frame) => self.act_in(page, watch, step, deadline, since).await,
+            };
+            if !matches!(result, Err(Stop::Reloaded(None))) {
+                return result;
+            }
+            // The page's own navigation may be reported after the frame's document went away.
+            let until = Instant::now() + Duration::from_secs(1);
+            while watch.pending().is_none() && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Only the frame's document went away: a step that acted is done, and one that had
+            // not runs again in the frame's new document.
+            if watch.pending().is_some() {
+                return result;
+            }
+            if self.acted.get() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Stop::Failed(anyhow!("the frame's document kept changing")));
             }
         }
     }
 
-    /// Runs the step in the document the page's scripts go to, until `deadline`.
+    /// Lists a check's result, with what kit saw and the stage's last navigation on a failure.
+    fn checked(&self, step: &Step, holds: bool, mut seen: String) {
+        if let (false, Some(navigated)) = (holds, &*self.navigated.borrow()) {
+            seen = format!("{seen} (after {navigated})");
+        }
+        self.line(if holds { "ok" } else { "fail" }, Some(step), seen);
+    }
+
+    /// Runs the step in the document the page's scripts go to, until `deadline`. `since`: when
+    /// the step before it started.
     async fn act_in(
         &self,
         page: &Page,
         watch: &Watch,
         step: &Step,
         deadline: Instant,
+        since: Option<Instant>,
     ) -> Result<(), Stop> {
         let now = || self.acted.set(true);
-        self.acted.set(false);
         if matches!(step.action, Action::Js(_) | Action::Navigate(_)) {
             now();
         }
@@ -1693,20 +1723,19 @@ impl Run<'_> {
             Action::Clock(clock) => self.set_clock(page, step, clock).await?,
             Action::Route(route) => page.route(route.clone()).await?,
             Action::WaitResponse(pattern, status) => loop {
-                let seen = watch.responses(self.since.get());
-                let wanted = |(url, code): &(String, u16)| {
-                    pattern.is_match(url) && status.is_none_or(|status| status == *code)
+                let wanted = |url: &str, code: u16| {
+                    pattern.is_match(url) && status.is_none_or(|status| status == code)
                 };
-                if seen.iter().any(wanted) {
+                if watch.responded(since, wanted) {
                     break;
                 }
                 if Instant::now() >= deadline {
                     let with = status.map(|status| format!(" with status {status}"));
-                    let last = seen.iter().rev().take(5).rev();
+                    let last = watch.last_responses(since, 5).into_iter();
                     let last: Vec<String> = last
-                        .map(|(url, code)| format!("{} {code}", output::cut(url, 100)))
+                        .map(|(url, code)| format!("{} {code}", output::cut(&url, 100)))
                         .collect();
-                    let from = match self.since.get() {
+                    let from = match since {
                         Some(_) => "since the step before started",
                         None => "since the page opened",
                     };
@@ -1723,14 +1752,11 @@ impl Run<'_> {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             },
             Action::Check(check) => {
-                let (holds, mut seen) = match expect(page, watch, check, deadline).await {
+                let (holds, seen) = match expect(page, watch, check, deadline).await {
                     Err(Stop::Failed(error)) => (false, format!("{error:#}")),
                     result => result?,
                 };
-                if let (false, Some(navigated)) = (holds, &*self.navigated.borrow()) {
-                    seen = format!("{seen} (after {navigated})");
-                }
-                self.line(if holds { "ok" } else { "fail" }, Some(step), seen);
+                self.checked(step, holds, seen);
             }
         }
         Ok(())

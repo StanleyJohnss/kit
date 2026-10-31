@@ -1330,9 +1330,15 @@ impl Watch {
         requested.or(replaced.then(Instant::now))
     }
 
-    /// The URLs and statuses of the responses the page got from `since` on, or since it opened.
-    pub fn responses(&self, since: Option<Instant>) -> Vec<(String, u16)> {
-        self.net.lock().unwrap().responses(since)
+    /// Whether a response the page got from `since` on, or since it opened, has a URL and
+    /// status `wanted` takes.
+    pub fn responded(&self, since: Option<Instant>, wanted: impl Fn(&str, u16) -> bool) -> bool {
+        self.net.lock().unwrap().responded(since, wanted)
+    }
+
+    /// The URLs and statuses of the last `count` responses the page got from `since` on.
+    pub fn last_responses(&self, since: Option<Instant>, count: usize) -> Vec<(String, u16)> {
+        self.net.lock().unwrap().last_responses(since, count)
     }
 
     /// Waits until the document of the pending navigation is ready as after `open`: network

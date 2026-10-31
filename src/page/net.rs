@@ -251,10 +251,28 @@ impl Net {
     }
 
     /// The URLs and statuses of the responses that came from `since` on, or of all, in order.
-    pub fn responses(&self, since: Option<Instant>) -> Vec<(String, u16)> {
-        let after = |at: &Instant| since.is_none_or(|since| *at >= since);
-        let came = self.responses.iter().filter(|(.., at)| after(at));
-        came.map(|(url, status, _)| (url.clone(), *status)).collect()
+    fn came(&self, since: Option<Instant>) -> impl DoubleEndedIterator<Item = (&str, u16)> {
+        let after = move |at: &Instant| since.is_none_or(|since| *at >= since);
+        let came = self.responses.iter().filter(move |(.., at)| after(at));
+        came.map(|(url, status, _)| (url.as_str(), *status))
+    }
+
+    /// Whether a response that came from `since` on, or any, has a URL and status `wanted`
+    /// takes.
+    pub fn responded(&self, since: Option<Instant>, wanted: impl Fn(&str, u16) -> bool) -> bool {
+        self.came(since).any(|(url, status)| wanted(url, status))
+    }
+
+    /// The URLs and statuses of the last `count` responses that came from `since` on, in order.
+    pub fn last_responses(&self, since: Option<Instant>, count: usize) -> Vec<(String, u16)> {
+        let mut last: Vec<_> = self
+            .came(since)
+            .rev()
+            .take(count)
+            .map(|(url, status)| (url.to_owned(), status))
+            .collect();
+        last.reverse();
+        last
     }
 
     /// The page errors and console errors, in the order they came.
