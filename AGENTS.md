@@ -118,7 +118,7 @@ the affected tests. Fresh numbers come from `kit sessions`.
   `kit issue file --last` masks, and the skill text's coverage of the CLI.
 - Only the owner runs `kit deploy`.
 - Try a branch with `target/debug/kit`. Install from `main` after the merge: on box
-  `cargo install --path .` (`~/.cargo/bin` is on PATH), which replaces the `kit` every session
+  `cargo install --locked --path .` (`~/.cargo/bin` is on PATH), which replaces the `kit` every session
   there uses; on the Mac `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git
   ssh://git@gitea.example.com:2222/owner/toolkit.git --branch main kit` (needs rustup), since
   Cargo's own git client finds no ssh key for Gitea there.
