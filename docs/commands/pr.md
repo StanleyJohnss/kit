@@ -1,0 +1,308 @@
+# kit pr, kit issue — Gitea
+
+Gitea goes only through `tea api --login selfhost --repo OWNER/REPO`, with the slug from
+`git remote get-url origin` (`ssh://`, `git@host:` and `https://` forms); recipes and verified
+endpoints are in `~/.codex/docs/gitea.md`. tea keeps the token, and kit never reads or prints
+it. Without tea kit exits 3, outside git or without an origin 2. tea exits 0 on HTTP errors,
+so kit reads the status line of `tea api -i` and fails with the status and Gitea's message;
+when tea itself fails, kit prints what tea wrote. A tea call that has not finished after 60
+seconds (a proxy stall) is killed. A GET is then tried once more, with a note on stderr, since a
+plain rerun used to work. A second stall fails the command (`no answer in 60s, twice`), and so
+does a stall of a write, which is never repeated because it may have gone through. A command's
+`--timeout`, such as `kit pr merge`'s, bounds its own waits, not each Gitea call. tea stays in
+kit's process group, so a Ctrl-C ends it with kit.
+Request bodies go to tea as JSON on stdin, so a body keeps its newlines and stays text. There
+is no CI, so the evidence of checks goes into the PR body: `--checks` builds it from the runs
+`kit test` recorded (see `kit test`).
+
+**`kit pr open --body-file F [--base main] [--title T] [--checks] [--template]`** opens the
+current branch's PR:
+
+- fetches the base and takes the title from the subject of the branch's first commit after
+  `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
+  repository's default branch, whatever `--base` names, exit 2;
+- pushes the branch with `git push -u origin BRANCH`;
+- looks through every page of open PRs for one from this repository with the same head and
+  base, and updates its body (and the title, with `--title`) instead of opening a duplicate;
+- with `--template`, fills Gitea's PR template with the body file (below), and without it warns
+  when a template exists and the file has none of its `##` headings (Checks counts as shared
+  with `--checks`);
+- with `--checks`, puts into the body a `## Checks` section for the local HEAD (below);
+- prints the number, what it did, the URL and the local head SHA:
+
+```
+#12 opened http://gitea.example.com:3030/owner/toolkit/pulls/12 81d9636f54c662e699a92c315b4cbb2621fa6984
+```
+
+`--template` reads the template at `origin/BASE`, the first file present in Gitea's order:
+`PULL_REQUEST_TEMPLATE` and then `pull_request_template`, each with `.md`, `.yaml` and `.yml`, at
+the root, then in `.gitea/`, then in `.github/` (Gitea itself takes them from the default
+branch). A directory or submodule at one of those paths does not count. No template exits 2,
+and so does one kit cannot fill: a `.yaml` or `.yml` form or a symlink. Without `--template` the
+lookup is only advice: kit skips a form or a symlink silently, a git error reading the template
+prints a warning, and the PR goes ahead either way. kit leaves out a YAML front matter as Gitea
+does: from a first line of three or more `-`s after spaces only to the next such line. Gitea
+strips it only when the lines between parse as the template's YAML mapping; kit has no YAML
+parser and strips it only when each of those lines is blank, a `#` comment, a top-level `key:`
+or `key: value` (the key of letters, digits, `_` and `-`) or indented with a space, and at least
+one is a `key:` line. A top-level `- ` line, as in a checklist, keeps the text. The template and
+the file are cut into sections at the `#` and `##`
+headings outside code fences and HTML comments, as the Checks section is (below). Each `##`
+section of the template becomes the file's first section
+of the same title in any case, heading included, and the file's text before its first heading,
+when not blank, takes the place of the template's. The file's other sections follow at the end,
+after a blank line. Each template section the file lacks stays as it is, with
+`kit: warning: no "## X" section in F: the template's stays`, except Checks with `--checks`,
+which fills it next. Text from the file loses its trailing blank lines and takes the line ending
+of the heading it replaces, or else of the template's last line; the template's other bytes stay.
+`kit pr update N --body-file F --template` does the same with the template at the PR's base,
+or the one `--base` names.
+
+The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
+repository, each stage that passed, failed or was cut short by an error in kit (`error`) on the
+head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
+machine, and each stage that `kit test --all` runs, by the kit.toml of those runs, without such
+a result, with the status it last had there (`skipped`, `interrupted` or `not run`, also when
+no run lists it). A stage of a sub-project is named with its folder (`- web: lint ok …`),
+and a stage name in two sub-projects is two stages. Runs on the
+SHA with a dirty tree are counted in one line and nothing more; without any run the section
+says so and names the machine (``No `kit test` run on SHA on box.``). The records stay on the
+machine that ran the tests, so the section shows this machine's runs only: `--checks` on the
+Mac replaces the section box wrote. A Checks heading already in the body, outside a code fence
+and an HTML comment (from a line that starts with `<!--` to the first `-->`), is replaced up to
+the next `#` heading of level 1 or 2 outside them; a heading underlined with `=` or `-`
+does not end it. The rest of the body stays byte for byte. kit takes as the Checks heading
+`##`, a space or tab, then `Checks` in any case, with closing `#`s or not (`## checks`,
+`##  Checks ##`). Without one the section goes at the end, after a blank line. The section and
+that blank line take the line ending of the heading they replace, or else of the body's last
+line.
+
+```
+## Checks
+
+`kit test` on 81d9636f54c662e699a92c315b4cbb2621fa6984, clean tree:
+
+- fmt ok 0.4s, 2026-10-29 20:13 UTC on box
+- test ok 31.0s, 2026-10-29 20:14 UTC on box
+```
+
+Agents assembled this by hand 262 times, 32 of them through JSON.
+
+**`kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B |
+--checks | --from-base`** reads the PR first and sends its `content_version`, so a concurrent edit fails instead of being
+overwritten (only 65 of 157 edits by hand passed it). An empty `--title` exits 2. `--replace` refuses with
+exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a second
+`--replace`. `OLD` and `NEW` may start with `-`, as a checklist item does (`--replace '- [ ]
+tests' '- [x] tests'`), so an `OLD` or `NEW` that is one of the command's options (`--title`,
+`--base`, `--body-file`, `--replace`, `--json`, also as `--base=B`) exits 2: it means NEW was
+left out. `--title` and `--base` combine with each other and with either of the other two.
+`--checks` puts the `## Checks` section for the head Gitea reports into the body, the new one
+when `--body-file` or `--replace` gives it, and combines with every option but `--from-base`.
+`--json` prints the updated PR's fields as `kit pr show --json` does, line counts and `draft`
+included.
+
+`--from-base` merges the base into the PR's branch on the server, Gitea's
+`pulls/N/update?style=merge` (`POST pulls/N/update` ran 40 times on box), after the other
+options' changes. A PR that is not open exits 1 before any change. Also before any change,
+kit fetches the base (the one `--base` names, if given) and the PR's head branch and asks git
+whether the base's head is in the head the API reported, since Gitea recomputes the PR's merge
+base in the background; a head branch that moved since counts as behind, and Gitea's update
+decides. When the base's head is there, the update is skipped and kit prints
+`#N updated URL up to date`, otherwise it reads the PR again after the update and prints
+`#N updated URL head SHA`. `--json` adds `updated_head`, the new head SHA or `null` when up to
+date. A conflict (Gitea's 409) exits 1 with the hint to merge in the task's worktree with
+`kit task sync`, resolve and push. The new head is a merge nobody checked: test it before
+`kit pr merge --head` takes it.
+
+**`kit pr close N [--comment F]`** closes a PR without merging it, as `kit issue close` closes
+an issue: the comment first, then a state change without `content_version`; when the close
+fails after the comment, the error names the comment's URL. It prints `#N closed URL`, with the
+comment's URL after it. A PR that is merged or closed exits 1, an issue number exits 2.
+`--body-file F` is another name for `--comment F`. Agents
+sent `PATCH pulls/N` 184 times on the Mac and 310 on box, closes among them.
+
+**`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
+each: the number, head `->` base, the title, the author, the last update in the server's time
+zone and, when it is not open, `merged` or `closed`. Open is the default. With `--json` each PR
+is an object with `number`, `title`, `state` (`open`, `closed` or `merged`), `head`, `base`,
+`user`, `updated_at` and `html_url`. Agents ran `tea pulls list` ~476 times and `api
+pulls?state` ~117 times, mostly to find their branch's PR number or see the open PRs.
+
+```
+$ kit pr ls --state all
+#64 adoption-baseline -> main Record the adoption baseline and the commands that repeat it  unknown 2026-10-29 20:13 merged
+#62 kit40-deploy-features -> main kit deploy: lock the host, build before the upload, share files between releases, stop after on the host  unknown 2026-10-29 19:52
+```
+
+**`kit pr show [N] [--body] [--comments]`** prints one line: the state (`open mergeable`,
+`open not mergeable`, `merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the
+head branch and SHA, the base branch and SHA, the line counts as `+A -D in N files` (`in 1
+file`), the URL.
+With `--json` it prints those fields with Gitea's names, and the title, `draft`, `additions`,
+`deletions` and `changed_files`. Without N it shows the PR of the current branch, found as
+`kit task land` finds it: the open PR from the branch in this repository, or else the most
+recently updated one in any state. A detached HEAD and a branch with no PR exit 2. About 1,100
+`GET pulls/N` calls ended in jq to read these fields or the body.
+
+An open PR that is not mergeable gets the reason after the state: `open not mergeable:
+conflicts in a.rs, b.rs`, or `open not mergeable: no conflict here, Gitea may still be
+checking` (Gitea reports not mergeable while it checks). A draft or WIP PR, which Gitea reports
+not mergeable either way, shows `open draft`, with `: conflicts in …` or `: no conflict here`.
+kit predicts the merge of the head and base SHAs Gitea reports with `git merge-tree`, as `kit
+task sync --check` does, which writes only objects; `--json` adds the files as `conflicts`.
+`pr show` fetches nothing: when either commit is not in the local repository it prints the
+plain state and, on stderr, ``kit: warning: run `git fetch origin` to see which files
+conflict``. When git cannot predict the merge (git older than 2.38) it prints a warning on
+stderr and the plain state.
+
+`--body` prints the PR's description under the line after a blank line, as `kit issue show`
+does, and `--json` adds it as `body`. `--comments` prints each comment under a line with its
+author, time and URL, after the body, as `kit issue show --comments` does; `--json` adds them
+as `comments`.
+
+```
+$ kit pr show 128
+#128 open not mergeable: conflicts in src/page/clock.rs, src/probe.rs  head scratch-task-gitea-06-conflict f165f8af89236c56ba662d84c30f3583e1a93621  base main 03da8e501a6543b1ba1a702edc94f919d4f79349  +2 -1 in 2 files  http://gitea.example.com:3030/owner/toolkit/pulls/128
+```
+
+**`kit pr comment N --body-file F [--edit ID]`** adds a comment with the file's text and prints
+`#N commented URL`. `--body-file` is the name `kit pr open` and `kit issue new` take too, and
+`--file F`, the older name, still works. With `--edit ID` it replaces the text of comment ID,
+the number after `#issuecomment-` in the comment's URL, and prints `#N edited URL`. kit reads
+the comment first and exits 2 when it is missing, is not on #N, is not a plain comment (Gitea
+answers a review comment with no body), or was posted by someone other than the token's user:
+Gitea lets anyone with write access edit any comment, so kit edits only your own and names the
+poster. It exits 2 too when it cannot read that user (`GET user`, which a token without the
+`read:user` scope is refused). Agents read and posted PR comments through `issues/N/comments`
+~100 times on the Mac and ~480 on box, and sent `PATCH issues/comments/ID` 22 times;
+`kit issue comment` refuses a PR number. Every `kit pr` command given an issue number exits 2.
+
+**`kit pr merge N --head FULLSHA [--update] [--wait] [--timeout 120]`**
+
+- accepts only a full 40-character hex SHA, the one the agent's own checks ran on, and kit
+  never fills it in from the server: 8 times the SHA was read again from the server in the
+  same command, which defeated the guard, and one merge failed on an 8-character SHA. A short
+  or non-hex SHA exits 2; a PR whose head on the server differs is refused with exit 1;
+- with `--update`, when git does not find the base's head in the PR's head, as
+  `kit pr update --from-base` checks, calls `/pulls/N/update?style=merge`, which merges the
+  base into the branch; a conflict exits 1 with the same hint. kit accepts the new
+  head only when it is a merge commit whose first parent is FULLSHA and whose second parent is
+  the base's head; anything else (another push, a rebase) carries changes nobody checked, and
+  kit stops. The merge then goes in at that merge commit;
+- waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
+  not mergeable while it checks); without them a PR that is not mergeable is refused at once.
+  A head that moves while kit waits stops it;
+- prints `kit: warning: kit test on FULLSHA with a clean tree has not passed every stage of
+  --all` on stderr, before the head check, and merges anyway, unless the runs `kit test`
+  recorded on FULLSHA with a clean tree add up to a pass: the newest result of every stage
+  `--all` runs is `ok`, and no stage's newest result is a failure or an `error`. A subset run
+  (`--changed`, `--profile`, `--rerun-failed`) counts with the others. The `## Checks`
+  section of the SHA shows the same newest results and the required stages without one. With
+  `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
+  merge commit Gitea's update makes was never tested, and kit accepts it only as a merge of
+  FULLSHA and the base's head;
+- merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
+  head that changed in between;
+- reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
+  the commit is in it, then prints `#N merged SHA into BASE`.
+
+28 PRs needed several attempts.
+
+**`kit issue`** lists, shows, edits, opens and files issues; agents wrote `issue_edit.py` 53
+times. Each write prints one line: the number, what it did, the URL and, for `edit`, what
+changed, for `close --comment`, the comment's URL or, for `file`, the missing label's warning.
+With `--json` it prints the same as an object whose `detail` holds that last field. A pull request number exits 2: Gitea serves pull
+requests on the issue endpoints too, and kit would otherwise close or rewrite the PR.
+
+```
+#14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
+```
+
+- `ls [--state open|closed|all] [--label L] [--query TEXT]` lists the issues on every page,
+  newest first, one line each: the number, the title, the labels in brackets, the last update
+  in the server's time zone and, when it is not open, the state. Pull requests are left out.
+  Open is the default. Gitea ignores a label it does not have and lists every issue, so kit
+  looks the label up first (ignoring case) and exits 2 without it. `--query` keeps the issues
+  whose title, body or comments hold TEXT, together with `--state` and `--label`; an empty
+  TEXT exits 2. Gitea's indexer matches several words as one phrase, in that order and next to
+  each other, ignoring case and punctuation; it splits a camelCase word, so `ZebraFinch` does
+  not find `zebrafinch`. The index lags a moment behind new issues and comments. `--json`
+  prints the list with Gitea's field names. Agents ran `tea issues list` and `api issues?state`
+  ~100 times, and `api issues?q` ~40.
+
+```
+$ kit issue ls --state all
+#40 Follow-ups from kit steps 2-8 and items 10-14: unbuilt Next items and review findings (#11-#39)  2026-10-29 20:19
+#30 kit issue file test, safe to ignore  2026-10-29 15:54 closed
+```
+
+- `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
+  each comment under a line with its author, time and URL; `--json` gives each comment's `id`.
+- `comment N --body-file F [--edit ID]` adds a comment with the file's text, or with `--edit`
+  replaces the text of your comment ID on #N, as `kit pr comment` does. `--file F` still works.
+- `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
+  `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
+  `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
+  update` does, and one that is an option of the command (`--tick`), which means NEW was left
+  out. `--tick` checks the one unticked task list line that contains `TEXT`, marker included: a
+  `[ ]` after a `-`, `*` or `+` bullet or a `1.` or `1)` number, at any indent. It exits 2 when
+  no unticked line or several contain it, and says so when the matching item is already ticked.
+- `close N [--comment F]` comments first, then closes; an issue that is not open exits 1. The
+  close sends no `content_version`: it changes only the state, and Gitea would refuse it with
+  409 after an edit made since the read, with the comment already posted. When the close fails
+  after the comment, the error names the comment's URL: the comment stays, and the issue may
+  still be open or, after a timeout or an unreadable answer, already closed (`kit issue show N`
+  tells). `--body-file F` is another name for `--comment F`.
+- `new --title T --body-file F` opens an issue.
+
+**`kit issue file --title T --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--timeout 100]`**
+files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
+issue in 26.
+
+```
+$ kit issue file --title "kit issue file test, safe to ignore" --body-file body.md --repo toolkit --label bug
+#30 created http://gitea.example.com:3030/owner/toolkit/issues/30 warning: owner/toolkit has no label "bug"
+$ kit issue file --title "Safe to ignore: kit issue file test" --body-file body2.md
+#30 2026-10-29 kit issue file test, safe to ignore
+kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or file anyway with --new
+```
+
+- `--repo toolkit` takes the owner of origin's slug, so it means `owner/toolkit`, and needs
+  an origin; `--repo OWNER/REPO` works outside a project too. Without `--repo` the repository
+  is origin's. A part made only of dots (`..`) exits 2.
+- Without `--to` or `--new` kit first looks for similar open issues. It lists every open issue
+  (the listing reads Gitea's database, so it sees an issue filed a moment ago, which a search
+  through the indexer may not) and scores each by its title: the shared words (lowercase,
+  three letters or more, common words such as "the" and "with" left out) over the words of
+  the shorter title. An issue is similar when it shares at least half of them, and at least
+  two unless the shorter title has one word. With similar issues kit writes nothing, prints
+  them (number, creation date, title; with `--json` an array with the URL and the score), most
+  similar first, and exits 1; the agent repeats with `--to N` or `--new`. A title with no such
+  words finds nothing.
+- With none similar, or with `--new`, it opens the issue and prints `#N created URL`.
+  `--label L` puts the repository's label of that name (any case) on it by id; when the
+  repository has no such label the issue goes in without one and the line ends with a
+  warning, which `--json` gives as `detail`.
+- The title's white space, newlines included, is collapsed to single spaces for the new issue,
+  the search and the comment of `--to` alike.
+- A run that may open an issue holds the repository's `issue-file-owner--repo` slot (the slug
+  in lower case, `/` as `--`, any other byte outside `a-z`, `0-9`, `.`, `_` and `-` as `%XX`)
+  in the user's state directory (`<state>/slots`) from the listing to the create, waiting up
+  to `--timeout` seconds (100 by default) while another run holds it, so two runs of one user
+  for the same bug cannot both find none similar and both open one. Runs of other users or on
+  other machines are not serialized. When the slot stays busy, kit lists and files nothing and
+  exits 1 with `another kit issue file for OWNER/REPO is still running`. Rerun the same
+  command: with `--new` it would skip the check and could file the other run's bug a second
+  time.
+- `--to N` adds the text as a comment on N instead, under the title in bold (Markdown marks
+  escaped) and a blank line, and prints `#N commented URL`; it takes neither `--label` nor
+  `--timeout`.
+- The issue or comment ends with a footer that says where the bug was found: `Filed with kit
+  issue file from OWNER/REPO at SHA.`, with the current project's slug (its name without an
+  origin) and the full SHA of its HEAD; `Filed with kit issue file from NAME.` in a project
+  that is not a git repository or has no commits; or `Filed with kit issue file outside any
+  project.`
+
+The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
+"Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
+rules of its own, in a separate box PR.

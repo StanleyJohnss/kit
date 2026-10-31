@@ -1,0 +1,200 @@
+# kit test — test selection
+
+`kit test --changed | --all | --rerun-failed | --profile P [--keep-going] [--jobs N] [--on ALIAS]`
+runs the project's test stages from `kit.toml` and prints one line per stage as it ends: name,
+`ok` or `FAILED`, seconds and the log, then a summary. It exits 1 when a stage failed. The models are
+`~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
+(flock, a log, an exit marker).
+
+```toml
+[test.unit]
+command = "cargo test"
+paths = ["src/**", "Cargo.*"]
+profiles = ["quick"]
+
+[test.build]
+command = "pnpm build"
+paths = ["site/**"]
+
+[test.e2e]
+command = "PORT={port} pnpm exec playwright test"
+paths = ["site/**", "tests/**"]
+needs = ["build"]
+weight = 2
+timeout = 1200
+env = { CI = "1" }
+home = "temp"
+
+[test.containers]
+command = "tests/containers.sh"
+manual = true
+profiles = ["full"]
+```
+
+```
+$ kit test --all --jobs 3
+unit ok 41.2s runtime/kit/test/20261029-200418/unit.log
+build ok 63.0s runtime/kit/test/20261029-200418/build.log
+e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
+3 ok, 0 failed in 158.6s, logs in runtime/kit/test/20261029-200418
+```
+
+- A stage is `[test.NAME]`, run in the order of the file, except that a stage moves after the
+  stages it needs. The name takes ASCII letters,
+  digits, `-` and `_`, and two names that differ only in case exit 2, since their logs would
+  be one file on the Mac. `command` is a shell line, run with `sh -c` at the project root, so
+  `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
+  relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one.
+  Unlike in .gitignore, a pattern without a slash matches from the root: `*.md` takes only
+  top-level files, `**/*.md` takes them all.
+  Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`.
+  `profiles` name the groups `--profile` picks from. `weight`, 1 by default, is how many test
+  slots the stage takes.
+- `timeout = S` replaces the default of `--timeout` for the stage. `env` adds variables to its
+  environment; values are literal: `$PATH` is not expanded; use the command for that. Every
+  stage also gets `KIT_TEST_MODE` (`changed`, `all` or `rerun-failed`), `KIT_TEST_PROFILE`
+  with `--profile`, and with `--changed` `KIT_TEST_BASE`, the merge-base commit kit diffed
+  against, so a stage that wraps a planner of its own can pick the same way: diff against
+  `KIT_TEST_BASE`. kit removes the ones the run does not set from the environment it was
+  given, and the stage's `env` wins over all three.
+  `home = "temp"` gives it a new HOME under the system temporary directory, as box's `suite.sh`
+  does, removed after the stage, after kit gives back write permission to directories the
+  stage made read-only, as Go's module cache is; a kit killed with SIGKILL leaves it there.
+  `XDG_CONFIG_HOME` and `XDG_DATA_HOME` then point to `.config` and `.local/share` in it,
+  while caches and state stay the machine's (kit's slots, Playwright's browsers):
+  `XDG_CACHE_HOME` and `XDG_STATE_HOME` keep kit's values, or without them point to `.cache`
+  and `.local/state` in the real HOME. A variable the stage's `env` sets stays as it sets it.
+  `{port}` in `command` or an `env` value takes a free loopback port under kit's port lock, as
+  `kit dev` does, so stages in two worktrees get different ports; the stage gets it as
+  `{port}` and as `KIT_TEST_PORT`, and holds it until its group has ended. The log's first
+  lines name the port, and the HOME with the XDG variables kit set.
+- `needs = ["build"]` names stages that must pass earlier in the same run: picking a stage, by
+  `--changed`, `--rerun-failed` or `--profile`, picks what it needs, and a stage whose need
+  failed prints `skipped  needs build`. An unknown name or a cycle exits 2.
+- `manual = true` keeps a stage, such as a container suite of 30 minutes, out of `--all`,
+  `--changed` and `--rerun-failed`: it runs only through a `--profile` that lists it, or as
+  the need of a picked stage. When every stage is manual, a run without `--profile` says so
+  and runs nothing.
+- `--changed` takes the files changed since the merge base with origin's default branch
+  (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
+  unstaged changes, both names of a rename, and untracked files that git does not ignore. In a
+  sub-project only the changes in its own folder count, relative to it as stage paths are, so
+  a change to a shared file at the root selects none of its stages. It runs the stages whose
+  paths match one of them; without changes or matches it says so and exits 0.
+- `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
+  project's runs and have not passed since, kept in `<state>/test/<root hash>.json` (the hash
+  of the project root, as `kit dev` names its files, so a sub-project keeps its own): each
+  run records the stages it ran, also when an error or a signal cuts it short, with the stage
+  it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
+  stages of profile P; alone it means `--all --profile P`, and a profile no stage has exits 2.
+  A run needs one of the four, or exits 2.
+- `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
+  the stages it needs have passed, the first such in run order; it still waits for its weight
+  of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
+  as stages end; the summary and `--json` keep the run order.
+- A failure starts no new stage: the running ones finish, and the stages not started print
+  `skipped`, with `needs X` when a stage X they need failed; `--keep-going` runs them. After an
+  error in kit itself, not a stage's failure, no new stage starts either: the running ones
+  finish, and kit exits 1 with the error.
+- Each stage runs in its own process group with its output in `test/<run>/<stage>.log` in
+  kit's output directory, or under `--out DIR`, where `<run>` is the local time, with `-N`
+  when a run of that name exists. When that
+  directory is `$CLAUDE_JOB_DIR/tmp/kit/` or the system temporary directory, which other
+  projects and worktrees share, the runs go in `test/<project>-<root hash>/` instead; run
+  folders an older kit left directly in `test/` there are not pruned, so remove them by hand.
+  The log ends
+  with `kit: exit N after S s`, or `timed out` or `interrupted` in place of `exit N`, where S
+  counts up to the exit, the timeout or the signal; a stage whose slots stayed busy ends it
+  with that, and reports the seconds it waited. When the stage's shell exits, kit kills what it
+  left running in its group.
+- Each run removes the oldest run directories of its folder, or of `--out DIR`, beyond the newest
+  `KIT_TEST_KEEP`, 20 by default; a value that is not a positive number exits 2. Run
+  directories are the names kit gives them, `YYYYMMDD-HHMMSS[-N]`, ordered by when the
+  directory was last modified (made, or a stage's log created in it), then by name, so a clock
+  that went back or a directory named in the future does not make the newest runs look old, that
+  hold nothing but `.log` files; other files and directories there stay. The current run's directory stays, and so does one
+  that another run still holds, by a shared flock on the directory for the length of the run.
+  A run makes and locks its directory, and prunes, under the exclusive flock `.kit-dirs.lock`
+  in the folder, so no prune takes a run's directory before its run holds it. It waits for
+  that flock up to 60 s, printing `kit: waiting for another kit test's run
+  folders`, and exits 1 naming the file when the time runs out. A kit built before #77 holds no such locks and its running runs can be
+  pruned, so update kit on every machine that writes to the folder.
+- While a stage runs, its group has the pidfile
+  `<state>/pids/test-<root hash>-<kit pid>-<stage>.json`. When kit itself is killed with a
+  signal it cannot catch, such as SIGKILL, the next `kit test` in the project, also one that
+  finds nothing to run, stops the groups whose kit is gone, as `kit dev stop` does, and prints
+  a line for each.
+- A stage takes `weight` of the machine's test slots, flocks on `<state>/slots/test-N.lock`,
+  all at once. Waiters poll, so they get no fixed order, but one that waits for several slots
+  is not overtaken by stages that need fewer. There are `KIT_TEST_SLOTS` slots, by default half
+  the cores and at least 2; a heavier stage takes them all. A `KIT_TEST_SLOTS` that is not a
+  positive number exits 2.
+- `lock = "project"` lets one such stage run at a time across the repository's worktrees, for
+  suites whose containers or databases have fixed names (box's `suite.sh` lock). The stage
+  takes the project's test lock, shared by every worktree of the repository (or by the root
+  alone without git), before its test slots and waits for it like the slots, both within its
+  timeout. Its processes inherit the lock, so it lasts until they have all ended, also after
+  kit was killed with SIGKILL. A run starts its `lock = "project"` stages one at a time, and a
+  lock that stayed busy ends the stage as busy slots do, naming the lock. Any other value
+  exits 2.
+- `--timeout S` bounds a stage's wait for slots and then its run. An explicit `--timeout` wins
+  over a stage's `timeout`; without it the stage's `timeout` holds, else 600. A stage that
+  runs out of time fails: its group gets SIGINT, as a Ctrl-C would send, SIGTERM at 3 s and
+  SIGKILL at 5 s, so a cleanup has to fit in those 3 s or handle SIGTERM too. In that window bash, the Mac's sh, may start the stage's next command when a
+  child ends after cleaning up on SIGINT. On Ctrl-C, SIGTERM or SIGHUP kit ends every running
+  stage's group the same way and exits with 128 + the signal; a signal during that grace,
+  between stages or while a stage waits for its slots ends the run too, and no further stage
+  starts. A timeout too large for the clock exits with 2 before anything starts, as it does in
+  `kit shot` and `kit probe`.
+- `--on ALIAS` runs the stages on another host, an `~/.ssh/config` alias or `USER@HOST`. kit
+  streams `git archive` of HEAD into a new folder `${TMPDIR:-/tmp}/kit-test-XXXXXX/tree` there
+  within `--timeout`, prints `uploaded HEAD <sha12> to ALIAS:<folder>`, and runs each stage
+  over its own ssh in the project's folder of that tree, its output in the local log. Output
+  of the host's shell startup files lands in the logs too and does not disturb the upload.
+  Uncommitted changes stay here, with a warning, and the tree has no `.git`, so
+  `KIT_TEST_BASE` names a local commit only. Each stage runs in a session of its own, so the
+  host needs util-linux's `setsid -w` and `flock -w` (busybox's lack `-w`) and procps'
+  `pkill` and `pgrep`; the upload checks for `pkill`, `pgrep` and `setsid -w` and exits 3
+  naming the one missing. When the stage's shell exits, what it left anywhere in its session,
+  also in a process group of its own, gets SIGTERM, and SIGKILL if it is still there a second
+  later; then the shell writes the stage's status next to its pidfile. The stage's status is
+  the shell's: a stage killed by a signal reads `exit 137` and the like. After an ssh exit of
+  255, a dropped connection, kit asks the host once: a status written there is the stage's
+  result, and no pidfile and no status mean it never started. Otherwise, and on a timeout or
+  a signal, a second ssh sends the whole session SIGINT, SIGTERM at 3 s and SIGKILL at 5 s,
+  each while something of it is left, and the stage's shell leaves that to it. When the
+  session wrote no pidfile within 15 s, or that ssh or its pkill fails, kit warns that the
+  stage may still run and leaves the folder on the host with a warning naming it. Remote
+  stages take no test slots
+  here; `--jobs` still bounds them. `home = "temp"` makes `home-NAME` in the folder, with
+  `XDG_CACHE_HOME` and `XDG_STATE_HOME` from the host's environment or its real HOME. `lock =
+  "project"` runs the stage under `flock -w TIMEOUT` on `${TMPDIR:-/tmp}/kit-test-<hash>.lock`
+  on the host, and a lock that stays busy fails it with flock's exit 1. A picked stage with
+  `{port}`, `--on` outside git and an ALIAS ssh would read as an option exit 2; no ssh exits 3.
+  After the run kit removes the folder with `rm -rf`, only a path that is absolute and ends in
+  a `kit-test-` folder; a kit killed with SIGKILL leaves the folder and its running stages on
+  the host. The run's record names ALIAS as its `machine`, with the tree `clean`.
+- Under a failed stage's line kit prints the first 10 lines of its log that report an error,
+  found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. A
+  stage that timed out prints them too; a log kit cannot read prints none.
+- `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
+  `seconds`, `log`, `note` and, for a failed stage with error lines, `errors` (`line`,
+  `text`).
+- In git, each run that ran a stage adds a JSON line to `<state>/test/runs-<hash>.jsonl`, keyed
+  by the repository's common git directory, so every worktree on the machine writes to one
+  file, under a flock: `time` (UTC), `machine`, `project` (the sub-project's folder below the
+  worktree root, empty at the top), the full `head` SHA, `tree` (`clean`, or
+  `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
+  `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
+  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
+  stages `--all` runs by the kit.toml of the run, or when every stage is manual those of the
+  run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
+  them: what `kit pr merge` checks) and per picked stage `name`, `status` and `seconds`.
+  The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
+  is `interrupted` and one whose slots stayed busy or that did not start before the run ended
+  is `not run`, neither of which counts as a result of the code; one an error in kit cut short
+  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. A
+  stage belongs to its `project`: `lint` in `web` and `lint` in `api` are two stages, and a
+  merge needs the required stages of every project that ran on the SHA. Past 1 MiB the next
+  run drops the file's older half. A failure to write it is a warning. `kit pr open --checks`,
+  `kit pr update --checks` and `kit pr merge` read it.

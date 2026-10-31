@@ -121,6 +121,9 @@ the affected tests. Fresh numbers come from `kit sessions`.
   there uses; on the Mac `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git
   ssh://git@gitea.example.com:2222/owner/toolkit.git --branch main kit` (needs rustup), since
   Cargo's own git client finds no ssh key for Gitea there.
+- docs/commands.md holds what the commands share and an index of docs/commands/, one file per
+  command. A doc stays under 40,000 bytes and this file under 10,000 (`kit test` stage `docs`):
+  split a doc by topic rather than raise a limit.
 - A merged command or flag that agents should use goes into the `kit` skill in agent-config.
 - The check of kit's adoption against the 2026-10-29 baseline is #234, due on 2026-11-12.
 
