@@ -12,6 +12,40 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   `$$` for a dollar sign. A group name runs as far as letters, digits and `_` go, so `$1_x` is
   the group `1_x`: write `${1}_x`. An empty old text, and a `$` reference to a group the regex
   does not have, `${}` included, exit 2.
+- **Several pairs.** Repeat the pair: `--old A --new B --old C --new D`. The n-th old text goes
+  with the n-th new text, and unequal numbers of them exit 2. Each side takes one form in a
+  call, all `--old` or all `--old-file`, all `--new` or all `--new-file`; a mix exits 2.
+  `--regex` and `--count N` on the command line bind to every pair: each pair is a regex, and
+  each must make N replacements in all files together.
+- **`kit replace PATH... --pairs FILE [--count N] [--regex]`** reads the pairs from a TOML
+  file, for multi-line text without shell quoting and for a count or regex per pair:
+
+  ```toml
+  [[pair]]
+  old = '''
+  fn main() {
+  '''
+  new = '''
+  fn main() -> Result<()> {
+  '''
+  count = 1
+
+  [[pair]]
+  old = 'v(\d+)'
+  new = 'v${1}.0'
+  regex = true
+  ```
+
+  `old` and `new` are required, `count` and `regex` optional; the command line's `--count` and
+  `--regex` are the defaults of the pairs that set none. In a `'''` string the line break
+  right after the opening quotes is dropped and the one before the closing quotes is kept,
+  so the pair above replaces the line with its newline. Literal `'...'` strings keep
+  backslashes as they are. A file that is not valid TOML, has another key or no `[[pair]]`
+  exits 2 with the line. `--pairs` takes no `--old`, `--new` or their `-file` forms.
+
+Pairs apply in order, in every file, each to the text the pairs before it left, so a later
+pair can match text an earlier one put in. Each pair must match as its count requires, below,
+counted in that text. `--section` stays a single edit and takes one `--new` or `--new-file`.
 - **`kit replace DOC.md --section '## Heading' (--new TEXT | --new-file F)`** replaces the
   section from the heading line to the last line that is not blank before the next heading of
   the same or a higher level, or the end of the file. The new text replaces the heading too,
@@ -34,11 +68,13 @@ worktree uses that repository. Paths are relative to the current directory. A fo
 without files under git, a missing or unreadable file and a folder outside git exit 2. A file
 named twice is edited once.
 
-All or nothing: kit reads every file and applies the change in memory first. The matches must
-be as many as expected: `--count N` for all files together; without it, at least one in each
-named file and in all files together; with `--section`, one heading per file and at least one
-in each named file. Otherwise kit writes nothing, prints the count of each named file and each
-file with matches, and exits 1:
+All or nothing: kit reads every file and applies every pair in memory first. Each pair's
+matches must be as many as expected: `--count N` for all files together; without it, at least
+one in each named file and in all files together; with `--section`, one heading per file and
+at least one in each named file. Otherwise kit writes nothing, prints the count of each named
+file and each file with matches, and exits 1. The error names the file; with `--count`, the
+files with matches. With several pairs it names each pair that missed by its number and the
+first line of its old text, and each file line adds the replacements of each pair, in order:
 
 ```
 $ kit replace a.txt b.txt --old alpha --new ALPHA
@@ -46,14 +82,21 @@ a.txt: 2
 b.txt: 0
 total: 2 in 1 file
 kit: nothing written: b.txt: no match
+
+$ kit replace a.txt --old alpha --new ALPHA --old beta --new BETA --count 1
+a.txt: 1 (pairs: 1, 0)
+total: 1 in 1 file
+kit: nothing written: pair 2 'beta': a.txt: expected 1 matches, found 0
 ```
 
-On success it prints `path: N` per changed file and a total. kit writes every changed file to a
+On success it prints `path: N` per changed file, with `(pairs: …)` when the call has several,
+and a total. kit writes every changed file to a
 temporary file next to it, as `kit img` does, and renames them over the files only when all
 are written; a write that fails, such as a read-only folder or a full disk, removes the
 temporary files, writes nothing and exits 1, and so does a failure of the first rename. If a
 rename fails after others, kit lists the files it wrote before the error. `--json` prints the
-files with their counts, the total and whether kit wrote them; bytes of a file name that are
+files with their counts (and a `pairs` array of each pair's count when the call has several),
+the total and whether kit wrote them; bytes of a file name that are
 not UTF-8 show as U+FFFD.
 
 The rename makes each changed file a new file of the user who runs kit. It keeps the old

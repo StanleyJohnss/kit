@@ -59,7 +59,7 @@ cover with `kit issue file --repo toolkit --title TEXT --body-file FILE`.
 - `kit test --changed [--base REF] | --all | --rerun-failed | --profile P [--jobs N] [--keep-going] [--on ALIAS]`: the `[test.NAME]` stages the change touches, one line and a log per stage, with `--on` on a host in a temporary copy of HEAD; each run is recorded against the commit for `kit pr open --checks` and `kit pr merge`.
 - `kit run [--timeout S] [--lines N] -- PROGRAM ARGS...`: a long build or test run with its whole output in a log and only the first and last lines printed, instead of `| tail` or `| head` (no shell runs it).
 - `kit db query --sql SQL | --file F [--container C | --host ALIAS [--os-user U]] [--database D] [--user ROLE] [--lines N]`: read-only SQL through psql, locally, in a container or on a host, as `pg_read_all_data`, output saved and its head and tail printed; on production only with the owner's go-ahead for that call.
-- `kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--regex] [--count N]`: all-or-nothing text replacement instead of `sed -i`, `perl -i` or an edit script.
+- `kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--regex] [--count N]`: all-or-nothing text replacement instead of `sed -i` or an edit script; repeat the pair for several edits in order (`--count` per pair), or `kit replace PATH... --pairs F.toml` (`[[pair]]` old, new, count, regex).
 - `kit replace DOC.md --section '## Heading' --new-file F`: a Markdown section, heading included.
 - `kit doctor`: the browsers, ffmpeg, tea, git, psql and docker kit finds, the project and the output directory.
 - `kit skill`: this text, from the kit that runs it.

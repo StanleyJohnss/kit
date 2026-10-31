@@ -17,38 +17,45 @@ use anyhow::{Result, anyhow};
 use clap::ArgGroup;
 use memchr::memmem;
 use regex::bytes::Regex;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::output::{missing, print_json, usage};
 use crate::{Ctx, img, slot};
 
 #[derive(clap::Args)]
-#[command(group(ArgGroup::new("from").required(true).args(["old", "old_file", "section"])))]
-#[command(group(ArgGroup::new("to").required(true).args(["new", "new_file"])))]
+#[command(group(
+    ArgGroup::new("from").required(true).multiple(true).args(["old", "old_file", "section", "pairs"])
+))]
+#[command(group(ArgGroup::new("to").required(true).multiple(true).args(["new", "new_file", "pairs"])))]
 pub struct Args {
     /// Files, folders (their files under git) or quoted globs such as 'docs/**/*.md'.
     #[arg(required = true, value_name = "PATH")]
     paths: Vec<String>,
-    /// The text to replace.
+    /// The text to replace; repeat --old and --new for several pairs, applied in order.
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
-    old: Option<String>,
-    /// Replace this file's text.
+    old: Vec<String>,
+    /// Replace this file's text; repeatable like --old, but not mixed with it.
     #[arg(long, value_name = "FILE")]
-    old_file: Option<PathBuf>,
+    old_file: Vec<PathBuf>,
     /// Replace the Markdown section under this heading, heading included, such as '## Usage'.
     #[arg(long, value_name = "HEADING", allow_hyphen_values = true)]
-    #[arg(conflicts_with_all = ["regex", "count"])]
+    #[arg(conflicts_with_all = ["regex", "count", "old", "old_file", "pairs"])]
     section: Option<String>,
     /// The text to put in.
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
-    new: Option<String>,
-    /// Put in this file's text.
+    new: Vec<String>,
+    /// Put in this file's text; repeatable like --new, but not mixed with it.
     #[arg(long, value_name = "FILE")]
-    new_file: Option<PathBuf>,
-    /// How many matches all files hold together [default: at least one in each named file].
+    new_file: Vec<PathBuf>,
+    /// A TOML file of [[pair]] tables with old, new and optional count and regex.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["old", "old_file", "new", "new_file"])]
+    pairs: Option<PathBuf>,
+    /// How many matches each pair finds in all files together [default: at least one in each
+    /// named file]; with --pairs, the count of pairs that set none.
     #[arg(long, value_name = "N")]
     count: Option<usize>,
-    /// Read the old text as a regular expression; the new text may use $1 and ${name}.
+    /// Read the old texts as regular expressions; the new text may use $1 and ${name}. With
+    /// --pairs, the default of pairs that set no regex.
     #[arg(long)]
     regex: bool,
     /// Seconds to wait while another kit replace runs.
@@ -61,6 +68,31 @@ enum Edit {
     Text { old: Vec<u8>, new: Vec<u8> },
     Regex { old: Regex, new: Vec<u8> },
     Section { heading: String, level: usize, new: String },
+}
+
+/// One edit of a call, the matches it must find in all files together, and the first line of
+/// its old text that names it in a failure.
+struct Pair {
+    edit: Edit,
+    count: Option<usize>,
+    label: String,
+}
+
+/// A `--pairs` file: `[[pair]]` tables applied in order.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairsFile {
+    #[serde(default)]
+    pair: Vec<PairEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairEntry {
+    old: String,
+    new: String,
+    count: Option<usize>,
+    regex: Option<bool>,
 }
 
 /// A file to edit; `named` when a PATH named it rather than a folder or a glob.
@@ -76,6 +108,9 @@ struct Change {
     #[serde(skip)]
     named: bool,
     count: usize,
+    /// The replacements of each pair, in order, shown only when a call has several pairs.
+    #[serde(skip_serializing_if = "single")]
+    pairs: Vec<usize>,
     #[serde(skip)]
     text: Vec<u8>,
     #[serde(skip)]
@@ -88,6 +123,10 @@ struct Change {
 /// A path for `--json`; bytes of a name that are not UTF-8 show as U+FFFD.
 fn lossy<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&path.to_string_lossy())
+}
+
+fn single(counts: &[usize]) -> bool {
+    counts.len() < 2
 }
 
 /// What tells that a file changed after kit read it: device, inode, size and modification time.
@@ -118,11 +157,11 @@ struct Report<'a> {
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
-    let edit = Edit::from_args(&args)?;
+    let pairs = Pair::from_args(&args)?;
     let targets = expand(&args.paths)?;
     // kit replace calls on this machine take turns, so two of them on one file keep both edits.
     let _lock = slot::replace(Duration::from_secs(args.timeout))?;
-    let (changes, written, failure) = replace(&targets, &edit, args.count)?;
+    let (changes, written, failure) = replace(&targets, &pairs)?;
     // On a mismatch the named files show with their zeros, so the agent sees which one missed.
     // After a failed rename only the files already written show.
     let shown: Vec<&Change> = match written {
@@ -140,7 +179,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         print_json(&Report { files: shown, total, written })?;
     } else {
         for change in &shown {
-            println!("{}: {}", change.path.display(), change.count);
+            let path = change.path.display();
+            if single(&change.pairs) {
+                println!("{path}: {}", change.count);
+            } else {
+                let counts: Vec<String> = change.pairs.iter().map(usize::to_string).collect();
+                println!("{path}: {} (pairs: {})", change.count, counts.join(", "));
+            }
         }
         let files = shown.iter().filter(|change| change.count > 0).count();
         let plural = if files == 1 { "" } else { "s" };
@@ -158,19 +203,18 @@ enum Written {
     Some(usize),
 }
 
-/// Reads every target and applies `edit` in memory, then writes the changed files only when
-/// the counts are as expected: each to a temporary file first, and only when all of them are
-/// written, renames them over the files. Returns the changes, what was written and the error
-/// that stopped the run, if any.
+/// Reads every target and applies the pairs in order in memory, each to the text the ones
+/// before it left, then writes the changed files only when every pair's count is as expected:
+/// each to a temporary file first, and only when all of them are written, renames them over
+/// the files. Returns the changes, what was written and the error that stopped the run, if any.
 fn replace(
     targets: &[Target],
-    edit: &Edit,
-    expected: Option<usize>,
+    pairs: &[Pair],
 ) -> Result<(Vec<Change>, Written, Option<anyhow::Error>)> {
     let mut changes = Vec::new();
     for target in targets {
-        let (data, stamp) = read(&target.path)?;
-        if matches!(edit, Edit::Section { .. })
+        let (mut data, stamp) = read(&target.path)?;
+        if pairs.iter().any(|pair| matches!(pair.edit, Edit::Section { .. }))
             && target.named
             && std::str::from_utf8(&data).is_err()
         {
@@ -180,12 +224,35 @@ fn replace(
             )));
         }
         let hash = hash(&data);
-        let (count, text) = edit.apply(data);
+        let mut counts = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let (count, text) = pair.edit.apply(data);
+            counts.push(count);
+            data = text;
+        }
+        let count = counts.iter().sum();
+        // Only the files that change keep their text until the write.
+        if count == 0 {
+            data = Vec::new();
+        }
         let path = target.path.clone();
-        changes.push(Change { path, named: target.named, count, text, stamp, hash });
+        let named = target.named;
+        changes.push(Change { path, named, count, pairs: counts, text: data, stamp, hash });
     }
-    if let Some(problem) = mismatch(&changes, edit, expected) {
-        return Ok((changes, Written::None, Some(anyhow!("nothing written: {problem}"))));
+    let problems: Vec<String> = pairs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, pair)| {
+            let problem = mismatch(&changes, index, pair)?;
+            Some(match pairs.len() {
+                1 => problem,
+                _ => format!("pair {} '{}': {problem}", index + 1, pair.label),
+            })
+        })
+        .collect();
+    if !problems.is_empty() {
+        let error = anyhow!("nothing written: {}", problems.join("; "));
+        return Ok((changes, Written::None, Some(error)));
     }
     let mut staged = Vec::new();
     for change in changes.iter().filter(|change| change.count > 0) {
@@ -228,62 +295,147 @@ fn replace(
     }
 }
 
-/// What breaks the all-or-nothing rule: `--count` for all files together, else at least one
-/// match in each named file; a section must be found once per file.
-fn mismatch(changes: &[Change], edit: &Edit, expected: Option<usize>) -> Option<String> {
-    let total: usize = changes.iter().map(|change| change.count).sum();
-    if let Some(expected) = expected {
-        return (total != expected).then(|| format!("expected {expected} matches, found {total}"));
+/// What breaks the all-or-nothing rule for the pair at `index`: its count for all files
+/// together, else at least one match in each named file; a section must be found once per file.
+fn mismatch(changes: &[Change], index: usize, pair: &Pair) -> Option<String> {
+    let found = |change: &Change| change.pairs[index];
+    let total: usize = changes.iter().map(found).sum();
+    if let Some(expected) = pair.count {
+        if total == expected {
+            return None;
+        }
+        let problem = format!("expected {expected} matches, found {total}");
+        let files: Vec<String> = changes
+            .iter()
+            .filter(|change| found(change) > 0)
+            .map(|change| format!("{}: {}", change.path.display(), found(change)))
+            .collect();
+        return Some(match (changes, files.is_empty()) {
+            ([only], _) => format!("{}: {problem}", only.path.display()),
+            (_, true) => problem,
+            (_, false) => format!("{problem} ({})", files.join(", ")),
+        });
     }
-    if let Edit::Section { heading, .. } = edit
-        && let Some(change) = changes.iter().find(|change| change.count > 1)
+    if let Edit::Section { heading, .. } = &pair.edit
+        && let Some(change) = changes.iter().find(|change| found(change) > 1)
     {
-        return Some(format!("{}: '{heading}' {} times", change.path.display(), change.count));
+        return Some(format!("{}: '{heading}' {} times", change.path.display(), found(change)));
     }
-    if let Some(change) = changes.iter().find(|change| change.named && change.count == 0) {
+    if let Some(change) = changes.iter().find(|change| change.named && found(change) == 0) {
         return Some(format!("{}: no match", change.path.display()));
     }
     (total == 0).then(|| "no match".to_owned())
 }
 
-impl Edit {
-    fn from_args(args: &Args) -> Result<Edit> {
-        let new = match (&args.new, &args.new_file) {
-            (Some(text), _) => text.clone(),
-            (None, Some(path)) => read_text(path)?,
-            (None, None) => unreachable!("clap requires --new or --new-file"),
-        };
+impl Pair {
+    /// The pairs of a call: a section, the --old and --new pairs in order, or a --pairs file.
+    fn from_args(args: &Args) -> Result<Vec<Pair>> {
+        if let Some(path) = &args.pairs {
+            return Pair::from_file(path, args.count, args.regex);
+        }
+        let news = texts(&args.new, &args.new_file, "--new")?;
         if let Some(heading) = &args.section {
+            let [new] = <[String; 1]>::try_from(news)
+                .map_err(|_| usage("--section takes one --new or --new-file"))?;
             let heading = heading.trim().to_owned();
             let Some(level) = heading_level(&heading) else {
                 return Err(usage(format!("--section '{heading}': not a heading like '## Name'")));
             };
-            return Ok(Edit::Section { heading, level, new });
+            let label = heading.clone();
+            return Ok(vec![Pair {
+                edit: Edit::Section { heading, level, new },
+                count: None,
+                label,
+            }]);
         }
-        let old = match (&args.old, &args.old_file) {
-            (Some(text), _) => text.clone(),
-            (None, Some(path)) => read_text(path)?,
-            (None, None) => unreachable!("clap requires --old, --old-file or --section"),
-        };
-        if old.is_empty() {
-            return Err(usage("the old text is empty"));
+        let olds = texts(&args.old, &args.old_file, "--old")?;
+        if olds.len() != news.len() {
+            let (olds, news) = (olds.len(), news.len());
+            return Err(usage(format!(
+                "{olds} old texts and {news} new texts: give them in pairs"
+            )));
         }
-        if !args.regex {
-            return Ok(Edit::Text { old: old.into_bytes(), new: new.into_bytes() });
-        }
-        let old = Regex::new(&old).map_err(|error| usage(format!("--regex: {error}")))?;
-        check_groups(&old, &new)?;
-        Ok(Edit::Regex { old, new: new.into_bytes() })
+        let several = olds.len() > 1;
+        let pairs = olds.into_iter().zip(news).enumerate();
+        pairs
+            .map(|(index, (old, new))| Pair::new(index, several, old, new, args.count, args.regex))
+            .collect()
     }
 
-    /// The number of matches in `data` and the text with them replaced.
+    /// The pairs of a TOML file of `[[pair]]` tables; `count` and `regex` are the defaults of
+    /// the pairs that set none.
+    fn from_file(path: &Path, count: Option<usize>, regex: bool) -> Result<Vec<Pair>> {
+        let text = read_text(path)?;
+        let file: PairsFile = toml::from_str(&text).map_err(|error| {
+            let line = error.span().map(|span| text[..span.start].matches('\n').count() + 1);
+            let at = line.map_or(String::new(), |line| format!(" line {line}:"));
+            usage(format!("{}:{at} {}", path.display(), error.message().trim_end()))
+        })?;
+        if file.pair.is_empty() {
+            return Err(usage(format!("{}: no [[pair]] tables", path.display())));
+        }
+        let several = file.pair.len() > 1;
+        let entries = file.pair.into_iter().enumerate();
+        entries
+            .map(|(index, entry)| {
+                let regex = entry.regex.unwrap_or(regex);
+                let count = entry.count.or(count);
+                Pair::new(index, several, entry.old, entry.new, count, regex)
+            })
+            .collect()
+    }
+
+    /// One text or regex pair; errors name the pair when the call has several.
+    fn new(
+        index: usize,
+        several: bool,
+        old: String,
+        new: String,
+        count: Option<usize>,
+        regex: bool,
+    ) -> Result<Pair> {
+        let fail = |problem: String| match several {
+            true => usage(format!("pair {}: {problem}", index + 1)),
+            false => usage(problem),
+        };
+        if old.is_empty() {
+            return Err(fail("the old text is empty".to_owned()));
+        }
+        let mut label: String = old.lines().next().unwrap_or_default().trim().to_owned();
+        if let Some((cut, _)) = label.char_indices().nth(60) {
+            label.truncate(cut);
+            label.push('…');
+        }
+        if !regex {
+            let edit = Edit::Text { old: old.into_bytes(), new: new.into_bytes() };
+            return Ok(Pair { edit, count, label });
+        }
+        let old = Regex::new(&old).map_err(|error| fail(format!("--regex: {error}")))?;
+        check_groups(&old, &new).map_err(|error| fail(error.to_string()))?;
+        Ok(Pair { edit: Edit::Regex { old, new: new.into_bytes() }, count, label })
+    }
+}
+
+/// The texts of one side of the pairs: the --old (or --new) values, or the texts of the
+/// --old-file (or --new-file) files, in order; the two forms do not mix in one call.
+fn texts(values: &[String], files: &[PathBuf], flag: &str) -> Result<Vec<String>> {
+    match (values.is_empty(), files.is_empty()) {
+        (_, true) => Ok(values.to_vec()),
+        (true, false) => files.iter().map(|path| read_text(path)).collect(),
+        (false, false) => {
+            Err(usage(format!("{flag} and {flag}-file do not mix in one call; use --pairs FILE")))
+        }
+    }
+}
+
+impl Edit {
+    /// The number of matches in `data` and the text with them replaced, or `data` as it was.
     fn apply(&self, data: Vec<u8>) -> (usize, Vec<u8>) {
         match self {
-            // Only the files that change keep their text until the write.
             Edit::Text { old, new } => {
                 let found: Vec<usize> = memmem::find_iter(&data, old).collect();
                 if found.is_empty() {
-                    return (0, Vec::new());
+                    return (0, data);
                 }
                 let mut text = Vec::with_capacity(data.len() + found.len() * new.len());
                 let mut last = 0;
@@ -298,17 +450,18 @@ impl Edit {
             Edit::Regex { old, new } => {
                 let count = old.find_iter(&data).count();
                 if count == 0 {
-                    return (0, Vec::new());
+                    return (0, data);
                 }
                 (count, old.replace_all(&data, new.as_slice()).into_owned())
             }
             Edit::Section { heading, level, new } => {
-                let Ok(text) = String::from_utf8(data) else {
-                    return (0, Vec::new());
+                let text = match String::from_utf8(data) {
+                    Ok(text) => text,
+                    Err(error) => return (0, error.into_bytes()),
                 };
                 let found = sections(&text, heading, *level);
                 let Some(range) = found.first().filter(|_| found.len() == 1) else {
-                    return (found.len(), Vec::new());
+                    return (found.len(), text.into_bytes());
                 };
                 let mut text = text;
                 // A file with CRLF line endings gets the new text with them too.
@@ -535,17 +688,17 @@ mod tests {
         fs::write(&b, "nothing here\n").unwrap();
         fs::write(&c, "old\n").unwrap();
         let target = |path: &Path| Target { path: path.to_path_buf(), named: true };
-        let edit = |old: &str| Edit::Text { old: old.as_bytes().to_vec(), new: b"new".to_vec() };
+        let edit = |count| [pair("old", "new", count)];
 
-        let (_, written, failure) = replace(&[target(&a), target(&b)], &edit("old"), None).unwrap();
+        let (_, written, failure) = replace(&[target(&a), target(&b)], &edit(None)).unwrap();
         assert!(failure.is_some() && written == Written::None);
-        let (_, written, failure) = replace(&[target(&a)], &edit("old"), Some(3)).unwrap();
+        let (_, written, failure) = replace(&[target(&a)], &edit(Some(3))).unwrap();
         assert!(failure.is_some() && written == Written::None);
         // The folder is read-only only for this call; root writes into it anyway, so the case
         // runs only where the folder refuses a write.
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
         let refuses = fs::write(locked.join("probe"), "").is_err();
-        let result = refuses.then(|| replace(&[target(&a), target(&c)], &edit("old"), None));
+        let result = refuses.then(|| replace(&[target(&a), target(&c)], &edit(None)));
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_file(locked.join("probe"));
         if let Some(result) = result {
@@ -556,9 +709,38 @@ mod tests {
         assert_eq!(fs::read_to_string(&b).unwrap(), "nothing here\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
 
-        let (_, written, failure) = replace(&[target(&a)], &edit("old"), Some(2)).unwrap();
+        let (_, written, failure) = replace(&[target(&a)], &edit(Some(2))).unwrap();
         assert!(failure.is_none() && written == Written::All);
         assert_eq!(fs::read_to_string(&a).unwrap(), "new new\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn pair(old: &str, new: &str, count: Option<usize>) -> Pair {
+        Pair::new(0, false, old.to_owned(), new.to_owned(), count, false).unwrap()
+    }
+
+    /// Pairs apply in order, each to the text the earlier ones left, and a later pair that
+    /// misses leaves every file as it was, though the earlier pairs matched.
+    #[test]
+    fn later_pair_failure_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("kit-replace-pairs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        fs::write(&a, "one two\n").unwrap();
+        fs::write(&b, "one\n").unwrap();
+        let targets = [&a, &b].map(|path| Target { path: path.clone(), named: true });
+
+        let pairs = [pair("one", "three", None), pair("two", "four", Some(1))];
+        let (changes, written, failure) = replace(&targets, &pairs).unwrap();
+        assert!(failure.is_none() && written == Written::All);
+        assert_eq!(changes.iter().map(|c| c.pairs.clone()).collect::<Vec<_>>(), [[1, 1], [1, 0]]);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "three four\n");
+
+        let pairs = [pair("three", "five", None), pair("five four", "six", None)];
+        let (_, written, failure) = replace(&targets, &pairs).unwrap();
+        assert!(failure.is_some() && written == Written::None);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "three four\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "three\n");
         fs::remove_dir_all(&dir).unwrap();
     }
 }
