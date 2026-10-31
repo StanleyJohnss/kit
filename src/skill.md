@@ -15,7 +15,7 @@ cover with `kit issue file --repo toolkit --title TEXT --body-file FILE`.
 ## Pages and images
 
 - `kit shot URL|FILE|host:port [--width 1440,390] [--height H] [--dpr N] [--full] [--scheme light,dark] [--mobile] [--selector CSS [--pad PX] [--all [--name-attr ATTR]]] [--clip X,Y,W,H] [--hide CSS] [--css FILE] [--unstick] [--freeze | --freeze-scripts | --at MS] [--slice PX] [--format png|jpeg[:Q]] [--preset NAME] [--reduced-motion]`: screenshots that wait for the network and fonts, set `[page]` consent, storage, cookies and `init` from `kit.toml` before the page's scripts, and warn about overflow and page errors; look at the files it prints.
-- `kit shot ... --look | --sheet`: captures sized for your own eyes (DPR 1, strips you see whole), or one labelled sheet of every width and scheme; read these instead of full-size captures.
+- `kit shot ... [--look] [--sheet]`: captures sized for your own eyes (DPR 1, strips you see whole), and one labelled sheet of every width and scheme; read these instead of full-size captures.
 - `kit shot /path --serve[=NAME]`: the same on the worktree's dev server, started and stopped by kit.
 - `kit shot --pages [--base URL] [--max-pages N] --serve --compare REF`: every `[page] pages` path on this worktree and on REF (a temporary worktree and server), with the diff of the pages that changed; exits 1 on differences.
 - `--wait-for CSS`, `--wait-js EXPR` and `--settle MS` on `kit shot` and `kit probe`: wait for an element, an expression or quiet time after the fonts.

@@ -86,12 +86,12 @@ mod tests {
         text.split('`').skip(1).step_by(2)
     }
 
-    /// The part of `line` before its first `: ` outside a code span, which names what the rest
+    /// The part of `line` before its first colon outside a code span, which names what the rest
     /// of the line describes; the whole line when it has none.
     fn head(line: &str) -> &str {
         let mut at = 0;
         for (index, part) in line.split('`').enumerate() {
-            if let Some(colon) = part.find(": ").filter(|_| index % 2 == 0) {
+            if let Some(colon) = part.find(':').filter(|_| index % 2 == 0) {
                 return &line[..at + colon];
             }
             at += part.len() + 1;
@@ -141,10 +141,10 @@ mod tests {
 
     #[test]
     fn the_text_names_every_command_and_flag() {
-        // The spans are read line by line, so none may wrap; fences and double backticks, which
-        // the text has no use for, would read as wrapping too.
+        // The spans are read line by line, so none may wrap; a fence, which the text has no use
+        // for, reads as wrapping too.
         let odd = TEXT.lines().find(|line| line.matches('`').count() % 2 == 1);
-        assert!(odd.is_none(), "a code span wraps, or a fence or `` starts, in: {odd:?}");
+        assert!(odd.is_none(), "a code span wraps, or a fence starts, in: {odd:?}");
         let mut all = BTreeMap::new();
         for top in crate::Cli::command().get_subcommands().filter(|top| !top.is_hide_set()) {
             commands(top, &format!("kit {}", top.get_name()), &mut all);
