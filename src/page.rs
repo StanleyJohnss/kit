@@ -204,13 +204,13 @@ fn strings<'de, D: serde::Deserializer<'de>>(
 }
 
 /// The name prefixes, in any case, of the cookies Chromium takes only as Secure.
-const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
+pub const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
 
 /// The name prefixes, in any case, of the cookies Chromium takes only as HttpOnly.
 const HTTP_ONLY_PREFIXES: [&str; 2] = ["__Http-", "__Host-Http-"];
 
 /// Whether `text` starts with one of `prefixes`, in any case, as Chromium compares them.
-fn prefixed(text: &str, prefixes: &[&str]) -> bool {
+pub fn prefixed(text: &str, prefixes: &[&str]) -> bool {
     let starts = |prefix: &&str| {
         text.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
     };
@@ -525,13 +525,16 @@ pub enum Stop {
 impl From<anyhow::Error> for Stop {
     fn from(error: anyhow::Error) -> Stop {
         let text = format!("{error:#}");
-        // A script that awaits while the page navigates ends with "Inspected target navigated".
+        // A script that awaits while the page navigates ends with "Inspected target navigated";
+        // a call to a WebKit target a navigation replaced ends with "Missing target for given
+        // targetId".
         let reloaded = [
             "context was destroyed",
             "Cannot find context",
             "Cannot find default execution context",
             "frame was detached",
             "Inspected target navigated",
+            "Missing target for given targetId",
         ];
         if reloaded.iter().any(|sign| text.contains(sign)) {
             Stop::Reloaded(None)
@@ -547,7 +550,8 @@ impl From<CdpError> for Stop {
     }
 }
 
-/// What a WebKit page cannot do yet: kit drives it for navigation and scripts alone so far.
+/// What a WebKit page cannot do yet: kit drives it for navigation, scripts, cookies and errors
+/// alone so far.
 const NOT_YET: &str = "not yet under WebKit";
 
 fn not_yet(what: &str) -> anyhow::Error {
@@ -689,8 +693,7 @@ impl Page {
     pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.set_cookies(cookies).await,
-            Driver::Webkit(_) if cookies.is_empty() => Ok(()),
-            Driver::Webkit(_) => Err(not_yet("[page] cookies")),
+            Driver::Webkit(tab) => tab.set_cookies(cookies).await,
         }
     }
 
@@ -782,7 +785,7 @@ impl Page {
     pub async fn add_script(&self, source: String) -> Result<String> {
         match &self.driver {
             Driver::Chromium(tab) => tab.add_script(source).await,
-            Driver::Webkit(_) => Err(not_yet("scripts added to a page")),
+            Driver::Webkit(tab) => tab.add_script(source).await,
         }
     }
 
@@ -790,7 +793,7 @@ impl Page {
     pub async fn remove_script(&self, id: &str) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.remove_script(id).await,
-            Driver::Webkit(_) => Err(not_yet("scripts added to a page")),
+            Driver::Webkit(tab) => tab.remove_script(id).await,
         }
     }
 

@@ -38,6 +38,10 @@ pub struct Args {
     /// An expression to evaluate in each page once it is ready; its value prints as JSON.
     #[arg(long, value_name = "EXPR")]
     js: Option<String>,
+    /// A script added to the tab before the URL of the same place, in place of the one added
+    /// before the URL before it, as a clock step replaces the last one's.
+    #[arg(long, value_name = "JS")]
+    script: Vec<String>,
     /// Seconds the whole check may take: the browser slot, WebKit's start and the pages' loads.
     #[arg(long, default_value_t = 30, value_name = "SECONDS")]
     timeout: u64,
@@ -67,7 +71,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     browser::check_sizes(&[args.width], args.height)?;
     browser::check_dpr(args.dpr)?;
     let view = View::new(args.width, args.height, args.dpr, args.mobile, args.dark);
-    let setup = page::setup(None, Some(args.reduced_motion), &args.time)?;
+    let setup = page::setup(ctx.project.as_ref(), Some(args.reduced_motion), &args.time)?;
     let found = tools::webkit().map_err(output::missing)?;
     let timeout = Duration::from_secs(args.timeout);
     let deadline = output::deadline(timeout)?;
@@ -120,7 +124,14 @@ async fn open(
         Ok((title, value))
     };
     let mut pages = Vec::new();
-    for url in &args.urls {
+    let mut added: Option<String> = None;
+    for (index, url) in args.urls.iter().enumerate() {
+        if let Some(script) = args.script.get(index) {
+            let id = page.add_script(script.clone()).await?;
+            if let Some(old) = added.replace(id) {
+                page.remove_script(&old).await?;
+            }
+        }
         let load = Load {
             url: url.clone(),
             wait_for: None,
