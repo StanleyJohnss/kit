@@ -174,7 +174,7 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     let container = setting(args.container, container, "container")?;
     let host = config.and_then(|db| db.host.as_ref()).filter(|_| !flagged);
     let host = setting(args.host, host, "host")?;
-    let os_user = config.and_then(|db| db.os_user.as_ref()).filter(|_| host.is_some());
+    let os_user = config.and_then(|db| db.os_user.as_ref()).filter(|_| !flagged);
     let os_user = setting(args.os_user, os_user, "os_user")?;
     if os_user.is_some() && host.is_none() {
         return Err(usage("--os-user needs a host: give --host, or host in [db]"));
@@ -236,8 +236,8 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     let signals = process::Signals::catch();
     let asking = conninfo(database.as_deref(), user.as_deref(), &limit, None);
     let (role, room, took) = match target {
-        Target::Host { .. } => {
-            let checks = host_checks(&target, &file, &asking, &label, &limit)?;
+        Target::Host { ref host, ref os_user } => {
+            let checks = host_checks(&file, host, os_user.as_deref(), &asking, &label, &limit)?;
             (checks.role, Some(checks.room), checks.took)
         }
         Target::Local | Target::Container(_) => {
@@ -269,8 +269,8 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     let stem = format!("{stem}-{}", stamp(false));
     let (path, log, unstarted) = open_out(ctx.project.as_ref(), args.out.as_deref(), "db", &stem)?;
     process::stop_orphans(PREFIX)?;
-    // The ssh a killed kit left gets its signals alone, never its group, which may hold the
-    // ProxyCommand of a ControlMaster.
+    // A killed kit's ssh is stopped by its pid alone, as `kit ssh read` stops its own: on Linux
+    // it died with kit, and its ProxyCommand with it.
     process::stop_orphan_leaders(HOST_PREFIX)?;
     if process::interrupted() != 0 {
         bail!("interrupted");
@@ -279,12 +279,12 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     let mut command = Process::new(&file);
     command.args(&all[1..]).stdin(input).stdout(log.try_clone()?).stderr(log);
     // On kit's timeout or a signal SIGINT first, on which local psql cancels its query, then
-    // SIGTERM, since psql lets a SIGINT pass between its `-c`s. ssh gets SIGKILL, it alone, so
-    // a ControlMaster it forked and its ProxyCommand stay; that comes after the `timeout`s on
-    // the host had their time, counted from the login, which takes about as long as the first.
+    // SIGTERM, since psql lets a SIGINT pass between its `-c`s. ssh's whole group gets SIGKILL,
+    // a ProxyCommand with it, as `kit ssh read` kills it, after the `timeout`s on the host had
+    // their time, counted from the login, which takes about as long as the first one did.
     let (prefix, stop, until) = match target {
         Target::Host { .. } => {
-            (HOST_PREFIX, Stop::Leader, limit.stop.checked_add(took).unwrap_or(limit.stop))
+            (HOST_PREFIX, Stop::Kill, limit.stop.checked_add(took).unwrap_or(limit.stop))
         }
         Target::Local | Target::Container(_) => (PREFIX, Stop::Prompt, limit.stop),
     };
@@ -426,13 +426,24 @@ fn wrapped(target: &Target, seconds: u64, psql: Vec<String>) -> Vec<String> {
     let words: Vec<&str> = match target {
         Target::Local => return psql,
         Target::Container(name) => ["docker", "exec", name].into_iter().chain(timeouts).collect(),
-        Target::Host { os_user, .. } => {
-            let sudo = os_user.as_deref().map(|user| ["sudo", "-n", "-u", user, "--"]);
-            sudo.into_iter().flatten().chain(timeouts).collect()
-        }
+        Target::Host { os_user, .. } => return host_words(os_user.as_deref(), seconds, psql),
     };
     words.into_iter().map(str::to_owned).chain(psql).collect()
 }
+
+/// `wrapped` on a host: `sudo -n -u OS_USER --` for an `os_user`, then the two `timeout`s.
+fn host_words(os_user: Option<&str>, seconds: u64, psql: Vec<String>) -> Vec<String> {
+    let (inner, outer) = (seconds.to_string(), (seconds + 1).to_string());
+    let sudo = os_user.map(|user| ["sudo", "-n", "-u", user, "--"]);
+    let timeouts = ["timeout", "-s", "INT", "-k", "1", &outer];
+    let timeouts = timeouts.into_iter().chain(["timeout", "-s", "INT", "-k", "2", &inner]);
+    let words = sudo.into_iter().flatten().chain(timeouts);
+    words.map(str::to_owned).chain(psql).collect()
+}
+
+/// The start of every script kit runs on a host: `/`, which every user may enter, so psql run
+/// as another user does not warn on stderr that it cannot enter the login's home.
+const CD: &str = "cd / || exit 1\n";
 
 /// What kit starts to run `words`, which `wrapped` gave, and its stdin: the words themselves,
 /// with no stdin, on this machine or in a container; for a host, ssh running `sh -s`, which
@@ -445,10 +456,9 @@ fn started(target: &Target, words: Vec<String>) -> Result<(Vec<String>, Stdio)> 
     Ok((ssh.collect(), ssh::sh_input(&remote(&words))?))
 }
 
-/// POSIX sh that runs `words` in place of the shell from `/`, which every user may enter, so
-/// psql run as another user does not warn on stderr that it cannot.
+/// POSIX sh that runs `words` in place of the shell, from `/` (`CD`).
 fn remote(words: &[String]) -> String {
-    format!("cd / || exit 1\nexec {}", line(words))
+    format!("{CD}exec {}", line(words))
 }
 
 /// `words` as one sh command, each quoted once, so the SQL reaches psql as kit split it
@@ -569,9 +579,10 @@ fn role_of(code: Option<i32>, text: &str, label: &str) -> Result<Option<&'static
             "{label}: the role is a superuser and the server has no {READER} for it to take: \
              kit needs PostgreSQL 14 or newer, or a role that is not a superuser"
         ))),
-        (_, first, _) => bail!(
+        // psql's error is its last line.
+        _ => bail!(
             "{label}: psql could not connect or read the role: {}",
-            first.unwrap_or("no output")
+            text.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("no output")
         ),
     }
 }
@@ -582,55 +593,110 @@ struct HostChecks {
     role: Option<&'static str>,
     /// The bytes the host's limit leaves for psql's arguments.
     room: usize,
-    /// How long the login took, with kit's two psql calls: what ssh may take before the
-    /// `timeout`s on the host start.
+    /// How long ssh took to log in, until sh printed its limits: what the query's ssh may take
+    /// before the `timeout`s on the host start.
     took: Duration,
 }
 
+/// The longest `psql --version` may take on a host, which answers at once; the role's session
+/// gets the rest of `--timeout`.
+const VERSION_SECONDS: u64 = 5;
+
+/// The end of each `timeout` ladder after its limit: its SIGKILL.
+const LADDER: u64 = 2;
+
 /// `check_psql` and `reader` on a host, in one ssh login: sh prints the host's limits (`SIZES`),
 /// runs `psql --version` and, when it exits 0, prints `kit-role` and runs the role's session,
-/// each as the query will run (`wrapped`). The version and the role come from stdout, what went
-/// wrong from stderr's last line: ssh's 255, a sudo that wants a password and a missing psql,
-/// `timeout` or sudo name the cause.
+/// each as the query will run (`host_words`). The version step gets `VERSION_SECONDS` at most,
+/// the role's session what is left after it and its ladder, and kit kills ssh's group only
+/// after both ladders had their time from the login. The answers come from stdout, what went
+/// wrong from the last line of the step's own stderr, which sh marks: ssh's 255, a sudo that
+/// wants a password, a missing psql, `timeout` or sudo, a failed connection.
 fn host_checks(
-    target: &Target,
     file: &Path,
+    host: &str,
+    os_user: Option<&str>,
     conninfo: &str,
     label: &str,
     limit: &Limit,
 ) -> Result<HostChecks> {
-    let Target::Host { host, os_user } = target else { unreachable!("host_checks runs on a host") };
-    let seconds = seconds_left(limit.end);
-    let version = line(&wrapped(target, seconds, version_words()));
-    let role = line(&wrapped(target, seconds, role_words(conninfo)));
-    let script = format!("cd / || exit 1\n{SIZES}{version} || exit $?\necho kit-role\nexec {role}");
-    let begin = Instant::now();
-    let left = limit.stop.saturating_duration_since(begin);
+    let left = seconds_left(limit.end);
+    let first = (left / 2).clamp(1, VERSION_SECONDS);
+    let second = left.saturating_sub(first + LADDER).max(1);
+    let version = line(&host_words(os_user, first, version_words()));
+    let role = line(&host_words(os_user, second, role_words(conninfo)));
+    let script = format!(
+        "{CD}{SIZES}echo kit-version >&2\n{version} || exit $?\necho kit-role\necho kit-role >&2\n\
+         exec {role}"
+    );
     let stopped = || anyhow::anyhow!("psql stopped after {}s, before the SQL ran", limit.seconds);
-    let (code, out, errors) = match ssh::sh_apart(file, host, &script, left)? {
-        Some(Ok(answer)) => answer,
-        Some(Err(signalled)) => bail!("{host}: {signalled}"),
-        None => return Err(stopped()),
+    // Files rather than pipes: a ControlMaster ssh starts keeps them open.
+    let stream = || -> Result<(fs::File, fs::File)> {
+        let (path, file) = crate::img::temp_file(&std::env::temp_dir())?;
+        let reader = fs::File::open(&path);
+        fs::remove_file(&path)?;
+        Ok((reader.with_context(|| format!("reading {}", path.display()))?, file))
     };
-    let took = begin.elapsed();
-    let last = errors.lines().map(str::trim).rfind(|line| !line.is_empty());
-    let last = last.unwrap_or("no output");
+    let ((mut out, out_file), (mut err, err_file)) = (stream()?, stream()?);
+    let mut command = Process::new(file);
+    command.args(ssh::ssh_args(&[], host, "sh -s"));
+    command.stdin(ssh::sh_input(&script)?).stdout(out_file).stderr(err_file);
+    let begin = Instant::now();
+    let mut child = process::own_group(&mut command).spawn().context("starting ssh")?;
+    let pid = child.id() as libc::pid_t;
+    // The login ends when sh prints its limits, the first thing it does.
+    let mut seen = Vec::new();
+    let login = loop {
+        let from = seen.len().saturating_sub(MARK.len());
+        out.read_to_end(&mut seen)?;
+        if seen[from..].windows(MARK.len()).any(|window| window == MARK) {
+            break Some(Instant::now());
+        }
+        if process::exited(pid)? || process::interrupted() != 0 || Instant::now() >= limit.stop {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let ladders = Duration::from_secs(first + second + 2 * LADDER + REMOTE_GRACE);
+    let backstop = login.map_or(limit.stop, |at| (at + ladders).max(limit.stop));
+    // At the backstop, or on a signal, ssh's whole group, a ProxyCommand with it.
+    let (end, status, _) = process::finish(&mut child, begin, backstop, Stop::Kill)?;
+    match end {
+        End::Exited => {}
+        End::TimedOut => return Err(stopped()),
+        End::Interrupted => bail!("interrupted"),
+    }
+    let took = login.map_or(Duration::ZERO, |at| at - begin);
+    out.read_to_end(&mut seen)?;
+    let out = String::from_utf8_lossy(tail(&seen));
+    let mut errors = Vec::new();
+    err.read_to_end(&mut errors)?;
+    let errors = String::from_utf8_lossy(tail(&errors));
+    let Some(code) = status.code() else {
+        bail!("{host}: ssh {}", signalled(status));
+    };
+    let lines: Vec<&str> = errors.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let mark = |name: &str| lines.iter().position(|line| *line == name);
+    let (at_version, at_role) = (mark("kit-version"), mark("kit-role"));
+    let whole = lines.last().copied().unwrap_or("no output");
     if code == 255 {
-        bail!("{host}: ssh exited with 255: no connection or login: {last}");
+        bail!("{host}: ssh exited with 255: no connection or login: {whole}");
     }
     // A failure at the end of `--timeout` is `timeout`'s stop on the host.
     if code != 0 && Instant::now() >= limit.end {
         return Err(stopped());
     }
-    let mut lines = out.lines().map(str::trim).filter(|line| !line.is_empty());
-    let limits = lines.find_map(|line| line.strip_prefix("kit-limits "));
-    let room = room_on(host, limits, last)?;
-    let rest: Vec<&str> = lines.collect();
+    let mut stdout = out.lines().map(str::trim).filter(|line| !line.is_empty());
+    let room = room_on(host, stdout.find_map(|line| line.strip_prefix("kit-limits ")))?;
+    let rest: Vec<&str> = stdout.collect();
     let Some(at) = rest.iter().position(|line| *line == "kit-role") else {
-        if let Some(user) = os_user.as_deref().filter(|_| ssh::sudo_refused(code, Some(last))) {
+        let step = &lines[at_version.map_or(0, |at| at + 1)..];
+        let last = step.last().copied().unwrap_or(whole);
+        if let Some(user) = os_user.filter(|_| ssh::sudo_refused(code, Some(last))) {
             bail!(
-                "{host}: sudo needs a password to run psql as {user} (sudo -n): let the login \
-                 user run timeout and psql as {user} without one, or leave out os_user"
+                "{host}: sudo needs a password to run timeout and psql as {user} (sudo -n): \
+                 let the login user run any command as {user} without one, as timeout needs, \
+                 or leave out os_user"
             );
         }
         if let Some(error) = not_found(code, last, host) {
@@ -639,28 +705,40 @@ fn host_checks(
         bail!("{host}: psql --version exited with {code}: {last}");
     };
     check_version(&format!("psql on {host}"), rest.first().copied().unwrap_or(""))?;
-    let text = format!("{}\n{errors}", rest[at + 1..].join("\n"));
+    let step = at_role.map_or(&[][..], |at| &lines[at + 1..]);
+    let text = format!("{}\n{}", rest[at + 1..].join("\n"), step.join("\n"));
     let role = role_of(Some(code), &text, label)?;
     Ok(HostChecks { role, room, took })
 }
 
+/// The line sh prints its limits on starts with this.
+const MARK: &[u8] = b"kit-limits ";
+
+/// The last MiB of `bytes`, which holds the steps' answers after whatever the host's rc files
+/// printed.
+fn tail(bytes: &[u8]) -> &[u8] {
+    &bytes[bytes.len().saturating_sub(1 << 20)..]
+}
+
 /// The bytes left for psql's arguments by `limits`, the numbers `SIZES` printed after
-/// `kit-limits`; numbers kit cannot use exit 1, quoting `last`, stderr's last line, when there
-/// are none.
-fn room_on(host: &str, limits: Option<&str>, last: &str) -> Result<usize> {
-    let numbers = limits.unwrap_or("").split_whitespace().map_while(|n| n.parse().ok());
-    let [max, bytes, entries] = numbers.collect::<Vec<usize>>()[..] else {
-        bail!("{host}: sh did not print its limits: {last}");
+/// `kit-limits`; anything else exits 1.
+fn room_on(host: &str, limits: Option<&str>) -> Result<usize> {
+    let text = limits.unwrap_or("none");
+    let numbers: Vec<usize> = text.split_whitespace().map_while(|n| n.parse().ok()).collect();
+    let room = match numbers[..] {
+        [max, bytes, entries] => {
+            let used = entries.checked_mul(std::mem::size_of::<usize>());
+            let used = used.and_then(|used| used.checked_add(bytes)?.checked_add(ARGS_MARGIN));
+            used.and_then(|used| max.checked_sub(used))
+        }
+        _ => None,
     };
-    let used = entries.checked_mul(std::mem::size_of::<usize>());
-    let used = used.and_then(|used| used.checked_add(bytes)?.checked_add(ARGS_MARGIN));
-    match used.and_then(|used| max.checked_sub(used)) {
-        Some(room) => Ok(room),
-        None => bail!(
-            "{host}: sh printed limits kit cannot use: ARG_MAX {max}, an environment of {bytes} \
-             bytes in {entries} entries"
-        ),
-    }
+    room.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{host}: sh printed limits kit cannot use: {text:?} (ARG_MAX, then the bytes and the \
+             entries of the environment)"
+        )
+    })
 }
 
 /// Exit 3 naming what is missing on `host`, for sh's or timeout's 126 or 127, or sudo's 1 with
@@ -1286,7 +1364,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     /// What a host's sh runs is what kit split: each word reaches the program whole, whatever
-    /// shell syntax it holds, after the `timeout`s and sudo.
+    /// shell syntax it holds, after sudo and the `timeout`s.
     #[test]
     fn remote_words_reach_the_program_intact() {
         let sql = "SELECT 'it''s', \"q\" ; $(id) `id` $HOME \\ * ~ \n -- x & | > < #";
@@ -1296,7 +1374,8 @@ mod tests {
         let all = wrapped(&host, 5, words);
         let start = "sudo -n -u postgres -- timeout -s INT -k 1 6 timeout -s INT -k 2 5";
         assert_eq!(all[..17].join(" "), start);
-        // The words after sudo's, fed to sh as ssh feeds them.
+        // The program's words, after those of sudo and the `timeout`s, fed to sh as ssh feeds
+        // them.
         let input = crate::ssh::sh_input(&remote(&all[17..])).unwrap();
         let sh = Command::new("sh").arg("-s").stdin(input).stdout(Stdio::piped()).spawn();
         let output = sh.unwrap().wait_with_output().unwrap();

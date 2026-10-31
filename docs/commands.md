@@ -4448,8 +4448,8 @@ this machine, in a docker container or on a host over ssh, saves its whole outpu
 its first and last lines, as `kit run` does.
 
 - `[db]` in `kit.toml` gives `container`, `host`, `os_user`, `database` and `user`; each flag
-  overrides its key, and `--container` or `--host` overrides `container` and `host` both, so
-  `--container` also leaves `os_user` out. With neither a key nor one of `--container`,
+  overrides its key, and `--container` or `--host` overrides `container`, `host` and
+  `os_user`, which only `--os-user` then gives. With neither a key nor one of `--container`,
   `--host`, `--database` and `--user` kit exits 2, and so does an empty value, a container or
   system user name that starts with `-`, a host ssh would not take as one, `--os-user` without
   a host, and, whatever the flags, `[db]` with both `container` and `host` or with `os_user`
@@ -4471,18 +4471,29 @@ its first and last lines, as `kit run` does.
   keeps psql run as `U` from warning that it cannot enter the login's home. No password or
   other secret goes on any command line: psql connects with what the host gives the login
   user, or `U` through sudo, such as peer authentication over the local socket, `~/.pgpass` or
-  the `PG*` variables of the login's environment. sudo runs `timeout` as `U`, so sudoers must
-  let the login user run both `timeout` and psql as `U` without a password; sudo that wants
-  one fails at once (`-n`), and kit exits 1 with `H: sudo needs a password to run psql as U
-  (sudo -n): let the login user run timeout and psql as U without one, or leave out os_user`.
-  The first ssh login does kit's checks in one go: it prints the host's `getconf ARG_MAX` and
-  the size of its environment, for the limit on psql's arguments below, runs
-  `psql --version` and, when that exits 0, the role's session (below), reading the answers
-  from stdout and what went wrong from stderr's last line. An ssh that cannot connect or log
-  in exits 1 with `H: ssh exited with 255: no connection or login: ` and ssh's last line; a
-  missing psql, `timeout` or sudo exits 3 with `psql not found on H: ` (or `timeout`, `sudo`)
-  and the host's message, in the query's run too; limits that are no numbers or leave no room
-  exit 1 with `H: sh printed limits kit cannot use: ...`. The query runs in a second login.
+  the `PG*` variables of the login's environment.
+- **`--os-user U` needs sudo for `timeout`.** sudo runs the `timeout`s as `U`, so they may
+  signal psql, which runs as `U` too: a `timeout` run as the login could not, and sudo does
+  not pass on signals from its own process group. So the host's sudoers must let the login
+  user run `timeout` as `U` without a password, and since `timeout` runs any program, that
+  amounts to running any command as `U`; a rule that allows only psql as `U` no longer works.
+  sudo that wants a password fails at once (`-n`), and kit exits 1 with `H: sudo needs a
+  password to run timeout and psql as U (sudo -n): let the login user run any command as U
+  without one, as timeout needs, or leave out os_user`.
+- **The first ssh login does kit's checks in one go.** sh prints the host's `getconf ARG_MAX`
+  and the size of its environment, for the limit on psql's arguments below, then runs
+  `psql --version`, bounded by 5 s at most, and, when that exits 0, the role's session
+  (below), bounded by what is left of `--timeout` after it, each with its own `timeout`s. kit
+  reads the answers from stdout, and what went wrong from the last line of that step's own
+  stderr, which sh marks, the last MiB kept: an ssh that cannot connect or log in exits 1 with
+  `H: ssh exited with 255: no connection or login: ` and ssh's last line; a missing psql,
+  `timeout` or sudo exits 3 with `psql not found on H: ` (or `timeout`, `sudo`) and the host's
+  message, in the query's run too; a role session that fails exits 1 with psql's error, such
+  as `app: psql could not connect or read the role: psql: error: ... FATAL:  database "app"
+  does not exist`; limits that are no numbers or leave no room exit 1 with
+  `H: sh printed limits kit cannot use: ...`. kit times the login, until sh prints its limits,
+  and kills ssh's process group, a ProxyCommand with it, only after both steps' `timeout`s had
+  their time from then, plus 4 s. The query runs in a second login.
 - **The role is the boundary.** The connection takes the role `pg_read_all_data` from its
   start (`options='-c role=pg_read_all_data'`), so it is the session's own role, which
   `RESET ROLE` returns to; `SET ROLE NONE` would give the connecting role back, so kit refuses
@@ -4584,9 +4595,10 @@ kit: kit runs only reads: role could change the role or how the SQL is read; kit
   calls (`psql --version` and the role's session) included; each psql runs in a process group
   of its own, and at the end of `--timeout` or on Ctrl-C, SIGTERM or SIGHUP kit kills those two
   at once and prints `psql stopped after 60s, before the SQL ran` or exits with 128 + the
-  signal. The query's psql has a pidfile, as `kit run`'s program does; at the end of
-  `--timeout`, or on Ctrl-C, SIGTERM or SIGHUP, kit sends it SIGINT, on which psql cancels the
-  query on the server, a second SIGINT 0.5 s later, since psql lets one that comes between two
+  signal. On a host the two run in one ssh login, whose process group kit kills at the stop
+  above or at once on a signal, with the same message. The query's psql has a pidfile, as
+  `kit run`'s program does; at the end of `--timeout`, or on Ctrl-C, SIGTERM or SIGHUP, kit
+  sends it SIGINT, on which psql cancels the query on the server, a second SIGINT 0.5 s later, since psql lets one that comes between two
   statements pass and cancels the next statement on the second, SIGTERM 0.5 s after that and
   SIGKILL 2 s later. In a container two `timeout`s get the seconds left of `--timeout` when
   psql starts: they send psql SIGINT then, a second SIGINT 1 s later and SIGKILL 2 s after the
@@ -4595,11 +4607,11 @@ kit: kit runs only reads: role could change the role or how the SQL is read; kit
   `statement_timeout` ends it. On a host the same two `timeout`s run after sudo, as `U`, so
   their signals reach psql; they get the seconds left of `--timeout` when kit starts the
   query's ssh, and their clock starts when sh runs them, after ssh logged in. The query's ssh
-  has a pidfile, by which the next `kit db query` stops a left ssh alone, as `kit ssh read`
-  does. kit kills ssh alone, never its process group, where a ControlMaster's ProxyCommand may
-  run, 4 s after the end of `--timeout` plus the time the first login took, so the `timeout`s
-  on the host finish first, and at once on Ctrl-C, SIGTERM or SIGHUP; psql on the host runs on
-  until `timeout` or the server's `statement_timeout` ends it.
+  has a pidfile, by which the next `kit db query` stops an ssh a killed kit left, by its pid,
+  as `kit ssh read` does. kit kills ssh's process group, a ProxyCommand such as `nc` with it,
+  as `kit ssh read` does, 4 s after the end of `--timeout` plus the time the first login took,
+  so the `timeout`s on the host finish first, and at once on Ctrl-C, SIGTERM or SIGHUP; psql
+  on the host runs on until `timeout` or the server's `statement_timeout` ends it.
 - The exit code is 0 when psql exits 0, else 1 with `kit: postgres: psql exited with 1` (or
   `docker exited with 1`, or `psql on H exited with 1`) on stderr; on a host ssh's 255 exits 1
   with `ssh exited with 255: no connection or login to H`, and a psql, `timeout` or sudo gone

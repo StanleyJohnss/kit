@@ -281,34 +281,10 @@ pub fn sh(
     command: &str,
     limit: Duration,
 ) -> Result<Option<Result<(i32, String), String>>> {
-    let answer = sh_with(ssh, host, options, command, true, limit)?;
-    Ok(answer.map(|answer| answer.map(|(code, stdout, _)| (code, stdout))))
-}
-
-/// What `sh_apart` got: ssh's exit code, stdout and stderr, Err with how a signal killed ssh, or
-/// None when the limit passed first.
-pub(crate) type Apart = Option<Result<(i32, String, String), String>>;
-
-/// As `sh`, with stdout and stderr apart: ssh's exit code, the stdout and the first MiB of
-/// stderr.
-pub(crate) fn sh_apart(ssh: &Path, host: &str, command: &str, limit: Duration) -> Result<Apart> {
-    sh_with(ssh, host, &[], command, false, limit)
-}
-
-/// `sh` or `sh_apart`, as `merge` says.
-fn sh_with(
-    ssh: &Path,
-    host: &str,
-    options: &[String],
-    command: &str,
-    merge: bool,
-    limit: Duration,
-) -> Result<Apart> {
     let input = sh_input(command)?;
-    let answer = exchange(ssh, host, options, "sh -s", input, merge, false, limit, Stop::Leader)?;
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let answer = exchange(ssh, host, options, "sh -s", input, true, false, limit, Stop::Leader)?;
     Ok(answer.map(|answer| match answer.status.code() {
-        Some(code) => Ok((code, text(&answer.stdout), text(&answer.stderr))),
+        Some(code) => Ok((code, String::from_utf8_lossy(&answer.stdout).into_owned())),
         None => Err(format!("ssh {}", signalled(answer.status))),
     }))
 }
