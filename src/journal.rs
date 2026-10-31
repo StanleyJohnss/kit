@@ -1,0 +1,359 @@
+//! The journal of kit's failed calls, for `kit issue file --last`: each one's command line, exit
+//! code, time, project and last lines of its stderr, in `<state>/journal.jsonl`.
+//!
+//! kit's `eprintln!` (main.rs) keeps the last lines kit itself wrote to stderr; programs kit
+//! runs write to their own stderr, which kit never redirects, so no process kit leaves behind
+//! holds a pipe of kit's. Writing the journal never changes kit's output or exit code: a
+//! failure leaves the entry out. A call that exits 0 writes nothing and reads nothing.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::project::{Project, state_dir};
+use crate::slot;
+
+/// The stderr lines an entry keeps, and the characters it keeps of each.
+const LINES: usize = 20;
+const LINE_CHARS: usize = 400;
+/// The characters an entry keeps of each argument, so a long `--body` or `--sql` stays small,
+/// and the arguments it keeps, so a call over many paths stays small too.
+const ARG_CHARS: usize = 300;
+const ARGS: usize = 100;
+/// The newest entries the journal keeps, within this many bytes.
+const ENTRIES: usize = 100;
+const BYTES: usize = 256 * 1024;
+
+/// The last lines kit wrote to stderr.
+static TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+/// The call being journaled, from `start` until `finish` writes it.
+static CALL: Mutex<Option<Entry>> = Mutex::new(None);
+
+/// One call of kit.
+#[derive(Serialize, Deserialize)]
+pub struct Entry {
+    /// Seconds since the epoch when the call ended.
+    pub time: u64,
+    /// The arguments after the program's name, secrets masked, each cut to `ARG_CHARS`.
+    pub args: Vec<String>,
+    /// Whether an argument was cut, or arguments were left out.
+    #[serde(default)]
+    pub cut: bool,
+    /// The arguments left out past the first `ARGS`.
+    #[serde(default)]
+    pub more: usize,
+    pub exit: i32,
+    pub project: Option<Place>,
+    pub stderr: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Place {
+    pub name: String,
+    pub root: PathBuf,
+    /// origin's `OWNER/REPO`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+}
+
+impl Place {
+    /// Whether this is `project`: the same slug and name, so two repositories' sub-projects
+    /// named alike stay apart and a repository's worktrees, named after its main worktree,
+    /// share their failures; without a slug on either side, the same root.
+    fn is(&self, project: &Project) -> bool {
+        match (&self.slug, &project.slug) {
+            (Some(ours), Some(theirs)) => {
+                ours.eq_ignore_ascii_case(theirs) && self.name == project.name
+            }
+            _ => self.root == project.root,
+        }
+    }
+}
+
+/// Writes a line to stderr, as std's `eprintln!` does but without panicking when stderr is
+/// gone, and keeps it for the journal with its secrets masked.
+pub fn eprint(args: fmt::Arguments) {
+    let text = args.to_string();
+    let _ = writeln!(io::stderr().lock(), "{text}");
+    let Ok(mut tail) = TAIL.lock() else { return };
+    for line in text.lines() {
+        if tail.len() == LINES {
+            tail.pop_front();
+        }
+        tail.push_back(cut(&mask(line), LINE_CHARS));
+    }
+}
+
+/// `text`'s first `chars` characters, and `…` when it had more.
+fn cut(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// Starts journaling this call in `project`. A call outside a project is left out, since
+/// `--last` reads only the current project's calls.
+pub fn start(project: Option<&Project>) {
+    let Some(project) = project else { return };
+    let entry = Entry {
+        time: 0,
+        args: Vec::new(),
+        cut: false,
+        more: 0,
+        exit: 0,
+        project: Some(Place {
+            name: project.name.clone(),
+            root: project.root.clone(),
+            slug: project.slug.clone(),
+        }),
+        stderr: Vec::new(),
+    };
+    if let Ok(mut call) = CALL.lock() {
+        *call = Some(entry);
+    }
+}
+
+/// Writes the call `start` began when it failed, once; without `start` or with exit 0 it does
+/// nothing.
+pub fn finish(code: i32) {
+    let Some(mut entry) = CALL.lock().ok().and_then(|mut call| call.take()) else { return };
+    if code == 0 {
+        return;
+    }
+    entry.time = slot::now();
+    entry.exit = code;
+    // Masked before the cut, which could otherwise split a secret from what marks it.
+    let args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    let mut args = mask_args(args.collect());
+    entry.more = args.len().saturating_sub(ARGS);
+    args.truncate(ARGS);
+    entry.cut = entry.more > 0 || args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
+    entry.args = args.iter().map(|arg| cut(arg, ARG_CHARS)).collect();
+    entry.stderr = TAIL.lock().map(|tail| tail.iter().cloned().collect()).unwrap_or_default();
+    let _ = write(&entry);
+}
+
+fn path() -> io::Result<PathBuf> {
+    Ok(state_dir().map_err(io::Error::other)?.join("journal.jsonl"))
+}
+
+/// The journal's text, empty when there is none. Bytes that are not UTF-8, such as a write a
+/// killed kit cut inside a character, read as U+FFFD, so such a journal stays readable and
+/// bounded.
+fn read() -> io::Result<String> {
+    match fs::read(path()?) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Appends `entry` under the journal's lock, and drops the oldest entries past the bounds.
+fn write(entry: &Entry) -> io::Result<()> {
+    let path = path()?;
+    let dir = path.parent().expect("a file in the state directory");
+    fs::create_dir_all(dir)?;
+    let private = || {
+        let mut options = File::options();
+        options.mode(0o600);
+        options
+    };
+    let lock = private().create(true).append(true).open(dir.join("journal.lock"))?;
+    // Another kit holds the lock only while it writes; one that stalls costs this entry, not
+    // the call's time.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            Err(_) => return Ok(()),
+        }
+    }
+    let mut line = serde_json::to_string(entry)? + "\n";
+    let old = read()?;
+    let mut lines: VecDeque<&str> = old.lines().collect();
+    let mut bytes = old.len() + line.len();
+    if lines.len() < ENTRIES && bytes <= BYTES {
+        // The end of a write a killed kit cut short stays a line of its own.
+        if !old.is_empty() && !old.ends_with('\n') {
+            line.insert(0, '\n');
+        }
+        return private().create(true).append(true).open(&path)?.write_all(line.as_bytes());
+    }
+    // Past a bound the journal shrinks to three quarters of it, so it is rewritten once in many
+    // calls.
+    while !lines.is_empty() && (lines.len() >= ENTRIES * 3 / 4 || bytes > BYTES * 3 / 4) {
+        bytes -= lines.pop_front().map_or(0, |dropped| dropped.len() + 1);
+    }
+    let temp = dir.join("journal.jsonl.tmp");
+    let mut file = private().create(true).write(true).truncate(true).open(&temp)?;
+    for kept in lines {
+        file.write_all(kept.as_bytes())?;
+        file.write_all(b"\n")?;
+    }
+    file.write_all(line.as_bytes())?;
+    fs::rename(&temp, &path)
+}
+
+/// The calls in `project` that exited with a code other than 0, newest first.
+pub fn failures(project: &Project) -> io::Result<Vec<Entry>> {
+    let text = read()?;
+    // A line cut short by a write in progress fails to parse and is skipped.
+    Ok(text
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
+        .filter(|entry| {
+            entry.exit != 0 && entry.project.as_ref().is_some_and(|place| place.is(project))
+        })
+        .collect())
+}
+
+impl Entry {
+    /// The entry with its secrets masked again, for one an older kit recorded unmasked.
+    pub fn redacted(mut self) -> Entry {
+        self.args = mask_args(self.args);
+        for line in &mut self.stderr {
+            *line = mask(line);
+        }
+        self
+    }
+}
+
+/// The words in a name that make its value a secret.
+const SECRET: &str = r"(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|auth)";
+
+/// A URL's user info: from `scheme://` to the last `@` before white space or a quote, so a
+/// password with `/`, `?` or `#` is masked whole, at the cost of a path's `@` now and then.
+static URL_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^\s"'`]*@"#).expect("the pattern compiles")
+});
+/// A header that carries a credential, and its value to the end of the line or a quote. `token`
+/// and `auth` count only joined to another word by `-` or `_`, so a message such as `reading
+/// the tea token: …` or `authentication: …` keeps its cause.
+static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    let strong = r"(?:secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key)";
+    let weak = r"(?:token|auth)";
+    let name = format!(
+        r"(?:proxy-)?authorization|(?:set-)?cookie|[a-z0-9_-]*{strong}[a-z0-9_-]*|[a-z0-9]*[_-][a-z0-9_-]*{weak}[a-z0-9_-]*|[a-z0-9_-]*{weak}[a-z0-9]*[_-][a-z0-9_-]*"
+    );
+    Regex::new(&format!(r#"(?i)\b({name})([ \t]*:[ \t]*)[^\s"'][^\r\n"']*"#))
+        .expect("the pattern compiles")
+});
+/// `NAME=value` with a secret's name: an option, an environment word or a URL's query. The value
+/// runs to white space or a quote, so a URL's later query parameters are masked with it.
+static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    let name = format!(r"[A-Za-z0-9_.-]*{SECRET}[A-Za-z0-9_.-]*");
+    Regex::new(&format!(r#"(?i)({name}=)[^\s"']+"#)).expect("the pattern compiles")
+});
+/// An option whose value is a secret, given as the next argument.
+static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?i)^--?[a-z0-9_-]*{SECRET}[a-z0-9_-]*$")).expect("the pattern compiles")
+});
+
+/// `text` with URL user info, credential headers and secret `NAME=value` pairs masked.
+pub fn mask(text: &str) -> String {
+    let text = URL_USER.replace_all(text, "${1}***@");
+    let text = HEADER.replace_all(&text, "${1}${2}***");
+    ASSIGN.replace_all(&text, "${1}***").into_owned()
+}
+
+/// `args` with their secrets masked: what `mask` finds, the value of each `-H` or `--header`
+/// (its name kept) and the argument after an option named as a secret (`--password X`).
+fn mask_args(mut args: Vec<String>) -> Vec<String> {
+    let mut previous = String::new();
+    for arg in &mut args {
+        let masked = if previous == "-H" || previous == "--header" {
+            mask_header(arg)
+        } else if SECRET_FLAG.is_match(&previous) {
+            "***".into()
+        } else if let Some(value) = arg.strip_prefix("--header=") {
+            format!("--header={}", mask_header(value))
+        } else {
+            mask(arg)
+        };
+        previous = std::mem::replace(arg, masked);
+    }
+    args
+}
+
+/// A header's value as `***`, its name kept.
+fn mask_header(header: &str) -> String {
+    match header.split_once(':') {
+        Some((name, _)) => format!("{name}: ***"),
+        None => "***".into(),
+    }
+}
+
+/// `secs` since the epoch as local `YYYY-MM-DD HH:MM:SS +HHMM`.
+pub fn local_time(secs: u64) -> String {
+    let time = secs as libc::time_t;
+    // SAFETY: tm is plain data, so all zeros is a valid value, and localtime_r writes only into
+    // the tm it is given.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&time, &mut tm);
+        tm
+    };
+    let offset = tm.tm_gmtoff / 60;
+    let sign = if offset < 0 { '-' } else { '+' };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {sign}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        offset.abs() / 60,
+        offset.abs() % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redaction_masks_credentials_in_arguments_and_stderr() {
+        let pairs = [
+            ("https://u:p@h.example/x", "https://***@h.example/x"),
+            ("https://deploy:s/3?c#t@h.example/x", "https://***@h.example/x"),
+            ("--header", "--header"),
+            ("Authorization: Bearer t", "Authorization: ***"),
+            ("-H", "-H"),
+            ("X-Custom: v", "X-Custom: ***"),
+            ("--header=X-Key: k", "--header=X-Key: ***"),
+            ("--password", "--password"),
+            ("hunter2", "***"),
+            ("--api-key=abc", "--api-key=***"),
+            ("GITHUB_TOKEN=abc", "GITHUB_TOKEN=***"),
+            ("https://h.example/x?a=1&token=abc&b=2", "https://h.example/x?a=1&token=***"),
+            ("DB_PASSWORD=ab#cd;ef", "DB_PASSWORD=***"),
+            ("cookie: s=1", "cookie: ***"),
+            ("--title", "--title"),
+            ("plain X-Custom: v", "plain X-Custom: v"),
+        ];
+        let (args, expected): (Vec<_>, Vec<_>) =
+            pairs.iter().map(|(arg, masked)| (arg.to_string(), *masked)).unzip();
+        assert_eq!(mask_args(args), expected);
+        assert_eq!(
+            mask("kit: GET http://u@h:80/ failed; Proxy-Authorization: Basic eA== was refused"),
+            "kit: GET http://***@h:80/ failed; Proxy-Authorization: ***"
+        );
+        let cause = "kit: reading the tea token: No such file; Api-Key: k";
+        assert_eq!(mask(cause), "kit: reading the tea token: No such file; Api-Key: ***");
+    }
+}

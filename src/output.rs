@@ -48,22 +48,24 @@ pub fn deadline(timeout: Duration) -> anyhow::Result<Instant> {
 /// results, so it exits with 1 like a failed operation. An error after a signal that
 /// `process::catch_signals` caught exits with 128 + the signal.
 pub fn exit(result: anyhow::Result<()>) -> ExitCode {
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    let code = match result {
+        Ok(()) => 0,
         Err(_) if process::interrupted() != 0 => {
             // After SIGHUP the terminal may be gone, and eprintln! would panic.
             let _ = writeln!(std::io::stderr(), "kit: interrupted");
-            ExitCode::from(128 + process::interrupted() as u8)
+            128 + process::interrupted() as u8
         }
         Err(error) => {
             eprintln!("kit: {error:#}");
             match error.downcast_ref::<Fail>() {
-                Some(Fail::Usage(_)) => ExitCode::from(2),
-                Some(Fail::Missing(_)) => ExitCode::from(3),
-                None => ExitCode::from(1),
+                Some(Fail::Usage(_)) => 2,
+                Some(Fail::Missing(_)) => 3,
+                None => 1,
             }
         }
-    }
+    };
+    crate::journal::finish(code.into());
+    ExitCode::from(code)
 }
 
 pub fn print_json(value: &impl Serialize) -> anyhow::Result<()> {

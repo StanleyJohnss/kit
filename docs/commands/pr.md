@@ -280,7 +280,7 @@ $ kit issue ls --state all
   tells). `--body-file F` is another name for `--comment F`.
 - `new --title T --body-file F` opens an issue.
 
-**`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--timeout 100]`**
+**`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last ID] [--timeout 100]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
 issue in 26. The text comes from `--body TEXT` or `--body-file F`, exactly one of them (else
 exit 2), so a worktree-isolated session, which cannot write a file with a heredoc, files in
@@ -331,13 +331,69 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   project.`
 - An issue or comment for kit's own repository (the slug `owner/toolkit`, any case: `--repo
   toolkit` under that owner, `--repo owner/toolkit`, or origin's in a toolkit checkout;
-  `--to N` too; another owner's `toolkit` gets no host name or project root) gets a list above
-  the footer, so its reader knows which kit hit the bug without reproducing it:
-  `kit:` the version line of `kit --version` (the commit kit was built from, `dirty` when its
-  sources differed; [doctor.md](doctor.md)), `system:` the OS and architecture, `host:` the
-  host name and `project:` the name and root of the project the call ran in, or `none`. kit
-  prints it after the result line as `appended: kit …; system …; host …; project …`, and
-  `--json` adds it as the `appended` object.
+  `--to N` too) gets a list above the footer, so its reader knows which kit hit the bug
+  without reproducing it: `kit:` the version line of `kit --version` (the commit kit was built
+  from, `dirty` when its sources differed; [doctor.md](doctor.md)), `system:` the OS and
+  architecture, `host:` the host name and `project:` the name and root of the project the call
+  ran in, or `none`. Any other repository, another owner's `toolkit` included, gets no list at
+  all. kit prints it after the result line as `appended: kit …; system …; host …; project …`,
+  and `--json` adds it as the `appended` object.
+- `kit issue file --last`, without an ID, files nothing: it prints the three newest kit calls
+  that failed (exited other than 0) in the current project on this machine, newest first, each
+  as the issue would hold it and followed by `--last ID`, then `nothing filed: check the text,
+  then add --last ID of the call to file it`, and exits 0. Three, so a kit bug stays in reach
+  after a check or two that failed since. It needs neither `--title` nor a text and ignores the
+  other flags; `--json` prints an array of the `appended.last` objects below, each with
+  `markdown`, the text. The ID is the first 8 hex digits of the text's SHA-256.
+- `--last ID` adds, above that list, the project's failed call whose text has that ID, so the
+  issue gets the text the preview showed, even after newer failures. When no call has it (the
+  journal dropped it, or another kit build renders it differently), kit exits 2 and files
+  nothing. The text is a line with the project, the local time the call ended and the exit
+  code, and a `text` block with `$ kit ARGS` and the call's last stderr lines. When the journal
+  shortened the command line, the line says it is shortened at `…`, so the command is not
+  taken as runnable. An argument that starts with a character outside
+  `[A-Za-z0-9_./-]` (zsh expands a leading `=`) or holds other than `[A-Za-z0-9_./:=@%+,-]` is
+  single-quoted. kit prints `appended: the failed call kit ARGS (exit N at TIME, N stderr
+  lines)`, and `--json` adds `appended.last` (`id`, `command`, `exit`, `time`, `root`,
+  `stderr`). Outside a project, or with no failure recorded, `--last` exits 2.
+- The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600), which keeps only
+  failed calls: a call that exits 0 neither reads nor writes it, and the failures of one
+  project survive the successes of every other on the machine. One JSON line per failure
+  holds its first 100 arguments (300 characters each at most, then `…`; past 100, a last
+  `…N more`), exit code, the time it ended,
+  project (name, root and origin's slug) and last 20 lines of stderr, 400 characters each at
+  most. Before it cuts an argument or line and before it writes the journal, kit masks the
+  secrets below, case-insensitively. It misses others, such as a quoted value
+  (`password='x'`, `"token": "x"`), `curl -u user:pass` or `mysql -pX`, which the agent
+  catches in the preview. The masked ones are:
+  - a URL's user info, from `scheme://` to the last `@` before white space or a quote
+    (`https://user:pass@host` as `https://***@host`; a path's `@` may be masked too);
+  - the value of each `-H` or `--header` argument, its name kept (`Name: ***`);
+  - credential headers anywhere: `Authorization:`, `Proxy-Authorization:`, `Cookie:`,
+    `Set-Cookie:`, any name holding `secret`, `password`, `passwd`, `pwd`, `api_key`, `api-key`
+    or `access_key` (`Api-Key:`, `X-Api-Key:`), and any name that joins `token` or `auth` to
+    another word with `-` or `_` (`X-Auth-Token:`, `auth_token:`), the value to the end of the
+    line; a lone `token:` or `authentication:` stays, so a message such as `reading the tea
+    token: …` keeps its cause;
+  - `NAME=value` where NAME holds `token`, `secret`, `password`, `passwd`, `pwd`, `api_key`,
+    `api-key`, `access_key` or `auth`, in arguments, environment words and URL queries, the
+    value to white space or a quote (`?token=abc&b=2` as `?token=***`);
+  - the argument after an option named with one of those words (`--password X`, `--token X`).
+- A project is matched by its slug and name when the entry and the project both have a slug,
+  so two repositories' sub-projects named alike stay apart and a repository's worktrees, named
+  after its main worktree, share their failures; else by its root. Past 100 entries or 256 KiB
+  kit drops the oldest down to three quarters of that, under the flock `<state>/journal.lock`;
+  a kit that cannot take it in 2 s, or cannot lock the file at all, leaves its entry out. A journal that is not valid UTF-8,
+  such as one a kit killed mid-write left, is read with the bad bytes replaced, so it stays
+  bounded. `kit issue file` itself, the hidden browser keeper, a call kit cannot place in a
+  project (outside any, or with a kit.toml it cannot read), which `--last` could never show,
+  and calls that clap refuses (bad arguments, `--help`, `--version`) stay out, and so does a call that panics; an interrupted
+  call is in with its exit code, 128 plus the signal. The stderr lines are those kit itself
+  writes with `eprintln!`, which main.rs replaces for every module so it also keeps the line,
+  its final error among them. Lines kit writes with `writeln!` to stderr (`kit: interrupted`
+  and some warnings) and the stderr of programs it runs are not kept: kit never redirects its
+  own stderr, so a server, browser or ssh master it leaves running holds no pipe of kit's.
+  Writing the journal never changes kit's output or exit code.
 
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs

@@ -1,3 +1,15 @@
+/// kit's `eprintln!`, which shadows std's in every module declared below: it also keeps the
+/// line for the journal of kit's failed calls (journal.rs), and does not panic when stderr is
+/// gone.
+macro_rules! eprintln {
+    () => {
+        $crate::journal::eprint(::std::format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::journal::eprint(::std::format_args!($($arg)*))
+    };
+}
+
 mod browser;
 mod capture;
 mod checks;
@@ -12,6 +24,7 @@ mod gitea;
 mod img;
 mod init;
 mod issue;
+mod journal;
 mod listen;
 mod markdown;
 mod merge;
@@ -152,7 +165,13 @@ pub struct Ctx {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = Ctx::new(&cli).and_then(|ctx| match cli.command {
+    let ctx = Ctx::new(&cli);
+    // The journal feeds kit issue file --last, so that call stays out of it; the keeper is not
+    // a call of an agent's.
+    if !matches!(cli.command, Command::Issue(issue::Command::File(_)) | Command::BrowserKeeper(_)) {
+        journal::start(ctx.as_ref().ok().and_then(|ctx| ctx.project.as_ref()));
+    }
+    let result = ctx.and_then(|ctx| match cli.command {
         Command::Doctor => doctor::run(&ctx),
         Command::Skill => skill::run(ctx.json),
         Command::Shot(args) => shot::run(&ctx, args),
