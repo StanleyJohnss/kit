@@ -238,7 +238,8 @@ pub(super) struct Inner {
     pub waiting: Vec<(String, oneshot::Sender<()>)>,
     /// Whether the tab has routes, so every target pauses its requests.
     pub intercepting: bool,
-    /// The targets whose setup kit has built, with interception if the tab had routes then.
+    /// The targets that exist and whose setup kit has built, with interception if the tab had
+    /// routes then.
     pub prepared: HashSet<String>,
     listeners: Vec<mpsc::UnboundedSender<Event>>,
 }
@@ -298,6 +299,7 @@ impl State {
             "Target.targetDestroyed" => {
                 if let Some(target) = params["targetId"].as_str() {
                     inner.targets.remove(target);
+                    inner.prepared.remove(target);
                     inner.documents.remove(target);
                     inner.gone(target);
                 }
@@ -376,7 +378,7 @@ impl State {
             inner.intercepting
         };
         if intercepting {
-            calls.extend(route::interception());
+            calls.extend(route::interception(true));
         }
         let calls = calls
             .into_iter()

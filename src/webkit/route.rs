@@ -20,43 +20,50 @@ use crate::page::route::{Paused, Preflight, Reply};
 /// How long WebKit may take to take an answer.
 const ANSWER: Duration = Duration::from_secs(10);
 
-/// The calls that make a target pause its requests, after turning its cache off as Playwright
-/// does while routes are on, so cached requests reach the routes too.
-pub(super) fn interception() -> [(&'static str, Value); 3] {
+/// The calls that make a target pause its requests or, without `on`, stop: interception, the
+/// cache, which Playwright turns off while routes are on so cached requests reach the routes
+/// too, and the pattern that matches every request. WebKit refuses to turn interception on
+/// twice or to add the same pattern again.
+pub(super) fn interception(on: bool) -> [(&'static str, Value); 3] {
+    let pattern = if on { "Network.addInterception" } else { "Network.removeInterception" };
     [
-        ("Network.setInterceptionEnabled", json!({ "enabled": true })),
-        ("Network.setResourceCachingDisabled", json!({ "disabled": true })),
-        ("Network.addInterception", json!({ "url": ".*", "stage": "request", "isRegex": true })),
+        ("Network.setInterceptionEnabled", json!({ "enabled": on })),
+        ("Network.setResourceCachingDisabled", json!({ "disabled": on })),
+        (pattern, json!({ "url": ".*", "stage": "request", "isRegex": true })),
     ]
 }
 
 impl Tab {
     /// Pauses every request of the tab's targets, those to come too, and reports each to
     /// `paused` until the returned task stops. A request's id is `TARGET/REQUEST`, the one
-    /// `listen` counts it by.
+    /// `listen` counts it by. On a failure no target pauses requests any more.
     pub async fn intercept(
         &self,
         paused: UnboundedSender<Paused>,
     ) -> Result<(Answers, Listening), Stop> {
         let mut events = self.events();
         let proxy = self.proxy()?.to_owned();
-        // A target whose setup kit builds from now on pauses its requests from the start; those
-        // built before get the calls here.
-        let targets: Vec<String> = {
-            let mut inner = self.state.lock();
-            inner.intercepting = true;
-            let prepared = inner.prepared.iter().filter(|target| inner.targets.contains(*target));
-            prepared.cloned().collect()
-        };
-        let calls = targets.iter().flat_map(|target| {
-            interception().map(|(method, params)| {
-                self.pipe.call_target(&proxy, target, method, params, self.deadline)
-            })
-        });
-        // A target that went meanwhile has no requests left to pause.
-        let mut failed = join_all(calls).await.into_iter().filter_map(Result::err);
-        if let Some(error) = failed.find(|error| !format!("{error:#}").contains(MISSING)) {
-            return Err(error.into());
+        // The targets whose setup kit built before get the calls here, until none is left;
+        // then every target set up later pauses its requests from the start.
+        let mut done: Vec<String> = Vec::new();
+        loop {
+            let targets: Vec<String> = {
+                let mut inner = self.state.lock();
+                let left = inner.prepared.iter().filter(|target| !done.contains(target));
+                let left: Vec<String> = left.cloned().collect();
+                if left.is_empty() {
+                    inner.intercepting = true;
+                    break;
+                }
+                left
+            };
+            done.extend(targets.iter().cloned());
+            if let Err(error) = self.turn(&proxy, &targets, true, self.deadline).await {
+                // Turning interception off sends on the requests it paused meanwhile.
+                let until = Instant::now() + ANSWER;
+                let _ = self.turn(&proxy, &done, false, until).await;
+                return Err(error.into());
+            }
         }
         let task = tokio::spawn(async move {
             while let Some(event) = events.recv().await {
@@ -79,6 +86,27 @@ impl Tab {
         });
         Ok((Answers { pipe: self.pipe.clone(), proxy }, Listening(task)))
     }
+
+    /// Sends `targets` the calls that turn interception on or off, and returns the first
+    /// failure but that of a target that went meanwhile, which has no requests left.
+    async fn turn(
+        &self,
+        proxy: &str,
+        targets: &[String],
+        on: bool,
+        deadline: Instant,
+    ) -> Result<()> {
+        let calls = targets.iter().flat_map(|target| {
+            interception(on).map(|(method, params)| {
+                self.pipe.call_target(proxy, target, method, params, deadline)
+            })
+        });
+        let mut failed = join_all(calls).await.into_iter().filter_map(Result::err);
+        match failed.find(|error| !format!("{error:#}").contains(MISSING)) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Answers to the requests `Tab::intercept` paused, each in the target that paused it.
@@ -99,14 +127,18 @@ impl Answers {
                 ("Network.interceptRequestWithError", params)
             }
             Some(Reply::Fulfill { status, headers, body }) => {
-                // WebKit takes the headers as an object, so repeated ones join as one.
+                // WebKit takes the headers as an object, so names go to lower case, as
+                // Playwright sends them, and a repeated one joins as one value: Set-Cookie's
+                // with a line break, as Playwright joins them, the others with a comma.
                 let mut fields = Map::new();
                 for (name, value) in headers {
-                    let joined = match fields.get(name).and_then(Value::as_str) {
-                        Some(before) => format!("{before}, {value}"),
+                    let name = name.to_ascii_lowercase();
+                    let glue = if name == "set-cookie" { "\n" } else { ", " };
+                    let joined = match fields.get(&name).and_then(Value::as_str) {
+                        Some(before) => format!("{before}{glue}{value}"),
                         None => value.clone(),
                     };
-                    fields.insert(name.clone(), joined.into());
+                    fields.insert(name, joined.into());
                 }
                 let content_type = headers
                     .iter()

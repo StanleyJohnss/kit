@@ -255,12 +255,13 @@ impl Steps {
     }
 }
 
-/// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
-/// capture of the one view also writes strips named `-part1`, `-part2`…
-pub fn read(path: &Path, target: &str, slice: bool) -> Result<Steps> {
+/// Reads a steps file, which the flag `flag` named. Every mistake in it exits 2 and names the
+/// step. `slice` says that each capture of the one view also writes strips named `-part1`,
+/// `-part2`…
+pub fn read(path: &Path, flag: &str, target: &str, slice: bool) -> Result<Steps> {
     let file_name = path.display();
     let text = std::fs::read_to_string(path)
-        .map_err(|error| usage(format!("--steps {file_name}: {error}")))?;
+        .map_err(|error| usage(format!("{flag} {file_name}: {error}")))?;
     let file: File =
         toml::from_str(&text).map_err(|error| usage(format!("{file_name}: {error}")))?;
     let base = url::Url::parse(target).map_err(|error| usage(format!("{target}: {error}")))?;

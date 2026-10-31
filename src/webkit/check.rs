@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::browser::{self, View};
 use crate::output::{self, usage};
-use crate::page::{self, Launch, Load, Page, Setup, Stop, Watch, clock};
+use crate::page::{self, Engine, Launch, Load, Page, Setup, Stop, Watch, clock};
 use crate::shot;
 use crate::{Ctx, slot, tools};
 
@@ -77,10 +77,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let view = View::new(args.width, args.height, args.dpr, args.mobile, args.dark);
     let setup = page::setup(None, Some(args.reduced_motion), &args.time)?;
     let routes = match &args.routes {
-        Some(path) => Some(shot::read_steps(path, &args.urls[0], false)?),
+        Some(path) => Some(shot::read_steps(path, "--routes", &args.urls[0], false)?),
         None => None,
     };
+    // A route WebKit cannot answer, such as a redirect, exits 2 before WebKit starts.
+    let mut asks = page::Asks { views: vec![view], ..Default::default() };
+    if let Some(steps) = &routes {
+        steps.asks(&mut asks);
+    }
+    page::check(&[Engine::Webkit], &asks)?;
     let leading = routes.as_ref().map_or(&[][..], |steps| &steps.leading[..]);
+    let all = routes.as_ref().map_or(&[][..], |steps| &steps.routes[..]);
+    let tallies: Vec<_> = all.iter().map(|(.., route)| route.tally()).collect();
     let found = tools::webkit().map_err(output::missing)?;
     let timeout = Duration::from_secs(args.timeout);
     let deadline = output::deadline(timeout)?;
@@ -90,6 +98,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let (answered, pages) = page::run(launch, async |browser| {
         let answered = started.elapsed();
         let pages = page::retry(browser, view, &setup, deadline, async |page| {
+            // What the routes did in the attempt kit dropped does not count.
+            for ((.., route), tally) in all.iter().zip(&tallies) {
+                route.rewind(*tally);
+            }
             for route in leading {
                 page.route(route.clone()).await?;
             }
