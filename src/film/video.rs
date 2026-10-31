@@ -678,6 +678,7 @@ fn interrupted(temp: Option<&Path>, signal: libc::c_int) -> ! {
     }
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
+    crate::journal::finish(128 + signal);
     std::process::exit(128 + signal);
 }
 

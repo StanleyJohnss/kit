@@ -195,6 +195,7 @@ pub(crate) fn interrupted(code: i32) -> ! {
     task::remove_temporary();
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
+    crate::journal::finish(code);
     std::process::exit(code)
 }
 

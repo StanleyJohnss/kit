@@ -293,6 +293,7 @@ pub fn ended(status: Option<ExitStatus>, seconds: f64, timeout: u64) -> String {
 pub fn interrupted(path: &Path, signal: i32) -> ! {
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted: {}", path.display());
+    crate::journal::finish(128 + signal);
     std::process::exit(128 + signal);
 }
 

@@ -255,7 +255,7 @@ $ kit issue ls --state all
   tells). `--body-file F` is another name for `--comment F`.
 - `new --title T --body-file F` opens an issue.
 
-**`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--timeout 100]`**
+**`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last] [--timeout 100]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
 issue in 26. The text comes from `--body TEXT` or `--body-file F`, exactly one of them (else
 exit 2), so a worktree-isolated session, which cannot write a file with a heredoc, files in
@@ -312,6 +312,25 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   host name and `project:` the name and root of the project the call ran in, or `none`. kit
   prints it after the result line as `appended: kit …; system …; host …; project …`, and
   `--json` adds it as the `appended` object.
+- `--last` adds, above that list, the newest kit call that failed (exited other than 0) in the
+  current project on this machine: a line with the project, host, local time and exit code,
+  and a `text` block with `$ kit ARGS` and the call's last stderr lines. It goes to any
+  repository. kit prints `appended: the failed call kit ARGS (exit N at TIME, N stderr
+  lines)`, and `--json` adds `appended.last` (`command`, `exit`, `time`, `root`, `stderr`).
+  Outside a project, or with no failure recorded, it exits 2 and files nothing.
+- The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600): one JSON line per
+  call with its arguments, exit code, time, project (name and root) and last 20 lines of
+  stderr, 400 characters each at most. A project is matched by name, so a repository's
+  worktrees share their failures. Past 200 entries or 256 KiB kit drops the oldest down to
+  three quarters of that, under the flock `<state>/journal.lock`; a kit that cannot take it in
+  2 s leaves its entry out. `kit issue file` itself, the hidden browser keeper and calls that
+  clap refuses (bad arguments, `--help`, `--version`) stay out, and so does a call that panics;
+  an interrupted call is in with its exit code, 128 plus the signal. The stderr lines are
+  those kit itself writes with `eprintln!`, which main.rs replaces for every module so it also
+  keeps the line, its final error among them. Lines kit writes with `writeln!` to stderr
+  (`kit: interrupted` and some warnings) and the stderr of programs it runs are not kept: kit
+  never redirects its own stderr, so a server, browser or ssh master it leaves running holds
+  no pipe of kit's. Writing the journal never changes kit's output or exit code.
 
 The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs

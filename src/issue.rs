@@ -16,7 +16,8 @@ use crate::gitea::{
     read_text, replace_once,
 };
 use crate::output::{print_json, usage};
-use crate::slot;
+use crate::shell::quote;
+use crate::{journal, slot};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -99,6 +100,9 @@ pub struct FileArgs {
     /// Open the issue even when similar ones are open.
     #[arg(long)]
     new: bool,
+    /// Add the newest kit call that failed in this project on this machine.
+    #[arg(long)]
+    last: bool,
     /// Seconds to wait while another kit issue file for the same repository runs.
     #[arg(
         long,
@@ -403,20 +407,20 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
         (None, Some(file)) => read_text(file)?,
         (None, None) => unreachable!("clap requires --body or --body-file"),
     };
+    let mut appended = Appended::default();
+    if args.last {
+        last_failure(ctx, &mut appended)?;
+    }
     // An issue about kit names the build, the machine and the project, so its reader need not
     // reproduce the bug to learn which kit hit it.
-    let context = is_toolkit(&repo.slug).then(|| context(ctx));
-    let block = context.as_ref().map(|items| {
-        let lines: String =
-            items.iter().map(|(name, value)| format!("- {name}: {value}\n")).collect();
-        format!("{lines}\n")
-    });
-    let body =
-        format!("{}\n\n---\n{}{}\n", text.trim_end(), block.unwrap_or_default(), footer(ctx));
+    if is_toolkit(&repo.slug) {
+        context(ctx, &mut appended);
+    }
+    let body = format!("{}\n\n---\n{}{}\n", text.trim_end(), appended.markdown, footer(ctx));
     if let Some(number) = args.to {
         read(repo, number)?;
         let body = format!("**{}**\n\n{body}", escape(&title));
-        return report(comment(repo, number, &body)?, context, ctx.json);
+        return report(comment(repo, number, &body)?, appended, ctx.json);
     }
     let _lock =
         slot::issue_file(&repo.slug, Duration::from_secs(args.timeout)).map_err(|error| {
@@ -459,28 +463,31 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     }
     let issue = repo.send("POST", "repos/{owner}/{repo}/issues", &new)?;
     let issue: Issue = serde_json::from_value(issue).context("reading the new issue")?;
-    report(done(&issue, "created", warning), context, ctx.json)
+    report(done(&issue, "created", warning), appended, ctx.json)
 }
 
-/// Lines about the call that `kit issue file` adds to the text, each a name and a value.
-type Appended = Vec<(&'static str, String)>;
+/// What `kit issue file` adds to the text above the footer, and how it tells the agent.
+#[derive(Default)]
+struct Appended {
+    markdown: String,
+    /// The `appended` object of `--json`.
+    json: serde_json::Map<String, Value>,
+    /// The lines printed after the result.
+    lines: Vec<String>,
+}
 
-/// What `kit issue file` did, then what it added to the text: in a line of its own, or as the
-/// `appended` object with `--json`.
-fn report(done: Done, appended: Option<Appended>, json: bool) -> Result<()> {
+/// What `kit issue file` did, then what it added to the text.
+fn report(done: Done, appended: Appended, json: bool) -> Result<()> {
     if json {
         let mut value = serde_json::to_value(&done)?;
-        if let Some(items) = appended {
-            let items = items.into_iter().map(|(name, text)| (name.to_owned(), text.into()));
-            value["appended"] = Value::Object(items.collect());
+        if !appended.json.is_empty() {
+            value["appended"] = Value::Object(appended.json);
         }
         return print_json(&value);
     }
     done.print(false)?;
-    if let Some(items) = appended {
-        let items: Vec<String> =
-            items.iter().map(|(name, value)| format!("{name} {value}")).collect();
-        println!("appended: {}", items.join("; "));
+    for line in &appended.lines {
+        println!("appended: {line}");
     }
     Ok(())
 }
@@ -491,17 +498,73 @@ fn is_toolkit(slug: &str) -> bool {
 }
 
 /// The kit that files, the system and host it runs on, and the project it ran in.
-fn context(ctx: &Ctx) -> Appended {
+fn context(ctx: &Ctx, appended: &mut Appended) {
     let project = match &ctx.project {
         Some(project) => format!("{} at {}", project.name, project.root.display()),
         None => "none".into(),
     };
-    vec![
+    let items = [
         ("kit", crate::VERSION.to_owned()),
         ("system", format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
         ("host", crate::checks::machine()),
         ("project", project),
-    ]
+    ];
+    let mut line = Vec::new();
+    for (name, value) in items {
+        appended.markdown.push_str(&format!("- {name}: {value}\n"));
+        line.push(format!("{name} {value}"));
+        appended.json.insert(name.into(), value.into());
+    }
+    appended.markdown.push('\n');
+    appended.lines.push(line.join("; "));
+}
+
+/// The newest kit call that failed in the current project on this machine, from the journal:
+/// its command line, exit code, time and last stderr lines. Exits 2 when there is none.
+fn last_failure(ctx: &Ctx, appended: &mut Appended) -> Result<()> {
+    let project = ctx.project.as_ref().ok_or_else(|| usage("--last: not in a project"))?;
+    let entry = journal::last_failure(&project.name).context("reading kit's journal")?;
+    let Some(entry) = entry else {
+        return Err(usage(format!(
+            "--last: no failed kit call recorded in {} on this machine; nothing was filed",
+            project.name
+        )));
+    };
+    let command: Vec<String> =
+        std::iter::once("kit".into()).chain(entry.args.iter().map(|arg| word(arg))).collect();
+    let command = command.join(" ");
+    let time = journal::local_time(entry.time);
+    let mut lines = vec![format!("$ {command}")];
+    lines.extend(entry.stderr.iter().cloned());
+    // A fence longer than any run of backticks inside it.
+    let longest = lines.iter().flat_map(|line| line.split(|c| c != '`')).map(str::len).max();
+    let fence = "`".repeat(longest.unwrap_or(0).max(2) + 1);
+    let host = crate::checks::machine();
+    appended.markdown.push_str(&format!(
+        "The last kit call that failed in {} on {host}, at {time}, exit {}:\n\n{fence}text\n{}\n\
+         {fence}\n\n",
+        project.name,
+        entry.exit,
+        lines.join("\n")
+    ));
+    appended.lines.push(format!(
+        "the failed call {command} (exit {} at {time}, {} stderr lines)",
+        entry.exit,
+        entry.stderr.len()
+    ));
+    let root = entry.project.map(|place| place.root);
+    appended.json.insert(
+        "last".into(),
+        json!({ "command": command, "exit": entry.exit, "time": time, "root": root,
+                "stderr": entry.stderr }),
+    );
+    Ok(())
+}
+
+/// `arg` as a shell reads it back, quoted only when it has to be.
+fn word(arg: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c);
+    if !arg.is_empty() && arg.chars().all(plain) { arg.to_owned() } else { quote(arg) }
 }
 
 /// Where the bug was found: the current project's slug, or its name without an origin, and

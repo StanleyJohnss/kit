@@ -586,6 +586,7 @@ fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -
     record(log, &format!("{line}{but}"));
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(io::stderr(), "kit: {line}{but}; log in {}", log.display());
+    crate::journal::finish(128 + signal.0);
     std::process::exit(128 + signal.0);
 }
 
