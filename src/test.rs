@@ -236,30 +236,61 @@ impl<'de> Deserialize<'de> for TestConfig {
     }
 }
 
-/// A stage's path globs, relative to the project root; None when the stage sets none.
+/// A stage's path globs, relative to the project root, with the patterns they came from; None
+/// when the stage sets none.
 #[derive(Debug, Default)]
-struct Globs(Option<GlobSet>);
+struct Globs(Option<(Vec<String>, GlobSet)>);
 
 impl<'de> Deserialize<'de> for Globs {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Globs, D::Error> {
-        let mut set = GlobSetBuilder::new();
-        for pattern in Vec::<String>::deserialize(deserializer)? {
-            // `*` stays within a directory and `**` crosses them. Unlike .gitignore, a pattern
-            // without a slash is matched from the root: `*.md` takes only top-level files.
-            let glob = GlobBuilder::new(&pattern).literal_separator(true).build();
-            set.add(glob.map_err(de::Error::custom)?);
-        }
-        set.build().map(|set| Globs(Some(set))).map_err(de::Error::custom)
+        let patterns = Vec::<String>::deserialize(deserializer)?;
+        let set = glob_set(&patterns).map_err(de::Error::custom)?;
+        Ok(Globs(Some((patterns, set))))
     }
 }
 
-impl Globs {
-    fn matches(&self, files: &[String]) -> bool {
-        match &self.0 {
-            Some(set) => files.iter().any(|file| set.is_match(file)),
-            None => !files.is_empty(),
+/// The set `--changed` matches files against: `*` stays within a directory and `**` crosses
+/// them. Unlike .gitignore, a pattern without a slash is matched from the root: `*.md` takes
+/// only top-level files. `kit pr merge` builds the same set from a run's record.
+pub fn glob_set(patterns: &[String]) -> Result<GlobSet, globset::Error> {
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        set.add(GlobBuilder::new(pattern).literal_separator(true).build()?);
+    }
+    set.build()
+}
+
+/// Whether a change to `files`, relative to the project's folder, picks a stage with the globs
+/// `paths` (None without them), for `--changed` and for `kit pr merge`: any file without paths,
+/// a file the globs match, or the project's kit.toml, whose change may be the stage's command.
+/// `paths = []` leaves the stage to `--all`.
+pub fn touches(paths: Option<&GlobSet>, files: &[String]) -> bool {
+    match paths {
+        Some(set) if set.is_empty() => false,
+        Some(set) => files.iter().any(|file| file == "kit.toml" || set.is_match(file)),
+        None => !files.is_empty(),
+    }
+}
+
+/// The items of `all` that `picked` takes, with what they need (`needs(item, other)`: whether
+/// item needs other) and what that needs in turn, in the order of `all`. `--changed` and
+/// `kit pr merge` add the needs of the stages they pick through it.
+pub fn with_needs_by<T>(
+    all: &[T],
+    picked: impl Fn(&T) -> bool,
+    needs: impl Fn(&T, &T) -> bool,
+) -> Vec<&T> {
+    let mut keep: Vec<bool> = all.iter().map(picked).collect();
+    let mut todo: Vec<usize> = (0..all.len()).filter(|&at| keep[at]).collect();
+    while let Some(at) = todo.pop() {
+        for (other, item) in all.iter().enumerate() {
+            if !keep[other] && needs(&all[at], item) {
+                keep[other] = true;
+                todo.push(other);
+            }
         }
     }
+    all.iter().zip(keep).filter_map(|(item, kept)| kept.then_some(item)).collect()
 }
 
 #[derive(Serialize)]
@@ -379,6 +410,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if stages.is_empty() {
         return nothing("every stage is manual: pick them with --profile".to_owned());
     }
+    // The commit and tree the stages start on, for the repository's record of runs.
+    let before = if project.git { checks::state(project.repo_root()).ok() } else { None };
     // The commit `--changed` diffs against.
     let mut diffed = None;
     if args.changed {
@@ -387,8 +420,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         if files.is_empty() {
             return nothing(format!("no changes against {base}"));
         }
-        stages.retain(|stage| stage.paths.matches(&files));
+        stages.retain(|stage| touches(stage.paths.0.as_ref().map(|(_, set)| set), &files));
         if stages.is_empty() {
+            // Recorded with no stages, so `kit pr merge` sees that the diff needs none; with
+            // --on as the host would have run them, on HEAD's tree exactly.
+            if let Some((head, tree)) = before {
+                let tree = if host.is_some() { checks::CLEAN.to_owned() } else { tree };
+                let folder = project.dir.to_string_lossy();
+                let (root, on) = (project.repo_root(), args.on.as_deref());
+                remember(root, &folder, on, (head, tree), &args, all, &[], &[]);
+            }
             return nothing(format!("no stage matches the {} files changed", files.len()));
         }
     } else if args.rerun_failed {
@@ -422,8 +463,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         true => Some(hash.clone()),
         false => None,
     };
-    // The commit and tree the stages start on, for the repository's record of runs.
-    let before = if project.git { checks::state(project.repo_root()).ok() } else { None };
 
     let base = match &args.out {
         Some(dir) => dir.clone(),
@@ -579,7 +618,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         .collect();
     // The stages that ran before an error or a signal still count for --rerun-failed.
     let recorded = record(&state, root, &dir, all, &results);
-    if let Some(before) = before {
+    if let Some(before) = before
+        && !results.is_empty()
+    {
         let folder = project.dir.to_string_lossy();
         let on = upload.as_ref().map(|upload| upload.alias());
         remember(project.repo_root(), &folder, on, before, &args, all, &stages, &results);
@@ -607,16 +648,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// `chosen` and the stages they need, in run order. `all` is in run order, so backwards a
-/// stage comes before what it needs.
+/// `chosen` and the stages they need, in run order, the order of `all`.
 fn with_needs<'a>(all: &'a [Stage], chosen: &[&'a Stage]) -> Vec<&'a Stage> {
-    let mut picked: Vec<&str> = chosen.iter().map(|stage| stage.name.as_str()).collect();
-    for stage in all.iter().rev() {
-        if picked.contains(&stage.name.as_str()) {
-            picked.extend(stage.needs.iter().map(String::as_str));
-        }
-    }
-    all.iter().filter(|stage| picked.contains(&stage.name.as_str())).collect()
+    let picked = |stage: &Stage| chosen.iter().any(|chosen| chosen.name == stage.name);
+    with_needs_by(all, picked, |stage, other| stage.needs.contains(&other.name))
 }
 
 /// The result of the stage `name` of the run, once it has ended.
@@ -656,9 +691,10 @@ fn own_dir(base: PathBuf, shared: bool, root: &Path, name: &str) -> PathBuf {
 
 /// Adds the run to the repository's record that `kit pr` reads, under the project's folder
 /// `project`; a failure is a warning. A tree that changed while the stages ran is not the one
-/// they saw, so it counts as dirty. The picked stages that did not start are `not run`, and
-/// `required` names what `--all` runs. A run `on` another host names that host as the machine
-/// and keeps the tree it uploaded.
+/// they saw, so it counts as dirty. The picked stages that did not start are `not run`,
+/// `required` names what `--all` runs and `rules` what picks each of those. A run `on` another
+/// host names that host as the machine and keeps the tree it uploaded. A `--changed` run that
+/// picked no stage is added with none.
 #[allow(clippy::too_many_arguments)]
 fn remember(
     root: &Path,
@@ -670,11 +706,9 @@ fn remember(
     picked: &[&Stage],
     results: &[StageResult],
 ) {
-    if results.is_empty() {
-        return;
-    }
     let same = |after: (String, String)| after.0 == head && after.1 == tree;
-    let changed = on.is_none() && !checks::state(root).is_ok_and(same);
+    // Without stages nothing ran, so the tree is the one `before` read.
+    let changed = on.is_none() && !results.is_empty() && !checks::state(root).is_ok_and(same);
     let tree = if changed { "dirty, changed during the run".to_owned() } else { tree };
     let selection = checks::Selection {
         pick: args.pick().to_owned(),
@@ -682,9 +716,18 @@ fn remember(
         base: args.base.clone(),
     };
     let (stages, required) = (stage_runs(picked, results), required(all, args.profile.as_deref()));
+    let rules = all
+        .iter()
+        .filter(|stage| required.contains(&stage.name))
+        .map(|stage| {
+            let paths = stage.paths.0.as_ref().map(|(patterns, _)| patterns.clone());
+            (stage.name.clone(), checks::Rule { paths, needs: stage.needs.clone() })
+        })
+        .collect();
     let (time, machine) = (stamp(true), on.map_or_else(checks::machine, str::to_owned));
     let project = project.to_owned();
-    let run = checks::Run { time, machine, project, head, tree, selection, required, stages };
+    let run =
+        checks::Run { time, machine, project, head, tree, selection, required, rules, stages };
     if let Err(error) = checks::append(root, &run) {
         let _ = writeln!(io::stderr(), "kit: {error:#}");
     }

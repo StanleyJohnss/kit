@@ -59,7 +59,7 @@ cover with `kit issue file --repo toolkit --title TEXT --body TEXT`.
 - `kit test --changed [--base REF] | --all | --rerun-failed | --profile P [--jobs N] [--keep-going] [--on ALIAS]`: the `[test.NAME]` stages the change touches, one line and a log per stage, with `--on` on a host in a temporary copy of HEAD; each run is recorded against the commit for `kit pr open --checks` and `kit pr merge`.
 - `kit run [--timeout S] [--lines N] -- PROGRAM ARGS...`: a long build or test run with its whole output in a log and only the first and last lines printed, instead of `| tail` or `| head` (no shell runs it).
 - `kit db query --sql SQL | --file F [--container C | --host ALIAS [--os-user U]] [--database D] [--user ROLE] [--lines N]`: read-only SQL through psql, locally, in a container or on a host, as `pg_read_all_data`, output saved and its head and tail printed; on production only with the owner's go-ahead for that call.
-- `kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--regex] [--count N]`: all-or-nothing text replacement instead of `sed -i`, `perl -i` or an edit script.
+- `kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--regex] [--count N]`: all-or-nothing text replacement instead of `sed -i` or an edit script; repeat the pair for several edits in order (`--count` per pair), or `kit replace PATH... --pairs F.toml` (`[[pair]]` old, new, count, regex).
 - `kit replace DOC.md --section '## Heading' --new-file F`: a Markdown section, heading included.
 - `kit doctor`: the browsers, ffmpeg, tea, git, psql and docker kit finds, the project and the output directory.
 - `kit skill`: this text, from the kit that runs it.
@@ -74,7 +74,7 @@ Gitea commands take the repository from origin and go through tea, with no `--lo
 - `kit pr ls [--state open|closed|all]`: PRs, newest first, one line each.
 - `kit pr comment N --body-file F [--edit ID]`: a PR comment, or your comment ID rewritten.
 - `kit pr close N [--comment F]`: closes a PR unmerged.
-- `kit pr merge N --head FULLSHA [--wait] [--update]`: FULLSHA is the 40-character head your own checks ran on, never one read back from the server; it warns, and merges anyway, unless `kit test` runs on it with a clean tree passed every stage `--all` runs.
+- `kit pr merge N --head FULLSHA [--wait] [--update]`: FULLSHA is the 40-character head your own checks ran on, never one read back from the server; it warns, and merges anyway, unless `kit test` runs on it with a clean tree passed each `--all` stage whose paths the diff touches (every one after a change to its kit.toml, those without paths or with `paths = []` always), and its needs.
 - `kit issue ls [--state S] [--label L] [--query TEXT]`: issues, newest first, one line each.
 - `kit issue show N [--comments]`: state, title, URL, body and comments.
 - `kit issue comment N --body-file F [--edit ID]`: a comment, or your comment ID rewritten.
@@ -89,7 +89,7 @@ Gitea commands take the repository from origin and go through tea, with no `--lo
 
 ## Servers and transcripts
 
-- `kit ssh run ALIAS SCRIPT [--write] [--sudo] [--timeout 60] [--lines 80]`: a local bash or Python script on a host, output saved and its head and tail printed; pass `--write` whenever it changes the host, `--sudo` to run it as root through `sudo -n`.
+- `kit ssh run ALIAS [--dir DIR] [--write] [--sudo] [--timeout 60] [--lines 80] SCRIPT | -- PROGRAM ARGS...`: a local bash or Python script, or a program with each ARG quoted by kit, on a host, output saved and its head and tail printed; pass `--write` whenever it changes the host, `--sudo` to run it as root through `sudo -n`.
 - `kit ssh read ALIAS --unit U [--user] | --status U... | --container C | --file PATH | --ls PATH [--depth N] | --disk[=PATH] | --ps | --containers [--since 2h] [--until TIME] [--grep RE [-i | --ignore-case]] [--lines N]`: a journal, unit states, a docker log, a file (with `--grep` every file under a directory), a listing, disks and memory, processes or containers on a host, read only, with kit doing the quoting; instead of `ssh HOST journalctl ... | grep | tail`, `ls`, `df`, `du`, `ps` or `docker ps`.
 - `kit ssh put ALIAS LOCAL... REMOTE [--mode 0644] [--sudo]`: copies files to a host, each replaced whole, instead of `scp`; it is a write.
 - `kit ssh diff ALIAS REMOTE [REF:]LOCAL [--lines N]`: which files on a host differ from the working tree or a commit, read only.
