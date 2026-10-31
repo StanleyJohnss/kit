@@ -306,35 +306,47 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   project.`
 - An issue or comment for kit's own repository (the slug `owner/toolkit`, any case: `--repo
   toolkit` under that owner, `--repo owner/toolkit`, or origin's in a toolkit checkout;
-  `--to N` too; another owner's `toolkit` gets no host name or project root) gets a list above
-  the footer, so its reader knows which kit hit the bug without reproducing it:
-  `kit:` the version line of `kit --version` (the commit kit was built from, `dirty` when its
-  sources differed; [doctor.md](doctor.md)), `system:` the OS and architecture, `host:` the
-  host name and `project:` the name and root of the project the call ran in, or `none`. kit
-  prints it after the result line as `appended: kit …; system …; host …; project …`, and
-  `--json` adds it as the `appended` object.
+  `--to N` too) gets a list above the footer, so its reader knows which kit hit the bug
+  without reproducing it: `kit:` the version line of `kit --version` (the commit kit was built
+  from, `dirty` when its sources differed; [doctor.md](doctor.md)), `system:` the OS and
+  architecture, `host:` the host name and `project:` the name and root of the project the call
+  ran in, or `none`. Any other repository, another owner's `toolkit` included, gets no list at
+  all. kit prints it after the result line as `appended: kit …; system …; host …; project …`,
+  and `--json` adds it as the `appended` object.
 - `--last` adds, above that list, the newest kit call that failed (exited other than 0) in the
-  current project on this machine: a line with the project, host, local time it ended and exit
-  code, and a `text` block with `$ kit ARGS` and the call's last stderr lines. It goes to any
-  repository, so it masks secrets first: the user info of URLs in the arguments and stderr
-  lines (`https://user:pass@host` as `https://***@host`) and the value of each `--header`
-  (`Name: ***`). An argument that starts with a character outside `[A-Za-z0-9_./-]` (zsh
-  expands a leading `=`) or holds other than `[A-Za-z0-9_./:=@%+,-]` is single-quoted. kit
-  prints `appended: the failed call kit ARGS (exit N at TIME, N stderr lines)`, and `--json`
-  adds `appended.last` (`command`, `exit`, `time`, `root`, `stderr`). Outside a project, or
-  with no failure recorded, it exits 2 and files nothing.
+  current project on this machine: a line with the project, the host (for kit's own
+  repository only, as with the list), the local time it ended and the exit code, and a `text`
+  block with `$ kit ARGS` and the call's last stderr lines. When an argument was cut, the line
+  says that arguments over 300 characters are cut at `…`, so the command is not taken as
+  runnable. An argument that starts with a character outside `[A-Za-z0-9_./-]` (zsh expands a
+  leading `=`) or holds other than `[A-Za-z0-9_./:=@%+,-]` is single-quoted. kit prints
+  `appended: the failed call kit ARGS (exit N at TIME, N stderr lines)`, and `--json` adds
+  `appended.last` (`command`, `exit`, `time`, `root`, `stderr`). Outside a project, or with no
+  failure recorded, it exits 2 and files nothing.
 - The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600), which keeps only
   failed calls: a call that exits 0 neither reads nor writes it, and the failures of one
   project survive the successes of every other on the machine. One JSON line per failure
   holds its arguments (300 characters each at most, then `…`), exit code, the time it ended,
   project (name, root and origin's slug) and last 20 lines of stderr, 400 characters each at
-  most. A project is matched by name and, when the entry and the project both have one, by
-  slug, so two repositories' sub-projects named alike stay apart and a repository's worktrees,
-  named after its main worktree, share their failures. Past 100 entries or 256 KiB kit drops
-  the oldest down to three quarters of that, under the flock `<state>/journal.lock`; a kit
-  that cannot take it in 2 s leaves its entry out. A journal that is not valid UTF-8, such as
-  one a kit killed mid-write left, is read with the bad bytes replaced, so it stays bounded.
-  `kit issue file` itself, the hidden browser keeper and calls that clap refuses (bad
+  most. kit masks secrets before it cuts an argument or line and before it writes the
+  journal, so neither the journal nor an issue holds them, case-insensitively:
+  - a URL's user info, from `scheme://` to the last `@` before white space or a quote
+    (`https://user:pass@host` as `https://***@host`; a path's `@` may be masked too);
+  - the value of each `-H` or `--header` argument, its name kept (`Name: ***`);
+  - credential headers anywhere: `Authorization:`, `Proxy-Authorization:`, `Cookie:`,
+    `Set-Cookie:` and any name holding a secret's word below (`X-Api-Key:`), the value to the
+    end of the line;
+  - `NAME=value` where NAME holds `token`, `secret`, `password`, `passwd`, `pwd`, `api_key`,
+    `api-key`, `access_key` or `auth`, in arguments, environment words and URL queries
+    (`?token=abc` as `?token=***`);
+  - the argument after an option named with one of those words (`--password X`, `--token X`).
+- A project is matched by its slug and name when the entry and the project both have a slug,
+  so two repositories' sub-projects named alike stay apart and a repository's worktrees, named
+  after its main worktree, share their failures; else by its root. Past 100 entries or 256 KiB
+  kit drops the oldest down to three quarters of that, under the flock `<state>/journal.lock`;
+  a kit that cannot take it in 2 s leaves its entry out. A journal that is not valid UTF-8,
+  such as one a kit killed mid-write left, is read with the bad bytes replaced, so it stays
+  bounded. `kit issue file` itself, the hidden browser keeper and calls that clap refuses (bad
   arguments, `--help`, `--version`) stay out, and so does a call that panics; an interrupted
   call is in with its exit code, 128 plus the signal. The stderr lines are those kit itself
   writes with `eprintln!`, which main.rs replaces for every module so it also keeps the line,

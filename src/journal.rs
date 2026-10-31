@@ -12,10 +12,11 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::project::{Project, state_dir};
@@ -25,7 +26,7 @@ use crate::slot;
 const LINES: usize = 20;
 const LINE_CHARS: usize = 400;
 /// The characters an entry keeps of each argument, so a long `--body` or `--sql` stays small.
-const ARG_CHARS: usize = 300;
+pub const ARG_CHARS: usize = 300;
 /// The newest entries the journal keeps, within this many bytes.
 const ENTRIES: usize = 100;
 const BYTES: usize = 256 * 1024;
@@ -40,8 +41,11 @@ static CALL: Mutex<Option<Entry>> = Mutex::new(None);
 pub struct Entry {
     /// Seconds since the epoch when the call ended.
     pub time: u64,
-    /// The arguments after the program's name, each cut to `ARG_CHARS`.
+    /// The arguments after the program's name, secrets masked, each cut to `ARG_CHARS`.
     pub args: Vec<String>,
+    /// Whether an argument was cut.
+    #[serde(default)]
+    pub cut: bool,
     pub exit: i32,
     pub project: Option<Place>,
     pub stderr: Vec<String>,
@@ -57,20 +61,21 @@ pub struct Place {
 }
 
 impl Place {
-    /// Whether this is `project`: the same name and, when both have one, the same slug, so two
-    /// repositories' sub-projects named alike stay apart and a repository's worktrees, named
-    /// after its main worktree, share their failures.
+    /// Whether this is `project`: the same slug and name, so two repositories' sub-projects
+    /// named alike stay apart and a repository's worktrees, named after its main worktree,
+    /// share their failures; without a slug on either side, the same root.
     fn is(&self, project: &Project) -> bool {
-        let slug = match (&self.slug, &project.slug) {
-            (Some(ours), Some(theirs)) => ours.eq_ignore_ascii_case(theirs),
-            _ => true,
-        };
-        slug && self.name == project.name
+        match (&self.slug, &project.slug) {
+            (Some(ours), Some(theirs)) => {
+                ours.eq_ignore_ascii_case(theirs) && self.name == project.name
+            }
+            _ => self.root == project.root,
+        }
     }
 }
 
 /// Writes a line to stderr, as std's `eprintln!` does but without panicking when stderr is
-/// gone, and keeps it for the journal.
+/// gone, and keeps it for the journal with its secrets masked.
 pub fn eprint(args: fmt::Arguments) {
     let text = args.to_string();
     let _ = writeln!(io::stderr().lock(), "{text}");
@@ -79,7 +84,7 @@ pub fn eprint(args: fmt::Arguments) {
         if tail.len() == LINES {
             tail.pop_front();
         }
-        tail.push_back(cut(line, LINE_CHARS));
+        tail.push_back(cut(&mask(line), LINE_CHARS));
     }
 }
 
@@ -93,10 +98,10 @@ fn cut(text: &str, chars: usize) -> String {
 
 /// Starts journaling this call in `project`.
 pub fn start(project: Option<&Project>) {
-    let args = std::env::args_os().skip(1);
     let entry = Entry {
         time: 0,
-        args: args.map(|arg| cut(&arg.to_string_lossy(), ARG_CHARS)).collect(),
+        args: Vec::new(),
+        cut: false,
         exit: 0,
         project: project.map(|project| Place {
             name: project.name.clone(),
@@ -119,6 +124,11 @@ pub fn finish(code: i32) {
     }
     entry.time = slot::now();
     entry.exit = code;
+    // Masked before the cut, which could otherwise split a secret from what marks it.
+    let args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    let args = mask_args(args.collect());
+    entry.cut = args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
+    entry.args = args.iter().map(|arg| cut(arg, ARG_CHARS)).collect();
     entry.stderr = TAIL.lock().map(|tail| tail.iter().cloned().collect()).unwrap_or_default();
     let _ = write(&entry);
 }
@@ -194,25 +204,64 @@ pub fn last_failure(project: &Project) -> io::Result<Option<Entry>> {
 }
 
 impl Entry {
-    /// The entry with the secrets it may hold masked, for an issue: the user info of URLs in
-    /// the arguments and stderr lines, and the value of each `--header`.
+    /// The entry with its secrets masked again, for one an older kit recorded unmasked.
     pub fn redacted(mut self) -> Entry {
-        let mut header = false;
-        for arg in &mut self.args {
-            let masked = if header {
-                Some(mask_header(arg))
-            } else {
-                arg.strip_prefix("--header=")
-                    .map(|value| format!("--header={}", mask_header(value)))
-            };
-            header = arg == "--header";
-            *arg = masked.unwrap_or_else(|| mask_urls(arg));
-        }
+        self.args = mask_args(self.args);
         for line in &mut self.stderr {
-            *line = mask_urls(line);
+            *line = mask(line);
         }
         self
     }
+}
+
+/// The words in a name that make its value a secret.
+const SECRET: &str = r"(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|auth)";
+
+/// A URL's user info: from `scheme://` to the last `@` before white space or a quote, so a
+/// password with `/`, `?` or `#` is masked whole, at the cost of a path's `@` now and then.
+static URL_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^\s"'`]*@"#).expect("the pattern compiles")
+});
+/// A header that carries a credential, and its value to the end of the line or a quote.
+static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    let name = format!(r"(?:proxy-)?authorization|(?:set-)?cookie|[a-z0-9_-]*{SECRET}[a-z0-9_-]*");
+    Regex::new(&format!(r#"(?i)\b({name})([ \t]*:[ \t]*)[^\s"'][^\r\n"']*"#))
+        .expect("the pattern compiles")
+});
+/// `NAME=value` with a secret's name: an option, an environment word or a URL's query.
+static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    let name = format!(r"[A-Za-z0-9_.-]*{SECRET}[A-Za-z0-9_.-]*");
+    Regex::new(&format!(r#"(?i)({name}=)[^\s&"'#;]+"#)).expect("the pattern compiles")
+});
+/// An option whose value is a secret, given as the next argument.
+static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?i)^--?[a-z0-9_-]*{SECRET}[a-z0-9_-]*$")).expect("the pattern compiles")
+});
+
+/// `text` with URL user info, credential headers and secret `NAME=value` pairs masked.
+pub fn mask(text: &str) -> String {
+    let text = URL_USER.replace_all(text, "${1}***@");
+    let text = HEADER.replace_all(&text, "${1}${2}***");
+    ASSIGN.replace_all(&text, "${1}***").into_owned()
+}
+
+/// `args` with their secrets masked: what `mask` finds, the value of each `-H` or `--header`
+/// (its name kept) and the argument after an option named as a secret (`--password X`).
+fn mask_args(mut args: Vec<String>) -> Vec<String> {
+    let mut previous = String::new();
+    for arg in &mut args {
+        let masked = if previous == "-H" || previous == "--header" {
+            mask_header(arg)
+        } else if SECRET_FLAG.is_match(&previous) {
+            "***".into()
+        } else if let Some(value) = arg.strip_prefix("--header=") {
+            format!("--header={}", mask_header(value))
+        } else {
+            mask(arg)
+        };
+        previous = std::mem::replace(arg, masked);
+    }
+    args
 }
 
 /// A header's value as `***`, its name kept.
@@ -221,30 +270,6 @@ fn mask_header(header: &str) -> String {
         Some((name, _)) => format!("{name}: ***"),
         None => "***".into(),
     }
-}
-
-/// `text` with the user info of each URL as `***`: `https://user:pass@host` becomes
-/// `https://***@host`.
-fn mask_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let (head, tail) = rest.split_at(at + 3);
-        out.push_str(head);
-        let end =
-            tail.find(|c: char| c.is_whitespace() || "/?#\"'<>`".contains(c)).unwrap_or(tail.len());
-        let authority = &tail[..end];
-        match authority.rfind('@') {
-            Some(user) => {
-                out.push_str("***");
-                out.push_str(&authority[user..]);
-            }
-            None => out.push_str(authority),
-        }
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// `secs` since the epoch as local `YYYY-MM-DD HH:MM:SS +HHMM`.
@@ -277,35 +302,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redaction_masks_url_user_info_and_header_values() {
-        let entry = Entry {
-            time: 0,
-            args: ["site", "check", "https://u:p@h.example/x", "--header", "Authorization: t"]
-                .into_iter()
-                .chain(["--header=X-Key: k", "--title", "a@b"])
-                .map(String::from)
-                .collect(),
-            exit: 1,
-            project: None,
-            stderr: vec!["kit: GET http://u@h:80/ and https://plain.example/a@b failed".into()],
-        }
-        .redacted();
+    fn redaction_masks_credentials_in_arguments_and_stderr() {
+        let pairs = [
+            ("https://u:p@h.example/x", "https://***@h.example/x"),
+            ("https://deploy:s/3?c#t@h.example/x", "https://***@h.example/x"),
+            ("--header", "--header"),
+            ("Authorization: Bearer t", "Authorization: ***"),
+            ("-H", "-H"),
+            ("X-Custom: v", "X-Custom: ***"),
+            ("--header=X-Key: k", "--header=X-Key: ***"),
+            ("--password", "--password"),
+            ("hunter2", "***"),
+            ("--api-key=abc", "--api-key=***"),
+            ("GITHUB_TOKEN=abc", "GITHUB_TOKEN=***"),
+            ("https://h.example/x?a=1&token=abc&b=2", "https://h.example/x?a=1&token=***&b=2"),
+            ("cookie: s=1", "cookie: ***"),
+            ("--title", "--title"),
+            ("plain X-Custom: v", "plain X-Custom: v"),
+        ];
+        let (args, expected): (Vec<_>, Vec<_>) =
+            pairs.iter().map(|(arg, masked)| (arg.to_string(), *masked)).unzip();
+        assert_eq!(mask_args(args), expected);
         assert_eq!(
-            entry.args,
-            [
-                "site",
-                "check",
-                "https://***@h.example/x",
-                "--header",
-                "Authorization: ***",
-                "--header=X-Key: ***",
-                "--title",
-                "a@b"
-            ]
-        );
-        assert_eq!(
-            entry.stderr,
-            ["kit: GET http://***@h:80/ and https://plain.example/a@b failed"]
+            mask("kit: GET http://u@h:80/ failed; Proxy-Authorization: Basic eA== was refused"),
+            "kit: GET http://***@h:80/ failed; Proxy-Authorization: ***"
         );
     }
 }

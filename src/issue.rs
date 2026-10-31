@@ -415,7 +415,7 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     }
     let mut appended = Appended::default();
     if args.last {
-        last_failure(ctx, &mut appended)?;
+        last_failure(ctx, is_toolkit(&repo.slug), &mut appended)?;
     }
     // An issue about kit names the build, the machine and the project, so its reader need not
     // reproduce the bug to learn which kit hit it.
@@ -530,8 +530,9 @@ fn context(ctx: &Ctx, appended: &mut Appended) {
 }
 
 /// The newest kit call that failed in the current project on this machine, from the journal:
-/// its command line, exit code, time and last stderr lines. Exits 2 when there is none.
-fn last_failure(ctx: &Ctx, appended: &mut Appended) -> Result<()> {
+/// its command line, exit code, time and last stderr lines, and the host for kit's own
+/// repository (`kit_repo`). Exits 2 when there is none.
+fn last_failure(ctx: &Ctx, kit_repo: bool, appended: &mut Appended) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| usage("--last: not in a project"))?;
     let entry = journal::last_failure(project).context("reading kit's journal")?;
     let Some(entry) = entry.map(journal::Entry::redacted) else {
@@ -549,9 +550,16 @@ fn last_failure(ctx: &Ctx, appended: &mut Appended) -> Result<()> {
     // A fence longer than any run of backticks inside it.
     let longest = lines.iter().flat_map(|line| line.split(|c| c != '`')).map(str::len).max();
     let fence = "`".repeat(longest.unwrap_or(0).max(2) + 1);
-    let host = crate::checks::machine();
+    // Another repository's reader gets no host name, as with the context list.
+    let host = if kit_repo { format!(" on {}", crate::checks::machine()) } else { String::new() };
+    // A cut argument ends with `…`, so the command line cannot be run as it stands.
+    let cut = if entry.cut {
+        format!(" Arguments over {} characters are cut at `…`.", journal::ARG_CHARS)
+    } else {
+        String::new()
+    };
     appended.markdown.push_str(&format!(
-        "The last kit call that failed in {} on {host}, at {time}, exit {}:\n\n{fence}text\n{}\n\
+        "The last kit call that failed in {}{host}, at {time}, exit {}:{cut}\n\n{fence}text\n{}\n\
          {fence}\n\n",
         project.name,
         entry.exit,
