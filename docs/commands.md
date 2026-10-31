@@ -714,13 +714,14 @@ The actions:
   A delayed request does not keep the network busy while it waits, so the page is ready, and
   a `shot` takes its loading state, without waiting for it; a request the load event waits
   for, such as an image in the HTML, still holds up the load. Once a tab has a route, kit
-  turns its cache off, as Playwright does, so cached requests reach the routes too. A CORS
-  preflight whose URL a route matches gets kit's own 204, as in Playwright, which allows the
-  origin, method and headers it asks for, and the request after it then meets the route; a
-  preflight no route matches goes to the server. data: and blob: URLs, requests a service
-  worker answers and the rare request Chromium pauses without a network id, which network
-  idle could not count, never reach a route. After every
-  view, kit prints `warning: step 3 (route "**/api/feed"): answered no request` once for each
+  turns its cache off, as Playwright does, so cached requests reach the routes too. kit
+  answers a CORS preflight itself only when the newest route matching its URL mocks or aborts:
+  a 204 that allows the origin, method and headers it asks for, and the request after it then
+  meets the route. The server answers every other preflight, such as one no route matches or
+  one a `delay`-only route matches. data: and blob: URLs, requests a service worker answers
+  and the rare request or preflight Chromium pauses without a network id, which network idle
+  could not count, never reach a route. After every view, kit prints
+  `warning: step 3 (route "**/api/feed"): answered no request` once for each
   `route` step that ran but answered or delayed no request, with `view` null in `--json`; a
   route step that a failed step before it kept from running gets no warning, and the requests
   of an attempt that kit started over in a fresh tab do not count. A loading state:

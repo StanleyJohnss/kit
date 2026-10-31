@@ -123,9 +123,9 @@ pub struct Preflight {
 }
 
 impl Preflight {
-    /// Playwright's answer to a routed preflight (crNetworkManager): a 204 that allows what the
-    /// preflight asks, so a route answers the request after it. Without an Origin it allows any,
-    /// which CORS refuses together with credentials, so it allows none then.
+    /// kit's answer to a preflight whose request a route mocks or aborts: a 204 that allows
+    /// what the preflight asks, so the route answers the request after it. Without an Origin it
+    /// allows any, which CORS refuses together with credentials, so it allows none then.
     fn reply(&self) -> Reply {
         let mut headers = vec![("Access-Control-Allow-Methods".into(), self.method.clone())];
         match &self.origin {
@@ -180,11 +180,22 @@ impl Routing {
         self.answering.lock().unwrap().is_none()
     }
 
-    /// Adds a route, once the engine pauses the page's requests, and notes that it ran.
-    pub fn add(&self, route: Arc<Route>) {
+    /// Adds a route before the engine pauses the page's requests, so none finds it missing,
+    /// and returns the attempt it counts for, for `ran` or `remove`.
+    pub fn add(&self, route: Arc<Route>) -> u64 {
         let attempt = route.attempt();
-        route.ran(attempt);
         self.shared.lock().unwrap().routes.push((route, attempt));
+        attempt
+    }
+
+    /// Notes that the route `add` added for `attempt` ran, once the engine pauses requests.
+    pub fn ran(&self, route: &Route, attempt: u64) {
+        route.ran(attempt);
+    }
+
+    /// Takes back the route `add` added last, when the engine could not pause requests.
+    pub fn remove(&self) {
+        self.shared.lock().unwrap().routes.pop();
     }
 
     /// Takes the open whose network idle a delayed request must not hold up.
@@ -200,10 +211,11 @@ impl Routing {
 }
 
 /// The answer loop: every paused request gets an answer, each in a task of its own, so a delay
-/// holds up no other request. A CORS preflight whose URL a route matches gets a 204 that allows
-/// it, as in Playwright, so the route answers the request after it; any other preflight, and
-/// a request without the id `Net` counts it by, go on unrouted. A delayed request is out of
-/// network idle's count until its delay ends. A route counts a hit for the attempt that gave
+/// holds up no other request. kit answers a CORS preflight itself, with a 204 that allows it,
+/// only when the newest route matching its URL mocks or aborts and the preflight has the id
+/// `Net` counts it by, so the route answers the request after it; the server answers any other
+/// preflight, a delay-only route's too. A request without that id goes on unrouted. A delayed
+/// request is out of network idle's count until its delay ends. A route counts a hit for the attempt that gave
 /// the page the route, once it delays a request, or else once the engine took its answer; an
 /// answer the engine refuses, because the page closed or dropped the request, changes nothing.
 async fn answer(
@@ -222,7 +234,7 @@ async fn answer(
             (found.cloned(), shared.net.clone())
         };
         let (route, attempt, id) = match (found, &request.preflight, request.request.clone()) {
-            (Some(_), Some(preflight), _) => {
+            (Some((route, _)), Some(preflight), Some(_)) if route.reply.is_some() => {
                 let reply = preflight.reply();
                 answering.spawn(async move { drop(answers.answer(&request, Some(&reply)).await) });
                 continue;
