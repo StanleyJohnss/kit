@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
-use crate::output::{FileResult, file_line, print_files, usage};
+use crate::output::{Fail, FileResult, file_line, print_files, usage};
 use crate::page::{self, Area, Browser, Clip, Engine, Grab, Launch, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
 use crate::{css, dev, process, serve, site, slot, tools};
@@ -301,8 +301,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Some(slot) => (2, slot),
         None => (1, slot::browser(plan.load.timeout)?),
     };
-    // The engines run one after the other under the one slot, each browser closed before the
-    // next starts. A browser that fails to start ends the run after what those before it did.
+    // The engines run one after the other under the one slot, Chromium first. kit closes its
+    // contexts in the shared Chromium before WebKit starts, and the Chromium itself stays under
+    // its keeper, which stops it once it idles. A failed capture or step does not keep the next
+    // engine from running; a browser that fails to start ends the run after what those before
+    // it did.
     let timeout = plan.load.timeout;
     if let Some(steps) = &plan.steps {
         let (mut entries, mut failures) = (Vec::new(), Vec::new());
@@ -314,7 +317,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     entries.extend(more);
                     failures.extend(failure);
                 }
-                Err(error) if entries.is_empty() => return Err(error),
+                Err(error) if entries.is_empty() && failures.is_empty() => return Err(error),
                 // An error that stops every view, as a bad selector, stops every engine too.
                 Ok(Err(error)) | Err(error) => {
                     failures.push(error);
@@ -323,62 +326,58 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
         }
         drop(slot);
-        let failure = match failures.len() {
-            0 | 1 => failures.pop(),
-            _ => Some(anyhow!("{:#}\n{:#}", failures[0], failures[1])),
-        };
-        return steps::print(ctx.json, &entries, failure);
+        return steps::print(ctx.json, &entries, worst(failures));
     }
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
     let target = [(plan.load.url.clone(), plan.paths.clone())];
     let targets = if plan.pages.is_empty() { &target[..] } else { &plan.pages[..] };
-    let (mut files, mut failure, mut also) = (Vec::new(), None, None);
+    let (mut files, mut failures) = (Vec::new(), Vec::new());
+    // The captures the engines before took, which the last one's sheet needs.
+    let mut written = HashSet::new();
     for &(engine, ref found) in &plan.browsers {
-        let halt = AtomicBool::new(false);
+        let (halt, earlier, mut captured) = (AtomicBool::new(false), &written, Vec::new());
         let shot = page::run(Launch::new(engine, found, timeout), async |browser| {
             if plan.compare.is_none() || tabs < 2 {
-                let (files, failure) = shoot(browser, &plan, targets, engine, &halt).await;
+                let into = &mut captured;
+                let (files, failure) =
+                    shoot(browser, &plan, targets, engine, earlier, into, &halt).await;
                 return (files, failure, None);
             }
             // The two sides at once, each page in a context of its own, listed current first. A
             // failure on one side stops the other after its capture under way.
             let (current, other) = targets.split_at(plan.current);
             let (current, other) = futures::future::join(
-                shoot(browser, &plan, current, engine, &halt),
-                shoot(browser, &plan, other, engine, &halt),
+                shoot(browser, &plan, current, engine, earlier, &mut Vec::new(), &halt),
+                shoot(browser, &plan, other, engine, earlier, &mut Vec::new(), &halt),
             )
             .await;
             let (mut files, failure) = current;
             files.extend(other.0);
-            // When both sides failed, the current side's error ends the run and REF's goes too.
-            match (failure, other.1) {
-                (Some(failure), also) => (files, Some(failure), also),
-                (None, failure) => (files, failure, None),
-            }
+            // When both sides failed, the current side's error comes first and REF's follows.
+            (files, failure, other.1)
         });
         match shot {
-            Ok((more, failed, other)) => {
+            Ok((more, failure, also)) => {
+                written.extend(captured);
                 files.extend(more);
-                (failure, also) = (failed, other);
+                failures.extend(failure.into_iter().chain(also));
             }
-            Err(error) if files.is_empty() => return Err(error),
-            Err(error) => failure = Some(error),
-        }
-        if failure.is_some() {
-            break;
+            Err(error) if files.is_empty() && failures.is_empty() => return Err(error),
+            Err(error) => {
+                failures.push(error);
+                break;
+            }
         }
     }
     drop(slot);
+    let failure = worst(failures);
     if let Some(compare) = plan.compare.take() {
         // The servers and the worktree go before the comparison, which prints instead of the
         // captures but for those with warnings.
         drop((plan.other.take(), plan.server.take()));
         if let Some(failure) = failure {
             print_files(ctx.json, &files)?;
-            if let Some(also) = also {
-                let _ = writeln!(std::io::stderr(), "kit: {also:#}");
-            }
             return Err(failure);
         }
         let warned: Vec<_> = files.into_iter().filter(|file| !file.warnings.is_empty()).collect();
@@ -400,7 +399,24 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
-/// Captures each target's views in `engine`, then after the last engine's its sheet, until a
+/// The error a run with `failures` exits with: the first with an exit code of its own, such as
+/// a usage error's 2, else the first. The others go to stderr.
+fn worst(mut failures: Vec<anyhow::Error>) -> Option<anyhow::Error> {
+    let typed = failures.iter().position(|error| error.downcast_ref::<Fail>().is_some());
+    let chosen = (!failures.is_empty()).then(|| failures.remove(typed.unwrap_or(0)))?;
+    for other in failures {
+        let _ = writeln!(std::io::stderr(), "kit: {other:#}");
+    }
+    Some(chosen)
+}
+
+/// What the lines of `engine` add after the view when two engines run: ` webkit`.
+fn engine_tag(plan: &Plan, engine: Engine) -> String {
+    if plan.browsers.len() > 1 { format!(" {}", engine.name()) } else { String::new() }
+}
+
+/// Captures each target's views in `engine` and adds their paths to `captured`, then after the
+/// last engine's the target's sheet, once the engines before took theirs (`earlier`), until a
 /// capture fails here or `halt` says one failed beside it. `targets` hold Chromium's names. The
 /// files written before a failure are listed with it.
 async fn shoot(
@@ -408,6 +424,8 @@ async fn shoot(
     plan: &Plan,
     targets: &[(String, Vec<PathBuf>)],
     engine: Engine,
+    earlier: &HashSet<PathBuf>,
+    captured: &mut Vec<PathBuf>,
     halt: &AtomicBool,
 ) -> (Vec<FileResult>, Option<anyhow::Error>) {
     let mut files = Vec::new();
@@ -415,9 +433,9 @@ async fn shoot(
         halt.store(true, Ordering::Relaxed);
         (files, Some(error))
     };
-    let several = plan.browsers.len() > 1;
-    let tag = if several { format!(" {}", engine.name()) } else { String::new() };
-    let last = plan.browsers.last().is_some_and(|&(last, _)| last == engine);
+    let tag = engine_tag(plan, engine);
+    let (before, last) = plan.browsers.split_at(plan.browsers.len() - 1);
+    let last = last[0].0 == engine;
     for (url, paths) in targets {
         let load = Load { url: url.clone(), ..plan.load.clone() };
         let page = if plan.pages.is_empty() { String::new() } else { format!("{url} ") };
@@ -431,9 +449,13 @@ async fn shoot(
                 let context = format!("{page}{}px{scheme}{tag}", view.width);
                 return failed(files, error.context(context));
             }
+            captured.push(path);
         }
-        // An engine that failed ended the run before the last one, so every capture is there.
-        if plan.sheet && last {
+        // A capture an engine before did not write leaves the target without its sheet.
+        let complete = before.iter().all(|&(engine, _)| {
+            paths.iter().all(|path| earlier.contains(&engine_path(path, engine)))
+        });
+        if plan.sheet && last && complete {
             match sheet(plan, paths) {
                 Ok(sheet) => files.push(sheet),
                 Err(error) => return failed(files, error.context(format!("{page}sheet"))),
@@ -559,8 +581,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     };
     // The files are named after `url`, and the steps start on `open`.
     let resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
-        let both = engines.len() > 1;
-        let read = |path| steps::read(path, "--steps", open, slice, mobile, both);
+        let read = |path| steps::read(path, "--steps", open, slice, mobile);
         let steps = args.steps.as_deref().map(read).transpose()?;
         // Steps that take no capture need no output directory. The files are Chromium's names,
         // which each engine's come from.
@@ -579,6 +600,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let (mut steps, paths, mut pages) = resolve(&url, &open, &wanted)?;
     if let Some(steps) = &steps {
         steps.view_deadline(Duration::from_secs(args.timeout))?;
+        if engines.len() > 1 {
+            steps.check_engines(&views, args.slice.is_some() || args.look)?;
+        }
     }
     if args.pad.is_some()
         && args.selector.is_none()
@@ -909,12 +933,10 @@ fn view_suffix(view: View, several_schemes: bool) -> String {
 /// The file of a capture in `engine` whose Chromium name is `path`: WebKit's ends its stem in
 /// `-webkit`, so the strips and matches named after it carry it too.
 fn engine_path(path: &Path, engine: Engine) -> PathBuf {
-    if engine.suffix().is_empty() {
-        return path.to_path_buf();
+    match engine {
+        Engine::Chromium => path.to_path_buf(),
+        Engine::Webkit => suffixed(path, "webkit"),
     }
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = path.extension().unwrap_or_default().to_string_lossy();
-    path.with_file_name(format!("{stem}{}.{extension}", engine.suffix()))
 }
 
 /// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, the query's words
@@ -1084,13 +1106,11 @@ fn sheet(plan: &Plan, paths: &[PathBuf]) -> Result<FileResult> {
     for row in 0..schemes {
         for (view, path) in plan.views.iter().zip(paths).skip(row).step_by(schemes) {
             for &engine in &engines {
-                let mut label = match scheme_name(view.dark, schemes > 1) {
+                let label = match scheme_name(view.dark, schemes > 1) {
                     Some(scheme) => format!("{} {scheme}", view.width),
                     None => view.width.to_string(),
                 };
-                if engines.len() > 1 {
-                    label = format!("{label} {}", engine.name());
-                }
+                let label = format!("{label}{}", engine_tag(plan, engine));
                 let path = engine_path(path, engine);
                 captures.push(img::Capture { path, dpr: view.dpr, label });
             }

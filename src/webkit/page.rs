@@ -124,7 +124,7 @@ impl Tab {
             set.push(json!({ "name": name, "value": value, "domain": host, "path": "/", "secure": secure, "httpOnly": http_only, "session": true, "sameSite": "Lax" }));
         }
         let params = json!({ "browserContextId": self.state.context, "cookies": set });
-        let set = self.pipe.call("Playwright.setCookies", params, self.deadline).await;
+        let set = self.pipe.call("Playwright.setCookies", params, self.deadline()).await;
         set.map_err(|error| anyhow!("[page] cookies: {error:#}"))?;
         Ok(())
     }
@@ -140,7 +140,7 @@ impl Tab {
             inner.scripts.push((id.clone(), source));
             id
         };
-        let deadline = self.deadline.max(Instant::now() + GRACE);
+        let deadline = self.deadline();
         if let Err(error) = self.bootstrap(deadline).await {
             self.state.lock().scripts.retain(|(added, _)| *added != id);
             // A WebKit that did not answer in time will not answer the rollback either.
@@ -155,7 +155,7 @@ impl Tab {
     /// Removes a script `add_script` added, so later documents no longer run it.
     pub async fn remove_script(&self, id: &str) -> Result<()> {
         self.state.lock().scripts.retain(|(added, _)| added != id);
-        self.bootstrap(self.deadline.max(Instant::now() + GRACE)).await
+        self.bootstrap(self.deadline()).await
     }
 
     /// Gives every target of the tab, a provisional one too, the bootstrap script with the
@@ -264,9 +264,7 @@ impl Tab {
         target: &str,
         expression: String,
     ) -> Result<Value, (Stop, bool)> {
-        // A script after the deadline, as `ready`'s once a busy network used the time up or a
-        // --wait-for's extra 5 s, still gets an answer, as Chromium's calls do.
-        let deadline = self.deadline.max(Instant::now() + GRACE);
+        let deadline = self.deadline();
         let call = |method, params| self.pipe.call_target(proxy, target, method, params, deadline);
         let ran = match call("Runtime.evaluate", json!({ "expression": expression })).await {
             Ok(ran) => ran,
@@ -453,20 +451,20 @@ impl Tab {
         Ok(())
     }
 
-    /// A call to the page proxy, answered by the command's deadline or within its grace.
+    /// A call to the page proxy, answered within the browser's timeout.
     async fn call_proxy(&self, method: &str, params: Value) -> Result<(), Stop> {
         let proxy = self.proxy().map_err(Stop::Failed)?;
-        let deadline = self.deadline.max(Instant::now() + GRACE);
+        let deadline = self.deadline();
         self.pipe.call_proxy(proxy, method, params, deadline).await.map_err(stop)?;
         Ok(())
     }
 
-    /// A call to the current target, answered by the command's deadline or within its grace.
+    /// A call to the current target, answered within the browser's timeout.
     async fn call_target(&self, method: &str, params: Value) -> Result<Value, Stop> {
         let proxy = self.proxy().map_err(Stop::Failed)?;
         let target = self.state.lock().current.clone();
         let target = target.ok_or_else(|| Stop::Failed(anyhow!("WebKit shows no page")))?;
-        let deadline = self.deadline.max(Instant::now() + GRACE);
+        let deadline = self.deadline();
         match self.pipe.call_target(proxy, &target, method, params, deadline).await {
             Ok(answer) => Ok(answer),
             Err(error) => Err(self.lost(&target, error).await),
@@ -482,9 +480,6 @@ static MOVES: AtomicU64 = AtomicU64::new(1);
 /// Playwright's macEditingCommands (playwright-core 1.63, coreBundle.js line 35643): a key's
 /// code after the modifiers held, then the editing commands it runs on the Mac.
 const MAC_COMMANDS: &str = include_str!("mac_commands.txt");
-
-/// How long a script kit runs past the command's deadline may take.
-const GRACE: Duration = Duration::from_secs(10);
 
 /// The pipe's error for a call WebKit did not answer by its deadline.
 const TIMED_OUT: &str = "WebKit did not answer";

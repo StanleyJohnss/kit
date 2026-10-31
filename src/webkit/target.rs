@@ -131,7 +131,8 @@ impl Browser {
             inner: Mutex::new(Inner { ready: Some(ready), ..Inner::default() }),
         });
         lock(&self.tabs).open.push(state.clone());
-        let tab = Tab { pipe: self.pipe.clone(), state, tabs: self.tabs.clone(), deadline };
+        let (pipe, tabs, timeout) = (self.pipe.clone(), self.tabs.clone(), self.timeout);
+        let tab = Tab { pipe, state, tabs, timeout };
         match tab.open(setup, readied, deadline).await {
             Ok(()) => Ok(tab),
             Err(error) => {
@@ -148,12 +149,16 @@ pub struct Tab {
     pub(super) pipe: Arc<Pipe>,
     pub(super) state: Arc<State>,
     tabs: Shared,
-    /// The browser's timeout from the page's start, which bounds the scripts kit runs in the
-    /// page, with a grace for those it runs after it.
-    pub(super) deadline: Instant,
+    /// The browser's timeout, which bounds each call kit makes about the page from its start.
+    timeout: Duration,
 }
 
 impl Tab {
+    /// The end of a call about the page that starts now.
+    pub(super) fn deadline(&self) -> Instant {
+        Instant::now() + self.timeout
+    }
+
     /// Sets the context's languages and creates the page, whose first target `start` sets up.
     async fn open(
         &self,

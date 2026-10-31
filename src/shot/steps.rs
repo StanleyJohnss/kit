@@ -12,7 +12,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::{Plan, hide_caret, screenshot, write_capture};
+use super::{Plan, engine_tag, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
 use crate::page::input::Combo;
@@ -334,6 +334,41 @@ impl Steps {
         }
     }
 
+    /// With both engines, exits 2 when a capture or, with `slicing`, a strip that one shot
+    /// writes in WebKit has the file name of another's in Chromium, as `a` in WebKit and
+    /// `a-webkit` in Chromium with one view.
+    pub fn check_engines(&self, views: &[View], slicing: bool) -> Result<()> {
+        let shots: Vec<(usize, &str)> = (self.stages.iter().flat_map(|stage| &stage.steps))
+            .filter_map(|step| match &step.action {
+                Action::Shot(name, _) => Some((step.number, name.as_str())),
+                _ => None,
+            })
+            .collect();
+        let suffixes = view_suffixes(views);
+        let stems = |engine: Engine| {
+            let named = shots.iter().flat_map(|&(number, name)| {
+                suffixes.iter().map(move |suffix| (number, name, suffix))
+            });
+            named.map(move |(number, name, suffix)| {
+                let stem = format!("{name}{suffix}{}", engine.suffix()).to_lowercase();
+                (number, name, stem)
+            })
+        };
+        for (number, name, webkit) in stems(Engine::Webkit) {
+            for (other, other_name, chromium) in stems(Engine::Chromium) {
+                let shared = chromium == webkit
+                    || (slicing && (strip_of(&chromium, &webkit) || strip_of(&webkit, &chromium)));
+                if shared {
+                    return Err(usage(format!(
+                        "--steps: step {number} (shot {name:?}) in WebKit and step {other} (shot \
+                         {other_name:?}) in Chromium write the same file"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a `shot` step names its own selector, which `--pad` grows.
     pub fn selects(&self) -> bool {
         let mut steps = self.stages.iter().flat_map(|stage| &stage.steps);
@@ -354,14 +389,7 @@ impl Steps {
 /// Reads a steps file, which the flag `flag` named. Every mistake in it exits 2 and names the
 /// step. `slice` says that each capture of the one view also writes strips named `-part1`,
 /// `-part2`…, and `mobile` that the views have touch, which `swipe` needs.
-pub fn read(
-    path: &Path,
-    flag: &str,
-    target: &str,
-    slice: bool,
-    mobile: bool,
-    both: bool,
-) -> Result<Steps> {
+pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) -> Result<Steps> {
     let file_name = path.display();
     let text = std::fs::read_to_string(path)
         .map_err(|error| usage(format!("{flag} {file_name}: {error}")))?;
@@ -465,25 +493,8 @@ pub fn read(
                 }
                 let key = name.to_lowercase();
                 // With --slice the capture `a-part1` and the first strip of `a` share a file.
-                let strip_of = |strip: &str, base: &str| {
-                    slice
-                        && strip
-                            .strip_prefix(base)
-                            .and_then(|rest| rest.strip_prefix("-part"))
-                            .is_some_and(|index| {
-                                !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
-                            })
-                };
-                // With both engines WebKit's `a` and Chromium's `a-webkit` share a file.
-                let webkit_of = |name: &str, base: &str| {
-                    both && name.strip_prefix(base) == Some(Engine::Webkit.suffix())
-                };
                 let taken = names.iter().find(|(other, _)| {
-                    *other == key
-                        || strip_of(&key, other)
-                        || strip_of(other, &key)
-                        || webkit_of(&key, other)
-                        || webkit_of(other, &key)
+                    *other == key || (slice && (strip_of(&key, other) || strip_of(other, &key)))
                 });
                 if let Some((_, taken)) = taken {
                     return Err(fail(format!("shot {name:?}: step {taken} writes the same file")));
@@ -1068,6 +1079,30 @@ fn unfollowed(stop: Stop, when: impl FnOnce() -> String) -> Stop {
     }
 }
 
+/// What each view's captures add to a shot's name before the engine's suffix: `-WIDTH` with
+/// several widths, then `-light` or `-dark` with several schemes.
+fn view_suffixes(views: &[View]) -> Vec<String> {
+    let widths: HashSet<u32> = views.iter().map(|view| view.width).collect();
+    let schemes: HashSet<bool> = views.iter().map(|view| view.dark).collect();
+    let suffix = |view: &View| {
+        let mut suffix = String::new();
+        if widths.len() > 1 {
+            suffix.push_str(&format!("-{}", view.width));
+        }
+        if schemes.len() > 1 {
+            suffix.push_str(if view.dark { "-dark" } else { "-light" });
+        }
+        suffix
+    };
+    views.iter().map(suffix).collect()
+}
+
+/// Whether `strip` is the name of one of `base`'s strips: `base-part` and digits.
+fn strip_of(strip: &str, base: &str) -> bool {
+    let index = strip.strip_prefix(base).and_then(|rest| rest.strip_prefix("-part"));
+    index.is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Runs the steps once per view in `engine` and lists the captures, checks and values. A failed
 /// step stops its stage, from one open to the next, and the other stages and views go on; a
 /// failed check stops nothing. An error that stops every view, as a selector the browser cannot
@@ -1078,11 +1113,8 @@ pub async fn run(
     steps: &Steps,
     engine: Engine,
 ) -> Result<(Vec<Entry>, Option<anyhow::Error>)> {
-    let widths: HashSet<u32> = plan.views.iter().map(|view| view.width).collect();
-    let schemes: HashSet<bool> = plan.views.iter().map(|view| view.dark).collect();
     // With two engines the lines name the engine, and each counts its own route hits.
-    let several = plan.browsers.len() > 1;
-    let tag = if several { format!(" {}", engine.name()) } else { String::new() };
+    let tag = engine_tag(plan, engine);
     for (.., route) in &steps.routes {
         route.rewind(Tally::default());
     }
@@ -1090,15 +1122,9 @@ pub async fn run(
     let dir = plan.paths.first().and_then(|path| path.parent()).unwrap_or(Path::new("."));
     let out = RefCell::new(Vec::new());
     let mut failures = Vec::new();
+    let suffixes = view_suffixes(&plan.views);
     for (index, &view) in plan.views.iter().enumerate() {
-        let mut suffix = String::new();
-        if widths.len() > 1 {
-            suffix.push_str(&format!("-{}", view.width));
-        }
-        if schemes.len() > 1 {
-            suffix.push_str(if view.dark { "-dark" } else { "-light" });
-        }
-        suffix.push_str(engine.suffix());
+        let suffix = format!("{}{}", suffixes[index], engine.suffix());
         let name = format!("{}px{}{tag}", view.width, if view.dark { " dark" } else { "" });
         let view = Cell::new(view);
         let run = Run {
@@ -1126,9 +1152,9 @@ pub async fn run(
                 view: None,
                 step: Some(*number),
                 action: Some(shown.clone()),
-                text: match several {
-                    true => format!("answered no request in {}", engine.name()),
-                    false => "answered no request".into(),
+                text: match tag.is_empty() {
+                    true => "answered no request".into(),
+                    false => format!("answered no request in{tag}"),
                 },
             }));
         }

@@ -361,8 +361,12 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--engine chromium,webkit`, comma-separated or repeated: the browser engines, Chromium by
   default, in every mode (`--pages`, `--serve`, `--compare`, which compares each engine's
   captures with the same engine's, and `--steps`). Both run one after the other under one
-  browser slot, Chromium first, each closed before the next starts, and WebKit's files end their
-  name in `-webkit`. Firefox is not an engine (the owner's decision of 2026-10-30), and like any
+  browser slot, Chromium first: kit closes its contexts in the shared Chromium, which stays
+  running under its keeper until it idles, and then starts WebKit. A failed capture or step in
+  Chromium does not keep WebKit from running; kit lists both engines' files and lines and exits
+  with the first error that has an exit code of its own, else the first, after printing the
+  other on stderr. A WebKit that fails to start ends the run after Chromium's results.
+  WebKit's files end their name in `-webkit`. Firefox is not an engine (the owner's decision of 2026-10-30), and like any
   other name exits with 2. WebKit is Playwright's build, found as Common flags say (`KIT_WEBKIT`
   or the Playwright cache); a missing one exits with 3 and the hint
   `npx playwright install webkit`. Each run starts a WebKit of its own and stops it at the end.
@@ -371,7 +375,7 @@ Flags, with what agents used in ~480 scratch scripts:
   before any browser or server starts: a `--clip` in fractions of a CSS pixel or of a device
   pixel, a view or clip wider or taller than 32767 device pixels on Linux, a `route` step with a
   3xx status, and the steps only Chromium runs (`swipe`, `drag`, `pinch`, `upload`,
-  `clipboard`, `expect-clipboard`). A full page past 32767 device pixels is known only after the
+  `clipboard`, `expect-clipboard`, `wait-response` and any step with `frame`). A full page past 32767 device pixels is known only after the
   load and fails that capture. So does a cookie of `[page] cookies` named `__Secure-`,
   `__Host-` or `__Http-` on a plain `http://` page, even on localhost, which Chromium trusts
   with them. Only the Linux build (2359, on box) has been tried; the Mac's
@@ -512,8 +516,8 @@ Flags, with what agents used in ~480 scratch scripts:
   sheet within the budget. A capture taller than its cell shows its top, and a second line of
   its label says how much in CSS pixels: `top 878 of 17192 px`. With `--pages` each page gets
   its sheet. With two engines the sheet comes after WebKit's captures and puts each width's
-  pair side by side, labelled `390 chromium` and `390 webkit`; with WebKit alone it is
-  `<name>-sheet-webkit.png`. `--sheet` does not go with `--all` or `--steps`.
+  pair side by side, labelled `390 chromium` and `390 webkit`, for each page whose captures both engines took;
+  with WebKit alone it is `<name>-sheet-webkit.png`. `--sheet` does not go with `--all` or `--steps`.
 - `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
   instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
   then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
@@ -551,8 +555,9 @@ Flags, with what agents used in ~480 scratch scripts:
   and the one after it with the later ones. WebKit's captures add `-webkit` at the end of that
   name, before the matches' and strips' parts: `index-390-webkit.png`,
   `index-390-webkit-2.png`, `index-390-webkit-part1.png`, `card-webkit.png` for `--out
-  card.png`, and a steps file's `shot` names the same way; with both engines a `shot` named
-  as another's WebKit file, such as `a-webkit` beside `a`, exits with 2. Captures and strips are
+  card.png`, and a steps file's `shot` names the same way. With both engines a `shot` whose
+  WebKit capture or strip has the file name of another's Chromium one, such as `a` beside
+  `a-webkit` with one view, or beside `a-webkit-part1` with `--slice`, exits with 2. Captures and strips are
   written like the results of `kit img`: through a temporary file, keeping the old file's
   permissions, and through your own symlinks only.
 
