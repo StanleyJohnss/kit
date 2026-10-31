@@ -350,13 +350,18 @@ fn agents(name: &str) -> String {
     format!(
         "# {name}\n\nCodex and Claude Code both read this file on top of their global \
          instructions.\n\nFor screenshots, layout, images, Gitea PRs and issues, task worktrees, \
-         dev servers, test stages and deploys use `kit` (owner/toolkit, docs/commands.md); \
-         its settings are in kit.toml.\n"
+         dev servers, test stages and deploys use `kit` ({repo}, docs/commands.md); \
+         its settings are in kit.toml.\n",
+        repo = kit_repo!()
     )
 }
 
-const KIT_TOML: &str = "# Settings of kit, the shared dev CLI (owner/toolkit, docs/commands.md).\n\
-# No [dev] yet: kit dev start guesses the server from package.json or index.html.\n";
+const KIT_TOML: &str = concat!(
+    "# Settings of kit, the shared dev CLI (",
+    kit_repo!(),
+    ", docs/commands.md).\n# No [dev] yet: kit dev start guesses the server from package.json or \
+     index.html.\n"
+);
 
 /// Appends the lines of `IGNORED` that `.gitignore` lacks, with or without their slashes, and
 /// returns them.
