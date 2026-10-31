@@ -767,11 +767,23 @@ impl Tab {
         };
         let responses = page.event_listener::<EventResponseReceived>().await?;
         let responses = responses.flat_map(move |event| {
+            // Chromium ends a fetch or XHR only once the page reads its body; its length lets
+            // Net end it when the whole body came.
+            let fetch = matches!(event.r#type, ResourceType::Fetch | ResourceType::Xhr);
+            let headers = event.response.headers.inner().as_object();
+            let length = headers.filter(|_| fetch).and_then(|headers| {
+                let (_, value) =
+                    headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))?;
+                value.as_str()?.trim().parse::<u64>().ok()
+            });
             let id = event.request_id.inner().clone();
-            futures::stream::iter([Some(response(&event.response)), Some(Event::Received(id))])
+            let length = length.map(|bytes| Event::Length { id, bytes });
+            futures::stream::iter([Some(response(&event.response)), length])
         });
-        let data = page.event_listener::<EventDataReceived>().await?;
-        let data = data.map(|event| Some(Event::Received(event.request_id.inner().clone())));
+        let data = page.event_listener::<EventDataReceived>().await?.map(|event| {
+            let bytes = u64::try_from(event.encoded_data_length).unwrap_or_default();
+            (bytes > 0).then(|| Event::Data { id: event.request_id.inner().clone(), bytes })
+        });
         // A redirect's response comes only with the request it redirects to. Chromium's own
         // redirects, such as an HSTS upgrade, say why in Non-Authoritative-Reason: no server
         // sent them.

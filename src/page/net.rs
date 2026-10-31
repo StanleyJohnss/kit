@@ -28,10 +28,18 @@ pub enum Event {
         document: bool,
     },
     Finished(String),
-    /// The response to a request, or a part of its body, came. Chromium reports a fetch's end
-    /// only once the page reads its body, so a request answered and silent for `QUIET` no
-    /// longer keeps the network busy.
-    Received(String),
+    /// The response to a `fetch` or XHR came with a Content-Length of this many bytes.
+    /// Chromium ends such a request only once the page reads its body, so one whose whole body
+    /// came (`Data`) counts as ended.
+    Length {
+        id: String,
+        bytes: u64,
+    },
+    /// This many bytes of a request's body came, as sent (encoded).
+    Data {
+        id: String,
+        bytes: u64,
+    },
     /// A request failed with a network error, such as `net::ERR_EMPTY_RESPONSE`. `document`: a
     /// document request. A failure does not name its frame, so Net keeps the error only of a
     /// request its `Request` showed to be a document request of the main frame.
@@ -66,8 +74,10 @@ pub struct Net {
     early: HashMap<String, String>,
     /// The requests in flight, with the document that made each.
     in_flight: HashMap<String, String>,
-    /// When each request in flight last got its response or a part of its body.
-    received: HashMap<String, Instant>,
+    /// The Content-Length of the fetch and XHR requests not yet ended, and the bytes of each
+    /// request's body that came, either of which may come first.
+    length: HashMap<String, u64>,
+    got: HashMap<String, u64>,
     /// The requests a route holds, which do not keep the network busy.
     held: HashSet<String>,
     /// When the set of requests that keep the network busy last changed.
@@ -86,7 +96,7 @@ impl Net {
                 // As Playwright does on a commit: the requests of the main frame's documents it
                 // replaced are over, even those whose end never comes. The new document's own,
                 // its frames' among them, may already be here.
-                let Net { current, replaced, in_flight, held, changed, received, .. } = self;
+                let Net { current, replaced, in_flight, held, changed, .. } = self;
                 if let Some((previous, _)) = current.take() {
                     replaced.insert(previous);
                 }
@@ -99,7 +109,6 @@ impl Net {
                     }
                     !over
                 });
-                received.retain(|id, _| in_flight.contains_key(id));
                 *current = Some((loader, Instant::now()));
             }
             Event::Load(loader) => drop(self.loaded.insert(loader)),
@@ -119,10 +128,13 @@ impl Net {
                 }
             }
             Event::Finished(id) => self.end(id),
-            Event::Received(id) => {
-                if self.in_flight.contains_key(&id) {
-                    self.received.insert(id, Instant::now());
-                }
+            Event::Length { id, bytes } => {
+                self.length.insert(id.clone(), bytes);
+                self.whole(id);
+            }
+            Event::Data { id, bytes } => {
+                *self.got.entry(id.clone()).or_default() += bytes;
+                self.whole(id);
             }
             Event::Failed { id, error, document } => {
                 // A request in flight but not among the documents is another frame's.
@@ -139,8 +151,17 @@ impl Net {
         }
     }
 
+    /// Ends a fetch or XHR once its whole body came, though the page has not read it.
+    fn whole(&mut self, id: String) {
+        let (Some(length), Some(got)) = (self.length.get(&id), self.got.get(&id)) else { return };
+        if got >= length && !self.ended.contains(&id) {
+            self.end(id);
+        }
+    }
+
     fn end(&mut self, id: String) {
-        self.received.remove(&id);
+        self.length.remove(&id);
+        self.got.remove(&id);
         if self.in_flight.remove(&id).is_some() {
             self.touch(&id);
         }
@@ -197,14 +218,10 @@ impl Net {
     /// How long no request but the held ones has been in flight, counted from `start` at the
     /// earliest; None while one is.
     pub fn quiet_since(&self, start: Instant) -> Option<Duration> {
-        let mut last = self.changed.map_or(start, |changed| changed.max(start));
-        for id in self.in_flight.keys().filter(|id| !self.held.contains(*id)) {
-            // An answered request counts from the last part of it that came, as one whose
-            // unread body Chromium never ends.
-            let received = self.received.get(id).filter(|at| at.elapsed() >= QUIET);
-            last = last.max(*received?);
+        if self.in_flight.keys().any(|id| !self.held.contains(id)) {
+            return None;
         }
-        Some(last.elapsed())
+        Some(self.changed.map_or(start, |changed| changed.max(start)).elapsed())
     }
 
     /// How many document requests of the main frame have started.
