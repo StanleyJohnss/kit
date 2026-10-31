@@ -30,6 +30,7 @@ mod sessions;
 mod shell;
 mod shot;
 mod site;
+mod skill;
 mod slot;
 mod slots;
 mod soundtrack;
@@ -68,6 +69,9 @@ struct Cli {
 enum Command {
     /// Show the browser, ffmpeg, tea and git kit finds, the project and the output directory.
     Doctor,
+    /// Print the kit skill for agents: what kit is, its output and exit codes, and one line per
+    /// command with its flags.
+    Skill,
     /// Screenshot a URL or a local HTML file at one or more widths and color schemes.
     Shot(shot::Args),
     /// Measure a page's layout at several widths: overflow, clipped text, wrapping buttons.
@@ -142,6 +146,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = Ctx::new(&cli).and_then(|ctx| match cli.command {
         Command::Doctor => doctor::run(&ctx),
+        Command::Skill => skill::run(&ctx),
         Command::Shot(args) => shot::run(&ctx, args),
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
@@ -199,6 +204,7 @@ impl Ctx {
             match cli.command {
                 Command::Doctor | Command::Sessions(_) => {}
                 Command::Pr(_)
+                | Command::Skill
                 | Command::Issue(_)
                 | Command::Init(_)
                 | Command::Replace(_)

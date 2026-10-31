@@ -8,6 +8,7 @@ transcript study AGENTS.md describes.
 | Command | Specification |
 | --- | --- |
 | `kit doctor`: what kit finds | [doctor.md](commands/doctor.md) |
+| `kit skill`: the skill text for agents | [skill.md](commands/skill.md) |
 | `kit shot`: screenshots | [shot.md](commands/shot.md) |
 | `kit shot --steps`: scenarios | [steps.md](commands/steps.md) |
 | `kit probe`: layout measurements | [probe.md](commands/probe.md) |
@@ -51,7 +52,7 @@ transcript study AGENTS.md describes.
   exit 2, except `kit doctor`, which reports it, `kit sessions`, which does not read it,
   `kit dev serve`, which does not look for a project, and the other commands that never read
   it, which print a warning, so a stray broken `kit.toml` in a folder does not stop them:
-  `kit pr`, `kit issue`, `kit init`, `kit replace`, `kit img`, `kit gallery`, `kit run`,
+  `kit pr`, `kit issue`, `kit skill`, `kit init`, `kit replace`, `kit img`, `kit gallery`, `kit run`,
   `kit ssh`, `kit wait`, `kit dev stop`, `kit dev ls` and `kit film`. Keys:
   - `name`: the project name, for the consent key among others;
   - `[page]`: how the browser commands open the project's pages. `kit shot` (`--steps`
