@@ -460,7 +460,7 @@ fn byte_range(range: &str, total: u64) -> Range {
 
 /// The Content-Type by extension: appdock's scripts/serve.mjs table plus media, fonts, CSV,
 /// wasm, source maps, PDF and GIF.
-fn content_type(path: &Path) -> &'static str {
+pub(crate) fn content_type(path: &Path) -> &'static str {
     let extension = path.extension().and_then(OsStr::to_str).unwrap_or_default();
     match extension.to_ascii_lowercase().as_str() {
         "html" | "htm" => "text/html; charset=utf-8",

@@ -136,7 +136,6 @@ impl Net {
 
     /// Takes a request out of the count until `release`, as a route that delays its answer
     /// does. A request held before its start is reported stays out of the count when it is.
-    #[allow(dead_code, reason = "the route step holds the requests it delays")]
     pub fn hold(&mut self, id: &str) {
         if !self.ended.contains(id) && self.held.insert(id.to_owned()) {
             self.touch_held(id);
@@ -144,7 +143,6 @@ impl Net {
     }
 
     /// Puts a request `hold` took out back into the count.
-    #[allow(dead_code, reason = "the route step holds the requests it delays")]
     pub fn release(&mut self, id: &str) {
         if self.held.remove(id) {
             self.touch_held(id);
