@@ -136,9 +136,11 @@ The actions:
   `distance = PX` (CSS pixels, at any zoom) or 3/4 of its width or height, kept inside the
   screen, then lifts it: touch and pointer events, as a carousel or a sheet takes them. It
   needs `--mobile`, which gives the page touch.
-- `drag = "CSS"` with `to = "CSS"` presses the mouse in the middle of the visible element once
-  the second one can be reached, brings that one into view, moves there in ten moves and lets
-  go, as Playwright's `dragTo` does; a move that fails lets go where the mouse got to. A
+- `drag = "CSS"` with `to = "CSS"` brings the second element into view, then the first one
+  when it is off screen, presses the mouse in the middle of the first, scrolls to the second
+  only when it is now off screen, moves there in ten moves and lets go, as Playwright's
+  `dragTo` does; a move that fails lets go where the mouse got to. The two should fit on the
+  screen together: a page that scrolls under the pressed mouse starts no HTML drag. A
   `draggable` element's HTML drag goes on as `dragenter`, `dragover` and `drop` with the data
   its `dragstart` set.
 - `pinch = "CSS"` with `scale = F` pinches at the middle of the visible element until the
