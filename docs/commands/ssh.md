@@ -31,16 +31,18 @@ together with `--`, or neither a SCRIPT nor a word after `--`, exits 2. kit's fl
   not UTF-8 and empty words included, and the login shell, which parses only `sh -s`, never sees
   them. No shell syntax applies to the words: for a pipe or `&&` pass `-- sh -c 'SCRIPT'`. A
   program that is not found exits 127 with sh's `not found`. The program's stdin is empty.
-- `--dir DIR` runs the script or program in DIR on the host. A relative DIR, or one starting
-  with `~/`, is in `$HOME`. kit puts `cd -- DIR || exit` before the rest, so a DIR that does
-  not exist or cannot be entered fails with the host's error (`sh: 1: cd: can't cd to /x`) and
-  its code before anything runs. A bash script gets `cd -- DIR || exit; { ` on its first line,
-  which bash parses with the script, so the line numbers stay. A Python script, which reads
-  itself from stdin, runs as `sh -s` that does the cd and then gives `python3 -` the script as a
-  quoted heredoc, whose delimiter `KIT_EOF` gets `_` added until no line of the script is it;
-  `interpreter` then says `sh -s`. With `--sudo` the cd runs as root too, as part of what sudo
-  runs: DIR may be one only root can enter, and `$HOME`, so a relative or `~/` DIR, is root's
-  where sudo sets HOME, as its default `env_reset` does.
+- `--dir DIR` runs the script or program in DIR on the host. A relative DIR, `~` and one
+  starting with `~/` are in `$HOME`: kit makes each an absolute path (`cd -- "$HOME"/'DIR'`), so
+  CDPATH never applies. Any other DIR starting with `~`, such as `~deploy/app`, exits 2, as an
+  empty one does. kit puts `cd -- DIR || exit; ` before the rest, so a DIR that does not exist
+  or cannot be entered fails with the host's error (`sh: 1: cd: can't cd to /x`) and its code
+  before anything runs. A bash script gets it on its first line before `{ `, which bash parses
+  with the script, so the line numbers stay. A Python script, which reads itself from stdin as
+  without `--dir`, gets the cd in the remote command, `sh -c 'cd -- DIR || exit; exec python3 -'`
+  (with the shebang's options before the `-`), which `interpreter` then shows. With `--sudo` the
+  cd runs as root too, as part of what sudo runs (`sudo -n -- sh -c '…'` for Python): DIR may
+  be one only root can enter, and `$HOME`, so a relative, `~` or `~/` DIR, is root's where sudo
+  sets HOME, as its default `env_reset` does.
 - stdout and stderr go to one file: `--out F`, a new file, else
   `ssh/ALIAS-YYYYMMDD-HHMMSS[-write][-sudo][-N].log` in kit's output directory, with ALIAS's runs of
   letters, digits and `_` joined by `-` (`deploy@web.example.com` gives

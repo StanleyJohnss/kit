@@ -28,7 +28,7 @@ use crate::img::temp_file;
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{End, Stop};
 use crate::project::{stamp, words};
-use crate::shell::quote;
+use crate::shell::{quote, quote_bytes};
 use crate::{process, tools};
 
 /// The start of the names of the pidfiles of reads' ssh, `ssh-<kit pid>-<ssh pid>`.
@@ -336,14 +336,10 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     if !host_name(&args.alias) {
         return Err(usage(format!("{:?}: not a host", args.alias)));
     }
-    if args.dir.as_deref() == Some("") {
-        return Err(usage("--dir: empty"));
-    }
-    // The cd fails with the host's error before anything else runs.
-    let cd = args.dir.as_deref().map(|dir| format!("cd -- {} || exit", dir_word(dir)));
+    let cd = cd_prefix(args.dir.as_deref())?;
     let (interpreter, input, command) = match &args.script {
         Some(path) => {
-            let (interpreter, input) = script_input(path, cd.as_deref())?;
+            let (interpreter, input) = script_input(path, &cd)?;
             (interpreter, input, None)
         }
         None => {
@@ -352,12 +348,8 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
             let words: Vec<Vec<u8>> =
                 args.command.iter().map(|word| quote_bytes(word.as_bytes())).collect();
             let line = words.join(&b' ');
-            let body = match &cd {
-                Some(cd) => [cd.as_bytes(), b"\n", &line].concat(),
-                None => line.clone(),
-            };
             let text = String::from_utf8_lossy(&line).into_owned();
-            ("sh -s".to_string(), grouped(&body), Some(text))
+            ("sh -s".to_string(), grouped(&[cd.as_bytes(), &line].concat()), Some(text))
         }
     };
     let out = args.out.clone();
@@ -383,9 +375,9 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     }
 }
 
-/// The remote command that runs the script at `path`, and the input to feed it, which runs `cd`
-/// first when given.
-fn script_input(path: &Path, cd: Option<&str>) -> Result<(String, Vec<u8>)> {
+/// The remote command that runs the script at `path`, and the input to feed it; `cd` is the
+/// `cd_prefix` to run first.
+fn script_input(path: &Path, cd: &str) -> Result<(String, Vec<u8>)> {
     let script = fs::read(path).map_err(|error| usage(format!("{}: {error}", path.display())))?;
     let interpreter = interpreter(path, &script)?;
     if interpreter.starts_with("bash") {
@@ -394,41 +386,34 @@ fn script_input(path: &Path, cd: Option<&str>) -> Result<(String, Vec<u8>)> {
         // syntax error rather than run in part. `{ ` with no newline keeps the line numbers in
         // bash's errors and `$LINENO`, and turns a shebang into a comment; so does the cd on
         // the same line, which bash parses with the group.
-        let cd = cd.map(|cd| format!("{cd}; ")).unwrap_or_default();
         return Ok((interpreter, [cd.as_bytes(), b"{ ", &script, b"\n}\n"].concat()));
     }
-    let Some(cd) = cd else {
+    if cd.is_empty() {
         return Ok((interpreter, script));
+    }
+    // Python reads its script from stdin, so the cd goes into the remote command, and the
+    // python3 it then execs reads the script unchanged.
+    Ok((format!("sh -c {}", quote(&format!("{cd}exec {interpreter}"))), script))
+}
+
+/// `cd -- DIR || exit; ` for `--dir`, or nothing without it, so a DIR that cannot be entered
+/// fails with the host's error before anything else runs. A relative DIR is in `$HOME`, as `~`
+/// and one starting with `~/` are, so all three are in root's home under a sudo that sets HOME,
+/// as its default does; the path is absolute, so CDPATH never applies. `~USER` exits 2.
+fn cd_prefix(dir: Option<&str>) -> Result<String> {
+    let Some(dir) = dir else {
+        return Ok(String::new());
     };
-    // Python reads its script from stdin, so sh runs the cd and hands python the script as a
-    // quoted heredoc, which sh passes on unchanged; the delimiter is no line of the script.
-    let mut end = "KIT_EOF".to_string();
-    while script.split(|&byte| byte == b'\n').any(|line| line == end.as_bytes()) {
-        end.push('_');
-    }
-    let newline: &[u8] = if script.is_empty() || script.ends_with(b"\n") { b"" } else { b"\n" };
-    let head = format!("{cd}\n{interpreter} <<'{end}'\n");
-    let body = [head.as_bytes(), &script, newline, end.as_bytes()].concat();
-    Ok(("sh -s".to_string(), grouped(&body)))
-}
-
-/// `--dir` as one word for the host's shell. A relative DIR is in `$HOME`, as one starting with
-/// `~/` is, so both are in root's home under a sudo that sets HOME, as its default does.
-fn dir_word(dir: &str) -> String {
-    if dir.starts_with(['/', '~']) { remote_path(dir) } else { format!("\"$HOME\"/{}", quote(dir)) }
-}
-
-/// A word that sh reads back as `bytes`: single-quoted, each `'` as `'\''`.
-fn quote_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut word = vec![b'\''];
-    for &byte in bytes {
-        match byte {
-            b'\'' => word.extend_from_slice(br"'\''"),
-            _ => word.push(byte),
+    let word = match dir.strip_prefix('~') {
+        _ if dir.is_empty() => return Err(usage("--dir: empty")),
+        Some(rest) if !rest.is_empty() && !rest.starts_with('/') => {
+            return Err(usage(format!("--dir {dir:?}: only ~ and ~/ name a home directory")));
         }
-    }
-    word.push(b'\'');
-    word
+        Some(_) => remote_path(dir),
+        None if dir.starts_with('/') => quote(dir),
+        None => format!("\"$HOME\"/{}", quote(dir)),
+    };
+    Ok(format!("cd -- {word} || exit; "))
 }
 
 /// The start of a remote command that runs the rest as root, failing where sudo would ask for
