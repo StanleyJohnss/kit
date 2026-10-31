@@ -34,6 +34,10 @@ use crate::{ssh, tools};
 /// The pidfiles of queries: `db-<kit pid>-<pid>`.
 const PREFIX: &str = "db-";
 
+/// The pidfiles of the ssh of queries on a host: `db-ssh-<kit pid>-<pid>`, which the sweep of
+/// `PREFIX` passes over, since `ssh` is no pid.
+const HOST_PREFIX: &str = "db-ssh-";
+
 /// The oldest psql kit runs: older ones take a single `-c`.
 const OLDEST_PSQL: (u32, u32) = (9, 6);
 
@@ -51,9 +55,9 @@ const REMOTE_GRACE: u64 = 4;
 /// Bytes kept free of the system's limit on a program's arguments and environment.
 const ARGS_MARGIN: usize = 16 * 1024;
 
-/// POSIX sh that prints, after `kit-limits` on a line of their own, which ssh's warnings come
-/// before, a host's limit for a program's arguments and environment, 128 KiB when getconf
-/// cannot tell, and the bytes and the entries of the environment sh passes on.
+/// POSIX sh that prints, after `kit-limits` on a line of their own, a host's limit for a
+/// program's arguments and environment, 128 KiB when getconf cannot tell, and the bytes and the
+/// entries of the environment sh passes on.
 const SIZES: &str = "printf 'kit-limits %s %s %s\\n' \"$(getconf ARG_MAX 2>/dev/null || echo \
                      131072)\" \"$(env | wc -c)\" \"$(env | wc -l)\"\n";
 
@@ -156,15 +160,20 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 
 fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     let config = ctx.project.as_ref().map(|project| &project.config.db);
-    // A flag that names where psql runs replaces both keys that do.
-    let place = args.container.is_some() || args.host.is_some();
-    let container = config.and_then(|db| db.container.as_ref()).filter(|_| !place);
-    let container = setting(args.container, container, "container")?;
-    let host = config.and_then(|db| db.host.as_ref()).filter(|_| !place);
-    let host = setting(args.host, host, "host")?;
-    if container.is_some() && host.is_some() {
-        return Err(usage("kit.toml: [db] has both host and container: keep one"));
+    if let Some(db) = config {
+        if db.container.is_some() && db.host.is_some() {
+            return Err(usage("kit.toml: [db] has both host and container: keep one"));
+        }
+        if db.os_user.is_some() && db.host.is_none() {
+            return Err(usage("kit.toml: [db] os_user needs host in [db]"));
+        }
     }
+    // A flag that names where psql runs replaces both keys that do, and os_user with them.
+    let flagged = args.container.is_some() || args.host.is_some();
+    let container = config.and_then(|db| db.container.as_ref()).filter(|_| !flagged);
+    let container = setting(args.container, container, "container")?;
+    let host = config.and_then(|db| db.host.as_ref()).filter(|_| !flagged);
+    let host = setting(args.host, host, "host")?;
     let os_user = config.and_then(|db| db.os_user.as_ref()).filter(|_| host.is_some());
     let os_user = setting(args.os_user, os_user, "os_user")?;
     if os_user.is_some() && host.is_none() {
@@ -225,14 +234,17 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     // Caught from before the first psql, so Ctrl-C stops each one kit starts, and from before
     // open_out, so one until psql starts leaves no empty --out.
     let signals = process::Signals::catch();
-    let room = check_psql(&target, &file, &limit)?;
-    let role = reader(
-        &target,
-        &file,
-        &conninfo(database.as_deref(), user.as_deref(), &limit, None),
-        &label,
-        &limit,
-    )?;
+    let asking = conninfo(database.as_deref(), user.as_deref(), &limit, None);
+    let (role, room, took) = match target {
+        Target::Host { .. } => {
+            let checks = host_checks(&target, &file, &asking, &label, &limit)?;
+            (checks.role, Some(checks.room), checks.took)
+        }
+        Target::Local | Target::Container(_) => {
+            check_psql(&target, &file, &limit)?;
+            (reader(&target, &file, &asking, &label, &limit)?, None, Duration::ZERO)
+        }
+    };
     if role.is_none() {
         eprintln!(
             "kit: warning: {label}: the role cannot take {READER}, so the SQL runs with its own \
@@ -243,8 +255,8 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     let marker = marker();
     let psql = psql(&conninfo, role, &marker, limit.seconds, &statements);
     // The longest `timeout` seconds stand in for the real ones, set below.
-    let place = host.as_deref().unwrap_or("the system");
-    check_size(&wrapped(&target, limit.seconds, psql.clone()), room, place)?;
+    let system = host.as_deref().unwrap_or("the system");
+    check_size(&wrapped(&target, limit.seconds, psql.clone()), room, system)?;
     let stem = match &target {
         Target::Local => "local".to_owned(),
         Target::Container(name) => {
@@ -257,24 +269,30 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     let stem = format!("{stem}-{}", stamp(false));
     let (path, log, unstarted) = open_out(ctx.project.as_ref(), args.out.as_deref(), "db", &stem)?;
     process::stop_orphans(PREFIX)?;
+    // The ssh a killed kit left gets its signals alone, never its group, which may hold the
+    // ProxyCommand of a ControlMaster.
+    process::stop_orphan_leaders(HOST_PREFIX)?;
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
     let (all, input) = started(&target, wrapped(&target, seconds_left(limit.end), psql))?;
     let mut command = Process::new(&file);
     command.args(&all[1..]).stdin(input).stdout(log.try_clone()?).stderr(log);
-    let runner = Program { file: &file, words: &all, cwd: &cwd, log: &path, prefix: PREFIX };
+    // On kit's timeout or a signal SIGINT first, on which local psql cancels its query, then
+    // SIGTERM, since psql lets a SIGINT pass between its `-c`s. ssh gets SIGKILL, it alone, so
+    // a ControlMaster it forked and its ProxyCommand stay; that comes after the `timeout`s on
+    // the host had their time, counted from the login, which takes about as long as the first.
+    let (prefix, stop, until) = match target {
+        Target::Host { .. } => {
+            (HOST_PREFIX, Stop::Leader, limit.stop.checked_add(took).unwrap_or(limit.stop))
+        }
+        Target::Local | Target::Container(_) => (PREFIX, Stop::Prompt, limit.stop),
+    };
+    let runner = Program { file: &file, words: &all, cwd: &cwd, log: &path, prefix };
     let mut child = runner.start(&mut command)?;
     unstarted.keep();
-    // On kit's timeout or a signal SIGINT first, on which local psql cancels its query, then
-    // SIGTERM, since psql lets a SIGINT pass between its `-c`s. ssh gets SIGKILL, and only
-    // then, so a ControlMaster it forked stays.
-    let stop = match target {
-        Target::Host { .. } => Stop::Kill,
-        Target::Local | Target::Container(_) => Stop::Prompt,
-    };
     let ran = Instant::now();
-    let (finished, forgotten) = runner.watch(&mut child, limit.stop, stop)?;
+    let (finished, forgotten) = runner.watch(&mut child, until, stop)?;
     let (status, seconds) = settle(&path, signals, finished)?;
     forgotten?;
     let capped = read_capped(&path, args.lines, None)?;
@@ -337,11 +355,16 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
         _ if timed_out => bail!("{label}: psql stopped after {}s", args.timeout),
         (_, Some(0)) => Ok(()),
         (_, Some(code)) => match &target {
-            Target::Host { host, .. } => match code {
-                255 => bail!("{label}: ssh exited with 255: no connection or login to {host}"),
-                126 | 127 => Err(missing(format!("{label}: psql or timeout not found on {host}"))),
-                _ => bail!("{label}: psql on {host} exited with {code}"),
-            },
+            Target::Host { host, .. } => {
+                let last = outcome.shown.last().map_or("", |line| line.trim());
+                match code {
+                    255 => bail!("{label}: ssh exited with 255: no connection or login to {host}"),
+                    _ => match not_found(code, last, host) {
+                        Some(error) => Err(error),
+                        None => bail!("{label}: psql on {host} exited with {code}"),
+                    },
+                }
+            }
             _ => bail!("{label}: {} exited with {code}", all[0]),
         },
         (Some(status), None) => bail!("{label}: {} {}", all[0], signalled(status)),
@@ -390,12 +413,12 @@ fn setting(flag: Option<String>, key: Option<&String>, name: &str) -> Result<Opt
 
 /// The words that run `psql` in `target` with `seconds` of `--timeout` left: psql's own on this
 /// machine; in a container `docker exec NAME`, then `timeout -s INT -k 1 SECONDS+1 timeout -s
-/// INT -k 2 SECONDS`; on a host the two `timeout`s, then `sudo -n -u OS_USER --` for an
-/// `os_user`. The `timeout`s send SIGINT at SECONDS, on which psql cancels its query, a second
-/// one a second later, since psql lets a SIGINT that comes between two `-c`s pass and cancels
-/// the next statement on the second, and SIGKILL at SECONDS+2. The outer `timeout` sends its
-/// SIGINT on to the inner one, which has begun its SIGKILL countdown by then and passes it to
-/// its process group, where sudo without a terminal leaves psql.
+/// INT -k 2 SECONDS`; on a host `sudo -n -u OS_USER --` for an `os_user`, then the two
+/// `timeout`s, which so run as the user psql runs as and may signal it. The `timeout`s send
+/// SIGINT at SECONDS, on which psql cancels its query, a second one a second later, since psql
+/// lets a SIGINT that comes between two `-c`s pass and cancels the next statement on the second,
+/// and SIGKILL at SECONDS+2. The outer `timeout` sends its SIGINT on to the inner one, which has
+/// begun its SIGKILL countdown by then and passes it to psql.
 fn wrapped(target: &Target, seconds: u64, psql: Vec<String>) -> Vec<String> {
     let (inner, outer) = (seconds.to_string(), (seconds + 1).to_string());
     let timeouts = ["timeout", "-s", "INT", "-k", "1", &outer];
@@ -405,7 +428,7 @@ fn wrapped(target: &Target, seconds: u64, psql: Vec<String>) -> Vec<String> {
         Target::Container(name) => ["docker", "exec", name].into_iter().chain(timeouts).collect(),
         Target::Host { os_user, .. } => {
             let sudo = os_user.as_deref().map(|user| ["sudo", "-n", "-u", user, "--"]);
-            timeouts.chain(sudo.into_iter().flatten()).collect()
+            sudo.into_iter().flatten().chain(timeouts).collect()
         }
     };
     words.into_iter().map(str::to_owned).chain(psql).collect()
@@ -418,15 +441,21 @@ fn started(target: &Target, words: Vec<String>) -> Result<(Vec<String>, Stdio)> 
     let Target::Host { host, .. } = target else {
         return Ok((words, Stdio::null()));
     };
-    let ssh = ["ssh", "-o", "BatchMode=yes", "-T", "--", host, "sh -s"];
-    Ok((ssh.map(str::to_owned).to_vec(), ssh::sh_input(&remote(&words))?))
+    let ssh = std::iter::once("ssh".to_owned()).chain(ssh::ssh_args(&[], host, "sh -s"));
+    Ok((ssh.collect(), ssh::sh_input(&remote(&words))?))
 }
 
-/// POSIX sh that runs `words` in place of the shell, each quoted once, so the SQL reaches psql
-/// as kit split it whatever it holds, with stdin from /dev/null.
+/// POSIX sh that runs `words` in place of the shell from `/`, which every user may enter, so
+/// psql run as another user does not warn on stderr that it cannot.
 fn remote(words: &[String]) -> String {
+    format!("cd / || exit 1\nexec {}", line(words))
+}
+
+/// `words` as one sh command, each quoted once, so the SQL reaches psql as kit split it
+/// whatever it holds, with stdin from /dev/null.
+fn line(words: &[String]) -> String {
     let words: Vec<String> = words.iter().map(|word| quote(word)).collect();
-    format!("exec {} </dev/null", words.join(" "))
+    format!("{} </dev/null", words.join(" "))
 }
 
 /// The whole seconds until `end`, at least 1: what is left of `--timeout`.
@@ -442,52 +471,14 @@ fn marker() -> String {
     format!("kit_guard_{:x}_{nanos:x}", std::process::id())
 }
 
-/// Exits 3 unless psql, run as the query will run it (in a container or on a host under
-/// `timeout`, with sudo for an `os_user`), prints a version of 9.6 or newer. A container that
-/// docker cannot run in, a host ssh cannot log in to and a sudo that asks for a password exit 1
-/// with what they said. Returns, for a host, the bytes its limit leaves for psql's arguments.
-fn check_psql(target: &Target, file: &Path, limit: &Limit) -> Result<Option<usize>> {
-    let version = vec!["psql".into(), "--version".into()];
-    let (code, text) = probe(target, file, version, SIZES, limit)?;
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
-    let mut room = None;
-    if let Target::Host { host, os_user } = target {
-        let last = lines.clone().last().unwrap_or("no output").to_owned();
-        if code == Some(255) {
-            bail!("{host}: ssh exited with 255: no connection or login: {last}");
-        }
-        let limits = lines.find_map(|line| line.strip_prefix("kit-limits "));
-        let limits = limits.unwrap_or("").split_whitespace().map_while(|n| n.parse().ok());
-        let [max, bytes, entries] = limits.collect::<Vec<usize>>()[..] else {
-            bail!("{host}: sh did not print its limits: {last}");
-        };
-        let environment = bytes + entries * std::mem::size_of::<usize>();
-        room = Some(max.saturating_sub(environment + ARGS_MARGIN));
-        match (code, os_user) {
-            (Some(0), _) => {}
-            (Some(code), Some(user)) if ssh::sudo_refused(code, Some(&last)) => bail!(
-                "{host}: sudo needs a password to run psql as {user} (sudo -n): let the login \
-                 user run psql as {user} without one, or leave out os_user"
-            ),
-            // timeout's codes for a program it cannot start, sh's, and sudo's 1.
-            (Some(126 | 127), _) => {
-                return Err(missing(format!("psql not found on {host}: {last}")));
-            }
-            (Some(1), Some(_)) if last.ends_with("command not found") => {
-                return Err(missing(format!("psql not found on {host}: {last}")));
-            }
-            (Some(code), _) => bail!("{host}: psql --version exited with {code}: {last}"),
-            (None, _) => bail!("{host}: psql --version: {last}"),
-        }
-    }
-    let first = lines.peek().copied().unwrap_or("");
-    let what = match target {
-        Target::Local => "psql".to_owned(),
-        Target::Container(name) => format!("psql in container {name}"),
-        Target::Host { host, .. } => format!("psql on {host}"),
-    };
+/// Exits 3 unless psql, run as the query will run it (in a container under `timeout`), prints
+/// a version of 9.6 or newer. A container that docker cannot run in exits 1 with docker's
+/// message.
+fn check_psql(target: &Target, file: &Path, limit: &Limit) -> Result<()> {
+    let (code, text) = probe(target, file, version_words(), limit)?;
+    let first = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
     match (code, target) {
-        (Some(0), _) | (_, Target::Host { .. }) => {}
+        (Some(0), _) => {}
         // docker exec's codes for a program it cannot start, and timeout's.
         (Some(126 | 127), Target::Container(name)) => {
             return Err(missing(format!("{name}: no psql or timeout in the container: {first}")));
@@ -495,14 +486,27 @@ fn check_psql(target: &Target, file: &Path, limit: &Limit) -> Result<Option<usiz
         (Some(code), Target::Container(name)) => {
             bail!("{name}: docker exec exited with {code}: {first}")
         }
-        (_, Target::Local) => {
+        (None, Target::Container(name)) => bail!("{name}: docker exec: {first}"),
+        (_, Target::Local | Target::Host { .. }) => {
             return Err(missing(format!(
                 "psql --version failed ({first}): {}",
                 install_hint("psql")
             )));
         }
-        (None, Target::Container(name)) => bail!("{name}: docker exec: {first}"),
     }
+    let what = match target {
+        Target::Container(name) => format!("psql in container {name}"),
+        _ => "psql".to_owned(),
+    };
+    check_version(&what, first)
+}
+
+fn version_words() -> Vec<String> {
+    vec!["psql".into(), "--version".into()]
+}
+
+/// Exits 3 unless `first`, the first line of `psql --version` from `what`, names 9.6 or newer.
+fn check_version(what: &str, first: &str) -> Result<()> {
     let number =
         first.split_whitespace().find(|word| word.starts_with(|c: char| c.is_ascii_digit()));
     let parts: Vec<u32> = number
@@ -518,7 +522,7 @@ fn check_psql(target: &Target, file: &Path, limit: &Limit) -> Result<Option<usiz
     };
     // From 10 on the first number is the major version: 18beta1 and 19devel count.
     if major >= 10 || (major, minor) >= OLDEST_PSQL {
-        return Ok(room);
+        return Ok(());
     }
     let (oldest, oldest_minor) = OLDEST_PSQL;
     Err(missing(format!(
@@ -537,6 +541,12 @@ fn reader(
     label: &str,
     limit: &Limit,
 ) -> Result<Option<&'static str>> {
+    let (code, text) = probe(target, file, role_words(conninfo), limit)?;
+    role_of(code, &text, label)
+}
+
+/// psql's words that ask for the role: see `reader`.
+fn role_words(conninfo: &str) -> Vec<String> {
     let ask = ["psql", "-X", "-q", "-w", "-A", "-t", conninfo];
     let ask = ask.into_iter().chain([
         "-c",
@@ -546,7 +556,11 @@ fn reader(
         "-c",
         "SELECT current_user",
     ]);
-    let (code, text) = probe(target, file, ask.map(str::to_owned).collect(), "", limit)?;
+    ask.map(str::to_owned).collect()
+}
+
+/// The role `reader` names from its psql's exit `code` and `text`, stdout then stderr.
+fn role_of(code: Option<i32>, text: &str, label: &str) -> Result<Option<&'static str>> {
     let mut lines = text.lines().map(str::trim);
     match (code, lines.next(), lines.next()) {
         (Some(0), _, Some(READER)) => Ok(Some(READER)),
@@ -562,31 +576,117 @@ fn reader(
     }
 }
 
-/// Runs `psql` in `target`, in a process group of its own, and returns its exit code, None
-/// after a signal, and its stdout followed by its stderr. At the end of `limit`, or on a signal
-/// kit caught, kit kills the group and fails, exiting 128 + the signal after one. On a host,
-/// `file` is ssh, sh runs `prelude` first, and stdout and stderr come in the order written.
+/// What the first ssh login to a host found.
+struct HostChecks {
+    /// As `reader` returns it.
+    role: Option<&'static str>,
+    /// The bytes the host's limit leaves for psql's arguments.
+    room: usize,
+    /// How long the login took, with kit's two psql calls: what ssh may take before the
+    /// `timeout`s on the host start.
+    took: Duration,
+}
+
+/// `check_psql` and `reader` on a host, in one ssh login: sh prints the host's limits (`SIZES`),
+/// runs `psql --version` and, when it exits 0, prints `kit-role` and runs the role's session,
+/// each as the query will run (`wrapped`). The version and the role come from stdout, what went
+/// wrong from stderr's last line: ssh's 255, a sudo that wants a password and a missing psql,
+/// `timeout` or sudo name the cause.
+fn host_checks(
+    target: &Target,
+    file: &Path,
+    conninfo: &str,
+    label: &str,
+    limit: &Limit,
+) -> Result<HostChecks> {
+    let Target::Host { host, os_user } = target else { unreachable!("host_checks runs on a host") };
+    let seconds = seconds_left(limit.end);
+    let version = line(&wrapped(target, seconds, version_words()));
+    let role = line(&wrapped(target, seconds, role_words(conninfo)));
+    let script = format!("cd / || exit 1\n{SIZES}{version} || exit $?\necho kit-role\nexec {role}");
+    let begin = Instant::now();
+    let left = limit.stop.saturating_duration_since(begin);
+    let stopped = || anyhow::anyhow!("psql stopped after {}s, before the SQL ran", limit.seconds);
+    let (code, out, errors) = match ssh::sh_apart(file, host, &script, left)? {
+        Some(Ok(answer)) => answer,
+        Some(Err(signalled)) => bail!("{host}: {signalled}"),
+        None => return Err(stopped()),
+    };
+    let took = begin.elapsed();
+    let last = errors.lines().map(str::trim).rfind(|line| !line.is_empty());
+    let last = last.unwrap_or("no output");
+    if code == 255 {
+        bail!("{host}: ssh exited with 255: no connection or login: {last}");
+    }
+    // A failure at the end of `--timeout` is `timeout`'s stop on the host.
+    if code != 0 && Instant::now() >= limit.end {
+        return Err(stopped());
+    }
+    let mut lines = out.lines().map(str::trim).filter(|line| !line.is_empty());
+    let limits = lines.find_map(|line| line.strip_prefix("kit-limits "));
+    let room = room_on(host, limits, last)?;
+    let rest: Vec<&str> = lines.collect();
+    let Some(at) = rest.iter().position(|line| *line == "kit-role") else {
+        if let Some(user) = os_user.as_deref().filter(|_| ssh::sudo_refused(code, Some(last))) {
+            bail!(
+                "{host}: sudo needs a password to run psql as {user} (sudo -n): let the login \
+                 user run timeout and psql as {user} without one, or leave out os_user"
+            );
+        }
+        if let Some(error) = not_found(code, last, host) {
+            return Err(error);
+        }
+        bail!("{host}: psql --version exited with {code}: {last}");
+    };
+    check_version(&format!("psql on {host}"), rest.first().copied().unwrap_or(""))?;
+    let text = format!("{}\n{errors}", rest[at + 1..].join("\n"));
+    let role = role_of(Some(code), &text, label)?;
+    Ok(HostChecks { role, room, took })
+}
+
+/// The bytes left for psql's arguments by `limits`, the numbers `SIZES` printed after
+/// `kit-limits`; numbers kit cannot use exit 1, quoting `last`, stderr's last line, when there
+/// are none.
+fn room_on(host: &str, limits: Option<&str>, last: &str) -> Result<usize> {
+    let numbers = limits.unwrap_or("").split_whitespace().map_while(|n| n.parse().ok());
+    let [max, bytes, entries] = numbers.collect::<Vec<usize>>()[..] else {
+        bail!("{host}: sh did not print its limits: {last}");
+    };
+    let used = entries.checked_mul(std::mem::size_of::<usize>());
+    let used = used.and_then(|used| used.checked_add(bytes)?.checked_add(ARGS_MARGIN));
+    match used.and_then(|used| max.checked_sub(used)) {
+        Some(room) => Ok(room),
+        None => bail!(
+            "{host}: sh printed limits kit cannot use: ARG_MAX {max}, an environment of {bytes} \
+             bytes in {entries} entries"
+        ),
+    }
+}
+
+/// Exit 3 naming what is missing on `host`, for sh's or timeout's 126 or 127, or sudo's 1 with
+/// `command not found`, from `last`, the last line of the output.
+fn not_found(code: i32, last: &str, host: &str) -> Option<anyhow::Error> {
+    let sudo = code == 1 && last.starts_with("sudo") && last.ends_with("command not found");
+    if !matches!(code, 126 | 127) && !sudo {
+        return None;
+    }
+    let names = ["psql", "timeout", "sudo"];
+    let name = names.into_iter().find(|name| last.contains(name));
+    let name = name.unwrap_or("psql, timeout or sudo");
+    Some(missing(format!("{name} not found on {host}: {last}")))
+}
+
+/// Runs `psql` in `target`, on this machine or in a container, in a process group of its own,
+/// and returns its exit code, None after a signal, and its stdout followed by its stderr. At the
+/// end of `limit`, or on a signal kit caught, kit kills the group and fails, exiting 128 + the
+/// signal after one.
 fn probe(
     target: &Target,
     file: &Path,
     psql: Vec<String>,
-    prelude: &str,
     limit: &Limit,
 ) -> Result<(Option<i32>, String)> {
     let words = wrapped(target, seconds_left(limit.end), psql);
-    if let Target::Host { host, .. } = target {
-        let script = format!("{prelude}{}", remote(&words));
-        let left = limit.stop.saturating_duration_since(Instant::now());
-        // A failure at the end of `--timeout` is `timeout`'s stop on the host.
-        return match ssh::sh(file, host, &[], &script, left)? {
-            Some(Ok((code, _))) if code != 0 && Instant::now() >= limit.end => {
-                bail!("psql stopped after {}s, before the SQL ran", limit.seconds)
-            }
-            Some(Ok((code, text))) => Ok((Some(code), text)),
-            Some(Err(signalled)) => bail!("{host}: {signalled}"),
-            None => bail!("psql stopped after {}s, before the SQL ran", limit.seconds),
-        };
-    }
     let mut command = Process::new(file);
     command.args(&words[1..]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = process::own_group(&mut command)
@@ -1194,7 +1294,7 @@ mod tests {
         let words = words.map(str::to_owned).collect();
         let host = Target::Host { host: "h".into(), os_user: Some("postgres".into()) };
         let all = wrapped(&host, 5, words);
-        let start = "timeout -s INT -k 1 6 timeout -s INT -k 2 5 sudo -n -u postgres --";
+        let start = "sudo -n -u postgres -- timeout -s INT -k 1 6 timeout -s INT -k 2 5";
         assert_eq!(all[..17].join(" "), start);
         // The words after sudo's, fed to sh as ssh feeds them.
         let input = crate::ssh::sh_input(&remote(&all[17..])).unwrap();

@@ -4448,33 +4448,41 @@ this machine, in a docker container or on a host over ssh, saves its whole outpu
 its first and last lines, as `kit run` does.
 
 - `[db]` in `kit.toml` gives `container`, `host`, `os_user`, `database` and `user`; each flag
-  overrides its key, and `--container` or `--host` overrides both `container` and `host`. With
-  neither a key nor one of `--container`, `--host`, `--database` and `--user` kit exits 2, and
-  so does an empty value, a container or system user name that starts with `-`, a host ssh
-  would not take as one, `os_user` without a host, or both `container` and `host` in `[db]`,
-  naming the flag or the key (`kit.toml: [db] database`). `--container C` runs
+  overrides its key, and `--container` or `--host` overrides `container` and `host` both, so
+  `--container` also leaves `os_user` out. With neither a key nor one of `--container`,
+  `--host`, `--database` and `--user` kit exits 2, and so does an empty value, a container or
+  system user name that starts with `-`, a host ssh would not take as one, `--os-user` without
+  a host, and, whatever the flags, `[db]` with both `container` and `host` or with `os_user`
+  but no `host`, naming the flag or the key (`kit.toml: [db] database`). `--container C` runs
   `docker exec C timeout ... SECONDS psql ...`; `--host H` runs psql on H (below); without
   either kit runs the `psql` on PATH, with the `PG*` variables of kit's environment. kit needs
   psql 9.6 or newer (versions such as `18beta1` count), and `timeout` in a container or on a
   host: it runs `psql --version` first, the way the query will run it, and exits 3 when psql,
-  docker, ssh or `timeout` is missing or psql is older, naming what to install (`psql not found
-  on H: ...` on a host). A container docker cannot run in exits 1 with docker's message
-  (`No such container: C`). `kit doctor` lists psql and docker. The database and the role
-  go into psql's connection string quoted, so a name with spaces or quotes stays a name.
+  docker, ssh or `timeout` is missing or psql is older, naming what to install. A container
+  docker cannot run in exits 1 with docker's message (`No such container: C`). `kit doctor`
+  lists psql and docker. The database and the role go into psql's connection string quoted,
+  so a name with spaces or quotes stays a name.
 - **On a host** kit runs `ssh -o BatchMode=yes -T -- H 'sh -s'`, as `kit ssh read` does, so
   `H` is an alias from `~/.ssh/config` or `USER@HOST` and a key without a passphrase prompt
-  logs in, and feeds sh one line through stdin: `exec`, then `timeout ... SECONDS`,
-  `sudo -n -u U --` for `--os-user U`, and psql's words, each quoted once in single quotes,
-  with stdin from `/dev/null`. The login shell only starts `sh -s`, so the SQL reaches psql as
-  kit split it whatever quotes, `$(...)`, backticks or `;` it holds. No password or other
-  secret goes on any command line: psql connects with what the host gives the login user, or
-  `U` through sudo, such as peer authentication over the local socket, `~/.pgpass` or the
-  `PG*` variables of the login's environment. sudo that wants a password fails at once (`-n`),
-  and kit exits 1 with `H: sudo needs a password to run psql as U (sudo -n): let the login user
-  run psql as U without one, or leave out os_user`. An ssh that cannot connect or log in exits
-  1 with `H: ssh exited with 255: no connection or login: ` and ssh's last line. The first ssh
-  call also asks the host for its `getconf ARG_MAX` and the size of its environment, for the
-  limit on psql's arguments below.
+  logs in, and feeds sh its commands through stdin: `cd /`, then `exec` with
+  `sudo -n -u U --` for `--os-user U`, `timeout ... SECONDS` and psql's words, each quoted once
+  in single quotes, with stdin from `/dev/null`. The login shell only starts `sh -s`, so the SQL
+  reaches psql as kit split it whatever quotes, `$(...)`, backticks or `;` it holds, and `cd /`
+  keeps psql run as `U` from warning that it cannot enter the login's home. No password or
+  other secret goes on any command line: psql connects with what the host gives the login
+  user, or `U` through sudo, such as peer authentication over the local socket, `~/.pgpass` or
+  the `PG*` variables of the login's environment. sudo runs `timeout` as `U`, so sudoers must
+  let the login user run both `timeout` and psql as `U` without a password; sudo that wants
+  one fails at once (`-n`), and kit exits 1 with `H: sudo needs a password to run psql as U
+  (sudo -n): let the login user run timeout and psql as U without one, or leave out os_user`.
+  The first ssh login does kit's checks in one go: it prints the host's `getconf ARG_MAX` and
+  the size of its environment, for the limit on psql's arguments below, runs
+  `psql --version` and, when that exits 0, the role's session (below), reading the answers
+  from stdout and what went wrong from stderr's last line. An ssh that cannot connect or log
+  in exits 1 with `H: ssh exited with 255: no connection or login: ` and ssh's last line; a
+  missing psql, `timeout` or sudo exits 3 with `psql not found on H: ` (or `timeout`, `sudo`)
+  and the host's message, in the query's run too; limits that are no numbers or leave no room
+  exit 1 with `H: sh printed limits kit cannot use: ...`. The query runs in a second login.
 - **The role is the boundary.** The connection takes the role `pg_read_all_data` from its
   start (`options='-c role=pg_read_all_data'`), so it is the session's own role, which
   `RESET ROLE` returns to; `SET ROLE NONE` would give the connecting role back, so kit refuses
@@ -4584,16 +4592,19 @@ kit: kit runs only reads: role could change the role or how the SQL is read; kit
   psql starts: they send psql SIGINT then, a second SIGINT 1 s later and SIGKILL 2 s after the
   first, and kit stops docker itself 4 s after the end of `--timeout`. Ctrl-C, SIGTERM or
   SIGHUP stop only docker: psql in the container runs on until `timeout` or the server's
-  `statement_timeout` ends it. On a host the same two `timeout`s run before sudo, which leaves
-  psql in their process group, so their signals reach psql as the user `U`; the clock starts
-  when sh runs them, after ssh logged in. kit kills ssh's process group 4 s after the end of
-  `--timeout`, and at once on Ctrl-C, SIGTERM or SIGHUP; psql on the host runs on until
-  `timeout` or the server's `statement_timeout` ends it.
+  `statement_timeout` ends it. On a host the same two `timeout`s run after sudo, as `U`, so
+  their signals reach psql; they get the seconds left of `--timeout` when kit starts the
+  query's ssh, and their clock starts when sh runs them, after ssh logged in. The query's ssh
+  has a pidfile, by which the next `kit db query` stops a left ssh alone, as `kit ssh read`
+  does. kit kills ssh alone, never its process group, where a ControlMaster's ProxyCommand may
+  run, 4 s after the end of `--timeout` plus the time the first login took, so the `timeout`s
+  on the host finish first, and at once on Ctrl-C, SIGTERM or SIGHUP; psql on the host runs on
+  until `timeout` or the server's `statement_timeout` ends it.
 - The exit code is 0 when psql exits 0, else 1 with `kit: postgres: psql exited with 1` (or
   `docker exited with 1`, or `psql on H exited with 1`) on stderr; on a host ssh's 255 exits 1
-  with `ssh exited with 255: no connection or login to H`, and a psql or `timeout` gone since
-  the first call exits 3. A run that `timeout` stopped (GNU's exit 124), or that failed after
-  `--timeout` seconds (busybox's `timeout`, in Alpine images, passes on psql's exit), prints
-  `stopped after 60s` in the summary and exits 1. `--json` prints `database`, `user`,
-  `container`, `host`, `os_user`, `role` (`pg_read_all_data` or null), `exit`, `timed_out`,
-  `seconds`, `output`, `lines`, `bytes` and the `shown` lines.
+  with `ssh exited with 255: no connection or login to H`, and a psql, `timeout` or sudo gone
+  since the first login exits 3, as there. A run that `timeout` stopped (GNU's exit 124), or
+  that failed after `--timeout` seconds (busybox's `timeout`, in Alpine images, passes on
+  psql's exit), prints `stopped after 60s` in the summary and exits 1. `--json` prints
+  `database`, `user`, `container`, `host`, `os_user`, `role` (`pg_read_all_data` or null),
+  `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes` and the `shown` lines.

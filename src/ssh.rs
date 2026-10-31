@@ -281,12 +281,44 @@ pub fn sh(
     command: &str,
     limit: Duration,
 ) -> Result<Option<Result<(i32, String), String>>> {
+    let answer = sh_with(ssh, host, options, command, true, limit)?;
+    Ok(answer.map(|answer| answer.map(|(code, stdout, _)| (code, stdout))))
+}
+
+/// What `sh_apart` got: ssh's exit code, stdout and stderr, Err with how a signal killed ssh, or
+/// None when the limit passed first.
+pub(crate) type Apart = Option<Result<(i32, String, String), String>>;
+
+/// As `sh`, with stdout and stderr apart: ssh's exit code, the stdout and the first MiB of
+/// stderr.
+pub(crate) fn sh_apart(ssh: &Path, host: &str, command: &str, limit: Duration) -> Result<Apart> {
+    sh_with(ssh, host, &[], command, false, limit)
+}
+
+/// `sh` or `sh_apart`, as `merge` says.
+fn sh_with(
+    ssh: &Path,
+    host: &str,
+    options: &[String],
+    command: &str,
+    merge: bool,
+    limit: Duration,
+) -> Result<Apart> {
     let input = sh_input(command)?;
-    let answer = exchange(ssh, host, options, "sh -s", input, true, false, limit, Stop::Leader)?;
+    let answer = exchange(ssh, host, options, "sh -s", input, merge, false, limit, Stop::Leader)?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     Ok(answer.map(|answer| match answer.status.code() {
-        Some(code) => Ok((code, String::from_utf8_lossy(&answer.stdout).into_owned())),
+        Some(code) => Ok((code, text(&answer.stdout), text(&answer.stderr))),
         None => Err(format!("ssh {}", signalled(answer.status))),
     }))
+}
+
+/// ssh's arguments, after the program, that run `command` on `host`: BatchMode, so ssh fails
+/// at once where it would ask for a password or a new host key, `options`, and no terminal.
+pub(crate) fn ssh_args(options: &[String], host: &str, command: &str) -> Vec<String> {
+    let words = ["-o", "BatchMode=yes"].map(str::to_owned).into_iter().chain(options.to_vec());
+    let end = ["-T", "--", host, command].map(str::to_owned);
+    words.chain(end).collect()
 }
 
 /// `command` as the stdin of `sh -s` (see `grouped`), from an unlinked file, which ssh reads at
@@ -905,7 +937,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let errors = file.try_clone()?;
     let mut command = Process::new(ssh);
     command
-        .args(["-o", "BatchMode=yes", "-T", "--", &job.host, &job.interpreter])
+        .args(ssh_args(&[], &job.host, &job.interpreter))
         .stdin(Stdio::piped())
         .stdout(file)
         .stderr(errors);
@@ -1091,9 +1123,7 @@ fn exchange(
         None => streams[0].1.try_clone()?,
     };
     let mut ssh = Process::new(ssh);
-    ssh.args(["-o", "BatchMode=yes"])
-        .args(options)
-        .args(["-T", "--", host, command])
+    ssh.args(ssh_args(options, host, command))
         .stdin(input)
         .stdout(streams[0].1.try_clone()?)
         .stderr(errors);
