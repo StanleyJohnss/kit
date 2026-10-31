@@ -2292,8 +2292,9 @@ const HOVER: &str = "if (!shown(element)) return null;
   return point();";
 
 /// `HOVER` that scrolls only when the middle of the element is off screen or covered, and then
-/// as little as it can, much as Playwright's scrollIntoViewIfNeeded: a drag keeps its source and drop target on screen together when
-/// they fit, since Chromium starts no drag after the page scrolled under the pressed mouse.
+/// as little as it can; in a frame it centres as `HOVER` does. A drag thereby keeps its source
+/// and drop target on screen together when they fit, since Chromium starts no drag after the
+/// page scrolled under the pressed mouse.
 const HOVER_IF_NEEDED: &str = "if (!shown(element)) return null;
   return point(true);";
 
