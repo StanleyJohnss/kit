@@ -130,15 +130,18 @@ come from the transcript study described there.
     ```
 
     `hide` is a list of CSS selectors `kit shot` hides on every capture, as with `--hide`. `pages`
-    lists the project's page paths, such as `["/", "/pricing/"]`, for `kit site check` and
-    `kit shot --pages`;
+    lists the project's page paths, such as `["/", "/pricing/"]` or `["/?scenario=main"]`, for
+    `kit site check` and `kit shot --pages`, or is `"sitemap"`, the pages of the site's
+    sitemap; any other string exits 2. `pages` in `[dev.servers.NAME]` takes its place for that
+    server;
   - `[shot]`: defaults and presets of `kit shot`;
   - `[dev]`: the dev server of `kit dev`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
     `dashes`, whether it reports dashes, `widths`, the widths it checks, `indexable`,
-    whether search engines may index the live site (by default `true`), and
+    whether search engines may index the live site (by default `true`), `skip`, the browser
+    checks it leaves out, `script`, a project's own check run in each page, and
     `[[site.expect]]`, the status and headers paths of the live site must answer;
   - `[task]`: the branch prefix, sparse patterns, bootstrap and worktrees directory of
     `kit task`;
@@ -232,7 +235,15 @@ proxy).
 `kit.toml`, the list `kit site check` reads, on the site at URL, page after page in one
 browser, with the same flags and settings for each. The pages are paths joined to URL as in
 `kit site check`, and their files are named as a target with the page's URL would name them,
-all in one directory:
+query included, all in one directory, so `/?scenario=a` and `/?scenario=b` make
+`index-scenario-a-1440.png` and `index-scenario-b-1440.png`. With `pages = "sitemap"` kit
+reads the site's `/sitemap.xml`, else `/sitemap-index.xml`, as `kit site check` does, and
+shoots the first `--max-pages N` pages it lists (100 by default), moved onto the site, with
+the same note on stderr when it lists more; `--max-pages` with listed pages is left out with
+a note, and without `--pages` exits 2. A site without a sitemap exits 1. A sitemap page whose
+name an earlier one has, such as `/a` after `/a.html`, gets `-2`, `-3`… after the name, with
+a note on stderr; on the Mac, whose disk ignores letter case, so does `/About` after
+`/about`:
 
 ```
 $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
@@ -245,14 +256,17 @@ $ kit shot --pages --base localhost:4321 --width 1440,390 --out /tmp/main
 `--base` is an `http://` or `https://` site, and `--out` is a directory; `--steps` does not go
 with `--pages`. A `--base` that is not such a site, a `kit.toml` without `pages`, a page that
 is not a path (an absolute URL or `//host` names a host, even the base's) and two pages that
-would write the same file, such as `/a/` and `/a.html`, exit with 2 before any directory is made. A page that
-fails stops the run as a failing capture does, with the page's URL in the error. A page that
+would write the same file, such as `/a/` and `/a.html`, or on the Mac `/About` and `/about`,
+exit with 2 before any directory is made. A page that fails stops the run as a failing
+capture does, with the page's URL in the error. A page that
 answers with an HTTP error status such as 404 does not fail: kit captures what the server
 sent, and Chromium's console error about the status is the line's warning.
 
 `--serve` shoots the project's dev server, `web` (the `[dev]` server of `kit dev`), or with
 `--serve=NAME` the server of `[dev.servers.NAME]`: the target is a path on it such as
-`/pricing`, `/` when there is none, and `--pages --serve` takes the server as the base. NAME
+`/pricing`, `/` when there is none, and `--pages --serve` takes the server as the base, with
+the server's `pages` in `[dev.servers.NAME]` when it has them, else `[page] pages`; the
+sitemap is read once the server answers, so its pages are checked only then. NAME
 needs the `=`, so `--serve /pricing` still names the target. When the worktree already runs
 the server, kit waits until it answers and leaves it
 running; otherwise it starts it as `kit dev start` does, waits up to 120 seconds for it, and
@@ -494,7 +508,9 @@ Flags, with what agents used in ~480 scratch scripts:
   for a dark capture and `-light` for a light one when there are several schemes. In a
   directory the name starts with the URL's path: `/` at 1440 is `index-1440.png`,
   `/docs/intro/` is `docs-intro-1440.png`, and a local `my report.v2.html` is
-  `my-report-v2-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
+  `my-report-v2-1440.png`. The query's words follow the path's, the fragment stays out:
+  `/?scenario=main` is `index-scenario-main-1440.png` and `/history?studio=empty#top` is
+  `history-studio-empty-1440.png`. Letters, digits and underscores stay, other runs become a dash, and
   the name before the width is cut to 60 characters. With `--all` each match adds `-1`, `-2`…
   in document order after that name, before the strips' `-part1`: `index-1440-1.png`, or
   `cards-1.png` for `--out cards.png`. When fewer matches than last time are written, the last
@@ -874,6 +890,33 @@ Flags:
   kit follows 256 levels below the tree's top, and a tree nested deeper ends with
   `ax: deeper levels left out`. An iframe is one node, without the tree of its document. The
   tree leaves the exit code alone.
+- `--cls` measures layout shifts after the measurements at each width: a `PerformanceObserver`
+  installed before the page's own scripts keeps the `layout-shift` entries since the
+  navigation began, and kit reads them. Then it scrolls the page to the top, also one that
+  opened scrolled to a `#fragment`, down one viewport at a time, 100 ms per step, until it
+  moves no further, and back to the top, reading the new entries after each step and 100 ms
+  after the return. With `--crops` the shifts at load are read before the crops and the
+  scroll comes after them; the shifts from the load read until the scroll starts are left
+  out, the relayouts the crops cause and the page's own shifts during the crops alike. Shifts
+  after input (`hadRecentInput`) are left out. The score is the cumulative layout
+  shift as web-vitals counts it: the largest session window of shifts less than 1 s apart and
+  within 5 s of the window's first. The line gives the score, the sums of the shifts at load
+  and on the scroll, then each shift's largest moved element with where it came, summed per
+  element and place, largest first, 10 and then `and N more`: `at load`, `at 900px` for the
+  scroll position, `back at the top` after the return
+  (`390 cls 0.15 (load 0, scroll 0.15): div.after 0.15 at 900px`); a page without shifts
+  prints `cls 0`. Values print with two decimals (three, or `<0.001`, under 0.01), and the
+  problem check takes the score as printed, so `cls 0.10` is a note and `cls 0.11` a problem.
+  Entry times come from the performance timeline, so a fake `--clock` does not change them.
+  Each read gets what is left of `--timeout`, and kit takes no scroll step with less than
+  350 ms left (the 100 ms pause and 250 ms for the read). A scroll that `--timeout` stops, as
+  an endless feed's, ends with one more read without a scroll, so the last step's shifts
+  count, and a warning (`--cls: --timeout ran out at 27000px of 28832px`, or that the scroll
+  back to the top was skipped). The read at load, and that last read, get up to 0.5 s more
+  when `--timeout` has run out, so `--cls` may end that much past it. A page whose browser has no `layout-shift` entries gets the warning
+  `--cls: the page has no layout-shift entries` and no `cls` line. Frame pacing is not
+  measured: headless Chromium has no display vsync, so its frame times say nothing about a
+  device.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
 - `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`,
@@ -889,7 +932,8 @@ Flags:
   in a list or a box translated above the page, gets none. Crops of a rotated container, and
   the scrollbar side of a right-to-left page, are approximate. Files go to
   `probe/PAGE-WIDTH-N.png` in the output directory, or to `--out DIR` (one that cannot be
-  created exits 2), and each path ends its line:
+  created exits 2), PAGE being the URL's name as `kit shot` makes it, query included
+  (`/?tab=2` is `index-tab-2`), and each path ends its line:
   `390 wraps: a.btn "Скачать для Mac" on 2 lines …/probe/pricing-390-3.png`. Each width this run
   measures first removes the `PAGE-WIDTH-N.png` files an earlier run left for that width, also
   those of another URL with the same PAGE and the `.png.part` files of a run killed while it
@@ -913,6 +957,7 @@ Each finding is a line that starts with its width:
 390 orphan: h2.title "Ваш ассистент для работы с кодом" ends with "кодом"
 390 target: a.terms "Terms" 18x16
 390 tiny text: p.legal "Все права защищены" 11px
+390 cls 0.14 (load 0.09, scroll 0.05): div.hero 0.09 at load, img.banner 0.05 at 1800px
 390 .card: div.card 16,320 328x210  font-size: 16px; padding: 24px
 1440 no problems
 ```
@@ -952,6 +997,8 @@ Problems make `kit probe` exit 1:
 - contrast: text inside a `--contrast` match under its ratio, with the ratio rounded down
   (`contrast: span.badge "Paid" 2.9:1, needs 4.5:1`). One line per box, the first 10 of all
   the selectors together.
+- cls: with `--cls`, a cumulative layout shift over 0.1 as printed, Google's limit of a good
+  one.
 - a `--select` selector that matches nothing, and a `--contrast` or `--ax-root` one
   (`contrast .mock: no element matches`, `ax-root .menu: no element matches`).
 
@@ -978,6 +1025,7 @@ Notes leave the exit code alone:
   computed `font-size` times the smaller of the horizontal and vertical `transform` and
   `scale` of the box and the boxes around it (an inline box takes none). Text inside an
   `<svg>`, which its `viewBox` scales, is left out.
+- cls: with `--cls`, a cumulative layout shift of 0.1 or less, and `cls 0` without shifts.
 - contrast: how many texts inside the `--contrast` matches were not measured (`contrast: 1
   text not measured (background image, gradient, transparent or non-plain fill)`).
 
@@ -996,8 +1044,10 @@ once, at the first width that has it. The text output shows 10 findings of a kin
 `selector`, `matched`, the count of elements it matches, `low`, with `element`, `text`,
 `ratio` and `needs`, and `unmeasured`), `selected`, with `--ax` the whole tree as `ax` (`role`,
 `name` uncut, `depth`, `states` and, when it has one, `value` uncut), `ax_cut: true` when
-levels were left out, or the `--ax-root` selector that matches nothing as `ax_unmatched`, and
-`warnings`. With
+levels were left out, or the `--ax-root` selector that matches nothing as `ax_unmatched`, with
+`--cls` the `cls` object (`score` and `shifts`, each with `value`, `at` in ms since the
+navigation began, `phase`, `load`, `scroll` or `back`, `scroll`, the page's scroll in px or
+`null` at load, and `sources`, the moved elements largest first), and `warnings`. With
 `--crops` the findings the text shows have a `crop` field with the path.
 
 ## kit img — image operations
@@ -2287,7 +2337,10 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
 - The command comes from `[dev]` in `kit.toml`: `command` is a shell command with `{port}`
   where the port goes, `ready` the path that answers 200 once the server is ready (`/` by
   default). `[dev.servers.NAME]` adds servers of the same shape, started as `kit dev start
-  NAME`; `[dev]` itself is `web`. A command without `{port}` or an unknown key exits with 2.
+  NAME`; `[dev]` itself is `web`. A server's `pages`, a list of paths or `"sitemap"` as in
+  `[page]`, are the pages `kit shot --pages --serve=NAME` and `kit site check --serve=NAME`
+  take in place of `[page] pages`; an empty `pages = []` exits 2. A command without `{port}`
+  or an unknown key exits with 2.
   ```toml
   [dev]
   command = "pnpm astro dev --port {port} --ignore-lock"
@@ -2295,6 +2348,9 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   [dev.servers.api]
   command = "uv run uvicorn app:app --port {port}"
   ready = "/health"
+  [dev.servers.studio]
+  command = "pnpm studio --port {port}"
+  pages = ["/?scenario=main", "/history?studio=empty"]
   ```
 - Without `[dev] command` kit guesses from the project: a package.json `dev` script that runs
   `astro` gets `--port {port} --ignore-lock` (Astro 7 moves itself to the background when it
@@ -2340,9 +2396,27 @@ and removes its pidfile. It never matches processes by name.
 **`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended, under
 the flock that starts take, and leaves the pidfile of a server a start is busy with; it never
-signals a process. `--json` prints the results of all three commands as structured data; for
-`start` it adds `started` (whether this call started the server) and `ready_after` (the
-seconds it took to answer, null when it was already running).
+signals a process. `--all` adds a line for every TCP listener a connection to loopback reaches
+(on 127.0.0.0/8, ::1, 0.0.0.0 or ::; `::ffff:127.0.0.1` shows as 127.0.0.1), by port and
+address, and then removes nothing: `4321 127.0.0.1 pid 777 node astro dev in /home/u/dev/appdock (kit dev web)`. The
+command line and directory are the lowest pid's of those that hold the socket, and the
+directory is shown as the nearest folder above it with `.git`, as it is when there is none,
+and as `/path (deleted)` when it was removed. The mark in parentheses is `kit dev NAME` when
+the process's group is that of a dev server, `kit browser`, `kit test`, `kit run` or `kit ssh`
+when it is that of another running process with a kit pidfile, `kit port lock` when kit's lock
+on the port is held by a process of the listener's group or of a kit group, as for a
+container's port proxy of a dev server (on Linux, from `/proc/locks`; kit never takes the lock
+to find out), `kit port lease` when
+the port has a `kit port` lease that has not ended, and `not kit` otherwise. A socket of
+another user's process has the pid `-` and neither command nor folder. On Linux kit reads
+`/proc/net/tcp` and `tcp6` and finds the pids through the `socket:[INODE]` links of its own
+processes' descriptors; on the Mac it runs `lsof`, which lists only the user's own sockets,
+and exits 3 without it (unverified on a Mac). `--json` prints the results of all three
+commands as structured data; for `start` it adds `started` (whether this call started the
+server) and `ready_after` (the seconds it took to answer, null when it was already running),
+and `ls --all` prints `{servers, listeners}` with `port`, `address`, `pid`, `command`,
+`worktree` and `kit` (null for `not kit`) for each listener, while plain `ls` keeps its array
+of servers.
 
 **`kit dev serve DIR --port P`** serves the folder DIR the way static hosting does, in the
 foreground until a signal. It is meant for `[dev] command` (`kit dev serve dist --port {port}`)
@@ -2453,7 +2527,35 @@ seconds (30 by default):
   `BatchMode=yes` unless `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` names another). A
   git call that takes longer than 15 seconds or the time left is stopped with its process
   group. A failed call shows git's first error line, and so does a stopped one before git
-  ever answered; after an answer, a stopped call leaves the last answer as what kit saw.
+  ever answered; after an answer, a stopped call leaves the last answer as what kit saw;
+- `--host ALIAS` with `--url`, `--port`, `--file` (with its markers, `--nonempty` and
+  `--tail`), `--pid` or `--gone`: the same check runs on the host (an alias from
+  `~/.ssh/config`, or `USER@HOST`) every 2 seconds, as POSIX sh that kit builds and quotes and
+  feeds to `sh -s` over ssh, as `kit ssh read` does; it only reads. Each ssh call runs with
+  `BatchMode=yes` in a process group of its own, is bounded by the time left and connects
+  within `ConnectTimeout` of at most 10 seconds; after an answer, none starts with less than
+  a second left. The checks share one connection: the first ssh starts a master
+  (`ControlMaster=auto`, its socket in `/tmp/kit-UID-ssh/`, one per wait) that ends when the
+  wait does (`ssh -O exit`, stopped after 5 seconds), or 10 seconds after its last check. A
+  check cut short by the time left or a signal kills its ssh alone, so the master and its
+  ProxyCommand stay; an ssh killed by a signal kit did not send is one failed check. The
+  checks write no pidfile: the wait first stops the ssh of reads a killed kit left.
+  The host needs curl for `--url` (sent as given, with `-g`; a request takes at most 5
+  seconds), bash's `/dev/tcp` or `nc -z` for `--port` (its 127.0.0.1 or ::1; nc also when
+  bash was built without `/dev/tcp`), awk, `tail`, `head`, `wc` and `cksum` for markers,
+  `tail` and `cut` for `--tail`, and `pgrep` with `-a`, `-f` and `-u` for `--gone`; a host
+  without one exits 3. `--file` alone tests `-e` and `-s`; the size it prints comes from
+  `stat -c`, and markers fall back to `wc -c` without it. There `--match` and `--gone` are
+  POSIX extended regular expressions (awk's and `pgrep -f`'s), and a pattern the host rejects
+  exits 2. A line ends at `\n` (a `\r` before it is dropped); a check reads at most 64 MiB,
+  and the next one goes on at once; a file that shrank, got another inode, or whose 64 bytes
+  before where the last check stopped changed is read again from its start. `--tail` prints
+  at most 2 KiB of each line. `--gone` matches the ssh user's processes, without the check's
+  own shell and its parent, sshd's session. What ssh says when it fails, such as a refused
+  connection, is what kit saw, and the wait goes on. `--until`, `--changed`, `--ref` and
+  `--quiet` with `--host` exit 2, and so does an alias that is empty, starts with `-` or holds
+  whitespace.
+  The line and `target` in `--json` start with `ALIAS: `, and `--json` adds `host`.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:
@@ -2477,6 +2579,8 @@ $ kit wait --gone 'sleep 30' --timeout 40
 /sleep 30/ no process matches /sleep 30/ after 27.1s
 $ kit wait --timeout 60 --until -- sh -c 'curl -fsS localhost:8080/health'
 sh -c curl -fsS localhost:8080/health exit 0 on run 3, last line: ok after 2.2s
+$ kit wait --host web --url http://127.0.0.1:8080/health --timeout 60
+web: http://127.0.0.1:8080/health answered 200 OK after 4.1s
 ```
 
 The line names the marker found, with its line number and text; kit exits with 0 for any
@@ -2591,7 +2695,9 @@ are, in order:
   that resolves against the site's URL, or a URL on the origin of TARGET or `--live`, whose
   path goes onto each site checked. A URL on another host, and with `--serve` a path without a
   leading slash, exit 2 before a server starts or a page loads;
-- `pages` in `[page]` of `kit.toml`, paths on TARGET;
+- `pages` in `[page]` of `kit.toml`, paths on TARGET, and with `--serve=NAME` the server's
+  `pages` in `[dev.servers.NAME]` when it has them; `pages = "sitemap"` goes on to the
+  sitemap;
 - the pages of TARGET's `/sitemap.xml`, else of `/sitemap-index.xml` and the sitemaps it lists,
   with their production host replaced by TARGET's; a gzipped sitemap is read unpacked. A
   sitemap over 50 MB, packed or unpacked (the sitemap protocol's limit), one that is not valid
@@ -2602,8 +2708,10 @@ are, in order:
   on stderr, and the same line is a warning on the first page's report, so `--json` has it. An
   index's sitemaps are read in order until `--max-pages` pages are in, and then the line says
   `lists at least N pages`; an index that lists more than 1,000 sitemaps gets the warning
-  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 with `--page`, and
-  with `[page] pages` it is left out with a note on stderr: those pages are checked whole;
+  `URL lists N sitemaps: reading the first 1000`. `--max-pages` exits 2 with `--page`. Listed
+  pages are checked whole, so `--max-pages` caps only the sites that read a sitemap: with
+  `--serve` and `--live`, when one lists pages and the other reads a sitemap, it applies to
+  the sitemap's. When no site checked reads a sitemap, it is left out with a note on stderr;
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
@@ -2616,11 +2724,18 @@ when the dev server reloads the page). The problems, one line each, after the pa
 /integrations/ duplicate: p.int-text "Route AppDock app requests for approval." 2 times
 / forbidden "beta": p "This is a beta release of the dashboard …"
 / anchor: a "Pricing" -> #pricing: no such element
+/ h1: 2 (h1.hero "Ship apps to every device", h1.x "Pricing")
+/about/ description: none
+/ img: img.logo /a/logo.png did not load
+/ link: a "Docs" -> /docs/old/: status 404
+/blog/ og:image /og/blog.png: status 404
+/ script: no pricing table
 / 360 overflow 28px: div +28
 / console error: analytics failed to load
 / axe color-contrast: main > p and 2 more: Element has insufficient color contrast of 1.91 (…
 /gone.html status 404
 /about.html no problems
+/kit-no-such-page-5f3a91c2 status 200, not 404
 kit: problems on 4 of 22 pages
 ```
 
@@ -2666,10 +2781,76 @@ kit: problems on 4 of 22 pages
 - `axe failed`: the audit itself failed, such as when the page's own axe-core is running, one
   line per message with the widths it failed at, as `axe failed (390): …`; the width's other
   checks stand;
+- `h1: none`, and `h1: N (h1.hero "…", h1.x "…")` with the first three when there are more:
+  an HTML page must render one h1 outside `[role=img]` mockups. A screen-reader h1 counts, an
+  h1 in a hidden box (a form's other states) does not;
+- `description: none`: an HTML page without `<meta name="description">` with content;
+- `img: img.logo /a/logo.png did not load`: an image whose current source fired an error
+  event and shows nothing. An SVG with only a `viewBox`, which loads with no natural width, an
+  image without a source and a lazy image that has not started loading are left out. A URL on
+  the page's origin prints as its path. On a page that replaced kit's record of failed loads,
+  a non-SVG image that finished with no natural width counts instead;
+- `link: a "Docs" -> /docs/old/: status 404`: a link (`a` or `area`, outside `[role=img]`
+  mockups, hidden or not) to the page's own origin, without its fragment, that does not
+  resolve, on each page that has it. After the browser run kit asks each distinct link once
+  over HTTP, 8 at a time, following redirects: HEAD, and GET after a HEAD that failed (a
+  timeout too) or answered 4xx or 5xx, since some servers refuse, mishandle or hang on HEAD;
+  the last answer must be 2xx. The pages the
+  browser opened with 2xx or a status it does not know, and the URLs they ended at, count as
+  links that resolve; a listed page that answered 404 or failed to open does not, so the pages
+  that link to it say so too. A page that redirected to another origin has its links checked
+  there, and they print as full URLs. A failed request prints `did not load: …`;
+- `og:image: none` and `og:image /og/card.png: status 404`, or `text/html, not an image`: an
+  HTML page's `<meta property="og:image">` must name an image that loads with an `image/*`
+  type. An image on the page's production site, the origin of `--live` or of that page's
+  `<link rel="canonical">` or `og:url`, has its path and query moved onto the origin the page
+  has, TARGET's unless it redirected, as a sitemap's URLs are, so the card a local build will
+  publish is checked there; so does an image on any origin when the page names no production
+  site and there is no `--live`. Otherwise an image on another origin, such as a CDN, is
+  fetched as it is. Each image is fetched once. An image that is not an http(s) URL, such as
+  a `data:` URL, gets `og:image data:image/png;base64,…: not an http(s) URL`, the value cut
+  to 60 characters;
+- the link, image and 404 requests send TARGET's user name and password to TARGET's origin
+  and to the same host and port upgraded from http to https, never to another host or port
+  and never from https down to http. They send `[page] cookies` where the browser would:
+  to TARGET's host at any scheme and port, and, when TARGET is https or a loopback host
+  (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
+  replayed for these requests, so a link that needs the login a setup step makes gets the
+  answer a guest gets. A GET that answers 5xx or 429, or fails to connect or send other than
+  by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
+  after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1
+  second;
+- `script: TEXT` and `script error: …`: what `[site] script` found, below;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
   `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
   `script failed: ...` when a check's script threw.
+
+After the pages, kit asks TARGET for `/kit-no-such-page-` and 8 random hex digits, which must
+answer 404 after redirects: a site that answers every path with 200, as a single-page app's
+fallback does, gets the report `/kit-no-such-page-5f3a91c2 status 200, not 404`. The report
+prints and counts as a page, with `no problems` when the site answers 404.
+
+`skip` in `[site]` leaves out the checks it names: `h1`, `description`, `images`, `links`,
+`404` and `og-image`; another name exits 2. `--live` keeps its own Open Graph check.
+
+`script` in `[site]` is a project's own check without a scratch script: the body of an async
+function, as a steps file's `js`, run in each page at each width after kit's checks, with
+`kit` holding the view (`scheme`, `width`, `height`, `mobile`). It returns the page's
+problems: a string, an array of them, or nothing (`null`, `undefined`, an empty array);
+each becomes a `script: TEXT` line, and empty strings and `null` items are left out. A script
+that throws gives `script error: TypeError: …` on that page. kit compiles it on the blank
+page first, so a syntax error exits 2 before a server starts, and so does an empty script:
+
+```toml
+[site]
+skip = ["og-image"]
+script = """
+const price = document.querySelector('[data-price]');
+if (location.pathname === '/pricing/' && !price) return 'no price on the pricing page';
+return kit.mobile && document.querySelector('.desktop-menu:not([hidden])') ? 'desktop menu on a phone' : [];
+"""
+```
 
 The text checks read the visible text of the document: text inside `[role=img]` mockups,
 `[inert]` and `aria-hidden` boxes, hidden text, text in a box under 2 px and screen-reader
@@ -2688,7 +2869,9 @@ bounds the browser slot, each sitemap and each page load.
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
 The certificate is checked on every request: an expired one, or one for another host, shows as
-`did not load`. The results come after TARGET's, one per URL, with paths on URL:
+`did not load`. Redirects are followed by hand, 10 at most: a longer chain is `did not load:
+more than 10 redirects`, and a redirect without a `Location` header `did not load: status 301
+at URL without a Location`. The results come after TARGET's, one per URL, with paths on URL:
 
 ```
 $ kit site check --live https://verifio.example
@@ -2809,6 +2992,53 @@ http://kit.test/ note: origin kit.test at 127.0.0.1
 kit: problems on 1 of 4 pages
 ```
 
+### kit site status — a status sweep over URLs
+
+`kit site status URL... [--resolve HOST:IP] [--cacert FILE] [--header 'Name: value']...
+[--method GET|HEAD] [--expect 200,410] [--timeout 10]` asks each URL once, follows its
+redirects and prints one line per URL in the order given, 8 URLs at a time, in place of a
+`curl -w` loop with `openssl` and `dig` beside it:
+
+```
+$ kit site status https://example.com http://astro.build https://expired.badssl.com/
+https://example.com/ 200 0.37s cert 2026-12-25 (56 days) 172.66.147.243
+http://astro.build/ 301 -> https://astro.build/ 200 0.59s cert 2027-01-16 (77 days) 104.18.0.156
+https://expired.badssl.com/ did not load: error sending request for url (https://expired.badssl.com/): …
+kit: 1 of 3 URLs did not load or answered 400 or above
+```
+
+A URL is `http://` or `https://`, or a host and port such as `localhost:4321/x`, which gets
+`http://`; anything else exits 2. The line holds each redirect's status and the URL it leads
+to, up to 10 redirects, then the final status, the seconds until its headers arrived, the
+final host's certificate over https with its expiry day and the days left, and the final
+host's IP. The certificate is that of the final host and port. The IP is the pinned one of
+`--resolve`, else the first address the local resolver gives within `--timeout`, looked up
+once per host name in a sweep: through the proxy, the proxy resolves the name for itself and
+may reach another address. A URL that does not load prints the redirects it followed, then
+`did not load:` and why: the request's error, `more than 10 redirects`, or `status 301 at URL
+without a Location`; `--json` keeps those redirects in `hops`. The requests are those of
+`kit site check --live`: its client and user agent, the platform's certificate check, so an
+expired certificate or one for another host does not load, and no body read. Each URL gets a
+client of its own that opens a connection with a full handshake for each request, so each
+certificate is known to belong to its host and port. `--method HEAD` sends HEAD to every hop.
+`--timeout` bounds each request and each address lookup; a lookup that timed out leaves the
+IP out for every URL that ends on the host.
+
+Redirects are always followed, so `--expect` lists final statuses, such as `200,410` for a
+sweep where removed pages must answer 410; a 301 never ends a chain. A URL that did not load,
+and a final status outside `--expect` (any status below 400 without it), exit 1 after every
+line has printed. A certificate that expires within 14 days, on the final host or a host a
+redirect passed through, is a `warning:` line after the first URL that reached that host and
+port, which leaves the exit code alone.
+`--resolve`, `--cacert` and `--header` work as in origin mode: HOST is one of the URLs' hosts,
+a bare IP pins the first URL's host, and the headers go to `https://` URLs on HOST, else on
+the first URL's host. `--json` prints an array with one object per URL: `url`, `status`, `hops`
+(`[{status, url}]`, each redirect and the URL that gave it), `final`, `seconds`,
+`certificate` (`{expires, days}`), `ip` and `error`, each `null` when it is unknown, and
+`certificates` (`[{host, expires, days}]`), the certificate of each https host the URL and
+its redirects reached, HOST:PORT on a port other than 443. A user name and password in a URL
+stay out of the output.
+
 ## kit run — builds and tests with their whole output
 
 **`run [--out F] [--timeout 540] [--lines 80] -- PROGRAM [ARGS...]`** runs a program, such as
@@ -2881,9 +3111,9 @@ cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-2
 
 ## kit test — test selection
 
-`kit test --changed | --all | --rerun-failed | --profile P [--keep-going] [--jobs N]` runs the
-project's test stages from `kit.toml` and prints one line per stage as it ends: name, `ok` or
-`FAILED`, seconds and the log, then a summary. It exits 1 when a stage failed. The models are
+`kit test --changed | --all | --rerun-failed | --profile P [--keep-going] [--jobs N] [--on ALIAS]`
+runs the project's test stages from `kit.toml` and prints one line per stage as it ends: name,
+`ok` or `FAILED`, seconds and the log, then a summary. It exits 1 when a stage failed. The models are
 `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
 (flock, a log, an exit marker).
 
@@ -3027,6 +3257,34 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   between stages or while a stage waits for its slots ends the run too, and no further stage
   starts. A timeout too large for the clock exits with 2 before anything starts, as it does in
   `kit shot` and `kit probe`.
+- `--on ALIAS` runs the stages on another host, an `~/.ssh/config` alias or `USER@HOST`. kit
+  streams `git archive` of HEAD into a new folder `${TMPDIR:-/tmp}/kit-test-XXXXXX/tree` there
+  within `--timeout`, prints `uploaded HEAD <sha12> to ALIAS:<folder>`, and runs each stage
+  over its own ssh in the project's folder of that tree, its output in the local log. Output
+  of the host's shell startup files lands in the logs too and does not disturb the upload.
+  Uncommitted changes stay here, with a warning, and the tree has no `.git`, so
+  `KIT_TEST_BASE` names a local commit only. Each stage runs in a session of its own, so the
+  host needs util-linux's `setsid -w` and `flock -w` (busybox's lack `-w`) and procps'
+  `pkill` and `pgrep`; the upload checks for `pkill`, `pgrep` and `setsid -w` and exits 3
+  naming the one missing. When the stage's shell exits, what it left anywhere in its session,
+  also in a process group of its own, gets SIGTERM, and SIGKILL if it is still there a second
+  later; then the shell writes the stage's status next to its pidfile. The stage's status is
+  the shell's: a stage killed by a signal reads `exit 137` and the like. After an ssh exit of
+  255, a dropped connection, kit asks the host once: a status written there is the stage's
+  result, and no pidfile and no status mean it never started. Otherwise, and on a timeout or
+  a signal, a second ssh sends the whole session SIGINT, SIGTERM at 3 s and SIGKILL at 5 s,
+  each while something of it is left, and the stage's shell leaves that to it. When the
+  session wrote no pidfile within 15 s, or that ssh or its pkill fails, kit warns that the
+  stage may still run and leaves the folder on the host with a warning naming it. Remote
+  stages take no test slots
+  here; `--jobs` still bounds them. `home = "temp"` makes `home-NAME` in the folder, with
+  `XDG_CACHE_HOME` and `XDG_STATE_HOME` from the host's environment or its real HOME. `lock =
+  "project"` runs the stage under `flock -w TIMEOUT` on `${TMPDIR:-/tmp}/kit-test-<hash>.lock`
+  on the host, and a lock that stays busy fails it with flock's exit 1. A picked stage with
+  `{port}`, `--on` outside git and an ALIAS ssh would read as an option exit 2; no ssh exits 3.
+  After the run kit removes the folder with `rm -rf`, only a path that is absolute and ends in
+  a `kit-test-` folder; a kit killed with SIGKILL leaves the folder and its running stages on
+  the host. The run's record names ALIAS as its `machine`, with the tree `clean`.
 - Under a failed stage's line kit prints the first 10 lines of its log that report an error,
   found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. A
   stage that timed out prints them too; a log kit cannot read prints none.
@@ -3366,7 +3624,7 @@ run, kit writes nothing and exits 1. Right before each rename kit checks the siz
 more; a change found then stops the run, and kit lists the files it wrote before it. A write
 that lands between that last check and the rename is lost.
 
-## kit ssh run, kit ssh read, kit ssh put, kit deploy
+## kit ssh run, kit ssh read, kit ssh put, kit ssh diff, kit deploy
 
 **`ssh run ALIAS SCRIPT [--write] [--sudo] [--out F] [--timeout 60] [--lines 80]`** runs a local script
 on a host. ALIAS is a host from `~/.ssh/config` or `USER@HOST`; one that is empty, starts with
@@ -3419,9 +3677,9 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   signal exits 128 + the signal. Once ssh has ended, kit puts the signals' handlers back, so a
   signal during the reading of a long log stops kit at once. On Linux ssh also dies with kit,
   so a kit killed with SIGKILL leaves no ssh behind. On the Mac such an ssh keeps running.
-  For `ssh read` and `ssh run` without `--write` it has a pidfile `ssh-<kit pid>-<ssh pid>`
-  in kit's state directory, and the next `kit ssh run` or `kit ssh read` that finds one whose
-  kit is gone sends that ssh process alone SIGTERM, then SIGKILL after 5 s, and prints
+  For `ssh read`, `ssh diff` and `ssh run` without `--write` it has a pidfile
+  `ssh-<kit pid>-<ssh pid>` in kit's state directory, and the next `kit ssh run`,
+  `kit ssh read` or `kit ssh diff` that finds one whose kit is gone sends that ssh process alone SIGTERM, then SIGKILL after 5 s, and prints
   `kit: stopped ssh-…, pid N`; a ControlMaster or `ProxyCommand` in its group goes on. When
   that ssh has already ended (always on Linux), or kit could not record its start time, kit
   only removes the pidfile. The script on the host gets no signal from this either and runs
@@ -3640,6 +3898,57 @@ $ kit ssh put web nginx.conf /etc/nginx/ --sudo
 web:/etc/nginx/nginx.conf: unchanged
 ```
 
+**`ssh diff ALIAS REMOTE [REF:]LOCAL [--lines 80] [--timeout 60]`** compares a file or
+directory on a host with the working tree or a commit, file by file, by SHA-256. It only reads
+on the host, so auto mode can take it for a read.
+
+- LOCAL is a file or directory of the working tree; in a directory kit takes the regular files
+  below it, leaving out `.git` and links. A LOCAL that does not exist but has a `:` is
+  `REF:PATH`, a path of the commit or tree REF relative to the repository root, also from a
+  sub-project, `HEAD:` for the whole tree. kit reads it from
+  `git --literal-pathspecs archive --format=tar REF -- PATH`, as `kit deploy` ships it:
+  `export-ignore`, `export-subst` and the `eol` attributes apply, and links and submodules
+  are left out. A REF git does not know, a PATH not in it or with `..`, a file PATH that
+  `export-ignore` leaves out or that is a link, and a LOCAL that is missing exit 2.
+- REMOTE is a path on the host; a relative path, or one starting with `~/`, is in the ssh
+  user's home directory. kit runs a POSIX sh script through `ssh -o BatchMode=yes -T`, so a
+  host without bash runs it too. It only reads and tests each entry itself: for a directory
+  it walks `find . -name .git -prune -o -type d -exec sh -c … \; -prune -o -type f -exec …`,
+  so it leaves out `.git` and links, reports each directory the ssh user may not list or
+  search and leaves out what is below it, reports each file the user may not read, and hashes
+  the others with one `sha256sum` per batch of find through `xargs -0` (a name with a newline,
+  a carriage return or `\` gets a call of its own); for a file it runs `sha256sum < REMOTE`.
+  The answer is NUL-separated records, so any byte in a name comes through, and paths are
+  compared as bytes. A file removed during the walk counts as missing on the host; a failure
+  of find, or a file sha256sum cannot read, exits 1 with the host's message. A REMOTE that is
+  missing makes
+  every local file `missing on host`; a REMOTE below a directory the user may not search, or
+  one it may not read, makes them `unreadable on host`. A REMOTE that is neither a file nor a
+  directory, a file against a directory either way, also one the user may not read, and a
+  host without `sha256sum` exit 1.
+- kit prints the files that are not the same, sorted by path, as `differs PATH`,
+  `missing on host PATH`, `only on host PATH` and `unreadable on host PATH`, the first
+  `--lines` of them, then `(M more; the first N shown)`, then a summary line. The local files
+  below an unreadable directory are `unreadable on host`, and so is the directory when no
+  local file is below it. A name that is not UTF-8 or holds a newline or another control
+  character is printed quoted, with `\xNN` and `\n` escapes.
+- The exit code is 0 when every file is the same, else 1. `--json` prints `host`, `remote`,
+  `local`, the counts `same`, `differ`, `missing`, `only_on_host` and `unreadable`, `seconds`
+  and `files`, every file with its `path` (bytes that are not UTF-8 replaced) and `status`
+  (`same`, `differs`, `missing`, `only-on-host`, `unreadable`). `--timeout` bounds the ssh
+  call; a timeout or a signal kills ssh's process group, and its pidfile lets the next
+  `kit ssh run`, `read` or `diff` stop an ssh a killed kit left, as for `ssh read`. When ssh exits 255, kit
+  prints ssh's error lines before `no connection or login`.
+
+```
+$ kit ssh diff web /srv/app/current/server HEAD:server
+differs index.js
+missing on host lib/mail.js
+only on host public/robots.txt
+web:/srv/app/current/server vs HEAD:server: 40 same, 1 differ, 1 missing, 1 only on host
+kit: web:/srv/app/current/server: 3 of 43 files not the same as HEAD:server
+```
+
 **`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
 release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
 **`deploy list`** prints the releases, oldest first, with ` live` after the live one and
@@ -3662,6 +3971,8 @@ shared = [".env", "data"]       # links in each release to the same paths in sha
 keep = 5                        # releases kept, the default
 after = "systemctl reload app"  # run on the host in current after a switch
 health = "https://app.example/health"
+# health_resolve = "127.0.0.1"  # check on the host, app.example pinned to this IP as the host sees it
+# health_cacert = "origin-ca.pem"  # CA file beside the platform's; pinned, curl may trust it alone
 ```
 
 ```
@@ -3788,8 +4099,35 @@ removed old release 20261027T110312Z-0c9a7e1
    one call; when that call fails, kit warns that the output stays in `runs/ID.out`, `.after`
    and `.back-after` on the host until a later deploy, on stderr and in the log, and when kit
    stops following without it, its message names those files. Once the host is
-   ready, the health URL must answer with a 2xx status, asked every 200 ms through the proxy
-   until `--timeout`, as `kit wait` does; kit then writes `ok`, or `abort` when the check
+   ready, the health URL must answer with a 2xx status, asked every 200 ms until `--timeout`,
+   following redirects. Without `health_resolve`, kit asks it from its own machine through
+   the proxy, as `kit wait` does; `health_cacert` (a PEM file, relative to the project root,
+   under `~/` or absolute) then adds its CA certificates to the platform's, such as a
+   Cloudflare Origin CA. `health_resolve` (an IPv4 or IPv6 address, IPv6 bare or in
+   brackets) checks an origin behind a CDN: a proxy picks the address by the host's name,
+   and from box it covers every public IP, so the deploy host asks instead, over ssh, with
+   `curl --connect-to HOST::IP:` (IP for HOST on any port); an ssh call that fails is tried
+   again after 200 ms, doubling up to 2 s, until `--timeout`. The IP is the origin as the host sees it: `127.0.0.1`
+   is the host's own server. An answer counts only from IP on the port of the URL it came
+   from: a proxy that the host's environment sets, which curl follows, or a redirect to
+   another host fails the check at once, `curl reached 127.0.0.1 port 3128, not the pinned
+   IP (a proxy on the host, or a redirect to another host)`, and the host switches back as
+   for any failed check: redirects must stay on the pinned host. With `health_cacert` too, kit sends the CA file to the host, which
+   keeps it in a temporary file for curl's `--cacert` until the check ends. Some curl builds
+   (OpenSSL's among them) then trust that file alone instead of the default bundle, so it
+   must hold every root the pinned host's chain needs. The
+   line, the log and `health` in `--json` then start with
+   `origin HOST at IP (on the host)`:
+   `https://app.example/health: origin app.example at 127.0.0.1 (on the host): answered 200`.
+   A host without curl 7.49 or newer, the first with `--connect-to`, refuses a pinned deploy
+   or rollback at the lock call (step 1), before the build, and kit exits 3 with
+   `health_resolve needs curl 7.49 or newer on the host, …; it has curl 7.29`. When kit.toml is
+   read, a `health` that is not an http(s) URL, a `health_resolve` that is not an IP or whose
+   URL has an IP for a host, either key without `health` and `health_cacert` with an
+   `http://` URL exit 2; a CA file that cannot be read, holds no certificate or a bad one
+   exits 2 when a deploy or rollback starts, before any step, and `deploy list` and
+   `deploy unlock` never read it. kit then
+   writes `ok`, or `abort` when the check
    failed, and `ok` without a `health` URL; a write that fails is tried again every second
    while the host waits for it, and one whose connection dropped after the host took it
    counts as written. Then kit waits for the final line and prints what the host did: the
@@ -3894,6 +4232,7 @@ needs:
   uses `mv -h`;
 - `setsid` (util-linux, BusyBox) or perl when `after` is set, to stop `after` past
   `--timeout`;
+- curl 7.49 or newer when `health_resolve` is set, to ask the pinned health URL;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with
   `KillUserProcesses=yes` kills the transaction with the session, and kit then reports that it
   ended without a result.

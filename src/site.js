@@ -1,12 +1,13 @@
 // kit site check's checks of the page as it is now, a function of the forbidden words (a
 // `/…/flags` entry is a regular expression), the allowed phrases, the excluded selectors and
-// whether dashes are problems, and of sronly.js's test. It returns the response status (0 when
-// the browser does not know it, as for file://), the URL the page ended at after redirects,
-// without its fragment, and one line per problem, or `{invalid}` for a setting it cannot use,
-// which kit asks about on a blank page first. The text checks read visible text only: hidden and
-// screen-reader text, [role=img] mockups, [inert] and aria-hidden boxes and the excluded
-// selectors are left out.
-(({ forbidden, allow, exclude, dashes }, sronly) => {
+// whether dashes are problems, the checks `[site] skip` turns off, and of sronly.js's test. It
+// returns the response status (0 when the browser does not know it, as for file://), the URL the
+// page ended at after redirects, without its fragment, one line per problem, the page's
+// same-origin links as [href, link] and its Open Graph image ('' for none), which kit fetches
+// afterwards, or `{invalid}` for a setting it cannot use, which kit asks about on a blank page
+// first. The text checks read visible text only: hidden and screen-reader text, [role=img]
+// mockups, [inert] and aria-hidden boxes and the excluded selectors are left out.
+(({ forbidden, allow, exclude, dashes, skip }, sronly) => {
   const excluded = exclude.join(', ');
   const silent = ['script, style, noscript, template, [role=img], [inert], [aria-hidden=true]', ...exclude].join(', ');
   // Each selector alone names the bad one; the whole list catches one that breaks its neighbours.
@@ -171,5 +172,64 @@
     if (id.toLowerCase() === 'top' || document.getElementById(id) || named) continue;
     problems.push(`anchor: ${name(link)} ${quoted(line(link.textContent))} -> #${hash}: no such element`);
   }
-  return { status, url: here, problems };
+
+  // The smoke checks of an HTML page: one rendered h1 outside [role=img] mockups (a
+  // screen-reader h1 counts, a form's hidden states do not), a description, and images whose
+  // current source failed to load, which kit's FAILED_IMAGES script records: an SVG with only a
+  // viewBox loads with no natural width. A path stands for a URL on this origin.
+  const html = ['text/html', 'application/xhtml+xml'].includes(document.contentType);
+  const shortened = (href) => {
+    const url = URL.parse(href);
+    return url?.origin === location.origin ? url.pathname + url.search : href;
+  };
+  if (html && !skip.includes('h1')) {
+    const headings = [...document.querySelectorAll('h1')].filter(
+      (h1) => !h1.closest('[role=img]') && h1.checkVisibility({ visibilityProperty: true }),
+    );
+    const named = headings.slice(0, 3).map((h1) => `${name(h1)} ${quoted(around(line(h1.textContent), 0))}`);
+    if (headings.length > 3) named.push(`${headings.length - 3} more`);
+    if (!headings.length) problems.push('h1: none');
+    if (headings.length > 1) problems.push(`h1: ${headings.length} (${named.join(', ')})`);
+  }
+  const description = document.querySelector('meta[name="description" i]')?.content.trim();
+  if (html && !skip.includes('description') && !description) problems.push('description: none');
+  if (html && !skip.includes('images')) {
+    const failed = globalThis[Symbol.for('kit.failed-images')];
+    // Without kit's record, as when the page replaced it, an image that finished with no width
+    // counts unless it is an SVG.
+    const svg = (src) => /^data:image\/svg/i.test(src) || /\.svg$/i.test(URL.parse(src)?.pathname ?? '');
+    const broken = (image) => (failed ? failed.has(image) : !svg(image.currentSrc));
+    for (const image of document.images) {
+      if (!image.currentSrc || !image.complete || image.naturalWidth > 0 || !broken(image)) continue;
+      problems.push(`img: ${name(image)} ${shortened(image.currentSrc)} did not load`);
+    }
+  }
+  // Links in [role=img] mockups go nowhere on purpose.
+  const targets = [];
+  if (html && !skip.includes('links')) {
+    const found = new Set();
+    for (const link of document.querySelectorAll('a[href], area[href]')) {
+      const url = URL.parse(link.getAttribute('href'), document.baseURI);
+      if (!url || url.origin !== location.origin || link.closest('[role=img]')) continue;
+      const href = page(url.href);
+      if (found.has(href)) continue;
+      found.add(href);
+      targets.push([href, `${name(link)} ${quoted(around(line(link.textContent), 0))}`]);
+    }
+  }
+  // The Open Graph image, and the origins the page names as its production site (canonical
+  // and og:url), whose images kit moves onto the site checked.
+  let og = null;
+  const home = [];
+  if (html && !skip.includes('og-image')) {
+    const content = document.querySelector('meta[property="og:image" i]')?.content.trim() ?? '';
+    og = content && (URL.parse(content, document.baseURI)?.href ?? content);
+    const canonical = document.querySelector('link[rel~="canonical" i]')?.href;
+    const site = document.querySelector('meta[property="og:url" i]')?.content.trim();
+    for (const href of [canonical, site]) {
+      const origin = href && URL.parse(href, document.baseURI)?.origin;
+      if (origin && origin !== 'null') home.push(origin);
+    }
+  }
+  return { status, url: here, problems, links: targets, og, home };
 })

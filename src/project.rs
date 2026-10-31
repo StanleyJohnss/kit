@@ -200,6 +200,11 @@ pub fn root_hash(root: &Path) -> String {
     format!("{:016x}", crate::dev::fnv1a(root.as_os_str().as_bytes()))
 }
 
+/// The nearest folder at or above `dir` with `.git`: the top of its repository or worktree.
+pub fn repo_top(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|dir| dir.join(".git").symlink_metadata().is_ok())
+}
+
 /// The letters, digits and underscores of `text`, with a dash between the runs: a file name.
 pub fn words(text: &str) -> String {
     let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
@@ -425,6 +430,14 @@ fn private_dir(dir: &Path) -> Result<()> {
         bail!("{} is not a private directory of this user: remove it or pass --out", dir.display());
     }
     Ok(())
+}
+
+/// `/tmp/kit-<uid>-ssh`, private to this user, for ssh's control sockets: a socket's path must
+/// stay under 104 bytes, which the Mac's temporary directory leaves too little room for.
+pub fn socket_dir() -> Result<PathBuf> {
+    let dir = PathBuf::from(format!("/tmp/kit-{}-ssh", uid()));
+    private_dir(&dir)?;
+    Ok(dir)
 }
 
 pub fn uid() -> u32 {

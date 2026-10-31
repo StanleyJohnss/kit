@@ -518,6 +518,9 @@ pub enum Stop {
     /// SIGKILL to the group at once on a timeout, a signal or an error, and to what the leader
     /// left behind after it exits, so a check that runs again and again leaves nothing running.
     Sweep,
+    /// SIGKILL to the leader alone on a timeout, a signal or an error, and nothing else in its
+    /// group, as the ControlMaster an ssh forked and its ProxyCommand, which later ssh calls use.
+    Leader,
 }
 
 /// Waits for the group's leader, `child`, until `deadline` or a signal, then ends its process
@@ -535,7 +538,13 @@ pub fn finish(
     let exited = matches!(end, Ok(End::Exited));
     let status = match (stop, exited) {
         (Stop::Grace | Stop::Leave, false) => stop_group(child),
-        (Stop::Kill | Stop::Leave, true) => {
+        (Stop::Kill | Stop::Leave | Stop::Leader, true) => {
+            child.wait().with_context(|| format!("waiting for pid {pid}"))
+        }
+        // Not reaped yet, the pid is still the leader's.
+        (Stop::Leader, false) => {
+            // SAFETY: kill has no memory effects.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
             child.wait().with_context(|| format!("waiting for pid {pid}"))
         }
         // Not reaped yet, the leader still names its group: end the group, what the leader
@@ -648,11 +657,21 @@ fn ladder(pgid: i32, mut ended: impl FnMut() -> Result<bool>) -> Result<bool> {
 /// Waits until the process, kit's child, exits, `deadline` passes or kit gets a signal, without
 /// reaping it. Without a deadline only an exit or a signal ends the wait.
 pub(crate) fn wait(pid: libc::pid_t, deadline: Option<Instant>) -> Result<End> {
+    wait_with(pid, deadline, true)
+}
+
+/// As `wait`; unless `interruptible`, a signal kit caught does not end the wait, as for a
+/// process that cleans up after one.
+pub(crate) fn wait_with(
+    pid: libc::pid_t,
+    deadline: Option<Instant>,
+    interruptible: bool,
+) -> Result<End> {
     loop {
         if exited(pid)? {
             return Ok(End::Exited);
         }
-        if interrupted() != 0 {
+        if interruptible && interrupted() != 0 {
             return Ok(End::Interrupted);
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {

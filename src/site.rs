@@ -1,26 +1,29 @@
 //! `kit site check`: every page of a site, from `[page] pages` in kit.toml or the sitemap, at
 //! several widths and checked the way the projects' smoke tests check them: the response, page
 //! and console errors, sideways overflow, the text (dashes, forbidden words, identical blocks,
-//! header links to missing anchors) and accessibility by axe-core. `--live` checks a
-//! production site over HTTP, in `live.rs`.
+//! header links to missing anchors), accessibility by axe-core, the smoke checks (one h1, a
+//! description, images, internal links, the Open Graph image, the 404 page) and the project's
+//! own `[site] script`. `--live` checks a production site over HTTP, in `live.rs`. `kit site
+//! status` sweeps URLs, in `status.rs`.
 
 mod expect;
 mod live;
+mod status;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::MultiGzDecoder;
-use reqwest::header::{ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
+use reqwest::Method;
+use reqwest::header::{ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::output::{Fail, missing, print_json, short, usage};
+use crate::output::{Fail, cut, missing, print_json, short, usage};
 use crate::page::{self, Engine, Load, Setup, Stop, evaluate};
 use crate::{dev, origin, probe, process, slot, tools};
 
@@ -74,19 +77,35 @@ const SITEMAP_BYTES: u64 = 50 << 20;
 
 /// The sitemap pages the browser checks by default: each costs a visit per width under one
 /// browser slot.
-const MAX_PAGES: usize = 100;
+pub(crate) const MAX_PAGES: usize = 100;
 
 /// The most sitemaps of an index kit reads.
 const MAX_SITEMAPS: usize = 1000;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Check every page of a site: the response, errors, sideways overflow, the text and
-    /// accessibility by axe; with --live, a production site over HTTP, alone or after TARGET.
+    /// Check every page of a site: the response, errors, sideways overflow, the text,
+    /// accessibility by axe, the h1, description, images, links, Open Graph image and 404 page;
+    /// with --live, a production site over HTTP, alone or after TARGET.
     Check(Args),
+    /// Each URL's final status after its redirects, the time, the certificate and the IP, 8
+    /// URLs at a time; exit 1 when one did not load or answered outside --expect.
+    Status(status::Args),
 }
 
 #[derive(clap::Args)]
+#[command(mut_arg("resolve", |arg| arg.requires("live").help(
+    "Reach --live's host directly at IP, the origin behind its CDN, such as \
+     example.com:203.0.113.7, example.com:[2001:db8::7] or the bare IP; SNI, the certificate \
+     and Host stay the host's. IP must be loopback or one NO_PROXY covers"
+)))]
+#[command(mut_arg("cacert", |arg| arg.requires("live").help(
+    "A PEM file of CA certificates trusted beside the platform's for --live, such as a \
+     Cloudflare Origin CA"
+)))]
+#[command(mut_arg("header", |arg| arg.requires("live").help(
+    "A header sent to --live's host only, as 'Name: value'; repeat it for more"
+)))]
 pub struct Args {
     /// The site, such as localhost:4321 or https://example.com; optional with --live.
     #[arg(required_unless_present_any = ["live", "serve"], conflicts_with = "serve")]
@@ -100,18 +119,9 @@ pub struct Args {
     /// robots.txt, the sitemap, noindex and Open Graph images.
     #[arg(long, value_name = "URL")]
     live: Option<String>,
-    /// Reach --live's host directly at IP, the origin behind its CDN, such as
-    /// example.com:203.0.113.7, example.com:[2001:db8::7] or the bare IP; SNI, the certificate
-    /// and Host stay the host's. IP must be loopback or one NO_PROXY covers.
-    #[arg(long, value_name = "HOST:IP", requires = "live")]
-    resolve: Option<String>,
-    /// A PEM file of CA certificates trusted beside the platform's for --live, such as a
-    /// Cloudflare Origin CA.
-    #[arg(long, value_name = "FILE", requires = "live")]
-    cacert: Option<PathBuf>,
-    /// A header sent to --live's host only, as 'Name: value'; repeat it for more.
-    #[arg(long, value_name = "HEADER", requires = "live")]
-    header: Vec<String>,
+    /// --live's origin mode.
+    #[command(flatten)]
+    origin: origin::Args,
     /// A page to check, a path or a URL on the site, in place of [page] pages and the sitemap;
     /// repeat it for more pages.
     #[arg(long, value_name = "PATH")]
@@ -162,6 +172,47 @@ pub struct SiteConfig {
     /// `[[site.expect]]`: the status and headers paths of the live site must answer.
     #[serde(default)]
     expect: Vec<expect::Expect>,
+    /// The browser checks to leave out.
+    #[serde(default)]
+    skip: Vec<Smoke>,
+    /// The body of an async function of `kit` run in each page at each width, which returns
+    /// the page's problems as strings.
+    script: Option<String>,
+}
+
+/// A check `[site] skip` turns off, by the name it has there.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Smoke {
+    H1,
+    Description,
+    Images,
+    Links,
+    #[serde(rename = "404")]
+    NotFound,
+    OgImage,
+}
+
+/// The page asked for to see the site's 404, with a random end.
+const NO_SUCH_PAGE: &str = "/kit-no-such-page-";
+
+/// Links, Open Graph images and the 404 page fetched at once.
+const FETCHES: usize = 8;
+
+/// The `[site] script` hatch at one view: its problems as `script: …` lines, nothing for null
+/// or undefined, and `script error: …` when it throws.
+fn hatch(body: &str, view: View) -> String {
+    format!(
+        "(async (kit) => {{\n{body}\n}})({}).then(
+  (value) => (Array.isArray(value) ? value : [value])
+    .filter((line) => line != null)
+    .map(String)
+    .filter((line) => line.trim())
+    .map((line) => `script: ${{line}}`),
+  (error) => [`script error: ${{error}}`],
+)",
+        view.kit()
+    )
 }
 
 /// The script's answer: what it finds at one width, or exit 2 for `{invalid}`, a setting it
@@ -182,7 +233,35 @@ struct Checked {
     /// Where the page ended up after redirects, without the fragment.
     url: String,
     problems: Vec<String>,
+    /// The same-origin links as [href, the link as a problem names it].
+    links: Vec<(String, String)>,
+    /// The Open Graph image, empty for none; None when not asked or not an HTML page.
+    og: Option<String>,
+    /// The origins of the page's canonical link and og:url, its production site.
+    home: Vec<String>,
 }
+
+/// What a page's widths give to fetch after the browser run: each link with the first link
+/// to it, the Open Graph image, the origins the page names as its production site, the URLs
+/// it answered at with 2xx or an unknown status, which resolve, and where it ended up, after
+/// a redirect to another origin too.
+#[derive(Default)]
+struct Found {
+    links: Vec<(String, String)>,
+    og: Option<String>,
+    home: Vec<String>,
+    loaded: Vec<String>,
+    at: Option<Url>,
+}
+
+/// An init script that records the images whose current source failed to load, by the error
+/// events that reach the window in the capture phase; a later load takes one off.
+const FAILED_IMAGES: &str = r#"(() => {
+  const failed = (globalThis[Symbol.for('kit.failed-images')] ??= new WeakSet());
+  const image = (event) => event.target instanceof HTMLImageElement && event.target;
+  addEventListener('error', (event) => image(event) && failed.add(event.target), true);
+  addEventListener('load', (event) => image(event) && failed.delete(event.target), true);
+})()"#;
 
 /// One page and what its widths found, each problem and warning once.
 #[derive(Serialize)]
@@ -210,24 +289,33 @@ impl Report {
     }
 }
 
-pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
+pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    let args = match command {
+        Command::Check(args) => args,
+        Command::Status(args) => return status::run(ctx, args),
+    };
     let target = args.target.as_deref().map(site_url).transpose()?;
     let live = args.live.as_deref().map(|live| {
         let url = Url::parse(live).ok().filter(|url| url.scheme() == "https");
         url.ok_or_else(|| usage(format!("--live {live}: not an https:// URL")))
     });
     let live = live.transpose()?;
-    let origin = live.as_ref().map(|live| {
-        let cacert = args.cacert.as_deref();
-        origin::Origin::parse(live, args.resolve.as_deref(), cacert, &args.header)
-    });
-    let origin = origin.transpose()?;
+    let origin = live.as_ref().map(|live| args.origin.origin(live)).transpose()?;
     let browsed = target.is_some() || args.serve.is_some();
     if !args.width.is_empty() && !browsed {
         return Err(usage("--width goes with TARGET or --serve"));
     }
     let config = ctx.project.as_ref().map(|project| &project.config);
-    let listed = config.map_or(&[][..], |config| &config.page.pages);
+    let listed = config.map_or(&[][..], |config| config.page.pages.listed());
+    // `--serve=NAME` takes the server's pages, else `[page] pages`.
+    let project = ctx.project.as_ref();
+    let (served_listed, served_from) = match (&args.serve, project) {
+        (Some(name), Some(project)) => {
+            let (pages, from) = dev::pages(project, name);
+            (pages.listed(), from)
+        }
+        _ => (listed, "[page] pages".into()),
+    };
     // Everything is checked before a server starts or a page loads.
     let locale = page::locale(ctx.project.as_ref(), &args.time)?;
     let sites: Vec<&Url> = target.iter().chain(&live).collect();
@@ -235,8 +323,14 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     if args.max_pages.is_some() && !paths.is_empty() {
         return Err(usage("--max-pages caps a sitemap's pages: these come from --page"));
     }
-    if args.max_pages.is_some() && !listed.is_empty() {
-        eprintln!("kit: --max-pages left out: [page] pages lists the pages, all checked");
+    // The note only when no site checked reads a sitemap: the server takes its own list with
+    // --serve, TARGET and --live take `[page] pages`.
+    let served_lists = args.serve.is_none() || !served_listed.is_empty();
+    let others_list = (target.is_none() && live.is_none()) || !listed.is_empty();
+    let any = args.serve.is_some() || target.is_some() || live.is_some();
+    if args.max_pages.is_some() && any && served_lists && others_list {
+        let from = if args.serve.is_some() { served_from.as_str() } else { "[page] pages" };
+        eprintln!("kit: --max-pages left out: {from} lists the pages, all checked");
     }
     let target_pages = target.as_ref().map(|base| pages_on(base, &paths, listed)).transpose()?;
     let live_pages = live.as_ref().map(|live| pages_on(live, &paths, listed)).transpose()?;
@@ -247,7 +341,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
             dev::stand_in(path)
                 .map_err(|_| usage(format!("--page {page}: with --serve a path such as /a/")))?;
         }
-        pages_on(&Url::parse(&dev::stand_in("/")?)?, &paths, listed)?;
+        pages_on(&Url::parse(&dev::stand_in("/")?)?, &paths, served_listed)?;
     }
     let timeout = Duration::from_secs(args.timeout);
     let most = |default| args.max_pages.map_or(default, |most| most as usize);
@@ -270,14 +364,14 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
     let base = match &served {
         Some(served) => {
             let base = Url::parse(&served.url)?;
-            let pages = pages_on(&base, &paths, listed)?;
+            let pages = pages_on(&base, &paths, served_listed)?;
             Some((base, pages))
         }
         None => target.zip(target_pages),
     };
     let mut groups = Vec::new();
     if let Some(((base, listed), browsing)) = base.zip(browsing) {
-        let reports = browse(browsing, &base, listed, most(MAX_PAGES))?;
+        let reports = browse(browsing, &base, listed, most(MAX_PAGES), live.as_ref())?;
         groups.push((base, reports));
     }
     drop(served);
@@ -303,7 +397,7 @@ pub fn run(ctx: &Ctx, Command::Check(args): Command) -> Result<()> {
 }
 
 /// TARGET as a URL: localhost:4321 gets http://.
-fn site_url(target: &str) -> Result<Url> {
+pub(crate) fn site_url(target: &str) -> Result<Url> {
     let url = Url::parse(&page::target_url(target)?).ok();
     let url = url.filter(|url| matches!(url.scheme(), "http" | "https"));
     url.ok_or_else(|| usage(format!("{target}: not an http:// or https:// URL")))
@@ -361,6 +455,9 @@ struct Browsing {
     setup: Setup,
     script: String,
     timeout: Duration,
+    skip: Vec<Smoke>,
+    /// The body of `[site] script`.
+    hatch: Option<String>,
 }
 
 impl Browsing {
@@ -383,13 +480,19 @@ impl Browsing {
             return Err(usage("[site] allow: an empty phrase"));
         }
         let dashes = site.and_then(|site| site.dashes).unwrap_or(true);
+        let skip = site.map_or(vec![], |site| site.skip.clone());
         let options = serde_json::json!({
             "forbidden": forbidden, "allow": allow, "exclude": exclude, "dashes": dashes,
+            "skip": skip,
         });
         let script = format!("({CHECKS})({options}, {})", probe::SRONLY);
+        let hatch = site.and_then(|site| site.script.clone());
+        if hatch.as_ref().is_some_and(|body| body.trim().is_empty()) {
+            return Err(usage("[site] script: empty"));
+        }
         let setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
         let chromium = tools::chromium().map_err(missing)?;
-        Ok(Browsing { widths, chromium, setup, script, timeout })
+        Ok(Browsing { widths, chromium, setup, script, timeout, skip, hatch })
     }
 
     /// Runs the checks once on a blank page, before a server starts or a sitemap is fetched, so
@@ -402,6 +505,24 @@ impl Browsing {
                 let view = View::new(self.widths[0], 900, None, false, false);
                 let deadline = Instant::now() + self.timeout;
                 page::retry(browser, view, &self.setup, deadline, async |page| {
+                    // The hatch is compiled, not run: a blank page has nothing it looks for.
+                    if let Some(body) = &self.hatch {
+                        let compiled =
+                            format!("(() => {{ async (kit) => {{\n{body}\n}}; return true; }})()");
+                        // A reload goes back to page::retry, which opens the page again.
+                        match evaluate::<bool>(page, compiled).await {
+                            Err(Stop::Failed(error)) => {
+                                let error = format!("{error:#}");
+                                let error = error.trim_start_matches("script failed: ");
+                                return Err(Stop::Failed(match error.starts_with("SyntaxError") {
+                                    true => usage(format!("[site] script: {error}")),
+                                    false => anyhow!("[site] script: {error}"),
+                                }));
+                            }
+                            Err(reloaded) => return Err(reloaded),
+                            Ok(_) => {}
+                        }
+                    }
                     checked(evaluate(page, self.script.clone()).await?)
                 })
                 .await
@@ -418,106 +539,142 @@ impl Browsing {
     }
 }
 
-/// Every page of the site at `base` in the browser, at each width.
-fn browse(browsing: Browsing, base: &Url, listed: Vec<Url>, most: usize) -> Result<Vec<Report>> {
-    let Browsing { widths, chromium, setup, script, timeout } = browsing;
+/// Every page of the site at `base` in the browser, at each width; `live` is the production
+/// site of `--live`.
+fn browse(
+    browsing: Browsing,
+    base: &Url,
+    listed: Vec<Url>,
+    most: usize,
+    live: Option<&Url>,
+) -> Result<Vec<Report>> {
+    let Browsing { widths, chromium, setup, script, timeout, skip, hatch } = browsing;
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
+    // The production site's origin of --live, beside those each page names.
+    let live: Vec<String> =
+        live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
     let slot = slot::browser(timeout)?;
-    let mut reports = page::run(Engine::Chromium, &chromium.path, timeout, async |browser| {
-        let mut reports = Vec::new();
-        for url in &urls {
-            let mut load = Load {
-                url: url.to_string(),
-                wait_for: None,
-                wait_js: None,
-                settle: page::SETTLE,
-                timeout,
-                setup: setup.clone(),
-            };
-            load.setup.scripts.push(AXE.to_owned());
-            let mut report = Report::new(bare(url).as_str());
-            // Each axe line with the widths that found it, and the widths audited.
-            let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
-            // The viewport tag is asked about once, at the first phone width.
-            let mut viewport_asked = false;
-            for &width in &widths {
-                let phone = width < browser::PHONE;
-                let ask_viewport = phone && !viewport_asked;
-                let view = View::new(width, 900, None, phone, false);
-                let visit = page::visit(browser, &load, view, async |page| {
-                    let checked = checked(evaluate(page, script.clone()).await?)?;
-                    let overflow = probe::overflow(page).await?;
-                    let no_viewport =
-                        ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
-                    // A failed audit, such as the page's own axe-core already running, is one
-                    // problem and keeps what the width found.
-                    let axe: Vec<String> = match evaluate(page, AUDIT.to_owned()).await {
-                        Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
-                        axe => axe?,
-                    };
-                    Ok((checked, overflow, no_viewport, axe))
-                });
-                let visit = match visit.await {
-                    Ok(visit) => visit,
-                    // A setting Chromium refused, such as the time zone, is no problem of the
-                    // page: it stops the check with exit 2.
-                    Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
-                        return Err(error);
-                    }
-                    Err(error) => {
-                        report.problems.push(format!("{width} {error:#}"));
-                        break;
-                    }
+    let (mut reports, found) =
+        page::run(Engine::Chromium, &chromium.path, timeout, async |browser| {
+            let (mut reports, mut founds) = (Vec::new(), Vec::new());
+            for url in &urls {
+                let mut load = Load {
+                    url: url.to_string(),
+                    wait_for: None,
+                    wait_js: None,
+                    settle: page::SETTLE,
+                    timeout,
+                    setup: setup.clone(),
                 };
-                let (checked, overflow, no_viewport, axe) = visit.value;
-                if report.status.is_none() && checked.status != 0 {
-                    report.status = Some(checked.status);
-                    if checked.status != 200 {
-                        report.problems.push(format!("status {}", checked.status));
+                load.setup.scripts.extend([AXE.to_owned(), FAILED_IMAGES.to_owned()]);
+                let mut report = Report::new(bare(url).as_str());
+                let mut found = Found { home: live.clone(), ..Found::default() };
+                // Each axe line with the widths that found it, and the widths audited.
+                let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
+                // The viewport tag is asked about once, at the first phone width.
+                let mut viewport_asked = false;
+                for &width in &widths {
+                    let phone = width < browser::PHONE;
+                    let ask_viewport = phone && !viewport_asked;
+                    let view = View::new(width, 900, None, phone, false);
+                    let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
+                    let visit = page::visit(browser, &load, view, async |page| {
+                        let checked = checked(evaluate(page, script.clone()).await?)?;
+                        let overflow = probe::overflow(page).await?;
+                        let no_viewport =
+                            ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
+                        // A failed audit, such as the page's own axe-core already running, is one
+                        // problem and keeps what the width found.
+                        let axe: Vec<String> = match evaluate(page, AUDIT.to_owned()).await {
+                            Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
+                            axe => axe?,
+                        };
+                        let own: Vec<String> = match &hatch {
+                            Some(hatch) => evaluate(page, hatch.clone()).await?,
+                            None => vec![],
+                        };
+                        Ok((checked, overflow, no_viewport, axe, own))
+                    });
+                    let visit = match visit.await {
+                        Ok(visit) => visit,
+                        // A setting Chromium refused, such as the time zone, is no problem of the
+                        // page: it stops the check with exit 2.
+                        Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            report.problems.push(format!("{width} {error:#}"));
+                            break;
+                        }
+                    };
+                    let (mut checked, overflow, no_viewport, axe, script) = visit.value;
+                    for (href, link) in checked.links.drain(..) {
+                        if !found.links.iter().any(|(known, _)| *known == href) {
+                            found.links.push((href, link));
+                        }
+                    }
+                    found.og = found.og.or(checked.og.take());
+                    if found.at.is_none() {
+                        found.at = Url::parse(&checked.url).ok();
+                    }
+                    for origin in checked.home.drain(..) {
+                        once(&mut found.home, origin);
+                    }
+                    // A page that answered 404 is no link that resolves; status 0 is unknown.
+                    if checked.status == 0 || (200..300).contains(&checked.status) {
+                        once(&mut found.loaded, report.url.clone());
+                        once(&mut found.loaded, checked.url.clone());
+                    }
+                    if report.status.is_none() && checked.status != 0 {
+                        report.status = Some(checked.status);
+                        if checked.status != 200 {
+                            report.problems.push(format!("status {}", checked.status));
+                        }
+                    }
+                    // A page that is missing or failing logs its own load as a console error too,
+                    // with the URL it ended up at after redirects.
+                    let own = [format!("({url})"), format!("({})", checked.url)];
+                    let failed = report.status.is_some_and(|status| status != 200);
+                    let errors = visit.errors.into_iter().filter(|error| {
+                        !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
+                    });
+                    let overflow = overflow.map(|line| format!("{width} {line}"));
+                    for problem in errors.chain(checked.problems).chain(overflow).chain(script) {
+                        once(&mut report.problems, problem);
+                    }
+                    for warning in visit.warnings {
+                        once(&mut report.warnings, warning);
+                    }
+                    // A missing or failing page, such as a bare 404, needs no viewport tag, and a
+                    // later phone width asks again; status 0 is unknown, as for file://.
+                    let usable = checked.status == 0 || (200..300).contains(&checked.status);
+                    viewport_asked |= ask_viewport && usable;
+                    if no_viewport && usable {
+                        once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
+                    }
+                    if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
+                        audited.push(width);
+                    }
+                    // One line per rule, with the first width's elements: the count of elements
+                    // and the first of them often differ between widths.
+                    for line in axe {
+                        match found_axe.iter_mut().find(|(found, _)| group(found) == group(&line)) {
+                            Some((_, at)) if at.last() != Some(&width) => at.push(width),
+                            Some(_) => {}
+                            None => found_axe.push((line, vec![width])),
+                        }
                     }
                 }
-                // A page that is missing or failing logs its own load as a console error too,
-                // with the URL it ended up at after redirects.
-                let own = [format!("({url})"), format!("({})", checked.url)];
-                let failed = report.status.is_some_and(|status| status != 200);
-                let errors = visit.errors.into_iter().filter(|error| {
-                    !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
-                });
-                let found = overflow.map(|line| format!("{width} {line}"));
-                for problem in errors.chain(checked.problems).chain(found) {
-                    once(&mut report.problems, problem);
+                for (line, at) in found_axe {
+                    once(&mut report.problems, at_widths(line, &at, &audited));
                 }
-                for warning in visit.warnings {
-                    once(&mut report.warnings, warning);
-                }
-                // A missing or failing page, such as a bare 404, needs no viewport tag, and a
-                // later phone width asks again; status 0 is unknown, as for file://.
-                let usable = checked.status == 0 || (200..300).contains(&checked.status);
-                viewport_asked |= ask_viewport && usable;
-                if no_viewport && usable {
-                    once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
-                }
-                if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
-                    audited.push(width);
-                }
-                // One line per rule, with the first width's elements: the count of elements
-                // and the first of them often differ between widths.
-                for line in axe {
-                    match found_axe.iter_mut().find(|(found, _)| group(found) == group(&line)) {
-                        Some((_, at)) if at.last() != Some(&width) => at.push(width),
-                        Some(_) => {}
-                        None => found_axe.push((line, vec![width])),
-                    }
-                }
+                reports.push(report);
+                founds.push(found);
             }
-            for (line, at) in found_axe {
-                once(&mut report.problems, at_widths(line, &at, &audited));
-            }
-            reports.push(report);
-        }
-        anyhow::Ok(reports)
-    })??;
+            anyhow::Ok((reports, founds))
+        })??;
     drop(slot);
+    fetched(base, &mut reports, found, &skip, &setup, timeout)?;
     if let Some(first) = reports.first_mut() {
         first.warnings.extend(notes);
     }
@@ -549,6 +706,243 @@ fn at_widths(line: String, at: &[u32], audited: &[u32]) -> String {
     }
 }
 
+/// What each request after the browser run asks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Fetch {
+    /// A link must resolve: HEAD, or GET when HEAD answers 4xx or 5xx.
+    Link,
+    /// An Open Graph image must load as an image.
+    Image,
+    /// A made-up page must answer 404.
+    Missing,
+}
+
+/// The checks over HTTP once the browser is done, FETCHES requests at a time: each distinct
+/// link the pages did not load, on the origin each page has, as a problem of each page that
+/// has it; each Open Graph image; and a made-up page on `base`, whose report goes last. An
+/// image on the page's production site (the origins of its canonical link, og:url and
+/// --live), or on any origin when the page names none, moves onto the origin the page has, as
+/// a sitemap's URLs do. `base`'s user name and password go to its origin and to the same host
+/// and port upgraded from http to https; the `[page]` cookies go where the browser sends them.
+fn fetched(
+    base: &Url,
+    reports: &mut Vec<Report>,
+    found: Vec<Found>,
+    skip: &[Smoke],
+    setup: &Setup,
+    timeout: Duration,
+) -> Result<()> {
+    let loaded: HashSet<&str> =
+        found.iter().flat_map(|found| found.loaded.iter().map(String::as_str)).collect();
+    // Never another host, and never from https down to http.
+    let credentialed = |url: &Url| {
+        let upgraded = base.scheme() == "http" && url.scheme() == "https";
+        let same = url.host() == base.host() && url.port() == base.port();
+        url.origin() == base.origin() || (upgraded && same)
+    };
+    // The cookies were set for base's host, so the browser sends them there at any scheme and
+    // port; set on an origin it trusts (https or loopback) they are Secure, sent only to one.
+    let cookied = |url: &Url| {
+        url.host() == base.host() && (!page::trusted_origin(base) || page::trusted_origin(url))
+    };
+    // A URL with base's user name and password where they may go.
+    let on_site = |href: &str| {
+        let mut url = Url::parse(href).ok()?;
+        if credentialed(&url) {
+            let _ = url.set_username(base.username());
+            let _ = url.set_password(base.password());
+        }
+        Some(url)
+    };
+    // Each page's Open Graph image as it is fetched, or its problem when it cannot be.
+    let images: Vec<Option<Result<Url, String>>> = found
+        .iter()
+        .map(|found| {
+            let og = found.og.as_deref().filter(|og| !og.is_empty())?;
+            let not_url = || format!("og:image {og}: not a URL");
+            let Some(url) = on_site(og) else { return Some(Err(not_url())) };
+            if !matches!(url.scheme(), "http" | "https") {
+                return Some(Err(format!("og:image {}: not an http(s) URL", cut(og, 60))));
+            }
+            let site = found.at.as_ref().filter(|at| at.origin() != base.origin()).unwrap_or(base);
+            let home = &found.home;
+            let production = home.is_empty() || home.contains(&url.origin().ascii_serialization());
+            Some(match production && url.origin() != site.origin() {
+                true => {
+                    moved(site, og).ok().and_then(|url| on_site(url.as_str())).ok_or_else(not_url)
+                }
+                false => Ok(url),
+            })
+        })
+        .collect();
+    let (mut jobs, mut seen) = (Vec::new(), HashSet::new());
+    let mut add = |url: Url, fetch| {
+        if seen.insert((url.clone(), fetch)) {
+            jobs.push((url, fetch));
+        }
+    };
+    for (found, image) in found.iter().zip(&images) {
+        let links = found.links.iter().filter(|(href, _)| !loaded.contains(href.as_str()));
+        for url in links.filter_map(|(href, _)| on_site(href)) {
+            add(url, Fetch::Link);
+        }
+        if let Some(Ok(url)) = image {
+            add(url.clone(), Fetch::Image);
+        }
+    }
+    if !skip.contains(&Smoke::NotFound) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let random = nanos.unwrap_or_default().subsec_nanos() ^ std::process::id();
+        add(base.join(&format!("{NO_SUCH_PAGE}{random:08x}"))?, Fetch::Missing);
+    }
+    let cookies = setup.cookies.iter().map(|(name, value)| format!("{name}={value}"));
+    let cookies = cookies.collect::<Vec<_>>().join("; ");
+    let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
+    let client = http(timeout, setup.locale.as_ref())?.build()?;
+    let answers = parallel(&jobs, |(url, fetch)| {
+        ask(&client, url, *fetch, cookies.as_ref().filter(|_| cookied(url)))
+    });
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
+    let answers: HashMap<&(Url, Fetch), _> = jobs.iter().zip(answers).collect();
+    let answer = |url: &Url, fetch| answers.get(&(url.clone(), fetch)).cloned();
+    // A path on base's origin, as the output prints pages; another origin's URL in full.
+    let shown = |url: &Url| match url.origin() == base.origin() {
+        true => url[url::Position::BeforePath..].to_owned(),
+        false => bare(url).to_string(),
+    };
+    for ((report, found), image) in reports.iter_mut().zip(&found).zip(&images) {
+        for (href, link) in &found.links {
+            let Some(url) = on_site(href).filter(|_| !loaded.contains(href.as_str())) else {
+                continue;
+            };
+            if let Some((_, Some(problem))) = answer(&url, Fetch::Link) {
+                report.problems.push(format!("link: {link} -> {}: {problem}", shown(&url)));
+            }
+        }
+        match image {
+            None if found.og.as_deref() == Some("") => {
+                report.problems.push("og:image: none".into())
+            }
+            None => {}
+            Some(Err(problem)) => report.problems.push(problem.clone()),
+            Some(Ok(url)) => {
+                if let Some((_, Some(problem))) = answer(url, Fetch::Image) {
+                    report.problems.push(format!("og:image {}: {problem}", shown(url)));
+                }
+            }
+        }
+    }
+    if let Some((url, _)) = jobs.iter().find(|(_, fetch)| *fetch == Fetch::Missing) {
+        let mut report = Report::new(bare(url).as_str());
+        if let Some((status, problem)) = answer(url, Fetch::Missing) {
+            report.status = status;
+            report.problems.extend(problem);
+        }
+        reports.push(report);
+    }
+    Ok(())
+}
+
+/// The status of a request after redirects, when it answered, and what is wrong with it.
+/// `cookies` is the Cookie header for `url`, when the browser would send one.
+fn ask(
+    client: &reqwest::blocking::Client,
+    url: &Url,
+    fetch: Fetch,
+    cookies: Option<&HeaderValue>,
+) -> (Option<u16>, Option<String>) {
+    let send = |method| {
+        let mut request = client.request(method, url.clone());
+        if let Some(cookies) = cookies {
+            request = request.header(COOKIE, cookies.clone());
+        }
+        // reqwest's errors name the URL with its password.
+        request.send().map_err(reqwest::Error::without_url)
+    };
+    // A busy site, such as astro.build's on-demand pages 8 at a time, answers some with a
+    // passing 500 or 429 or drops a connection, so GET asks once more after a server error, a
+    // 429 (after its Retry-After of up to 5 seconds, else 1) or a transient failure; a request
+    // that timed out has had its time.
+    let transient =
+        |error: &reqwest::Error| (error.is_connect() || error.is_request()) && !error.is_timeout();
+    let get = || match send(Method::GET) {
+        Ok(response) if response.status().is_server_error() || response.status() == 429 => {
+            let after = response.headers().get(RETRY_AFTER).and_then(|value| value.to_str().ok());
+            let after = after.and_then(|after| after.trim().parse::<u64>().ok());
+            std::thread::sleep(Duration::from_secs(after.filter(|&after| after <= 5).unwrap_or(1)));
+            send(Method::GET)
+        }
+        Err(error) if transient(&error) => send(Method::GET),
+        response => response,
+    };
+    // Some servers refuse HEAD, answer it wrongly or hang on it, so GET follows a HEAD that
+    // failed or answered 4xx or 5xx, and its answer counts.
+    let response = match fetch {
+        Fetch::Link => match send(Method::HEAD) {
+            Ok(response)
+                if response.status().is_success() || response.status().is_redirection() =>
+            {
+                Ok(response)
+            }
+            _ => get(),
+        },
+        Fetch::Image | Fetch::Missing => get(),
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => return (None, Some(format!("did not load: {:#}", anyhow!(error)))),
+    };
+    let status = response.status().as_u16();
+    let problem = match fetch {
+        Fetch::Missing => (status != 404).then(|| format!("status {status}, not 404")),
+        Fetch::Image => image_problem(&response),
+        Fetch::Link => (!response.status().is_success()).then(|| format!("status {status}")),
+    };
+    (Some(status), problem)
+}
+
+/// What is wrong with the answer for an Open Graph image, if anything: it should load with an
+/// `image/*` type.
+fn image_problem(response: &reqwest::blocking::Response) -> Option<String> {
+    if !response.status().is_success() {
+        return Some(format!("status {}", response.status().as_u16()));
+    }
+    let kind = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
+    match kind.unwrap_or("no type") {
+        kind if kind.starts_with("image/") => None,
+        kind => Some(format!("{kind}, not an image")),
+    }
+}
+
+/// `work` on each item, FETCHES at a time, the answers in the items' order; a caught signal
+/// leaves the rest unasked, with R's default.
+fn parallel<T: Sync, R: Send + Default>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let worker = || {
+            let mut done = Vec::new();
+            while process::interrupted() == 0 {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(at) else { break };
+                done.push((at, work(item)));
+            }
+            done
+        };
+        let workers: Vec<_> = (0..FETCHES.min(items.len())).map(|_| scope.spawn(worker)).collect();
+        let joined = workers.into_iter().map(|worker| worker.join());
+        joined
+            .flat_map(|done| done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    let mut answers: Vec<R> = (0..items.len()).map(|_| R::default()).collect();
+    for (at, answer) in done {
+        answers[at] = answer;
+    }
+    answers
+}
+
 fn once(list: &mut Vec<String>, item: String) {
     if !list.contains(&item) {
         list.push(item);
@@ -568,6 +962,22 @@ fn pages(
     if !listed.is_empty() {
         return Ok((listed, vec![]));
     }
+    if let Some(found) = sitemap(base, most, timeout, locale)? {
+        return Ok(found);
+    }
+    let sitemap = bare(&base.join(SITEMAPS[0])?);
+    eprintln!("kit: no sitemap at {sitemap}: checking {} alone", bare(base));
+    Ok((vec![base.clone()], vec![]))
+}
+
+/// The first `most` of the pages of the sitemap of `base`, moved onto it, and the warnings of
+/// what the caps left out, printed on stderr too; `None` when the site has no sitemap.
+pub(crate) fn sitemap(
+    base: &Url,
+    most: usize,
+    timeout: Duration,
+    locale: Option<&page::Locale>,
+) -> Result<Option<(Vec<Url>, Vec<String>)>> {
     let client = http(timeout, locale)?.build()?;
     let fetch = |url: &Url| -> Result<Option<String>> {
         // reqwest's errors name the URL with its password.
@@ -623,11 +1033,9 @@ fn pages(
         for note in &notes {
             eprintln!("kit: {note}");
         }
-        return Ok((urls, notes));
+        return Ok(Some((urls, notes)));
     }
-    let sitemap = bare(&base.join(SITEMAPS[0])?);
-    eprintln!("kit: no sitemap at {sitemap}: checking {} alone", bare(base));
-    Ok((vec![base.clone()], vec![]))
+    Ok(None)
 }
 
 /// The warning when an index lists more sitemaps than kit reads.
@@ -687,7 +1095,7 @@ fn sitemap_text(response: impl Read) -> Result<String> {
 }
 
 /// `url` without a user name and password, which stay out of the output.
-fn bare(url: &Url) -> Url {
+pub(crate) fn bare(url: &Url) -> Url {
     let mut url = url.clone();
     let _ = url.set_username("");
     let _ = url.set_password(None);
