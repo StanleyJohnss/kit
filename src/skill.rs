@@ -99,18 +99,18 @@ mod tests {
         line
     }
 
-    /// The flags the text documents for each command. A code span in a list item that starts
-    /// with a command and goes on, such as `kit img slice FILE... --height 2400`, documents that command. A
-    /// line without such a span documents the flags of its head for each command the head
-    /// names, alone, as in `` `--clock ISO` on `kit shot` and `kit probe`: ``, or as a sibling
+    /// The flags the list items of the text document for each command. A code span that
+    /// starts with a command and goes on, such as `kit img slice FILE... --height 2400`,
+    /// documents that command. An item without such a span documents the flags of its head for
+    /// each command the head names, alone, as in `` `--clock ISO` on `kit shot` and `kit probe`: ``, or as a sibling
     /// after a subcommand, as in `` `kit film render`, `stills` and `sound` take `--param` ``.
     fn documented(all: &BTreeMap<String, Vec<String>>) -> BTreeMap<&str, BTreeSet<&'static str>> {
         let mut found: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for line in TEXT.lines() {
-            let mut usage = false;
-            // A usage counts only in a list item, so a mention in prose, as the header's
+            // Only a list item documents, so a mention in prose, as the header's
             // `kit issue file --repo toolkit …`, does not stand in for the command's own item.
-            let item = line.strip_prefix("- ").unwrap_or_default();
+            let Some(item) = line.trim_start().strip_prefix("- ") else { continue };
+            let mut usage = false;
             for span in spans(item) {
                 if let Some(path) = path_of(span, all).filter(|path| path.len() < span.len()) {
                     usage = true;
@@ -123,7 +123,7 @@ mod tests {
             let mut named = Vec::new();
             let mut loose = Vec::new();
             let mut group: Option<&str> = None;
-            for span in spans(head(line)) {
+            for span in spans(head(item)) {
                 if let Some(path) = path_of(span, all) {
                     named.push(path);
                     // `kit` is no group: `test` after `kit shot` is not `kit test`.

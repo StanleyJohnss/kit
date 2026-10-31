@@ -422,15 +422,10 @@ pub fn read_text(file: &Path) -> Result<String> {
 /// A text given inline with `--body`, which needs no scratch file in a worktree-isolated
 /// session, or read from `--body-file`; one of them is required.
 #[derive(clap::Args)]
+#[group(required = true, multiple = false)]
 pub struct Body {
     /// The text itself, instead of --body-file.
-    #[arg(
-        long,
-        value_name = "TEXT",
-        allow_hyphen_values = true,
-        conflicts_with = "body_file",
-        required_unless_present = "body_file"
-    )]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     body: Option<String>,
     #[arg(long, value_name = "FILE", visible_alias = "file")]
     body_file: Option<PathBuf>,
@@ -442,13 +437,46 @@ impl Body {
     }
 }
 
-/// The text of an optional `--body TEXT` or `FILE`, which clap keeps from coming both.
-pub fn optional_text(body: Option<String>, file: Option<&Path>) -> Result<Option<String>> {
-    match (body, file) {
-        (Some(text), _) => Ok(Some(text)),
-        (None, Some(file)) => read_text(file).map(Some),
-        (None, None) => Ok(None),
+/// A comment before a close: `--comment FILE` or `--body TEXT`, or none.
+#[derive(clap::Args)]
+pub struct CloseComment {
+    /// Comment with this file's text before closing.
+    #[arg(long, value_name = "FILE", visible_alias = "body-file")]
+    comment: Option<PathBuf>,
+    /// Comment with this text before closing, instead of --comment.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with = "comment")]
+    body: Option<String>,
+}
+
+impl CloseComment {
+    pub fn text(self) -> Result<Option<String>> {
+        optional_text(self.body, self.comment.as_deref())
     }
+}
+
+/// The text of an optional `--body TEXT` or `FILE`, which clap keeps from coming both. A body
+/// that is blank, or a lone `--flag` that took a forgotten value's place, exits 2 before any
+/// write.
+pub fn optional_text(body: Option<String>, file: Option<&Path>) -> Result<Option<String>> {
+    let text = match (body, file) {
+        (Some(text), _) => {
+            if text.starts_with("--") && !text.contains(char::is_whitespace) {
+                return Err(usage(format!(
+                    "--body {text}: a flag, not a text; give --body a value"
+                )));
+            }
+            text
+        }
+        (None, Some(file)) => read_text(file)?,
+        (None, None) => return Ok(None),
+    };
+    if text.trim().is_empty() {
+        return Err(usage(match file {
+            Some(file) => format!("{} is empty", file.display()),
+            None => "--body is empty".into(),
+        }));
+    }
+    Ok(Some(text))
 }
 
 /// The long options of `kit pr update` and `kit issue edit`, global ones included.

@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::gitea::{
-    self, CommentArgs, Done, Repo, User, comment_command, comments, fetch, git, git_raw, minute,
-    print_comments, read_text, replace_once,
+    self, CloseComment, CommentArgs, Done, Repo, User, comment_command, comments, fetch, git,
+    git_raw, minute, print_comments, read_text, replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -61,12 +61,8 @@ pub enum Command {
     /// Close a PR without merging it, after a comment with --comment or --body.
     Close {
         number: u64,
-        /// Comment with this file's text before closing.
-        #[arg(long, value_name = "FILE", visible_alias = "body-file")]
-        comment: Option<PathBuf>,
-        /// Comment with this text before closing, instead of --comment.
-        #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with = "comment")]
-        body: Option<String>,
+        #[command(flatten)]
+        comment: CloseComment,
     },
 }
 
@@ -279,8 +275,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             Ok(())
         }
         Command::Merge(args) => merge(ctx, &repo, args),
-        Command::Close { number, comment: file, body } => {
-            let text = gitea::optional_text(body, file.as_deref())?;
+        Command::Close { number, comment } => {
+            let text = comment.text()?;
             close(&repo, number, text.as_deref())?.print(ctx.json)
         }
     }

@@ -133,12 +133,12 @@ date. A conflict (Gitea's 409) exits 1 with the hint to merge in the task's work
 `kit task sync`, resolve and push. The new head is a merge nobody checked: test it before
 `kit pr merge --head` takes it.
 
-**`kit pr close N [--comment F]`** closes a PR without merging it, as `kit issue close` closes
-an issue: the comment first, then a state change without `content_version`; when the close
+**`kit pr close N [--comment F | --body TEXT]`** closes a PR without merging it, as `kit issue
+close` closes an issue: the comment first, then a state change without `content_version`; when the close
 fails after the comment, the error names the comment's URL. It prints `#N closed URL`, with the
 comment's URL after it. A PR that is merged or closed exits 1, an issue number exits 2.
-`--body-file F` is another name for `--comment F`. Agents
-sent `PATCH pulls/N` 184 times on the Mac and 310 on box, closes among them.
+`--body-file F` is another name for `--comment F`, and `--body TEXT` gives the comment inline.
+Agents sent `PATCH pulls/N` 184 times on the Mac and 310 on box, closes among them.
 
 **`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
 each: the number, head `->` base, the title, the author, the last update in the server's time
@@ -184,10 +184,13 @@ $ kit pr show 128
 #128 open not mergeable: conflicts in src/page/clock.rs, src/probe.rs  head scratch-task-gitea-06-conflict f165f8af89236c56ba662d84c30f3583e1a93621  base main 03da8e501a6543b1ba1a702edc94f919d4f79349  +2 -1 in 2 files  http://gitea.example.com:3030/owner/toolkit/pulls/128
 ```
 
-**`kit pr comment N --body-file F [--edit ID]`** adds a comment with the file's text and prints
-`#N commented URL`. `--body-file` is the name `kit pr open` and `kit issue new` take too, and
-`--file F`, the older name, still works. With `--edit ID` it replaces the text of comment ID,
-the number after `#issuecomment-` in the comment's URL, and prints `#N edited URL`. kit reads
+**`kit pr comment N --body TEXT | --body-file F [--edit ID]`** adds a comment with the text,
+given inline or in a file, and prints `#N commented URL`. `--body-file` is the name `kit pr
+open` and `kit issue new` take too, and `--file F`, the older name, still works. On every
+command that takes it, `--body` exits 2 before any write when it is blank or is a lone
+`--flag`, the next option standing where its value was forgotten. With `--edit ID` it replaces
+the text of comment ID, the number after `#issuecomment-` in the comment's URL, and prints
+`#N edited URL`. kit reads
 the comment first and exits 2 when it is missing, is not on #N, is not a plain comment (Gitea
 answers a review comment with no body), or was posted by someone other than the token's user:
 Gitea lets anyone with write access edit any comment, so kit edits only your own and names the
@@ -263,8 +266,8 @@ $ kit issue ls --state all
 
 - `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
   each comment under a line with its author, time and URL; `--json` gives each comment's `id`.
-- `comment N --body-file F [--edit ID]` adds a comment with the file's text, or with `--edit`
-  replaces the text of your comment ID on #N, as `kit pr comment` does. `--file F` still works.
+- `comment N --body TEXT | --body-file F [--edit ID]` adds a comment with the text, or with
+  `--edit` replaces the text of your comment ID on #N, as `kit pr comment` does. `--file F` still works.
 - `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
   `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
   `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
@@ -272,13 +275,14 @@ $ kit issue ls --state all
   out. `--tick` checks the one unticked task list line that contains `TEXT`, marker included: a
   `[ ]` after a `-`, `*` or `+` bullet or a `1.` or `1)` number, at any indent. It exits 2 when
   no unticked line or several contain it, and says so when the matching item is already ticked.
-- `close N [--comment F]` comments first, then closes; an issue that is not open exits 1. The
-  close sends no `content_version`: it changes only the state, and Gitea would refuse it with
-  409 after an edit made since the read, with the comment already posted. When the close fails
+- `close N [--comment F | --body TEXT]` comments first, then closes; an issue that is not open
+  exits 1. The close sends no `content_version`: it changes only the state, and Gitea would
+  refuse it with 409 after an edit made since the read, with the comment already posted. When
+  the close fails
   after the comment, the error names the comment's URL: the comment stays, and the issue may
   still be open or, after a timeout or an unreadable answer, already closed (`kit issue show N`
   tells). `--body-file F` is another name for `--comment F`.
-- `new --title T --body-file F` opens an issue.
+- `new --title T --body TEXT | --body-file F` opens an issue.
 
 **`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last ID] [--timeout 100]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
