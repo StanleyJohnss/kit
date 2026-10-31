@@ -362,6 +362,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 written.extend(captured);
                 files.extend(more);
                 failures.extend(failure.into_iter().chain(also));
+                // A comparison with a failed capture compares nothing, so the run ends here.
+                if plan.compare.is_some() && !failures.is_empty() {
+                    break;
+                }
             }
             Err(error) if files.is_empty() && failures.is_empty() => return Err(error),
             Err(error) => {
@@ -452,10 +456,17 @@ async fn shoot(
             captured.push(path);
         }
         // A capture an engine before did not write leaves the target without its sheet.
-        let complete = before.iter().all(|&(engine, _)| {
-            paths.iter().all(|path| earlier.contains(&engine_path(path, engine)))
+        let missed = before.iter().find(|&&(engine, _)| {
+            !paths.iter().all(|path| earlier.contains(&engine_path(path, engine)))
         });
-        if plan.sheet && last && complete {
+        if plan.sheet
+            && last
+            && let Some(&(missed, _)) = missed
+        {
+            let name = missed.name();
+            let _ =
+                writeln!(std::io::stderr(), "kit: {page}sheet left out: {name} failed a capture");
+        } else if plan.sheet && last {
             match sheet(plan, paths) {
                 Ok(sheet) => files.push(sheet),
                 Err(error) => return failed(files, error.context(format!("{page}sheet"))),

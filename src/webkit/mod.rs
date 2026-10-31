@@ -22,8 +22,8 @@ pub use self::target::{Browser, Tab};
 
 /// Starts the WebKit `found` names with the proxy from the environment, runs `work` with it and
 /// closes it. Ctrl-C, SIGTERM and SIGHUP close it too, and kit then exits with 128 + the signal.
-/// `timeout` bounds each call kit makes on its own, such as a page target's setup; `work`
-/// bounds its own calls.
+/// `browser::call_timeout(timeout)` bounds each call kit makes on its own, such as a page
+/// target's setup, as for Chromium; `work` bounds its own waits.
 pub fn run<T>(
     found: &Found,
     timeout: Duration,
@@ -38,7 +38,7 @@ pub fn run<T>(
         if process::interrupted() != 0 {
             browser::interrupted(128 + process::interrupted());
         }
-        let browser = Browser::launch(Pipe::spawn(command)?, timeout);
+        let browser = Browser::launch(Pipe::spawn(command)?, browser::call_timeout(timeout));
         let work = async {
             browser.enable().await?;
             anyhow::Ok(work(&browser).await)

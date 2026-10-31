@@ -347,8 +347,9 @@ and stopped with `kit dev stop`. A target that is not a path on the server, such
 starting with `//` or `/\`, which URL parsing reads as another host, `--serve` with `--base`,
 an unknown NAME and `--serve` outside a project exit with 2, before anything starts. So do the
 other mistakes of the run (the steps file, the pages, `--out`, what `--engine webkit` cannot
-do), and a missing Chromium or WebKit exits with 3: kit checks them all on a stand-in URL before it starts the server, since a start can
-take up to 120 seconds. `capture-app.sh` stopped Studio with `pkill -f`.
+do), and a missing Chromium or WebKit exits with 3: kit checks them all on a stand-in URL
+before it starts the server, since a start can take up to 120 seconds. `capture-app.sh` stopped
+Studio with `pkill -f`.
 
 Flags, with what agents used in ~480 scratch scripts:
 
@@ -366,20 +367,20 @@ Flags, with what agents used in ~480 scratch scripts:
   Chromium does not keep WebKit from running; kit lists both engines' files and lines and exits
   with the first error that has an exit code of its own, else the first, after printing the
   other on stderr. A WebKit that fails to start ends the run after Chromium's results.
-  WebKit's files end their name in `-webkit`. Firefox is not an engine (the owner's decision of 2026-10-30), and like any
-  other name exits with 2. WebKit is Playwright's build, found as Common flags say (`KIT_WEBKIT`
-  or the Playwright cache); a missing one exits with 3 and the hint
-  `npx playwright install webkit`. Each run starts a WebKit of its own and stops it at the end.
-  `--engine webkit` answers layout and CSS questions; codecs, fonts, safe areas and Low Power
-  Mode differ from Safari on a device, so check those there. With WebKit these exit with 2
-  before any browser or server starts: a `--clip` in fractions of a CSS pixel or of a device
+  WebKit's files end their name in `-webkit`. Firefox is not an engine (the owner's decision of
+  2026-10-30), and like any other name exits with 2. WebKit is Playwright's build, found as
+  Common flags say (`KIT_WEBKIT` or the Playwright cache); a missing one exits with 3 and the
+  hint `npx playwright install webkit`. Each run starts a WebKit of its own and stops it at the
+  end. `--engine webkit` answers layout and CSS questions; codecs, fonts, safe areas and Low
+  Power Mode differ from Safari on a device, so check those there. With WebKit these exit with
+  2 before any browser or server starts: a `--clip` in fractions of a CSS pixel or of a device
   pixel, a view or clip wider or taller than 32767 device pixels on Linux, a `route` step with a
   3xx status, and the steps only Chromium runs (`swipe`, `drag`, `pinch`, `upload`,
-  `clipboard`, `expect-clipboard`, `wait-response` and any step with `frame`). A full page past 32767 device pixels is known only after the
-  load and fails that capture. So does a cookie of `[page] cookies` named `__Secure-`,
-  `__Host-` or `__Http-` on a plain `http://` page, even on localhost, which Chromium trusts
-  with them. Only the Linux build (2359, on box) has been tried; the Mac's
-  is unverified.
+  `clipboard`, `expect-clipboard`, `wait-response` and any step with `frame`). A full page past
+  32767 device pixels is known only after the load and fails that capture. So does a cookie of
+  `[page] cookies` named `__Secure-`, `__Host-` or `__Http-` on a plain `http://` page, even on
+  localhost, which Chromium trusts with them. Only the Linux build (2359, on box) has been
+  tried; the Mac's is unverified.
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--clock ISO` fixes the page's `Date` at a moment, such as `2026-09-14T12:00Z`, and
@@ -516,8 +517,10 @@ Flags, with what agents used in ~480 scratch scripts:
   sheet within the budget. A capture taller than its cell shows its top, and a second line of
   its label says how much in CSS pixels: `top 878 of 17192 px`. With `--pages` each page gets
   its sheet. With two engines the sheet comes after WebKit's captures and puts each width's
-  pair side by side, labelled `390 chromium` and `390 webkit`, for each page whose captures both engines took;
-  with WebKit alone it is `<name>-sheet-webkit.png`. `--sheet` does not go with `--all` or `--steps`.
+  pair side by side, labelled `390 chromium` and `390 webkit`, for each page whose captures
+  both engines took; a page Chromium failed gets a `sheet left out` line on stderr instead.
+  With WebKit alone it is `<name>-sheet-webkit.png`. `--sheet` does not go with `--all` or
+  `--steps`.
 - `--look` takes the captures at device pixel ratio 1 and lists strips within the budget
   instead of a capture that exceeds it: a capture wider than 1568 px is scaled down to 1568,
   then cut as `--slice` cuts it, 1568 rows at 1440 wide and 1536 at 1568. The capture stays on
@@ -553,13 +556,13 @@ Flags, with what agents used in ~480 scratch scripts:
   number too, since a strip of another match has that name. The last match warns about the
   numbered files an earlier run left that this one did not write: those up to the last number,
   and the one after it with the later ones. WebKit's captures add `-webkit` at the end of that
-  name, before the matches' and strips' parts: `index-390-webkit.png`,
-  `index-390-webkit-2.png`, `index-390-webkit-part1.png`, `card-webkit.png` for `--out
-  card.png`, and a steps file's `shot` names the same way. With both engines a `shot` whose
-  WebKit capture or strip has the file name of another's Chromium one, such as `a` beside
-  `a-webkit` with one view, or beside `a-webkit-part1` with `--slice`, exits with 2. Captures and strips are
-  written like the results of `kit img`: through a temporary file, keeping the old file's
-  permissions, and through your own symlinks only.
+  name, before the matches' and strips' parts: `index-390-webkit.png`, `index-390-webkit-2.png`,
+  `index-390-webkit-part1.png`, `card-webkit.png` for `--out card.png`, and a steps file's
+  `shot` names the same way. With both engines a `shot` whose WebKit capture or strip has the
+  file name of another's Chromium one, such as `a` beside `a-webkit` with one view, or beside
+  `a-webkit-part1` with `--slice`, exits with 2. Captures and strips are written like the
+  results of `kit img`: through a temporary file, keeping the old file's permissions, and
+  through your own symlinks only.
 
 Each capture:
 
@@ -610,10 +613,11 @@ preset too; `width` and `scheme` need at least one value.
 
 `kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
 checks and saves the captures the file names. With two engines it runs whole in each, and
-every line names the engine after the view, `OK 390px webkit step 4 (…)`. The file is TOML: an optional `on-open` script
-and a list of `[[steps]]` (or `[[step]]`; a file with both is a TOML error), one action or
-check each. The example is the Mini App screens of a box review session (the
-scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which three are here):
+every line names the engine after the view, `OK 390px webkit step 4 (…)`. The file is TOML:
+an optional `on-open` script and a list of `[[steps]]` (or `[[step]]`; a file with both is a
+TOML error), one action or check each. The example is the Mini App screens of a box review
+session (the scratch `shoot.mjs` of job `6e09b2d3`, eleven screens in both themes, of which
+three are here):
 
 ```toml
 # kit shot http://localhost:5173/ --steps miniapp.toml --width 393 --height 852 --dpr 3

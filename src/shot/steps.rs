@@ -1026,7 +1026,15 @@ pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> R
         (None, None) => Ok(()),
         (None, Some(checks)) => Err(anyhow!(checks)),
         (Some(failure), None) => Err(failure),
-        (Some(failure), Some(checks)) => Err(anyhow!("{failure:#}\n{checks}")),
+        // A usage or missing-program failure keeps its exit code with the checks' line.
+        (Some(failure), Some(checks)) => {
+            let message = format!("{failure:#}\n{checks}");
+            Err(match failure.downcast_ref::<Fail>() {
+                Some(Fail::Usage(_)) => usage(message),
+                Some(Fail::Missing(_)) => output::missing(message),
+                None => anyhow!(message),
+            })
+        }
     }
 }
 

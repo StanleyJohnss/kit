@@ -344,13 +344,19 @@ fn rendering_env() -> Vec<(String, String)> {
     env
 }
 
+/// How long a call kit makes to a browser on its own may wait for its answer: above the
+/// command's own --timeout, which bounds the waits and reports the failure, and at least 35 s,
+/// so a short --timeout does not starve the calls.
+pub fn call_timeout(timeout: Duration) -> Duration {
+    timeout.max(Duration::from_secs(30)) + Duration::from_secs(5)
+}
+
 /// Connects to Chromium's DevTools endpoint `url`.
 async fn attach(url: &str, timeout: Duration) -> Result<(chromiumoxide::Browser, Handler)> {
     let config = HandlerConfig {
         viewport: None,
-        // chromiumoxide drops a command that has waited this long; it stays above the
-        // command's own --timeout, which reports the failure.
-        request_timeout: timeout.max(Duration::from_secs(30)) + Duration::from_secs(5),
+        // chromiumoxide drops a command that has waited this long.
+        request_timeout: call_timeout(timeout),
         ..HandlerConfig::default()
     };
     let connect = chromiumoxide::Browser::connect_with_config(url, config);
