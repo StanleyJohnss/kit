@@ -820,10 +820,13 @@ impl Page {
                         return Err(stop);
                     }
                 },
-                Driver::Webkit(_) => {
-                    self.routes.remove();
-                    return Err(Stop::Failed(not_yet("routes")));
-                }
+                Driver::Webkit(tab) => match tab.intercept(sender).await {
+                    Ok((answers, pausing)) => (route::Answers::Webkit(answers), pausing),
+                    Err(stop) => {
+                        self.routes.remove();
+                        return Err(stop);
+                    }
+                },
             };
             self.routes.serve(paused, answers, pausing);
         }

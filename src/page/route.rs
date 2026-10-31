@@ -13,6 +13,7 @@ use tokio::task::JoinSet;
 
 use super::cdp;
 use super::net::{Listening, Net};
+use crate::webkit;
 
 /// A route of a steps file: the URLs it answers, how, and what it did in the run.
 pub struct Route {
@@ -129,6 +130,21 @@ pub struct Preflight {
 }
 
 impl Preflight {
+    /// The CORS preflight a paused request is: an OPTIONS with `Access-Control-Request-Method`,
+    /// the one the network stack sends; a paused request carries no initiator. `headers` is
+    /// the request's as a JSON object.
+    pub fn asked(method: &str, headers: &serde_json::Value) -> Option<Preflight> {
+        let header = |name: &str| {
+            let headers = headers.as_object()?;
+            let (_, value) =
+                headers.iter().find(|(header, _)| header.eq_ignore_ascii_case(name))?;
+            value.as_str().map(str::to_owned)
+        };
+        let method = header("Access-Control-Request-Method").filter(|_| method == "OPTIONS")?;
+        let (origin, headers) = (header("Origin"), header("Access-Control-Request-Headers"));
+        Some(Preflight { origin, method, headers })
+    }
+
     /// kit's answer to a preflight whose request a route mocks or aborts: a 204 that allows
     /// what the preflight asks, so the route answers the request after it. Without an Origin it
     /// allows any, which CORS refuses together with credentials, so it allows none then.
@@ -152,12 +168,14 @@ impl Preflight {
 #[derive(Clone)]
 pub enum Answers {
     Chromium(cdp::Answers),
+    Webkit(webkit::Answers),
 }
 
 impl Answers {
     async fn answer(&self, paused: &Paused, reply: Option<&Reply>) -> Result<()> {
         match self {
             Answers::Chromium(answers) => answers.answer(paused, reply).await,
+            Answers::Webkit(answers) => answers.answer(paused, reply).await,
         }
     }
 }
