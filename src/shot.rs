@@ -21,6 +21,9 @@ use crate::{css, dev, process, serve, site, slot, tools};
 mod compare;
 mod steps;
 
+/// Reads a steps file, for the hidden `kit webkit-check --routes`.
+pub(crate) use steps::read as read_steps;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
@@ -516,7 +519,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     };
     // The files are named after `url`, and the steps start on `open`.
     let resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
-        let read = |path| steps::read(path, open, slice, mobile);
+        let read = |path| steps::read(path, "--steps", open, slice, mobile);
         let steps = args.steps.as_deref().map(read).transpose()?;
         // Steps that take no capture need no output directory.
         let (paths, pages) = if args.pages {

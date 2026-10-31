@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::pipe::{Event, Pipe, seconds};
+use super::route;
 use crate::browser::View;
 use crate::output::usage;
 use crate::page::{self, Engine, Setup, clock::Zone};
@@ -235,6 +236,11 @@ pub(super) struct Inner {
     ready: Option<oneshot::Sender<Result<()>>>,
     /// Scripts running in a target, told when its document goes away.
     pub waiting: Vec<(String, oneshot::Sender<()>)>,
+    /// Whether the tab has routes, so every target pauses its requests.
+    pub intercepting: bool,
+    /// The targets that exist and whose setup kit has built, with interception if the tab had
+    /// routes then.
+    pub prepared: HashSet<String>,
     listeners: Vec<mpsc::UnboundedSender<Event>>,
 }
 
@@ -293,6 +299,7 @@ impl State {
             "Target.targetDestroyed" => {
                 if let Some(target) = params["targetId"].as_str() {
                     inner.targets.remove(target);
+                    inner.prepared.remove(target);
                     inner.documents.remove(target);
                     inner.gone(target);
                 }
@@ -364,6 +371,17 @@ impl State {
         }
         if let Some(zone) = &self.timezone {
             calls.push(("Page.setTimeZone", json!({ "timeZone": zone.name })));
+        }
+        let intercepting = {
+            let mut inner = self.lock();
+            // A target destroyed before its setup has no requests to pause.
+            if inner.targets.contains(target) {
+                inner.prepared.insert(target.to_owned());
+            }
+            inner.intercepting
+        };
+        if intercepting {
+            calls.extend(route::interception(true));
         }
         let calls = calls
             .into_iter()

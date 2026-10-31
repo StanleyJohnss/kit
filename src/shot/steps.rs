@@ -255,9 +255,9 @@ pub struct Steps {
     /// `--clock` in the run's setup, so the first page already sees it.
     pub clock: Option<page::clock::Clock>,
     /// The `route` steps at the start of the file, which each tab gets before its first page.
-    leading: Vec<Arc<Route>>,
+    pub leading: Vec<Arc<Route>>,
     /// Every `route` step with its number and its key and value, for the unused-route warning.
-    routes: Vec<(usize, String, Arc<Route>)>,
+    pub routes: Vec<(usize, String, Arc<Route>)>,
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
@@ -311,13 +311,13 @@ impl Steps {
     }
 }
 
-/// Reads a steps file. Every mistake in it exits 2 and names the step. `slice` says that each
-/// capture of the one view also writes strips named `-part1`, `-part2`…, and `mobile` that the
-/// views have touch, which `swipe` needs.
-pub fn read(path: &Path, target: &str, slice: bool, mobile: bool) -> Result<Steps> {
+/// Reads a steps file, which the flag `flag` named. Every mistake in it exits 2 and names the
+/// step. `slice` says that each capture of the one view also writes strips named `-part1`,
+/// `-part2`…, and `mobile` that the views have touch, which `swipe` needs.
+pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) -> Result<Steps> {
     let file_name = path.display();
     let text = std::fs::read_to_string(path)
-        .map_err(|error| usage(format!("--steps {file_name}: {error}")))?;
+        .map_err(|error| usage(format!("{flag} {file_name}: {error}")))?;
     let file: File =
         toml::from_str(&text).map_err(|error| usage(format!("{file_name}: {error}")))?;
     let base = url::Url::parse(target).map_err(|error| usage(format!("{target}: {error}")))?;
