@@ -1,21 +1,26 @@
 //! What kit does in a WebKit tab's current target: navigate, report the documents and requests
-//! to `page::net`, tell the document it shows and evaluate scripts. The methods match
-//! `page::Page`'s.
+//! to `page::net`, tell the document it shows, evaluate scripts, capture, send input, move in
+//! the history and resize. The methods match `page::Page`'s.
 
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use futures::future::{Either, select};
+use base64::Engine as _;
+use futures::future::{Either, select, try_join_all};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::pipe::Event as Message;
 use super::target::{MISSING, State, Tab, UNSET};
+use crate::browser::View;
+use crate::page::input::{self, Combo, KeyKind};
 use crate::page::net::{Event, Listening, Net};
-use crate::page::{Shown, Stop};
+use crate::page::{Area, Cookie, Grab, Shown, Stop, WEBKIT_SIDE};
+use crate::tools;
 
 impl Tab {
     /// Opens `url` and waits for its load event, as Chromium's goto does. Neither `deadline`
@@ -103,6 +108,75 @@ impl Tab {
                 reports.into_iter().for_each(|event| net.apply(event));
             }
         }))
+    }
+
+    /// Sets `cookies` in the tab's context for the host of each one's URL, before the page
+    /// loads, as Playwright does for a cookie given with a URL; `page::cookies_for` decides
+    /// which are Secure under WebKit.
+    pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let mut set = Vec::new();
+        for Cookie { url, name, value, secure, http_only } in cookies {
+            let url = url::Url::parse(url)?;
+            let host = url.host_str().unwrap_or_default();
+            set.push(json!({ "name": name, "value": value, "domain": host, "path": "/", "secure": secure, "httpOnly": http_only, "session": true, "sameSite": "Lax" }));
+        }
+        let params = json!({ "browserContextId": self.state.context, "cookies": set });
+        let set = self.pipe.call("Playwright.setCookies", params, self.deadline).await;
+        set.map_err(|error| anyhow!("[page] cookies: {error:#}"))?;
+        Ok(())
+    }
+
+    /// Adds a script that runs before the page's own in every later document of the tab, after
+    /// the setup's, and returns its id for `remove_script`. A script WebKit did not take is
+    /// taken back from the targets that took it, as far as they answer.
+    pub async fn add_script(&self, source: String) -> Result<String> {
+        let id = {
+            let mut inner = self.state.lock();
+            inner.added += 1;
+            let id = inner.added.to_string();
+            inner.scripts.push((id.clone(), source));
+            id
+        };
+        let deadline = self.deadline.max(Instant::now() + GRACE);
+        if let Err(error) = self.bootstrap(deadline).await {
+            self.state.lock().scripts.retain(|(added, _)| *added != id);
+            // A WebKit that did not answer in time will not answer the rollback either.
+            if !format!("{error:#}").contains(TIMED_OUT) {
+                let _ = self.bootstrap(Instant::now() + Duration::from_secs(2)).await;
+            }
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    /// Removes a script `add_script` added, so later documents no longer run it.
+    pub async fn remove_script(&self, id: &str) -> Result<()> {
+        self.state.lock().scripts.retain(|(added, _)| added != id);
+        self.bootstrap(self.deadline.max(Instant::now() + GRACE)).await
+    }
+
+    /// Gives every target of the tab, a provisional one too, the bootstrap script with the
+    /// scripts added now, answered by `deadline`. WebKit keeps one such script per target, so
+    /// each change sends it whole; a target that is gone needs none.
+    async fn bootstrap(&self, deadline: Instant) -> Result<()> {
+        let proxy = self.proxy()?;
+        let (source, targets) = {
+            let inner = self.state.lock();
+            (self.state.source(&inner), inner.targets.iter().cloned().collect::<Vec<_>>())
+        };
+        let send = async |target: String| {
+            let params = json!({ "source": source });
+            let method = "Page.setBootstrapScript";
+            match self.pipe.call_target(proxy, &target, method, params, deadline).await {
+                Err(error) if !format!("{error:#}").contains(MISSING) => Err(error),
+                _ => Ok(()),
+            }
+        };
+        try_join_all(targets.into_iter().map(send)).await?;
+        Ok(())
     }
 
     /// The URL the current target's main frame shows, as kit last heard of it.
@@ -228,8 +302,192 @@ impl Tab {
     }
 }
 
+/// Captures, input, history moves and resizes, as Playwright sends them: the input to the page
+/// proxy, the rest to the current target.
+impl Tab {
+    /// Captures `area` as `grab` says, at the view's device pixel ratio. WebKit takes whole CSS
+    /// pixels. Its viewport rectangle is in the view's pixels, at the current scroll and the
+    /// page's zoom, as Playwright gives it.
+    pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
+        let (system, rect) = match area {
+            Area::Page { clip, .. } => ("Page", [clip.x, clip.y, clip.width, clip.height]),
+            Area::Viewport(view) => {
+                ("Viewport", [0.0, 0.0, f64::from(view.width), f64::from(view.height)])
+            }
+        };
+        let [x, y, width, height] = rect.map(|value| value.round() as i64);
+        let dpr = self.state.view().dpr;
+        let device = [width, height].map(|side| (side as f64 * dpr).ceil());
+        if !tools::MAC && device.iter().any(|&side| side > WEBKIT_SIDE) {
+            return Err(Stop::Failed(anyhow!(
+                "the capture is {}x{} device pixels, past the {WEBKIT_SIDE} WebKit takes on Linux",
+                device[0],
+                device[1]
+            )));
+        }
+        let mut params =
+            json!({ "x": x, "y": y, "width": width, "height": height, "coordinateSystem": system });
+        if let Grab::Jpeg(quality) = grab {
+            params["format"] = "jpeg".into();
+            params["quality"] = quality.into();
+        }
+        let shot = self.call_target("Page.snapshotRect", params).await?;
+        let data = shot["dataURL"].as_str().and_then(|url| url.split_once(','));
+        let data = data.ok_or_else(|| Stop::Failed(anyhow!("WebKit gave no screenshot")))?.1;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))
+    }
+
+    /// Clicks the left button at a point of the visual viewport, in a phone's view too, as
+    /// Chromium's arm and Playwright do.
+    pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
+        let (x, y) = (x.round() as i64, y.round() as i64);
+        for (kind, button, buttons) in [("move", "none", 0), ("down", "left", 1), ("up", "left", 0)]
+        {
+            let mut event = json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "modifiers": 0 });
+            if kind != "move" {
+                event["clickCount"] = 1.into();
+            }
+            self.call_proxy("Input.dispatchMouseEvent", event).await?;
+        }
+        Ok(())
+    }
+
+    /// Moves the mouse to a point of the visual viewport.
+    pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
+        let (x, y) = (x.round() as i64, y.round() as i64);
+        let event = json!({ "type": "move", "x": x, "y": y, "button": "none", "buttons": 0, "modifiers": 0 });
+        self.call_proxy("Input.dispatchMouseEvent", event).await
+    }
+
+    /// Types `text` into the focused element as one input.
+    pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
+        self.call_target("Page.insertText", json!({ "text": text })).await.map(drop)
+    }
+
+    /// Sends `combo`'s key events. On the Mac a key down also names the editing commands it
+    /// runs, as Playwright does there: WebKit on the Mac runs none by itself.
+    pub async fn press(&self, combo: &Combo) -> Result<(), Stop> {
+        for event in input::key_events(combo) {
+            let key = event.key;
+            let kind = if event.kind == KeyKind::Up { "keyUp" } else { "keyDown" };
+            let mut params = json!({
+                "type": kind,
+                "modifiers": event.modifiers.webkit(),
+                "key": key.key,
+                "code": key.code,
+                "windowsVirtualKeyCode": key.key_code,
+                "isKeypad": key.code.starts_with("Numpad"),
+            });
+            if let Some(text) = event.text {
+                params["text"] = text.into();
+                params["unmodifiedText"] = text.into();
+            }
+            if cfg!(target_os = "macos") && event.kind != KeyKind::Up {
+                let shortcut = format!("{}{}", event.modifiers.prefix(), key.code);
+                let commands = MAC_COMMANDS.lines().find_map(|line| {
+                    let mut words = line.split(' ');
+                    (words.next() == Some(&shortcut)).then(|| words.collect::<Vec<_>>())
+                });
+                if let Some(commands) = commands {
+                    params["macCommands"] = commands.into();
+                }
+            }
+            self.call_proxy("Input.dispatchKeyEvent", params).await?;
+        }
+        Ok(())
+    }
+
+    /// Reloads the page when `offset` is 0, or moves one entry back or forward in its history.
+    /// WebKit does not tell the entry's URL, so a move returns a script that is true once the
+    /// document had a popstate of this move: an entry of the same document, even one with the
+    /// same URL, or a URL the page changed itself before, is then told apart. A move to another
+    /// document is a navigation the caller sees on its own.
+    pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
+        let (method, way) = match offset {
+            0 => ("Page.reload", ""),
+            -1 => ("Page.goBack", "back"),
+            1 => ("Page.goForward", "forward"),
+            _ => return Err(Stop::Failed(anyhow!("WebKit moves one history entry at a time"))),
+        };
+        let arrival = match offset {
+            0 => None,
+            _ => {
+                // Unique across the tab's documents, so one restored from the back/forward
+                // cache holds no mark of this move already.
+                let id = MOVES.fetch_add(1, Ordering::Relaxed);
+                let name = format!("kitMoved{}", std::process::id());
+                let mark = format!(
+                    "addEventListener('popstate', () => {{ window.{name} = {id}; }}, {{ once: true }}); true"
+                );
+                self.evaluate(mark).await.map_err(|(stop, _)| stop)?;
+                Some(format!("window.{name} === {id}"))
+            }
+        };
+        match self.call_target(method, json!({})).await {
+            Ok(_) => Ok(arrival),
+            Err(Stop::Failed(error)) if format!("{error:#}").contains("Failed to go") => {
+                Err(Stop::Failed(anyhow!("there is no page to go {way} to")))
+            }
+            // A move to a page of another site may commit a new target before the call is
+            // answered: the move happened.
+            Err(Stop::Reloaded(None)) => Ok(arrival),
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// Sets the viewport, screen and device pixel ratio to the view's, in the current target
+    /// and, once that is done, in those that come later.
+    pub async fn resize(&self, view: View) -> Result<(), Stop> {
+        let View { width, height, dpr, mobile, .. } = view;
+        let metrics = json!({ "width": width, "height": height, "fixedLayout": mobile, "deviceScaleFactor": dpr });
+        self.call_proxy("Emulation.setDeviceMetricsOverride", metrics).await?;
+        if mobile {
+            let angle = json!({ "angle": if width > height { 90 } else { 0 } });
+            self.call_proxy("Emulation.setOrientationOverride", angle).await?;
+        }
+        let screen = json!({ "width": width, "height": height });
+        self.call_target("Page.setScreenSizeOverride", screen).await?;
+        self.state.set_view(view);
+        Ok(())
+    }
+
+    /// A call to the page proxy, answered by the command's deadline or within its grace.
+    async fn call_proxy(&self, method: &str, params: Value) -> Result<(), Stop> {
+        let proxy = self.proxy().map_err(Stop::Failed)?;
+        let deadline = self.deadline.max(Instant::now() + GRACE);
+        self.pipe.call_proxy(proxy, method, params, deadline).await.map_err(stop)?;
+        Ok(())
+    }
+
+    /// A call to the current target, answered by the command's deadline or within its grace.
+    async fn call_target(&self, method: &str, params: Value) -> Result<Value, Stop> {
+        let proxy = self.proxy().map_err(Stop::Failed)?;
+        let target = self.state.lock().current.clone();
+        let target = target.ok_or_else(|| Stop::Failed(anyhow!("WebKit shows no page")))?;
+        let deadline = self.deadline.max(Instant::now() + GRACE);
+        match self.pipe.call_target(proxy, &target, method, params, deadline).await {
+            Ok(answer) => Ok(answer),
+            Err(error) => Err(self.lost(&target, error).await),
+        }
+    }
+}
+
+/// The number of kit's next history move, unique in the run: `go` marks the next popstate
+/// with it in a global named for the process. A listener of an earlier move that never came
+/// runs first.
+static MOVES: AtomicU64 = AtomicU64::new(1);
+
+/// Playwright's macEditingCommands (playwright-core 1.63, coreBundle.js line 35643): a key's
+/// code after the modifiers held, then the editing commands it runs on the Mac.
+const MAC_COMMANDS: &str = include_str!("mac_commands.txt");
+
 /// How long a script kit runs past the command's deadline may take.
 const GRACE: Duration = Duration::from_secs(10);
+
+/// The pipe's error for a call WebKit did not answer by its deadline.
+const TIMED_OUT: &str = "WebKit did not answer";
 
 /// What `listen` keeps of the tab's targets to report WebKit's events as `net::Event`s. A
 /// request id is its target's own, so `listen` names each one with its target.
@@ -252,6 +510,9 @@ struct Follow {
     /// error of WebKit's own, until provisionalLoadFailed tells that error or another
     /// navigation starts.
     lost: Option<String>,
+    /// The error line of each target's last console message, when it was an error, which
+    /// WebKit counts again when the target's next message repeats it.
+    repeated: HashMap<String, String>,
 }
 
 impl Follow {
@@ -341,6 +602,7 @@ impl Follow {
             "Target.targetDestroyed" => {
                 let gone = params["targetId"].as_str().unwrap_or_default();
                 self.main.remove(gone);
+                self.repeated.remove(gone);
                 let flight = self.flight.remove(gone).unwrap_or_default();
                 let prefix = format!("{gone}/");
                 self.uncounted.retain(|id| !id.starts_with(&prefix));
@@ -400,7 +662,59 @@ impl Follow {
                 events.push(Event::Failed { id, error, document: true });
                 events
             }
+            "Console.messageAdded" => match error_line(&params["message"]) {
+                Some(line) => {
+                    self.repeated.insert(target, line.clone());
+                    vec![Event::Error(line)]
+                }
+                None => {
+                    self.repeated.remove(&target);
+                    Vec::new()
+                }
+            },
+            "Console.messageRepeatCountUpdated" => {
+                self.repeated.get(&target).cloned().map(Event::Error).into_iter().collect()
+            }
             _ => Vec::new(),
+        }
+    }
+}
+
+/// A console message of level error as a line of the visit's errors, worded as Chromium's: an
+/// uncaught exception or rejection is a page error, a `console.error` call lists its
+/// arguments, and any other message, such as a resource's 404, names its URL.
+fn error_line(message: &Value) -> Option<String> {
+    if message["level"] != "error" {
+        return None;
+    }
+    let text = message["text"].as_str().unwrap_or_default();
+    match message["source"].as_str() {
+        Some("javascript") => {
+            let text = text.strip_prefix("Unhandled Promise Rejection: ").unwrap_or(text);
+            Some(format!("page error: {text}"))
+        }
+        // The text holds the first argument alone.
+        Some("console-api") => {
+            // As Chromium's `remote_text`: a string, else the description, which NaN and the
+            // infinities have with a null value, else the value; null without either.
+            let part = |object: &Value| match (object.get("value"), object["description"].as_str())
+            {
+                (Some(Value::String(text)), _) => text.clone(),
+                (_, Some(description)) => description.to_owned(),
+                (Some(Value::Null), None) => "null".to_owned(),
+                (Some(value), None) => value.to_string(),
+                (None, None) if object["subtype"] == "null" => "null".to_owned(),
+                (None, None) => String::new(),
+            };
+            let parameters = message["parameters"].as_array();
+            let parts = parameters
+                .map(|parameters| parameters.iter().map(part).collect::<Vec<_>>().join(" "));
+            Some(format!("console error: {}", parts.as_deref().unwrap_or(text)))
+        }
+        _ => {
+            let url = message["url"].as_str().filter(|url| !url.is_empty());
+            let url = url.map(|url| format!(" ({url})")).unwrap_or_default();
+            Some(format!("console error: {text}{url}"))
         }
     }
 }

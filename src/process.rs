@@ -512,6 +512,10 @@ pub enum Stop {
     /// After the leader exits, SIGKILL to what it left behind; on a timeout, a signal or an
     /// error, `stop_group`.
     Grace,
+    /// As `Grace`, with a second SIGINT 0.5 s after the first and SIGTERM 0.5 s later, for a
+    /// program that lets a SIGINT pass between its steps, as psql does between its `-c`
+    /// commands, and cancels its work on the next one.
+    Prompt,
     /// A leader that exits by itself is only reaped: what it left in its group goes on, as an
     /// sccache server a build started. On a timeout, a signal or an error, `stop_group`.
     Leave,
@@ -538,6 +542,7 @@ pub fn finish(
     let exited = matches!(end, Ok(End::Exited));
     let status = match (stop, exited) {
         (Stop::Grace | Stop::Leave, false) => stop_group(child),
+        (Stop::Prompt, false) => stop_group_with(child, &PROMPT),
         (Stop::Kill | Stop::Leave | Stop::Leader, true) => {
             child.wait().with_context(|| format!("waiting for pid {pid}"))
         }
@@ -549,7 +554,7 @@ pub fn finish(
         }
         // Not reaped yet, the leader still names its group: end the group, what the leader
         // left behind with it.
-        (Stop::Grace | Stop::Sweep, true) | (Stop::Kill | Stop::Sweep, false) => {
+        (Stop::Grace | Stop::Prompt | Stop::Sweep, true) | (Stop::Kill | Stop::Sweep, false) => {
             signal_group(pid, libc::SIGKILL);
             child.wait().with_context(|| format!("waiting for pid {pid}"))
         }
@@ -564,14 +569,30 @@ const INT_GRACE: Duration = Duration::from_secs(3);
 /// How long a group `stop_group` ends gets after SIGTERM before SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(2);
 
+/// `stop_group`'s signals, each with the time the group gets after it.
+const STEPS: [(libc::c_int, Duration); 2] =
+    [(libc::SIGINT, INT_GRACE), (libc::SIGTERM, TERM_GRACE)];
+
+/// `Stop::Prompt`'s signals, each with the time the group gets after it.
+const PROMPT: [(libc::c_int, Duration); 3] = [
+    (libc::SIGINT, Duration::from_millis(500)),
+    (libc::SIGINT, Duration::from_millis(500)),
+    (libc::SIGTERM, TERM_GRACE),
+];
+
 /// Ends the process group `child` leads: SIGINT, as a Ctrl-C would send, SIGTERM at 3 s and
 /// SIGKILL to what is left at 5 s. SIGTERM still follows because a non-interactive sh
 /// ignores SIGINT in its `&` jobs. Returns the leader's status.
 pub fn stop_group(child: &mut Child) -> Result<ExitStatus> {
+    stop_group_with(child, &STEPS)
+}
+
+/// As `stop_group`, with the signals of `steps`.
+fn stop_group_with(child: &mut Child, steps: &[(libc::c_int, Duration)]) -> Result<ExitStatus> {
     let pid = child.id() as libc::pid_t;
     let mut status = None;
     // An error leaves the ladder with the leader unreaped, so the group gets SIGKILL below.
-    let _ = ladder(pid, || {
+    let _ = ladder(pid, steps, || {
         // Reaped, the leader leaves its group, and no new process takes the group's id while
         // the group has members, so -pid still names only this group.
         if status.is_none() && exited(pid)? {
@@ -609,7 +630,7 @@ pub fn stop_record(record: &Record) -> Result<Stopped> {
             _ => Ok(Stopped::Ended),
         };
     }
-    let ended = ladder(pgid, || {
+    let ended = ladder(pgid, &STEPS, || {
         if interrupted() != 0 {
             bail!("interrupted");
         }
@@ -634,10 +655,15 @@ pub enum Stopped {
     Forbidden,
 }
 
-/// Sends the group `pgid` SIGINT, then SIGTERM after 3 s, checking `ended` every 50 ms until
-/// it says the group ended (true) or 5 s pass (false). An error from `ended` ends the ladder.
-fn ladder(pgid: i32, mut ended: impl FnMut() -> Result<bool>) -> Result<bool> {
-    for (signal, grace) in [(libc::SIGINT, INT_GRACE), (libc::SIGTERM, TERM_GRACE)] {
+/// Sends the group `pgid` each signal of `steps` in turn, checking `ended` every 50 ms until it
+/// says the group ended (true) or the signal's time passes, and after the last one (false). An
+/// error from `ended` ends the ladder.
+fn ladder(
+    pgid: i32,
+    steps: &[(libc::c_int, Duration)],
+    mut ended: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
+    for &(signal, grace) in steps {
         signal_group(pgid, signal);
         let grace = Instant::now() + grace;
         loop {

@@ -2,6 +2,7 @@ mod browser;
 mod capture;
 mod checks;
 mod css;
+mod db;
 mod deploy;
 mod dev;
 mod doctor;
@@ -104,6 +105,9 @@ enum Command {
     /// disks there, or copy files to it.
     #[command(subcommand)]
     Ssh(ssh::Command),
+    /// Run read-only SQL with psql, locally or in a docker container.
+    #[command(subcommand)]
+    Db(db::Command),
     /// Site checks: every page's response, errors, sideways overflow and text; a status sweep
     /// over URLs.
     #[command(subcommand)]
@@ -155,6 +159,7 @@ fn main() -> ExitCode {
         Command::Task(command) => task::run(&ctx, command),
         Command::Init(args) => init::run(&ctx, args),
         Command::Ssh(command) => ssh::run(&ctx, command),
+        Command::Db(command) => db::run(&ctx, command),
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
         Command::Run(args) => run::run(&ctx, args, cli.project.as_deref()),

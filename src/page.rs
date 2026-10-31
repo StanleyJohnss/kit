@@ -547,7 +547,7 @@ impl From<CdpError> for Stop {
     }
 }
 
-/// What a WebKit page cannot do yet: kit drives it for navigation and scripts alone so far.
+/// What a WebKit page cannot do yet.
 const NOT_YET: &str = "not yet under WebKit";
 
 fn not_yet(what: &str) -> anyhow::Error {
@@ -698,8 +698,7 @@ impl Page {
     pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.set_cookies(cookies).await,
-            Driver::Webkit(_) if cookies.is_empty() => Ok(()),
-            Driver::Webkit(_) => Err(not_yet("[page] cookies")),
+            Driver::Webkit(tab) => tab.set_cookies(cookies).await,
         }
     }
 
@@ -722,10 +721,10 @@ impl Page {
     }
 
     /// Sets the viewport, screen and device pixel ratio to the view's.
-    pub async fn resize(&self, view: View) -> Result<()> {
+    pub async fn resize(&self, view: View) -> Result<(), Stop> {
         match &self.driver {
-            Driver::Chromium(tab) => tab.resize(view).await,
-            Driver::Webkit(_) => Err(not_yet("changing the viewport")),
+            Driver::Chromium(tab) => Ok(tab.resize(view).await?),
+            Driver::Webkit(tab) => tab.resize(view).await,
         }
     }
 
@@ -733,7 +732,7 @@ impl Page {
     pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.capture(area, grab).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("captures"))),
+            Driver::Webkit(tab) => tab.capture(area, grab).await,
         }
     }
 
@@ -744,7 +743,7 @@ impl Page {
                 let [x, y] = tab.place([x, y], false).await?;
                 tab.click(x, y).await
             }
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("clicks"))),
+            Driver::Webkit(tab) => tab.click(x, y).await,
         }
     }
 
@@ -755,7 +754,7 @@ impl Page {
                 let [x, y] = tab.place([x, y], false).await?;
                 tab.hover(x, y).await
             }
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("hovers"))),
+            Driver::Webkit(tab) => tab.hover(x, y).await,
         }
     }
 
@@ -828,7 +827,7 @@ impl Page {
     pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.insert_text(text).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("typing"))),
+            Driver::Webkit(tab) => tab.insert_text(text).await,
         }
     }
 
@@ -836,16 +835,20 @@ impl Page {
     pub async fn press(&self, combo: &input::Combo) -> Result<(), Stop> {
         match &self.driver {
             Driver::Chromium(tab) => tab.press(combo).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("key presses"))),
+            Driver::Webkit(tab) => tab.press(combo).await,
         }
     }
 
     /// Reloads the page when `offset` is 0, or moves that many entries in its history (-1 is
-    /// back), and returns the URL the page will show when the engine tells it.
+    /// back). A move returns a script that is true once the page shows the entry, which tells a
+    /// move within the document apart; a move to another document is a navigation of its own.
     pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
         match &self.driver {
-            Driver::Chromium(tab) => tab.go(offset).await,
-            Driver::Webkit(_) => Err(Stop::Failed(not_yet("reloads and history moves"))),
+            Driver::Chromium(tab) => Ok(tab.go(offset).await?.map(|url| {
+                let url = serde_json::Value::from(url);
+                format!("location.href === {url}")
+            })),
+            Driver::Webkit(tab) => tab.go(offset).await,
         }
     }
 
@@ -862,7 +865,7 @@ impl Page {
     pub async fn add_script(&self, source: String) -> Result<String> {
         match &self.driver {
             Driver::Chromium(tab) => tab.add_script(source).await,
-            Driver::Webkit(_) => Err(not_yet("scripts added to a page")),
+            Driver::Webkit(tab) => tab.add_script(source).await,
         }
     }
 
@@ -870,7 +873,7 @@ impl Page {
     pub async fn remove_script(&self, id: &str) -> Result<()> {
         match &self.driver {
             Driver::Chromium(tab) => tab.remove_script(id).await,
-            Driver::Webkit(_) => Err(not_yet("scripts added to a page")),
+            Driver::Webkit(tab) => tab.remove_script(id).await,
         }
     }
 
@@ -1215,7 +1218,7 @@ async fn open_with<T>(
 ) -> Result<Visit<T>, Stop> {
     let net = Arc::new(Mutex::new(Net::default()));
     let _listening = page.listen(net.clone()).await?;
-    let cookies = cookies_for(&load.setup, &load.url).map_err(Stop::Failed)?;
+    let cookies = cookies_for(&load.setup, page.engine(), &load.url).map_err(Stop::Failed)?;
     page.set_cookies(&cookies).await.map_err(Stop::Failed)?;
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
@@ -1478,7 +1481,7 @@ pub struct Cookie {
     pub url: String,
     pub name: String,
     pub value: String,
-    /// Set on the origins a browser trusts, https and loopback.
+    /// Set on the origins the engine sends Secure cookies to: https, and loopback in Chromium.
     pub secure: bool,
     /// Set for the names Chromium takes only as HttpOnly.
     pub http_only: bool,
@@ -1495,20 +1498,27 @@ pub fn trusted_origin(url: &url::Url) -> bool {
         }
 }
 
-/// The setup's cookies for the page at `url`, none unless it is http or https. A name with a
-/// Secure prefix on another origin exits 2, since Chromium refuses it there.
-pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
+/// The setup's cookies for the page at `url` in `engine`, none unless it is http or https.
+/// Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
+/// Playwright sets them; a name with a Secure prefix on another origin exits 2, since the
+/// engine refuses or never sends it there.
+pub fn cookies_for(setup: &Setup, engine: Engine, url: &str) -> Result<Vec<Cookie>> {
     let Ok(parsed) = url::Url::parse(url) else { return Ok(Vec::new()) };
     if !matches!(parsed.scheme(), "http" | "https") {
         return Ok(Vec::new());
     }
-    let secure = trusted_origin(&parsed);
+    let secure = match engine {
+        Engine::Chromium => trusted_origin(&parsed),
+        Engine::Webkit => parsed.scheme() == "https",
+    };
     let cookie = |(name, value): &(String, String)| {
         if !secure && prefixed(name, &SECURE_PREFIXES) {
             let origin = parsed.origin().ascii_serialization();
-            let error =
-                format!("[page] cookies: {name} needs https or a loopback host, not {origin}");
-            return Err(usage(error));
+            let needs = match engine {
+                Engine::Chromium => "https or a loopback host",
+                Engine::Webkit => "https under WebKit",
+            };
+            return Err(usage(format!("[page] cookies: {name} needs {needs}, not {origin}")));
         }
         let http_only = prefixed(name, &HTTP_ONLY_PREFIXES);
         let (url, name, value) = (url.to_owned(), name.clone(), value.clone());
@@ -1517,22 +1527,26 @@ pub fn cookies_for(setup: &Setup, url: &str) -> Result<Vec<Cookie>> {
     setup.cookies.iter().map(cookie).collect()
 }
 
-/// Exits 2 when Chromium would refuse a cookie of the setup on a page at one of `urls`: the
-/// browser commands call it before anything else they do. The answer depends on the origin
-/// alone, so each origin is checked once.
-pub fn check_cookies<'a>(setup: &Setup, urls: impl IntoIterator<Item = &'a str>) -> Result<()> {
+/// Exits 2 when `engine` would refuse or never send a cookie of the setup on a page at one of
+/// `urls`: the browser commands call it before anything else they do. The answer depends on
+/// the origin alone, so each origin is checked once.
+pub fn check_cookies<'a>(
+    setup: &Setup,
+    engine: Engine,
+    urls: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
     let mut origins = HashSet::new();
     for url in urls {
         let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
         if origins.insert(origin.unwrap_or_default()) {
-            cookies_for(setup, url)?;
+            cookies_for(setup, engine, url)?;
         }
     }
     Ok(())
 }
 
 /// The largest device-pixel side a WebKit view takes on Linux.
-const WEBKIT_SIDE: f64 = 32767.0;
+pub const WEBKIT_SIDE: f64 = 32767.0;
 
 /// What a run asks of its engines, gathered in the plan, so `check` refuses what an engine
 /// cannot do before any browser or server starts.
@@ -1935,9 +1949,9 @@ mod tests {
         let config =
             read("{ \"__Secure-a\" = \"v\", \"__HTTP-b\" = \"v\", \"\" = \"v\" }").unwrap();
         let setup = Setup { cookies: config.cookies, ..Setup::default() };
-        let error = cookies_for(&setup, "http://example.test/a").err().unwrap();
+        let error = cookies_for(&setup, Engine::Chromium, "http://example.test/a").err().unwrap();
         assert!(matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_))));
-        let cookies = cookies_for(&setup, "http://127.0.0.1:4321/").unwrap();
+        let cookies = cookies_for(&setup, Engine::Chromium, "http://127.0.0.1:4321/").unwrap();
         let flags: Vec<_> =
             cookies.iter().map(|cookie| (cookie.secure, cookie.http_only)).collect();
         assert_eq!(flags, [(true, false), (true, true), (true, false)]);

@@ -124,15 +124,10 @@ impl Browser {
         let state = Arc::new(State {
             context,
             proxy: OnceLock::new(),
-            view,
+            view: Mutex::new(view),
             reduced_motion: setup.reduced_motion,
             timezone: setup.timezone.clone(),
-            // One throwing script, or one that ends in a `//` comment, leaves the next whole.
-            bootstrap: bootstrap
-                .iter()
-                .map(|script| format!("try {{\n{script}\n}} catch {{}}"))
-                .collect::<Vec<_>>()
-                .join("\n;\n"),
+            bootstrap: joined(&bootstrap),
             inner: Mutex::new(Inner { ready: Some(ready), ..Inner::default() }),
         });
         lock(&self.tabs).open.push(state.clone());
@@ -212,12 +207,14 @@ impl Tab {
 
 /// A tab's emulation, which every target gets, and what its targets show.
 pub(super) struct State {
-    context: String,
+    pub context: String,
     proxy: OnceLock<String>,
-    view: View,
+    /// The view as last set, which a new target gets: a resize changes it.
+    view: Mutex<View>,
     reduced_motion: bool,
     timezone: Option<Zone>,
-    /// Playwright's prelude and the page scripts, each in a block of its own, as one source.
+    /// Playwright's prelude and the page scripts, each in a block of its own, as one source;
+    /// `source` adds the scripts added since.
     bootstrap: String,
     inner: Mutex<Inner>,
 }
@@ -236,6 +233,9 @@ pub(super) struct Inner {
     ready: Option<oneshot::Sender<Result<()>>>,
     /// Scripts running in a target, told when its document goes away.
     pub waiting: Vec<(String, oneshot::Sender<()>)>,
+    /// The scripts `add_script` added, with their ids, in order, and the last id it gave.
+    pub scripts: Vec<(String, String)>,
+    pub added: u64,
     /// Whether the tab has routes, so every target pauses its requests.
     pub intercepting: bool,
     /// The targets that exist and whose setup kit has built, with interception if the tab had
@@ -278,6 +278,26 @@ impl State {
         lock(&self.inner)
     }
 
+    /// The view the tab is emulated as now.
+    pub(super) fn view(&self) -> View {
+        *lock(&self.view)
+    }
+
+    /// Keeps `view` for the targets that come later.
+    pub(super) fn set_view(&self, view: View) {
+        *lock(&self.view) = view;
+    }
+
+    /// The bootstrap script every target gets: Playwright's prelude, the page scripts, then
+    /// the scripts added since.
+    pub(super) fn source(&self, inner: &Inner) -> String {
+        let added: Vec<String> = inner.scripts.iter().map(|(_, script)| script.clone()).collect();
+        if added.is_empty() {
+            return self.bootstrap.clone();
+        }
+        format!("{}\n;\n{}", self.bootstrap, joined(&added))
+    }
+
     /// Follows the tab's targets and documents, then hands the event to the listeners.
     fn handle(self: &Arc<State>, pipe: &Arc<Pipe>, deadline: Instant, event: Event) {
         let params = &event.params;
@@ -291,6 +311,20 @@ impl State {
                         (info["isPaused"] == true, info["isProvisional"] == true);
                     let (pipe, state, target) = (pipe.clone(), self.clone(), target.to_owned());
                     tokio::spawn(start(pipe, state, target, deadline, paused, provisional));
+                }
+            }
+            // A dialog holds the page's scripts until it is answered. As Playwright does when no
+            // one listens, a beforeunload one is accepted, so the navigation goes on, and any
+            // other dismissed.
+            "Dialog.javascriptDialogOpening" => {
+                if let Some(proxy) = self.proxy.get().cloned() {
+                    let accept = params["type"] == "beforeunload";
+                    let (pipe, answer) = (pipe.clone(), json!({ "accept": accept }));
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    tokio::spawn(async move {
+                        let method = "Dialog.handleJavaScriptDialog";
+                        let _ = pipe.call_proxy(&proxy, method, answer, deadline).await;
+                    });
                 }
             }
             "Target.didCommitProvisionalTarget" => {
@@ -341,7 +375,7 @@ impl State {
         first: bool,
         deadline: Instant,
     ) -> Result<Document> {
-        let View { width, height, dpr, mobile, dark } = self.view;
+        let View { width, height, dpr, mobile, dark } = self.view();
         // The main frame comes in getResourceTree's answer, sent right after Page.enable.
         const TREE: usize = 1;
         let mut calls = vec![
@@ -349,10 +383,11 @@ impl State {
             ("Page.getResourceTree", json!({})),
             ("Runtime.enable", json!({})),
             ("Network.enable", json!({})),
+            ("Console.enable", json!({})),
             ("Page.overrideUserAgent", json!({ "value": if mobile { IPHONE } else { DESKTOP } })),
             ("Page.setEmulatedMedia", json!({ "media": "" })),
             ("Page.setForcedColors", json!({ "forcedColors": "None" })),
-            ("Page.setBootstrapScript", json!({ "source": self.bootstrap })),
+            ("Page.setBootstrapScript", json!({ "source": self.source(&self.lock()) })),
             ("Page.setScreenSizeOverride", json!({ "width": width, "height": height })),
             ("Page.setTouchEmulationEnabled", json!({ "enabled": mobile })),
         ];
@@ -389,6 +424,7 @@ impl State {
         let mut proxy_calls = Vec::new();
         if first {
             let metrics = json!({ "width": width, "height": height, "fixedLayout": mobile, "deviceScaleFactor": dpr });
+            proxy_calls.push(("Dialog.enable", json!({})));
             proxy_calls.push(("Emulation.setActiveAndFocused", json!({ "active": true })));
             proxy_calls.push(("Emulation.setDeviceMetricsOverride", metrics));
             if mobile {
@@ -508,6 +544,14 @@ async fn route(pipe: Arc<Pipe>, tabs: Shared, deadline: Instant) {
         inner.listeners.clear();
         inner.waiting.clear();
     }
+}
+
+/// `scripts` as one source, each in a block of its own: one throwing script, or one that ends in
+/// a `//` comment, leaves the next whole.
+fn joined(scripts: &[String]) -> String {
+    let blocks: Vec<String> =
+        scripts.iter().map(|script| format!("try {{\n{script}\n}} catch {{}}")).collect();
+    blocks.join("\n;\n")
 }
 
 pub(super) fn text(value: &Value, key: &str) -> Result<String> {

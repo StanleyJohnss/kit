@@ -356,7 +356,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 target.iter().chain(target_pages.iter().flatten()).map(Url::to_string).collect()
             }
         };
-        page::check_cookies(&browsing.setup, browsed.iter().map(String::as_str))?;
+        let browsed = browsed.iter().map(String::as_str);
+        page::check_cookies(&browsing.setup, page::Engine::Chromium, browsed)?;
         browsing.check_settings()?;
     }
     // Kept until the browser checks end, when a server kit started stops.

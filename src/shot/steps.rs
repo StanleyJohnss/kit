@@ -1892,17 +1892,24 @@ async fn tick(
 }
 
 /// Reloads the page or moves in its history, and waits until the navigation starts, or for a
-/// move within the document, until the page shows the entry's URL.
-async fn navigate(page: &Page, watch: &Watch, offset: i64, deadline: Instant) -> Result<(), Stop> {
-    let target = page.go(offset).await?;
+/// move within the document, until the script `Page::go` returns is true. A document that goes
+/// while the script runs is the navigation, which the next turn sees.
+pub(crate) async fn navigate(
+    page: &Page,
+    watch: &Watch,
+    offset: i64,
+    deadline: Instant,
+) -> Result<(), Stop> {
+    let arrived = page.go(offset).await?;
     loop {
         if watch.pending().is_some() {
             return Ok(());
         }
-        if let Some(url) = &target {
-            let shown: String = evaluate(page, "location.href".into()).await?;
-            if shown == *url {
-                return Ok(());
+        if let Some(script) = &arrived {
+            match evaluate::<bool>(page, script.clone()).await {
+                Ok(true) => return Ok(()),
+                Ok(false) | Err(Stop::Reloaded(None)) => {}
+                Err(stop) => return Err(stop),
             }
         }
         if Instant::now() >= deadline {
