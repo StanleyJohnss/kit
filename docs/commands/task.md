@@ -39,7 +39,7 @@ made. `kit task candidate` exits 2 the same way (`commit it`) and keeps its work
 other failures do, and `kit shot --compare` exits 2 (`... or compare another REF`) and removes
 its temporary worktree. start and candidate print the sub-project's folder in the new
 worktree, where its task commands run, on a line `project: FOLDER`, and as `project` in
-`--json`.
+`--json`. Each git call that reaches origin stops after 180 seconds, as in `kit pr`.
 
 In a repository without an origin (`git remote get-url origin` fails) the task commands work
 locally, at the top and in a sub-project alike. The base is the local branch `[task] base`
