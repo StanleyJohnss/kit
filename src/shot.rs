@@ -416,7 +416,7 @@ pub(crate) fn worst(mut failures: Vec<anyhow::Error>) -> Option<anyhow::Error> {
 
 /// What the lines of `engine` add after the view when two engines run: ` webkit`.
 fn engine_tag(plan: &Plan, engine: Engine) -> String {
-    if plan.browsers.len() > 1 { format!(" {}", engine.name()) } else { String::new() }
+    page::engine_tag(&plan.browsers, engine)
 }
 
 /// Captures each target's views in `engine` and adds their paths to `captured`, then after the
@@ -655,8 +655,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         steps.asks(&mut asks);
     }
     page::check(&engines, &asks)?;
-    let browsers: Vec<_> =
-        engines.iter().map(|&engine| Ok((engine, page::find(engine)?))).collect::<Result<_>>()?;
+    let browsers = page::browsers(&engines)?;
     let files = paths.iter().chain(pages.iter().chain(&others).flat_map(|(_, files)| files));
     let mut dirs: HashSet<_> =
         files.filter_map(|file| file.parent()).map(Path::to_path_buf).collect();

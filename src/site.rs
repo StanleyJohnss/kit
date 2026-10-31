@@ -350,7 +350,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     let timeout = Duration::from_secs(args.timeout);
     let most = |default| args.max_pages.map_or(default, |most| most as usize);
     let browsing = browsed.then(|| Browsing::new(ctx, &args, timeout)).transpose()?;
-    // A visit's error becomes a page's problem, so a cookie Chromium refuses on the browsed
+    // A visit's error becomes a page's problem, so a cookie an engine refuses on the browsed
     // pages exits 2 here, before a server starts or a sitemap is fetched. A sitemap's pages
     // are moved onto the base; a served site is on localhost, as the stand-in is.
     if let Some(browsing) = &browsing {
@@ -375,9 +375,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         }
         None => target.zip(target_pages),
     };
-    let mut groups = Vec::new();
+    let (mut groups, mut failure) = (Vec::new(), None);
     if let Some(((base, listed), browsing)) = base.zip(browsing) {
-        let reports = browse(browsing, &base, listed, most(MAX_PAGES), live.as_ref())?;
+        let reports;
+        (reports, failure) = browse(browsing, &base, listed, most(MAX_PAGES), live.as_ref())?;
         groups.push((base, reports));
     }
     drop(served);
@@ -394,6 +395,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         groups.push((live, reports));
     }
     print(ctx.json, &groups)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
     let reports = groups.iter().flat_map(|(_, reports)| reports);
     let failing = reports.clone().filter(|report| !report.problems.is_empty()).count();
     if failing > 0 {
@@ -510,12 +514,20 @@ impl Browsing {
 
     /// Runs the checks once on a blank page, before a server starts or a sitemap is fetched, so
     /// a pattern or selector the page cannot use exits 2 with nothing listening. Any other
-    /// failure is a warning and leaves the settings to the pages.
+    /// failure is a warning and leaves the settings to the pages. Each engine runs them, so a
+    /// setting only one refuses, as a time zone, exits 2 as well.
     fn check_settings(&self) -> Result<()> {
+        for (engine, found) in &self.browsers {
+            self.check_in(*engine, found)?;
+        }
+        Ok(())
+    }
+
+    /// `check_settings` in one engine.
+    fn check_in(&self, engine: Engine, found: &tools::Found) -> Result<()> {
         let probe = || -> Result<Checked> {
             let _slot = slot::browser(self.timeout)?;
-            let (engine, found) = &self.browsers[0];
-            page::run(Launch::new(*engine, found, self.timeout), async |browser| {
+            page::run(Launch::new(engine, found, self.timeout), async |browser| {
                 let view = View::new(self.widths[0], 900, None, false, false);
                 let deadline = Instant::now() + self.timeout;
                 page::retry(browser, view, &self.setup, deadline, async |page| {
@@ -545,7 +557,8 @@ impl Browsing {
         match probe() {
             Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => Err(error),
             Err(error) => {
-                eprintln!("kit: [site] settings not checked on a blank page: {error:#}");
+                let tag = page::engine_tag(&self.browsers, engine);
+                eprintln!("kit: [site] settings not checked on a blank page{tag}: {error:#}");
                 Ok(())
             }
             Ok(_) => Ok(()),
@@ -554,14 +567,15 @@ impl Browsing {
 }
 
 /// Every page of the site at `base` in the browser, at each width; `live` is the production
-/// site of `--live`.
+/// site of `--live`. An engine after the first that fails leaves the reports of those before
+/// it, with its error to exit with once they print.
 fn browse(
     browsing: Browsing,
     base: &Url,
     listed: Vec<Url>,
     most: usize,
     live: Option<&Url>,
-) -> Result<Vec<Report>> {
+) -> Result<(Vec<Report>, Option<anyhow::Error>)> {
     let Browsing { widths, browsers, setup, script, timeout, skip, hatch } = browsing;
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
     // The production site's origin of --live, beside those each page names.
@@ -693,11 +707,19 @@ fn browse(
         })
     };
     // The engines check every page one after the other under the one slot, Chromium first, and
-    // axe audits in the first alone.
+    // axe audits in the first alone. One that fails, to start or with a mistake of the run,
+    // ends the checks after what those before it found.
     let slot = slot::browser(timeout)?;
-    let mut runs = Vec::new();
+    let (mut runs, mut failure) = (Vec::new(), None);
     for (index, &(engine, ref found)) in browsers.iter().enumerate() {
-        runs.push((engine, check(Launch::new(engine, found, timeout), index == 0)??));
+        match check(Launch::new(engine, found, timeout), index == 0).and_then(|run| run) {
+            Ok(run) => runs.push((engine, run)),
+            Err(error) if runs.is_empty() => return Err(error),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
     }
     drop(slot);
     let (mut reports, found) = merge(runs);
@@ -705,7 +727,7 @@ fn browse(
     if let Some(first) = reports.first_mut() {
         first.warnings.extend(notes);
     }
-    Ok(reports)
+    Ok((reports, failure))
 }
 
 /// One engine's reports and what its pages give to fetch, one of each per page.
@@ -713,8 +735,8 @@ type Pages = (Vec<Report>, Vec<Found>);
 
 /// One report and one `Found` per page from the engines' runs, each in the pages' order. A
 /// problem or warning every engine found prints as it is, one only some found once per engine
-/// with its name (`390 webkit overflow …`, `webkit console error: …`); axe audited in the
-/// first engine alone, so its lines stay as they are.
+/// with its name (`390 webkit overflow …`, `webkit status 500`); axe audited in the first
+/// engine alone, so its lines stay as they are.
 fn merge(runs: Vec<(Engine, Pages)>) -> Pages {
     let mut runs = runs.into_iter();
     let Some((first, (mut reports, mut founds))) = runs.next() else {
@@ -760,9 +782,8 @@ fn merge(runs: Vec<(Engine, Pages)>) -> Pages {
             for origin in other.home {
                 once(&mut found.home, origin);
             }
-            for url in other.loaded {
-                once(&mut found.loaded, url);
-            }
+            // A page resolves as a link only when every engine loaded it.
+            found.loaded.retain(|url| other.loaded.contains(url));
             found.at = found.at.take().or(other.at);
         }
     }

@@ -369,8 +369,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         (None, true) => Some(default_out(ctx.project.as_ref(), "probe")?),
         (None, false) => None,
     };
-    let browsers: Vec<_> =
-        engines.iter().map(|&engine| Ok((engine, page::find(engine)?))).collect::<Result<_>>()?;
+    let browsers = page::browsers(&engines)?;
     // Kept to the end of the run, when a server kit started stops.
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
     let load = Load {
@@ -386,7 +385,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let two = browsers.len() > 1;
     // One engine's widths, those measured before a failure included.
     let measure = async |browser: page::Browser<'_>, engine: Engine| {
-        let tag = if two { format!(" {}", engine.name()) } else { String::new() };
+        let tag = page::engine_tag(&browsers, engine);
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);
@@ -475,7 +474,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
     }
     drop(slot);
-    differ(&mut probes, crops.as_deref());
+    differ(&mut probes);
     print(ctx.json, &probes, &styles)?;
     if let Some(error) = worst(failures) {
         return Err(error);
@@ -689,8 +688,8 @@ impl Report {
         Some(with_crop(line, crop))
     }
 
-    /// The problems and notes of one width, without the width.
-    fn findings(&self) -> Vec<String> {
+    /// The lines of one width, without the width.
+    fn lines(&self, styles: &[String]) -> Vec<String> {
         let mut lines: Vec<String> = self.overflow().into_iter().collect();
         let cut = |kind: &str, found: &Cut| {
             let line = format!("{kind}: {} {:?} by {}px", found.element, found.text, found.cut);
@@ -762,12 +761,6 @@ impl Report {
                 "contrast: {unmeasured} {texts} not measured (background image, gradient, transparent or non-plain fill)"
             ));
         }
-        lines
-    }
-
-    /// The lines of one width, without the width: the findings, then the --select boxes.
-    fn lines(&self, styles: &[String]) -> Vec<String> {
-        let mut lines = self.findings();
         for selected in &self.selected {
             let measured = selected.elements.iter().map(|element| {
                 let mut line = format!(
@@ -813,27 +806,71 @@ fn capped(lines: &mut Vec<String>, kind: &str, found: impl ExactSizeIterator<Ite
     }
 }
 
-/// Gives WebKit's probe of each width Chromium measured too what differs from Chromium's: each
-/// finding one engine has and the other lacks, and each `--select` match whose box, rounded to
-/// whole pixels, differs or that one engine lacks. `crops` holds the paths that end lines.
-fn differ(probes: &mut [Probe], crops: Option<&Path>) {
-    let findings = |probe: &Probe| {
-        let mut lines = probe.report.findings();
-        if let Some(dir) = crops {
-            let crop = format!(" {}/", dir.display());
-            for line in &mut lines {
-                if let Some(at) = line.find(&crop) {
-                    line.truncate(at);
-                }
+/// The `differs:` lines a width prints; `--json` has all of them.
+const DIFFERS: usize = 20;
+
+impl Report {
+    /// Each finding and `--select` match as what tells it apart, its kind and element, and what
+    /// the engines may measure differently: `("target: a \"Terms\"", "18x16")`. A box is
+    /// rounded to whole pixels.
+    fn keyed(&self) -> Vec<(String, String)> {
+        let mut keyed = Vec::new();
+        if let Some(line) = self.overflow() {
+            let crop = self.culprits.iter().find_map(|culprit| culprit.crop.as_ref());
+            let line =
+                crop.and_then(|crop| line.strip_suffix(&format!(" {crop}"))).unwrap_or(&line);
+            keyed.push(("overflow".into(), line.strip_prefix("overflow ").unwrap_or(line).into()));
+        }
+        let mut add = |key: String, value: String| keyed.push((key, value));
+        for (kind, cuts) in [("clipped", &self.clipped), ("ellipsis", &self.ellipsis)] {
+            for Cut { element, text, cut, .. } in cuts {
+                add(format!("{kind}: {element} {text:?}"), format!("by {cut}px"));
             }
         }
-        lines.retain(|line| line != "no problems");
-        lines
-    };
-    let rounded = |found: &Measured| {
-        let [x, y, width, height] = [found.x, found.y, found.width, found.height].map(f64::round);
-        format!("{x},{y} {width}x{height}")
-    };
+        for Wrap { element, text, lines, .. } in &self.wraps {
+            add(format!("wraps: {element} {text:?}"), format!("on {lines} lines"));
+        }
+        for Low { element, text, ratio, needs, .. } in self.contrast.iter().flat_map(|c| &c.low) {
+            add(format!("contrast: {element} {text:?}"), format!("{ratio}:1, needs {needs}:1"));
+        }
+        for Orphan { element, text, word, .. } in &self.orphans {
+            add(format!("orphan: {element} {text:?}"), format!("ends with {word:?}"));
+        }
+        for Target { element, text, width, height, .. } in &self.targets {
+            let text = if text.is_empty() { String::new() } else { format!(" {text:?}") };
+            add(format!("target: {element}{text}"), format!("{width}x{height}"));
+        }
+        for Tiny { element, text, size, .. } in &self.tiny {
+            add(format!("tiny text: {element} {text:?}"), format!("{size}px"));
+        }
+        let unmeasured: usize = self.contrast.iter().map(|check| check.unmeasured).sum();
+        if unmeasured > 0 {
+            add("contrast: texts not measured".into(), unmeasured.to_string());
+        }
+        for selected in &self.selected {
+            if selected.elements.is_empty() {
+                add(format!("{}: no element matches", selected.selector), String::new());
+            }
+            for found in &selected.elements {
+                let [x, y, w, h] = [found.x, found.y, found.width, found.height].map(f64::round);
+                add(
+                    format!("{}: {}", selected.selector, found.element),
+                    format!("{x},{y} {w}x{h}"),
+                );
+            }
+        }
+        for check in self.contrast.iter().filter(|check| check.matched == 0) {
+            add(format!("contrast {}: no element matches", check.selector), String::new());
+        }
+        keyed
+    }
+}
+
+/// Gives WebKit's probe of each width Chromium measured too what differs from Chromium's. A
+/// finding or `--select` match pairs with the other engine's of the same kind and element, the
+/// first with the first: one whose numbers differ gets a line with both, one the other engine
+/// lacks a line of its own.
+fn differ(probes: &mut [Probe]) {
     for index in 0..probes.len() {
         let webkit = &probes[index];
         let same = |probe: &&Probe| probe.engine == Engine::Chromium && probe.width == webkit.width;
@@ -841,25 +878,25 @@ fn differ(probes: &mut [Probe], crops: Option<&Path>) {
         else {
             continue;
         };
-        let (ours, theirs) = (findings(webkit), findings(chromium));
-        let only = |lines: &[String], other: &[String], engine: &str| {
-            let lines = lines.iter().filter(|line| !other.contains(line));
-            lines.map(|line| format!("{engine} only: {line}")).collect::<Vec<_>>()
+        let (mut ours, theirs) = (webkit.report.keyed(), chromium.report.keyed());
+        let joined = |key: &str, value: &str| match value.is_empty() {
+            true => key.to_owned(),
+            false => format!("{key} {value}"),
         };
-        let mut differs = only(&theirs, &ours, "chromium");
-        differs.extend(only(&ours, &theirs, "webkit"));
-        for (ours, theirs) in webkit.report.selected.iter().zip(&chromium.report.selected) {
-            for at in 0..ours.elements.len().max(theirs.elements.len()) {
-                let [mine, other] = [ours, theirs].map(|selected| selected.elements.get(at));
-                let boxes = [other, mine].map(|found| found.map(rounded));
-                if boxes[0] != boxes[1] {
-                    let element = other.or(mine).map_or("", |found| found.element.as_str());
-                    let [other, mine] = boxes.map(|found| found.unwrap_or_else(|| "none".into()));
-                    let selector = &ours.selector;
-                    differs.push(format!("{selector}: {element} chromium {other} webkit {mine}"));
+        let mut differs = Vec::new();
+        for (key, value) in theirs {
+            match ours.iter().position(|(other, _)| *other == key) {
+                Some(at) => {
+                    let (_, mine) = ours.remove(at);
+                    if mine != value {
+                        differs.push(format!("{key} chromium {value} webkit {mine}"));
+                    }
                 }
+                None => differs.push(format!("chromium only: {}", joined(&key, &value))),
             }
         }
+        let rest = ours.iter().map(|(key, value)| format!("webkit only: {}", joined(key, value)));
+        differs.extend(rest);
         probes[index].differs = differs;
     }
 }
@@ -900,13 +937,20 @@ fn print(json: bool, probes: &[Probe], styles: &[String]) -> Result<()> {
         }
         for warning in &probe.warnings {
             if warned.insert(warning) {
-                println!("{width} warning: {}", short(warning));
+                // A warning both engines raised names neither.
+                let other = |other: &Probe| other.engine != probe.engine;
+                let both = probes.iter().any(|it| other(it) && it.warnings.contains(warning));
+                let at = if both { probe.width.to_string() } else { width.to_owned() };
+                println!("{at} warning: {}", short(warning));
             }
         }
     }
     for probe in probes {
-        for line in &probe.differs {
+        for line in probe.differs.iter().take(DIFFERS) {
             println!("differs: {} {line}", probe.width);
+        }
+        if probe.differs.len() > DIFFERS {
+            println!("differs: {} {} more", probe.width, probe.differs.len() - DIFFERS);
         }
     }
     Ok(())

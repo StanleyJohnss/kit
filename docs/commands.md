@@ -1010,12 +1010,15 @@ Flags:
 - `--engine chromium,webkit`, comma-separated or repeated: the browser engines, as in `kit shot`.
   Chromium is the default; both run one after the other under one browser slot, Chromium
   first, each at every width. With both, each line names its engine after the width
-  (`390 webkit wraps: …`), and `differs:` lines follow all of them, one per difference at a
-  width: a finding one engine has and the other lacks (`differs: 390 chromium only: overflow
-  31px: div.table +31`; a finding whose numbers differ gets a line per engine), and a `--select`
-  match whose box, rounded to whole pixels, differs or that one engine lacks
-  (`differs: 390 .card: div.card chromium 16,320 328x210 webkit 16,322 328x214`, `none` for the
-  missing one). They leave the exit code alone. WebKit's crops end their name in `-webkit`
+  (`390 webkit wraps: …`), and a page warning both engines raised prints once without one.
+  `differs:` lines follow all of them, up to 20 per width and then `differs: 390 N more`. A
+  finding and a `--select` match pair with the other engine's of the same kind and element
+  (the first with the first), and a pair whose numbers differ prints both on one line:
+  `differs: 390 target: a "Terms" chromium 18x16 webkit 20x22`, and for a match its box rounded
+  to whole pixels, `differs: 390 .card: div.card chromium 16,320 328x210 webkit 16,322
+  328x214`. A finding or match one engine lacks prints on its own:
+  `differs: 390 chromium only: overflow 31px: div.table +31`. They leave the exit code alone.
+  WebKit's crops end their name in `-webkit`
   (`pricing-390-webkit-3.png`). `--ax`, `--ax-root` and `--cls` work on Chromium only and exit
   with 2 with WebKit before any browser or server starts. A failed width in Chromium does not
   keep WebKit from running, unless the failure is a mistake of the run, such as a selector the
@@ -2920,11 +2923,15 @@ browser slot, Chromium first, each page at every width. The pages are listed onc
 warning both engines found prints once as it is; one that only one engine found names it after
 the width when the line has one (`/ 390 webkit overflow 28px: div +28`), else first
 (`/about/ webkit console error: …`), so a problem whose text differs between the engines prints
-once for each. axe-core audits in the first engine alone, Chromium when both run, and its
-lines name no engine; the blank-page check of the settings runs there too. The link, Open
-Graph and 404 requests go over HTTP once, for the links either engine saw. A missing WebKit
-exits with 3, another engine name with 2, and a WebKit that fails to start ends the check with
-its error. Only the Linux WebKit build (2359, on box) has been tried; the Mac's is unverified.
+once for each, as does a status only one engine got (`/ webkit status 500`). axe-core audits in
+the first engine alone, Chromium when both run, and its lines name no engine. The blank-page
+check of the settings runs in each engine, so a setting only WebKit refuses, such as a time
+zone, exits with 2 before a server starts. The link, Open Graph and 404 requests go over HTTP
+once, for the links either engine saw; a listed page counts as a link that resolves only when
+every engine loaded it. A missing WebKit exits with 3 and another engine name with 2. A WebKit
+that fails to start, or stops the check with a mistake of the run, ends it after Chromium's
+reports, which print, and kit exits with its error. Only the Linux WebKit build (2359, on box)
+has been tried; the Mac's is unverified.
 
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--serve[=NAME]` checks the
 project's dev server NAME of `[dev.servers]` (`web`, the `[dev]` command, by default) in its

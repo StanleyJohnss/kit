@@ -605,6 +605,16 @@ pub fn engines(given: &[Engine]) -> Vec<Engine> {
     [Engine::Chromium, Engine::Webkit].into_iter().filter(|engine| given.contains(engine)).collect()
 }
 
+/// The browsers of `engines`, in their order; a missing one exits 3.
+pub fn browsers(engines: &[Engine]) -> Result<Vec<(Engine, tools::Found)>> {
+    engines.iter().map(|&engine| Ok((engine, find(engine)?))).collect()
+}
+
+/// What the lines of `engine` add after the view when two engines run: ` webkit`.
+pub fn engine_tag(browsers: &[(Engine, tools::Found)], engine: Engine) -> String {
+    if browsers.len() > 1 { format!(" {}", engine.name()) } else { String::new() }
+}
+
 /// The browser of `engine`; a missing one exits 3.
 pub fn find(engine: Engine) -> Result<tools::Found> {
     let found = match engine {
