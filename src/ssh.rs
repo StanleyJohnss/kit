@@ -66,8 +66,10 @@ pub struct RunArgs {
     /// one word there, quoted by kit.
     #[arg(last = true, value_name = "PROGRAM")]
     command: Vec<OsString>,
-    /// Run in this directory on the host; a relative one or one starting with ~/ is in the home
-    /// directory, root's with --sudo, which runs the cd as root too.
+    /// Run in this directory on the host; a relative one is in the home directory, as ~ and one
+    /// starting with ~/ are, root's with --sudo, which runs the cd as root too. ~USER, an empty
+    /// DIR and one with a newline exit 2. For a Python script the cd goes into the remote
+    /// command, which the login shell reads, so it needs a POSIX login shell.
     #[arg(long, value_name = "DIR")]
     dir: Option<String>,
     /// Save the output to this file [default: ssh/ALIAS-TIME.log in kit's output directory].
@@ -399,13 +401,20 @@ fn script_input(path: &Path, cd: &str) -> Result<(String, Vec<u8>)> {
 /// `cd -- DIR || exit; ` for `--dir`, or nothing without it, so a DIR that cannot be entered
 /// fails with the host's error before anything else runs. A relative DIR is in `$HOME`, as `~`
 /// and one starting with `~/` are, so all three are in root's home under a sudo that sets HOME,
-/// as its default does; the path is absolute, so CDPATH never applies. `~USER` exits 2.
+/// as its default does; the path is absolute, so CDPATH never applies. `~USER`, an empty DIR
+/// and a newline, which would move bash's line numbers off the script's lines and, for Python,
+/// land in the command the login shell parses, exit 2.
 fn cd_prefix(dir: Option<&str>) -> Result<String> {
     let Some(dir) = dir else {
         return Ok(String::new());
     };
+    if dir.is_empty() {
+        return Err(usage("--dir: empty"));
+    }
+    if dir.contains('\n') {
+        return Err(usage(format!("--dir {dir:?}: a newline is not allowed")));
+    }
     let word = match dir.strip_prefix('~') {
-        _ if dir.is_empty() => return Err(usage("--dir: empty")),
         Some(rest) if !rest.is_empty() && !rest.starts_with('/') => {
             return Err(usage(format!("--dir {dir:?}: only ~ and ~/ name a home directory")));
         }

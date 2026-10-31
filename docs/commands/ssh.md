@@ -34,13 +34,14 @@ together with `--`, or neither a SCRIPT nor a word after `--`, exits 2. kit's fl
 - `--dir DIR` runs the script or program in DIR on the host. A relative DIR, `~` and one
   starting with `~/` are in `$HOME`: kit makes each an absolute path (`cd -- "$HOME"/'DIR'`), so
   CDPATH never applies. Any other DIR starting with `~`, such as `~deploy/app`, exits 2, as an
-  empty one does. kit puts `cd -- DIR || exit; ` before the rest, so a DIR that does not exist
+  empty one and one holding a newline do. kit puts `cd -- DIR || exit; ` before the rest, so a DIR that does not exist
   or cannot be entered fails with the host's error (`sh: 1: cd: can't cd to /x`) and its code
   before anything runs. A bash script gets it on its first line before `{ `, which bash parses
   with the script, so the line numbers stay. A Python script, which reads itself from stdin as
   without `--dir`, gets the cd in the remote command, `sh -c 'cd -- DIR || exit; exec python3 -'`
-  (with the shebang's options before the `-`), which `interpreter` then shows. With `--sudo` the
-  cd runs as root too, as part of what sudo runs (`sudo -n -- sh -c '…'` for Python): DIR may
+  (with the shebang's options before the `-`), which `interpreter` then shows. The login shell
+  parses this command, DIR in it included, so a Python script with `--dir` needs a POSIX login
+  shell. With `--sudo` the cd runs as root too, as part of what sudo runs (`sudo -n -- sh -c '…'` for Python): DIR may
   be one only root can enter, and `$HOME`, so a relative, `~` or `~/` DIR, is root's where sudo
   sets HOME, as its default `env_reset` does.
 - stdout and stderr go to one file: `--out F`, a new file, else
