@@ -26,14 +26,14 @@ cover with `kit issue file --repo toolkit --title TEXT --body-file FILE`.
 - `kit img info FILE...`: width×height and size, for PNG, JPEG, WebP and SVG.
 - `kit img crop FILE... --box X,Y,W,H | --frac X,Y,W,H [--sheet]`: a box out of images.
 - `kit img zoom FILE... --scale N | --width W [--filter nearest|smooth] [--bg COLOR]`: enlarge icons pixel by pixel, scale others smoothly.
-- `kit img slice FILE... --height 2400 [--overlap N]`: tall captures into strips you can read.
+- `kit img slice FILE... --height 2400 [--overlap N] [--scale 0.5]`: tall captures into strips you can read.
 - `kit img diff A B | DIR_A DIR_B [--threshold 24]`: where two images or two folders differ, with a sheet of the changed pairs; exits 1 on differences.
-- `kit img convert FILE... --format png|jpeg[:Q]|webp [--bg COLOR] [--fresh]`: another format; `--fresh` keeps a result newer than its input.
+- `kit img convert FILE... --format png|jpeg[:Q]|webp [--width W,...] [--bg COLOR] [--fresh]`: another format or widths; `--fresh` keeps a result newer than its input.
 - `kit img sheet FILE... [--cols N] [--width W] [--labels A,B] [--dark]`: a labelled grid, such as before and after or light and dark.
-- `kit img stats FILE... [--at X,Y] [--alpha N | --bg COLOR] [--colors N]`: content box, coverage, mean luma, main colours and pixels; `kit img level FILE... --mean-luma L [--toward COLOR]`: brings a set of images to one brightness.
+- `kit img stats FILE... [--at X,Y] [--alpha N | --bg COLOR] [--colors N]`: content box, coverage, mean luma, main colours and pixels; `kit img level FILE... --mean-luma L [--toward COLOR] [--width W]`: brings a set of images to one brightness.
 - `kit gallery DIR|FILES... [--title TEXT] [--meta FILE] [--css FILE]`: one page of options A, B, C for the owner to pick from; open it with `show PATH` on box, `open PATH` on the Mac.
-- `kit render TEMPLATE.html|.svg [--preset og|email|card|icons] [--param K=V]... [--batch JSON] [--selector CSS] [--width W] [--height H] [--dpr N] [--scheme light,dark] [--format png|png8|jpeg|webp[:Q]] [--max-kb KB]`, icons with `[--sizes 16,32,180] [--bg COLOR] [--pad RATIO]`: link previews, email images, cards and icon sets.
-- `kit site check [localhost:PORT | URL | --serve] [--width W,...] [--page PATH]... [--max-pages N] [--live https://SITE [--cacert PEM] [--header 'NAME: VALUE']]`: every page at `[site] widths` (1440, 390 and 360 by default) for status, errors, overflow, dashes, forbidden words, duplicates, anchors, axe and the project's `[site] script`; `--live` checks redirects, TLS, robots.txt, the sitemap, noindex and Open Graph images.
+- `kit render TEMPLATE.html|.svg [--preset og|email|card|icons] [--param K=V]... [--batch JSON] [--selector CSS] [--width W] [--height H] [--dpr N] [--scheme light,dark] [--format png|png8|jpeg|webp[:Q]] [--max-kb KB] [--sizes 16,32,180] [--bg COLOR] [--pad RATIO]`: link previews, email images, cards and icon sets, the last three flags for icons.
+- `kit site check [localhost:PORT | URL | --serve] [--width W,...] [--page PATH]... [--max-pages N] [--live https://SITE [--resolve HOST:IP] [--cacert PEM] [--header 'NAME: VALUE']]`: every page at `[site] widths` (1440, 390 and 360 by default) for status, errors, overflow, dashes, forbidden words, duplicates, anchors, axe and the project's `[site] script`; `--live` checks redirects, TLS, robots.txt, the sitemap, noindex and Open Graph images.
 - `kit site status URL... [--expect 200,410] [--resolve HOST:IP] [--method GET|HEAD] [--cacert PEM] [--header 'NAME: VALUE']`: final status after redirects, time, certificate and IP of each URL, instead of a `curl` loop.
 
 ## Video
@@ -41,7 +41,7 @@ cover with `kit issue file --repo toolkit --title TEXT --body-file FILE`.
 - `kit film render FILM [--out F.mp4] [--music F | --no-music] [--jobs N] [--fps N] [--crf N]`: an H.264 MP4 of an HTML scene with its soundtrack; run `kit film check FILM --pure T,...` before `--jobs` draws frames side by side.
 - `kit film render`, `stills`, `check` and `sound` take `--param K=V`, `--no-captions`, `--scale N`, and `--seek EXPR`, `--stage CSS` and `--duration EXPR` for a scene without kit's conventions.
 - `kit film stills FILM --at T,... | --every S [--sheet]`: frames of the scene without rendering the video.
-- `kit film sound FILM [--out F.m4a | --measure]`: the soundtrack alone, or its loudness and true peak.
+- `kit film sound FILM [--out F.m4a | --measure] [--music F | --no-music]`: the soundtrack alone, or its loudness and true peak.
 - `kit film look MP4|URL --at T,... | --every S [--crop X,Y,W,H] [--zoom F] [--sheet]`: frames of a video file or URL, instead of ffmpeg frame extraction.
 - `kit film music FILE... [--near S]`: tempo, drop and beat offset of a track, for a film's music settings.
 - `kit film probe MP4 [--sources PATH,...]`: size, fps, codecs, loudness, black and frozen spans, and whether a source is newer.
@@ -56,7 +56,7 @@ cover with `kit issue file --repo toolkit --title TEXT --body-file FILE`.
 - `kit port [--hold S]`: a leased free loopback port for a server kit does not start; `kit port --release PORT` ends the lease.
 - `kit slots`: load, memory, and who holds kit's slots and the project's locks, to tell a wait for a slot from a hang.
 - `kit wait --url URL [--status N] | --port P | --file F [--nonempty] [--contains TEXT]... [--match REGEX]... [--quiet S] [--tail N] | --pid N | --gone REGEX | --changed PATH | --ref REF | --until -- PROGRAM ARGS [--host ALIAS]`: instead of `sleep`, `curl` retries and `until grep` loops; with several markers the first one found ends the wait; `--ref origin/NAME` waits for a push, `--until` for a program to exit 0, `--host` checks on a server.
-- `kit test --changed | --all | --rerun-failed | --profile P [--jobs N] [--keep-going] [--on ALIAS]`: the `[test.NAME]` stages the change touches, one line and a log per stage, with `--on` on a host in a temporary copy of HEAD; each run is recorded against the commit for `kit pr open --checks` and `kit pr merge`.
+- `kit test --changed [--base REF] | --all | --rerun-failed | --profile P [--jobs N] [--keep-going] [--on ALIAS]`: the `[test.NAME]` stages the change touches, one line and a log per stage, with `--on` on a host in a temporary copy of HEAD; each run is recorded against the commit for `kit pr open --checks` and `kit pr merge`.
 - `kit run [--timeout S] [--lines N] -- PROGRAM ARGS...`: a long build or test run with its whole output in a log and only the first and last lines printed, instead of `| tail` or `| head` (no shell runs it).
 - `kit db query --sql SQL | --file F [--container C | --host ALIAS [--os-user U]] [--database D] [--user ROLE] [--lines N]`: read-only SQL through psql, locally, in a container or on a host, as `pg_read_all_data`, output saved and its head and tail printed; on production only with the owner's go-ahead for that call.
 - `kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--regex] [--count N]`: all-or-nothing text replacement instead of `sed -i`, `perl -i` or an edit script.
@@ -69,15 +69,15 @@ cover with `kit issue file --repo toolkit --title TEXT --body-file FILE`.
 Gitea commands take the repository from origin and go through tea, with no `--login` or `--repo`.
 
 - `kit pr open --body-file F [--base main] [--title T] [--checks] [--template]`: pushes the branch and opens its PR, or updates the open one; prints the number, URL and head SHA; `--checks` writes the `kit test` results on HEAD into its "## Checks" section.
-- `kit pr update N --title T | --body-file F | --replace OLD NEW | --base B | --checks | --from-base`: edits guarded by `content_version`; `--from-base` merges the base into the branch on the server, leaving an unchecked head.
+- `kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B | --checks | --from-base`: edits guarded by `content_version`; `--from-base` merges the base into the branch on the server, leaving an unchecked head.
 - `kit pr show [N] [--body] [--comments]`: open or merged, mergeable or the conflicting files, head and base SHAs, URL; without N the current branch's PR.
 - `kit pr ls [--state open|closed|all]`: PRs, newest first, one line each.
-- `kit pr comment N --file F [--edit ID]`: a PR comment, or your comment ID rewritten.
+- `kit pr comment N --body-file F [--edit ID]`: a PR comment, or your comment ID rewritten.
 - `kit pr close N [--comment F]`: closes a PR unmerged.
 - `kit pr merge N --head FULLSHA [--wait] [--update]`: FULLSHA is the 40-character head your own checks ran on, never one read back from the server; it warns, and merges anyway, unless `kit test` runs on it with a clean tree passed every stage `--all` runs.
 - `kit issue ls [--state S] [--label L] [--query TEXT]`: issues, newest first, one line each.
 - `kit issue show N [--comments]`: state, title, URL, body and comments.
-- `kit issue comment N --file F [--edit ID]`: a comment, or your comment ID rewritten.
+- `kit issue comment N --body-file F [--edit ID]`: a comment, or your comment ID rewritten.
 - `kit issue edit N --replace OLD NEW | --tick TEXT`: one change to the body, or a checklist item ticked.
 - `kit issue close N [--comment F]`: closes, after a comment.
 - `kit issue new --title T --body-file F`: a new issue.
@@ -92,7 +92,7 @@ Gitea commands take the repository from origin and go through tea, with no `--lo
 - `kit ssh run ALIAS SCRIPT [--write] [--sudo] [--timeout 60] [--lines 80]`: a local bash or Python script on a host, output saved and its head and tail printed; pass `--write` whenever it changes the host, `--sudo` to run it as root through `sudo -n`.
 - `kit ssh read ALIAS --unit U [--user] | --status U... | --container C | --file PATH | --ls PATH [--depth N] | --disk[=PATH] | --ps | --containers [--since 2h] [--until TIME] [--grep RE [-i]] [--lines N]`: a journal, unit states, a docker log, a file (with `--grep` every file under a directory), a listing, disks and memory, processes or containers on a host, read only, with kit doing the quoting; instead of `ssh HOST journalctl ... | grep | tail`, `ls`, `df`, `du`, `ps` or `docker ps`; `--ignore-case` is `-i`.
 - `kit ssh put ALIAS LOCAL... REMOTE [--mode 0644] [--sudo]`: copies files to a host, each replaced whole, instead of `scp`; it is a write.
-- `kit ssh diff ALIAS REMOTE [REF:]LOCAL`: which files on a host differ from the working tree or a commit, read only.
+- `kit ssh diff ALIAS REMOTE [REF:]LOCAL [--lines N]`: which files on a host differ from the working tree or a commit, read only.
 - `kit deploy`: publishes HEAD to `[deploy]` in `kit.toml` as a release; the host switches `current`, runs `after` and keeps the release only when kit's health check confirms it, otherwise switches back and lets the lock go by itself, even when kit dies; only the owner runs it.
 - `kit deploy rollback [RELEASE]`: the same switch back to an older release; only the owner runs it.
 - `kit deploy unlock`: removes the lock left by a deploy stopped before its switch, or by a switch that ended without a result; it refuses while a switch still runs.
