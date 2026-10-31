@@ -75,7 +75,7 @@ pub struct Net {
     errors: Vec<String>,
     /// The responses, with their URL and status and when they came.
     responses: Vec<(String, u16, Instant)>,
-    /// When the main frame announced it is leaving, until its document request starts.
+    /// When the main frame last announced it is leaving, until its document request starts.
     leaving: Option<Instant>,
 }
 
