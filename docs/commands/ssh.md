@@ -53,7 +53,8 @@ together with `--`, or neither a SCRIPT nor a word after `--`, exits 2. kit's fl
   one that ends in `/` or has a file where a directory of its path would be. When ssh fails to
   start, kit removes the file it created, so the same `--out` works again. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a
-  line naming the file, each line cut to 200 characters, then a summary line:
+  line naming the file, each line cut to 200 characters without escape sequences (colours),
+  then a summary line:
 
 ```
 $ kit ssh run web check-nginx.sh --lines 4

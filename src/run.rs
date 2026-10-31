@@ -120,7 +120,7 @@ pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
     forgotten?;
     // A program that exited 0 has no errors to show.
     let failed = status.is_none_or(|status| !status.success());
-    let capped = read_capped(&path, args.lines, failed.then_some(&*ERRORS))?;
+    let capped = read_capped(&path, args.lines, failed.then_some(&*ERRORS), true)?;
     let outcome = Outcome {
         program: lossy(program),
         args: all[1..].to_vec(),

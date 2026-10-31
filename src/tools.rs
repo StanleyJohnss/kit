@@ -73,10 +73,15 @@ pub fn chromium() -> Result<Found, String> {
         })
 }
 
+/// `KIT_WEBKIT` when it is set and not empty: the user asks for that WebKit.
+pub fn webkit_asked() -> Option<std::ffi::OsString> {
+    env::var_os("KIT_WEBKIT").filter(|path| !path.is_empty())
+}
+
 /// WebKit from `KIT_WEBKIT`, else the newest Playwright build. The path is the build's
 /// `pw_run.sh`, which sets up the libraries and starts the browser.
 pub fn webkit() -> Result<Found, String> {
-    if let Some(path) = env::var_os("KIT_WEBKIT").filter(|path| !path.is_empty()) {
+    if let Some(path) = webkit_asked() {
         let path = PathBuf::from(path);
         if !is_executable(&path) {
             return Err(format!("KIT_WEBKIT={} is not an executable file", path.display()));

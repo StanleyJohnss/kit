@@ -81,8 +81,22 @@ pub struct Matcher {
     /// rustc's `  --> src/main.rs:3:5`, an error line only right after one: every warning has
     /// one too.
     location: Regex,
-    /// Colour and other terminal escape sequences, stripped before matching.
-    escapes: Regex,
+}
+
+/// Colour and other terminal escape sequences: CSI, OSC and DCS-like strings, also without
+/// their end on the line, then any other escape, such as the charset switch `ESC ( B`.
+static ESCAPES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\x1b\[[0-?]*[ -/]*(?:[@-~]|$)",
+        r"|\x1b[\]P^_X][^\x07\x1b]*(?:\x07|\x1b\\|$)",
+        r"|\x1b[ -/]*[0-~]",
+    ))
+    .expect("the escape pattern compiles")
+});
+
+/// A line to print: without escape sequences and cut to 200 characters.
+pub fn plain(line: &str) -> String {
+    short(&ESCAPES.replace_all(line, ""))
 }
 
 pub static ERRORS: LazyLock<Matcher> = LazyLock::new(|| Matcher {
@@ -103,11 +117,6 @@ pub static ERRORS: LazyLock<Matcher> = LazyLock::new(|| Matcher {
     ])
     .expect("the error patterns compile"),
     location: Regex::new(r"^\s+--> \S+:\d+").expect("the location pattern compiles"),
-    // CSI and OSC first; then any other escape, such as the charset switch `ESC ( B`.
-    escapes: Regex::new(
-        r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~]",
-    )
-    .expect("the escape pattern compiles"),
 });
 
 /// An error line of a log and its number there, from 1.
@@ -133,7 +142,7 @@ impl<'a> Errors<'a> {
     }
 
     fn check(&mut self, line: u64, raw: &str) {
-        let text = short(&self.matcher.escapes.replace_all(raw, ""));
+        let text = plain(raw);
         let error = self.matcher.errors.is_match(&text);
         let found = error || (self.after_error && self.matcher.location.is_match(&text));
         self.after_error = error;
@@ -194,14 +203,21 @@ fn each_line(path: &Path, mut each: impl FnMut(u64, &str) -> bool) -> Result<u64
 
 /// The number of lines in the file and the ones to print: all of them when there are at most
 /// `keep`, else the first half and the last half around a line that says how many were cut.
-/// With a matcher, the cut lines it matches, at most max(10, keep / 4) of them.
-pub fn read_capped(path: &Path, keep: u64, matcher: Option<&Matcher>) -> Result<Capped> {
+/// With a matcher, the cut lines it matches, at most max(10, keep / 4) of them. `strip` leaves
+/// escape sequences out of the lines; data, such as a query's, keeps them.
+pub fn read_capped(
+    path: &Path,
+    keep: u64,
+    matcher: Option<&Matcher>,
+    strip: bool,
+) -> Result<Capped> {
+    let shown = |line: &str| if strip { plain(line) } else { short(line) };
     let half = keep / 2;
     let (mut head, mut tail) = (Vec::new(), VecDeque::new());
     let mut errors = matcher.map(|matcher| Errors::new(matcher, (keep / 4).max(10) as usize));
     let lines = each_line(path, |number, line| {
         if number <= half {
-            head.push(plain(line));
+            head.push(shown(line));
             return true;
         }
         tail.push_back((number, line.to_owned()));
@@ -216,14 +232,9 @@ pub fn read_capped(path: &Path, keep: u64, matcher: Option<&Matcher>) -> Result<
     if lines > keep {
         head.push(format!("[{} lines cut, all of them in {}]", lines - keep, path.display()));
     }
-    let tail = tail.into_iter().map(|(_, line)| plain(&line)).collect();
+    let tail = tail.into_iter().map(|(_, line)| shown(&line)).collect();
     let (errors, more) = errors.map_or((Vec::new(), 0), |errors| (errors.found, errors.more));
     Ok(Capped { lines, head, tail, errors, more })
-}
-
-/// A line to print: without escape sequences and cut to 200 characters.
-fn plain(line: &str) -> String {
-    short(&ERRORS.escapes.replace_all(line, ""))
 }
 
 /// The first `max` lines of the file that `ERRORS` finds, cut to 200 characters.

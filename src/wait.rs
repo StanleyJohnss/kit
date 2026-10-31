@@ -24,7 +24,7 @@ use memchr::memmem;
 use regex::bytes::Regex;
 use serde::Serialize;
 
-use crate::capture::signalled;
+use crate::capture::{self, signalled};
 use crate::output::{Fail, deadline, missing, print_json, short, size, usage};
 use crate::process::{End, Stop};
 use crate::project::{default_out, new_log, stamp, words};
@@ -717,7 +717,7 @@ fn last_lines(path: &Path, count: usize) -> Vec<String> {
         .enumerate()
         .map(|(index, line)| {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let line = short(&String::from_utf8_lossy(line));
+            let line = capture::plain(&String::from_utf8_lossy(line));
             if cut && index == 0 { format!("…{line}") } else { line }
         })
         .collect()

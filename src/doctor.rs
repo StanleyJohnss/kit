@@ -176,9 +176,8 @@ fn tool(
 ) -> Tool {
     // No command needs WebKit, psql or docker unless asked for it, so their absence is no
     // reason to exit 3; a KIT_WEBKIT that is set asks for WebKit.
-    let asked = std::env::var_os("KIT_WEBKIT").is_some_and(|path| !path.is_empty());
-    let optional =
-        matches!(version, Version::WebkitBuild) && !asked || matches!(name, "psql" | "docker");
+    let optional = matches!(version, Version::WebkitBuild) && tools::webkit_asked().is_none()
+        || matches!(name, "psql" | "docker");
     match found {
         Ok((path, source)) => Tool {
             name,

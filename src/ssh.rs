@@ -1011,7 +1011,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     let (status, seconds) = settle(&path, signals, finished)?;
     forgotten?;
     let _ = writer.join();
-    let capped = read_capped(&path, job.lines, None)?;
+    let capped = read_capped(&path, job.lines, None, true)?;
     let (lines, shown) = (capped.lines, capped.shown());
     let outcome = Outcome {
         host: job.host,

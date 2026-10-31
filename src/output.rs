@@ -132,6 +132,6 @@ pub fn cut(line: &str, chars: usize) -> String {
 /// its error, and the last line says what is wrong.
 pub fn regex_error(error: regex::Error) -> String {
     let error = error.to_string();
-    let what = error.lines().rfind(|line| !line.trim().is_empty());
-    what.unwrap_or_default().trim().to_owned()
+    let what = error.lines().rfind(|line| !line.trim().is_empty()).unwrap_or_default().trim();
+    what.strip_prefix("error: ").unwrap_or(what).to_owned()
 }
