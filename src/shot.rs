@@ -14,7 +14,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::img::{self, Format};
 use crate::output::{FileResult, file_line, missing, print_files, usage};
-use crate::page::{self, Area, Browser, Clip, Grab, Launch, Load, Page, Stop, evaluate};
+use crate::page::{self, Area, Browser, Clip, Engine, Grab, Launch, Load, Page, Stop, evaluate};
 use crate::project::{absolute, default_out, out_dir, words};
 use crate::{css, dev, process, serve, site, slot, tools};
 
@@ -240,6 +240,8 @@ pub struct Preset {
 struct Plan {
     /// Found before a dev server starts, so a missing browser costs no start.
     chromium: PathBuf,
+    /// The engine the captures, the sheet and the steps' captures are named for.
+    engine: Engine,
     load: Load,
     views: Vec<View>,
     full: bool,
@@ -482,6 +484,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         None => args.out.as_deref().map(|out| (out, named.is_some())),
     };
     let several_schemes = schemes.len() > 1;
+    // The engine the captures are named for; no --engine yet, so Chromium's names.
+    let engine = Engine::Chromium;
     // With several views every file name ends in the view's suffix, after the strips'.
     let slice = (args.slice.is_some() || args.look) && views.len() == 1;
     let source = args.pages.then(|| listed_pages(ctx, args.serve.as_deref())).transpose()?;
@@ -504,12 +508,13 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         let steps = args.steps.as_deref().map(|path| steps::read(path, open, slice)).transpose()?;
         // Steps that take no capture need no output directory.
         let (paths, pages) = if args.pages {
-            let pages = page_files(ctx, url, wanted, from, out, &views, several_schemes, format)?;
+            let pages =
+                page_files(ctx, url, wanted, from, out, &views, several_schemes, engine, format)?;
             (Vec::new(), pages)
         } else if steps.as_ref().is_some_and(|steps| !steps.shoots) {
             (Vec::new(), Vec::new())
         } else {
-            (output_paths(ctx, out, url, "", &views, several_schemes, format)?, Vec::new())
+            (output_paths(ctx, out, url, "", &views, several_schemes, engine, format)?, Vec::new())
         };
         Ok((steps, paths, pages))
     };
@@ -523,7 +528,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let other_pages = |url: &str, wanted: &[(String, String)]| match &compare {
         Some(compare) => {
             let out = Some((compare.other.as_path(), false));
-            page_files(ctx, url, wanted, from, out, &views, several_schemes, format)
+            page_files(ctx, url, wanted, from, out, &views, several_schemes, engine, format)
         }
         None => Ok(Vec::new()),
     };
@@ -544,6 +549,16 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let opened: Vec<&str> = steps.as_ref().map_or(vec![&open], |steps| steps.urls().collect());
     let listed = pages.iter().chain(&others).map(|(url, _)| url.as_str());
     page::check_cookies(&setup, opened.into_iter().chain(listed))?;
+    // What the engines cannot do exits 2 here, before a browser or server starts. Chromium
+    // does all a run asks.
+    let engines = [engine];
+    if engines.contains(&Engine::Webkit) {
+        let mut asks = page::Asks { views: views.clone(), clip: args.clip, ..Default::default() };
+        if let Some(steps) = &steps {
+            steps.asks(&mut asks);
+        }
+        page::check(&engines, &asks)?;
+    }
     let chromium = tools::chromium().map_err(missing)?.path;
     let files = paths.iter().chain(pages.iter().chain(&others).flat_map(|(_, files)| files));
     let mut dirs: HashSet<_> =
@@ -597,6 +612,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     };
     Ok(Plan {
         chromium,
+        engine,
         load,
         views,
         full: args.full.or(pick!(full)).unwrap_or(false),
@@ -732,6 +748,7 @@ fn page_files(
     out: Option<(&Path, bool)>,
     views: &[View],
     several_schemes: bool,
+    engine: Engine,
     format: Format,
 ) -> Result<Vec<(String, Vec<PathBuf>)>> {
     let base = site::site_url(base)
@@ -742,7 +759,7 @@ fn page_files(
         let url = page::on_site(&base, path)
             .ok_or_else(|| usage(format!("{from}: {path} is not a path")))?;
         let url = url.to_string();
-        let files = output_paths(ctx, out, &url, suffix, views, several_schemes, format)?;
+        let files = output_paths(ctx, out, &url, suffix, views, several_schemes, engine, format)?;
         for file in &files {
             let key = file_key(&file.to_string_lossy());
             if let Some((other, earlier)) = owners.insert(key, (path, file.clone())) {
@@ -792,6 +809,7 @@ fn output_paths(
     suffix: &str,
     views: &[View],
     several_schemes: bool,
+    engine: Engine,
     format: Format,
 ) -> Result<Vec<PathBuf>> {
     let (dir, stem, extension) = match out {
@@ -813,12 +831,18 @@ fn output_paths(
     {
         return Ok(vec![dir.join(out.file_name().unwrap_or_default())]);
     }
-    let paths = views.iter().map(|view| {
-        let scheme = scheme_name(view.dark, several_schemes);
-        let scheme = scheme.map_or(String::new(), |name| format!("-{name}"));
-        dir.join(format!("{stem}-{}{scheme}.{extension}", view.width))
+    let paths = views.iter().map(|&view| {
+        dir.join(format!("{stem}{}.{extension}", view_suffix(view, several_schemes, engine)))
     });
     Ok(paths.collect())
+}
+
+/// What a capture's name gets after its stem for the view and engine: `-WIDTH`, the scheme
+/// unless it is a single light one, and `-webkit` for WebKit. The sheet strips it again.
+fn view_suffix(view: View, several_schemes: bool, engine: Engine) -> String {
+    let scheme = scheme_name(view.dark, several_schemes);
+    let scheme = scheme.map_or(String::new(), |name| format!("-{name}"));
+    format!("-{}{scheme}{}", view.width, engine.suffix())
 }
 
 /// A file name from the URL: `/` is `index`, `/docs/intro/` is `docs-intro`, the query's words
@@ -907,9 +931,10 @@ fn numbered(path: &Path, number: usize) -> PathBuf {
 }
 
 /// `--sheet`: the captures of one target in `paths`, a column per width and a row per scheme,
-/// in `<name>-sheet.png` next to them, where the name is the first capture's without its width
-/// and scheme.
+/// in `<name>-sheet.png` next to them (`-sheet-webkit.png` for WebKit), where the name is the
+/// first capture's without its `view_suffix`.
 fn sheet(plan: &Plan, paths: &[PathBuf]) -> Result<FileResult> {
+    let engine = plan.engine;
     let schemes = plan.views.iter().filter(|view| view.width == plan.views[0].width).count();
     let mut captures = Vec::new();
     for row in 0..schemes {
@@ -921,12 +946,10 @@ fn sheet(plan: &Plan, paths: &[PathBuf]) -> Result<FileResult> {
             captures.push(img::Capture { path: path.clone(), dpr: view.dpr, label });
         }
     }
-    let view = plan.views[0];
-    let scheme =
-        scheme_name(view.dark, schemes > 1).map_or(String::new(), |name| format!("-{name}"));
+    let suffix = view_suffix(plan.views[0], schemes > 1, engine);
     let stem = paths[0].file_stem().unwrap_or_default().to_string_lossy();
-    let stem = stem.strip_suffix(&format!("-{}{scheme}", view.width)).unwrap_or(&stem);
-    let path = paths[0].with_file_name(format!("{stem}-sheet.png"));
+    let stem = stem.strip_suffix(&suffix).unwrap_or(&stem);
+    let path = paths[0].with_file_name(format!("{stem}-sheet{}.png", engine.suffix()));
     img::capture_sheet(captures, plan.views.len() / schemes, &path)
 }
 

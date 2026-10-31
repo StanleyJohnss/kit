@@ -287,7 +287,7 @@ fn dir_name(dir: &Path) -> Option<String> {
 
 /// `OWNER/REPO` from `ssh://git@host:2222/OWNER/REPO.git`, `git@host:OWNER/REPO.git` or
 /// `https://host/OWNER/REPO`.
-fn slug(url: &str) -> Option<String> {
+pub(crate) fn slug(url: &str) -> Option<String> {
     let path = match url.split_once("://") {
         Some((_, rest)) => rest.split_once('/')?.1,
         None => url.split_once(':')?.1,
