@@ -47,7 +47,6 @@ impl Engine {
     }
 
     /// What a capture's name gets for the engine: Chromium's names stay as they are.
-    #[allow(dead_code, reason = "--engine names its captures with it")]
     pub fn suffix(self) -> &'static str {
         match self {
             Engine::Chromium => "",
@@ -1380,6 +1379,97 @@ pub fn check_cookies<'a>(setup: &Setup, urls: impl IntoIterator<Item = &'a str>)
         }
     }
     Ok(())
+}
+
+/// The largest device-pixel side a WebKit view takes on Linux.
+const WEBKIT_SIDE: f64 = 32767.0;
+
+/// What a run asks of its engines, gathered in the plan, so `check` refuses what an engine
+/// cannot do before any browser or server starts.
+#[derive(Default)]
+pub struct Asks {
+    /// The views the run opens, the steps' viewport sizes included.
+    pub views: Vec<View>,
+    pub clip: Option<[f64; 4]>,
+    /// The flags and steps only Chromium has, as their messages name them.
+    pub chromium_only: Vec<String>,
+    /// The route steps that answer with a 3xx status.
+    pub redirects: Vec<String>,
+}
+
+/// A size or ratio in a message, to three decimals without trailing zeros: 0.3, not
+/// 0.30000000000000004.
+fn pixels(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Exits 2 when one of `engines` cannot do what `asks` holds, naming every such ask.
+pub fn check(engines: &[Engine], asks: &Asks) -> Result<()> {
+    if !engines.contains(&Engine::Webkit) {
+        return Ok(());
+    }
+    let mut problems: Vec<String> = Vec::new();
+    let mut note = |problem: String| {
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    };
+    let whole = |value: f64| (value - value.round()).abs() < 1e-6;
+    let list = |values: [f64; 4]| values.map(pixels).join(",");
+    if let Some(clip) = asks.clip {
+        let given = list(clip);
+        // A clip fractional in CSS pixels is the one mistake, whatever the dpr makes of it.
+        let fractional = !clip.iter().all(|&value| whole(value));
+        if fractional {
+            note(format!("--clip {given}: WebKit takes whole CSS pixels"));
+        }
+        for view in &asks.views {
+            let device = clip.map(|value| value * view.dpr);
+            if !fractional && !device.iter().all(|&value| whole(value)) {
+                note(format!(
+                    "--clip {given} at dpr {} is {} device pixels: WebKit takes whole ones",
+                    pixels(view.dpr),
+                    list(device)
+                ));
+            }
+            if !crate::tools::MAC && device[2..].iter().any(|&side| side > WEBKIT_SIDE) {
+                note(format!(
+                    "--clip {given} at dpr {} is {}x{} device pixels, past the {WEBKIT_SIDE} \
+                     WebKit takes on Linux",
+                    pixels(view.dpr),
+                    pixels(device[2]),
+                    pixels(device[3])
+                ));
+            }
+        }
+    }
+    if !crate::tools::MAC {
+        for view in &asks.views {
+            let [width, height] = [view.width, view.height].map(|side| f64::from(side) * view.dpr);
+            if width > WEBKIT_SIDE || height > WEBKIT_SIDE {
+                note(format!(
+                    "a {}x{} view at dpr {} is {}x{} device pixels, past the {WEBKIT_SIDE} \
+                     WebKit takes on Linux",
+                    view.width,
+                    view.height,
+                    pixels(view.dpr),
+                    pixels(width),
+                    pixels(height)
+                ));
+            }
+        }
+    }
+    for what in &asks.chromium_only {
+        note(format!("{what} works on Chromium only, not with --engine webkit"));
+    }
+    for step in &asks.redirects {
+        note(format!("{step}: WebKit cannot answer a request with a 3xx redirect"));
+    }
+    match problems.is_empty() {
+        true => Ok(()),
+        false => Err(usage(problems.join("; "))),
+    }
 }
 
 /// Whether opening `url` from `shown` is a fragment navigation within the document, as Chromium
