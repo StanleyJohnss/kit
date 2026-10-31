@@ -103,8 +103,11 @@ pub static ERRORS: LazyLock<Matcher> = LazyLock::new(|| Matcher {
     ])
     .expect("the error patterns compile"),
     location: Regex::new(r"^\s+--> \S+:\d+").expect("the location pattern compiles"),
-    escapes: Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-        .expect("the escape pattern compiles"),
+    // CSI and OSC first; then any other escape, such as the charset switch `ESC ( B`.
+    escapes: Regex::new(
+        r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~]",
+    )
+    .expect("the escape pattern compiles"),
 });
 
 /// An error line of a log and its number there, from 1.
@@ -152,7 +155,7 @@ pub struct Capped {
     head: Vec<String>,
     tail: Vec<String>,
     pub errors: Vec<ErrorLine>,
-    more: u64,
+    pub more: u64,
 }
 
 impl Capped {
@@ -198,7 +201,7 @@ pub fn read_capped(path: &Path, keep: u64, matcher: Option<&Matcher>) -> Result<
     let mut errors = matcher.map(|matcher| Errors::new(matcher, (keep / 4).max(10) as usize));
     let lines = each_line(path, |number, line| {
         if number <= half {
-            head.push(short(line));
+            head.push(plain(line));
             return true;
         }
         tail.push_back((number, line.to_owned()));
@@ -213,9 +216,14 @@ pub fn read_capped(path: &Path, keep: u64, matcher: Option<&Matcher>) -> Result<
     if lines > keep {
         head.push(format!("[{} lines cut, all of them in {}]", lines - keep, path.display()));
     }
-    let tail = tail.into_iter().map(|(_, line)| short(&line)).collect();
+    let tail = tail.into_iter().map(|(_, line)| plain(&line)).collect();
     let (errors, more) = errors.map_or((Vec::new(), 0), |errors| (errors.found, errors.more));
     Ok(Capped { lines, head, tail, errors, more })
+}
+
+/// A line to print: without escape sequences and cut to 200 characters.
+fn plain(line: &str) -> String {
+    short(&ERRORS.escapes.replace_all(line, ""))
 }
 
 /// The first `max` lines of the file that `ERRORS` finds, cut to 200 characters.

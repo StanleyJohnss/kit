@@ -16,11 +16,11 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::Ctx;
 use crate::output::{cut, print_json, usage};
 use crate::project::{absolute, home};
 use crate::shell;
 use crate::transcripts::{self, Item, Only, Role};
+use crate::{Ctx, output};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -1050,7 +1050,7 @@ fn fragment(text: &str, found: Range<usize>) -> String {
 
 /// `--match`: a regular expression.
 fn pattern(value: &str) -> Result<Regex, String> {
-    Regex::new(value).map_err(|error| error.to_string())
+    Regex::new(value).map_err(output::regex_error)
 }
 
 /// `--since`: the UTC Unix time it starts at.

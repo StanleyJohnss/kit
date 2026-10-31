@@ -200,7 +200,8 @@ Flags, with what agents used in ~480 scratch scripts:
     whose name starts with `.`. A link to `../` therefore resolves as it does on disk. It
     opens the target there, so `location` is `http://127.0.0.1:PORT/PATH`; an `expect-url`
     pattern by file name, such as `**/card.html`, still matches. A path with a part that
-    starts with `.`, such as `/.env` or `/.git/HEAD`, gets 404. Nothing is written beside the
+    starts with `.`, such as `/.env` or `/.git/HEAD`, gets 404, and a target whose own name
+    starts with `.` exits 2. Nothing is written beside the
     target, and the server ends with the run. A UTF-8 page is sent as UTF-8, and a page in
     another encoding without a charset, so its own `<meta charset>` decides.
   - **Splicing:** each HTML page the server sends, the target and pages it links to or steps

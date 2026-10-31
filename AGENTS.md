@@ -73,8 +73,9 @@ the affected tests. Fresh numbers come from `kit sessions`.
      acme-dashboard, folio, polyshop, Sundial, ratecard, acme-mascot);
    - otherwise the system temporary directory.
 
-   Without an explicit `--out`, `kit` never writes into files under git. The exception is
-   `kit replace`, which edits the files its PATHs name.
+   Without an explicit `--out`, `kit` never writes into files under git. The exceptions are
+   `kit replace`, which edits the files its PATHs name, and the commits of `kit init` and the
+   merges of `kit task sync`.
 7. **Images inside the binary:** the `image` crate, `resvg` for SVG. Pillow, ImageMagick, sharp
    and `sips` are not needed.
 8. **The only external dependencies are two browser engines and ffmpeg**, besides git, tea
@@ -121,8 +122,7 @@ the affected tests. Fresh numbers come from `kit sessions`.
   `cargo install --locked --path .` (`~/.cargo/bin` is on PATH), which replaces the `kit`
   every session there uses; on the Mac `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install
   --locked --git ssh://git@gitea.example.com:2222/owner/toolkit.git --branch main kit` (needs
-  rustup), since
-  Cargo's own git client finds no ssh key for Gitea there.
+  rustup), since Cargo's own git client finds no ssh key for Gitea there.
 - docs/commands.md holds what the commands share and an index of docs/commands/, one file per
   command. A doc stays under 40,000 bytes and this file under 10,000 (`kit test` stage `docs`):
   split a doc by topic rather than raise a limit.

@@ -750,6 +750,12 @@ fn styled_url(ctx: &Ctx, target: &str, paths: &[PathBuf]) -> Result<String> {
     let unread = |error: std::io::Error| usage(format!("{target}: {error}"));
     std::fs::read(&file).map_err(unread)?;
     let file = file.canonicalize().map_err(unread)?;
+    // The server hides dot files, and would answer 404 for the target itself.
+    if file.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b".")) {
+        return Err(usage(format!(
+            "{target}: --css cannot serve a file whose name starts with a dot"
+        )));
+    }
     let project = ctx.project.as_ref().and_then(|project| project.root.canonicalize().ok());
     let folder = file.parent().unwrap_or(Path::new("/")).to_path_buf();
     // The server leaves out paths through dot folders, so a target in one gets its folder.

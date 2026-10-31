@@ -96,7 +96,8 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant, reason = "parsed once per run")]
 enum Command {
-    /// Show the browser, ffmpeg, tea and git kit finds, the project and the output directory.
+    /// Show the browsers, ffmpeg, tea, git, psql and docker kit finds, the project and the output
+    /// directory.
     Doctor,
     /// Print the kit skill for agents: what kit is, its output and exit codes, and one line per
     /// command with its flags.
