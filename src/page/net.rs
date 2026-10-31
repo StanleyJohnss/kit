@@ -134,7 +134,8 @@ impl Net {
             }
             Event::Error(line) => self.errors.push(line),
             Event::Response { url, status } => self.responses.push((url, status, Instant::now())),
-            Event::Leaving(true) => drop(self.leaving.get_or_insert_with(Instant::now)),
+            // A leave that never sent a request must not date a later one.
+            Event::Leaving(true) => self.leaving = Some(Instant::now()),
             Event::Leaving(false) => self.leaving = None,
         }
     }
@@ -207,13 +208,13 @@ impl Net {
         self.documents.len()
     }
 
-    /// When the main frame's document request at `index`, counted from 0, started.
-    /// When the main frame announced it is leaving its document, while its document request
-    /// has not started yet.
+    /// When the main frame last announced it is leaving its document, while its document
+    /// request has not started yet.
     pub fn leaving(&self) -> Option<Instant> {
         self.leaving
     }
 
+    /// When the main frame's document request at `index`, counted from 0, started.
     pub fn requested_at(&self, index: usize) -> Option<Instant> {
         self.documents.get(index).map(|(.., at)| *at)
     }

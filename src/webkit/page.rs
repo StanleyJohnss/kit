@@ -802,8 +802,14 @@ impl Follow {
             "Page.willCheckNavigationPolicy" if self.is_main(&target, params) => {
                 vec![Event::Leaving(true)]
             }
-            "Page.didCheckNavigationPolicy" if params["cancel"] == true => {
-                if self.is_main(&target, params) { vec![Event::Leaving(false)] } else { Vec::new() }
+            // A process swap cancels the old target's load while the provisional one goes on, so
+            // a cancel then is no stay, as Playwright ignores it.
+            "Page.didCheckNavigationPolicy"
+                if params["cancel"] == true
+                    && self.provisional.is_none()
+                    && self.is_main(&target, params) =>
+            {
+                vec![Event::Leaving(false)]
             }
             "Page.navigatedWithinDocument" if self.is_main(&target, params) => {
                 vec![Event::Leaving(false)]
