@@ -135,8 +135,8 @@ pub(crate) const NEAR: &str = "function () {
 }";
 
 /// For a frame element and a point of its document from the element's content box: the content
-/// box's origin in its document's viewport, that viewport's visual viewport (offset, zoom, width
-/// and height), and what its document shows at the point instead of the frame element: null
+/// box's origin in its document's viewport, that viewport's visual viewport (offset, width and
+/// height), and what its document shows at the point instead of the frame element: null
 /// when it is the frame element, empty when nothing is there.
 pub(crate) const HOLDER_BOX: &str = "function (x, y) {
   const box = this.getBoundingClientRect();
@@ -148,7 +148,7 @@ pub(crate) const HOLDER_BOX: &str = "function (x, y) {
   const name = (node) => node.localName + (node.id ? `#${node.id}` : '');
   const covered = hit === this ? null : hit ? name(hit) : '';
   const view = visualViewport;
-  return [left, top, view.offsetLeft, view.offsetTop, view.scale, view.width, view.height, covered];
+  return [left, top, view.offsetLeft, view.offsetTop, view.width, view.height, covered];
 }";
 
 impl Tab {
@@ -937,7 +937,7 @@ pub(crate) async fn through<H>(
     at: [f64; 2],
     held: impl AsyncFn(&H, [f64; 2]) -> Result<Option<serde_json::Value>, Stop>,
 ) -> Result<[f64; 2], Stop> {
-    type Seen = (f64, f64, f64, f64, f64, f64, f64, Option<String>);
+    type Seen = (f64, f64, f64, f64, f64, f64, Option<String>);
     let [mut x, mut y] = at;
     let mut top = None;
     // From the innermost frame out, each frame element's document hit-tests the point.
@@ -947,7 +947,7 @@ pub(crate) async fn through<H>(
         let Some(seen) = seen else {
             return Err(Stop::Failed(anyhow!("the frame left the page")));
         };
-        let why = match seen.7.as_deref() {
+        let why = match seen.6.as_deref() {
             None => None,
             Some("") => Some("stayed outside the viewport".to_owned()),
             Some(cover) => Some(format!("stayed covered by {cover}")),
@@ -959,7 +959,7 @@ pub(crate) async fn through<H>(
         y += seen.1;
         top = Some(seen);
     }
-    let Some((_, _, left, up, _, width, height, _)) = top else { return Ok(at) };
+    let Some((_, _, left, up, width, height, _)) = top else { return Ok(at) };
     let [x, y] = [x - left, y - up];
     if x < 0.0 || y < 0.0 || x >= width || y >= height {
         return Err(Stop::Failed(anyhow!("the frame's element stayed outside the viewport")));
