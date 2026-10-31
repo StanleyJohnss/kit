@@ -297,13 +297,8 @@ impl Outcome {
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let project = ctx.project.as_ref().filter(|project| project.git);
     let project = project.ok_or_else(|| usage("kit deploy runs in a git repository"))?;
-    // Its paths and its archive of HEAD are not written for a sub-project's folder yet.
-    if !project.dir.as_os_str().is_empty() {
-        return Err(usage(format!(
-            "{}: kit deploy runs from a project at the git toplevel",
-            project.root.display()
-        )));
-    }
+    // In a sub-project git runs in its folder, so `paths`, the archive of HEAD and the check
+    // for changes cover that folder alone, relative to it.
     let mut target = Target::new(&project.config.deploy, &project.root)?;
     if matches!(args.command, None | Some(Command::Rollback { .. })) {
         target.prepare()?;
@@ -603,9 +598,11 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
             return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
         }
     }
-    // The build reads the working tree, so the release would hold changes HEAD lacks.
+    // The build reads the working tree, so the release would hold changes HEAD lacks. `.` is
+    // the project's folder, a sub-project's alone.
     if !target.build.is_empty() {
-        if !git(root, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
+        let status = ["status", "--porcelain", "--untracked-files=normal", "--", "."];
+        if !git(root, &status)?.is_empty() {
             bail!("uncommitted changes would go into the build: commit them first");
         }
         return Ok(false);
@@ -617,6 +614,9 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
     // git does not ignore stays out as well. Only the deployed paths matter.
     let mut status = vec!["status", "--porcelain", "--untracked-files=normal", "--"];
     status.extend(target.paths.iter().map(String::as_str));
+    if target.paths.is_empty() {
+        status.push(".");
+    }
     let uncommitted = !git(root, &status)?.is_empty();
     if uncommitted {
         say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
@@ -2777,6 +2777,37 @@ exit "$code"
         let error = bench.deploy(&Target { after, ..bench.target(None) }, "5").error.unwrap();
         assert!(error.contains("no longer this deploy's") && !error.contains("unlock"), "{error}");
         assert!(bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn sub_project_deploys_its_folder() {
+        let bench = Bench::new("sub");
+        let (repo, sub) = (bench.dir.join("repo"), bench.dir.join("repo/sub"));
+        fs::create_dir_all(sub.join("app")).unwrap();
+        fs::write(repo.join("top"), "top").unwrap();
+        fs::write(sub.join("version"), "1").unwrap();
+        fs::write(sub.join("app/page"), "page").unwrap();
+        bench.git(&["add", "."]);
+        bench.git(&["commit", "-q", "-m", "init"]);
+        // A change outside the sub-project neither stops its build nor counts as left out.
+        fs::write(repo.join("top"), "changed").unwrap();
+        let plain = || Target { after: String::new(), ..bench.target(None) };
+        let built = Target { build: "true".into(), ..plain() };
+        assert!(!check_head(&sub, &built, &|_| {}).unwrap());
+        assert!(!check_head(&sub, &plain(), &|_| {}).unwrap());
+        // Its paths are relative to its folder, and the release holds only them.
+        let target = Target { paths: vec!["app".into()], ..plain() };
+        let remote = bench.remote(&target, &calm);
+        let outcome = deploy(&remote, &sub, false, Duration::from_secs(1), &|_| {}).unwrap();
+        assert!(outcome.switched, "{:?}", outcome.failure);
+        let release = bench.dir.join("host/releases").join(outcome.name());
+        assert_eq!(fs::read_to_string(release.join("app/page")).unwrap(), "page");
+        assert!(!release.join("version").exists() && !release.join("top").exists());
+        // A change inside it counts.
+        fs::write(sub.join("app/page"), "changed").unwrap();
+        assert!(check_head(&sub, &target, &|_| {}).unwrap());
+        assert!(check_head(&sub, &built, &|_| {}).is_err());
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 

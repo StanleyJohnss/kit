@@ -8,8 +8,10 @@ release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at 
 stopped before its switch started, or that a switch which ended without a result left. It
 refuses while a switch still runs on the host. A release is a directory in `releases/` with
 a name kit gives, `YYYYMMDDTHHMMSSZ-SHA`: `list`, `rollback` and pruning see no other.
-Every `kit deploy` command exits 2 in a sub-project (a folder below the git toplevel with its
-own `kit.toml`): it runs from a project at the git toplevel.
+In a sub-project (a folder below the git toplevel with its own `kit.toml`) `kit deploy` covers
+that folder alone: `paths`, `build`, `publish` and `health_cacert` are relative to it, the
+release holds HEAD's files below it with paths relative to it, and the check for uncommitted
+changes looks only at it.
 
 ```toml
 [deploy]
