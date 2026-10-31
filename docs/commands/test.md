@@ -83,7 +83,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   sub-project only the changes in its own folder count, relative to it as stage paths are, so
   a change to a shared file at the root selects none of its stages. It runs the stages whose
   paths match one of them; without changes or matches it says so and exits 0, and without
-  matches it records a run with no stages, so `kit pr merge` knows the diff needs none.
+  matches it records a run with no stages, so `kit pr merge` knows the diff needs none; with
+  `--on` it uploads nothing and records HEAD as clean on that host, as a run there would.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
   project's runs and have not passed since, kept in `<state>/test/<root hash>.json` (the hash
   of the project root, as `kit dev` names its files, so a sub-project keeps its own): each

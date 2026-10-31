@@ -410,6 +410,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if stages.is_empty() {
         return nothing("every stage is manual: pick them with --profile".to_owned());
     }
+    // The commit and tree the stages start on, for the repository's record of runs.
+    let before = if project.git { checks::state(project.repo_root()).ok() } else { None };
     // The commit `--changed` diffs against.
     let mut diffed = None;
     if args.changed {
@@ -420,10 +422,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
         stages.retain(|stage| touches(stage.paths.0.as_ref().map(|(_, set)| set), &files));
         if stages.is_empty() {
-            // Recorded with no stages, so `kit pr merge` sees that the diff needs none.
-            if let Ok(before) = checks::state(project.repo_root()) {
+            // Recorded with no stages, so `kit pr merge` sees that the diff needs none; with
+            // --on as the host would have run them, on HEAD's tree exactly.
+            if let Some((head, tree)) = before {
+                let tree = if host.is_some() { checks::CLEAN.to_owned() } else { tree };
                 let folder = project.dir.to_string_lossy();
-                remember(project.repo_root(), &folder, None, before, &args, all, &[], &[]);
+                let (root, on) = (project.repo_root(), args.on.as_deref());
+                remember(root, &folder, on, (head, tree), &args, all, &[], &[]);
             }
             return nothing(format!("no stage matches the {} files changed", files.len()));
         }
@@ -458,8 +463,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         true => Some(hash.clone()),
         false => None,
     };
-    // The commit and tree the stages start on, for the repository's record of runs.
-    let before = if project.git { checks::state(project.repo_root()).ok() } else { None };
 
     let base = match &args.out {
         Some(dir) => dir.clone(),
@@ -704,7 +707,8 @@ fn remember(
     results: &[StageResult],
 ) {
     let same = |after: (String, String)| after.0 == head && after.1 == tree;
-    let changed = on.is_none() && !checks::state(root).is_ok_and(same);
+    // Without stages nothing ran, so the tree is the one `before` read.
+    let changed = on.is_none() && !results.is_empty() && !checks::state(root).is_ok_and(same);
     let tree = if changed { "dirty, changed during the run".to_owned() } else { tree };
     let selection = checks::Selection {
         pick: args.pick().to_owned(),

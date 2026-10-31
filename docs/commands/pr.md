@@ -74,7 +74,12 @@ the stages it did not need, so a diff that needs none shows that line after
 `` `kit test` on SHA, clean tree: the diff needs no stage. `` A record from before kit wrote
 the paths needs every stage `--all` runs, and so does a PR whose files kit cannot list, after
 the warning `kit: warning: cannot list the PR's files: REASON; every stage counts` (the base
-cannot be fetched, or the head is not in the local repository). A stage of a sub-project is
+cannot be fetched, or the head is not in the local repository). The runs know only the
+projects that ran, so kit also reads the projects at the head from its tracked kit.toml files
+(the root only with its own) and gives each file the PR changes to its deepest project: a
+project with `[test.NAME]` stages that a file falls in and that has no clean run on the SHA
+gets the line `- no kit test run in web` (`at the root` for the root). A file in no project,
+or in one without stages, needs nothing more. A stage of a sub-project is
 named with its folder (`- web: lint ok …`), and a stage name in two sub-projects is two
 stages. Runs on the SHA with a dirty tree are counted in one line and nothing more; without
 any run the section says so and names the machine (``No `kit test` run on SHA on box.``). The
@@ -111,8 +116,9 @@ other and with either of the other two. `--checks` puts the `## Checks` section 
 Gitea reports, against the base (the one `--base` names, if given, fetched once with
 `--template`; a fetch that fails counts every stage, with the warning above), into the body,
 the new one when `--body-file` or `--replace` gives it, and combines with every option but
-`--from-base`. `--json` prints the updated PR's fields as `kit pr show --json` does, line
-counts and `draft` included.
+`--from-base`. When that fetch fails, `--template` takes the template from the last fetch of
+`origin/BASE` with a warning, and exits 1 only without one. `--json` prints the updated PR's
+fields as `kit pr show --json` does, line counts and `draft` included.
 
 `--from-base` merges the base into the PR's branch on the server, Gitea's
 `pulls/N/update?style=merge` (`POST pulls/N/update` ran 40 times on box), after the other
@@ -208,16 +214,16 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
 - prints a warning on stderr, before the head check, and merges anyway, unless the runs
   `kit test` recorded on FULLSHA with a clean tree add up to a pass: the newest result of every
   stage the PR needs (above, with the files FULLSHA changes against the fetched base) is `ok`,
-  and no stage's newest result is a failure or an `error`. The warning names what is missing,
-  `kit: warning: kit test on FULLSHA with a clean tree has not passed: test not run, fmt
-  FAILED`, or says `no kit test run on FULLSHA with a clean tree`, or, when the clean runs
+  and no stage's newest result is a failure or an `error`, and every project with stages the
+  PR touches has a clean run there. The warning names what is missing, `kit: warning: kit
+  test on FULLSHA with a clean tree has not passed: test not run, fmt FAILED, no kit test run
+  in web`, or says `no kit test run on FULLSHA with a clean tree`, or, when the clean runs
   come from a kit that did not record the stages a merge needs, says that and to run
   `kit test` again. A subset run (`--changed`, `--profile`, `--rerun-failed`) counts with the
   others, so a docs PR whose `kit test --changed` passed the docs stage merges without a
   warning, and so does one whose `--changed` matched no stage, unless a stage has
   `paths = []`. The `## Checks` section of the SHA shows the same newest results and the
-  needed stages without one. With
-  `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
+  needed stages and projects without one. With `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
   merge commit Gitea's update makes was never tested, and kit accepts it only as a merge of
   FULLSHA and the base's head;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a

@@ -375,9 +375,35 @@ struct Opened {
 }
 
 /// `body` with a new "## Checks" section from `runs`, this machine's kit test runs, on `sha`,
-/// for the stages the PR's `files` need.
-fn with_checks(runs: &[checks::Run], body: &str, sha: &str, files: Option<&[String]>) -> String {
-    checks::put_section(body, &checks::section(runs, sha, files))
+/// for the stages the PR's `diff` needs.
+fn with_checks(runs: &[checks::Run], body: &str, sha: &str, diff: Option<&checks::Diff>) -> String {
+    checks::put_section(body, &checks::section(runs, sha, diff))
+}
+
+/// What `head` changes against `remote_base` (see `pr_files`), with the projects at `head`.
+fn pr_diff(root: &Path, remote_base: Result<String>, head: &str) -> Option<checks::Diff> {
+    let files = pr_files(root, remote_base, head)?;
+    Some(checks::Diff { files, projects: head_projects(root, head) })
+}
+
+/// The projects at `head`: the folders of its tracked kit.toml files, the root only with its
+/// own, each with whether it has `[test.NAME]` stages (a kit.toml kit cannot read counts as
+/// having them). Empty when git cannot list them, so a file falls in no project.
+fn head_projects(root: &Path, head: &str) -> Vec<checks::HeadProject> {
+    let Ok(tree) = git_raw(root, &["ls-tree", "-r", "--name-only", "-z", head]) else {
+        return Vec::new();
+    };
+    let tomls = tree.split('\0').filter(|path| *path == "kit.toml" || path.ends_with("/kit.toml"));
+    let project = |path: &str| {
+        let folder = path.strip_suffix("kit.toml").unwrap_or_default().trim_end_matches('/');
+        let text = git_raw(root, &["show", &format!("{head}:{path}")]);
+        let table = text.ok().and_then(|text| toml::from_str::<toml::Table>(&text).ok());
+        let tested = table.is_none_or(|table| {
+            table.get("test").and_then(|test| test.as_table()).is_some_and(|test| !test.is_empty())
+        });
+        checks::HeadProject { folder: folder.to_owned(), tested }
+    };
+    tomls.map(project).collect()
 }
 
 /// The files `head` changes since its merge base with `remote_base`, the fetched base,
@@ -440,8 +466,8 @@ fn open(
     }
     // Before the push, so records kit cannot read stop it before anything changes.
     if with_checks_section {
-        let files = pr_files(root, Ok(remote_base.clone()), &head_sha);
-        body = with_checks(&checks::load(root)?, &body, &head_sha, files.as_deref());
+        let diff = pr_diff(root, Ok(remote_base.clone()), &head_sha);
+        body = with_checks(&checks::load(root)?, &body, &head_sha, diff.as_ref());
     }
     git(root, &["push", "-q", "-u", "origin", &branch])?;
     let (pr, action) = match find_open(repo, &branch, base)? {
@@ -739,13 +765,26 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     }
     let base = args.base.as_deref().unwrap_or(&pr.base.name);
     // Fetched once for --template and --checks.
-    let mut remote_base = None;
+    let fetched = (args.template || args.checks).then(|| fetch(&repo.root, base));
     if let Some(file) = &args.body_file {
         let mut body = read_text(file)?;
-        if args.template {
-            let fetched = fetch(&repo.root, base)?;
-            body = fill_template(&repo.root, &fetched, base, file, &body, args.checks)?;
-            remote_base = Some(fetched);
+        if let Some(fetched) = fetched.as_ref().filter(|_| args.template) {
+            let remote_base = match fetched {
+                Ok(remote_base) => remote_base.clone(),
+                // The template from the last fetch, so the update goes on as --checks does.
+                Err(error) => {
+                    let local = format!("refs/remotes/origin/{base}");
+                    if git(&repo.root, &["rev-parse", "--verify", "--quiet", &local]).is_err() {
+                        bail!("{error:#}");
+                    }
+                    eprintln!(
+                        "kit: warning: cannot fetch origin/{base}: {error:#}; the template comes \
+                         from the last fetch"
+                    );
+                    local
+                }
+            };
+            body = fill_template(&repo.root, &remote_base, base, file, &body, args.checks)?;
         }
         change["body"] = body.into();
     }
@@ -756,10 +795,10 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     if args.checks {
         let runs = checks::load(&repo.root)?;
         // A failed fetch leaves every stage counted, as in the merge.
-        let remote_base = remote_base.map_or_else(|| fetch(&repo.root, base), Ok);
-        let files = pr_files(&repo.root, remote_base, &pr.head.sha);
+        let remote_base = fetched.unwrap_or_else(|| fetch(&repo.root, base));
+        let diff = pr_diff(&repo.root, remote_base, &pr.head.sha);
         let body = change["body"].as_str().or(pr.body.as_deref()).unwrap_or_default();
-        change["body"] = with_checks(&runs, body, &pr.head.sha, files.as_deref()).into();
+        change["body"] = with_checks(&runs, body, &pr.head.sha, diff.as_ref()).into();
     }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();
@@ -841,9 +880,9 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
         bail!("#{number} is {}", if pr.merged { "already merged" } else { &pr.state });
     }
     // Before the head check, so the warning also shows on a refusal; the merge goes on.
-    let files = pr_files(&repo.root, fetch(&repo.root, &pr.base.name), &typed);
+    let diff = pr_diff(&repo.root, fetch(&repo.root, &pr.base.name), &typed);
     let lacking =
-        checks::load(&repo.root).map(|runs| checks::lacking(&runs, &typed, files.as_deref()));
+        checks::load(&repo.root).map(|runs| checks::lacking(&runs, &typed, diff.as_ref()));
     match lacking {
         Err(error) => eprintln!("kit: warning: no proof that kit test passed: {error:#}"),
         Ok(Err(why)) => eprintln!("kit: warning: {why}"),
