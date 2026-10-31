@@ -208,6 +208,40 @@ impl Net {
         failed.cloned()
     }
 
+    /// The error of the navigations that started after the first `seen` document requests of
+    /// the main frame, when none of them committed a document and the last one failed: WebKit
+    /// keeps the old document then, and so does Chromium for an abort. Chromium shows an error
+    /// page for any other failure, a document of the request's own. The error is the first that
+    /// is no abort, so neither an abort nor a navigation a newer one replaced hides a network
+    /// error, else the last.
+    pub fn failure(&self, seen: usize) -> Option<String> {
+        let since = self.documents.get(seen..)?;
+        let committed = |loader: &String| {
+            self.current.as_ref().is_some_and(|(current, _)| current == loader)
+                || self.replaced.contains(loader)
+        };
+        if since.iter().any(|(_, loader, _)| committed(loader)) {
+            return None;
+        }
+        let last = self.failed.get(&since.last()?.0)?;
+        let mut errors = since.iter().filter_map(|(id, ..)| self.failed.get(id));
+        Some(errors.find(|error| !Net::aborted(error)).unwrap_or(last).clone())
+    }
+
+    /// Whether a navigation's `error` is an abort, which brings no document by design: an answer
+    /// with no content, a download, a `mailto:` link, `window.stop()` or a newer navigation.
+    /// Chromium calls it `net::ERR_ABORTED`; WebKit says "Frame load interrupted" for a change
+    /// of policy (a 204, a download), "The URL can’t be shown" for a scheme it leaves to other
+    /// apps (`mailto:`), "Load request cancelled" on Linux and "cancelled" on the Mac, and
+    /// "Plug-in handled load" for content a plug-in takes.
+    pub fn aborted(error: &str) -> bool {
+        error == "net::ERR_ABORTED"
+            || error.starts_with("Frame load interrupted")
+            || error.starts_with("The URL can’t be shown")
+            || error.starts_with("Plug-in handled load")
+            || error.to_lowercase().contains("cancelled")
+    }
+
     /// The page errors and console errors, in the order they came.
     pub fn errors(&self) -> &[String] {
         &self.errors
@@ -215,10 +249,43 @@ impl Net {
 }
 
 /// The task that reports the engine's events to a `Net`, stopped when this is dropped.
-pub struct Listening(pub(super) JoinHandle<()>);
+pub struct Listening(pub(crate) JoinHandle<()>);
 
 impl Drop for Listening {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A navigation the page started after the one kit waited for, aborted with no document as
+    /// a download is, is not that one's failure; the one waited for failing is.
+    #[test]
+    fn failure_is_the_waited_navigations() {
+        let mut net = Net::default();
+        let request =
+            |id: &str| Event::Request { id: id.into(), loader: id.into(), document: true };
+        let failed =
+            |id: &str| Event::Failed { id: id.into(), error: "failed".into(), document: true };
+        net.apply(request("a"));
+        net.apply(Event::Document("a".into()));
+        net.apply(Event::Finished("a".into()));
+        net.apply(request("b"));
+        net.apply(failed("b"));
+        assert_eq!(net.failure(0), None);
+        assert_eq!(net.failure(1).as_deref(), Some("failed"));
+        // The document of the waited navigation committed, then its request was aborted as
+        // a newer document replaced it.
+        net.apply(Event::Failed {
+            id: "a".into(),
+            error: "net::ERR_ABORTED".into(),
+            document: true,
+        });
+        net.apply(request("c"));
+        net.apply(Event::Document("c".into()));
+        assert_eq!(net.failure(0), None);
     }
 }

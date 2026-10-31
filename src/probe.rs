@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{missing, print_json, short, usage};
-use crate::page::{self, Clip, Grab, Load, Page, Stop, evaluate};
+use crate::page::{self, Clip, Grab, Launch, Load, Page, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::url_stem;
 use crate::{dev, img, slot, tools};
@@ -364,7 +364,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let stem = url_stem(&load.url);
     let slot = slot::browser(load.timeout)?;
     // The widths measured before a failure are printed too.
-    let (probes, failure) = page::run(&chromium.path, load.timeout, async |browser| {
+    let launch = Launch::Chromium(&chromium.path, load.timeout);
+    let (probes, failure) = page::run(launch, async |browser| {
         let mut probes = Vec::new();
         for &width in &widths {
             let view = View::new(width, args.height, None, args.mobile, false);
