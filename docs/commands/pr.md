@@ -259,7 +259,7 @@ $ kit issue ls --state all
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
 issue in 26. The text comes from `--body TEXT` or `--body-file F`, exactly one of them (else
 exit 2), so a worktree-isolated session, which cannot write a file with a heredoc, files in
-one call.
+one call. A text that is empty or only white space exits 2, as an empty title does.
 
 ```
 $ kit issue file --title "kit issue file test, safe to ignore" --body-file body.md --repo toolkit --label bug
@@ -304,9 +304,10 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   origin) and the full SHA of its HEAD; `Filed with kit issue file from NAME.` in a project
   that is not a git repository or has no commits; or `Filed with kit issue file outside any
   project.`
-- An issue or comment for kit's own repository (a repository named `toolkit`: `--repo
-  toolkit`, `--repo owner/toolkit`, or origin's in a toolkit checkout; `--to N` too) gets a
-  list above the footer, so its reader knows which kit hit the bug without reproducing it:
+- An issue or comment for kit's own repository (the slug `owner/toolkit`, any case: `--repo
+  toolkit` under that owner, `--repo owner/toolkit`, or origin's in a toolkit checkout;
+  `--to N` too; another owner's `toolkit` gets no host name or project root) gets a list above
+  the footer, so its reader knows which kit hit the bug without reproducing it:
   `kit:` the version line of `kit --version` (the commit kit was built from, `dirty` when its
   sources differed; [doctor.md](doctor.md)), `system:` the OS and architecture, `host:` the
   host name and `project:` the name and root of the project the call ran in, or `none`. kit

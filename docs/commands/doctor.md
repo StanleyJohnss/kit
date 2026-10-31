@@ -3,11 +3,13 @@
 The first line is kit itself: its version, the commit it was built from and the binary's path
 (`kit` in `--json`: `version`, `commit`, `dirty`, `path`). `kit --version` prints the same
 build: `kit 0.1.0 (commit SHA)`, `(commit SHA, dirty)` when the sources (`src`, `vendor`,
-`build.rs`, `Cargo.toml`, `Cargo.lock`) differed from that commit, untracked files left out, or
-`(commit unknown)` for a build outside a git checkout. `build.rs` reads it with `git` and
-`GIT_OPTIONAL_LOCKS=0`, and reruns when the sources, HEAD, its reflog, the branch's ref,
-`packed-refs` or the index change, so a commit or an edit changes the version and a build with
-nothing changed compiles nothing.
+`build.rs`, `Cargo.toml`, `Cargo.lock`) differed from that commit or held untracked files that
+git does not ignore, or `(commit unknown)` for a build outside a git checkout; `version` in
+`--json` is that string after `kit `. `build.rs` reads it with `git`, `GIT_OPTIONAL_LOCKS=0`
+and without the `GIT_DIR`, `GIT_INDEX_FILE` and `GIT_WORK_TREE` a git hook sets, and reruns
+when the sources, HEAD, its reflog, the branch's ref or `packed-refs` change, so a commit or an
+edit changes the version. It does not watch the index, which `git status` refreshes and
+`git add` rewrites, so a build with nothing changed compiles nothing.
 
 Then one line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git, psql, docker): version,
 path and, for Chromium and WebKit, where the path came from. WebKit's version is the build
