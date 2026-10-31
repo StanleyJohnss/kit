@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use futures::future::{Either, select};
 use serde_json::{Value, json};
@@ -269,13 +269,10 @@ impl Tab {
             .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))
     }
 
-    /// Clicks the left button at a point of the visual viewport, or taps it in a phone's view.
+    /// Clicks the left button at a point of the visual viewport, in a phone's view too, as
+    /// Chromium's arm and Playwright do.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
         let (x, y) = (x.round() as i64, y.round() as i64);
-        if self.state.view().mobile {
-            let tap = json!({ "x": x, "y": y, "modifiers": 0 });
-            return self.call_proxy("Input.dispatchTapEvent", tap).await;
-        }
         for (kind, button, buttons) in [("move", "none", 0), ("down", "left", 1), ("up", "left", 0)]
         {
             let mut event = json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "modifiers": 0 });
@@ -333,7 +330,10 @@ impl Tab {
     }
 
     /// Reloads the page when `offset` is 0, or moves one entry back or forward in its history.
-    /// WebKit does not tell the entry's URL, so this returns None.
+    /// WebKit does not tell the entry's URL, so a move returns a script that is true once the
+    /// document had a popstate of this move: an entry of the same document, even one with the
+    /// same URL, or a URL the page changed itself before, is then told apart. A move to another
+    /// document is a navigation the caller sees on its own.
     pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
         let (method, way) = match offset {
             0 => ("Page.reload", ""),
@@ -341,36 +341,46 @@ impl Tab {
             1 => ("Page.goForward", "forward"),
             _ => return Err(Stop::Failed(anyhow!("WebKit moves one history entry at a time"))),
         };
-        match self.call_target(method, json!({})).await {
-            Err(Stop::Failed(error)) if format!("{error:#}").contains("Failed to go") => {
-                Err(Stop::Failed(anyhow!("there is no page to go {way} to")))
+        let arrival = match offset {
+            0 => None,
+            _ => {
+                let id = self.evaluate(MOVE.into()).await.map_err(|(stop, _)| stop)?;
+                Some(format!("window.kitMoved === {id}"))
             }
-            gone => gone.map(|_| None),
+        };
+        let proxy = self.proxy().map_err(Stop::Failed)?;
+        let target = self.state.lock().current.clone();
+        let target = target.ok_or_else(|| Stop::Failed(anyhow!("WebKit shows no page")))?;
+        let deadline = self.deadline.max(Instant::now() + GRACE);
+        let Err(error) = self.pipe.call_target(proxy, &target, method, json!({}), deadline).await
+        else {
+            return Ok(arrival);
+        };
+        let text = format!("{error:#}");
+        if text.contains("Failed to go") {
+            return Err(Stop::Failed(anyhow!("there is no page to go {way} to")));
         }
+        // A move to a page of another site swaps the web process, and its target with it,
+        // before the call is answered: the move happened.
+        if text.contains(MISSING) {
+            return Ok(arrival);
+        }
+        Err(self.lost(&target, error).await)
     }
 
     /// Sets the viewport, screen and device pixel ratio to the view's, in the current target
-    /// and in those that come later.
-    pub async fn resize(&self, view: View) -> Result<()> {
-        self.state.set_view(view);
+    /// and, once that is done, in those that come later.
+    pub async fn resize(&self, view: View) -> Result<(), Stop> {
         let View { width, height, dpr, mobile, .. } = view;
-        let proxy = self.proxy()?;
-        let deadline = self.deadline.max(Instant::now() + GRACE);
         let metrics = json!({ "width": width, "height": height, "fixedLayout": mobile, "deviceScaleFactor": dpr });
-        self.pipe
-            .call_proxy(proxy, "Emulation.setDeviceMetricsOverride", metrics, deadline)
-            .await?;
+        self.call_proxy("Emulation.setDeviceMetricsOverride", metrics).await?;
         if mobile {
             let angle = json!({ "angle": if width > height { 90 } else { 0 } });
-            self.pipe
-                .call_proxy(proxy, "Emulation.setOrientationOverride", angle, deadline)
-                .await?;
+            self.call_proxy("Emulation.setOrientationOverride", angle).await?;
         }
-        let target = self.state.lock().current.clone().context("WebKit shows no page")?;
         let screen = json!({ "width": width, "height": height });
-        self.pipe
-            .call_target(proxy, &target, "Page.setScreenSizeOverride", screen, deadline)
-            .await?;
+        self.call_target("Page.setScreenSizeOverride", screen).await?;
+        self.state.set_view(view);
         Ok(())
     }
 
@@ -394,6 +404,14 @@ impl Tab {
         }
     }
 }
+
+/// Counts the history moves kit makes in the document and marks the next popstate with this
+/// one's number, which it returns. A listener of an earlier move that never came runs first.
+const MOVE: &str = "(() => {
+  const id = (window.kitMoves = (window.kitMoves || 0) + 1);
+  addEventListener('popstate', () => { window.kitMoved = id; }, { once: true });
+  return id;
+})()";
 
 /// Playwright's macEditingCommands (playwright-core 1.63, coreBundle.js line 35643): a key's
 /// code after the modifiers held, then the editing commands it runs on the Mac.

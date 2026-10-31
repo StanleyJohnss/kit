@@ -17,7 +17,7 @@ use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
 use crate::page::input::Combo;
 use crate::page::route::{Reply, Route};
-use crate::page::{self, Browser, DEEP, Engine, Load, Page, SHOWN, Stop, Watch, evaluate};
+use crate::page::{self, Browser, DEEP, Load, Page, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -1536,27 +1536,24 @@ async fn tick(
 }
 
 /// Reloads the page or moves in its history, and waits until the navigation starts, or for a
-/// move within the document, until the page shows the entry's URL. WebKit does not tell that
-/// URL, so there a history move also ends once the page shows another URL.
+/// move within the document, until the script `Page::go` returns is true. A document that goes
+/// while the script runs is the navigation, which the next turn sees.
 pub(crate) async fn navigate(
     page: &Page,
     watch: &Watch,
     offset: i64,
     deadline: Instant,
 ) -> Result<(), Stop> {
-    let before: Option<String> = match (offset, page.engine()) {
-        (0, _) | (_, Engine::Chromium) => None,
-        (_, Engine::Webkit) => Some(evaluate(page, "location.href".into()).await?),
-    };
-    let target = page.go(offset).await?;
+    let arrived = page.go(offset).await?;
     loop {
         if watch.pending().is_some() {
             return Ok(());
         }
-        if target.is_some() || before.is_some() {
-            let shown: String = evaluate(page, "location.href".into()).await?;
-            if target.as_ref() == Some(&shown) || before.as_ref().is_some_and(|url| *url != shown) {
-                return Ok(());
+        if let Some(script) = &arrived {
+            match evaluate::<bool>(page, script.clone()).await {
+                Ok(true) => return Ok(()),
+                Ok(false) | Err(Stop::Reloaded(None)) => {}
+                Err(stop) => return Err(stop),
             }
         }
         if Instant::now() >= deadline {

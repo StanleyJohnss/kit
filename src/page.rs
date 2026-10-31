@@ -713,9 +713,9 @@ impl Page {
     }
 
     /// Sets the viewport, screen and device pixel ratio to the view's.
-    pub async fn resize(&self, view: View) -> Result<()> {
+    pub async fn resize(&self, view: View) -> Result<(), Stop> {
         match &self.driver {
-            Driver::Chromium(tab) => tab.resize(view).await,
+            Driver::Chromium(tab) => Ok(tab.resize(view).await?),
             Driver::Webkit(tab) => tab.resize(view).await,
         }
     }
@@ -761,10 +761,14 @@ impl Page {
     }
 
     /// Reloads the page when `offset` is 0, or moves that many entries in its history (-1 is
-    /// back), and returns the URL the page will show when the engine tells it.
+    /// back). A move returns a script that is true once the page shows the entry, which tells a
+    /// move within the document apart; a move to another document is a navigation of its own.
     pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
         match &self.driver {
-            Driver::Chromium(tab) => tab.go(offset).await,
+            Driver::Chromium(tab) => Ok(tab.go(offset).await?.map(|url| {
+                let url = serde_json::Value::from(url);
+                format!("location.href === {url}")
+            })),
             Driver::Webkit(tab) => tab.go(offset).await,
         }
     }
