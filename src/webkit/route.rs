@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use futures::future::join_all;
 use serde_json::{Map, Value, json};
@@ -45,7 +45,7 @@ impl Tab {
         let proxy = self.proxy()?.to_owned();
         // The targets whose setup kit built before get the calls here, until none is left;
         // then every target set up later pauses its requests from the start.
-        let mut done: Vec<String> = Vec::new();
+        let (mut done, mut took): (Vec<String>, Vec<(String, usize)>) = (Vec::new(), Vec::new());
         loop {
             let targets: Vec<String> = {
                 let mut inner = self.state.lock();
@@ -57,13 +57,24 @@ impl Tab {
                 }
                 left
             };
-            done.extend(targets.iter().cloned());
-            if let Err(error) = self.turn(&proxy, &targets, true, self.deadline).await {
-                // Turning interception off sends on the requests it paused meanwhile.
-                let until = Instant::now() + ANSWER;
-                let _ = self.turn(&proxy, &done, false, until).await;
-                return Err(error.into());
-            }
+            let calls: Vec<(String, usize)> = targets
+                .iter()
+                .flat_map(|target| (0..3).map(move |index| (target.clone(), index)))
+                .collect();
+            done.extend(targets);
+            let (taken, failed) = self.turn(&proxy, &calls, true, self.deadline).await;
+            took.extend(taken);
+            let Some(error) = failed else { continue };
+            // Undoing the calls WebKit took sends on the requests interception paused
+            // meanwhile; when that fails too, requests may wait with nothing to answer them,
+            // so the page ends.
+            let (_, undo) = self.turn(&proxy, &took, false, Instant::now() + ANSWER).await;
+            return Err(match undo {
+                None => error.into(),
+                Some(undo) => Stop::Failed(anyhow!(
+                    "{error:#}; turning interception back off failed too: {undo:#}"
+                )),
+            });
         }
         let task = tokio::spawn(async move {
             while let Some(event) = events.recv().await {
@@ -87,25 +98,31 @@ impl Tab {
         Ok((Answers { pipe: self.pipe.clone(), proxy }, Listening(task)))
     }
 
-    /// Sends `targets` the calls that turn interception on or off, and returns the first
-    /// failure but that of a target that went meanwhile, which has no requests left.
+    /// Sends each target the call of `interception(on)` at its index, and returns the calls
+    /// WebKit took, with the first failure but that of a target that went meanwhile, which has
+    /// no requests left.
     async fn turn(
         &self,
         proxy: &str,
-        targets: &[String],
+        calls: &[(String, usize)],
         on: bool,
         deadline: Instant,
-    ) -> Result<()> {
-        let calls = targets.iter().flat_map(|target| {
-            interception(on).map(|(method, params)| {
-                self.pipe.call_target(proxy, target, method, params, deadline)
-            })
+    ) -> (Vec<(String, usize)>, Option<anyhow::Error>) {
+        let sent = calls.iter().map(|(target, index)| {
+            let (method, params) = interception(on)[*index].clone();
+            self.pipe.call_target(proxy, target, method, params, deadline)
         });
-        let mut failed = join_all(calls).await.into_iter().filter_map(Result::err);
-        match failed.find(|error| !format!("{error:#}").contains(MISSING)) {
-            Some(error) => Err(error),
-            None => Ok(()),
+        let (mut took, mut failure) = (Vec::new(), None);
+        for (call, result) in calls.iter().zip(join_all(sent).await) {
+            match result {
+                Ok(_) => took.push(call.clone()),
+                Err(error) if failure.is_none() && !format!("{error:#}").contains(MISSING) => {
+                    failure = Some(error)
+                }
+                Err(_) => {}
+            }
         }
+        (took, failure)
     }
 }
 

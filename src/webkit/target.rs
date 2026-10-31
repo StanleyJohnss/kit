@@ -374,7 +374,10 @@ impl State {
         }
         let intercepting = {
             let mut inner = self.lock();
-            inner.prepared.insert(target.to_owned());
+            // A target destroyed before its setup has no requests to pause.
+            if inner.targets.contains(target) {
+                inner.prepared.insert(target.to_owned());
+            }
             inner.intercepting
         };
         if intercepting {

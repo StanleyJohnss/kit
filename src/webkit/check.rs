@@ -4,6 +4,7 @@
 //! comes, and goes then.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -80,14 +81,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         Some(path) => Some(shot::read_steps(path, "--routes", &args.urls[0], false)?),
         None => None,
     };
-    // A route WebKit cannot answer, such as a redirect, exits 2 before WebKit starts.
-    let mut asks = page::Asks { views: vec![view], ..Default::default() };
-    if let Some(steps) = &routes {
-        steps.asks(&mut asks);
-    }
-    page::check(&[Engine::Webkit], &asks)?;
     let leading = routes.as_ref().map_or(&[][..], |steps| &steps.leading[..]);
     let all = routes.as_ref().map_or(&[][..], |steps| &steps.routes[..]);
+    // A leading route WebKit cannot answer, a redirect, exits 2 before WebKit starts; the
+    // later steps never run here.
+    let mut asks = page::Asks { views: vec![view], ..Default::default() };
+    for (number, shown, route) in all {
+        if route.redirects() && leading.iter().any(|first| Arc::ptr_eq(first, route)) {
+            asks.redirects.push(format!("step {number} ({shown})"));
+        }
+    }
+    page::check(&[Engine::Webkit], &asks)?;
     let tallies: Vec<_> = all.iter().map(|(.., route)| route.tally()).collect();
     let found = tools::webkit().map_err(output::missing)?;
     let timeout = Duration::from_secs(args.timeout);
