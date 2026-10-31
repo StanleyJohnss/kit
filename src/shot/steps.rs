@@ -2292,7 +2292,7 @@ const SWIPE: &str = "if (!shown(element)) return null;
   const at = point();
   const box = element.getBoundingClientRect();
   const view = visualViewport;
-  return at && [...at.map((side) => side / view.scale), box.width, box.height, view.width, view.height];";
+  return at && [...at, box.width, box.height, view.width, view.height];";
 
 /// Keeps a file input, shown or not, as `kitUpload` for its files once it is enabled; the
 /// value is an error or empty. FILES is the number of files.
@@ -2307,8 +2307,9 @@ const UPLOAD: &str = "if (!(element instanceof HTMLInputElement) || element.type
   window.kitUpload = element;
   return '';";
 
-/// `point()`: where a click on `element` lands in the pixels of the visual viewport, which
-/// input events take and a zoomed-out mobile page moves, or null with `why`.
+/// `point()`: where a click on `element` lands, in CSS pixels of the visual viewport, which
+/// mouse and touch input take at any zoom (a pinch, or a mobile page without a viewport meta
+/// at its zoomed-out scale), or null with `why`.
 const POINT: &str = "  const point = () => {
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     // The first box with an area, as Playwright clicks the first quad: the middle of the
@@ -2329,7 +2330,7 @@ const POINT: &str = "  const point = () => {
       why = `stayed covered by ${describe(hit)}`;
       return null;
     }
-    return [left * view.scale, top * view.scale];
+    return [left, top];
   };";
 
 /// Picks the option whose value or label is `option` in a visible select, as Playwright's

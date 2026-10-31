@@ -316,16 +316,16 @@ impl Tab {
     }
 
     /// `at`, a point of the visual viewport of the document the tab's scripts run in, as a
-    /// point of the tab's visual viewport: in its CSS pixels for a `touch`, else scaled by its
-    /// zoom, as the mouse takes it. A point of a frame that its parents' documents do not show
-    /// there, being off the screen or under another element, fails.
-    pub async fn place(&self, at: [f64; 2], touch: bool) -> Result<[f64; 2], Stop> {
+    /// point of the tab's visual viewport in its CSS pixels, as mouse and touch input take it
+    /// at any zoom. A point of a frame that its parents' documents do not show there, being off
+    /// the screen or under another element, fails.
+    pub async fn place(&self, at: [f64; 2]) -> Result<[f64; 2], Stop> {
         let holders = self.frame.lock().unwrap().as_ref().map(|frame| frame.holders.clone());
         let Some(holders) = holders else { return Ok(at) };
         let held = async |holder: &RemoteObjectId, [x, y]: [f64; 2]| {
             self.call(holder, HOLDER_BOX, vec![x.into(), y.into()]).await
         };
-        through(&holders, at, touch, held).await
+        through(&holders, at, held).await
     }
 
     pub(crate) async fn emulate(&self, view: View, setup: &Setup) -> Result<()> {
@@ -928,14 +928,13 @@ pub(crate) fn moves(from: [f64; 2], to: [f64; 2]) -> impl Iterator<Item = [f64; 
 }
 
 /// `at`, a point of the visual viewport of the innermost frame `holders` hold, as a point of the
-/// page's visual viewport, in its CSS pixels for a `touch`, else scaled by its zoom. `held`
+/// page's visual viewport in its CSS pixels, which mouse and touch input take at any zoom. `held`
 /// calls `HOLDER_BOX` on a frame element with a point of its document. A point of a frame that
 /// its parents' documents do not show there, being off the screen or under another element,
 /// fails.
 pub(crate) async fn through<H>(
     holders: &[H],
     at: [f64; 2],
-    touch: bool,
     held: impl AsyncFn(&H, [f64; 2]) -> Result<Option<serde_json::Value>, Stop>,
 ) -> Result<[f64; 2], Stop> {
     type Seen = (f64, f64, f64, f64, f64, f64, f64, Option<String>);
@@ -960,13 +959,12 @@ pub(crate) async fn through<H>(
         y += seen.1;
         top = Some(seen);
     }
-    let Some((_, _, left, up, scale, width, height, _)) = top else { return Ok(at) };
+    let Some((_, _, left, up, _, width, height, _)) = top else { return Ok(at) };
     let [x, y] = [x - left, y - up];
     if x < 0.0 || y < 0.0 || x >= width || y >= height {
         return Err(Stop::Failed(anyhow!("the frame's element stayed outside the viewport")));
     }
-    let scale = if touch { 1.0 } else { scale };
-    Ok([x * scale, y * scale])
+    Ok([x, y])
 }
 
 /// Notes the page's first `dragstart`, as Playwright's drag manager does: `kitDragged()` says
