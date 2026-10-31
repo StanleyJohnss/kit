@@ -16,8 +16,8 @@ use super::{Plan, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
 use crate::page::input::Combo;
-use crate::page::route::{Reply, Route};
-use crate::page::{self, Browser, DEEP, Load, Page, SHOWN, Stop, Watch, evaluate};
+use crate::page::route::{Reply, Route, Tally};
+use crate::page::{self, Browser, DEEP, Engine, Load, Page, SHOWN, Stop, Watch, evaluate};
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -314,7 +314,14 @@ impl Steps {
 /// Reads a steps file, which the flag `flag` named. Every mistake in it exits 2 and names the
 /// step. `slice` says that each capture of the one view also writes strips named `-part1`,
 /// `-part2`…, and `mobile` that the views have touch, which `swipe` needs.
-pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) -> Result<Steps> {
+pub fn read(
+    path: &Path,
+    flag: &str,
+    target: &str,
+    slice: bool,
+    mobile: bool,
+    both: bool,
+) -> Result<Steps> {
     let file_name = path.display();
     let text = std::fs::read_to_string(path)
         .map_err(|error| usage(format!("{flag} {file_name}: {error}")))?;
@@ -400,8 +407,16 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
                                 !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
                             })
                 };
+                // With both engines WebKit's `a` and Chromium's `a-webkit` share a file.
+                let webkit_of = |name: &str, base: &str| {
+                    both && name.strip_prefix(base) == Some(Engine::Webkit.suffix())
+                };
                 let taken = names.iter().find(|(other, _)| {
-                    *other == key || strip_of(&key, other) || strip_of(other, &key)
+                    *other == key
+                        || strip_of(&key, other)
+                        || strip_of(other, &key)
+                        || webkit_of(&key, other)
+                        || webkit_of(other, &key)
                 });
                 if let Some((_, taken)) = taken {
                     return Err(fail(format!("shot {name:?}: step {taken} writes the same file")));
@@ -964,16 +979,24 @@ fn unfollowed(stop: Stop, when: impl FnOnce() -> String) -> Stop {
     }
 }
 
-/// Runs the steps once per view and lists the captures, checks and values. A failed step stops
-/// its stage, from one open to the next, and the other stages and views go on; a failed check
-/// stops nothing.
+/// Runs the steps once per view in `engine` and lists the captures, checks and values. A failed
+/// step stops its stage, from one open to the next, and the other stages and views go on; a
+/// failed check stops nothing. An error that stops every view, as a selector the browser cannot
+/// parse, is the `Err`.
 pub async fn run(
     browser: Browser<'_>,
     plan: &Plan,
     steps: &Steps,
-) -> (Vec<Entry>, Option<anyhow::Error>) {
+    engine: Engine,
+) -> Result<(Vec<Entry>, Option<anyhow::Error>)> {
     let widths: HashSet<u32> = plan.views.iter().map(|view| view.width).collect();
     let schemes: HashSet<bool> = plan.views.iter().map(|view| view.dark).collect();
+    // With two engines the lines name the engine, and each counts its own route hits.
+    let several = plan.browsers.len() > 1;
+    let tag = if several { format!(" {}", engine.name()) } else { String::new() };
+    for (.., route) in &steps.routes {
+        route.rewind(Tally::default());
+    }
     // Without a file name in --out every path is in the output directory.
     let dir = plan.paths.first().and_then(|path| path.parent()).unwrap_or(Path::new("."));
     let out = RefCell::new(Vec::new());
@@ -986,8 +1009,8 @@ pub async fn run(
         if schemes.len() > 1 {
             suffix.push_str(if view.dark { "-dark" } else { "-light" });
         }
-        suffix.push_str(plan.engine.suffix());
-        let name = format!("{}px{}", view.width, if view.dark { " dark" } else { "" });
+        suffix.push_str(engine.suffix());
+        let name = format!("{}px{}{tag}", view.width, if view.dark { " dark" } else { "" });
         let view = Cell::new(view);
         let run = Run {
             plan,
@@ -1002,10 +1025,7 @@ pub async fn run(
             navigated: RefCell::new(None),
             clock: RefCell::new(None),
         };
-        let errors = match run_view(browser, &run, index == 0).await {
-            Ok(errors) => errors,
-            Err(invalid) => return (Vec::new(), Some(invalid)),
-        };
+        let errors = run_view(browser, &run, index == 0).await?;
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
     // A route step that a failed step before it kept from running says nothing.
@@ -1017,7 +1037,10 @@ pub async fn run(
                 view: None,
                 step: Some(*number),
                 action: Some(shown.clone()),
-                text: "answered no request".into(),
+                text: match several {
+                    true => format!("answered no request in {}", engine.name()),
+                    false => "answered no request".into(),
+                },
             }));
         }
     }
@@ -1026,7 +1049,7 @@ pub async fn run(
         1 => Some(anyhow!(failures.remove(0))),
         count => Some(anyhow!("{count} failures:\n{}", failures.join("\n"))),
     };
-    (out.into_inner(), failure)
+    Ok((out.into_inner(), failure))
 }
 
 /// The error, exiting with 2, of the first selector the browser cannot parse.

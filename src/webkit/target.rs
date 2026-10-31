@@ -83,24 +83,24 @@ impl Tabs {
 pub struct Browser {
     pipe: Arc<Pipe>,
     tabs: Shared,
-    /// The end of the command's time, which bounds each call kit makes on its own, such as a
-    /// target's setup.
-    deadline: Instant,
+    /// How long each call kit makes on its own may take from when it starts, such as a
+    /// target's setup, as with the shared Chromium.
+    timeout: Duration,
     router: JoinHandle<()>,
 }
 
 impl Browser {
     /// Starts reading `pipe`'s events.
-    pub(super) fn launch(pipe: Pipe, deadline: Instant) -> Browser {
+    pub(super) fn launch(pipe: Pipe, timeout: Duration) -> Browser {
         let pipe = Arc::new(pipe);
         let tabs = Shared::default();
-        let router = tokio::spawn(route(pipe.clone(), tabs.clone(), deadline));
-        Browser { pipe, tabs, deadline, router }
+        let router = tokio::spawn(route(pipe.clone(), tabs.clone(), timeout));
+        Browser { pipe, tabs, timeout, router }
     }
 
     /// Enables Playwright's domain, which kit drives WebKit through.
     pub(super) async fn enable(&self) -> Result<()> {
-        self.pipe.call("Playwright.enable", json!({}), self.deadline).await?;
+        self.pipe.call("Playwright.enable", json!({}), Instant::now() + self.timeout).await?;
         Ok(())
     }
 
@@ -111,7 +111,7 @@ impl Browser {
 
     /// A blank page in a fresh context, emulated as `view` and `setup` in each of its targets.
     pub async fn page(&self, view: View, setup: &Setup) -> Result<Tab> {
-        let deadline = self.deadline;
+        let deadline = Instant::now() + self.timeout;
         let context = self.pipe.call("Playwright.createContext", json!({}), deadline).await?;
         let context = text(&context, "browserContextId")?;
         let (ready, readied) = oneshot::channel();
@@ -148,8 +148,8 @@ pub struct Tab {
     pub(super) pipe: Arc<Pipe>,
     pub(super) state: Arc<State>,
     tabs: Shared,
-    /// The browser's deadline, which bounds the scripts kit runs in the page, with a grace for
-    /// those it runs after it.
+    /// The browser's timeout from the page's start, which bounds the scripts kit runs in the
+    /// page, with a grace for those it runs after it.
     pub(super) deadline: Instant,
 }
 
@@ -509,9 +509,11 @@ async fn start(
 }
 
 /// Hands every event to the tab it names until WebKit exits, then drops what waits on a tab, so
-/// that it hears of the exit. `deadline` bounds the setup of the targets the events announce.
-async fn route(pipe: Arc<Pipe>, tabs: Shared, deadline: Instant) {
+/// that it hears of the exit. `timeout` from each event bounds the setup of the targets it
+/// announces.
+async fn route(pipe: Arc<Pipe>, tabs: Shared, timeout: Duration) {
     while let Ok(event) = pipe.event().await {
+        let deadline = Instant::now() + timeout;
         let params = &event.params;
         // Playwright's own events carry the page proxy among their parameters.
         let proxy = event.page_proxy.as_deref().or(params["pageProxyId"].as_str());

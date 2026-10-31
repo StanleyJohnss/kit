@@ -62,7 +62,8 @@ impl Tab {
                 .flat_map(|target| (0..3).map(move |index| (target.clone(), index)))
                 .collect();
             done.extend(targets);
-            let (taken, failed) = self.turn(&proxy, &calls, true, self.deadline).await;
+            let deadline = self.deadline.max(Instant::now() + ANSWER);
+            let (taken, failed) = self.turn(&proxy, &calls, true, deadline).await;
             took.extend(taken);
             let Some(error) = failed else { continue };
             // Undoing the calls WebKit took sends on the requests interception paused
