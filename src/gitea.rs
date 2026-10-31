@@ -433,7 +433,8 @@ pub struct Body {
 
 impl Body {
     pub fn text(self) -> Result<String> {
-        Ok(optional_text(self.body, self.body_file.as_deref())?.unwrap_or_default())
+        let text = optional_text(self.body, self.body_file.as_deref())?;
+        text.ok_or_else(|| usage("--body TEXT or --body-file F is required"))
     }
 }
 
@@ -456,27 +457,26 @@ impl CloseComment {
 
 /// The text of an optional `--body TEXT` or `FILE`, which clap keeps from coming both. A body
 /// that is blank, or a lone `--flag` that took a forgotten value's place, exits 2 before any
-/// write.
+/// write; a file is taken as it is.
 pub fn optional_text(body: Option<String>, file: Option<&Path>) -> Result<Option<String>> {
-    let text = match (body, file) {
+    match (body, file) {
         (Some(text), _) => {
-            if text.starts_with("--") && !text.contains(char::is_whitespace) {
+            let rest = text.strip_prefix("--").unwrap_or_default();
+            let flag = rest.starts_with(|c: char| c.is_ascii_lowercase())
+                && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if flag {
                 return Err(usage(format!(
                     "--body {text}: a flag, not a text; give --body a value"
                 )));
             }
-            text
+            if text.trim().is_empty() {
+                return Err(usage("--body is empty"));
+            }
+            Ok(Some(text))
         }
-        (None, Some(file)) => read_text(file)?,
-        (None, None) => return Ok(None),
-    };
-    if text.trim().is_empty() {
-        return Err(usage(match file {
-            Some(file) => format!("{} is empty", file.display()),
-            None => "--body is empty".into(),
-        }));
+        (None, Some(file)) => read_text(file).map(Some),
+        (None, None) => Ok(None),
     }
-    Ok(Some(text))
 }
 
 /// The long options of `kit pr update` and `kit issue edit`, global ones included.

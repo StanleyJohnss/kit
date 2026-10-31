@@ -190,8 +190,7 @@ open` and `kit issue new` take too, and `--file F`, the older name, still works.
 command that takes it, `--body` exits 2 before any write when it is blank or is a lone
 `--flag`, the next option standing where its value was forgotten. With `--edit ID` it replaces
 the text of comment ID, the number after `#issuecomment-` in the comment's URL, and prints
-`#N edited URL`. kit reads
-the comment first and exits 2 when it is missing, is not on #N, is not a plain comment (Gitea
+`#N edited URL`. kit reads the comment first and exits 2 when it is missing, is not on #N, is not a plain comment (Gitea
 answers a review comment with no body), or was posted by someone other than the token's user:
 Gitea lets anyone with write access edit any comment, so kit edits only your own and names the
 poster. It exits 2 too when it cannot read that user (`GET user`, which a token without the
@@ -278,10 +277,9 @@ $ kit issue ls --state all
 - `close N [--comment F | --body TEXT]` comments first, then closes; an issue that is not open
   exits 1. The close sends no `content_version`: it changes only the state, and Gitea would
   refuse it with 409 after an edit made since the read, with the comment already posted. When
-  the close fails
-  after the comment, the error names the comment's URL: the comment stays, and the issue may
-  still be open or, after a timeout or an unreadable answer, already closed (`kit issue show N`
-  tells). `--body-file F` is another name for `--comment F`.
+  the close fails after the comment, the error names the comment's URL: the comment stays, and
+  the issue may still be open or, after a timeout or an unreadable answer, already closed
+  (`kit issue show N` tells). `--body-file F` is another name for `--comment F`.
 - `new --title T --body TEXT | --body-file F` opens an issue.
 
 **`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last ID] [--timeout 100]`**

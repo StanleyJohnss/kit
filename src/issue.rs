@@ -414,6 +414,9 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     }
     let text = optional_text(args.body, args.body_file.as_deref())?;
     let text = text.ok_or_else(|| usage(needs))?;
+    if let (true, Some(file)) = (text.trim().is_empty(), &args.body_file) {
+        return Err(usage(format!("--body-file {} is empty", file.display())));
+    }
     let mut appended = Appended::default();
     if let Some(Some(id)) = &args.last {
         let last = pinned(ctx, id)?;
