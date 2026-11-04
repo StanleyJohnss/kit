@@ -158,20 +158,22 @@ answers "where is this described" in one call, instead of `rg` over the docs fol
 `rg -n -i 'a|b' docs README.md AGENTS.md | head`.
 
 - A section matches when each word of the query is in its heading or text, in any case, at the
-  start of a word, so `migrat` finds "migrations" and `verify.py` finds `scripts/verify.py`;
+  start of a word (after a character that is no letter, mark, digit or `_`), so `migrat`
+  finds "migrations" and `verify.py` finds `scripts/verify.py`;
   `a|b` within a word gives alternatives, as agents write for `rg` (quote it). A section whose
   own heading holds one of the words may take the others from the headings above it, so
   `deploy rollback` finds "Rollback" under "Deploy and resume". The text before a file's first
   heading is a part of its own.
 - Results are the innermost matching sections, best first: more words in the section's own
   heading, then in the headings above it and its own; then a section that does not just point
-  to a result at least four times its size (a summary in AGENTS.md that links to the full
-  rules gives way to them); then more matches for its size (matches over the square root of
-  its KB, so a section about the topic beats one that mentions it in passing); then the
-  smaller one. On acme-dashboard's docs `user-facing text`, `add migration`, `studio runtime`,
+  to a result at least four times its size, by a link to its section or file (a summary in
+  AGENTS.md that links to the full rules gives way to them); then more matches for its size (matches over the square root of
+  its size in KB, at least 0.5 KB, in steps of half a power of two, so a section about the
+  topic beats one that mentions it in passing and close weights tie); then the smaller one. On acme-dashboard's docs `user-facing text`, `add migration`, `studio runtime`,
   `deploy rollback`, `postgres` and `verify.py` each find the routed section first.
 - Each result is one line, the ref, its size and the headings above it, then up to two of its
-  lines that hold the most words, with their numbers, cut to 160 characters around the match.
+  lines that hold the most words, with their numbers, cut to 160 characters around the match,
+  ellipses included.
   The last line says how many sections matched in how many files and how many `--limit` left
   out:
 

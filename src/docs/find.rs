@@ -3,9 +3,9 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::LazyLock;
 
 use anyhow::Result;
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde::Serialize;
 
@@ -13,6 +13,7 @@ use super::refs::{self, Library, Target};
 use super::show::{self, Report};
 use super::{Common, Doc, Docs, size};
 use crate::Ctx;
+use crate::markdown::{self, Heading};
 use crate::output::{cut, print_json, usage};
 use crate::project::absolute;
 
@@ -221,7 +222,7 @@ fn pattern(word: &str) -> Result<Regex> {
     if alternatives.is_empty() {
         return Err(usage(format!("QUERY: '{word}' has no text")));
     }
-    let source = format!(r"(?i)(?:^|[^\p{{L}}\p{{N}}_])(?:{})", alternatives.join("|"));
+    let source = format!(r"(?i)(?:^|[^\p{{L}}\p{{M}}\p{{N}}_])(?:{})", alternatives.join("|"));
     Regex::new(&source).map_err(|error| usage(format!("QUERY: {error}")))
 }
 
@@ -298,7 +299,9 @@ fn paragraphs(doc: &Doc, unit: &Unit, regexes: &[&Regex], limit: usize) -> Vec<U
         line += 1;
     }
     if let Some((from, first)) = start {
-        let to = unit.from + doc.text[unit.from..own_end].trim_end().len();
+        // The section's own text ends without its last line's trailing spaces; the paragraph,
+        // a line range, keeps them.
+        let to = doc.text[own_end..].find('\n').map_or(doc.text.len(), |at| own_end + at);
         close(from, first, to, line - 1, &mut found);
     }
     match found.is_empty() {
@@ -326,35 +329,42 @@ fn rank(doc: &Doc, unit: Unit, regexes: &[&Regex]) -> Hit {
     Hit { unit, own, chain, points: false, weight }
 }
 
-/// A Markdown link's target.
-static LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\]\(([^)\s]+)\)").expect("valid regex"));
-
-/// Whether `hit` links to a section of the library that holds another of `hits` at least four
-/// times its size, as a summary that points to the full text does.
+/// Whether `hit` links to a file, or a section of one, in the library that holds another of
+/// `hits` at least four times its size, as a summary that points to the full text does. Links
+/// are the parser's, so reference-style ones count and link-shaped code does not.
 fn points(library: &Library, hit: &Hit, hits: &[Hit]) -> bool {
     let doc = &library.docs[hit.unit.doc];
     let dir = Path::new(&doc.path).parent().unwrap_or(Path::new(""));
-    for link in LINK.captures_iter(&doc.text[hit.unit.from..hit.unit.to]) {
-        let Some((path, anchor)) = link[1].split_once('#') else { continue };
+    let links = markdown::links(&doc.text);
+    let inside_hit = links.iter().filter(|(at, _)| (hit.unit.from..hit.unit.to).contains(at));
+    for (_, target) in inside_hit {
+        let (path, anchor) = target.split_once('#').unwrap_or((target, ""));
+        let path = percent_decode_str(path).decode_utf8_lossy();
         let path = match path.is_empty() {
             true => doc.path.clone(),
-            false => absolute(&dir.join(path)).to_string_lossy().into_owned(),
+            false => absolute(&dir.join(path.as_ref())).to_string_lossy().into_owned(),
         };
         let Some(file) = library.docs.iter().position(|other| other.path == path) else {
             continue;
         };
-        let anchor = anchor.to_lowercase();
-        let Some(section) = library.docs[file].headings.iter().find(|h| h.slug == anchor) else {
-            continue;
+        let target_doc = &library.docs[file];
+        let anchor = percent_decode_str(anchor).decode_utf8_lossy().to_lowercase();
+        let anchor = anchor.strip_prefix("user-content-").unwrap_or(&anchor);
+        let span = match anchor.is_empty() {
+            true => 0..target_doc.text.len(),
+            false => {
+                let named = |heading: &&Heading| heading.slug.to_lowercase() == anchor;
+                let Some(section) = target_doc.headings.iter().find(named) else { continue };
+                section.start..section.end
+            }
         };
-        let inside = |other: &Hit| {
+        let larger = |other: &Hit| {
             other.unit.doc == file
-                && section.start <= other.unit.from
-                && other.unit.to <= section.end
+                && span.start <= other.unit.from
+                && other.unit.to <= span.end
                 && other.unit.to - other.unit.from >= 4 * (hit.unit.to - hit.unit.from)
         };
-        if hits.iter().any(inside) {
+        if hits.iter().any(larger) {
             return true;
         }
     }
@@ -421,10 +431,10 @@ fn around(line: &str, regexes: &[&Regex]) -> String {
     let at = regexes.iter().filter_map(|regex| regex.find(line)).map(|m| m.start()).min();
     let start_char = line[..at.unwrap_or(0)].chars().count().saturating_sub(WIDTH / 3);
     let rest: String = line.chars().skip(start_char).collect();
-    let cut_line = cut(&rest, WIDTH);
+    // The ellipses count toward the width.
     match start_char {
-        0 => cut_line,
-        _ => format!("…{cut_line}"),
+        0 => cut(&rest, WIDTH - 1),
+        _ => format!("…{}", cut(&rest, WIDTH - 2)),
     }
 }
 
@@ -457,9 +467,9 @@ fn near(
                             super::distance(alt, &own)
                         })
                     });
-                    best.min().unwrap_or(usize::MAX / 8)
+                    best.min().unwrap_or(64)
                 })
-                .sum();
+                .fold(0, usize::saturating_add);
             scored.push((score, doc.reference(heading)));
         }
     }
