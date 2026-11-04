@@ -203,6 +203,30 @@ impl Heading {
     }
 }
 
+/// The options Gitea's goldmark renders Markdown with, as pulldown-cmark names them.
+fn options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_HEADING_ATTRIBUTES
+}
+
+/// The targets of `text`'s links and images, reference-style ones resolved, with the byte
+/// offset where each starts; none in code.
+pub fn links(text: &str) -> Vec<(usize, String)> {
+    let parser = Parser::new_ext(text, options()).into_offset_iter();
+    parser
+        .filter_map(|(event, range)| match event {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                Some((range.start, dest_url.to_string()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// A heading the parser is reading.
 struct Reading {
     level: usize,
@@ -234,17 +258,11 @@ struct Found {
 /// GitHub's tables, strikethrough, task lists and footnotes, YAML front matter and goldmark's
 /// `{#id}` heading attributes, as Gitea renders Markdown.
 pub fn outline(text: &str) -> Vec<Heading> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_HEADING_ATTRIBUTES;
     let mut found: Vec<Found> = Vec::new();
     let mut open: Option<Reading> = None;
     // How deep in an image the parser is, whose alt text Gitea leaves out of the anchor.
     let mut image = 0;
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
         match &event {
             Event::Start(Tag::Heading { level, id, .. }) => {
                 let line = text[..range.start].rfind('\n').map_or(0, |at| at + 1);

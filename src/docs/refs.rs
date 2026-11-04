@@ -208,6 +208,25 @@ fn by_anchor(
     pick(library, &files, found, raw, anchor, |heading| heading.slug.clone())
 }
 
+/// The heading of `doc` that `anchor` names, in the order `show` looks: as written, then in
+/// any case, then without Gitea's `user-content-` in either; headings without an anchor never.
+pub fn anchored<'a>(doc: &'a Doc, anchor: &str) -> Option<&'a Heading> {
+    let bare = anchor.strip_prefix("user-content-");
+    let named = |name: &str, exact: bool| {
+        doc.headings.iter().find(|heading| {
+            !heading.slug.is_empty()
+                && match exact {
+                    true => heading.slug == name,
+                    false => same(&heading.slug, name),
+                }
+        })
+    };
+    named(anchor, true)
+        .or_else(|| named(anchor, false))
+        .or_else(|| bare.and_then(|bare| named(bare, true)))
+        .or_else(|| bare.and_then(|bare| named(bare, false)))
+}
+
 /// Whether two anchors are the same in any case.
 fn same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
