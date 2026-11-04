@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
 /// The line ending `line` ends with: CRLF, or LF also when it has none.
 pub fn line_ending(line: &str) -> &'static str {
     if line.ends_with("\r\n") { "\r\n" } else { "\n" }
@@ -201,132 +203,92 @@ impl Heading {
     }
 }
 
-/// The headings of `text` in order, with their sections.
+/// A heading the parser is reading: its level, `{#id}`, the start of its first line, the span
+/// of its inline source and its text as shown.
+struct Reading {
+    level: usize,
+    id: Option<String>,
+    line: usize,
+    span: Option<(usize, usize)>,
+    shown: String,
+}
+
+/// The headings of `text` in order, with their sections, by a CommonMark parser with
+/// GitHub's tables, strikethrough, task lists and footnotes, YAML front matter and goldmark's
+/// `{#id}` heading attributes, as Gitea renders Markdown.
 pub fn outline(text: &str) -> Vec<Heading> {
-    // (level, title as written, start offset, ATX line)
-    let mut found: Vec<(usize, String, usize, Option<String>)> = Vec::new();
-    let mut starts = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
-    let mut comment = false;
-    let mut front = text.lines().next().is_some_and(|first| first.trim_end() == "---")
-        && text.lines().skip(1).any(|line| matches!(line.trim_end(), "---" | "..."));
-    // The paragraph the current line may underline: its first line's offset and its lines.
-    let mut paragraph: Option<(usize, Vec<&str>)> = None;
-    // Inside a list, quote, table or HTML block, whose lines start no paragraph.
-    let mut block = false;
-    // Inside an HTML block, which runs to a blank line and has no Markdown.
-    let mut html = false;
-    // The labels of reference definitions, which make `[text][label]` a link.
-    let mut labels: HashSet<String> = HashSet::new();
-    let mut offset = 0;
-    for (index, line) in text.split_inclusive('\n').enumerate() {
-        let at = offset;
-        starts.push(at);
-        offset += line.len();
-        let trimmed = line.trim_end();
-        if front {
-            front = index == 0 || !matches!(trimmed, "---" | "...");
-            continue;
-        }
-        let unindented = unindent(trimmed);
-        if let Some((mark, len)) = fence {
-            if unindented.is_some_and(|text| {
-                fence_run(text, mark).is_some_and(|(n, rest)| n >= len && rest.is_empty())
-            }) {
-                fence = None;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_HEADING_ATTRIBUTES;
+    // (level, title as written, its text as shown, explicit id, start of its first line)
+    let mut found: Vec<(usize, String, String, Option<String>, usize)> = Vec::new();
+    let mut open: Option<Reading> = None;
+    // How deep in an image the parser is, whose alt text Gitea leaves out of the anchor.
+    let mut image = 0;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match &event {
+            Event::Start(Tag::Heading { level, id, .. }) => {
+                let line = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+                let id = id.as_ref().map(|id| id.to_string());
+                open = Some(Reading {
+                    level: *level as usize,
+                    id,
+                    line,
+                    span: None,
+                    shown: String::new(),
+                });
             }
-            continue;
-        }
-        if comment {
-            comment = !line.contains("-->");
-            continue;
-        }
-        if trimmed.trim_start().is_empty() {
-            (paragraph, block, html) = (None, false, false);
-            continue;
-        }
-        if html {
-            continue;
-        }
-        let Some(text) = unindented else {
-            // Indented code, or a paragraph's continuation.
-            if let Some((_, lines)) = &mut paragraph {
-                lines.push(trimmed.trim());
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(Reading { level, id, line, span, shown }) = open.take() {
+                    let title = span.map_or("", |(from, to)| &text[from..to]);
+                    let title = title.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                    found.push((level, title, shown, id, line));
+                }
             }
-            continue;
-        };
-        if text.starts_with("<!--") {
-            comment = !text.contains("-->");
-            paragraph = None;
+            Event::Start(Tag::Image { .. }) => image += 1,
+            Event::End(TagEnd::Image) => image -= 1,
+            _ => {}
+        }
+        let Some(Reading { span, shown, .. }) = open.as_mut() else { continue };
+        if matches!(event, Event::Start(Tag::Heading { .. })) {
             continue;
         }
-        fence = b"`~".iter().copied().find_map(|mark| {
-            let (len, info) = fence_run(text, mark)?;
-            (mark == b'~' || !info.contains('`')).then_some((mark, len))
-        });
-        if fence.is_some() {
-            paragraph = None;
-            continue;
-        }
-        if let Some((level, title)) = heading(text) {
-            found.push((level, title.to_owned(), at, Some(text.to_owned())));
-            (paragraph, block) = (None, false);
-            continue;
-        }
-        if let Some((level, title)) = contained(text).and_then(heading) {
-            found.push((level, title.to_owned(), at, Some(text.to_owned())));
-            (paragraph, block) = (None, true);
-            continue;
-        }
-        if paragraph.is_none()
-            && let Some(label) = text.strip_prefix('[').and_then(|rest| rest.split_once("]:"))
-            && !label.0.trim().is_empty()
-        {
-            labels.insert(label.0.trim().to_lowercase());
-            continue;
-        }
-        if html_block(text) {
-            (paragraph, block, html) = (None, true, true);
-            continue;
-        }
-        if let Some(level) = underline(text)
-            && let Some((start, lines)) = paragraph.take()
-        {
-            found.push((level, lines.join(" "), start, None));
-            continue;
-        }
-        if breaks(text) {
-            paragraph = None;
-            continue;
-        }
-        if opens_block(text) {
-            (paragraph, block) = (None, true);
-            continue;
-        }
-        match &mut paragraph {
-            Some((_, lines)) => lines.push(text.trim()),
-            None if !block => paragraph = Some((at, vec![text.trim()])),
-            None => {}
+        *span = Some(span.map_or((range.start, range.end), |(from, to)| {
+            (from.min(range.start), to.max(range.end))
+        }));
+        match event {
+            Event::Text(part) | Event::Code(part) if image == 0 => shown.push_str(&part),
+            Event::SoftBreak | Event::HardBreak if image == 0 => shown.push(' '),
+            _ => {}
         }
     }
+    let starts: Vec<usize> =
+        std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
     let line_of = |byte: usize| starts.partition_point(|&start| start < byte).max(1);
     // Where a span from `start` up to `next` ends without its trailing blank lines.
     let trim = |start: usize, next: usize| start + text[start..next].trim_end().len();
     let mut used: HashSet<String> = HashSet::new();
     let mut headings: Vec<Heading> = Vec::with_capacity(found.len());
-    for (index, (level, written_title, start, written)) in found.iter().enumerate() {
-        let (title, id) = attributes(written_title);
-        let shown = plain(&title, &labels);
-        let anchor = id.unwrap_or_else(|| anchor(&shown));
+    for (index, (level, title, shown, id, start)) in found.iter().enumerate() {
+        let anchor = id.clone().unwrap_or_else(|| anchor(shown));
         let next = found[index + 1..].iter().find(|other| other.0 <= *level);
-        let end = trim(*start, next.map_or(text.len(), |other| other.2));
+        let end = trim(*start, next.map_or(text.len(), |other| other.4));
+        let first = text[*start..].lines().next().unwrap_or_default().trim();
+        // A setext heading's first line is its text; an ATX heading's holds its marks.
+        let atx = first.trim_start_matches(['-', '*', '+', '>', ' ']).starts_with('#')
+            || first.split_once(['.', ')']).is_some_and(|(n, rest)| {
+                n.bytes().all(|b| b.is_ascii_digit()) && rest.trim_start().starts_with('#')
+            });
         used.insert(anchor.clone());
         headings.push(Heading {
             level: *level,
-            title,
+            title: title.clone(),
             slug: String::new(),
             anchor,
-            written: written.clone(),
+            written: atx.then(|| first.to_owned()),
             start: *start,
             line: line_of(*start + 1),
             end,
@@ -351,139 +313,6 @@ pub fn outline(text: &str) -> Vec<Heading> {
     headings
 }
 
-/// The level of a setext underline: a run of `=` (1) or `-` (2), trailing spaces allowed.
-fn underline(text: &str) -> Option<usize> {
-    let mark = text.bytes().next()?;
-    let level = match mark {
-        b'=' => 1,
-        b'-' => 2,
-        _ => return None,
-    };
-    text.trim_end().bytes().all(|byte| byte == mark).then_some(level)
-}
-
-/// Whether `text` is a thematic break: three or more `-`, `*` or `_`, spaces between allowed.
-fn breaks(text: &str) -> bool {
-    let marks: Vec<u8> = text.bytes().filter(|byte| !matches!(byte, b' ' | b'\t')).collect();
-    marks.len() >= 3
-        && matches!(marks[0], b'-' | b'*' | b'_')
-        && marks.iter().all(|&b| b == marks[0])
-}
-
-/// What follows the list markers and `>`s `text` starts with; None when it starts with none.
-fn contained(text: &str) -> Option<&str> {
-    let mut rest = text;
-    loop {
-        let bytes = rest.as_bytes();
-        let digits = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        let marker = match bytes.first() {
-            Some(b'>') => 1,
-            Some(b'-' | b'*' | b'+') if bytes.get(1) == Some(&b' ') => 2,
-            _ if (1..=9).contains(&digits)
-                && matches!(bytes.get(digits), Some(b'.' | b')'))
-                && bytes.get(digits + 1) == Some(&b' ') =>
-            {
-                digits + 2
-            }
-            _ => break,
-        };
-        rest = rest[marker..].trim_start_matches(' ');
-    }
-    (rest.len() < text.len()).then_some(rest)
-}
-
-/// Whether `text` opens an HTML block, by CommonMark's rules: a block-level tag such as
-/// `<div>` or `</details>`, `<script>`, `<pre>` or `<style>`, or any tag alone on its line.
-fn html_block(text: &str) -> bool {
-    const BLOCK: [&str; 37] = [
-        "address",
-        "article",
-        "aside",
-        "blockquote",
-        "body",
-        "center",
-        "dd",
-        "details",
-        "dialog",
-        "div",
-        "dl",
-        "dt",
-        "fieldset",
-        "figcaption",
-        "figure",
-        "footer",
-        "form",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "header",
-        "hr",
-        "iframe",
-        "li",
-        "main",
-        "nav",
-        "ol",
-        "p",
-        "pre",
-        "script",
-        "section",
-        "style",
-        "summary",
-        "table",
-    ];
-    const MORE: [&str; 8] = ["tbody", "td", "textarea", "tfoot", "th", "thead", "tr", "ul"];
-    let Some(rest) = text.strip_prefix('<') else { return false };
-    let rest = rest.strip_prefix('/').unwrap_or(rest);
-    let name: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
-    if name.is_empty() || !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
-        return false;
-    }
-    let lower = name.to_ascii_lowercase();
-    let after = rest[name.len()..].chars().next();
-    let ends = after.is_none_or(|c| c == '>' || c == '/' || c.is_whitespace());
-    ends && (BLOCK.contains(&lower.as_str())
-        || MORE.contains(&lower.as_str())
-        || (text.ends_with('>') && text.matches('<').count() == 1))
-}
-
-/// Whether `text` opens a block whose lines start no paragraph: a list item, a quote, an HTML
-/// block or a table's delimiter row.
-fn opens_block(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let spaced = |at: usize| bytes.get(at).is_none_or(|&byte| byte == b' ' || byte == b'\t');
-    let digits = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
-    let table = text.contains(['|', ':'])
-        && text.contains('-')
-        && text.bytes().all(|byte| matches!(byte, b'|' | b':' | b'-' | b' ' | b'\t'));
-    (matches!(bytes[0], b'-' | b'*' | b'+') && spaced(1))
-        || ((1..=9).contains(&digits)
-            && matches!(bytes.get(digits), Some(b'.' | b')'))
-            && spaced(digits + 1))
-        || bytes[0] == b'>'
-        || table
-}
-
-/// A heading's title without the attribute block goldmark reads at its end, such as
-/// `{#id .class}`, and the id the block sets.
-fn attributes(title: &str) -> (String, Option<String>) {
-    let trimmed = title.trim_end();
-    let Some(open) = trimmed.strip_suffix('}').and_then(|inner| inner.rfind('{')) else {
-        return (trimmed.to_owned(), None);
-    };
-    let block = &trimmed[open + 1..trimmed.len() - 1];
-    let valid = |word: &str| {
-        (word.len() > 1 && (word.starts_with('#') || word.starts_with('.'))) || word.contains('=')
-    };
-    if block.trim().is_empty() || !block.split_whitespace().all(valid) {
-        return (trimmed.to_owned(), None);
-    }
-    let id = block.split_whitespace().find_map(|word| word.strip_prefix('#')).map(str::to_owned);
-    (trimmed[..open].trim_end().to_owned(), id)
-}
-
 /// The anchor Gitea makes of a heading's plain text: lower case, letters, digits, `_` and `-`
 /// kept, each space a `-`, the rest dropped.
 pub fn anchor(plain: &str) -> String {
@@ -496,225 +325,6 @@ pub fn anchor(plain: &str) -> String {
         }
     }
     id
-}
-
-/// The text Gitea shows for inline Markdown: code spans' content, a link's text without its
-/// target, no images, raw HTML or emphasis marks, entities and escapes resolved. `labels` are
-/// the file's reference definitions, without which `[text][label]` is no link.
-fn plain(inline: &str, labels: &HashSet<String>) -> String {
-    let chars: Vec<char> = inline.chars().collect();
-    let mut out = Vec::new();
-    inline_text(&chars, labels, &mut out);
-    drop_emphasis(&mut out);
-    out.into_iter().map(|(c, _)| c).collect()
-}
-
-/// The characters `chars` shows, each with whether it is literal: escaped, or in code, so
-/// never an emphasis mark.
-fn inline_text(chars: &[char], labels: &HashSet<String>, out: &mut Vec<(char, bool)>) {
-    let mut at = 0;
-    while at < chars.len() {
-        let c = chars[at];
-        match c {
-            '\\' if chars.get(at + 1).is_some_and(char::is_ascii_punctuation) => {
-                out.push((chars[at + 1], true));
-                at += 2;
-            }
-            '`' => {
-                let len = chars[at..].iter().take_while(|&&c| c == '`').count();
-                let close = (at + len..chars.len()).find(|&from| {
-                    chars[from] == '`'
-                        && (from == 0 || chars[from - 1] != '`')
-                        && chars[from..].iter().take_while(|&&c| c == '`').count() == len
-                });
-                match close {
-                    Some(close) => {
-                        out.extend(chars[at + len..close].iter().map(|&c| (c, true)));
-                        at = close + len;
-                    }
-                    None => {
-                        out.extend(chars[at..at + len].iter().map(|&c| (c, true)));
-                        at += len;
-                    }
-                }
-            }
-            '!' if chars.get(at + 1) == Some(&'[') => match link(chars, at + 1, labels) {
-                Some((_, after)) => at = after,
-                None => {
-                    out.push(('!', false));
-                    at += 1;
-                }
-            },
-            '[' => match link(chars, at, labels) {
-                Some((close, after)) => {
-                    inline_text(&chars[at + 1..close], labels, out);
-                    at = after;
-                }
-                None => {
-                    out.push(('[', false));
-                    at += 1;
-                }
-            },
-            '<' => {
-                let end = chars[at + 1..].iter().position(|&c| c == '>').map(|p| at + 1 + p);
-                let inner: Option<String> = end.map(|end| chars[at + 1..end].iter().collect());
-                match (end, inner) {
-                    (Some(end), Some(inner)) if autolink(&inner) => {
-                        out.extend(inner.chars().map(|c| (c, true)));
-                        at = end + 1;
-                    }
-                    (Some(end), Some(inner)) if html_tag(&inner) => at = end + 1,
-                    _ => {
-                        out.push(('<', false));
-                        at += 1;
-                    }
-                }
-            }
-            '&' => match entity(&chars[at..]) {
-                Some((decoded, len)) => {
-                    out.extend(decoded.map(|c| (c, true)));
-                    at += len;
-                }
-                None => {
-                    out.push(('&', false));
-                    at += 1;
-                }
-            },
-            '*' => at += 1,
-            '~' if chars.get(at + 1) == Some(&'~') => at += 2,
-            _ => {
-                out.push((c, false));
-                at += 1;
-            }
-        }
-    }
-}
-
-/// The link that opens at `chars[open]`, a `[`: the index of its `]` and of the character
-/// after its `(target)` or its `[label]` that `labels` defines; None for any other brackets.
-fn link(chars: &[char], open: usize, labels: &HashSet<String>) -> Option<(usize, usize)> {
-    let close = matching(chars, open, '[', ']')?;
-    match chars.get(close + 1) {
-        Some('(') => Some((close, matching(chars, close + 1, '(', ')')? + 1)),
-        Some('[') => {
-            let end = matching(chars, close + 1, '[', ']')?;
-            let label: String = match end == close + 2 {
-                true => chars[open + 1..close].iter().collect(),
-                false => chars[close + 2..end].iter().collect(),
-            };
-            labels.contains(&label.trim().to_lowercase()).then_some((close, end + 1))
-        }
-        _ => None,
-    }
-}
-
-/// The index of the bracket that closes the one at `chars[open]`, skipping escaped ones.
-fn matching(chars: &[char], open: usize, left: char, right: char) -> Option<usize> {
-    let mut depth = 0;
-    let mut at = open;
-    while at < chars.len() {
-        match chars[at] {
-            '\\' => at += 1,
-            c if c == left => depth += 1,
-            c if c == right => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(at);
-                }
-            }
-            _ => {}
-        }
-        at += 1;
-    }
-    None
-}
-
-/// Whether `<inner>` is an autolink: a URL with a scheme, or an email address.
-fn autolink(inner: &str) -> bool {
-    if inner.contains(|c: char| c.is_whitespace() || c == '<') {
-        return false;
-    }
-    let scheme = inner.split_once(':').map(|(scheme, _)| scheme);
-    let is_scheme = scheme.is_some_and(|scheme| {
-        (2..=32).contains(&scheme.len())
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-    });
-    is_scheme
-        || inner.split_once('@').is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
-}
-
-/// Whether `<inner>` is a raw HTML tag, comment or declaration.
-fn html_tag(inner: &str) -> bool {
-    let name = inner.strip_prefix('/').unwrap_or(inner);
-    name.starts_with(|c: char| c.is_ascii_alphabetic()) || inner.starts_with(['!', '?'])
-}
-
-/// The character an HTML entity at the start of `chars` stands for, and its length; None for
-/// text that is no entity. A named entity kit does not know stands for nothing: most are
-/// punctuation, which an anchor drops.
-fn entity(chars: &[char]) -> Option<(Option<char>, usize)> {
-    let end = chars.iter().take(34).position(|&c| c == ';')?;
-    let name: String = chars[1..end].iter().collect();
-    let decoded = match name.as_str() {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        _ if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()) => {
-            return Some((None, end + 1));
-        }
-        _ => {
-            let number = name.strip_prefix('#')?;
-            let code = match number.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => number.parse().ok()?,
-            };
-            char::from_u32(code)?
-        }
-    };
-    Some((Some(decoded), end + 1))
-}
-
-/// Drops the runs of `_` that open and close emphasis, by CommonMark's flanking rules: a run
-/// inside a word, as in snake_case, stays, and so does one without a partner.
-fn drop_emphasis(out: &mut Vec<(char, bool)>) {
-    let mut runs: Vec<(usize, usize, bool, bool)> = Vec::new();
-    let mut at = 0;
-    while at < out.len() {
-        if out[at] != ('_', false) {
-            at += 1;
-            continue;
-        }
-        let end = at + out[at..].iter().take_while(|&&item| item == ('_', false)).count();
-        let before = at.checked_sub(1).map(|index| out[index].0);
-        let after = out.get(end).map(|item| item.0);
-        let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
-        let punct = |c: Option<char>| c.is_some_and(|c| !c.is_alphanumeric() && !c.is_whitespace());
-        let left = !space(after) && (!punct(after) || space(before) || punct(before));
-        let right = !space(before) && (!punct(before) || space(after) || punct(after));
-        let opens = left && (!right || punct(before));
-        let closes = right && (!left || punct(after));
-        runs.push((at, end, opens, closes));
-        at = end;
-    }
-    let mut open: Vec<usize> = Vec::new();
-    let mut dropped: Vec<(usize, usize)> = Vec::new();
-    for (index, &(_, _, opens, closes)) in runs.iter().enumerate() {
-        if closes && let Some(opener) = open.pop() {
-            dropped.extend([(runs[opener].0, runs[opener].1), (runs[index].0, runs[index].1)]);
-            continue;
-        }
-        if opens {
-            open.push(index);
-        }
-    }
-    dropped.sort_unstable();
-    for &(from, to) in dropped.iter().rev() {
-        out.drain(from..to);
-    }
 }
 
 #[cfg(test)]

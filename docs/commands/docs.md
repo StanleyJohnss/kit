@@ -19,11 +19,10 @@ the same session.
 - **Anchors** are the ones Gitea 1.27 gives a heading: its text as shown (code spans' content,
   a link's text, no images, HTML or emphasis marks), in lower case, letters of any script,
   digits, `_` and `-` kept, each space a `-`, the rest dropped; `## Verify.py and docs` is
-  `#verifypy-and-docs`, and `{#id}` at a heading's end sets the anchor. kit decodes the
-  entities `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;` and numeric ones; another
-  named entity counts as punctuation, which is wrong only for letters such as `&eacute;`.
-  Headings after a list marker or `>` count, and a line inside an HTML block such as
-  `<div>`, which runs to a blank line, is no heading. Gitea gives repeated
+  `#verifypy-and-docs`, and `{#id}` at a heading's end sets the anchor. kit parses the file
+  with `pulldown-cmark`, a CommonMark parser, with GitHub's tables, strikethrough, task lists
+  and footnotes, as Gitea's goldmark does, so a heading inside a list item or a quote counts,
+  and a line in an HTML block or indented code does not. Gitea gives repeated
   headings the same anchor and a link opens the first; kit names the repeats `-1`, `-2`, as
   GitHub does. kit's anchors matched Gitea's on all 1,149 headings of acme-dashboard,
   tools-bot, box, notely, orbit and toolkit, rendered by Gitea's `/markdown` API.
