@@ -216,11 +216,8 @@ fn options() -> Options {
 }
 
 /// The targets of `text`'s links and images, reference-style ones and the `href` and `src` of
-/// raw HTML included, with the byte offset where each starts; none in code.
+/// raw HTML included, with the byte offset where each starts; none in code or HTML comments.
 pub fn links(text: &str) -> Vec<(usize, String)> {
-    static TARGET: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid regex")
-    });
     let mut links = Vec::new();
     for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
         match event {
@@ -228,13 +225,8 @@ pub fn links(text: &str) -> Vec<(usize, String)> {
                 links.push((range.start, dest_url.to_string()));
             }
             Event::Html(html) | Event::InlineHtml(html) => {
-                for found in TARGET.captures_iter(&html) {
-                    let value = found.get(1).or(found.get(2)).expect("one group matches");
-                    links.push((
-                        range.start + found.get(0).map_or(0, |m| m.start()),
-                        value.as_str().to_owned(),
-                    ));
-                }
+                let found = attributes(&html, &["href", "src"]);
+                links.extend(found.into_iter().map(|(at, value)| (range.start + at, value)));
             }
             _ => {}
         }
@@ -244,19 +236,65 @@ pub fn links(text: &str) -> Vec<(usize, String)> {
 
 /// The `id` and `name` values of `text`'s raw HTML, which a link's anchor may name too.
 pub fn html_ids(text: &str) -> Vec<String> {
-    static ID: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:id|name)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid regex")
-    });
     let mut ids = Vec::new();
     for (event, _) in Parser::new_ext(text, options()).into_offset_iter() {
         if let Event::Html(html) | Event::InlineHtml(html) = event {
-            for found in ID.captures_iter(&html) {
-                let value = found.get(1).or(found.get(2)).expect("one group matches");
-                ids.push(value.as_str().to_owned());
-            }
+            ids.extend(attributes(&html, &["id", "name"]).into_iter().map(|(_, value)| value));
         }
     }
     ids
+}
+
+/// The values of the attributes `names` in the tags of an HTML chunk, outside comments, with
+/// their offsets: quoted or not, character references decoded.
+fn attributes(html: &str, names: &[&str]) -> Vec<(usize, String)> {
+    static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)[\s/]([a-z][a-z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
+            .expect("valid regex")
+    });
+    static COMMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<!--.*?(?:-->|$)").expect("valid regex"));
+    // Comments become spaces, so the offsets stay.
+    let mut plain = html.to_owned();
+    for found in COMMENT.find_iter(html) {
+        plain.replace_range(found.range(), &" ".repeat(found.len()));
+    }
+    let mut values = Vec::new();
+    for found in ATTRIBUTE.captures_iter(&plain) {
+        let name = &found[1];
+        if !names.iter().any(|wanted| wanted.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let value = found.get(2).or(found.get(3)).or(found.get(4)).expect("one value matches");
+        values.push((found.get(1).map_or(0, |m| m.start()), references(value.as_str())));
+    }
+    values
+}
+
+/// `value` with its HTML character references decoded: numeric ones, and `&amp;`, `&lt;`,
+/// `&gt;`, `&quot;` and `&apos;`.
+fn references(value: &str) -> String {
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"&(?:#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6})|(amp|lt|gt|quot|apos));")
+            .expect("valid regex")
+    });
+    REFERENCE
+        .replace_all(value, |found: &regex::Captures| {
+            let code = match (found.get(1), found.get(2), found.get(3)) {
+                (Some(decimal), _, _) => decimal.as_str().parse().ok(),
+                (_, Some(hex), _) => u32::from_str_radix(hex.as_str(), 16).ok(),
+                (_, _, Some(name)) => Some(match name.as_str() {
+                    "amp" => '&',
+                    "lt" => '<',
+                    "gt" => '>',
+                    "quot" => '"',
+                    _ => '\'',
+                } as u32),
+                _ => None,
+            };
+            code.and_then(char::from_u32).map_or_else(|| found[0].to_owned(), String::from)
+        })
+        .into_owned()
 }
 
 /// A heading the parser is reading.
