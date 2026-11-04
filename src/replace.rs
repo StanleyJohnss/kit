@@ -20,7 +20,7 @@ use regex::bytes::Regex;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::output::{missing, print_json, usage};
-use crate::{Ctx, img, output, slot};
+use crate::{Ctx, img, markdown, output, slot};
 
 #[derive(clap::Args)]
 #[command(group(
@@ -67,7 +67,7 @@ pub struct Args {
 enum Edit {
     Text { old: Vec<u8>, new: Vec<u8> },
     Regex { old: Regex, new: Vec<u8> },
-    Section { heading: String, level: usize, new: String },
+    Section { heading: String, new: String },
 }
 
 /// One edit of a call, the matches it must find in all files together, and the label that
@@ -359,15 +359,11 @@ impl Pair {
             let [new] = <[String; 1]>::try_from(news)
                 .map_err(|_| usage("--section takes one --new or --new-file"))?;
             let heading = heading.trim().to_owned();
-            let Some(level) = heading_level(&heading) else {
+            if heading_level(&heading).is_none() {
                 return Err(usage(format!("--section '{heading}': not a heading like '## Name'")));
-            };
+            }
             let label = format!("'{heading}'");
-            return Ok(vec![Pair {
-                edit: Edit::Section { heading, level, new },
-                count: None,
-                label,
-            }]);
+            return Ok(vec![Pair { edit: Edit::Section { heading, new }, count: None, label }]);
         }
         let olds = texts(&args.old, &args.old_file, "--old", true)?;
         if olds.len() != news.len() {
@@ -493,11 +489,15 @@ impl Edit {
                 }
                 (count, Some(old.replace_all(data, new.as_slice()).into_owned()))
             }
-            Edit::Section { heading, level, new } => {
+            Edit::Section { heading, new } => {
                 let Ok(text) = std::str::from_utf8(data) else {
                     return (0, None);
                 };
-                let found = sections(text, heading, *level);
+                let found: Vec<Range<usize>> = markdown::outline(text)
+                    .into_iter()
+                    .filter(|found| found.named(heading))
+                    .map(|found| found.start..found.end)
+                    .collect();
                 let Some(range) = found.first().filter(|_| found.len() == 1) else {
                     return (found.len(), None);
                 };
@@ -522,54 +522,6 @@ fn heading_level(line: &str) -> Option<usize> {
     let rest = &line[level..];
     ((1..=6).contains(&level) && (rest.is_empty() || rest.starts_with([' ', '\t'])))
         .then_some(level)
-}
-
-/// The byte ranges of the sections under `heading` in `text`: from the heading line to the last
-/// line that is not blank before the next heading of the same or a higher level. Lines in
-/// fenced code blocks are not headings.
-fn sections(text: &str, heading: &str, level: usize) -> Vec<Range<usize>> {
-    let mut headings = Vec::new();
-    let mut open: Option<(u8, usize)> = None;
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end();
-        match (open, fence(trimmed)) {
-            (None, Some((mark, len, _))) => open = Some((mark, len)),
-            // A fence closes only with its own character, at least as long, and nothing after.
-            (Some((mark, len)), Some((other, other_len, true)))
-                if other == mark && other_len >= len =>
-            {
-                open = None;
-            }
-            (None, None) => {
-                if let Some(found) = heading_level(trimmed) {
-                    headings.push((offset, found, trimmed == heading));
-                }
-            }
-            _ => {}
-        }
-        offset += line.len();
-    }
-    let mut found = Vec::new();
-    for (index, &(start, _, matched)) in headings.iter().enumerate() {
-        if !matched {
-            continue;
-        }
-        let next = headings[index + 1..].iter().find(|&&(_, other, _)| other <= level);
-        let end = next.map_or(text.len(), |&(next, _, _)| next);
-        found.push(start..start + text[start..end].trim_end().len());
-    }
-    found
-}
-
-/// The fence character of a fence line, its length, and whether nothing follows it. A backtick
-/// fence has no backtick after it, or the line is inline code.
-fn fence(line: &str) -> Option<(u8, usize, bool)> {
-    let line = line.trim_start();
-    let mark = *line.as_bytes().first().filter(|&&b| b == b'`' || b == b'~')?;
-    let len = line.bytes().take_while(|&b| b == mark).count();
-    let rest = &line[len..];
-    (len >= 3 && !(mark == b'`' && rest.contains('`'))).then_some((mark, len, rest.is_empty()))
 }
 
 /// The files the PATHs name: files as they are, the git-tracked files of a folder, and the

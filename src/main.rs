@@ -24,6 +24,7 @@ mod css;
 mod db;
 mod deploy;
 mod dev;
+mod docs;
 mod doctor;
 mod film;
 mod gallery;
@@ -164,6 +165,9 @@ enum Command {
     /// Search and count the transcripts of Claude Code and Codex.
     #[command(subcommand)]
     Sessions(sessions::Command),
+    /// Find and print sections of the project's Markdown docs, by the anchors Gitea gives them.
+    #[command(subcommand)]
+    Docs(docs::Command),
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -255,6 +259,7 @@ fn kit_main() -> ExitCode {
         Command::BrowserKeeper(args) => browser::keep(args),
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
+        Command::Docs(command) => docs::run(&ctx, command),
     });
     output::exit(result)
 }

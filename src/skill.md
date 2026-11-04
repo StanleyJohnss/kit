@@ -6,22 +6,22 @@ flags and paths; it waits inside itself (`--timeout`) and prints one line per re
 Results go to `$CLAUDE_JOB_DIR/tmp/kit/`, else the project's `runtime/kit/` when `runtime/` is
 ignored, else the system temporary directory; `--out` puts them elsewhere. Project settings
 live in `kit.toml`; `--project DIR` finds the project from DIR. `kit COMMAND --help` explains
-every flag, `kit --version` names the build. When a case needs a little more than a command
-does, fill the gap through its hatch instead of a scratch script: a `js` step or `on-open` in a
-steps file, `[page] init` and `setup`, `--wait-js`, `[site] script`, a `route` step's
-`body-file`, a `kit test` stage, `kit run`, `kit wait --until`. File what the hatch had to
-cover with `kit issue file --repo toolkit --title TEXT --body TEXT`.
+every flag, `kit --version` names the build. When a command falls a little short, use its hatch
+instead of a scratch script (a `js` step or `on-open`, `[page] init` and `setup`,
+`--wait-js`, `[site] script`, a `route` step's `body-file`, a `kit test` stage, `kit run`,
+`kit wait --until`) and file what it covered with
+`kit issue file --repo toolkit --title TEXT --body TEXT`.
 
 ## Pages and images
 
-- `kit shot URL|FILE|host:port [--width 1440,390] [--height H] [--dpr N] [--full] [--scheme light,dark] [--mobile] [--selector CSS [--pad PX] [--all [--name-attr ATTR]]] [--clip X,Y,W,H] [--hide CSS] [--css FILE] [--unstick] [--freeze | --freeze-scripts | --at MS] [--slice PX] [--format png|jpeg[:Q]] [--preset NAME] [--reduced-motion]`: screenshots that wait for the network and fonts, set `[page]` consent, storage, cookies and `init` from `kit.toml` before the page's scripts, and warn about overflow and page errors.
-- `kit shot ... [--look] [--sheet]`: captures sized for your own eyes (DPR 1, strips you see whole), and one labelled sheet of every width and scheme; read these instead of full-size captures.
+- `kit shot URL|FILE|host:port [--width 1440,390] [--height H] [--dpr N] [--full] [--scheme light,dark] [--mobile] [--selector CSS [--pad PX] [--all [--name-attr ATTR]]] [--clip X,Y,W,H] [--hide CSS] [--css FILE] [--unstick] [--freeze | --freeze-scripts | --at MS] [--slice PX] [--format png|jpeg[:Q]] [--preset NAME] [--reduced-motion]`: screenshots that wait for the network and fonts, apply `[page]` before the page's scripts, and warn about overflow and page errors.
+- `kit shot ... [--look] [--sheet]`: captures sized for your eyes (DPR 1, whole strips) and one labelled sheet of all widths and schemes; read these, not full-size captures.
 - `kit shot /path --serve[=NAME]`: the same on the worktree's dev server, started and stopped by kit.
-- `kit shot --pages [--base URL] [--max-pages N] --serve --compare REF`: every `[page] pages` path on this worktree and on REF (a temporary worktree and server), with the diff of the pages that changed; exits 1 on differences.
+- `kit shot --pages [--base URL] [--max-pages N] --serve --compare REF`: every `[page] pages` path on this worktree and on REF (a temporary worktree and server), with the diff of changed pages; exits 1 on differences.
 - `--wait-for CSS`, `--wait-js EXPR` and `--settle MS` on `kit shot` and `kit probe`: wait for an element, an expression or quiet time after the fonts.
-- `--clock 2026-09-14[T12:00Z]`, `--timezone Europe/Moscow`, `--locale de-DE` and `--reduced-motion` on `kit shot`, `kit probe` and `kit site check`: a fixed `Date`, time zone, locale and reduced motion instead of a script that patches them; `[page]` keys set them for the project, `=false` turns them off.
-- `--engine chromium,webkit` on `kit shot`, `kit probe` and `kit site check`: the page in Playwright's WebKit too (its files end in `-webkit`), for layout and CSS questions about Safari; codecs, fonts, safe areas and Low Power Mode need a real device, and the `pinch` step and `probe --ax`/`--cls` run on Chromium only.
-- `kit shot URL --steps FILE.toml`: a scenario per width and scheme, as `[[steps]]` or `[[step]]`: actions (`open`, `wait`, `wait-response`, `js`, `click`, `click-text`, `hover`, `fill`+`text`, `press` with combos, `select`+`option`, `check`, `uncheck`, `dispatch`, `swipe`, `drag`, `pinch`, `upload`, `clipboard`, `scroll`, `reload`, `back`, `forward`, `viewport`, `clock`, `frame` on a step for an iframe, `shot = "NAME"`), `route = "GLOB"` with `status`, `body`, `body-file`, `abort` or `delay` to mock, fail or slow requests, and checks (`expect-visible`, `-hidden`, `-text`, `-url`, `-count`, `-focus`, `-attr`, `-value`, `-clipboard`) that print OK or FAIL and exit 1 on a FAIL; a file without `shot` steps writes no images. kit follows every navigation: a step that acted owns it, a step cut short before it acted runs again on the new page, and `on-open` runs once on each page where it stops; a dev server's reload shows up as a later FAIL naming that navigation, so before a `shot` of a new page wait for it with `wait = "CSS"` or `expect-url`.
+- `--clock 2026-09-14[T12:00Z]`, `--timezone Europe/Moscow`, `--locale de-DE` and `--reduced-motion` on `kit shot`, `kit probe` and `kit site check`: a fixed `Date`, time zone, locale and reduced motion instead of a patching script; `[page]` keys set them per project, `=false` turns them off.
+- `--engine chromium,webkit` on `kit shot`, `kit probe` and `kit site check`: the page in Playwright's WebKit too (files end in `-webkit`), for Safari layout and CSS; codecs, fonts, safe areas and Low Power Mode need a real device, and `pinch`, `probe --ax` and `--cls` are Chromium only.
+- `kit shot URL --steps FILE.toml`: a scenario per width and scheme, as `[[steps]]` or `[[step]]`: actions (`open`, `wait`, `wait-response`, `js`, `click`, `click-text`, `hover`, `fill`+`text`, `press` with combos, `select`+`option`, `check`, `uncheck`, `dispatch`, `swipe`, `drag`, `pinch`, `upload`, `clipboard`, `scroll`, `reload`, `back`, `forward`, `viewport`, `clock`, `frame` on a step for an iframe, `shot = "NAME"`), `route = "GLOB"` with `status`, `body`, `body-file`, `abort` or `delay` to mock, fail or slow requests, and checks (`expect-visible`, `-hidden`, `-text`, `-url`, `-count`, `-focus`, `-attr`, `-value`, `-clipboard`) that print OK or FAIL (exit 1); a file without `shot` steps writes no images. kit follows navigations (a step cut short before it acted runs again, `on-open` runs on each page); a dev server's reload shows as a later FAIL naming it, so before a `shot` of a new page wait with `wait = "CSS"` or `expect-url`.
 - `kit probe URL|FILE [--width 360,390,768,1024,1440] [--height H] [--mobile] [--select CSS --style P,...] [--contrast CSS] [--ax | --ax-root CSS] [--cls] [--serve] [--crops]`: overflow, clipped text, wrapping buttons, ellipses and orphan words, with `--crops` a small image of each finding; text contrast, the accessibility tree and layout shift on request; exits 1 on problems.
 - `kit img info FILE...`: width×height and size, for PNG, JPEG, WebP and SVG.
 - `kit img crop FILE... --box X,Y,W,H | --frac X,Y,W,H [--sheet]`: a box out of images.
@@ -50,18 +50,20 @@ cover with `kit issue file --repo toolkit --title TEXT --body TEXT`.
 ## Local runs
 
 - `kit init NAME [--public] [--dir DIR]`: a new project: `~/dev/NAME`, a private Gitea repository as origin, a first commit and its launchers line.
-- `kit dev start [NAME] [--open]`: the `[dev]` server of `kit.toml` on a free port, ready when it prints the URL; a second start reuses it. `kit dev serve DIR --port {port}` as `[dev] command` serves a static folder.
+- `kit dev start [NAME] [--open]`: the `[dev]` server on a free port, ready when it prints the URL; a second start reuses it. `kit dev serve DIR --port {port}` as `[dev] command` serves a static folder.
 - `kit dev stop [NAME]`: stops its process group; never use `pkill -f`.
 - `kit dev ls [--all]`: the dev servers of every worktree, with `--all` every loopback listener too.
 - `kit port [--hold S]`: a leased free loopback port for a server kit does not start; `kit port --release PORT` ends the lease.
-- `kit slots`: load, memory, and who holds kit's slots and the project's locks, to tell a wait for a slot from a hang.
-- `kit wait --url URL [--status N] | --port P | --file F [--nonempty] [--contains TEXT]... [--match REGEX]... [--quiet S] [--tail N] | --pid N | --gone REGEX | --changed PATH | --ref REF | --until -- PROGRAM ARGS [--host ALIAS]`: instead of `sleep`, `curl` retries and `until grep` loops; with several markers the first one found ends the wait; `--ref origin/NAME` waits for a push, `--until` for a program to exit 0, `--host` checks on a server.
-- `kit test --changed [--base REF] | --all | --rerun-failed | --profile P [--jobs N] [--keep-going] [--on ALIAS]`: the `[test.NAME]` stages the change touches, one line and a log per stage, with `--on` on a host in a temporary copy of HEAD; each run is recorded against the commit for `kit pr open --checks` and `kit pr merge`.
-- `kit run [--timeout S] [--lines N] -- PROGRAM ARGS...`: a long build or test run with its whole output in a log and only the first and last lines printed, instead of `| tail` or `| head` (no shell runs it).
+- `kit slots`: load, memory and who holds kit's slots and the project's locks, to tell a wait for a slot from a hang.
+- `kit wait --url URL [--status N] | --port P | --file F [--nonempty] [--contains TEXT]... [--match REGEX]... [--quiet S] [--tail N] | --pid N | --gone REGEX | --changed PATH | --ref REF | --until -- PROGRAM ARGS [--host ALIAS]`: instead of `sleep`, `curl` retries and `until grep` loops; the first marker found ends the wait; `--ref origin/NAME` waits for a push, `--until` for a program to exit 0, `--host` checks on a server.
+- `kit test --changed [--base REF] | --all | --rerun-failed | --profile P [--jobs N] [--keep-going] [--on ALIAS]`: the `[test.NAME]` stages the change touches, one line and a log per stage, with `--on` on a host in a temporary copy of HEAD; runs are recorded per commit for `kit pr open --checks` and `kit pr merge`.
+- `kit run [--timeout S] [--lines N] -- PROGRAM ARGS...`: a long build or test with its whole output in a log and the first and last lines printed, instead of `| tail` or `| head` (no shell).
 - `kit db query --sql SQL | --file F [--container C | --host ALIAS [--os-user U]] [--database D] [--user ROLE] [--lines N]`: read-only SQL through psql, locally, in a container or on a host, as `pg_read_all_data`, output saved and its head and tail printed; on production only with the owner's go-ahead for that call.
 - `kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--regex] [--count N]`: all-or-nothing text replacement instead of `sed -i` or an edit script; repeat the pair for several edits in order (`--count` per pair), or `kit replace PATH... --pairs F.toml` (`[[pair]]` old, new, count, regex).
 - `kit replace DOC.md --section '## Heading' --new-file F`: a Markdown section, heading included.
-- `kit doctor`: the browsers, ffmpeg, tea, git, psql and docker kit finds, the project and the output directory.
+- `kit docs toc [PATH...] [--depth N]`: the map of the docs, a file or a folder: headings with their refs, lines and sizes.
+- `--at REF` and `--max-bytes N` on `kit docs toc`: the docs in a commit such as `origin/main`, and the text limit (16 KB).
+- `kit doctor`: the programs kit finds, the project and the output directory.
 - `kit skill`: this text, from the kit that runs it.
 
 ## Gitea and tasks
@@ -74,28 +76,28 @@ Gitea commands take the repository from origin and go through tea, with no `--lo
 - `kit pr ls [--state open|closed|all]`: PRs, newest first, one line each.
 - `kit pr comment N --body TEXT | --body-file F [--edit ID]`: a PR comment, or your comment ID rewritten.
 - `kit pr close N [--body TEXT | --comment F]`: closes a PR unmerged.
-- `kit pr merge N --head FULLSHA [--wait] [--update]`: FULLSHA is the 40-character head your own checks ran on, never one read back from the server; it warns, and merges anyway, unless `kit test` runs on it with a clean tree passed each `--all` stage whose paths the diff touches (every one after a change to its kit.toml, those without paths or with `paths = []` always), and its needs.
+- `kit pr merge N --head FULLSHA [--wait] [--update]`: FULLSHA is the 40-character head your own checks ran on, never one read back from the server; it warns, and merges anyway, unless clean-tree `kit test` runs on it passed each `--all` stage the diff touches (all after a kit.toml change, those without paths or with `paths = []` always) and its needs.
 - `kit issue ls [--state S] [--label L] [--query TEXT]`: issues, newest first, one line each.
 - `kit issue show N [--comments]`: state, title, URL, body and comments.
 - `kit issue comment N --body TEXT | --body-file F [--edit ID]`: a comment, or your comment ID rewritten.
 - `kit issue edit N --replace OLD NEW | --tick TEXT`: one change to the body, or a checklist item ticked.
 - `kit issue close N [--body TEXT | --comment F]`: closes, after a comment.
 - `kit issue new --title T --body TEXT | --body-file F`: a new issue.
-- `kit issue file --title T --body TEXT | --body-file F [--repo NAME] [--label L] [--to N | --new] [--last ID]`: a bug found outside the task, unless similar open issues exist; adds kit's build and host for toolkit. `kit issue file --last` prints your last three failed kit calls with their IDs and files nothing; `--last ID` adds one.
+- `kit issue file --title T --body TEXT | --body-file F [--repo NAME] [--label L] [--to N | --new] [--last ID]`: a bug found outside the task, unless similar open issues exist; adds kit's build and host for toolkit; `--last` alone lists your last three failed kit calls, `--last ID` adds one.
 - `kit task start NAME [--from REF] [--sparse PATTERN]`: the worktree `.claude/worktrees/NAME` on a new branch from origin's default branch, or REF, with `[task]` bootstrap.
 - `kit task sync [NAME]`: merges origin's default branch into the task's branch; `kit task sync --check [BRANCH...] [--onto REF]` only says whether each merges cleanly, instead of `git merge-tree` by hand.
-- `kit task candidate [NAME] [--onto REF]`: HEAD merged with origin's default branch, or REF, in a detached worktree, to test what the PR would merge before merging it.
-- `kit task land NAME [--drop]`: after the PR merged, from outside the worktree, deletes the branches, the worktree and `runtime/NAME/` where safe; `kept` lines say why not. `--drop` closes the PR and deletes the work unmerged: only after the owner chose to drop that work.
+- `kit task candidate [NAME] [--onto REF]`: HEAD merged with origin's default branch, or REF, in a detached worktree, to test what the PR would merge.
+- `kit task land NAME [--drop]`: after the PR merged, from outside the worktree, deletes the branches, the worktree and `runtime/NAME/` where safe; `kept` lines say why not. `--drop` closes the PR and deletes the work unmerged, only when the owner chose that.
 
 ## Servers and transcripts
 
-- `kit ssh run ALIAS [--dir DIR] [--write] [--sudo] [--timeout 60] [--lines 80] SCRIPT | -- PROGRAM ARGS...`: a local bash or Python script, or a program with each ARG quoted by kit, on a host, output saved and its head and tail printed; pass `--write` whenever it changes the host, `--sudo` to run it as root through `sudo -n`.
-- `kit ssh read ALIAS --unit U [--user] | --status U... | --container C | --file PATH | --ls PATH [--depth N] | --disk[=PATH] | --ps | --containers [--since 2h] [--until TIME] [--grep RE [-i | --ignore-case]] [--lines N]`: a journal, unit states, a docker log, a file (with `--grep` every file under a directory), a listing, disks and memory, processes or containers on a host, read only; instead of `ssh HOST journalctl ... | grep | tail`, `ls`, `df`, `du`, `ps` or `docker ps`.
+- `kit ssh run ALIAS [--dir DIR] [--write] [--sudo] [--timeout 60] [--lines 80] SCRIPT | -- PROGRAM ARGS...`: a local bash or Python script, or a program with each ARG quoted, on a host, output saved and its head and tail printed; `--write` whenever it changes the host, `--sudo` for root through `sudo -n`.
+- `kit ssh read ALIAS --unit U [--user] | --status U... | --container C | --file PATH | --ls PATH [--depth N] | --disk[=PATH] | --ps | --containers [--since 2h] [--until TIME] [--grep RE [-i | --ignore-case]] [--lines N]`: a journal, unit states, a docker log, a file (with `--grep` every file under a directory), a listing, disks and memory, processes or containers on a host, read only, instead of `ssh HOST journalctl | grep | tail`, `ls`, `df`, `du`, `ps` or `docker ps`.
 - `kit ssh put ALIAS LOCAL... REMOTE [--mode 0644] [--sudo]`: copies files to a host, each replaced whole, instead of `scp`; it is a write.
 - `kit ssh diff ALIAS REMOTE [REF:]LOCAL [--lines N]`: which files on a host differ from the working tree or a commit, read only.
-- `kit deploy`: publishes HEAD to `[deploy]` in `kit.toml` as a release; the host switches `current`, runs `after` and keeps the release only when kit's health check confirms it, otherwise switches back and lets the lock go by itself, even when kit dies; only the owner runs it.
+- `kit deploy`: publishes HEAD to `[deploy]` as a release; the host switches `current`, runs `after` and keeps it only when kit's health check passes, else switches back and frees the lock, even when kit dies; only the owner runs it.
 - `kit deploy rollback [RELEASE]`: the same switch back to an older release; only the owner runs it.
-- `kit deploy unlock`: removes the lock left by a deploy stopped before its switch, or by a switch that ended without a result; it refuses while a switch still runs.
+- `kit deploy unlock`: removes the lock of a deploy stopped before its switch or of a switch that ended without a result; refuses while a switch runs.
 - `kit deploy list`: the releases on the host and the live one.
 - `kit sessions grep TEXT [--since 14d] [--project NAME | --all] [--in prompts,replies,commands,output] [--limit N]`: Claude Code and Codex transcript entries that hold TEXT.
 - `kit sessions show SESSION [--tail N | --from N|TIME | --entry N] [--in PART] [--subagents]`: one session's entries in order, instead of a JSONL parser.

@@ -1,5 +1,10 @@
 //! Markdown sections cut at `#` and `##` headings: the Checks section of `kit pr` and the PR
-//! template `kit pr open --template` fills.
+//! template `kit pr open --template` fills. Also the outline of a file as Gitea renders it,
+//! with every heading's anchor and section, for `kit docs` and `kit replace --section`.
+
+use std::collections::HashSet;
+
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 /// The line ending `line` ends with: CRLF, or LF also when it has none.
 pub fn line_ending(line: &str) -> &'static str {
@@ -160,4 +165,208 @@ fn unindent(line: &str) -> Option<&str> {
 fn fence_run(text: &str, mark: u8) -> Option<(usize, &str)> {
     let len = text.bytes().take_while(|&byte| byte == mark).count();
     (len >= 3).then(|| (len, text[len..].trim()))
+}
+
+/// A heading as Gitea renders it, with the section it opens: an ATX heading, or a setext one
+/// under a paragraph, outside code fences, HTML comments and the YAML front matter at the top.
+#[derive(Clone, Debug)]
+pub struct Heading {
+    pub level: usize,
+    /// The text as written, without an ATX heading's marks and an attribute block such as
+    /// `{#id}`; a setext heading's lines joined with spaces.
+    pub title: String,
+    /// The anchor Gitea gives the heading, without `user-content-`; empty when it gives none.
+    pub anchor: String,
+    /// The anchor kit names it by: Gitea's for the first heading of each anchor, which a link
+    /// opens, and the anchor with -1, -2 for the repeats, which Gitea leaves without their own.
+    pub slug: String,
+    /// How `kit replace --section` names the heading: an ATX heading by its line, trimmed, a
+    /// setext one as `## Title` at its level; None inside a list item or a quote, whose
+    /// markers a replacement would cut.
+    pub name: Option<String>,
+    /// The byte offset and number (from 1) of the heading's first line.
+    pub start: usize,
+    pub line: usize,
+    /// The end of the section: the byte after its last line that is not blank before the next
+    /// heading of the same or a higher level, or the end of the file, and that line's number.
+    pub end: usize,
+    pub last: usize,
+}
+
+impl Heading {
+    /// Whether `kit replace --section HEADING` names this heading.
+    pub fn named(&self, heading: &str) -> bool {
+        self.name.as_deref() == Some(heading)
+    }
+}
+
+/// A heading the parser is reading.
+struct Reading {
+    level: usize,
+    /// The id of a `{#id}` block.
+    id: Option<String>,
+    /// The start of its first line, and whether the heading starts after a list marker or `>`
+    /// there, or spans lines as a setext heading does.
+    line: usize,
+    contained: bool,
+    setext: bool,
+    /// Its inline source, its text as shown, and how deep in nested inlines the parser is.
+    title: String,
+    shown: String,
+    depth: usize,
+}
+
+/// A heading found: its level, title as written, text as shown, `{#id}`, the start of its
+/// first line, and how `kit replace --section` names it.
+struct Found {
+    level: usize,
+    title: String,
+    shown: String,
+    id: Option<String>,
+    start: usize,
+    name: Option<String>,
+}
+
+/// The headings of `text` in order, with their sections, by a CommonMark parser with
+/// GitHub's tables, strikethrough, task lists and footnotes, YAML front matter and goldmark's
+/// `{#id}` heading attributes, as Gitea renders Markdown.
+pub fn outline(text: &str) -> Vec<Heading> {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_HEADING_ATTRIBUTES;
+    let mut found: Vec<Found> = Vec::new();
+    let mut open: Option<Reading> = None;
+    // How deep in an image the parser is, whose alt text Gitea leaves out of the anchor.
+    let mut image = 0;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match &event {
+            Event::Start(Tag::Heading { level, id, .. }) => {
+                let line = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+                open = Some(Reading {
+                    level: *level as usize,
+                    id: id.as_ref().map(|id| id.to_string()),
+                    line,
+                    contained: !text[line..range.start].trim().is_empty(),
+                    setext: text[range.clone()].trim_end().contains('\n'),
+                    title: String::new(),
+                    shown: String::new(),
+                    depth: 0,
+                });
+                continue;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(heading) = open.take() {
+                    // An inline element that spans lines keeps its line breaks in its source.
+                    let title = heading.title.lines().map(str::trim).collect::<Vec<_>>();
+                    let title = title.join(" ").trim().to_owned();
+                    let first = text[heading.line..].lines().next().unwrap_or_default().trim();
+                    let name = match (heading.contained, heading.setext) {
+                        (true, _) => None,
+                        (false, true) => Some(format!("{} {title}", "#".repeat(heading.level))),
+                        (false, false) => Some(first.to_owned()),
+                    };
+                    let (level, shown, id, start) =
+                        (heading.level, heading.shown, heading.id, heading.line);
+                    found.push(Found { level, title, shown, id, start, name });
+                }
+                continue;
+            }
+            Event::Start(Tag::Image { .. }) => image += 1,
+            Event::End(TagEnd::Image) => image -= 1,
+            _ => {}
+        }
+        let Some(heading) = open.as_mut() else { continue };
+        if heading.depth == 0 {
+            match &event {
+                Event::SoftBreak | Event::HardBreak => heading.title.push(' '),
+                _ => heading.title.push_str(&text[range.clone()]),
+            }
+        }
+        match event {
+            Event::Start(_) => heading.depth += 1,
+            Event::End(_) => heading.depth -= 1,
+            Event::Text(part) | Event::Code(part) if image == 0 => heading.shown.push_str(&part),
+            Event::SoftBreak | Event::HardBreak if image == 0 => heading.shown.push(' '),
+            _ => {}
+        }
+    }
+    let starts: Vec<usize> =
+        std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let line_of = |byte: usize| starts.partition_point(|&start| start < byte).max(1);
+    // Where a span from `start` up to `next` ends without its trailing blank lines.
+    let trim = |start: usize, next: usize| start + text[start..next].trim_end().len();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut headings: Vec<Heading> = Vec::with_capacity(found.len());
+    for (index, heading) in found.iter().enumerate() {
+        let anchor = heading.id.clone().unwrap_or_else(|| anchor(&heading.shown));
+        let next = found[index + 1..].iter().find(|other| other.level <= heading.level);
+        let end = trim(heading.start, next.map_or(text.len(), |other| other.start));
+        used.insert(anchor.clone());
+        headings.push(Heading {
+            level: heading.level,
+            title: heading.title.clone(),
+            slug: String::new(),
+            anchor,
+            name: heading.name.clone(),
+            start: heading.start,
+            line: line_of(heading.start + 1),
+            end,
+            last: line_of(end),
+        });
+    }
+    // The first heading of each anchor keeps it; a repeat takes the first free -N.
+    let mut taken: HashSet<String> = HashSet::new();
+    for heading in &mut headings {
+        if heading.anchor.is_empty() {
+            continue;
+        }
+        let mut slug = heading.anchor.clone();
+        let mut n = 0;
+        while taken.contains(&slug) || (n > 0 && used.contains(&slug)) {
+            n += 1;
+            slug = format!("{}-{n}", heading.anchor);
+        }
+        taken.insert(slug.clone());
+        heading.slug = slug;
+    }
+    headings
+}
+
+/// The anchor Gitea makes of a heading's plain text: lower case, letters, digits, `_` and `-`
+/// kept, each space a `-`, the rest dropped.
+pub fn anchor(plain: &str) -> String {
+    let mut id = String::new();
+    for c in plain.trim().chars() {
+        if c.is_whitespace() {
+            id.push('-');
+        } else if c.is_alphanumeric() || c == '_' || c == '-' {
+            id.extend(c.to_lowercase());
+        }
+    }
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outline;
+
+    /// The spans `kit replace --section` overwrites: no heading in front matter, a fence or an
+    /// HTML block, a setext heading starts at its paragraph, and a section ends before the
+    /// next heading of its level without its trailing blank lines.
+    #[test]
+    fn sections_end_at_the_next_heading_gitea_renders() {
+        let text = "---\n# yaml\n---\n# A\n\n```\n# code\n```\n<div>\n# html\n</div>\n\n\
+                    ## B\ntext\n\nSetext\nC\n---\n\n- # D\n";
+        let headings = outline(text);
+        let found: Vec<(usize, &str, &str)> = headings
+            .iter()
+            .map(|h| (h.level, h.title.as_str(), text[h.start..h.end].lines().last().unwrap()))
+            .collect();
+        let expected =
+            [(1, "A", "---"), (2, "B", "text"), (2, "Setext C", "---"), (1, "D", "- # D")];
+        assert_eq!(found, expected);
+    }
 }
