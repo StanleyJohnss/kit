@@ -215,26 +215,23 @@ fn options() -> Options {
         | Options::ENABLE_HEADING_ATTRIBUTES
 }
 
-/// The targets of `text`'s links and images, reference-style ones and the `href` and `src` of
-/// raw HTML included, with the byte offset where each starts; none in code or HTML comments.
+/// The targets of `text`'s Markdown links and images, reference-style ones resolved, with the
+/// byte offset where each starts; none in code. Raw HTML's links are left out: telling them
+/// from text and comments needs an HTML parser.
 pub fn links(text: &str) -> Vec<(usize, String)> {
-    let mut links = Vec::new();
-    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
-        match event {
+    let parser = Parser::new_ext(text, options()).into_offset_iter();
+    parser
+        .filter_map(|(event, range)| match event {
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                links.push((range.start, dest_url.to_string()));
+                Some((range.start, dest_url.to_string()))
             }
-            Event::Html(html) | Event::InlineHtml(html) => {
-                let found = attributes(&html, &["href", "src"]);
-                links.extend(found.into_iter().map(|(at, value)| (range.start + at, value)));
-            }
-            _ => {}
-        }
-    }
-    links
+            _ => None,
+        })
+        .collect()
 }
 
-/// The `id` and `name` values of `text`'s raw HTML, which a link's anchor may name too.
+/// The `id` and `name` values of `text`'s raw HTML, which a link's anchor may name too. Read
+/// leniently, so at worst a missing anchor passes, never a present one fails.
 pub fn html_ids(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
     for (event, _) in Parser::new_ext(text, options()).into_offset_iter() {
