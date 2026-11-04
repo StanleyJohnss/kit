@@ -13,7 +13,7 @@ use super::refs::{self, Library, Target};
 use super::show::{self, Report};
 use super::{Common, Doc, Docs, size};
 use crate::Ctx;
-use crate::markdown::{self, Heading};
+use crate::markdown;
 use crate::output::{cut, print_json, usage};
 use crate::project::absolute;
 
@@ -349,19 +349,28 @@ fn points(library: &Library, hit: &Hit, hits: &[Hit]) -> bool {
         };
         let target_doc = &library.docs[file];
         let anchor = percent_decode_str(anchor).decode_utf8_lossy().to_lowercase();
-        let anchor = anchor.strip_prefix("user-content-").unwrap_or(&anchor);
-        let span = match anchor.is_empty() {
-            true => 0..target_doc.text.len(),
+        // The lines of the linked section, or of the whole file; an anchor as written first,
+        // then without Gitea's `user-content-`.
+        let lines = match anchor.is_empty() {
+            true => 1..=target_doc.lines().max(1),
             false => {
-                let named = |heading: &&Heading| heading.slug.to_lowercase() == anchor;
-                let Some(section) = target_doc.headings.iter().find(named) else { continue };
-                section.start..section.end
+                let named = |name: &str| {
+                    target_doc
+                        .headings
+                        .iter()
+                        .find(|h| !h.slug.is_empty() && h.slug.to_lowercase() == name)
+                };
+                let bare = anchor.strip_prefix("user-content-");
+                let Some(section) = named(&anchor).or_else(|| bare.and_then(named)) else {
+                    continue;
+                };
+                section.line..=section.last
             }
         };
         let larger = |other: &Hit| {
             other.unit.doc == file
-                && span.start <= other.unit.from
-                && other.unit.to <= span.end
+                && lines.contains(&other.unit.first)
+                && lines.contains(&other.unit.last)
                 && other.unit.to - other.unit.from >= 4 * (hit.unit.to - hit.unit.from)
         };
         if hits.iter().any(larger) {
