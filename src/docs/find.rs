@@ -348,24 +348,14 @@ fn points(library: &Library, hit: &Hit, hits: &[Hit]) -> bool {
             continue;
         };
         let target_doc = &library.docs[file];
-        let anchor = percent_decode_str(anchor).decode_utf8_lossy().to_lowercase();
-        // The lines of the linked section, or of the whole file; an anchor as written first,
-        // then without Gitea's `user-content-`.
+        let anchor = percent_decode_str(anchor).decode_utf8_lossy();
+        // The lines of the linked section, found as `show` finds it, or of the whole file.
         let lines = match anchor.is_empty() {
             true => 1..=target_doc.lines().max(1),
-            false => {
-                let named = |name: &str| {
-                    target_doc
-                        .headings
-                        .iter()
-                        .find(|h| !h.slug.is_empty() && h.slug.to_lowercase() == name)
-                };
-                let bare = anchor.strip_prefix("user-content-");
-                let Some(section) = named(&anchor).or_else(|| bare.and_then(named)) else {
-                    continue;
-                };
-                section.line..=section.last
-            }
+            false => match refs::anchored(target_doc, &anchor) {
+                Some(section) => section.line..=section.last,
+                None => continue,
+            },
         };
         let larger = |other: &Hit| {
             other.unit.doc == file
