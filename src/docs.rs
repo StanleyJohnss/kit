@@ -320,9 +320,13 @@ impl Docs {
     /// current directory, where the same relative path may name another file: absolute then.
     fn stable(&self, reference: &str) -> String {
         let path = reference.split(['#', ':']).next().unwrap_or(reference);
-        let (here, there) = (self.cwd.join(path), self.root.join(path));
-        let real = |path: &Path| path.canonicalize().ok();
-        match self.inside() && real(&here).is_some() && real(&here) != real(&there) {
+        let there = self.root.join(path);
+        let here = self.loc(&absolute(&self.cwd.join(path)));
+        // Whether the path names a file from the current directory too, in the working tree or
+        // in `--at`'s commit, whichever the call reads.
+        let elsewhere =
+            here != self.loc(&absolute(&there)) && self.exists(&here).ok().flatten().is_some();
+        match self.inside() && elsewhere {
             true => format!("{}{}", there.display(), &reference[path.len()..]),
             false => reference.to_owned(),
         }
