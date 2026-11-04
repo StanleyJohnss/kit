@@ -63,40 +63,46 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<()> {
         let config = &project.config.docs;
         let toml = project.config_path.as_ref().and_then(|path| std::fs::read_to_string(path).ok());
         let toml = toml.unwrap_or_default();
-        let place = |needle: &str, after: usize| {
-            let quoted = [format!("\"{needle}\""), format!("'{needle}'")];
-            let found = toml
-                .lines()
-                .enumerate()
-                .skip(after)
-                .find(|(_, line)| quoted.iter().any(|quoted| line.contains(quoted.as_str())));
-            found.map_or(after.max(1), |(index, _)| index + 1)
+        let line = |span: std::ops::Range<usize>| {
+            toml[..span.start.min(toml.len())].matches('\n').count() + 1
         };
+        // Bad settings stop the check before it reports anything.
+        let mut masks = Vec::new();
+        for rule in &config.rule {
+            for mask in &rule.paths {
+                let set = crate::test::glob_set(std::slice::from_ref(mask.get_ref())).map_err(
+                    |error| {
+                        let at = line(mask.span());
+                        usage(format!(
+                            "kit.toml:{at}: [[docs.rule]] paths '{}': {error}",
+                            mask.get_ref()
+                        ))
+                    },
+                )?;
+                masks.push((mask, set));
+            }
+        }
+        max_file(config.max_file.as_ref(), None)?;
         let repo = docs.all_files()?;
         for rule in &config.rule {
-            let line = place(&rule.section, 0);
-            if let Err(error) = refs::resolve(&docs, &mut library, &rule.section) {
+            let section = rule.section.get_ref();
+            if let Err(error) = refs::resolve(&docs, &mut library, section) {
                 let problem = format!("[[docs.rule]] section {error:#}");
-                problems.push(Problem { at: format!("kit.toml:{line}"), problem });
+                problems.push(Problem {
+                    at: format!("kit.toml:{}", line(rule.section.span())),
+                    problem,
+                });
             }
-            for mask in &rule.paths {
-                let at = format!("kit.toml:{}", place(mask, line - 1));
-                match crate::test::glob_set(std::slice::from_ref(mask)) {
-                    Ok(set) if repo.iter().any(|file| set.is_match(file)) => {}
-                    Ok(_) => {
-                        let problem = format!("[[docs.rule]] paths '{mask}' matches no file");
-                        problems.push(Problem { at, problem });
-                    }
-                    Err(error) => {
-                        let problem = format!("[[docs.rule]] paths '{mask}': {error}");
-                        problems.push(Problem { at, problem });
-                    }
-                }
+        }
+        for (mask, set) in &masks {
+            if !repo.iter().any(|file| set.is_match(file)) {
+                let problem = format!("[[docs.rule]] paths '{}' matches no file", mask.get_ref());
+                problems.push(Problem { at: format!("kit.toml:{}", line(mask.span())), problem });
             }
         }
         for &file in &files {
             let doc = &library.docs[file];
-            if let Some(max) = max_file(config.max_file.as_ref(), &doc.path)?
+            if let Some(max) = max_file(config.max_file.as_ref(), Some(&doc.path))?
                 && doc.text.len() as u64 > max
             {
                 let problem = format!("{}, over [docs] max_file {max}", size(doc.text.len()));
@@ -144,20 +150,31 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<()> {
 }
 
 /// What is wrong with the relative link `target` in the doc `file`, if anything: a file that
-/// does not exist, a path above the repository, or an anchor no heading of a Markdown file has
-/// in Gitea. Links into excluded paths are not followed.
+/// does not exist, a path above the project, or an anchor that no heading or HTML `id` or
+/// `name` of a Markdown file has in Gitea, which compares anchors in their case. Links into
+/// excluded paths are not followed; a link with a `?query` opens another view, such as the
+/// source, so only its file counts.
 fn link(docs: &Docs, library: &mut Library, file: usize, target: &str) -> Result<Option<String>> {
     let (path, anchor) = target.split_once('#').unwrap_or((target, ""));
-    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    let (path, query) = match path.split_once('?') {
+        Some((path, _)) => (path, true),
+        None => (path, false),
+    };
     let path = percent_decode_str(path).decode_utf8_lossy();
     let doc_path = library.docs[file].path.clone();
+    let dir = doc_path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let rel = match (path.is_empty(), path.strip_prefix('/')) {
+        // `?q#x` alone opens the doc's folder.
+        (true, _) if query => Some(dir.to_owned()),
         (true, _) => Some(doc_path.clone()),
-        (false, Some(from_root)) => normalize("", from_root),
-        (false, None) => {
-            let dir = doc_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-            normalize(dir, &path)
+        // Gitea's `/:media/`, `/:raw/` and like prefixes name the file from the root.
+        (false, Some(rooted)) => {
+            match rooted.strip_prefix(':').and_then(|rest| rest.split_once('/')) {
+                Some((_, rest)) => normalize("", rest),
+                None => normalize("", rooted),
+            }
         }
+        (false, None) => normalize(dir, &path),
     };
     let Some(rel) = rel else {
         return Ok(Some(format!("{target}: points above the project")));
@@ -170,14 +187,20 @@ fn link(docs: &Docs, library: &mut Library, file: usize, target: &str) -> Result
     let Some(place) = place else {
         return Ok(Some(format!("{target}: no such file {rel}")));
     };
-    if anchor.is_empty() || !is_markdown(&rel) || matches!(place, Place::Folder(_)) {
+    if anchor.is_empty() || query || !is_markdown(&rel) || matches!(place, Place::Folder(_)) {
         return Ok(None);
     }
-    let anchor = percent_decode_str(anchor).decode_utf8_lossy().to_lowercase();
-    let anchor = anchor.strip_prefix("user-content-").unwrap_or(&anchor).to_owned();
+    let anchor = percent_decode_str(anchor).decode_utf8_lossy().into_owned();
     let index = library.load(docs, &loc)?;
     let doc = &library.docs[index];
-    if doc.headings.iter().any(|heading| heading.anchor.to_lowercase() == anchor) {
+    let ids = markdown::html_ids(&doc.text);
+    // The anchor as written, then without the `user-content-` Gitea puts before every id.
+    let names = [Some(anchor.as_str()), anchor.strip_prefix("user-content-")];
+    let found = names.into_iter().flatten().any(|name| {
+        doc.headings.iter().any(|heading| heading.anchor == name)
+            || ids.iter().any(|id| id == name || id.strip_prefix("user-content-") == Some(name))
+    });
+    if found {
         return Ok(None);
     }
     if let Some(repeat) = doc.headings.iter().find(|heading| heading.slug == anchor) {
@@ -214,8 +237,8 @@ fn line_of(doc: &Doc, offset: usize) -> usize {
 }
 
 /// The `max_file` limit of the doc at `path`: the number, or the value of the first glob of
-/// the table that matches.
-fn max_file(limits: Option<&MaxFile>, path: &str) -> Result<Option<u64>> {
+/// the table that matches. Without `path` it only checks the setting: every glob and number.
+fn max_file(limits: Option<&MaxFile>, path: Option<&str>) -> Result<Option<u64>> {
     match limits {
         None => Ok(None),
         Some(MaxFile::All(max)) => Ok(Some(*max)),
@@ -223,11 +246,10 @@ fn max_file(limits: Option<&MaxFile>, path: &str) -> Result<Option<u64>> {
             for (glob, value) in table {
                 let set = crate::test::glob_set(std::slice::from_ref(glob))
                     .map_err(|error| usage(format!("[docs] max_file '{glob}': {error}")))?;
-                if set.is_match(path) {
-                    let max = value.as_integer().filter(|max| *max >= 0);
-                    let max = max.ok_or_else(|| {
-                        usage(format!("[docs] max_file '{glob}': not a number of bytes"))
-                    })?;
+                let max = value.as_integer().filter(|max| *max >= 0).ok_or_else(|| {
+                    usage(format!("[docs] max_file '{glob}': not a number of bytes"))
+                })?;
+                if path.is_some_and(|path| set.is_match(path)) {
                     return Ok(Some(max as u64));
                 }
             }

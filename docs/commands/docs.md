@@ -247,20 +247,25 @@ only in review.
 It reads the project's docs (with `--at`, as they are in that commit) and prints one line per
 problem, `PATH:LINE: reason`:
 
-- a relative link or image whose file does not exist, or that climbs above the project; a
-  link with an anchor into a Markdown file, `#anchor` within a file included, whose heading
-  does not exist there in Gitea, with the closest anchors. A link to a repeated heading's `-1`
-  is a problem too: Gitea gives the repeat no anchor of its own, so the link opens the first.
-  Links resolve from the doc's folder, `/path` from the project root; `?query` and
-  percent-encoding are read as Gitea reads them;
-- a `[[docs.rule]]` whose section does not resolve, or a glob of it that matches no file of the
-  project (as git lists them), at its line in kit.toml;
+- a relative link or image, raw HTML's `href` and `src` included, whose file does not exist
+  or that climbs above the project; a link with an anchor into a Markdown file, `#anchor`
+  within a file included, that no heading and no HTML `id` or `name` there has in Gitea, with
+  the closest anchors. Gitea compares anchors in their case, so `#INSTALL` misses `## Install`
+  (`kit docs show` is lenient there), and puts `user-content-` before every id, so a link may
+  carry it. A link to a repeated heading's `-1` is a problem too: Gitea gives the repeat no
+  anchor of its own, so the link opens the first. Links resolve from the doc's folder, `/path`
+  and Gitea's `/:media/` and `/:raw/` forms from the project root, percent-encoding decoded; a
+  link with a `?query` opens another view, such as the source, so only its file counts, and
+  `?q` alone opens the doc's folder;
+- a `[[docs.rule]]` whose section does not resolve, or a glob of it that matches no path of
+  the project as git lists them (symlinks and submodules included), at its line in kit.toml;
 - when `[docs]` sets them, a file over `max_file` bytes, and a section whose own text, up to
   its first subheading, is over `max_section` bytes (subheadings make its parts addressable).
   `max_file` is a number, or a table of globs to numbers in which the first glob that matches
   a path counts: `max_file = { "AGENTS.md" = 10000, "**" = 40000 }`.
 
-Links into excluded paths are not followed, and URLs with a scheme, `mailto:` included, are
+A glob that does not parse and a `max_file` that is not a number of bytes exit 2 before the
+check reports anything. Links into excluded paths are not followed, and URLs with a scheme, `mailto:` included, are
 left to `kit site check`. Links in code are none, since kit reads links with the same
 CommonMark parser as headings. The last line counts the problems, files and relative links;
 kit exits 1 when there are problems, else 0. `--json` prints `files`, `links` and `problems`

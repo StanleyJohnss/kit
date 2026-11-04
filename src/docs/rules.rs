@@ -73,6 +73,7 @@ pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
     for rule in rules {
         let mut matched = Vec::new();
         for mask in &rule.paths {
+            let mask = mask.get_ref();
             let set = crate::test::glob_set(std::slice::from_ref(mask))
                 .map_err(|error| usage(format!("[[docs.rule]] paths '{mask}': {error}")))?;
             let hits: Vec<String> =
@@ -84,8 +85,9 @@ pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
         if matched.is_empty() {
             continue;
         }
-        let target = refs::resolve(&docs, &mut library, &rule.section)
-            .map_err(|error| usage(format!("[[docs.rule]] section {}: {error:#}", rule.section)))?;
+        let section = rule.section.get_ref();
+        let target = refs::resolve(&docs, &mut library, section)
+            .map_err(|error| usage(format!("[[docs.rule]] section {section}: {error:#}")))?;
         let (reference, bytes) = describe(&library, target);
         match found.iter_mut().find(|(known, _)| *known == target) {
             // A section several rules name prints once, with all their masks.

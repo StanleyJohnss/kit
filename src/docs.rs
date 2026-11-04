@@ -102,8 +102,8 @@ enum MaxFile {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
-    section: String,
-    paths: Vec<String>,
+    section: toml::Spanned<String>,
+    paths: Vec<toml::Spanned<String>>,
     note: Option<String>,
 }
 
@@ -217,14 +217,21 @@ impl Docs {
         Ok(files)
     }
 
-    /// Every file of the project, as git lists them, for the masks of `[[docs.rule]]`.
+    /// Every path of the project, as git lists them, symlinks and submodules included, for
+    /// the masks of `[[docs.rule]]`.
     fn all_files(&self) -> Result<Vec<String>> {
-        self.files_under(".")
+        self.listing(".", true)
     }
 
     /// The files at or under `path`, from the project root: tracked and untracked ones git
-    /// does not ignore, or those of `--at`'s commit, or outside git the ones on disk.
+    /// does not ignore, or those of `--at`'s commit, or outside git the ones on disk; without
+    /// symlinks and submodules.
     fn files_under(&self, path: &str) -> Result<Vec<String>> {
+        self.listing(path, false)
+    }
+
+    /// The paths `files_under` lists, with `all` symlinks and submodules too.
+    fn listing(&self, path: &str, all: bool) -> Result<Vec<String>> {
         let mut files: Vec<String> = match (&self.at, self.git) {
             (Some((_, sha)), _) => {
                 let out = self.git(&["ls-tree", "-r", "-z", sha, "--", path])?;
@@ -233,7 +240,7 @@ impl Docs {
                 entries
                     .filter_map(|entry| {
                         let (meta, name) = entry.split_at(entry.iter().position(|&b| b == b'\t')?);
-                        meta.starts_with(b"100").then(|| lossy(&name[1..]))
+                        (all || meta.starts_with(b"100")).then(|| lossy(&name[1..]))
                     })
                     .collect()
             }
@@ -245,7 +252,7 @@ impl Docs {
                     .map(lossy)
                     .filter(|name| {
                         let meta = fs::symlink_metadata(self.root.join(name));
-                        meta.is_ok_and(|meta| meta.is_file())
+                        all || meta.is_ok_and(|meta| meta.is_file())
                     })
                     .collect()
             }

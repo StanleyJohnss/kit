@@ -3,8 +3,10 @@
 //! with every heading's anchor and section, for `kit docs` and `kit replace --section`.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use regex::Regex;
 
 /// The line ending `line` ends with: CRLF, or LF also when it has none.
 pub fn line_ending(line: &str) -> &'static str {
@@ -213,18 +215,48 @@ fn options() -> Options {
         | Options::ENABLE_HEADING_ATTRIBUTES
 }
 
-/// The targets of `text`'s links and images, reference-style ones resolved, with the byte
-/// offset where each starts; none in code.
+/// The targets of `text`'s links and images, reference-style ones and the `href` and `src` of
+/// raw HTML included, with the byte offset where each starts; none in code.
 pub fn links(text: &str) -> Vec<(usize, String)> {
-    let parser = Parser::new_ext(text, options()).into_offset_iter();
-    parser
-        .filter_map(|(event, range)| match event {
+    static TARGET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid regex")
+    });
+    let mut links = Vec::new();
+    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        match event {
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                Some((range.start, dest_url.to_string()))
+                links.push((range.start, dest_url.to_string()));
             }
-            _ => None,
-        })
-        .collect()
+            Event::Html(html) | Event::InlineHtml(html) => {
+                for found in TARGET.captures_iter(&html) {
+                    let value = found.get(1).or(found.get(2)).expect("one group matches");
+                    links.push((
+                        range.start + found.get(0).map_or(0, |m| m.start()),
+                        value.as_str().to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    links
+}
+
+/// The `id` and `name` values of `text`'s raw HTML, which a link's anchor may name too.
+pub fn html_ids(text: &str) -> Vec<String> {
+    static ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:id|name)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid regex")
+    });
+    let mut ids = Vec::new();
+    for (event, _) in Parser::new_ext(text, options()).into_offset_iter() {
+        if let Event::Html(html) | Event::InlineHtml(html) = event {
+            for found in ID.captures_iter(&html) {
+                let value = found.get(1).or(found.get(2)).expect("one group matches");
+                ids.push(value.as_str().to_owned());
+            }
+        }
+    }
+    ids
 }
 
 /// A heading the parser is reading.
