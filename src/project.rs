@@ -16,6 +16,7 @@ use serde::Deserialize;
 use crate::db::DbConfig;
 use crate::deploy::DeployConfig;
 use crate::dev::DevConfig;
+use crate::docs::DocsConfig;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
 use crate::site::SiteConfig;
@@ -39,6 +40,8 @@ pub struct Config {
     pub shot: ShotConfig,
     #[serde(default)]
     pub dev: DevConfig,
+    #[serde(default)]
+    pub docs: DocsConfig,
     #[serde(default)]
     pub task: TaskConfig,
     #[serde(default)]

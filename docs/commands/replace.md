@@ -48,9 +48,11 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   section from the heading line to the last line that is not blank before the next heading of
   the same or a higher level, or the end of the file. The new text replaces the heading too,
   so it starts with the heading, kept or renamed; its trailing blank lines are dropped and the
-  file keeps the blank lines it had before the next heading. Lines in fenced code blocks are
-  not headings; a fence closes only with a bare line of its own character, at least as long,
-  so a three-backtick example inside a four-backtick block stays inside it. In a file with
+  file keeps the blank lines it had before the next heading. Headings are the ones
+  `kit docs` reads ([docs.md](docs.md)): `#` lines and setext underlines, none in a code fence,
+  an HTML comment or the front matter; a setext heading is named as `## Title` at its level. A
+  fence closes only with a bare line of its own character, at least as long, so a
+  three-backtick example inside a four-backtick block stays inside it. In a file with
   CRLF line endings the new text gets CRLF too. A named file that is not UTF-8 exits 2; one
   that a folder or glob brings in has no sections. `--section` takes neither `--regex` nor
   `--count`.

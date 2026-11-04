@@ -25,6 +25,7 @@ transcript study AGENTS.md describes.
 | `kit test`: test selection | [test.md](commands/test.md) |
 | `kit sessions`: transcripts | [sessions.md](commands/sessions.md) |
 | `kit replace`: text in files | [replace.md](commands/replace.md) |
+| `kit docs`: sections of a project's docs | [docs.md](commands/docs.md) |
 | `kit ssh run`, `read`, `put`, `diff`: servers | [ssh.md](commands/ssh.md) |
 | `kit deploy`: releases on a host | [deploy.md](commands/deploy.md) |
 | `kit db query`: read-only SQL | [db.md](commands/db.md) |
@@ -178,6 +179,8 @@ transcript study AGENTS.md describes.
   - `[task]`: the branch prefix, sparse patterns, bootstrap, worktrees directory and, in a
     repository without an origin, the base branch of `kit task`;
   - `[test.NAME]`: the stages of `kit test`;
+  - `[docs]`: `paths`, the files and folders that hold the project's docs, and `exclude`, the
+    globs `kit docs` leaves out;
   - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
     relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
     skips `.git`, `node_modules` and `target` directories its wildcards would enter.

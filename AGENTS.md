@@ -3,8 +3,8 @@
 `kit` is a shared development CLI written in Rust. It replaces the scripts agents write again in
 every project: screenshots, layout probes, image operations, galleries of options, asset and
 video rendering, Gitea pull requests and issues, task worktrees, project bootstrap, dev servers
-and waits, site checks, build and test output, test selection, text replacement, remote scripts
-and deploys, database reads and transcript search. The command specification is
+and waits, site checks, build and test output, test selection, text replacement, doc lookups,
+remote scripts and deploys, database reads and transcript search. The command specification is
 [docs/commands.md](docs/commands.md).
 
 ## Purpose
@@ -64,9 +64,10 @@ the affected tests. Fresh numbers come from `kit sessions`.
 5. **Reads and writes are separate subcommands.** Reading commands (`shot`, `probe`, `img`,
    `pr show`, `issue show`, `ssh run` without `--write`, `ssh read` in every mode, `--ls`,
    `--status`, `--disk`, `--ps` and `--grep` included, `ssh diff`, `task sync --check`,
-   `sessions grep`, `cmds`, `scripts` and `show`, `slots`, `db query`) must fall unambiguously
-   under the auto-mode rule "Read-Only Inspection". On a production host the box rules still
-   decide which reads need the owner's go-ahead (`ssh read --ps` and `--grep`, `db query --host`).
+   `sessions grep`, `cmds`, `scripts` and `show`, `slots`, `db query`, `docs`) must fall
+   unambiguously under the auto-mode rule "Read-Only Inspection". On a production host the
+   box rules still decide which reads need the owner's go-ahead (`ssh read --ps` and `--grep`,
+   `db query --host`).
 6. **Results** go to `--out`. The default is:
    - `$CLAUDE_JOB_DIR/tmp/kit/` when the variable is set;
    - otherwise the project's `runtime/kit/` when `runtime/` is in `.gitignore` (so in box,
@@ -103,7 +104,7 @@ the affected tests. Fresh numbers come from `kit sessions`.
 12. **Machine slots on flock** guard heavy work: the browser, video rendering, tests;
     `kit slots` shows who holds them.
 13. **Project settings** live in `kit.toml` at the project root: `[page]`, `[shot]`, `[site]`,
-    `[dev]`, `[task]`, `[test.NAME]`, `[deploy]`, `[db]` and `[slots]`, described in
+    `[dev]`, `[task]`, `[test.NAME]`, `[deploy]`, `[db]`, `[docs]` and `[slots]`, described in
     docs/commands.md. Without the file `kit` runs on defaults.
 14. **Don't duplicate box.** Box already has `show` (opens a file, port or URL for the owner),
     `ask-codex`, `box-hygiene` (cleanup of merged worktrees) and `claude-project-info` (the
