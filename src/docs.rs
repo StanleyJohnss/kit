@@ -180,7 +180,10 @@ impl Docs {
             }
             (None, false) => walk(&self.root, &self.root.join(path)),
         };
-        files.retain(|file| is_markdown(file) && !self.exclude.is_match(file));
+        // A name with a line break would split `git cat-file --batch`'s requests.
+        files.retain(|file| {
+            is_markdown(file) && !file.contains('\n') && !self.exclude.is_match(file)
+        });
         files.sort();
         files.dedup();
         Ok(files)
@@ -420,7 +423,12 @@ fn walk(base: &Path, path: &Path) -> Vec<String> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !name.starts_with('.') && name != "node_modules" && name != "target" {
+            // A symlinked folder may lead back up, so only symlinked files count.
+            let link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                continue;
+            }
+            if !link || fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file()) {
                 stack.push(entry.path());
             }
         }

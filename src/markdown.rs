@@ -178,7 +178,8 @@ pub struct Heading {
     /// The anchor kit names it by: Gitea's for the first heading of each anchor, which a link
     /// opens, and the anchor with -1, -2 for the repeats, which Gitea leaves without their own.
     pub slug: String,
-    /// An ATX heading's line, trimmed, as `kit replace --section` names it; None for setext.
+    /// An ATX heading's line, trimmed, as `kit replace --section` names it, a list marker or
+    /// `>` before it included; None for setext.
     pub written: Option<String>,
     /// The byte offset and number (from 1) of the heading's first line.
     pub start: usize,
@@ -213,6 +214,10 @@ pub fn outline(text: &str) -> Vec<Heading> {
     let mut paragraph: Option<(usize, Vec<&str>)> = None;
     // Inside a list, quote, table or HTML block, whose lines start no paragraph.
     let mut block = false;
+    // Inside an HTML block, which runs to a blank line and has no Markdown.
+    let mut html = false;
+    // The labels of reference definitions, which make `[text][label]` a link.
+    let mut labels: HashSet<String> = HashSet::new();
     let mut offset = 0;
     for (index, line) in text.split_inclusive('\n').enumerate() {
         let at = offset;
@@ -237,7 +242,10 @@ pub fn outline(text: &str) -> Vec<Heading> {
             continue;
         }
         if trimmed.trim_start().is_empty() {
-            (paragraph, block) = (None, false);
+            (paragraph, block, html) = (None, false, false);
+            continue;
+        }
+        if html {
             continue;
         }
         let Some(text) = unindented else {
@@ -263,6 +271,22 @@ pub fn outline(text: &str) -> Vec<Heading> {
         if let Some((level, title)) = heading(text) {
             found.push((level, title.to_owned(), at, Some(text.to_owned())));
             (paragraph, block) = (None, false);
+            continue;
+        }
+        if let Some((level, title)) = contained(text).and_then(heading) {
+            found.push((level, title.to_owned(), at, Some(text.to_owned())));
+            (paragraph, block) = (None, true);
+            continue;
+        }
+        if paragraph.is_none()
+            && let Some(label) = text.strip_prefix('[').and_then(|rest| rest.split_once("]:"))
+            && !label.0.trim().is_empty()
+        {
+            labels.insert(label.0.trim().to_lowercase());
+            continue;
+        }
+        if html_block(text) {
+            (paragraph, block, html) = (None, true, true);
             continue;
         }
         if let Some(level) = underline(text)
@@ -292,7 +316,8 @@ pub fn outline(text: &str) -> Vec<Heading> {
     let mut headings: Vec<Heading> = Vec::with_capacity(found.len());
     for (index, (level, written_title, start, written)) in found.iter().enumerate() {
         let (title, id) = attributes(written_title);
-        let anchor = id.unwrap_or_else(|| anchor(&plain(&title)));
+        let shown = plain(&title, &labels);
+        let anchor = id.unwrap_or_else(|| anchor(&shown));
         let next = found[index + 1..].iter().find(|other| other.0 <= *level);
         let end = trim(*start, next.map_or(text.len(), |other| other.2));
         used.insert(anchor.clone());
@@ -345,6 +370,85 @@ fn breaks(text: &str) -> bool {
         && marks.iter().all(|&b| b == marks[0])
 }
 
+/// What follows the list markers and `>`s `text` starts with; None when it starts with none.
+fn contained(text: &str) -> Option<&str> {
+    let mut rest = text;
+    loop {
+        let bytes = rest.as_bytes();
+        let digits = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let marker = match bytes.first() {
+            Some(b'>') => 1,
+            Some(b'-' | b'*' | b'+') if bytes.get(1) == Some(&b' ') => 2,
+            _ if (1..=9).contains(&digits)
+                && matches!(bytes.get(digits), Some(b'.' | b')'))
+                && bytes.get(digits + 1) == Some(&b' ') =>
+            {
+                digits + 2
+            }
+            _ => break,
+        };
+        rest = rest[marker..].trim_start_matches(' ');
+    }
+    (rest.len() < text.len()).then_some(rest)
+}
+
+/// Whether `text` opens an HTML block, by CommonMark's rules: a block-level tag such as
+/// `<div>` or `</details>`, `<script>`, `<pre>` or `<style>`, or any tag alone on its line.
+fn html_block(text: &str) -> bool {
+    const BLOCK: [&str; 37] = [
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "body",
+        "center",
+        "dd",
+        "details",
+        "dialog",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "iframe",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "script",
+        "section",
+        "style",
+        "summary",
+        "table",
+    ];
+    const MORE: [&str; 8] = ["tbody", "td", "textarea", "tfoot", "th", "thead", "tr", "ul"];
+    let Some(rest) = text.strip_prefix('<') else { return false };
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let name: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
+    if name.is_empty() || !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    let after = rest[name.len()..].chars().next();
+    let ends = after.is_none_or(|c| c == '>' || c == '/' || c.is_whitespace());
+    ends && (BLOCK.contains(&lower.as_str())
+        || MORE.contains(&lower.as_str())
+        || (text.ends_with('>') && text.matches('<').count() == 1))
+}
+
 /// Whether `text` opens a block whose lines start no paragraph: a list item, a quote, an HTML
 /// block or a table's delimiter row.
 fn opens_block(text: &str) -> bool {
@@ -359,7 +463,6 @@ fn opens_block(text: &str) -> bool {
             && matches!(bytes.get(digits), Some(b'.' | b')'))
             && spaced(digits + 1))
         || bytes[0] == b'>'
-        || (bytes[0] == b'<' && bytes.get(1).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/'))
         || table
 }
 
@@ -396,18 +499,19 @@ pub fn anchor(plain: &str) -> String {
 }
 
 /// The text Gitea shows for inline Markdown: code spans' content, a link's text without its
-/// target, no images, raw HTML or emphasis marks, entities and escapes resolved.
-pub fn plain(inline: &str) -> String {
+/// target, no images, raw HTML or emphasis marks, entities and escapes resolved. `labels` are
+/// the file's reference definitions, without which `[text][label]` is no link.
+fn plain(inline: &str, labels: &HashSet<String>) -> String {
     let chars: Vec<char> = inline.chars().collect();
     let mut out = Vec::new();
-    inline_text(&chars, &mut out);
+    inline_text(&chars, labels, &mut out);
     drop_emphasis(&mut out);
     out.into_iter().map(|(c, _)| c).collect()
 }
 
 /// The characters `chars` shows, each with whether it is literal: escaped, or in code, so
 /// never an emphasis mark.
-fn inline_text(chars: &[char], out: &mut Vec<(char, bool)>) {
+fn inline_text(chars: &[char], labels: &HashSet<String>, out: &mut Vec<(char, bool)>) {
     let mut at = 0;
     while at < chars.len() {
         let c = chars[at];
@@ -434,16 +538,16 @@ fn inline_text(chars: &[char], out: &mut Vec<(char, bool)>) {
                     }
                 }
             }
-            '!' if chars.get(at + 1) == Some(&'[') => match link(chars, at + 1) {
+            '!' if chars.get(at + 1) == Some(&'[') => match link(chars, at + 1, labels) {
                 Some((_, after)) => at = after,
                 None => {
                     out.push(('!', false));
                     at += 1;
                 }
             },
-            '[' => match link(chars, at) {
+            '[' => match link(chars, at, labels) {
                 Some((close, after)) => {
-                    inline_text(&chars[at + 1..close], out);
+                    inline_text(&chars[at + 1..close], labels, out);
                     at = after;
                 }
                 None => {
@@ -468,7 +572,7 @@ fn inline_text(chars: &[char], out: &mut Vec<(char, bool)>) {
             }
             '&' => match entity(&chars[at..]) {
                 Some((decoded, len)) => {
-                    out.push((decoded, true));
+                    out.extend(decoded.map(|c| (c, true)));
                     at += len;
                 }
                 None => {
@@ -487,12 +591,19 @@ fn inline_text(chars: &[char], out: &mut Vec<(char, bool)>) {
 }
 
 /// The link that opens at `chars[open]`, a `[`: the index of its `]` and of the character
-/// after its `(target)` or `[label]`; None when the brackets are not followed by either.
-fn link(chars: &[char], open: usize) -> Option<(usize, usize)> {
+/// after its `(target)` or its `[label]` that `labels` defines; None for any other brackets.
+fn link(chars: &[char], open: usize, labels: &HashSet<String>) -> Option<(usize, usize)> {
     let close = matching(chars, open, '[', ']')?;
     match chars.get(close + 1) {
         Some('(') => Some((close, matching(chars, close + 1, '(', ')')? + 1)),
-        Some('[') => Some((close, matching(chars, close + 1, '[', ']')? + 1)),
+        Some('[') => {
+            let end = matching(chars, close + 1, '[', ']')?;
+            let label: String = match end == close + 2 {
+                true => chars[open + 1..close].iter().collect(),
+                false => chars[close + 2..end].iter().collect(),
+            };
+            labels.contains(&label.trim().to_lowercase()).then_some((close, end + 1))
+        }
         _ => None,
     }
 }
@@ -540,8 +651,9 @@ fn html_tag(inner: &str) -> bool {
 }
 
 /// The character an HTML entity at the start of `chars` stands for, and its length; None for
-/// text that is no entity kit knows.
-fn entity(chars: &[char]) -> Option<(char, usize)> {
+/// text that is no entity. A named entity kit does not know stands for nothing: most are
+/// punctuation, which an anchor drops.
+fn entity(chars: &[char]) -> Option<(Option<char>, usize)> {
     let end = chars.iter().take(34).position(|&c| c == ';')?;
     let name: String = chars[1..end].iter().collect();
     let decoded = match name.as_str() {
@@ -551,6 +663,9 @@ fn entity(chars: &[char]) -> Option<(char, usize)> {
         "quot" => '"',
         "apos" => '\'',
         "nbsp" => '\u{a0}',
+        _ if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            return Some((None, end + 1));
+        }
         _ => {
             let number = name.strip_prefix('#')?;
             let code = match number.strip_prefix(['x', 'X']) {
@@ -560,7 +675,7 @@ fn entity(chars: &[char]) -> Option<(char, usize)> {
             char::from_u32(code)?
         }
     };
-    Some((decoded, end + 1))
+    Some((Some(decoded), end + 1))
 }
 
 /// Drops the runs of `_` that open and close emphasis, by CommonMark's flanking rules: a run
@@ -599,5 +714,27 @@ fn drop_emphasis(out: &mut Vec<(char, bool)>) {
     dropped.sort_unstable();
     for &(from, to) in dropped.iter().rev() {
         out.drain(from..to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outline;
+
+    /// The spans `kit replace --section` overwrites: no heading in front matter, a fence or an
+    /// HTML block, a setext heading starts at its paragraph, and a section ends before the
+    /// next heading of its level without its trailing blank lines.
+    #[test]
+    fn sections_end_at_the_next_heading_gitea_renders() {
+        let text = "---\n# yaml\n---\n# A\n\n```\n# code\n```\n<div>\n# html\n</div>\n\n\
+                    ## B\ntext\n\nSetext\nC\n---\n\n- # D\n";
+        let headings = outline(text);
+        let found: Vec<(usize, &str, &str)> = headings
+            .iter()
+            .map(|h| (h.level, h.title.as_str(), text[h.start..h.end].lines().last().unwrap()))
+            .collect();
+        let expected =
+            [(1, "A", "---"), (2, "B", "text"), (2, "Setext C", "---"), (1, "D", "- # D")];
+        assert_eq!(found, expected);
     }
 }
