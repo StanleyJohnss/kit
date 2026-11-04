@@ -194,13 +194,15 @@ fn by_anchor(
             return Err(usage(format!("{raw}: no such file{near}")));
         }
     };
-    // The anchor as written, then in any case, then without Gitea's `user-content-` prefix.
+    // The anchor as written, then in any case, then without Gitea's `user-content-` prefix;
+    // a heading without an anchor has none to match.
     let bare = anchor.strip_prefix("user-content-");
+    let named = |heading: &Heading| !heading.slug.is_empty();
     let found = [
-        matches(library, &files, |heading| heading.slug == anchor),
-        matches(library, &files, |heading| same(&heading.slug, anchor)),
-        matches(library, &files, |heading| bare.is_some_and(|bare| heading.slug == bare)),
-        matches(library, &files, |heading| bare.is_some_and(|bare| same(&heading.slug, bare))),
+        matches(library, &files, |h| named(h) && h.slug == anchor),
+        matches(library, &files, |h| named(h) && same(&h.slug, anchor)),
+        matches(library, &files, |h| named(h) && bare.is_some_and(|bare| h.slug == bare)),
+        matches(library, &files, |h| named(h) && bare.is_some_and(|bare| same(&h.slug, bare))),
     ];
     let found = found.into_iter().find(|found| !found.is_empty()).unwrap_or_default();
     pick(library, &files, found, raw, anchor, |heading| heading.slug.clone())
