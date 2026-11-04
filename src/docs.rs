@@ -18,8 +18,10 @@ use crate::markdown::{self, Heading};
 use crate::output::{missing, print_json, usage};
 use crate::project::{absolute, home};
 
+mod check;
 mod find;
 mod refs;
+mod rules;
 mod show;
 
 #[derive(clap::Subcommand)]
@@ -29,6 +31,11 @@ pub enum Command {
     Show(show::ShowArgs),
     /// Find the sections that hold every word of a query, best first.
     Find(find::FindArgs),
+    /// Print the doc sections that `[[docs.rule]]` in kit.toml ties to changed files or PATHs.
+    #[command(name = "for")]
+    For(rules::ForArgs),
+    /// Check the docs' relative links and anchors, the `[[docs.rule]]`s and the size limits.
+    Check(check::CheckArgs),
     /// Print the map of the docs: each file, its headings, their refs, lines and sizes.
     Toc(TocArgs),
 }
@@ -74,6 +81,30 @@ pub struct DocsConfig {
     /// Globs of paths, from the project root, that searches, maps and checks leave out.
     #[serde(default)]
     exclude: Vec<String>,
+    /// The bytes a doc may have, for `check`: one number, or a table of globs to numbers in
+    /// which the first glob that matches counts.
+    max_file: Option<MaxFile>,
+    /// The bytes a section's own text may have, for `check`.
+    max_section: Option<u64>,
+    /// The sections that apply to changes of paths, for `for`.
+    #[serde(default)]
+    rule: Vec<Rule>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MaxFile {
+    All(u64),
+    By(toml::Table),
+}
+
+/// `[[docs.rule]]`: a section, the path globs whose changes it applies to, and a note.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    section: String,
+    paths: Vec<String>,
+    note: Option<String>,
 }
 
 /// The docs a project has without `[docs] paths`.
@@ -83,6 +114,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Show(args) => show::run(ctx, args),
         Command::Find(args) => find::run(ctx, args),
+        Command::For(args) => rules::run(ctx, args),
+        Command::Check(args) => check::run(ctx, args),
         Command::Toc(args) => toc(ctx, args),
     }
 }
@@ -176,7 +209,23 @@ impl Docs {
 
     /// The Markdown files at or under `path`, from the project root, without excluded ones.
     fn markdown_under(&self, path: &str) -> Result<Vec<String>> {
-        let mut files = match (&self.at, self.git) {
+        let mut files = self.files_under(path)?;
+        // A name with a line break would split `git cat-file --batch`'s requests.
+        files.retain(|file| {
+            is_markdown(file) && !file.contains('\n') && !self.exclude.is_match(file)
+        });
+        Ok(files)
+    }
+
+    /// Every file of the project, as git lists them, for the masks of `[[docs.rule]]`.
+    fn all_files(&self) -> Result<Vec<String>> {
+        self.files_under(".")
+    }
+
+    /// The files at or under `path`, from the project root: tracked and untracked ones git
+    /// does not ignore, or those of `--at`'s commit, or outside git the ones on disk.
+    fn files_under(&self, path: &str) -> Result<Vec<String>> {
+        let mut files: Vec<String> = match (&self.at, self.git) {
             (Some((_, sha)), _) => {
                 let out = self.git(&["ls-tree", "-r", "-z", sha, "--", path])?;
                 let entries = out.split(|&byte| byte == 0).filter(|entry| !entry.is_empty());
@@ -202,10 +251,6 @@ impl Docs {
             }
             (None, false) => walk(&self.root, &self.root.join(path)),
         };
-        // A name with a line break would split `git cat-file --batch`'s requests.
-        files.retain(|file| {
-            is_markdown(file) && !file.contains('\n') && !self.exclude.is_match(file)
-        });
         files.sort();
         files.dedup();
         Ok(files)
