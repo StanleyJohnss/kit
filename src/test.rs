@@ -934,7 +934,7 @@ fn dirs(base: &Path) -> io::Result<Vec<RunDir>> {
 
 /// The base, its merge base with HEAD and the files changed against that: commits, staged and
 /// unstaged changes (both names of a rename) and untracked files, relative to the root.
-fn changed(root: &Path, base: Option<&str>) -> Result<(String, String, Vec<String>)> {
+pub fn changed(root: &Path, base: Option<&str>) -> Result<(String, String, Vec<String>)> {
     let base = match base {
         Some(base) => base.to_owned(),
         None => default_branch(root)?,

@@ -199,3 +199,81 @@ answers "where is this described" in one call, instead of `rg` over the docs fol
 - `--json` prints `results` (`ref`, `path`, `from`, `to`, `bytes`, `headings`, `lines` with
   `line` and `text`), `matched`, `files`, `more`, `closest`, `missing`, and `shown` as
   `kit docs show --json` prints it, or null.
+
+## kit docs for --changed | PATH...
+
+**`kit docs for (--changed [--base REF] | PATH...) [--show] [--at REF] [--max-bytes N]`** prints
+the documented rules that apply to a change, so an agent reads them before writing the code
+rather than meeting them in review, and an orchestrator puts them into a brief. acme-dashboard's
+rules on the «ты» form, the date style and Russian plural forms were broken in code and caught
+only in review.
+
+- A project ties sections to path globs in `[[docs.rule]]` of kit.toml, as `[test.NAME] paths`
+  ties test stages to paths: `section` is any REF, `paths` globs from the project root (`*`
+  within a folder, `**` across folders), and `note` an optional line `for` prints with it. As
+  an array of tables, or `rule = [{ ... }, ...]` in `[docs]`:
+
+  ```toml
+  [[docs.rule]]
+  section = "docs/architecture.md#user-facing-text"
+  paths = ["frontend/src/**/*.tsx", "frontend/src/**/copy.ts"]
+  note = "«ты» for members, the date style, Russian plural forms"
+  ```
+
+- `--changed` takes the files `kit test --changed` takes: changed since the merge base with
+  origin's default branch, or `--base REF`, uncommitted and untracked ones included. PATHs name
+  files instead, existing or not, from the current directory.
+- Each section that applies prints once, with its ref, its size and its note, then a line per
+  glob that matched, with the files it matched; the last line counts the sections and files:
+
+  ```
+  $ kit docs for src/docs/check.rs src/main.rs
+  docs/commands.md#common-flags-and-files  16.5 KB  what the commands share
+    src/main.rs: src/main.rs
+  docs/commands/docs.md  12.9 KB
+    src/docs/**: src/docs/check.rs
+  2 sections for 2 files
+  ```
+
+- `--show` prints their text, as `kit docs show` prints it, under the same limit.
+- Without `[[docs.rule]]` it says so and where they go, and exits 2; a rule whose section
+  names nothing exits 2 when one of its globs matches. When no rule applies it says so and
+  exits 0. `--json` prints `files`, `sections` (`ref`, `bytes`, `note`, `matched` with `mask`
+  and `files`) and `shown`.
+- toolkit is its first user: each command's module brings up the docs/commands/ file that
+  defines the command, which AGENTS.md says changes in the same PR.
+
+## kit docs check
+
+**`kit docs check [--at REF]`** keeps the docs addressable, as a `kit test` stage or on demand.
+It reads the project's docs (with `--at`, as they are in that commit) and prints one line per
+problem, `PATH:LINE: reason`:
+
+- a relative Markdown link or image whose file does not exist or that climbs above the
+  project (links in raw HTML are not checked: telling them from text and comments takes an
+  HTML parser); a link with an anchor into a Markdown file, `#anchor`
+  within a file included, that no heading and no HTML `id` or `name` there has in Gitea, with
+  the closest anchors. Gitea compares anchors in their case, so `#INSTALL` misses `## Install`
+  (`kit docs show` is lenient there), and puts `user-content-` before every id, so a link may
+  carry it. A link to a repeated heading's `-1` is a problem too: Gitea gives the repeat no
+  anchor of its own, so the link opens the first. Links resolve from the doc's folder, `/path`
+  and Gitea's `/:media/` and `/:raw/` forms from the project root, percent-encoding decoded; a
+  link with a `?query` opens another view, such as the source, so only its file counts, and
+  `?q` alone opens the doc's folder;
+- a `[[docs.rule]]` whose section does not resolve, or a glob of it that matches no path of
+  the project as git lists them (symlinks and submodules included), at its line in kit.toml;
+- when `[docs]` sets them, a file over `max_file` bytes, and a section whose own text, up to
+  its first subheading, is over `max_section` bytes (subheadings make its parts addressable).
+  `max_file` is a number, or a table of globs to numbers in which the first glob that matches
+  a path counts: `max_file = { "AGENTS.md" = 10000, "**" = 40000 }`.
+
+A glob that does not parse and a `max_file` that is not a number of bytes exit 2 before the
+check reports anything. Links into excluded paths are not followed, and URLs with a scheme, `mailto:` included, are
+left to `kit site check`. Links in code are none, since kit reads links with the same
+CommonMark parser as headings. The last line counts the problems, files and relative links;
+kit exits 1 when there are problems, else 0. `--json` prints `files`, `links` and `problems`
+(`at`, `problem`). On acme-dashboard at origin/main it finds no problem in 27 files and 493
+relative links.
+
+toolkit's `[test.docs]` stage runs `cargo run --quiet -- docs check` (the branch's own kit) with
+`max_file` holding AGENTS.md "Process"'s limits, instead of the `wc` script before it.

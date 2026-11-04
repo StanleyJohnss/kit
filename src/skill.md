@@ -43,7 +43,7 @@ instead of a scratch script (a `js` step or `on-open`, `[page] init` and `setup`
 - `kit film stills FILM --at T,... | --every S [--sheet]`: frames of the scene without rendering the video.
 - `kit film sound FILM [--out F.m4a | --measure] [--music F | --no-music]`: the soundtrack alone, or its loudness and true peak.
 - `kit film look MP4|URL --at T,... | --every S [--crop X,Y,W,H] [--zoom F] [--sheet]`: frames of a video file or URL, instead of ffmpeg frame extraction.
-- `kit film music FILE... [--near S]`: tempo, drop and beat offset of a track, for a film's music settings.
+- `kit film music FILE... [--near S]`: a track's tempo, drop and beat offset.
 - `kit film probe MP4 [--sources PATH,...]`: size, fps, codecs, loudness, black and frozen spans, and whether a source is newer.
 - `kit film web MP4 --profile 16x9|9x16|clip | --size WxH [--crf N] [--poster T [--poster-out F]]`: an encode for a site.
 
@@ -64,7 +64,9 @@ instead of a scratch script (a `js` step or `on-open`, `[page] init` and `setup`
 - `kit docs show REF... [--no-sub]`: sections by link target (`docs/a.md#x`, `a.md#x`, `#x`), heading, `PATH:LINE` or `PATH:FROM-TO`, instead of heading scans and `sed -n`; brief subagents with refs.
 - `kit docs find QUERY... [--show [N]] [--limit 5] [--in PATH]`: the sections holding every word (prefixes, `a|b`), best first, instead of `rg` over docs.
 - `kit docs toc [PATH...] [--depth N]`: the map of the docs, a file or a folder: headings, refs, lines, sizes.
-- `--at REF` and `--max-bytes N` on `kit docs show`, `find` and `toc`: the docs as in a commit (`origin/main`), and the 16 KB limit; a cut text ends with the command for the rest, `toc` marks larger sections.
+- `kit docs for --changed [--base REF] | PATH... [--show]`: the sections `[[docs.rule]]` ties to changed files, to read before coding.
+- `kit docs check`: broken links and anchors, dead `[[docs.rule]]`s, docs over `[docs]` limits; exits 1 on problems.
+- `--at REF` on `kit docs show`, `find`, `toc`, `for` and `check`, `--max-bytes N` on all but `check`: the docs as in a commit (`origin/main`); the 16 KB limit, whose cut ends in the command for the rest.
 - `kit doctor`: the programs kit finds, the project and the output directory.
 - `kit skill`: this text, from the kit that runs it.
 
