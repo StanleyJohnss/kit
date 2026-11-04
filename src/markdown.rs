@@ -259,7 +259,9 @@ pub fn outline(text: &str) -> Vec<Heading> {
             }
             Event::End(TagEnd::Heading(_)) => {
                 if let Some(heading) = open.take() {
-                    let title = heading.title.trim().to_owned();
+                    // An inline element that spans lines keeps its line breaks in its source.
+                    let title = heading.title.lines().map(str::trim).collect::<Vec<_>>();
+                    let title = title.join(" ").trim().to_owned();
                     let first = text[heading.line..].lines().next().unwrap_or_default().trim();
                     let name = match (heading.contained, heading.setext) {
                         (true, _) => None,
