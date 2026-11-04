@@ -63,7 +63,7 @@ instead of a scratch script (a `js` step or `on-open`, `[page] init` and `setup`
 - `kit replace DOC.md --section '## Heading' --new-file F`: a Markdown section, heading included.
 - `kit docs show REF... [--no-sub]`: sections by a link's target (`docs/a.md#x`, `a.md#x`, `#x`), a heading, `PATH:LINE` or `PATH:FROM-TO`, instead of heading scans and `sed -n` ranges; brief subagents with refs.
 - `kit docs toc [PATH...] [--depth N]`: the map of the docs, a file or a folder: headings with their refs, lines and sizes.
-- `--at REF` and `--max-bytes N` on `kit docs show` and `toc`: the docs in a commit such as `origin/main`, and the text limit (16 KB), past which kit prints the command for the rest.
+- `--at REF` and `--max-bytes N` on `kit docs show` and `toc`: the docs as in a commit (`origin/main`), and the 16 KB limit; `show` ends a cut with the command for the rest, `toc` marks larger sections.
 - `kit doctor`: the programs kit finds, the project and the output directory.
 - `kit skill`: this text, from the kit that runs it.
 

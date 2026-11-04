@@ -62,7 +62,7 @@ struct Sub {
 }
 
 #[derive(Serialize)]
-struct Report {
+pub struct Report {
     sections: Vec<Shown>,
     /// The command that prints what the limit left out, and its size.
     rest: Option<String>,
@@ -79,20 +79,44 @@ pub fn run(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             targets.push(target);
         }
     }
+    let report = emit(&docs, &library, &targets, args.no_sub, !ctx.json)?;
+    if ctx.json {
+        return print_json(&report);
+    }
+    Ok(())
+}
+
+/// Prints the texts `targets` name under the limit, unless `quiet`, and returns them as
+/// `--json` gives them.
+pub fn emit(
+    docs: &Docs,
+    library: &Library,
+    targets: &[Target],
+    no_sub: bool,
+    print: bool,
+) -> Result<Report> {
     let limit = docs.limit as usize;
     let mut pieces: Vec<Piece> =
-        targets.iter().map(|&target| piece(&library, target, args.no_sub, limit)).collect();
-    // A section and one of its subsections print as the section.
-    let inside = |inner: &Piece, outer: &Piece| {
+        targets.iter().map(|&target| piece(library, target, no_sub, limit)).collect();
+    // A section and one of its subsections, or lines inside it, print as the section; two
+    // pieces of the same span, as the first.
+    let within = |inner: &Piece, outer: &Piece| {
         !inner.map
             && !outer.map
             && inner.doc == outer.doc
             && outer.from <= inner.from
             && inner.to <= outer.to
-            && (outer.from, outer.to) != (inner.from, inner.to)
     };
-    let kept: Vec<bool> =
-        pieces.iter().map(|piece| !pieces.iter().any(|other| inside(piece, other))).collect();
+    let kept: Vec<bool> = (0..pieces.len())
+        .map(|at| {
+            let piece = &pieces[at];
+            !pieces.iter().enumerate().any(|(other, outer)| {
+                other != at
+                    && within(piece, outer)
+                    && ((outer.from, outer.to) != (piece.from, piece.to) || other < at)
+            })
+        })
+        .collect();
     let mut keep = kept.into_iter();
     pieces.retain(|_| keep.next().unwrap_or(true));
 
@@ -106,29 +130,41 @@ pub fn run(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         let map = piece.map.then(|| map(doc, room, limit));
         let text = map.as_deref().unwrap_or(&doc.text[piece.from..piece.to]);
         if !rest.is_empty() || (printed > 0 && printed + piece.header.len() + 1 > limit) {
-            rest.push(piece.reference.clone());
+            rest.push(docs.stable(&piece.reference));
             left += text.len();
             continue;
         }
         printed += piece.header.len() + 1;
-        // Whole lines that fit what the limit leaves, at least one, so the rest moves on.
+        // The whole lines that fit what the limit leaves, the first one at least, so the rest
+        // moves on; `taken` counts the line break after the last of them. A map is never cut.
         let room = limit.saturating_sub(printed);
-        let cut = match text.len() < room {
+        let taken = match piece.map || text.len() < room {
             true => text.len(),
-            false => match text.as_bytes()[..room].iter().rposition(|&byte| byte == b'\n') {
-                Some(at) => at,
-                None if index == 0 => text.find('\n').unwrap_or(text.len()),
-                None => 0,
-            },
+            false => {
+                let fit = text.as_bytes()[..room].iter().rposition(|&byte| byte == b'\n');
+                match fit.map(|at| at + 1) {
+                    Some(taken) => taken,
+                    None if index == 0 => text.find('\n').map_or(text.len(), |at| at + 1),
+                    None => 0,
+                }
+            }
+        };
+        if taken == 0 && !text.is_empty() {
+            // Not even a line of it fits after the pieces before it.
+            printed -= piece.header.len() + 1;
+            rest.push(docs.stable(&piece.reference));
+            left += text.len();
+            continue;
+        }
+        let cut = match taken < text.len() {
+            true => taken - 1,
+            false => text.len(),
         };
         printed += cut + 1;
-        if cut < text.len() {
-            let next = piece.first + text[..cut].matches('\n').count() + usize::from(cut > 0);
-            rest.push(match piece.map {
-                true => piece.reference.clone(),
-                false => format!("{}:{next}-{}", doc.path, piece.last),
-            });
-            left += text.len() - cut;
+        if taken < text.len() {
+            let next = piece.first + text[..taken].matches('\n').count();
+            rest.push(docs.stable(&format!("{}:{next}-{}", doc.path, piece.last)));
+            left += text.len() - taken;
         }
         let chain = refs::chain(doc, piece.first);
         shown.push(Shown {
@@ -149,21 +185,16 @@ pub fn run(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             cut: cut < text.len(),
             map: piece.map,
         });
-        if !ctx.json {
+        if print {
             println!("{}", piece.header);
-            if cut > 0 {
-                println!("{}", &text[..cut]);
-            }
+            println!("{}", &text[..cut]);
         }
     }
-    let rest = (!rest.is_empty()).then(|| command(&docs, &args, &rest));
-    if ctx.json {
-        return print_json(&Report { sections: shown, rest, left_bytes: left });
-    }
-    if let Some(rest) = rest {
+    let rest = (!rest.is_empty()).then(|| command(docs, no_sub, &rest));
+    if print && let Some(rest) = &rest {
         println!("[cut at the {} limit, {} left: {rest}]", size(limit), size(left));
     }
-    Ok(())
+    Ok(Report { sections: shown, rest, left_bytes: left })
 }
 
 /// What a target prints, with its header line.
@@ -293,10 +324,10 @@ fn subsections(doc: &Doc, piece: &Piece) -> Vec<usize> {
 
 /// The `kit docs show` command that prints `refs`, with the flags of this call that change
 /// what it prints.
-fn command(docs: &Docs, args: &ShowArgs, refs: &[String]) -> String {
+fn command(docs: &Docs, no_sub: bool, refs: &[String]) -> String {
     let mut words = vec!["kit docs show".to_owned()];
     words.extend(refs.iter().map(|reference| quote(reference)));
-    if args.no_sub {
+    if no_sub {
         words.push("--no-sub".to_owned());
     }
     if let Some((at, _)) = &docs.at {
@@ -305,18 +336,27 @@ fn command(docs: &Docs, args: &ShowArgs, refs: &[String]) -> String {
     if docs.limit != LIMIT {
         words.push(format!("--max-bytes {}", docs.limit));
     }
-    if !docs.inside() {
+    let real = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let here = crate::project::Project::find(&docs.cwd).map(|project| real(&project.root));
+    if here != Some(real(&docs.root)) {
         words.push(format!("--project {}", quote(&docs.root.to_string_lossy())));
     }
     words.join(" ")
 }
 
-/// `word` as one shell word: as it is when it holds only safe characters, else in single
-/// quotes.
+/// `word` as one shell word that a shell leaves as it is: unquoted when it holds only safe
+/// characters and starts with none a shell expands (`#`, `=`, `~` but `~/`), else in single
+/// quotes; a word starting with `-`, which kit would read as a flag, after `./`.
 pub fn quote(word: &str) -> String {
+    let word = match word.starts_with('-') {
+        true => format!("./{word}"),
+        false => word.to_owned(),
+    };
     let safe = |c: char| c.is_alphanumeric() || "_./:@%+=,-~#".contains(c);
-    match !word.is_empty() && !word.starts_with('#') && word.chars().all(safe) {
-        true => word.to_owned(),
+    let expands =
+        word.starts_with(['#', '=']) || (word.starts_with('~') && !word.starts_with("~/"));
+    match !word.is_empty() && !expands && word.chars().all(safe) {
+        true => word,
         false => format!("'{}'", word.replace('\'', r"'\''")),
     }
 }

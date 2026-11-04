@@ -114,7 +114,7 @@ heading scan and a guessed `sed -n` range.
 
 - Each section opens with one line: the ref, its lines, its size and, when it has
   subsections, its own text's size and its direct subsections' anchors and sizes. Its text
-  follows as it is in the file:
+  follows as it is in the file, without the blank lines and spaces at its end:
 
   ```
   $ kit docs show setup.md#verification --no-sub
@@ -126,7 +126,7 @@ heading scan and a guessed `sed -n` range.
 - `--no-sub` prints each section's own text, up to its first subheading, for a large section
   whose parts the agent picks from.
 - Several REFs print in the order given, under one limit, each section once; a section and
-  one of its subsections, or a line range inside it, print as the section. An orchestrator
+  one of its subsections, or a line range inside it or equal to it, print as the section. An orchestrator
   passes the exact rules to a subagent or a Codex consult this way
   (`kit docs show AGENTS.md#checks setup.md#verification`), instead of "read AGENTS.md and the
   docs".
@@ -138,9 +138,12 @@ heading scan and a guessed `sed -n` range.
   Migrations and schema state > Add a migration > Invitation account storage`. A range past
   the end stops at the last line; one that starts past it exits 2.
 - The text stops at `--max-bytes` (16384 by default) at a line end, at least one line printed;
-  the last line then says how much is left and gives the command that prints the rest, with
+  a section that does not fit at all after others waits for the rest, and a map is never cut.
+  The last line then says how much is left and gives the command that prints the rest, with
   the flags that change what it prints (`--no-sub`, `--at`, `--max-bytes`, and `--project`
-  when the current directory is outside the project):
+  when the current directory's own project is another). Its refs name the same files from the
+  current directory: a path that names another file there is absolute, one that starts with
+  `-` gets `./`, and a word a shell would expand is quoted:
   `[cut at the 16.0 KB limit, 7.6 KB left: kit docs show docs/operations/deployment.md:257-358]`.
   Nothing is cut silently.
 - `--json` prints `sections`, each with `ref`, `path`, `from`, `to`, `bytes`, `headings` (the
