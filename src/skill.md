@@ -64,7 +64,7 @@ instead of a scratch script (a `js` step or `on-open`, `[page] init` and `setup`
 - `kit docs show REF... [--no-sub]`: sections by link target (`docs/a.md#x`, `a.md#x`, `#x`), heading, `PATH:LINE` or `PATH:FROM-TO`, instead of heading scans and `sed -n`; brief subagents with refs.
 - `kit docs find QUERY... [--show [N]] [--limit 5] [--in PATH]`: the sections holding every word (prefixes, `a|b`), best first, instead of `rg` over docs.
 - `kit docs toc [PATH...] [--depth N]`: the map of the docs, a file or a folder: headings, refs, lines, sizes.
-- `--at REF` and `--max-bytes N` on `kit docs show`, `find` and `toc`: the docs as in a commit (`origin/main`), and the text limit (16 KB), past which kit prints the command for the rest.
+- `--at REF` and `--max-bytes N` on `kit docs show`, `find` and `toc`: the docs as in a commit (`origin/main`), and the 16 KB limit; a cut text ends with the command for the rest, `toc` marks larger sections.
 - `kit doctor`: the programs kit finds, the project and the output directory.
 - `kit skill`: this text, from the kit that runs it.
 

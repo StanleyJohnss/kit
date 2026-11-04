@@ -271,6 +271,18 @@ impl Docs {
         })
     }
 
+    /// A ref printed from the project root, made to name the same file when run again from the
+    /// current directory, where the same relative path may name another file: absolute then.
+    fn stable(&self, reference: &str) -> String {
+        let path = reference.split(['#', ':']).next().unwrap_or(reference);
+        let (here, there) = (self.cwd.join(path), self.root.join(path));
+        let real = |path: &Path| path.canonicalize().ok();
+        match self.inside() && real(&here).is_some() && real(&here) != real(&there) {
+            true => format!("{}{}", there.display(), &reference[path.len()..]),
+            false => reference.to_owned(),
+        }
+    }
+
     /// Whether the current directory lies in the project, symlinks resolved.
     fn inside(&self) -> bool {
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
@@ -572,7 +584,7 @@ impl Doc {
             let bytes = heading.end - heading.start;
             let over = if bytes > limit { ", over the limit" } else { "" };
             let name = match Doc::name(heading) {
-                name if name.chars().count() > LONG => String::new(),
+                _ if heading.slug.chars().count() > LONG => String::new(),
                 name => format!("{name}  "),
             };
             map.push(format!(

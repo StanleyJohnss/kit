@@ -92,8 +92,7 @@ pub fn resolve(docs: &Docs, library: &mut Library, raw: &str) -> Result<Target> 
         return by_heading(docs, library, title, Some(hashes), raw);
     }
     if let Some((path, anchor)) = text.split_once('#') {
-        let anchor = percent_decode_str(anchor).decode_utf8_lossy();
-        let anchor = anchor.strip_prefix("user-content-").unwrap_or(&anchor).to_lowercase();
+        let anchor = percent_decode_str(anchor).decode_utf8_lossy().into_owned();
         if path.is_empty() {
             return by_anchor(docs, library, None, &anchor, raw);
         }
@@ -195,8 +194,21 @@ fn by_anchor(
             return Err(usage(format!("{raw}: no such file{near}")));
         }
     };
-    let found = matches(library, &files, |heading| heading.slug.to_lowercase() == anchor);
+    // The anchor as written, then in any case, then without Gitea's `user-content-` prefix.
+    let bare = anchor.strip_prefix("user-content-");
+    let found = [
+        matches(library, &files, |heading| heading.slug == anchor),
+        matches(library, &files, |heading| same(&heading.slug, anchor)),
+        matches(library, &files, |heading| bare.is_some_and(|bare| heading.slug == bare)),
+        matches(library, &files, |heading| bare.is_some_and(|bare| same(&heading.slug, bare))),
+    ];
+    let found = found.into_iter().find(|found| !found.is_empty()).unwrap_or_default();
     pick(library, &files, found, raw, anchor, |heading| heading.slug.clone())
+}
+
+/// Whether two anchors are the same in any case.
+fn same(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 /// The section under a heading titled `title`, in any case and with or without its marks, at
@@ -215,7 +227,8 @@ fn by_heading(
     let (lower, anchor) = (title.to_lowercase(), markdown::anchor(title));
     let found = matches(library, &files, |heading| {
         level.is_none_or(|level| heading.level == level)
-            && (heading.title.to_lowercase() == lower || heading.anchor == anchor)
+            && (heading.title.to_lowercase() == lower
+                || (!anchor.is_empty() && heading.anchor == anchor))
     });
     pick(library, &files, found, raw, title, |heading| heading.title.clone())
 }
