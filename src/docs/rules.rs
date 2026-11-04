@@ -1,6 +1,8 @@
 //! `kit docs for`: the doc sections `[[docs.rule]]` ties to changed files or named paths, to
 //! read before writing the code rather than meet in review.
 
+use std::path::Path;
+
 use anyhow::Result;
 use serde::Serialize;
 
@@ -73,7 +75,8 @@ pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
         for mask in &rule.paths {
             let set = crate::test::glob_set(std::slice::from_ref(mask))
                 .map_err(|error| usage(format!("[[docs.rule]] paths '{mask}': {error}")))?;
-            let hits: Vec<String> = files.iter().filter(|file| set.is_match(file)).cloned().collect();
+            let hits: Vec<String> =
+                files.iter().filter(|file| set.is_match(file)).cloned().collect();
             if !hits.is_empty() {
                 matched.push(Matched { mask: mask.clone(), files: hits });
             }
@@ -81,9 +84,8 @@ pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
         if matched.is_empty() {
             continue;
         }
-        let target = refs::resolve(&docs, &mut library, &rule.section).map_err(|error| {
-            usage(format!("[[docs.rule]] section {}: {error:#}", rule.section))
-        })?;
+        let target = refs::resolve(&docs, &mut library, &rule.section)
+            .map_err(|error| usage(format!("[[docs.rule]] section {}: {error:#}", rule.section)))?;
         let (reference, bytes) = describe(&library, target);
         match found.iter_mut().find(|(known, _)| *known == target) {
             // A section several rules name prints once, with all their masks.
@@ -107,7 +109,11 @@ pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
         let plural = if files.len() == 1 { "" } else { "s" };
         match sections.len() {
             0 => println!("no [[docs.rule]] applies to the {} file{plural}", files.len()),
-            n => println!("{n} section{} for {} file{plural}", if n == 1 { "" } else { "s" }, files.len()),
+            n => println!(
+                "{n} section{} for {} file{plural}",
+                if n == 1 { "" } else { "s" },
+                files.len()
+            ),
         }
     }
     let shown = match args.show && !targets.is_empty() {
@@ -145,14 +151,19 @@ impl Docs {
     /// lies outside.
     fn relative(&self, path: &str) -> String {
         let full = absolute(&self.cwd.join(path));
-        let real = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        let inside = full.strip_prefix(&self.root).ok().map(std::path::Path::to_path_buf).or_else(|| {
-            real(&full.parent()?.to_path_buf())
-                .join(full.file_name()?)
-                .strip_prefix(real(&self.root))
-                .ok()
-                .map(std::path::Path::to_path_buf)
-        });
-        inside.map_or_else(|| path.to_owned(), |rel| rel.to_string_lossy().into_owned())
+        if let Ok(rel) = full.strip_prefix(&self.root) {
+            return rel.to_string_lossy().into_owned();
+        }
+        // The current directory may reach the root through a symlink: compare real paths.
+        let real = |path: &Path| path.canonicalize().ok();
+        let name = full.file_name().map(Path::new);
+        let resolved = full.parent().and_then(real).zip(name).map(|(dir, name)| dir.join(name));
+        match (resolved, real(&self.root)) {
+            (Some(file), Some(root)) => match file.strip_prefix(&root) {
+                Ok(rel) => rel.to_string_lossy().into_owned(),
+                Err(_) => path.to_owned(),
+            },
+            _ => path.to_owned(),
+        }
     }
 }

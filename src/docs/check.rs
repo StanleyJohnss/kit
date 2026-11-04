@@ -52,7 +52,8 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<()> {
                 continue;
             }
             links += 1;
-            let at = format!("{}:{}", library.docs[file].path, line_of(&library.docs[file], offset));
+            let at =
+                format!("{}:{}", library.docs[file].path, line_of(&library.docs[file], offset));
             if let Some(problem) = link(&docs, &mut library, file, &target)? {
                 problems.push(Problem { at, problem });
             }
@@ -64,9 +65,11 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<()> {
         let toml = toml.unwrap_or_default();
         let place = |needle: &str, after: usize| {
             let quoted = [format!("\"{needle}\""), format!("'{needle}'")];
-            let found = toml.lines().enumerate().skip(after).find(|(_, line)| {
-                quoted.iter().any(|quoted| line.contains(quoted.as_str()))
-            });
+            let found = toml
+                .lines()
+                .enumerate()
+                .skip(after)
+                .find(|(_, line)| quoted.iter().any(|quoted| line.contains(quoted.as_str())));
             found.map_or(after.max(1), |(index, _)| index + 1)
         };
         let repo = docs.all_files()?;
@@ -93,11 +96,11 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<()> {
         }
         for &file in &files {
             let doc = &library.docs[file];
-            if let Some(max) = max_file(config.max_file.as_ref(), &doc.path)? {
-                if doc.text.len() as u64 > max {
-                    let problem = format!("{}, over [docs] max_file {max}", size(doc.text.len()));
-                    problems.push(Problem { at: format!("{}:1", doc.path), problem });
-                }
+            if let Some(max) = max_file(config.max_file.as_ref(), &doc.path)?
+                && doc.text.len() as u64 > max
+            {
+                let problem = format!("{}, over [docs] max_file {max}", size(doc.text.len()));
+                problems.push(Problem { at: format!("{}:1", doc.path), problem });
             }
             let Some(max) = config.max_section else { continue };
             for heading in &doc.headings {
@@ -108,7 +111,8 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<()> {
                         Doc::name(heading),
                         size(own)
                     );
-                    problems.push(Problem { at: format!("{}:{}", doc.path, heading.line), problem });
+                    problems
+                        .push(Problem { at: format!("{}:{}", doc.path, heading.line), problem });
                 }
             }
         }
@@ -119,7 +123,9 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<()> {
             println!("{}: {}", problem.at, problem.problem);
         }
     }
-    let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") };
+    let plural = |n: usize, one: &str, many: &str| {
+        if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") }
+    };
     let summary = format!(
         "{} in {} and {}",
         plural(count, "problem", "problems"),
