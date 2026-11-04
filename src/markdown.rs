@@ -180,9 +180,10 @@ pub struct Heading {
     /// The anchor kit names it by: Gitea's for the first heading of each anchor, which a link
     /// opens, and the anchor with -1, -2 for the repeats, which Gitea leaves without their own.
     pub slug: String,
-    /// An ATX heading's line, trimmed, as `kit replace --section` names it, a list marker or
-    /// `>` before it included; None for setext.
-    pub written: Option<String>,
+    /// How `kit replace --section` names the heading: an ATX heading by its line, trimmed, a
+    /// setext one as `## Title` at its level; None inside a list item or a quote, whose
+    /// markers a replacement would cut.
+    pub name: Option<String>,
     /// The byte offset and number (from 1) of the heading's first line.
     pub start: usize,
     pub line: usize,
@@ -193,24 +194,37 @@ pub struct Heading {
 }
 
 impl Heading {
-    /// Whether `kit replace --section HEADING` names this heading: an ATX heading by its line,
-    /// a setext one as `## Title` at its level.
+    /// Whether `kit replace --section HEADING` names this heading.
     pub fn named(&self, heading: &str) -> bool {
-        match &self.written {
-            Some(line) => line == heading,
-            None => format!("{} {}", "#".repeat(self.level), self.title) == heading,
-        }
+        self.name.as_deref() == Some(heading)
     }
 }
 
-/// A heading the parser is reading: its level, `{#id}`, the start of its first line, the span
-/// of its inline source and its text as shown.
+/// A heading the parser is reading.
 struct Reading {
     level: usize,
+    /// The id of a `{#id}` block.
     id: Option<String>,
+    /// The start of its first line, and whether the heading starts after a list marker or `>`
+    /// there, or spans lines as a setext heading does.
     line: usize,
-    span: Option<(usize, usize)>,
+    contained: bool,
+    setext: bool,
+    /// Its inline source, its text as shown, and how deep in nested inlines the parser is.
+    title: String,
     shown: String,
+    depth: usize,
+}
+
+/// A heading found: its level, title as written, text as shown, `{#id}`, the start of its
+/// first line, and how `kit replace --section` names it.
+struct Found {
+    level: usize,
+    title: String,
+    shown: String,
+    id: Option<String>,
+    start: usize,
+    name: Option<String>,
 }
 
 /// The headings of `text` in order, with their sections, by a CommonMark parser with
@@ -223,8 +237,7 @@ pub fn outline(text: &str) -> Vec<Heading> {
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | Options::ENABLE_HEADING_ATTRIBUTES;
-    // (level, title as written, its text as shown, explicit id, start of its first line)
-    let mut found: Vec<(usize, String, String, Option<String>, usize)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     let mut open: Option<Reading> = None;
     // How deep in an image the parser is, whose alt text Gitea leaves out of the anchor.
     let mut image = 0;
@@ -232,36 +245,49 @@ pub fn outline(text: &str) -> Vec<Heading> {
         match &event {
             Event::Start(Tag::Heading { level, id, .. }) => {
                 let line = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
-                let id = id.as_ref().map(|id| id.to_string());
                 open = Some(Reading {
                     level: *level as usize,
-                    id,
+                    id: id.as_ref().map(|id| id.to_string()),
                     line,
-                    span: None,
+                    contained: !text[line..range.start].trim().is_empty(),
+                    setext: text[range.clone()].trim_end().contains('\n'),
+                    title: String::new(),
                     shown: String::new(),
+                    depth: 0,
                 });
+                continue;
             }
             Event::End(TagEnd::Heading(_)) => {
-                if let Some(Reading { level, id, line, span, shown }) = open.take() {
-                    let title = span.map_or("", |(from, to)| &text[from..to]);
-                    let title = title.lines().map(str::trim).collect::<Vec<_>>().join(" ");
-                    found.push((level, title, shown, id, line));
+                if let Some(heading) = open.take() {
+                    let title = heading.title.trim().to_owned();
+                    let first = text[heading.line..].lines().next().unwrap_or_default().trim();
+                    let name = match (heading.contained, heading.setext) {
+                        (true, _) => None,
+                        (false, true) => Some(format!("{} {title}", "#".repeat(heading.level))),
+                        (false, false) => Some(first.to_owned()),
+                    };
+                    let (level, shown, id, start) =
+                        (heading.level, heading.shown, heading.id, heading.line);
+                    found.push(Found { level, title, shown, id, start, name });
                 }
+                continue;
             }
             Event::Start(Tag::Image { .. }) => image += 1,
             Event::End(TagEnd::Image) => image -= 1,
             _ => {}
         }
-        let Some(Reading { span, shown, .. }) = open.as_mut() else { continue };
-        if matches!(event, Event::Start(Tag::Heading { .. })) {
-            continue;
+        let Some(heading) = open.as_mut() else { continue };
+        if heading.depth == 0 {
+            match &event {
+                Event::SoftBreak | Event::HardBreak => heading.title.push(' '),
+                _ => heading.title.push_str(&text[range.clone()]),
+            }
         }
-        *span = Some(span.map_or((range.start, range.end), |(from, to)| {
-            (from.min(range.start), to.max(range.end))
-        }));
         match event {
-            Event::Text(part) | Event::Code(part) if image == 0 => shown.push_str(&part),
-            Event::SoftBreak | Event::HardBreak if image == 0 => shown.push(' '),
+            Event::Start(_) => heading.depth += 1,
+            Event::End(_) => heading.depth -= 1,
+            Event::Text(part) | Event::Code(part) if image == 0 => heading.shown.push_str(&part),
+            Event::SoftBreak | Event::HardBreak if image == 0 => heading.shown.push(' '),
             _ => {}
         }
     }
@@ -272,25 +298,19 @@ pub fn outline(text: &str) -> Vec<Heading> {
     let trim = |start: usize, next: usize| start + text[start..next].trim_end().len();
     let mut used: HashSet<String> = HashSet::new();
     let mut headings: Vec<Heading> = Vec::with_capacity(found.len());
-    for (index, (level, title, shown, id, start)) in found.iter().enumerate() {
-        let anchor = id.clone().unwrap_or_else(|| anchor(shown));
-        let next = found[index + 1..].iter().find(|other| other.0 <= *level);
-        let end = trim(*start, next.map_or(text.len(), |other| other.4));
-        let first = text[*start..].lines().next().unwrap_or_default().trim();
-        // A setext heading's first line is its text; an ATX heading's holds its marks.
-        let atx = first.trim_start_matches(['-', '*', '+', '>', ' ']).starts_with('#')
-            || first.split_once(['.', ')']).is_some_and(|(n, rest)| {
-                n.bytes().all(|b| b.is_ascii_digit()) && rest.trim_start().starts_with('#')
-            });
+    for (index, heading) in found.iter().enumerate() {
+        let anchor = heading.id.clone().unwrap_or_else(|| anchor(&heading.shown));
+        let next = found[index + 1..].iter().find(|other| other.level <= heading.level);
+        let end = trim(heading.start, next.map_or(text.len(), |other| other.start));
         used.insert(anchor.clone());
         headings.push(Heading {
-            level: *level,
-            title: title.clone(),
+            level: heading.level,
+            title: heading.title.clone(),
             slug: String::new(),
             anchor,
-            written: atx.then(|| first.to_owned()),
-            start: *start,
-            line: line_of(*start + 1),
+            name: heading.name.clone(),
+            start: heading.start,
+            line: line_of(heading.start + 1),
             end,
             last: line_of(end),
         });

@@ -50,7 +50,8 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   so it starts with the heading, kept or renamed; its trailing blank lines are dropped and the
   file keeps the blank lines it had before the next heading. Headings are the ones
   `kit docs` reads ([docs.md](docs.md)): `#` lines and setext underlines, none in a code fence,
-  an HTML comment or the front matter; a setext heading is named as `## Title` at its level. A
+  an HTML comment or the front matter; a setext heading is named as `## Title` at its level,
+  and a heading inside a list item or a quote has no name, so its markers are never cut. A
   fence closes only with a bare line of its own character, at least as long, so a
   three-backtick example inside a four-backtick block stays inside it. In a file with
   CRLF line endings the new text gets CRLF too. A named file that is not UTF-8 exits 2; one
