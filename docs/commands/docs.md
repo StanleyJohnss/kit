@@ -146,3 +146,51 @@ heading scan and a guessed `sed -n` range.
 - `--json` prints `sections`, each with `ref`, `path`, `from`, `to`, `bytes`, `headings` (the
   titles it sits under, its own last), `subsections` (`ref`, `bytes`), `text`, `cut` and `map`,
   then `rest`, the command for the rest or null, and `left_bytes`.
+
+## kit docs find QUERY
+
+**`kit docs find QUERY... [--show [N]] [--limit 5] [--in PATH]... [--at REF] [--max-bytes N]`**
+answers "where is this described" in one call, instead of `rg` over the docs followed by reads.
+40-46% of agents' searches swept all of docs/, most often with
+`rg -n -i 'a|b' docs README.md AGENTS.md | head`.
+
+- A section matches when each word of the query is in its heading or text, in any case, at the
+  start of a word, so `migrat` finds "migrations" and `verify.py` finds `scripts/verify.py`;
+  `a|b` within a word gives alternatives, as agents write for `rg` (quote it). A section whose
+  own heading holds one of the words may take the others from the headings above it, so
+  `deploy rollback` finds "Rollback" under "Deploy and resume". The text before a file's first
+  heading is a part of its own.
+- Results are the innermost matching sections, best first: more words in the section's own
+  heading, then in the headings above it and its own; then a section that does not just point
+  to a result at least four times its size (a summary in AGENTS.md that links to the full
+  rules gives way to them); then more matches for its size (matches over the square root of
+  its KB, so a section about the topic beats one that mentions it in passing); then the
+  smaller one. On acme-dashboard's docs `user-facing text`, `add migration`, `studio runtime`,
+  `deploy rollback`, `postgres` and `verify.py` each find the routed section first.
+- Each result is one line, the ref, its size and the headings above it, then up to two of its
+  lines that hold the most words, with their numbers, cut to 160 characters around the match.
+  The last line says how many sections matched in how many files and how many `--limit` left
+  out:
+
+  ```
+  $ kit docs find deploy rollback
+  docs/operations/deployment.md#rollback  1.4 KB  Operations > Deploy and resume
+    176: ...
+  31 matches in 15 files, 26 more past --limit 5
+  ```
+
+- A section whose own text is over the limit, such as tools-bot's 44 KB "Tool
+  integrations" without subheadings, gives its paragraphs (text between blank lines) that hold
+  every word as results, `PATH:FROM-TO` with the headings above, so the agent prints just
+  that; the section itself when no paragraph holds them all.
+- `--show` also prints the first result's text, `--show N` the first N results', as
+  `kit docs show` prints them, under the same limit. `--show` takes an optional number, so it
+  goes after the query.
+- `--in PATH` (repeatable) searches these Markdown files or folders instead of the docs: any
+  Markdown, such as `design/` or `~/.codex/docs`.
+- When nothing matches, the line says so, names the words no file holds and the three headings
+  closest to the query's words, and kit exits 0:
+  `no section holds all of: depoly rollbak; no file holds: depoly rollbak; closest headings: ...`.
+- `--json` prints `results` (`ref`, `path`, `from`, `to`, `bytes`, `headings`, `lines` with
+  `line` and `text`), `matched`, `files`, `more`, `closest`, `missing`, and `shown` as
+  `kit docs show --json` prints it, or null.

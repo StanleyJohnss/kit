@@ -62,7 +62,7 @@ struct Sub {
 }
 
 #[derive(Serialize)]
-struct Report {
+pub struct Report {
     sections: Vec<Shown>,
     /// The command that prints what the limit left out, and its size.
     rest: Option<String>,
@@ -79,9 +79,25 @@ pub fn run(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             targets.push(target);
         }
     }
+    let report = emit(&docs, &library, &targets, args.no_sub, !ctx.json)?;
+    if ctx.json {
+        return print_json(&report);
+    }
+    Ok(())
+}
+
+/// Prints the texts `targets` name under the limit, unless `quiet`, and returns them as
+/// `--json` gives them.
+pub fn emit(
+    docs: &Docs,
+    library: &Library,
+    targets: &[Target],
+    no_sub: bool,
+    print: bool,
+) -> Result<Report> {
     let limit = docs.limit as usize;
     let mut pieces: Vec<Piece> =
-        targets.iter().map(|&target| piece(&library, target, args.no_sub, limit)).collect();
+        targets.iter().map(|&target| piece(library, target, no_sub, limit)).collect();
     // A section and one of its subsections print as the section.
     let inside = |inner: &Piece, outer: &Piece| {
         !inner.map
@@ -149,21 +165,18 @@ pub fn run(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             cut: cut < text.len(),
             map: piece.map,
         });
-        if !ctx.json {
+        if print {
             println!("{}", piece.header);
             if cut > 0 {
                 println!("{}", &text[..cut]);
             }
         }
     }
-    let rest = (!rest.is_empty()).then(|| command(&docs, &args, &rest));
-    if ctx.json {
-        return print_json(&Report { sections: shown, rest, left_bytes: left });
-    }
-    if let Some(rest) = rest {
+    let rest = (!rest.is_empty()).then(|| command(docs, no_sub, &rest));
+    if print && let Some(rest) = &rest {
         println!("[cut at the {} limit, {} left: {rest}]", size(limit), size(left));
     }
-    Ok(())
+    Ok(Report { sections: shown, rest, left_bytes: left })
 }
 
 /// What a target prints, with its header line.
@@ -293,10 +306,10 @@ fn subsections(doc: &Doc, piece: &Piece) -> Vec<usize> {
 
 /// The `kit docs show` command that prints `refs`, with the flags of this call that change
 /// what it prints.
-fn command(docs: &Docs, args: &ShowArgs, refs: &[String]) -> String {
+fn command(docs: &Docs, no_sub: bool, refs: &[String]) -> String {
     let mut words = vec!["kit docs show".to_owned()];
     words.extend(refs.iter().map(|reference| quote(reference)));
-    if args.no_sub {
+    if no_sub {
         words.push("--no-sub".to_owned());
     }
     if let Some((at, _)) = &docs.at {

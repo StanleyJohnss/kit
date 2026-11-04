@@ -18,6 +18,7 @@ use crate::markdown::{self, Heading};
 use crate::output::{missing, print_json, usage};
 use crate::project::{absolute, home};
 
+mod find;
 mod refs;
 mod show;
 
@@ -26,6 +27,8 @@ pub enum Command {
     /// Print sections, lines or files of the docs by a link's target, an anchor, a heading or
     /// line numbers.
     Show(show::ShowArgs),
+    /// Find the sections that hold every word of a query, best first.
+    Find(find::FindArgs),
     /// Print the map of the docs: each file, its headings, their refs, lines and sizes.
     Toc(TocArgs),
 }
@@ -79,6 +82,7 @@ const DEFAULT_PATHS: [&str; 4] = ["AGENTS.md", "CLAUDE.md", "README.md", "docs"]
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Show(args) => show::run(ctx, args),
+        Command::Find(args) => find::run(ctx, args),
         Command::Toc(args) => toc(ctx, args),
     }
 }
