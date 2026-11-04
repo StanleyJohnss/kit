@@ -40,9 +40,29 @@ the same session.
   Exclusions shape the lists, searches, maps and checks, so kit never lists an excluded file;
   a file named explicitly is read wherever it is, inside the project or outside it, as Read
   would read it (`kit docs toc ~/.codex/docs/gitea.md`). A bad glob or an unknown key exits 2.
-- **A PATH** is looked up from the current directory, then from the project root, then as the
-  unique tail of a docs path, so `setup.md` and `operations/deployment.md` name
-  `docs/operations/deployment.md`. A name that matches nothing, or several files, exits 2 and
+- **A REF** names a section, lines or a file:
+  - a path with an anchor, as links are written: `docs/development/setup.md#verification`; a
+    whole Markdown link pasted from a doc (`[Verification](setup.md#verification)`), a
+    `<target>`, a percent-encoded or `user-content-` anchor and a Gitea file URL work too;
+  - a shorter form that names one place: `setup.md#verification`, or `#verification` alone,
+    looked up in all the docs;
+  - a heading's text, `'## Verification'` (that level) or `Verification` (any), in any case;
+    `Verify.py` also matches the heading whose anchor it makes;
+  - `PATH:LINE`, as `rg -n` prints it (its `:text` after the number may stay): the innermost
+    section that holds the line, or the text before the first heading;
+  - `PATH:FROM-TO`: those lines, under the chain of headings they sit in;
+  - `PATH` alone: the whole file.
+
+  A REF that names nothing, or several sections, exits 2 and lists the closest sections, or
+  the ones it matched, as refs:
+  `kit: ## User-facing text: several sections: AGENTS.md#user-facing-text, docs/architecture.md#user-facing-text`.
+- **A PATH** is looked up from the current directory, then from the project root (the root
+  first when the current directory lies outside the project, as with `--project`); then,
+  after any leading `../` and `./`, from the root and as the unique tail of a docs path. So
+  `setup.md`, `../operations/deployment.md` (a link from a doc in another folder) and
+  `operations/deployment.md` name `docs/operations/deployment.md`, and
+  `../../deploy/relay/README.md` names `deploy/relay/README.md`; when several docs end with it,
+  the one with the anchor counts. A name that matches nothing, or several files, exits 2 and
   lists the closest docs. A folder names its Markdown files (`.md`, `.markdown`), without
   excluded ones; outside git kit skips hidden folders, `node_modules` and `target`. kit prints
   paths from the project root, else from `~`.
@@ -68,7 +88,9 @@ what there is, where and how large, so an agent picks a section instead of readi
   `--depth N` (1 to 6) sets the deepest level. Any Markdown file gets a map whatever its size.
 - A heading's line is indented by its level and holds its title, its anchor (or `:LINE` when
   Gitea gives it none), its lines and its size with subsections; a section over the limit ends
-  in `over the limit`. The file and the anchor make the section's ref:
+  in `over the limit`. The file and the anchor make the section's ref. An anchor longer than 48
+  characters, as the dated headings of a state log have, is left out, since `PATH:LINE` with
+  the heading's first line names the section too:
 
   ```
   $ kit docs toc --project ~/dev/acme-dashboard --at origin/main docs/operations/migrations.md
@@ -83,3 +105,44 @@ what there is, where and how large, so an agent picks a section instead of readi
 - No docs (no PATH and none of the paths exists) exits 2. `--json` prints for each file
   `path`, `bytes`, `lines` and `headings`, each with `ref`, `level`, `title`, `from`, `to`,
   `bytes` and `over_limit`.
+
+## kit docs show REF...
+
+**`kit docs show REF... [--no-sub] [--at REF] [--max-bytes N]`** prints sections. An agent runs
+it when AGENTS.md, a doc, a brief or a search points at a section: one call instead of a
+heading scan and a guessed `sed -n` range.
+
+- Each section opens with one line: the ref, its lines, its size and, when it has
+  subsections, its own text's size and its direct subsections' anchors and sizes. Its text
+  follows as it is in the file:
+
+  ```
+  $ kit docs show setup.md#verification --no-sub
+  docs/development/setup.md#verification  lines 291-480  14.0 KB, own text 1.6 KB; subsections: #select-and-run 12.4 KB
+  ## Verification
+  ...
+  ```
+
+- `--no-sub` prints each section's own text, up to its first subheading, for a large section
+  whose parts the agent picks from.
+- Several REFs print in the order given, under one limit, each section once; a section and
+  one of its subsections, or a line range inside it, print as the section. An orchestrator
+  passes the exact rules to a subagent or a Codex consult this way
+  (`kit docs show AGENTS.md#checks setup.md#verification`), instead of "read AGENTS.md and the
+  docs".
+- A path without an anchor prints the whole file when it fits the limit, else its map, as
+  `toc` prints it to the deepest level that fits, under
+  `PATH  52.5 KB, over the 16.0 KB limit, so its map; show a section by its ref:`.
+- `PATH:FROM-TO` prints what `sed -n FROM,TOp` prints, under a line with the range, its size
+  and the headings it sits under: `docs/operations/migrations.md:100-104  474 B, under
+  Migrations and schema state > Add a migration > Invitation account storage`. A range past
+  the end stops at the last line; one that starts past it exits 2.
+- The text stops at `--max-bytes` (16384 by default) at a line end, at least one line printed;
+  the last line then says how much is left and gives the command that prints the rest, with
+  the flags that change what it prints (`--no-sub`, `--at`, `--max-bytes`, and `--project`
+  when the current directory is outside the project):
+  `[cut at the 16.0 KB limit, 7.6 KB left: kit docs show docs/operations/deployment.md:257-358]`.
+  Nothing is cut silently.
+- `--json` prints `sections`, each with `ref`, `path`, `from`, `to`, `bytes`, `headings` (the
+  titles it sits under, its own last), `subsections` (`ref`, `bytes`), `text`, `cut` and `map`,
+  then `rest`, the command for the rest or null, and `left_bytes`.

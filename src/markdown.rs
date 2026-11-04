@@ -191,6 +191,9 @@ pub struct Heading {
     /// heading of the same or a higher level, or the end of the file, and that line's number.
     pub end: usize,
     pub last: usize,
+    /// The same for the section's own text, which ends at its first subheading.
+    pub own_end: usize,
+    pub own_last: usize,
 }
 
 impl Heading {
@@ -304,6 +307,8 @@ pub fn outline(text: &str) -> Vec<Heading> {
         let anchor = heading.id.clone().unwrap_or_else(|| anchor(&heading.shown));
         let next = found[index + 1..].iter().find(|other| other.level <= heading.level);
         let end = trim(heading.start, next.map_or(text.len(), |other| other.start));
+        let sub = found.get(index + 1).map_or(text.len(), |other| other.start);
+        let own_end = trim(heading.start, sub);
         used.insert(anchor.clone());
         headings.push(Heading {
             level: heading.level,
@@ -315,6 +320,8 @@ pub fn outline(text: &str) -> Vec<Heading> {
             line: line_of(heading.start + 1),
             end,
             last: line_of(end),
+            own_end,
+            own_last: line_of(own_end),
         });
     }
     // The first heading of each anchor keeps it; a repeat takes the first free -N.

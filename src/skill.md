@@ -61,8 +61,9 @@ instead of a scratch script (a `js` step or `on-open`, `[page] init` and `setup`
 - `kit db query --sql SQL | --file F [--container C | --host ALIAS [--os-user U]] [--database D] [--user ROLE] [--lines N]`: read-only SQL through psql, locally, in a container or on a host, as `pg_read_all_data`, output saved and its head and tail printed; on production only with the owner's go-ahead for that call.
 - `kit replace PATH... (--old TEXT | --old-file F) (--new TEXT | --new-file F) [--regex] [--count N]`: all-or-nothing text replacement instead of `sed -i` or an edit script; repeat the pair for several edits in order (`--count` per pair), or `kit replace PATH... --pairs F.toml` (`[[pair]]` old, new, count, regex).
 - `kit replace DOC.md --section '## Heading' --new-file F`: a Markdown section, heading included.
+- `kit docs show REF... [--no-sub]`: sections by a link's target (`docs/a.md#x`, `a.md#x`, `#x`), a heading, `PATH:LINE` or `PATH:FROM-TO`, instead of heading scans and `sed -n` ranges; brief subagents with refs.
 - `kit docs toc [PATH...] [--depth N]`: the map of the docs, a file or a folder: headings with their refs, lines and sizes.
-- `--at REF` and `--max-bytes N` on `kit docs toc`: the docs in a commit such as `origin/main`, and the text limit (16 KB).
+- `--at REF` and `--max-bytes N` on `kit docs show` and `toc`: the docs in a commit such as `origin/main`, and the text limit (16 KB), past which kit prints the command for the rest.
 - `kit doctor`: the programs kit finds, the project and the output directory.
 - `kit skill`: this text, from the kit that runs it.
 

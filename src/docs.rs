@@ -18,8 +18,14 @@ use crate::markdown::{self, Heading};
 use crate::output::{missing, print_json, usage};
 use crate::project::{absolute, home};
 
+mod refs;
+mod show;
+
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Print sections, lines or files of the docs by a link's target, an anchor, a heading or
+    /// line numbers.
+    Show(show::ShowArgs),
     /// Print the map of the docs: each file, its headings, their refs, lines and sizes.
     Toc(TocArgs),
 }
@@ -40,6 +46,9 @@ pub struct Common {
 /// The default limit: most sections fit, and it stays well under what Claude Code and Codex
 /// pass to the model from one command.
 const LIMIT: u64 = 16_384;
+
+/// The longest anchor a map prints.
+const LONG: usize = 48;
 
 #[derive(clap::Args)]
 pub struct TocArgs {
@@ -69,6 +78,7 @@ const DEFAULT_PATHS: [&str; 4] = ["AGENTS.md", "CLAUDE.md", "README.md", "docs"]
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
+        Command::Show(args) => show::run(ctx, args),
         Command::Toc(args) => toc(ctx, args),
     }
 }
@@ -99,6 +109,14 @@ pub struct Doc {
 enum Place {
     File(Loc),
     Folder(Loc),
+}
+
+/// What a PATH names: one file or folder, several docs that end with it, or none, with the
+/// closest docs.
+enum Lookup {
+    Found(Place),
+    Several(Vec<String>),
+    Missing(Vec<String>),
 }
 
 /// Where a file or folder is: from the project root inside it, or an absolute path.
@@ -192,6 +210,18 @@ impl Docs {
     /// The file or folder `arg` names: from the current directory, then from the project root,
     /// then as the unique tail of a docs path.
     fn place(&self, arg: &str) -> Result<Place> {
+        match self.lookup(arg)? {
+            Lookup::Found(place) => Ok(place),
+            Lookup::Several(found) => {
+                Err(usage(format!("{arg}: several files: {}", found.join(", "))))
+            }
+            Lookup::Missing(near) => Err(usage(format!("{arg}: no such file{}", among(&near)))),
+        }
+    }
+
+    /// What `arg` names, as `place` looks it up; a tail that several docs end with, or none,
+    /// gives those docs or the closest ones, for the caller to choose from.
+    fn lookup(&self, arg: &str) -> Result<Lookup> {
         let expanded = match arg.strip_prefix("~/") {
             Some(rest) => home()?.join(rest),
             None => PathBuf::from(arg),
@@ -200,34 +230,47 @@ impl Docs {
         if expanded.is_absolute() {
             tried.push(absolute(&expanded));
         } else {
-            tried.extend([
-                absolute(&self.cwd.join(&expanded)),
-                absolute(&self.root.join(&expanded)),
-            ]);
+            // The current directory comes first inside the project; with --project naming
+            // another one, its root does.
+            let (cwd, root) =
+                (absolute(&self.cwd.join(&expanded)), absolute(&self.root.join(&expanded)));
+            tried.extend(match self.inside() {
+                true => [cwd, root],
+                false => [root, cwd],
+            });
+        }
+        // A link from a doc in another folder starts with ../ or ./; what follows may be a
+        // path from the root, or the tail of a docs path.
+        let tail = arg.trim_start_matches("../").trim_start_matches("./");
+        if tail.len() < arg.len() && !expanded.is_absolute() {
+            tried.push(absolute(&self.root.join(tail)));
         }
         for path in &tried {
             let loc = self.loc(path);
             if let Some(place) = self.exists(&loc)? {
-                return Ok(place);
+                return Ok(Lookup::Found(place));
             }
         }
-        let tail = arg.trim_start_matches("./");
         let listed = self.listed()?;
-        let found: Vec<&String> = listed
+        let found: Vec<String> = listed
             .iter()
             .filter(|file| *file == tail || file.ends_with(&format!("/{tail}")))
+            .cloned()
             .collect();
-        match found[..] {
-            [one] => Ok(Place::File(Loc::Rel(one.clone()))),
+        Ok(match &found[..] {
+            [one] => Lookup::Found(Place::File(Loc::Rel(one.clone()))),
             [] => {
                 let near = closest(tail, listed.iter().map(String::as_str), 3);
-                Err(usage(format!("{arg}: no such file{}", among(&near))))
+                Lookup::Missing(near.into_iter().map(str::to_owned).collect())
             }
-            _ => {
-                let found: Vec<&str> = found.iter().map(|file| file.as_str()).collect();
-                Err(usage(format!("{arg}: several files: {}", found.join(", "))))
-            }
-        }
+            _ => Lookup::Several(found),
+        })
+    }
+
+    /// Whether the current directory lies in the project, symlinks resolved.
+    fn inside(&self) -> bool {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        real(&self.cwd).starts_with(real(&self.root))
     }
 
     /// `path`, an absolute path, from the project root when it lies inside.
@@ -458,10 +501,13 @@ pub fn closest<'a>(
 }
 
 /// "; closest: A, B" for an error message, or nothing.
-pub fn among(near: &[&str]) -> String {
+pub fn among(near: &[impl AsRef<str>]) -> String {
     match near.is_empty() {
         true => String::new(),
-        false => format!("; closest: {}", near.join(", ")),
+        false => {
+            let near: Vec<&str> = near.iter().map(AsRef::as_ref).collect();
+            format!("; closest: {}", near.join(", "))
+        }
     }
 }
 
@@ -500,6 +546,41 @@ impl Doc {
 
     pub fn lines(&self) -> usize {
         self.text.lines().count()
+    }
+
+    /// The anchor that names a heading in its file, or `:LINE` when it has none.
+    pub fn name(heading: &Heading) -> String {
+        match heading.slug.is_empty() {
+            true => format!(":{}", heading.line),
+            false => format!("#{}", heading.slug),
+        }
+    }
+
+    /// The file's map as `toc` prints it: a line for the file, then one per heading to `depth`,
+    /// indented by level, with its anchor, lines and size, marked when over `limit`. An anchor
+    /// longer than `LONG` is left out: `PATH:LINE` names the section as well.
+    pub fn map(&self, depth: usize, limit: usize) -> Vec<String> {
+        let lines = self.lines();
+        let plural = if lines == 1 { "" } else { "s" };
+        let mut map =
+            vec![format!("{}  {}, {lines} line{plural}", self.path, size(self.text.len()))];
+        for heading in self.headings.iter().filter(|heading| heading.level <= depth) {
+            let bytes = heading.end - heading.start;
+            let over = if bytes > limit { ", over the limit" } else { "" };
+            let name = match Doc::name(heading) {
+                name if name.chars().count() > LONG => String::new(),
+                name => format!("{name}  "),
+            };
+            map.push(format!(
+                "{}{}  {name}{}-{}  {}{over}",
+                "  ".repeat(heading.level),
+                heading.title,
+                heading.line,
+                heading.last,
+                size(bytes)
+            ));
+        }
+        map
     }
 }
 
@@ -570,27 +651,9 @@ fn toc(ctx: &Ctx, args: TocArgs) -> Result<()> {
     if ctx.json {
         return print_json(&files);
     }
-    for (file, doc) in files.iter().zip(&read) {
-        let plural = if file.lines == 1 { "" } else { "s" };
-        println!("{}  {}, {} line{plural}", file.path, size(file.bytes), file.lines);
-        for (heading, found) in file
-            .headings
-            .iter()
-            .zip(doc.headings.iter().filter(|heading| heading.level <= depth as usize))
-        {
-            let indent = "  ".repeat(heading.level);
-            let name = match found.slug.is_empty() {
-                true => format!(":{}", found.line),
-                false => format!("#{}", found.slug),
-            };
-            let over = if heading.over_limit { ", over the limit" } else { "" };
-            println!(
-                "{indent}{}  {name}  {}-{}  {}{over}",
-                heading.title,
-                heading.from,
-                heading.to,
-                size(heading.bytes)
-            );
+    for doc in &read {
+        for line in doc.map(depth as usize, limit) {
+            println!("{line}");
         }
     }
     Ok(())
