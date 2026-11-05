@@ -660,22 +660,43 @@ fn excludes(spec: &str) -> bool {
 
 /// Exits 2 with git's reason when git archive refuses `paths` in HEAD, before the host's lock
 /// and the build: a path HEAD lacks, one outside the project's folder in any spelling, bad
-/// magic. The archive goes nowhere.
+/// magic. git checks them before it writes, so kit stops git at the archive's first byte, which
+/// comes with its first 10 KB block: past that git reads no file, runs no filter and fetches no
+/// object. Another failure before it, as of an unborn HEAD or a failing filter, exits 1.
 fn check_paths(root: &Path, paths: &[String]) -> Result<()> {
     let mut archive = Process::new("git");
     archive.arg("-C").arg(root).args(["archive", "--format=tar", "HEAD", "--"]).args(paths);
-    archive.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let output = archive.output().map_err(|_| missing("git is not on PATH"))?;
-    if output.status.success() {
+    archive.env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1");
+    archive.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child =
+        process::own_group(&mut archive).spawn().map_err(|_| missing("git is not on PATH"))?;
+    // stderr is read on the side, so git never blocks on it while kit waits for stdout.
+    let err = child.stderr.take();
+    let said = thread::spawn(move || {
+        let mut said = String::new();
+        if let Some(mut err) = err {
+            let _ = err.read_to_string(&mut said);
+        }
+        said
+    });
+    let mut first = [0; 1];
+    let wrote =
+        child.stdout.take().is_some_and(|mut out| out.read(&mut first).is_ok_and(|n| n > 0));
+    if wrote {
+        process::signal_group(child.id() as i32, libc::SIGKILL);
+    }
+    let status = child.wait()?;
+    let said = said.join().unwrap_or_default();
+    if wrote || status.success() {
         return Ok(());
     }
-    let said = String::from_utf8_lossy(&output.stderr);
-    let line = said.lines().map(str::trim).find(|line| !line.is_empty());
-    let line = line.unwrap_or("git archive failed");
-    Err(usage(format!(
-        "kit.toml: [deploy] paths: {}",
-        line.strip_prefix("fatal: ").unwrap_or(line)
-    )))
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let fatal = lines.iter().rev().find_map(|line| line.strip_prefix("fatal: "));
+    let reason = fatal.or(lines.last().copied()).unwrap_or("git archive failed");
+    if ["pathspec", "outside", "did not match", "magic"].iter().any(|word| reason.contains(word)) {
+        return Err(usage(format!("kit.toml: [deploy] paths: {reason}")));
+    }
+    bail!("git archive HEAD: {reason}")
 }
 
 /// Whether git is `wanted` (major, minor) or later, read from `git version` (`git version

@@ -76,11 +76,11 @@ removed old release 20261027T110312Z-0c9a7e1
    like on the host first. A name that exists, or an archive that fails, stops the deploy with
    the live release untouched, and the error quotes the host's side first; a release the host
    unpacked from an archive that failed partway, or while ssh dropped, is removed. Before the
-   lock and the build, kit runs git archive of `paths` locally into nothing: what it refuses,
-   a path HEAD lacks, one outside the project's folder in any spelling (`../x`,
-   `:(glob)../x`, `:/x`), bad pathspec magic, exits 2 with git's reason. `paths` and `publish`
-   together exit 2, and so does a `publish` or
-   `shared` path that is absolute or holds `.` or `..`.
+   lock and the build, kit starts git archive of `paths` locally and stops it at its first
+   block: a pathspec it refuses, a path HEAD lacks, one outside the project's folder in any
+   spelling (`../x`, `:(glob)../x`, `:/x`), bad magic, exits 2 with git's reason, and another
+   failure there, as a filter's, exits 1. `paths` and `publish` together exit 2, and so does a
+   `publish` or `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores
    SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
