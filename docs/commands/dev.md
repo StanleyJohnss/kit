@@ -203,7 +203,8 @@ seconds (30 by default):
   seconds and fetches nothing. git never prompts (`GIT_TERMINAL_PROMPT=0`, and ssh runs with
   `BatchMode=yes` unless `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` names another). A
   git call that takes longer than 15 seconds or the time left is stopped with its process
-  group. A failed call shows git's first error line, and so does a stopped one before git
+  group, and so is one running at Ctrl-C, SIGTERM or SIGHUP (kit then exits with 128 + the
+  signal). A failed call shows git's first error line, and so does a stopped one before git
   ever answered; after an answer, a stopped call leaves the last answer as what kit saw;
 - `--host ALIAS` with `--url`, `--port`, `--file` (with its markers, `--nonempty` and
   `--tail`), `--pid` or `--gone`: the same check runs on the host (an alias from

@@ -407,11 +407,10 @@ pub fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
     command.args(args).current_dir(dir);
     let what = || format!("git {}", args.join(" "));
     let (status, out, err) = if matches!(args.first(), Some(&("fetch" | "push" | "ls-remote"))) {
+        // Not `NoAnswer`: this call never reached origin, so it cannot have gone through.
         if ORIGIN_SILENT.load(std::sync::atomic::Ordering::SeqCst) {
             let seconds = GIT_REMOTE_TIMEOUT.as_secs();
-            let message =
-                format!("{}: not run, origin gave no answer in {seconds}s before", what());
-            return Err(NoAnswer(message).into());
+            bail!("{}: not run, origin gave no answer in {seconds}s before", what());
         }
         command.env("GIT_TERMINAL_PROMPT", "0");
         if let Some(ssh) = batch_ssh(dir) {
