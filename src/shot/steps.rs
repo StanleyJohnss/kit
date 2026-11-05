@@ -1719,16 +1719,22 @@ impl Run<'_> {
                 now();
                 page.mouse(start, true).await?;
                 // As Playwright's dragTo, the drop target scrolls into view once the mouse is
-                // down, here only when it is off screen.
-                let end = find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await;
-                let end: [f64; 2] = match end {
-                    Ok(end) => end,
+                // down, here only when it is off screen or covered. Neither engine starts an HTML
+                // drag after the page scrolled under the pressed mouse, so then a short move
+                // toward the target starts the drag first; a move that fails lets go where the
+                // mouse got to. The target is measured after the press, which may show it.
+                let ahead = find(page, Some(watch), to, AHEAD, deadline, None).await;
+                let [reached, x, y, wide, high]: [f64; 5] = match ahead {
+                    Ok(ahead) => ahead,
                     Err(stop) => {
                         let _ = page.mouse(start, false).await;
                         return Err(stop);
                     }
                 };
-                page.drag(start, end, deadline).await?;
+                let begin = (reached == 0.0).then(|| toward(start, [x, y], [wide, high]));
+                let end =
+                    async || find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await;
+                page.drag(start, begin, end, deadline).await?;
             }
             Action::Pinch(target, scale) => {
                 let [x, y, ..]: [f64; 6] =
@@ -2299,6 +2305,47 @@ const HOVER: &str = "if (!shown(element)) return null;
 /// page scrolled under the pressed mouse.
 const HOVER_IF_NEEDED: &str = "if (!shown(element)) return null;
   return point(true);";
+
+/// Whether a drag goes to the element without a start move, 1, or 0 when `point(true)` would
+/// scroll at the top level: the element is off screen, covered or not shown yet. A frame, where
+/// `point(true)` always centres, takes no start move: its part on screen is unknown here. Then
+/// where its middle is now, on screen or off it, the middle of the screen for an element
+/// with no box yet, and the visual viewport's width and height, in its CSS pixels as `point()`
+/// gives them.
+const AHEAD: &str = "const view = visualViewport;
+  const reached = window !== window.top || (shown(element) && !!reach());
+  const box = element.getBoundingClientRect();
+  const [x, y] = box.width === 0 && box.height === 0
+    ? [view.width / 2, view.height / 2]
+    : [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];
+  return [reached ? 1 : 0, x, y, view.width, view.height];";
+
+/// How far the move that starts a drag goes on its longer axis: past the 40 pixels WebKit wants
+/// on one axis to drag a link, and the few it and Chromium want for other sources.
+const DRAG_START: f64 = 48.0;
+
+/// The point `DRAG_START` from `from` on the longer axis toward `to`, inside a viewport `wide`
+/// by `high`. When the screen's edge cuts that short, or `to` is `from`, the move goes toward
+/// the middle of the screen, else straight down, up, right or left, the first with the room.
+fn toward(from: [f64; 2], to: [f64; 2], [wide, high]: [f64; 2]) -> [f64; 2] {
+    let inside = |[x, y]: [f64; 2]| {
+        [x.clamp(0.0, (wide - 1.0).max(0.0)), y.clamp(0.0, (high - 1.0).max(0.0))]
+    };
+    let step = |[x, y]: [f64; 2]| {
+        let [dx, dy] = [x - from[0], y - from[1]];
+        let longer = dx.abs().max(dy.abs());
+        if longer == 0.0 {
+            return from;
+        }
+        inside([from[0] + dx / longer * DRAG_START, from[1] + dy / longer * DRAG_START])
+    };
+    let far =
+        |at: &[f64; 2]| (at[0] - from[0]).abs().max((at[1] - from[1]).abs()) >= DRAG_START - 1.0;
+    let [x, y] = from;
+    let ways =
+        [to, [wide / 2.0, high / 2.0], [x, y + 1.0], [x, y - 1.0], [x + 1.0, y], [x - 1.0, y]];
+    ways.into_iter().map(step).find(far).unwrap_or_else(|| step(to))
+}
 
 /// The middle of a visible element for a finger, as `HOVER` finds it, and the element's and the
 /// visual viewport's width and height, all in CSS pixels of the visual viewport: touch events

@@ -496,37 +496,55 @@ impl Tab {
         Ok(())
     }
 
-    /// Moves the pressed mouse from `from` to `to` in `MOVES` steps and lets it go there, as
-    /// Playwright's dragTo does. A drag the page starts, as a `draggable` element does, goes on
-    /// as drag events, since headless Chromium runs no drag of its own.
-    pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
+    /// Moves the pressed mouse from `from` to the point `end` gives in `MOVES` steps and lets it
+    /// go there, as Playwright's dragTo does; with `begin`, to `begin` first, and only then asks
+    /// `end`, which may scroll the drop target into view once the drag started. A drag the page
+    /// starts, as a `draggable` element does, goes on as drag events, since headless Chromium
+    /// runs no drag of its own.
+    pub async fn drag(
+        &self,
+        from: [f64; 2],
+        begin: Option<[f64; 2]>,
+        end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
+        deadline: Instant,
+    ) -> Result<(), Stop> {
         let (mut last, mut data): (_, Option<DragData>) = (from, None);
         let result = async {
             let mut intercepted = self.page.event_listener::<EventDragIntercepted>().await?;
             self.page.execute(SetInterceptDragsParams::new(true)).await?;
             self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
-            for at in moves(from, to) {
-                if let Some(data) = &data {
-                    self.drag_event(DispatchDragEventType::DragOver, at, data).await?;
+            let (mut to, mut end) = match begin {
+                Some(begin) => (begin, Some(end)),
+                None => (end().await?, None),
+            };
+            loop {
+                for at in moves(last, to) {
+                    if let Some(data) = &data {
+                        self.drag_event(DispatchDragEventType::DragOver, at, data).await?;
+                        last = at;
+                        continue;
+                    }
+                    self.mouse(DispatchMouseEventType::MouseMoved, at, true).await?;
                     last = at;
-                    continue;
+                    let started = self.evaluate("window.kitDragged?.() ?? false".into()).await;
+                    if started.map_err(|(stop, _)| stop)? != serde_json::Value::Bool(true) {
+                        continue;
+                    }
+                    // A step that spent its time finding the elements still gets a moment here.
+                    let until = deadline.max(Instant::now() + Duration::from_secs(2));
+                    let wait = tokio::time::timeout_at(until.into(), intercepted.next());
+                    let Ok(Some(event)) = wait.await else {
+                        // Chromium may hold the drag it did not report: the cancel below ends it.
+                        data = Some(DragData::new(Vec::new(), 0));
+                        return Err(Stop::Failed(anyhow!("the page started a drag Chromium kept")));
+                    };
+                    self.drag_event(DispatchDragEventType::DragEnter, at, &event.data).await?;
+                    data = Some(event.data.clone());
                 }
-                self.mouse(DispatchMouseEventType::MouseMoved, at, true).await?;
-                last = at;
-                let started = self.evaluate("window.kitDragged?.() ?? false".into()).await;
-                if started.map_err(|(stop, _)| stop)? != serde_json::Value::Bool(true) {
-                    continue;
+                match end.take() {
+                    Some(end) => to = end().await?,
+                    None => break,
                 }
-                // A step that spent its time finding the elements still gets a moment here.
-                let until = deadline.max(Instant::now() + Duration::from_secs(2));
-                let wait = tokio::time::timeout_at(until.into(), intercepted.next());
-                let Ok(Some(event)) = wait.await else {
-                    // Chromium may hold the drag it did not report: the cancel below ends it.
-                    data = Some(DragData::new(Vec::new(), 0));
-                    return Err(Stop::Failed(anyhow!("the page started a drag Chromium kept")));
-                };
-                self.drag_event(DispatchDragEventType::DragEnter, at, &event.data).await?;
-                data = Some(event.data.clone());
             }
             match &data {
                 Some(data) => self.drag_event(DispatchDragEventType::Drop, to, data).await,
