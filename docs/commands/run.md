@@ -30,7 +30,8 @@ the agent to run the build again.
   from error lines before it matches them. The patterns cover cargo and rustc (`error:`,
   `error[E…]:`, the `--> file:line` right after one, `panicked at`), Python (`Traceback`,
   `…Error:`, pytest's `E   ` and `FAILED`, and ruff, flake8 and pylint findings,
-  `file:line:col: CODE`, or ruff's `CODE message` when a `-->` follows it), Jest and
+  `file:line:col: CODE`, or ruff's `CODE message` when a `-->` follows it; pylint's
+  convention and refactor messages, `C` and `R` codes, take only the room the others leave), Jest and
   Playwright (indented `Error:`), go (`--- FAIL:`, `file.go:line:col:`), tsc (`error TS…:`),
   eslint, gcc and clang (`: error:`), and the `FAIL` and `ERROR` lines of test runners. A
   `-->` right after an error printed before the cut is listed too:
