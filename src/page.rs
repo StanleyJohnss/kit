@@ -844,17 +844,7 @@ impl Page {
                 return Err(stop);
             }
         };
-        let begin = match begin {
-            Some(begin) => match tab.place(begin).await {
-                Ok(begin) => Some(begin),
-                Err(stop) => {
-                    use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
-                    let _ = tab.mouse(Kind::MouseReleased, placed, false).await;
-                    return Err(stop);
-                }
-            },
-            None => None,
-        };
+        // `begin` comes only outside a frame, where a point needs no placing.
         tab.drag(placed, begin, async move || tab.place(end().await?).await, deadline).await
     }
 

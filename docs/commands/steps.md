@@ -147,8 +147,9 @@ The actions:
   pixels on the longer axis, past the 40 WebKit wants on one axis for a link, or toward the
   middle of the screen, then straight down, up, right or left when the edge is closer; that
   starts the drag, and only then the second element scrolls into view and the ten moves go to
-  it. Inside a `frame` there is no start move, so there the two should fit on the screen
-  together. A `draggable` element's HTML drag goes on as `dragenter`, `dragover` and `drop`
+  it. Inside a `frame` there is no start move, and the second element scrolls to the middle
+  after the press, so an HTML drag there works only when that scroll moves nothing, as in a
+  frame that does not scroll. A `draggable` element's HTML drag goes on as `dragenter`, `dragover` and `drop`
   with the data its `dragstart` set.
 - `pinch = "CSS"` with `scale = F` pinches at the middle of the visible element until the
   page's zoom changed by F (2 zooms in, 0.5 out), with or without `--mobile`. Chromium only:
