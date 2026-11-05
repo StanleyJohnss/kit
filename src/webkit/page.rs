@@ -395,11 +395,18 @@ impl Tab {
         result
     }
 
-    /// Moves the mouse that `mouse` pressed at `from` to `to` in steps and lets it go there, or
-    /// where it got to when the drag fails. WebKit runs a drag the page starts, as a
-    /// `draggable` element does, from these events by itself.
-    pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
-        let result = self.dragged(from, to, deadline).await;
+    /// Moves the mouse that `mouse` pressed at `from` to the point `end` gives in steps and lets
+    /// it go there, or where it got to when the drag fails; with `begin`, to `begin` first, and
+    /// `end` only once a drag the press started is under way, so `end` may scroll. WebKit runs
+    /// a drag the page starts, as a `draggable` element does, from these events by itself.
+    pub async fn drag(
+        &self,
+        from: [f64; 2],
+        begin: Option<[f64; 2]>,
+        end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
+        deadline: Instant,
+    ) -> Result<(), Stop> {
+        let result = self.dragged(from, begin, end, deadline).await;
         if result.is_err() {
             let at = self.state.lock().mouse;
             let _ = self.mouse_event("up", at, false).await;
@@ -411,22 +418,43 @@ impl Tab {
     /// The moves of `drag` and the release. A press on a draggable source starts WebKit's drag
     /// session a little after the moves begin, so the release waits for the page's dragstart,
     /// until `deadline` and for 2 seconds at least, as Chromium's arm does, and moves to `to`
-    /// again within the session first.
-    async fn dragged(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
-        let (from, to) = (self.place(from).await?, self.place(to).await?);
-        for at in moves(from, to) {
+    /// again within the session first. With `begin` the wait comes before `end`.
+    async fn dragged(
+        &self,
+        from: [f64; 2],
+        begin: Option<[f64; 2]>,
+        end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
+        deadline: Instant,
+    ) -> Result<(), Stop> {
+        let from = self.place(from).await?;
+        let until = deadline.max(Instant::now() + Duration::from_secs(2));
+        let mut last = from;
+        if let Some(begin) = begin {
+            last = self.place(begin).await?;
+            for at in moves(from, last) {
+                self.mouse_event("move", at, true).await?;
+            }
+            self.drag_started(until).await?;
+        }
+        let to = self.place(end().await?).await?;
+        for at in moves(last, to) {
             self.mouse_event("move", at, true).await?;
         }
-        let until = deadline.max(Instant::now() + Duration::from_secs(2));
+        if self.drag_started(until).await? {
+            self.mouse_event("move", to, true).await?;
+        }
+        self.mouse_event("up", to, false).await
+    }
+
+    /// Waits until `until` for the page's dragstart after a press on a draggable source: true
+    /// once it came, false after a press elsewhere or once `DRAG_READ` stopped the watch.
+    async fn drag_started(&self, until: Instant) -> Result<bool, Stop> {
         loop {
             let seen = self.evaluate(DRAG_READ.into()).await.map_err(|(stop, _)| stop)?;
-            // No watch: the document went away, and the drag with it.
+            // No watch: the document went away, and the drag with it, or a read settled it.
             match serde_json::from_value::<Option<(bool, bool)>>(seen).ok().flatten() {
-                None | Some((false, _)) => break,
-                Some((true, true)) => {
-                    self.mouse_event("move", to, true).await?;
-                    break;
-                }
+                None | Some((false, _)) => return Ok(false),
+                Some((true, true)) => return Ok(true),
                 Some((true, false)) if Instant::now() >= until => {
                     let error =
                         anyhow!("the page started no drag from the pressed draggable element");
@@ -435,7 +463,6 @@ impl Tab {
                 Some((true, false)) => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }
-        self.mouse_event("up", to, false).await
     }
 
     /// Touches the screen at `from`, moves the finger to `to` in steps a frame (16 ms) apart and

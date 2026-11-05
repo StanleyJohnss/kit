@@ -818,15 +818,28 @@ impl Page {
         tab.mouse(kind, at, down).await
     }
 
-    /// Moves the mouse that `mouse` pressed at `from` to `to` and lets it go there, or where it
-    /// got to when a move fails; a drag the page started waits for Chromium until `deadline`.
-    pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
+    /// Moves the mouse that `mouse` pressed at `from` to the point `end` gives and lets it go
+    /// there, or where it got to when a move or `end` fails; a drag the page started waits for
+    /// the engine until `deadline`. With `begin` the mouse moves there first, and `end`, which
+    /// may then scroll the drop target into view, runs once the drag started: neither engine
+    /// starts one after the page scrolled under the pressed mouse.
+    pub async fn drag(
+        &self,
+        from: [f64; 2],
+        begin: Option<[f64; 2]>,
+        end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
+        deadline: Instant,
+    ) -> Result<(), Stop> {
         let tab = match &self.driver {
             Driver::Chromium(tab) => tab,
-            Driver::Webkit(tab) => return tab.drag(from, to, deadline).await,
+            Driver::Webkit(tab) => return tab.drag(from, begin, end, deadline).await,
         };
-        let (from, to) = (tab.place(from).await?, tab.place(to).await?);
-        tab.drag(from, to, deadline).await
+        let from = tab.place(from).await?;
+        let begin = match begin {
+            Some(begin) => Some(tab.place(begin).await?),
+            None => None,
+        };
+        tab.drag(from, begin, async move || tab.place(end().await?).await, deadline).await
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.

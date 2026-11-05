@@ -1716,19 +1716,19 @@ impl Run<'_> {
                 let _: bool = find(page, Some(watch), to, near, deadline, None).await?;
                 let start: [f64; 2] =
                     find(page, Some(watch), from, HOVER_IF_NEEDED, deadline, None).await?;
+                let [x, y, wide, high]: [f64; 4] =
+                    find(page, Some(watch), to, AHEAD, deadline, None).await?;
                 now();
                 page.mouse(start, true).await?;
                 // As Playwright's dragTo, the drop target scrolls into view once the mouse is
-                // down, here only when it is off screen.
-                let end = find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await;
-                let end: [f64; 2] = match end {
-                    Ok(end) => end,
-                    Err(stop) => {
-                        let _ = page.mouse(start, false).await;
-                        return Err(stop);
-                    }
-                };
-                page.drag(start, end, deadline).await?;
+                // down, here only when it is off screen. Neither engine starts an HTML drag after
+                // the page scrolled under the pressed mouse, so a short move toward a target off
+                // screen starts the drag first; a move that fails lets go where the mouse got to.
+                let shown = (0.0..wide).contains(&x) && (0.0..high).contains(&y);
+                let begin = (!shown).then(|| toward(start, [x, y], [wide, high]));
+                let end =
+                    async || find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await;
+                page.drag(start, begin, end, deadline).await?;
             }
             Action::Pinch(target, scale) => {
                 let [x, y, ..]: [f64; 6] =
@@ -2299,6 +2299,25 @@ const HOVER: &str = "if (!shown(element)) return null;
 /// page scrolled under the pressed mouse.
 const HOVER_IF_NEEDED: &str = "if (!shown(element)) return null;
   return point(true);";
+
+/// Where the middle of an element is now, on screen or off it, without scrolling, and the
+/// visual viewport's width and height, all in its CSS pixels as `point()` gives them.
+const AHEAD: &str = "const box = element.getBoundingClientRect();
+  const view = visualViewport;
+  const [x, y] = [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];
+  return [x, y, view.width, view.height];";
+
+/// How far the move that starts a drag goes toward a drop target off screen: past the few
+/// pixels after which the engines start one.
+const DRAG_START: f64 = 16.0;
+
+/// The point `DRAG_START` from `from` toward `to`, inside a viewport `wide` by `high`.
+fn toward(from: [f64; 2], to: [f64; 2], [wide, high]: [f64; 2]) -> [f64; 2] {
+    let [dx, dy] = [to[0] - from[0], to[1] - from[1]];
+    let length = dx.hypot(dy).max(1.0);
+    let [x, y] = [from[0] + dx / length * DRAG_START, from[1] + dy / length * DRAG_START];
+    [x.clamp(0.0, (wide - 1.0).max(0.0)), y.clamp(0.0, (high - 1.0).max(0.0))]
+}
 
 /// The middle of a visible element for a finger, as `HOVER` finds it, and the element's and the
 /// visual viewport's width and height, all in CSS pixels of the visual viewport: touch events
