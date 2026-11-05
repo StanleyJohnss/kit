@@ -475,7 +475,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     drop(slot);
     differ(&mut probes);
-    print(ctx.json, &probes, &styles, two)?;
+    print(ctx.json, &probes, &styles, &browsers)?;
     if let Some(error) = worst(failures) {
         return Err(error);
     }
@@ -902,9 +902,13 @@ fn differ(probes: &mut [Probe]) {
 }
 
 /// One line per finding, each after its width, then the `--ax` tree, and each page warning
-/// once, then the `differs:` lines; or JSON. With `two`, both engines ran and the lines name
-/// the engine.
-fn print(json: bool, probes: &[Probe], styles: &[String], two: bool) -> Result<()> {
+/// once, then the `differs:` lines; or JSON. With two `browsers` the lines name the engine.
+fn print(
+    json: bool,
+    probes: &[Probe],
+    styles: &[String],
+    browsers: &[(Engine, crate::tools::Found)],
+) -> Result<()> {
     if json {
         return print_json(&probes);
     }
@@ -956,7 +960,7 @@ fn print(json: bool, probes: &[Probe], styles: &[String], two: bool) -> Result<(
                     }
                 }
                 // With two engines the lines name the engine after the width.
-                let tag = engine.filter(|_| two).map(|engine| format!(" {}", engine.name()));
+                let tag = engine.map(|engine| page::engine_tag(browsers, engine));
                 let (widths, tag) = (widths.join(","), tag.unwrap_or_default());
                 println!("{widths}{tag} warning: {}", short(warning));
             }

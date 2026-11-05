@@ -125,7 +125,8 @@ pub static ERRORS: LazyLock<Matcher> = LazyLock::new(|| Matcher {
     .expect("the error patterns compile"),
     location: Regex::new(r"^\s+--> \S+:\d+").expect("the location pattern compiles"),
     finding: Regex::new(r"^[A-Z]+\d+ \S").expect("the finding pattern compiles"),
-    minor: Regex::new(r"^\S+:\d+:\d+: [CR]\d{4}\b").expect("the minor pattern compiles"),
+    minor: Regex::new(r"^(?:\S+:\d+:\d+: )?(?:[CR]\d{4}|PL[CR]\d{4}|E[1-7]\d{2}|W\d{3})\b")
+        .expect("the minor pattern compiles"),
 });
 
 /// An error line of a log and its number there, from 1.
@@ -147,6 +148,8 @@ struct Errors<'a> {
     after_error: bool,
     /// Whether that error is in the list or was printed before the cut.
     error_listed: bool,
+    /// Whether the error added last is a minor one, whose location goes with it.
+    last_minor: bool,
     /// A line `finding` matched, an error if a location follows it.
     pending: Option<(u64, String)>,
 }
@@ -161,6 +164,7 @@ impl<'a> Errors<'a> {
             more: 0,
             after_error: false,
             error_listed: false,
+            last_minor: false,
             pending: None,
         }
     }
@@ -171,6 +175,7 @@ impl<'a> Errors<'a> {
         self.after_error =
             self.matcher.errors.is_match(&text) || self.matcher.finding.is_match(&text);
         self.error_listed = true;
+        self.last_minor = self.matcher.minor.is_match(&text);
     }
 
     fn check(&mut self, line: u64, raw: &str) {
@@ -205,7 +210,7 @@ impl<'a> Errors<'a> {
     /// Lists an error line, or counts it past the limit; a location goes with its error, listed
     /// when the error was, past the limit too.
     fn add(&mut self, line: u64, text: String, location: bool) {
-        let minor = !location && self.matcher.minor.is_match(&text);
+        let minor = if location { self.last_minor } else { self.matcher.minor.is_match(&text) };
         let list = if minor { &mut self.minor } else { &mut self.found };
         let listed = if location { self.error_listed } else { list.len() < self.max };
         if listed {
@@ -213,8 +218,7 @@ impl<'a> Errors<'a> {
         } else {
             self.more += 1;
         }
-        // No location goes with a minor line.
-        self.error_listed = listed && !minor;
+        (self.error_listed, self.last_minor) = (listed, minor);
     }
 
     /// The error lines in file order, minor ones in the room the others left, and how many
