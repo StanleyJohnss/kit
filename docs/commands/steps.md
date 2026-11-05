@@ -142,10 +142,12 @@ The actions:
   Playwright's `dragTo` does; a move that fails lets go where the mouse got to. Each element
   scrolls only when its middle is off screen or covered, first to the nearest edge, then to
   the middle; inside a `frame` it always scrolls to the middle. A page that scrolls under the
-  pressed mouse starts no HTML drag, so when the second element's middle is off screen once
-  the first is in view, the mouse first moves 16 pixels toward it, which starts the drag, and only then
-  the second element scrolls into view and the ten moves go to it. A `draggable` element's
-  HTML drag goes on as `dragenter`, `dragover` and `drop` with the data its `dragstart` set.
+  pressed mouse starts no HTML drag, so when the second element, measured after the press,
+  would scroll (off screen, covered, not shown yet, or in a `frame`), the mouse first moves 48
+  pixels toward it, past the 40 a link needs, or toward the middle of the screen when the edge
+  is closer; that starts the drag, and only then the second element scrolls into view and the
+  ten moves go to it. A `draggable` element's HTML drag goes on as `dragenter`, `dragover` and
+  `drop` with the data its `dragstart` set.
 - `pinch = "CSS"` with `scale = F` pinches at the middle of the visible element until the
   page's zoom changed by F (2 zooms in, 0.5 out), with or without `--mobile`. Chromium only:
   WebKit's protocol has no pinch gesture, so with `--engine webkit` it exits 2.

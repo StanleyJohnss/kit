@@ -1716,16 +1716,22 @@ impl Run<'_> {
                 let _: bool = find(page, Some(watch), to, near, deadline, None).await?;
                 let start: [f64; 2] =
                     find(page, Some(watch), from, HOVER_IF_NEEDED, deadline, None).await?;
-                let [x, y, wide, high]: [f64; 4] =
-                    find(page, Some(watch), to, AHEAD, deadline, None).await?;
                 now();
                 page.mouse(start, true).await?;
                 // As Playwright's dragTo, the drop target scrolls into view once the mouse is
-                // down, here only when it is off screen. Neither engine starts an HTML drag after
-                // the page scrolled under the pressed mouse, so a short move toward a target off
-                // screen starts the drag first; a move that fails lets go where the mouse got to.
-                let shown = (0.0..wide).contains(&x) && (0.0..high).contains(&y);
-                let begin = (!shown).then(|| toward(start, [x, y], [wide, high]));
+                // down, here only when it is off screen or covered. Neither engine starts an HTML
+                // drag after the page scrolled under the pressed mouse, so then a short move
+                // toward the target starts the drag first; a move that fails lets go where the
+                // mouse got to. The target is measured after the press, which may show it.
+                let ahead = find(page, Some(watch), to, AHEAD, deadline, None).await;
+                let [reached, x, y, wide, high]: [f64; 5] = match ahead {
+                    Ok(ahead) => ahead,
+                    Err(stop) => {
+                        let _ = page.mouse(start, false).await;
+                        return Err(stop);
+                    }
+                };
+                let begin = (reached == 0.0).then(|| toward(start, [x, y], [wide, high]));
                 let end =
                     async || find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await;
                 page.drag(start, begin, end, deadline).await?;
@@ -2300,23 +2306,35 @@ const HOVER: &str = "if (!shown(element)) return null;
 const HOVER_IF_NEEDED: &str = "if (!shown(element)) return null;
   return point(true);";
 
-/// Where the middle of an element is now, on screen or off it, without scrolling, and the
-/// visual viewport's width and height, all in its CSS pixels as `point()` gives them.
-const AHEAD: &str = "const box = element.getBoundingClientRect();
-  const view = visualViewport;
-  const [x, y] = [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];
-  return [x, y, view.width, view.height];";
+/// Whether `point(true)` reaches the element without scrolling, 1, or 0 when it would scroll:
+/// the element is off screen, covered, not shown yet, or in a frame, where it always centres;
+/// then where its middle is now, on screen or off it, the middle of the screen for an element
+/// with no box yet, and the visual viewport's width and height, in its CSS pixels as `point()`
+/// gives them.
+const AHEAD: &str = "const view = visualViewport;
+  const reached = window === window.top && shown(element) && !!reach();
+  const box = element.getBoundingClientRect();
+  const [x, y] = box.width === 0 && box.height === 0
+    ? [view.width / 2, view.height / 2]
+    : [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];
+  return [reached ? 1 : 0, x, y, view.width, view.height];";
 
-/// How far the move that starts a drag goes toward a drop target off screen: past the few
-/// pixels after which the engines start one.
-const DRAG_START: f64 = 16.0;
+/// How far the move that starts a drag goes: past the 40 pixels after which both engines start
+/// one from a link, and the fewer for other sources.
+const DRAG_START: f64 = 48.0;
 
-/// The point `DRAG_START` from `from` toward `to`, inside a viewport `wide` by `high`.
+/// The point `DRAG_START` from `from` toward `to`, inside a viewport `wide` by `high`; toward
+/// the middle of the screen instead when the edge would cut the move short.
 fn toward(from: [f64; 2], to: [f64; 2], [wide, high]: [f64; 2]) -> [f64; 2] {
-    let [dx, dy] = [to[0] - from[0], to[1] - from[1]];
-    let length = dx.hypot(dy).max(1.0);
-    let [x, y] = [from[0] + dx / length * DRAG_START, from[1] + dy / length * DRAG_START];
-    [x.clamp(0.0, (wide - 1.0).max(0.0)), y.clamp(0.0, (high - 1.0).max(0.0))]
+    let step = |to: [f64; 2]| {
+        let [dx, dy] = [to[0] - from[0], to[1] - from[1]];
+        let length = dx.hypot(dy).max(1.0);
+        let [x, y] = [from[0] + dx / length * DRAG_START, from[1] + dy / length * DRAG_START];
+        [x.clamp(0.0, (wide - 1.0).max(0.0)), y.clamp(0.0, (high - 1.0).max(0.0))]
+    };
+    let at = step(to);
+    let moved = (at[0] - from[0]).hypot(at[1] - from[1]);
+    if moved >= DRAG_START - 1.0 { at } else { step([wide / 2.0, high / 2.0]) }
 }
 
 /// The middle of a visible element for a finger, as `HOVER` finds it, and the element's and the

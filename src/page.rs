@@ -834,10 +834,21 @@ impl Page {
             Driver::Chromium(tab) => tab,
             Driver::Webkit(tab) => return tab.drag(from, begin, end, deadline).await,
         };
-        let from = tab.place(from).await?;
-        let begin = match begin {
-            Some(begin) => Some(tab.place(begin).await?),
-            None => None,
+        let placed = async {
+            let begin = match begin {
+                Some(begin) => Some(tab.place(begin).await?),
+                None => None,
+            };
+            Ok::<_, Stop>((tab.place(from).await?, begin))
+        };
+        let (from, begin) = match placed.await {
+            Ok(placed) => placed,
+            Err(stop) => {
+                // The pressed button would stay down: it goes up where it went down.
+                use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
+                let _ = tab.mouse(Kind::MouseReleased, from, false).await;
+                return Err(stop);
+            }
         };
         tab.drag(from, begin, async move || tab.place(end().await?).await, deadline).await
     }

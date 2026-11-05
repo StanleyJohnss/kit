@@ -427,20 +427,21 @@ impl Tab {
         deadline: Instant,
     ) -> Result<(), Stop> {
         let from = self.place(from).await?;
-        let until = deadline.max(Instant::now() + Duration::from_secs(2));
+        // Each wait gets its 2 seconds after the moves before it.
+        let until = || deadline.max(Instant::now() + Duration::from_secs(2));
         let mut last = from;
         if let Some(begin) = begin {
             last = self.place(begin).await?;
             for at in moves(from, last) {
                 self.mouse_event("move", at, true).await?;
             }
-            self.drag_started(until).await?;
+            self.drag_started(until()).await?;
         }
         let to = self.place(end().await?).await?;
         for at in moves(last, to) {
             self.mouse_event("move", at, true).await?;
         }
-        if self.drag_started(until).await? {
+        if self.drag_started(until()).await? {
             self.mouse_event("move", to, true).await?;
         }
         self.mouse_event("up", to, false).await
