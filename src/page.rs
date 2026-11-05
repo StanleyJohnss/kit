@@ -834,8 +834,8 @@ impl Page {
             Driver::Chromium(tab) => tab,
             Driver::Webkit(tab) => return tab.drag(from, begin, end, deadline).await,
         };
-        let from = match tab.place(from).await {
-            Ok(from) => from,
+        let placed = match tab.place(from).await {
+            Ok(placed) => placed,
             Err(stop) => {
                 // The pressed button would stay down: it goes up at the point as given, the best
                 // kit has once the frame's place on the page is gone.
@@ -844,13 +844,18 @@ impl Page {
                 return Err(stop);
             }
         };
-        // A start point the page does not show, as one past a frame's part on screen, leaves the
-        // drag as it is without one.
         let begin = match begin {
-            Some(begin) => tab.place(begin).await.ok(),
+            Some(begin) => match tab.place(begin).await {
+                Ok(begin) => Some(begin),
+                Err(stop) => {
+                    use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
+                    let _ = tab.mouse(Kind::MouseReleased, placed, false).await;
+                    return Err(stop);
+                }
+            },
             None => None,
         };
-        tab.drag(from, begin, async move || tab.place(end().await?).await, deadline).await
+        tab.drag(placed, begin, async move || tab.place(end().await?).await, deadline).await
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.

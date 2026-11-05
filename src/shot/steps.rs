@@ -2306,13 +2306,14 @@ const HOVER: &str = "if (!shown(element)) return null;
 const HOVER_IF_NEEDED: &str = "if (!shown(element)) return null;
   return point(true);";
 
-/// Whether `point(true)` reaches the element without scrolling, 1, or 0 when it would scroll:
-/// the element is off screen, covered, not shown yet, or in a frame, where it always centres;
-/// then where its middle is now, on screen or off it, the middle of the screen for an element
+/// Whether a drag goes to the element without a start move, 1, or 0 when `point(true)` would
+/// scroll at the top level: the element is off screen, covered or not shown yet. A frame, where
+/// `point(true)` always centres, takes no start move: its part on screen is unknown here. Then
+/// where its middle is now, on screen or off it, the middle of the screen for an element
 /// with no box yet, and the visual viewport's width and height, in its CSS pixels as `point()`
 /// gives them.
 const AHEAD: &str = "const view = visualViewport;
-  const reached = window === window.top && shown(element) && !!reach();
+  const reached = window !== window.top || (shown(element) && !!reach());
   const box = element.getBoundingClientRect();
   const [x, y] = box.width === 0 && box.height === 0
     ? [view.width / 2, view.height / 2]

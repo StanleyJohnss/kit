@@ -431,14 +431,8 @@ impl Tab {
         // stopped, so the second answers at once, and the first one's answer counts.
         let until = || deadline.max(Instant::now() + Duration::from_secs(2));
         let (mut last, mut started) = (from, false);
-        // A start point the page does not show, as one past a frame's part on screen, leaves the
-        // drag as it is without one.
-        let begin = match begin {
-            Some(begin) => self.place(begin).await.ok(),
-            None => None,
-        };
         if let Some(begin) = begin {
-            last = begin;
+            last = self.place(begin).await?;
             for at in moves(from, last) {
                 self.mouse_event("move", at, true).await?;
             }
