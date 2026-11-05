@@ -567,10 +567,7 @@ fn start(ctx: &Ctx, base: &Base, name: &str, from: Option<&str>, sparse: &[Strin
 fn fetch_branch(dir: &Path, branch: &str, what: &str) -> Result<String> {
     fetch(dir, branch).map_err(|error| {
         // Only origin answering without the branch is a bad name; a network or access failure
-        // is git's error, and an origin that gave no answer is not asked again.
-        if error.is::<NoAnswer>() {
-            return error;
-        }
+        // is git's error. After an origin that gave no answer, git_raw does not ask it again.
         let head = format!("refs/heads/{branch}");
         match git(dir, &["ls-remote", "--heads", "origin", &head]) {
             Ok(list) if list.is_empty() => usage(format!("{what}: not on origin")),
