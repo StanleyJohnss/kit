@@ -83,6 +83,9 @@ pub struct Matcher {
     location: Regex,
     /// ruff's full output, `F401 [*] message`: an error line only when a location follows.
     finding: Regex,
+    /// pylint's convention and refactor messages, `file:1:0: C0114 …`: listed only when the
+    /// other error lines leave room.
+    minor: Regex,
 }
 
 /// Colour and other terminal escape sequences: CSI, OSC and DCS-like strings, also without
@@ -122,6 +125,8 @@ pub static ERRORS: LazyLock<Matcher> = LazyLock::new(|| Matcher {
     .expect("the error patterns compile"),
     location: Regex::new(r"^\s+--> \S+:\d+").expect("the location pattern compiles"),
     finding: Regex::new(r"^[A-Z]+\d+ \S").expect("the finding pattern compiles"),
+    minor: Regex::new(r"^(?:\S+:\d+:\d+: )?(?:[CR]\d{4}|PL[CR]\d{4}|E[1-7]\d{2}|W\d{3})\b")
+        .expect("the minor pattern compiles"),
 });
 
 /// An error line of a log and its number there, from 1.
@@ -131,16 +136,20 @@ pub struct ErrorLine {
     pub text: String,
 }
 
-/// The first `max` lines the matcher finds and how many more it found.
+/// The first `max` lines the matcher finds and how many more it found; minor ones fill what
+/// room the others leave.
 struct Errors<'a> {
     matcher: &'a Matcher,
     max: usize,
     found: Vec<ErrorLine>,
+    minor: Vec<ErrorLine>,
     more: u64,
     /// Whether the line checked last matched an error pattern.
     after_error: bool,
     /// Whether that error is in the list or was printed before the cut.
     error_listed: bool,
+    /// Whether the error added last is a minor one, whose location goes with it.
+    last_minor: bool,
     /// A line `finding` matched, an error if a location follows it.
     pending: Option<(u64, String)>,
 }
@@ -151,9 +160,11 @@ impl<'a> Errors<'a> {
             matcher,
             max,
             found: Vec::new(),
+            minor: Vec::new(),
             more: 0,
             after_error: false,
             error_listed: false,
+            last_minor: false,
             pending: None,
         }
     }
@@ -164,6 +175,7 @@ impl<'a> Errors<'a> {
         self.after_error =
             self.matcher.errors.is_match(&text) || self.matcher.finding.is_match(&text);
         self.error_listed = true;
+        self.last_minor = self.matcher.minor.is_match(&text);
     }
 
     fn check(&mut self, line: u64, raw: &str) {
@@ -198,13 +210,25 @@ impl<'a> Errors<'a> {
     /// Lists an error line, or counts it past the limit; a location goes with its error, listed
     /// when the error was, past the limit too.
     fn add(&mut self, line: u64, text: String, location: bool) {
-        let listed = if location { self.error_listed } else { self.found.len() < self.max };
+        let minor = if location { self.last_minor } else { self.matcher.minor.is_match(&text) };
+        let list = if minor { &mut self.minor } else { &mut self.found };
+        let listed = if location { self.error_listed } else { list.len() < self.max };
         if listed {
-            self.found.push(ErrorLine { line, text });
+            list.push(ErrorLine { line, text });
         } else {
             self.more += 1;
         }
-        self.error_listed = listed;
+        (self.error_listed, self.last_minor) = (listed, minor);
+    }
+
+    /// The error lines in file order, minor ones in the room the others left, and how many
+    /// more there were.
+    fn listed(mut self) -> (Vec<ErrorLine>, u64) {
+        let room = self.max.saturating_sub(self.found.len());
+        let more = self.more + self.minor.len().saturating_sub(room) as u64;
+        self.found.extend(self.minor.into_iter().take(room));
+        self.found.sort_by_key(|error| error.line);
+        (self.found, more)
     }
 }
 
@@ -290,7 +314,7 @@ pub fn read_capped(
         errors.finish(tail.front().map(|(_, line)| line.as_str()));
     }
     let tail = tail.into_iter().map(|(_, line)| shown(&line)).collect();
-    let (errors, more) = errors.map_or((Vec::new(), 0), |errors| (errors.found, errors.more));
+    let (errors, more) = errors.map_or((Vec::new(), 0), Errors::listed);
     Ok(Capped { lines, head, tail, errors, more })
 }
 
@@ -303,7 +327,7 @@ pub fn error_lines(path: &Path, max: usize) -> Result<Vec<ErrorLine>> {
         // One line more after the last listed error, for its location.
         errors.found.len() < max || errors.after_error && errors.error_listed
     })?;
-    Ok(errors.found)
+    Ok(errors.listed().0)
 }
 
 /// More bytes than 200 characters of up to 4 bytes each take: as much of a line as `short`

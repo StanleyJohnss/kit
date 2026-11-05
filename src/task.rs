@@ -567,7 +567,8 @@ fn start(ctx: &Ctx, base: &Base, name: &str, from: Option<&str>, sparse: &[Strin
 fn fetch_branch(dir: &Path, branch: &str, what: &str) -> Result<String> {
     fetch(dir, branch).map_err(|error| {
         // Only origin answering without the branch is a bad name; a network or access failure
-        // is git's error, and an origin that gave no answer is not asked again.
+        // is git's error, and an origin that gave no answer is not asked again (git_raw would
+        // refuse it too).
         if error.is::<NoAnswer>() {
             return error;
         }
