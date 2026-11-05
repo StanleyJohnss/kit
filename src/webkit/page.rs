@@ -427,21 +427,28 @@ impl Tab {
         deadline: Instant,
     ) -> Result<(), Stop> {
         let from = self.place(from).await?;
-        // Each wait gets its 2 seconds after the moves before it.
+        // A wait gets its 2 seconds after the moves before it. After a first wait the watch is
+        // stopped, so the second answers at once, and the first one's answer counts.
         let until = || deadline.max(Instant::now() + Duration::from_secs(2));
-        let mut last = from;
+        let (mut last, mut started) = (from, false);
+        // A start point the page does not show, as one past a frame's part on screen, leaves the
+        // drag as it is without one.
+        let begin = match begin {
+            Some(begin) => self.place(begin).await.ok(),
+            None => None,
+        };
         if let Some(begin) = begin {
-            last = self.place(begin).await?;
+            last = begin;
             for at in moves(from, last) {
                 self.mouse_event("move", at, true).await?;
             }
-            self.drag_started(until()).await?;
+            started = self.drag_started(until()).await?;
         }
         let to = self.place(end().await?).await?;
         for at in moves(last, to) {
             self.mouse_event("move", at, true).await?;
         }
-        if self.drag_started(until()).await? {
+        if self.drag_started(until()).await? || started {
             self.mouse_event("move", to, true).await?;
         }
         self.mouse_event("up", to, false).await

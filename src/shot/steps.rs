@@ -2319,22 +2319,31 @@ const AHEAD: &str = "const view = visualViewport;
     : [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];
   return [reached ? 1 : 0, x, y, view.width, view.height];";
 
-/// How far the move that starts a drag goes: past the 40 pixels after which both engines start
-/// one from a link, and the fewer for other sources.
+/// How far the move that starts a drag goes on its longer axis: past the 40 pixels WebKit wants
+/// on one axis to drag a link, and the few it and Chromium want for other sources.
 const DRAG_START: f64 = 48.0;
 
-/// The point `DRAG_START` from `from` toward `to`, inside a viewport `wide` by `high`; toward
-/// the middle of the screen instead when the edge would cut the move short.
+/// The point `DRAG_START` from `from` on the longer axis toward `to`, inside a viewport `wide`
+/// by `high`. When the screen's edge cuts that short, or `to` is `from`, the move goes toward
+/// the middle of the screen, else straight down, up, right or left, the first with the room.
 fn toward(from: [f64; 2], to: [f64; 2], [wide, high]: [f64; 2]) -> [f64; 2] {
-    let step = |to: [f64; 2]| {
-        let [dx, dy] = [to[0] - from[0], to[1] - from[1]];
-        let length = dx.hypot(dy).max(1.0);
-        let [x, y] = [from[0] + dx / length * DRAG_START, from[1] + dy / length * DRAG_START];
+    let inside = |[x, y]: [f64; 2]| {
         [x.clamp(0.0, (wide - 1.0).max(0.0)), y.clamp(0.0, (high - 1.0).max(0.0))]
     };
-    let at = step(to);
-    let moved = (at[0] - from[0]).hypot(at[1] - from[1]);
-    if moved >= DRAG_START - 1.0 { at } else { step([wide / 2.0, high / 2.0]) }
+    let step = |[x, y]: [f64; 2]| {
+        let [dx, dy] = [x - from[0], y - from[1]];
+        let longer = dx.abs().max(dy.abs());
+        if longer == 0.0 {
+            return from;
+        }
+        inside([from[0] + dx / longer * DRAG_START, from[1] + dy / longer * DRAG_START])
+    };
+    let far =
+        |at: &[f64; 2]| (at[0] - from[0]).abs().max((at[1] - from[1]).abs()) >= DRAG_START - 1.0;
+    let [x, y] = from;
+    let ways =
+        [to, [wide / 2.0, high / 2.0], [x, y + 1.0], [x, y - 1.0], [x + 1.0, y], [x - 1.0, y]];
+    ways.into_iter().map(step).find(far).unwrap_or_else(|| step(to))
 }
 
 /// The middle of a visible element for a finger, as `HOVER` finds it, and the element's and the

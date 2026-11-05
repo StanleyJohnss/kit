@@ -834,21 +834,21 @@ impl Page {
             Driver::Chromium(tab) => tab,
             Driver::Webkit(tab) => return tab.drag(from, begin, end, deadline).await,
         };
-        let placed = async {
-            let begin = match begin {
-                Some(begin) => Some(tab.place(begin).await?),
-                None => None,
-            };
-            Ok::<_, Stop>((tab.place(from).await?, begin))
-        };
-        let (from, begin) = match placed.await {
-            Ok(placed) => placed,
+        let from = match tab.place(from).await {
+            Ok(from) => from,
             Err(stop) => {
-                // The pressed button would stay down: it goes up where it went down.
+                // The pressed button would stay down: it goes up at the point as given, the best
+                // kit has once the frame's place on the page is gone.
                 use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
                 let _ = tab.mouse(Kind::MouseReleased, from, false).await;
                 return Err(stop);
             }
+        };
+        // A start point the page does not show, as one past a frame's part on screen, leaves the
+        // drag as it is without one.
+        let begin = match begin {
+            Some(begin) => tab.place(begin).await.ok(),
+            None => None,
         };
         tab.drag(from, begin, async move || tab.place(end().await?).await, deadline).await
     }

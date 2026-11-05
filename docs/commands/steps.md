@@ -143,10 +143,11 @@ The actions:
   scrolls only when its middle is off screen or covered, first to the nearest edge, then to
   the middle; inside a `frame` it always scrolls to the middle. A page that scrolls under the
   pressed mouse starts no HTML drag, so when the second element, measured after the press,
-  would scroll (off screen, covered, not shown yet, or in a `frame`), the mouse first moves 48
-  pixels toward it, past the 40 a link needs, or toward the middle of the screen when the edge
-  is closer; that starts the drag, and only then the second element scrolls into view and the
-  ten moves go to it. A `draggable` element's HTML drag goes on as `dragenter`, `dragover` and
+  would scroll (off screen, covered, not shown yet, or in a `frame`), the mouse first moves
+  toward it 48 pixels on the longer axis, past the 40 WebKit wants on one axis for a link, or
+  toward the middle of the screen when the edge is closer; that starts the drag, and only then
+  the second element scrolls into view and the ten moves go to it. A start point the page does
+  not show, as one past the part of a `frame` on screen, leaves the drag without the start move. A `draggable` element's HTML drag goes on as `dragenter`, `dragover` and
   `drop` with the data its `dragstart` set.
 - `pinch = "CSS"` with `scale = F` pinches at the middle of the visible element until the
   page's zoom changed by F (2 zooms in, 0.5 out), with or without `--mobile`. Chromium only:
