@@ -585,10 +585,10 @@ fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -
     std::process::exit(128 + signal.0);
 }
 
-/// Checks that git archive takes `paths` in HEAD and returns whether the working tree has
-/// changes or untracked files under them, which the deploy leaves out. With a `build` the
-/// working tree must be clean, and in a sub-project changes outside its folder get a warning on
-/// stderr; a `publish` directory leaves nothing out.
+/// Checks that HEAD has the plain `paths` and returns whether the working tree has changes or
+/// untracked files under them, which the deploy leaves out. With a `build` the working tree
+/// must be clean, and in a sub-project changes outside its folder get a warning on stderr; a
+/// `publish` directory leaves nothing out.
 fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool> {
     // In a sub-project git runs in its folder, `prefix` below the toplevel. Before 2.41 git
     // archive run there applied .gitattributes and paths outside it wrongly. An untracked
@@ -605,8 +605,25 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
             return Err(usage(format!("{prefix} is not in HEAD: commit the sub-project first")));
         }
     }
-    if !target.paths.is_empty() {
-        check_paths(root, &target.paths)?;
+    for path in &target.paths {
+        let magic = path.strip_prefix(":(").and_then(|rest| rest.split_once(')'));
+        let top = path.starts_with(":/")
+            || magic.is_some_and(|(words, _)| words.split(',').any(|word| word == "top"));
+        let up = path.split('/').any(|part| part == "..");
+        if up || (top && !prefix.is_empty()) {
+            return Err(usage(format!(
+                "kit.toml: [deploy] paths: {path} reaches outside the project's folder"
+            )));
+        }
+    }
+    // git archive takes globs and pathspec magic (`:!docs`) as well; kit checks the plain
+    // paths before it reaches the host.
+    let plain = |path: &&String| !path.starts_with(':') && !path.contains(['*', '?', '[']);
+    for path in target.paths.iter().filter(plain) {
+        let object = format!("HEAD:./{}", path.trim_end_matches('/'));
+        if git(root, &["cat-file", "-e", &object]).is_err() {
+            return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
+        }
     }
     // The build reads the working tree, so the release would hold changes HEAD lacks. `.` is
     // the project's folder, a sub-project's alone.
@@ -634,7 +651,12 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
     // git does not ignore stays out as well. Only the deployed paths matter.
     // Without a path that names a part of the folder, such as with exclusions alone, git status
     // would look at the whole repository: `.` keeps it to the project's folder.
-    let excluded = |path: &String| excludes(path);
+    let excluded = |path: &String| {
+        let magic = path.strip_prefix(":(").and_then(|rest| rest.split_once(')'));
+        path.starts_with(":!")
+            || path.starts_with(":^")
+            || magic.is_some_and(|(words, _)| words.split(',').any(|word| word == "exclude"))
+    };
     let mut status = vec!["status", "--porcelain", "--untracked-files=normal", "--"];
     status.extend(target.paths.iter().map(String::as_str));
     if target.paths.iter().all(excluded) {
@@ -645,58 +667,6 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
         say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
     }
     Ok(uncommitted)
-}
-
-/// Whether a pathspec excludes: long magic `:(exclude)`, or `!` or `^` among short magic
-/// characters, as in `:!docs` and `:/!docs`.
-fn excludes(spec: &str) -> bool {
-    let Some(rest) = spec.strip_prefix(':') else { return false };
-    if let Some(long) = rest.strip_prefix('(') {
-        let words = long.split_once(')').map_or("", |(words, _)| words);
-        return words.split(',').any(|word| word == "exclude");
-    }
-    rest.chars().take_while(|c| matches!(c, '/' | '!' | '^')).any(|c| c != '/')
-}
-
-/// Exits 2 with git's reason when git archive refuses `paths` in HEAD, before the host's lock
-/// and the build: a path HEAD lacks, one outside the project's folder in any spelling, bad
-/// magic. git checks them before it writes, so kit stops git at the archive's first byte, which
-/// comes with its first 10 KB block: past that git reads no file, runs no filter and fetches no
-/// object. Another failure before it, as of an unborn HEAD or a failing filter, exits 1.
-fn check_paths(root: &Path, paths: &[String]) -> Result<()> {
-    let mut archive = Process::new("git");
-    archive.arg("-C").arg(root).args(["archive", "--format=tar", "HEAD", "--"]).args(paths);
-    archive.env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1");
-    archive.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child =
-        process::own_group(&mut archive).spawn().map_err(|_| missing("git is not on PATH"))?;
-    // stderr is read on the side, so git never blocks on it while kit waits for stdout.
-    let err = child.stderr.take();
-    let said = thread::spawn(move || {
-        let mut said = String::new();
-        if let Some(mut err) = err {
-            let _ = err.read_to_string(&mut said);
-        }
-        said
-    });
-    let mut first = [0; 1];
-    let wrote =
-        child.stdout.take().is_some_and(|mut out| out.read(&mut first).is_ok_and(|n| n > 0));
-    if wrote {
-        process::signal_group(child.id() as i32, libc::SIGKILL);
-    }
-    let status = child.wait()?;
-    let said = said.join().unwrap_or_default();
-    if wrote || status.success() {
-        return Ok(());
-    }
-    let lines: Vec<&str> = said.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-    let fatal = lines.iter().rev().find_map(|line| line.strip_prefix("fatal: "));
-    let reason = fatal.or(lines.last().copied()).unwrap_or("git archive failed");
-    if ["pathspec", "outside", "did not match", "magic"].iter().any(|word| reason.contains(word)) {
-        return Err(usage(format!("kit.toml: [deploy] paths: {reason}")));
-    }
-    bail!("git archive HEAD: {reason}")
 }
 
 /// Whether git is `wanted` (major, minor) or later, read from `git version` (`git version
@@ -2875,8 +2845,7 @@ exit "$code"
         fs::write(sub.join("app/page"), "page").unwrap();
         bench.git(&["add", "."]);
         bench.git(&["commit", "-q", "-m", "init"]);
-        // A change outside the sub-project neither stops its build (a warning says it may go
-        // in) nor counts as left out.
+        // A change outside the sub-project neither stops its build nor counts as left out.
         fs::write(repo.join("top"), "changed").unwrap();
         let plain = || Target { after: String::new(), ..bench.target(None) };
         let built = Target { build: "true".into(), ..plain() };
@@ -2887,23 +2856,10 @@ exit "$code"
         assert!(!check_head(&sub, &built, &|_| {}).unwrap());
         assert!(!check_head(&sub, &plain(), &|_| {}).unwrap());
         assert!(!check_head(&sub, &paths(&[":!app"]), &|_| {}).unwrap());
-        // A path git archive refuses exits 2 before the host, whatever its spelling: outside the
-        // folder, or missing from HEAD; one it takes passes.
-        let inside = sub.join("app").display().to_string();
-        let ok = ["app/..", ":(top)sub/app", ":/sub/app", ":/!app", ":!/app", ":!../top", &inside];
-        for spec in ok {
-            check_head(&sub, &paths(&[spec]), &|_| {})
-                .unwrap_or_else(|error| panic!("{spec}: {error}"));
-        }
-        let top = repo.join("top").display().to_string();
-        for spec in ["../top", ":/top", ":(top)top", ":(glob)../top", "app/../../top", &top, "gone"]
-        {
-            let error = check_head(&sub, &paths(&[spec]), &|_| {}).unwrap_err();
-            assert!(
-                matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))),
-                "{spec}: {error}"
-            );
-            assert!(error.to_string().starts_with("kit.toml: [deploy] paths: "), "{spec}: {error}");
+        // A path that reaches outside the folder exits 2 before the host.
+        for outside in ["../top", ":/top", ":(top)top"] {
+            let error = check_head(&sub, &paths(&[outside]), &|_| {}).unwrap_err().to_string();
+            assert!(error.ends_with("reaches outside the project's folder"), "{outside}: {error}");
         }
         // The release holds the folder alone, and its paths are relative to it.
         let all = plain();

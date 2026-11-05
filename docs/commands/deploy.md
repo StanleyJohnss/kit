@@ -15,7 +15,7 @@ release holds HEAD's files below it with paths relative to it (`kit ssh diff` co
 uncommitted changes elsewhere in the repository get a warning on stderr, since a build that
 reads them puts them into the release. It needs git 2.41 or later (exit 3 before it), whose `git
 archive` applies `.gitattributes` and paths in a subdirectory correctly, and a folder HEAD
-holds unless a `publish` directory is deployed.
+holds unless a `publish` directory is deployed; a `paths` entry with `:/` or `:(top)` exits 2.
 
 ```toml
 [deploy]
@@ -75,12 +75,10 @@ removed old release 20261027T110312Z-0c9a7e1
    host, or one below a link in the release, stops the deploy, so create `shared/.env` and the
    like on the host first. A name that exists, or an archive that fails, stops the deploy with
    the live release untouched, and the error quotes the host's side first; a release the host
-   unpacked from an archive that failed partway, or while ssh dropped, is removed. Before the
-   lock and the build, kit starts git archive of `paths` locally and stops it at its first
-   block: a pathspec it refuses, a path HEAD lacks, one outside the project's folder in any
-   spelling (`../x`, `:(glob)../x`, `:/x`), bad magic, exits 2 with git's reason, and another
-   failure there, as a filter's, exits 1. `paths` and `publish` together exit 2, and so does a
-   `publish` or `shared` path that is absolute or holds `.` or `..`.
+   unpacked from an archive that failed partway, or while ssh dropped, is removed. A path in
+   `paths` that HEAD lacks, or one with `..`, exits 2 before kit reaches the host; kit leaves
+   globs and other pathspec magic (`:!docs`) to git. `paths` and `publish` together exit 2, and so does a `publish` or
+   `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores
    SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
