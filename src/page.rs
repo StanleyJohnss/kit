@@ -818,15 +818,34 @@ impl Page {
         tab.mouse(kind, at, down).await
     }
 
-    /// Moves the mouse that `mouse` pressed at `from` to `to` and lets it go there, or where it
-    /// got to when a move fails; a drag the page started waits for Chromium until `deadline`.
-    pub async fn drag(&self, from: [f64; 2], to: [f64; 2], deadline: Instant) -> Result<(), Stop> {
+    /// Moves the mouse that `mouse` pressed at `from` to the point `end` gives and lets it go
+    /// there, or where it got to when a move or `end` fails; a drag the page started waits for
+    /// the engine until `deadline`. With `begin` the mouse moves there first, and `end`, which
+    /// may then scroll the drop target into view, runs once the drag started: neither engine
+    /// starts one after the page scrolled under the pressed mouse.
+    pub async fn drag(
+        &self,
+        from: [f64; 2],
+        begin: Option<[f64; 2]>,
+        end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
+        deadline: Instant,
+    ) -> Result<(), Stop> {
         let tab = match &self.driver {
             Driver::Chromium(tab) => tab,
-            Driver::Webkit(tab) => return tab.drag(from, to, deadline).await,
+            Driver::Webkit(tab) => return tab.drag(from, begin, end, deadline).await,
         };
-        let (from, to) = (tab.place(from).await?, tab.place(to).await?);
-        tab.drag(from, to, deadline).await
+        let placed = match tab.place(from).await {
+            Ok(placed) => placed,
+            Err(stop) => {
+                // The pressed button would stay down: it goes up at the point as given, the best
+                // kit has once the frame's place on the page is gone.
+                use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
+                let _ = tab.mouse(Kind::MouseReleased, from, false).await;
+                return Err(stop);
+            }
+        };
+        // `begin` comes only outside a frame, where a point needs no placing.
+        tab.drag(placed, begin, async move || tab.place(end().await?).await, deadline).await
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.
