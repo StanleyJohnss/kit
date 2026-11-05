@@ -436,17 +436,27 @@ fn start(ctx: &Ctx, base: &Base, name: &str, from: Option<&str>, sparse: &[Strin
     let root = &task.root.clone();
     // The worktree's path comes from the local kit.toml only, so it is checked before origin.
     let path = &task.home().to_owned();
-    // A worktree inside the main checkout would show there as untracked files.
-    if let Ok(relative) = resolved(path).strip_prefix(resolved(root))
-        && git(root, &["check-ignore", "-q", &relative.to_string_lossy()]).is_err()
-    {
-        let first = relative.components().next().map(|part| part.as_os_str().to_string_lossy());
-        return Err(usage(format!(
-            "{}: git does not ignore {}; add {}/ to .gitignore first",
-            root.display(),
-            relative.display(),
-            first.unwrap_or_default()
-        )));
+    // A worktree inside the main checkout would show there as untracked files. The worktree
+    // does not exist yet, so the trailing slash tells git it is a directory: a rule such as
+    // `/.claude/worktrees/NAME/` matches directories only.
+    if let Ok(relative) = resolved(path).strip_prefix(resolved(root)) {
+        let mut dir = relative.as_os_str().to_owned();
+        dir.push("/");
+        let Some(ignored) = project::ignored(root, &[PathBuf::from(dir)]) else {
+            let (root, relative) = (root.display(), relative.display());
+            bail!("{root}: git check-ignore cannot tell whether git ignores {relative}");
+        };
+        if ignored.is_empty() {
+            let first = relative.components().next().map(|part| part.as_os_str().to_string_lossy());
+            let exclude = git(root, &["rev-parse", "--git-path", "info/exclude"]);
+            return Err(usage(format!(
+                "{}: git does not ignore {}; add {}/ to .gitignore or {} first",
+                root.display(),
+                relative.display(),
+                first.unwrap_or_default(),
+                exclude.as_deref().unwrap_or(".git/info/exclude")
+            )));
+        }
     }
     if path.exists() {
         return Err(usage(format!("{} exists", path.display())));

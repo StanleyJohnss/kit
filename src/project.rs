@@ -254,7 +254,7 @@ fn sub_project(top: &Path, prefix: &Path) -> PathBuf {
 
 /// The ones of `paths`, relative to `dir`, that git ignores there, from one
 /// `git check-ignore --stdin` call; None when git fails.
-fn ignored(dir: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
+pub(crate) fn ignored(dir: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
     if paths.is_empty() {
         return Some(Vec::new());
     }

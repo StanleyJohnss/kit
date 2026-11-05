@@ -66,7 +66,8 @@ exits 2. `kit pr` and `kit issue` still exit 2 without an origin.
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
 - refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore
-  it (with the hint to add its first folder, such as `.claude/`, to `.gitignore`), when the
+  it (with the hint to add its first folder, such as `.claude/`, to `.gitignore` or git's
+  `info/exclude`; a rule for the worktree itself, ending in `/`, counts too), when the
   worktree directory or the branch exists; it checks the worktree before it reaches origin,
   and the branch too with a `kit.toml`;
 - reads origin's default branch from `git ls-remote --symref origin HEAD`, fetches it and
