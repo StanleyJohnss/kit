@@ -517,18 +517,8 @@ fn version_words() -> Vec<String> {
 
 /// Exits 3 unless `first`, the first line of `psql --version` from `what`, names 9.6 or newer.
 fn check_version(what: &str, first: &str) -> Result<()> {
-    let number =
-        first.split_whitespace().find(|word| word.starts_with(|c: char| c.is_ascii_digit()));
-    let parts: Vec<u32> = number
-        .unwrap_or("")
-        .split('.')
-        .map(|part| part.chars().take_while(char::is_ascii_digit).collect::<String>())
-        .map_while(|digits| digits.parse().ok())
-        .collect();
-    let (major, minor) = match parts[..] {
-        [major, minor, ..] => (major, minor),
-        [major] => (major, 0),
-        [] => return Err(missing(format!("{what}: no version in {first:?}"))),
+    let Some((major, minor)) = tools::major_minor(first) else {
+        return Err(missing(format!("{what}: no version in {first:?}")));
     };
     // From 10 on the first number is the major version: 18beta1 and 19devel count.
     if major >= 10 || (major, minor) >= OLDEST_PSQL {

@@ -604,20 +604,10 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
             return Err(usage(format!("{prefix} is not in HEAD: commit the sub-project first")));
         }
     }
-    for path in &target.paths {
-        let magic = path.strip_prefix(":(").and_then(|rest| rest.split_once(')'));
-        let top = path.starts_with(":/")
-            || magic.is_some_and(|(words, _)| words.split(',').any(|word| word == "top"));
-        let up = path.split('/').any(|part| part == "..");
-        if up || (top && !prefix.is_empty()) {
-            return Err(usage(format!(
-                "kit.toml: [deploy] paths: {path} reaches outside the project's folder"
-            )));
-        }
-    }
-    // git archive takes globs and pathspec magic (`:!docs`) as well; kit checks the plain
-    // paths before it reaches the host.
-    let plain = |path: &&String| !path.starts_with(':') && !path.contains(['*', '?', '[']);
+    // git archive takes globs, absolute paths and pathspec magic (`:!docs`) as well; kit checks
+    // the plain relative paths before it reaches the host. `Target::new` refused paths outside
+    // the folder.
+    let plain = |path: &&String| !path.starts_with([':', '/']) && !path.contains(['*', '?', '[']);
     for path in target.paths.iter().filter(plain) {
         let object = format!("HEAD:./{}", path.trim_end_matches('/'));
         if git(root, &["cat-file", "-e", &object]).is_err() {
@@ -631,6 +621,14 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
         if !git(root, &status)?.is_empty() {
             bail!("uncommitted changes would go into the build: commit them first");
         }
+        // A build that reads files outside the sub-project's folder takes their changes along.
+        let status = ["status", "--porcelain", "--untracked-files=normal", "--", ":/"];
+        if !prefix.is_empty() && !git(root, &status)?.is_empty() {
+            say(format!(
+                "uncommitted changes outside {prefix}: a build that reads them puts them into \
+                 the release"
+            ));
+        }
         return Ok(false);
     }
     if target.publish.is_some() {
@@ -640,12 +638,7 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
     // git does not ignore stays out as well. Only the deployed paths matter.
     // Without a path that names a part of the folder, such as with exclusions alone, git status
     // would look at the whole repository: `.` keeps it to the project's folder.
-    let excluded = |path: &String| {
-        let magic = path.strip_prefix(":(").and_then(|rest| rest.split_once(')'));
-        path.starts_with(":!")
-            || path.starts_with(":^")
-            || magic.is_some_and(|(words, _)| words.split(',').any(|word| word == "exclude"))
-    };
+    let excluded = |path: &String| Pathspec::parse(path).exclude;
     let mut status = vec!["status", "--porcelain", "--untracked-files=normal", "--"];
     status.extend(target.paths.iter().map(String::as_str));
     if target.paths.iter().all(excluded) {
@@ -658,15 +651,100 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
     Ok(uncommitted)
 }
 
+/// A `[deploy] paths` entry as git reads it: its `top` and `exclude` magic and the path after
+/// the magic.
+struct Pathspec<'a> {
+    top: bool,
+    exclude: bool,
+    path: &'a str,
+}
+
+impl<'a> Pathspec<'a> {
+    /// Long magic, `:(top,exclude)PATH`, or short magic, `:/`, `:!` and `:^` in any order and
+    /// number, ended by `:` or the path, as git's pathspec parser takes them.
+    fn parse(spec: &'a str) -> Pathspec<'a> {
+        let mut parsed = Pathspec { top: false, exclude: false, path: spec };
+        let Some(rest) = spec.strip_prefix(':') else { return parsed };
+        if let Some(long) = rest.strip_prefix('(') {
+            let (words, path) = long.split_once(')').unwrap_or((long, ""));
+            for word in words.split(',') {
+                parsed.top |= word == "top";
+                parsed.exclude |= word == "exclude";
+            }
+            parsed.path = path;
+            return parsed;
+        }
+        let mut path = rest;
+        while let Some(after) = path.strip_prefix(['/', '!', '^']) {
+            match path.starts_with('/') {
+                true => parsed.top = true,
+                false => parsed.exclude = true,
+            }
+            path = after;
+        }
+        parsed.path = path.strip_prefix(':').unwrap_or(path);
+        parsed
+    }
+}
+
+/// Whether the pathspec `spec`, read in the project's folder `prefix` below the toplevel `top`
+/// (`sub/app/`, or empty at the toplevel), takes in paths outside that folder, which git
+/// archive refuses: through `..`, `top` magic or an absolute path. An exclusion takes nothing
+/// in, and a glob matches only below where its path puts it.
+fn outside(spec: &str, prefix: &str, top: &Path) -> bool {
+    let spec = Pathspec::parse(spec);
+    if spec.exclude {
+        return false;
+    }
+    let (base, path) = if spec.path.starts_with('/') {
+        // An absolute path counts from the toplevel, through the links git resolves too.
+        match crate::task::resolved(Path::new(spec.path)).strip_prefix(top) {
+            Ok(rest) => (String::new(), rest.to_string_lossy().into_owned()),
+            Err(_) => return true,
+        }
+    } else if spec.top {
+        (String::new(), spec.path.to_owned())
+    } else {
+        (prefix.to_owned(), spec.path.to_owned())
+    };
+    let mut parts = Vec::new();
+    for part in base.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." if parts.pop().is_none() => return true,
+            ".." => {}
+            part => parts.push(part),
+        }
+    }
+    let folder: Vec<&str> = prefix.split('/').filter(|part| !part.is_empty()).collect();
+    !parts.starts_with(&folder)
+}
+
+/// Exits 2 on a `paths` entry that takes in paths outside the project's folder, which git
+/// archive would refuse only after the host's lock and the build.
+fn check_paths(paths: &[String], root: &Path) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let found = git(root, &["rev-parse", "--show-toplevel", "--show-prefix"])?;
+    let mut lines = found.lines();
+    let top = PathBuf::from(lines.next().unwrap_or_default());
+    let prefix = lines.next().unwrap_or_default();
+    match paths.iter().find(|path| outside(path, prefix, &top)) {
+        Some(path) => Err(usage(format!(
+            "kit.toml: [deploy] paths: {path} reaches outside the project's folder"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Whether git is `wanted` (major, minor) or later, read from `git version` (`git version
 /// 2.39.5 (Apple Git-154)`).
 fn git_since(root: &Path, wanted: (u32, u32)) -> Result<bool> {
     let text = git(root, &["version"])?;
-    let number = text.split_whitespace().nth(2).unwrap_or_default();
-    let mut parts = number.split('.').map(|part| part.parse::<u32>().ok());
-    match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(major), Some(minor)) => Ok((major, minor) >= wanted),
-        _ => bail!("reading git's version from {text:?}"),
+    match tools::major_minor(&text) {
+        Some(version) => Ok(version >= wanted),
+        None => bail!("reading git's version from {text:?}"),
     }
 }
 
@@ -2016,6 +2094,7 @@ impl Target {
         if publish.is_some() && !config.paths.is_empty() {
             return Err(usage("kit.toml: [deploy] takes paths or publish, not both"));
         }
+        check_paths(&config.paths, root)?;
         let shared = config.shared.iter().map(|path| relative("shared", path));
         Ok(Target {
             host,
@@ -2836,7 +2915,8 @@ exit "$code"
         fs::write(sub.join("app/page"), "page").unwrap();
         bench.git(&["add", "."]);
         bench.git(&["commit", "-q", "-m", "init"]);
-        // A change outside the sub-project neither stops its build nor counts as left out.
+        // A change outside the sub-project neither stops its build nor counts as left out; the
+        // build gets a warning, since it may read the file.
         fs::write(repo.join("top"), "changed").unwrap();
         let plain = || Target { after: String::new(), ..bench.target(None) };
         let built = Target { build: "true".into(), ..plain() };
@@ -2844,13 +2924,24 @@ exit "$code"
             paths: paths.iter().map(|path| path.to_string()).collect(),
             ..plain()
         };
-        assert!(!check_head(&sub, &built, &|_| {}).unwrap());
+        let said = Mutex::new(Vec::new());
+        assert!(!check_head(&sub, &built, &|line| said.lock().unwrap().push(line)).unwrap());
+        let said = said.into_inner().unwrap();
+        assert!(said.iter().any(|line| line.starts_with("uncommitted changes outside sub/")));
         assert!(!check_head(&sub, &plain(), &|_| {}).unwrap());
         assert!(!check_head(&sub, &paths(&[":!app"]), &|_| {}).unwrap());
-        // A path that reaches outside the folder exits 2 before the host.
-        for outside in ["../top", ":/top", ":(top)top"] {
-            let error = check_head(&sub, &paths(&[outside]), &|_| {}).unwrap_err().to_string();
-            assert!(error.ends_with("reaches outside the project's folder"), "{outside}: {error}");
+        // A path that reaches outside the folder exits 2 before the host, whatever its spelling;
+        // one that stays inside, or only excludes, passes as git archive takes it.
+        let inside = sub.join("app").display().to_string();
+        let ok = ["app/..", ":(top)sub/app", ":/sub/app", ":/!app", ":!/app", ":!../top", &inside];
+        for spec in ok {
+            check_paths(&[spec.to_string()], &sub)
+                .unwrap_or_else(|error| panic!("{spec}: {error}"));
+        }
+        let top = repo.join("top").display().to_string();
+        for spec in ["../top", ":/top", ":(top)top", ":(glob)../top", "app/../../top", &top] {
+            let error = check_paths(&[spec.to_string()], &sub).unwrap_err().to_string();
+            assert!(error.ends_with("reaches outside the project's folder"), "{spec}: {error}");
         }
         // The release holds the folder alone, and its paths are relative to it.
         let all = plain();

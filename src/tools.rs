@@ -153,6 +153,20 @@ pub fn is_executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
+/// The major and minor version in the first word of `text` that starts with a digit, the
+/// minor 0 when it has none: `git version 2.39.5 (Apple Git-154)` gives (2, 39), `psql
+/// (PostgreSQL) 18beta1` (18, 0).
+pub fn major_minor(text: &str) -> Option<(u32, u32)> {
+    let word =
+        text.split_whitespace().find(|word| word.starts_with(|c: char| c.is_ascii_digit()))?;
+    let mut parts = word
+        .split('.')
+        .map(|part| part.chars().take_while(char::is_ascii_digit).collect::<String>())
+        .map_while(|digits| digits.parse::<u32>().ok());
+    let major = parts.next()?;
+    Some((major, parts.next().unwrap_or(0)))
+}
+
 /// The version number a program prints for `arg`, such as `--version`. A program still running
 /// after 5 seconds is killed, with anything it started, and gives None.
 pub fn version(path: &Path, arg: &str) -> Option<String> {
