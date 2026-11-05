@@ -587,7 +587,8 @@ fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -
 
 /// Checks that HEAD has the plain `paths` and returns whether the working tree has changes or
 /// untracked files under them, which the deploy leaves out. With a `build` the working tree
-/// must be clean; a `publish` directory leaves nothing out.
+/// must be clean, and a build with a `publish` directory gets a warning on stderr about changes
+/// outside a sub-project's folder; a `publish` directory leaves nothing out.
 fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool> {
     // In a sub-project git runs in its folder, `prefix` below the toplevel. Before 2.41 git
     // archive run there applied .gitattributes and paths outside it wrongly. An untracked
@@ -631,6 +632,24 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
         if !git(root, &status)?.is_empty() {
             bail!("uncommitted changes would go into the build: commit them first");
         }
+        // A build that reads files outside the sub-project's folder takes their changes into the
+        // publish directory; without one the release is HEAD's. Only a warning, on stderr so
+        // --json shows it too; a git error warns as well, unless a signal stopped git.
+        if !prefix.is_empty() && target.publish.is_some() {
+            let status = ["status", "--porcelain", "--untracked-files=normal", "--", ":/", ":!."];
+            let warning = match git(root, &status) {
+                Ok(changes) if changes.is_empty() => None,
+                Ok(_) => Some(format!(
+                    "uncommitted changes outside {prefix}: a build that reads them puts them \
+                     into the release"
+                )),
+                Err(error) if process::interrupted() != 0 => return Err(error),
+                Err(error) => Some(format!("no check for changes outside {prefix}: {error:#}")),
+            };
+            if let Some(warning) = warning {
+                let _ = writeln!(io::stderr(), "kit: warning: {warning}");
+            }
+        }
         return Ok(false);
     }
     if target.publish.is_some() {
@@ -662,11 +681,9 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
 /// 2.39.5 (Apple Git-154)`).
 fn git_since(root: &Path, wanted: (u32, u32)) -> Result<bool> {
     let text = git(root, &["version"])?;
-    let number = text.split_whitespace().nth(2).unwrap_or_default();
-    let mut parts = number.split('.').map(|part| part.parse::<u32>().ok());
-    match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(major), Some(minor)) => Ok((major, minor) >= wanted),
-        _ => bail!("reading git's version from {text:?}"),
+    match tools::major_minor(&text) {
+        Some(version) => Ok(version >= wanted),
+        None => bail!("reading git's version from {text:?}"),
     }
 }
 
