@@ -1170,7 +1170,7 @@ fn lexical(path: &Path) -> PathBuf {
 
 /// `path` with symbolic links resolved in the part of it that exists, as git and the file system
 /// see it.
-pub(crate) fn resolved(path: &Path) -> PathBuf {
+fn resolved(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut existing = path;
     loop {

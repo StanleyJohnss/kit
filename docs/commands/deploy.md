@@ -12,8 +12,8 @@ In a sub-project (a folder below the git toplevel with its own `kit.toml`) `kit 
 that folder alone: `paths`, `build`, `publish` and `health_cacert` are relative to it, the
 release holds HEAD's files below it with paths relative to it (`kit ssh diff` compares it with
 `HEAD:FOLDER`), and the check for uncommitted changes looks only at it; with a `build`,
-uncommitted changes elsewhere in the repository get a warning, since a build that reads them
-puts them into the release. It needs git 2.41 or later (exit 3 before it), whose `git
+uncommitted changes elsewhere in the repository get a warning on stderr, since a build that
+reads them puts them into the release. It needs git 2.41 or later (exit 3 before it), whose `git
 archive` applies `.gitattributes` and paths in a subdirectory correctly, and a folder HEAD
 holds unless a `publish` directory is deployed.
 
@@ -75,13 +75,11 @@ removed old release 20261027T110312Z-0c9a7e1
    host, or one below a link in the release, stops the deploy, so create `shared/.env` and the
    like on the host first. A name that exists, or an archive that fails, stops the deploy with
    the live release untouched, and the error quotes the host's side first; a release the host
-   unpacked from an archive that failed partway, or while ssh dropped, is removed. A plain
-   relative path in `paths` that HEAD lacks exits 2 before kit reaches the host, and so does,
-   in every `kit deploy` command, an entry that takes in paths outside the project's folder,
-   which git archive refuses: through `..`, `:/` or `:(top)` magic, or an absolute path, in any
-   spelling (`:(glob)../x`); `app/..`, `:/sub/app` in the folder `sub/app` and exclusions such
-   as `:!../x` pass, as git takes them. kit leaves globs and the rest of pathspec magic
-   (`:!docs`) to git. `paths` and `publish` together exit 2, and so does a `publish` or
+   unpacked from an archive that failed partway, or while ssh dropped, is removed. Before the
+   lock and the build, kit runs git archive of `paths` locally into nothing: what it refuses,
+   a path HEAD lacks, one outside the project's folder in any spelling (`../x`,
+   `:(glob)../x`, `:/x`), bad pathspec magic, exits 2 with git's reason. `paths` and `publish`
+   together exit 2, and so does a `publish` or
    `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores
