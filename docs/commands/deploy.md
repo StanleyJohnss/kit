@@ -11,9 +11,9 @@ a name kit gives, `YYYYMMDDTHHMMSSZ-SHA`: `list`, `rollback` and pruning see no 
 In a sub-project (a folder below the git toplevel with its own `kit.toml`) `kit deploy` covers
 that folder alone: `paths`, `build`, `publish` and `health_cacert` are relative to it, the
 release holds HEAD's files below it with paths relative to it (`kit ssh diff` compares it with
-`HEAD:FOLDER`), and the check for uncommitted changes looks only at it; with a `build`,
-uncommitted changes elsewhere in the repository get a warning on stderr, since a build that
-reads them puts them into the release. It needs git 2.41 or later (exit 3 before it), whose `git
+`HEAD:FOLDER`), and the check for uncommitted changes looks only at it; with a `build` and a
+`publish` directory, uncommitted changes elsewhere in the repository get a warning on stderr,
+since a build that reads them puts them into the release. It needs git 2.41 or later (exit 3 before it), whose `git
 archive` applies `.gitattributes` and paths in a subdirectory correctly, and a folder HEAD
 holds unless a `publish` directory is deployed; a `paths` entry with `:/` or `:(top)` exits 2.
 

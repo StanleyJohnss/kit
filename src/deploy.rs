@@ -587,8 +587,8 @@ fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -
 
 /// Checks that HEAD has the plain `paths` and returns whether the working tree has changes or
 /// untracked files under them, which the deploy leaves out. With a `build` the working tree
-/// must be clean, and in a sub-project changes outside its folder get a warning on stderr; a
-/// `publish` directory leaves nothing out.
+/// must be clean, and with a `publish` directory changes outside a sub-project's folder get a
+/// warning on stderr; a `publish` directory leaves nothing out.
 fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool> {
     // In a sub-project git runs in its folder, `prefix` below the toplevel. Before 2.41 git
     // archive run there applied .gitattributes and paths outside it wrongly. An untracked
@@ -632,10 +632,14 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
         if !git(root, &status)?.is_empty() {
             bail!("uncommitted changes would go into the build: commit them first");
         }
-        // A build that reads files outside the sub-project's folder takes their changes along.
-        // On stderr, so --json shows it too.
+        // A build that reads files outside the sub-project's folder takes their changes into the
+        // publish directory; without one the release is HEAD's. Only a warning, on stderr so
+        // --json shows it too, and a git error here skips it.
         let status = ["status", "--porcelain", "--untracked-files=normal", "--", ":/", ":!."];
-        if !prefix.is_empty() && !git(root, &status)?.is_empty() {
+        if !prefix.is_empty()
+            && target.publish.is_some()
+            && git(root, &status).is_ok_and(|changes| !changes.is_empty())
+        {
             let _ = writeln!(
                 io::stderr(),
                 "kit: warning: uncommitted changes outside {prefix}: a build that reads them \
