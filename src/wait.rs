@@ -284,9 +284,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let timeout = Duration::from_secs(args.timeout);
     let tail = args.tail.map(|lines| lines as usize);
     let target = Target::new(ctx, args)?;
-    // The program of --until runs in a group of its own, so kit catches the signals and stops
-    // the group itself.
-    let signals = matches!(target, Target::Until(_)).then(process::Signals::catch);
+    // The program of --until and the git of --ref run in a group of their own, so kit catches
+    // the signals and stops the group itself.
+    let catches = matches!(target, Target::Until(_) | Target::Ref(_));
+    let signals = catches.then(process::Signals::catch);
     let start = Instant::now();
     let waited = deadline(timeout).map(|deadline| target.until(deadline));
     drop(signals);
@@ -298,10 +299,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     if let Target::Until(until) = &target {
         let _ = fs::remove_file(&until.log);
-        if process::interrupted() != 0 {
-            bail!("interrupted");
-        }
         fatal = lock(&until.seen).fatal.take();
+    }
+    if catches && process::interrupted() != 0 {
+        bail!("interrupted");
     }
     let (ready, last) = match waited? {
         Ok(ready) => (true, ready),
@@ -509,12 +510,18 @@ impl Target {
         let mut before = None;
         let mut skipped = false;
         loop {
-            // `--until` catches signals and ends on one, its program's group stopped already, or
-            // on a program that cannot start; other targets, also deploy's, never stop here.
+            // `--until` and `--ref` catch signals and end on one, the group of their program or
+            // git stopped already, and `--until` on a program that cannot start; other targets,
+            // also deploy's, never stop here.
             if let Target::Until(until) = self
                 && until.stopped()
             {
                 return Err(lock(&until.seen).last.clone());
+            }
+            if let Target::Ref(git_ref) = self
+                && process::interrupted() != 0
+            {
+                return Err(lock(&git_ref.seen).last.clone());
             }
             if let Target::Remote(remote) = self {
                 let seen = lock(&remote.seen);
