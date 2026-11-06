@@ -153,13 +153,17 @@ pub fn is_executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// The major and minor version in the first word of `text` that starts with a digit, the
-/// minor 0 when it has none: `git version 2.39.5 (Apple Git-154)` gives (2, 39), `psql
-/// (PostgreSQL) 18beta1` (18, 0).
+/// The version word in `text`: its first word that starts with a digit, such as `2.39.5` in
+/// `git version 2.39.5 (Apple Git-154)` or `18beta1` in `psql (PostgreSQL) 18beta1`. `kit
+/// doctor` prints it and the version checks read it, so both find the same word.
+fn version_word(text: &str) -> Option<&str> {
+    text.split_whitespace().find(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The major and minor version in `text`'s version word, the minor 0 when it has none: `git
+/// version 2.39.5 (Apple Git-154)` gives (2, 39), `psql (PostgreSQL) 18beta1` (18, 0).
 pub fn major_minor(text: &str) -> Option<(u32, u32)> {
-    let word =
-        text.split_whitespace().find(|word| word.starts_with(|c: char| c.is_ascii_digit()))?;
-    let mut parts = word
+    let mut parts = version_word(text)?
         .split('.')
         .map(|part| part.chars().take_while(char::is_ascii_digit).collect::<String>())
         .map_while(|digits| digits.parse::<u32>().ok());
@@ -167,8 +171,8 @@ pub fn major_minor(text: &str) -> Option<(u32, u32)> {
     Some((major, parts.next().unwrap_or(0)))
 }
 
-/// The version number a program prints for `arg`, such as `--version`. A program still running
-/// after 5 seconds is killed, with anything it started, and gives None.
+/// The version word in the first line a program prints for `arg`, such as `--version`. A
+/// program still running after 5 seconds is killed, with anything it started, and gives None.
 pub fn version(path: &Path, arg: &str) -> Option<String> {
     let mut command = Command::new(path);
     command.arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -187,10 +191,7 @@ pub fn version(path: &Path, arg: &str) -> Option<String> {
     unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
     let _ = child.wait();
     let text = strip_ansi(&String::from_utf8_lossy(&bytes.ok()?));
-    let line = text.lines().next()?;
-    line.split_whitespace()
-        .find(|word| word.starts_with(|c: char| c.is_ascii_digit()) && word.contains('.'))
-        .map(str::to_owned)
+    version_word(text.lines().next()?).map(str::to_owned)
 }
 
 fn strip_ansi(text: &str) -> String {

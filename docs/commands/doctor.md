@@ -17,7 +17,9 @@ file is not watched. It does not watch the index, which `git status` refreshes a
 rewrites, so a build with nothing changed compiles nothing.
 
 Then one line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git, psql, docker): version,
-path and, for Chromium and WebKit, where the path came from. WebKit's version is the build
+path and, for Chromium and WebKit, where the path came from. The version is the first word that
+starts with a digit in the first line the program prints for `--version` (`-version` for ffmpeg
+and ffprobe), the word `kit db` reads its psql version from. WebKit's version is the build
 number from its directory's name, because running `pw_run.sh` starts a browser. Then the
 project (name, root, Gitea slug, `kit.toml`; `sub-project of TOPLEVEL` and `sub_project_of` in
 `--json` for a sub-project), the output directory and why it was chosen, the state directory
