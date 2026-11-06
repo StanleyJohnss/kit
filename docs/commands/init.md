@@ -8,7 +8,7 @@ and `.`, starts with a letter, digit or `_`, and does not end with `.git`, `.wik
 `.atom` in any case. The repository is private unless `--public`.
 
 A project is published when DIR's origin is Gitea's OWNER/NAME and that repository has commits,
-unless all `main` has beyond them is kit init's own `Start NAME:` commit: a run that stopped
+unless all `main` has beyond them is kit init's own `Start NAME:` commits: a run that stopped
 before its push, which the rerun pushes. kit init leaves a published project's git as it is: no
 check of its branch or of the commits `main` lacks, no kit files, commit or push (`skipped kit
 files, commit and push: OWNER/NAME has commits already`). It adds only what the launchers' list
@@ -27,9 +27,9 @@ kit checks everything that can refuse before it writes anything; each refusal ex
   `clone_url`, or an ssh alias whose `ssh -G` hostname is one, so `gitea-ssh:OWNER/NAME.git`,
   `ssh://` with or without `.git`, http and https all pass), or DIR has an origin and Gitea
   has no OWNER/NAME;
-- box's `~/dev/NAME` holds files but no git repository, a repository whose origin fails the
-  same test, or any repository while Gitea has no OWNER/NAME. kit asks box over ssh; a box that
-  does not answer refuses nothing.
+- box's `~/dev/NAME` holds files but no git repository, a repository without commits (as a
+  failed handoff leaves), a repository whose origin fails the same test, or any repository while
+  Gitea has no OWNER/NAME. kit asks box over ssh; a box that does not answer refuses nothing.
 
 Without tea kit exits 3; a tea without the selfhost login fails with what tea said. The owner
 is the login of `GET user`.
@@ -70,18 +70,17 @@ added Claude Code trust of the projects in box:~/dev
   `~/dev/NAME` (both resolved through symlinks) kit skips it and says so (`skipped NAME in …`):
   the launchers open a name as `~/dev/NAME`.
 - On the Mac, over the ssh alias `box`: a `git clone` of the repository's `ssh_url` into box's
-  `~/dev/NAME` unless a repository is there (`exists box:~/dev/NAME`; one without commits, as
-  a failed handoff leaves, is `failed`), then Claude Code's trust of it for both of box's
-  accounts, without which `claude --bg` there stops at the trust dialog. box sets the trust
-  itself: kit runs `python3 ~/dev/box/setup/trust_projects.py ~/dev/box/lib` there, which
-  trusts every project in `~/dev` (box's docs/contracts.md holds the contract), and says
-  `added` when it changed a file, `exists` when not. On box (Linux)
-  only the trust runs, there: box never reaches the Mac, whose launcher shows a project that
-  only box has through `box-info`.
+  `~/dev/NAME` unless a repository is there (`exists box:~/dev/NAME`), then Claude Code's trust
+  of it for both of box's accounts, without which `claude --bg` there stops at the trust dialog.
+  box sets the trust itself: kit runs `python3 ~/dev/box/setup/trust_projects.py ~/dev/box/lib`
+  there, which trusts every project in `~/dev` (box's docs/contracts.md holds the contract), and
+  says `added` when it changed a file, `exists` when not. On box (Linux) only the trust runs,
+  there: box never reaches the Mac, whose launcher shows a project that only box has through
+  `box-info`.
 
 `--no-box`, a DIR other than `~/dev/NAME`, or a Mac without ssh or without a `Host box` entry
 (`ssh -G box` names no other hostname) skip the box steps (`skipped box: …`). When ssh cannot
 reach box (exit 255), or the clone or the trust fails, the line says `failed` and why: the
-steps before it stay done, kit exits 1, and a rerun does the rest.
+steps before it stay done, kit exits 1, and a rerun does the rest once the cause is gone.
 
 `--json` prints the steps as an array of `{action, what}` at the end, `failed` ones included.

@@ -247,7 +247,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         print_json(&steps.done)?;
     }
     if steps.done.iter().any(|step| step.action == "failed") {
-        bail!("a step on box failed; kit init {name} again does the rest");
+        bail!("a step on box failed; once its cause is gone, kit init {name} does the rest");
     }
     Ok(())
 }

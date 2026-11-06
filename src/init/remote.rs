@@ -27,13 +27,20 @@ const CONNECT: u64 = 10;
 /// How long the check may take, and the clone with the trust; box's handoff gives a clone 900s.
 const CHECK: Duration = Duration::from_secs(30);
 const CLONE: Duration = Duration::from_secs(900);
+/// A repository on box without commits.
+const UNBORN: &str = "a repository without commits, such as a failed handoff's";
 /// How long the trust may take on box: the script waits up to 10s for each account's lock.
 const TRUST_HERE: Duration = Duration::from_secs(60);
 
-/// What box's `$d` holds: `kit:origin URL` for a repository, `kit:absent` for no folder or an
-/// empty one, which git clones into, `kit:other` for anything else.
+/// What box's `$d` holds: `kit:origin URL` for a repository, `kit:unborn` for one without
+/// commits, such as the one a failed handoff leaves, `kit:absent` for no folder or an empty one,
+/// which git clones into, `kit:other` for anything else.
 const CHECK_SCRIPT: &str = r#"if [ -e "$d/.git" ]; then
-  printf 'kit:origin %s\n' "$(git -C "$d" remote get-url origin 2>/dev/null)"
+  if git -C "$d" rev-parse -q --verify HEAD >/dev/null; then
+    printf 'kit:origin %s\n' "$(git -C "$d" remote get-url origin 2>/dev/null)"
+  else
+    echo kit:unborn
+  fi
 elif [ ! -e "$d" ] || { [ -d "$d" ] && [ -z "$(ls -A -- "$d" 2>/dev/null)" ]; }; then
   echo kit:absent
 else
@@ -124,6 +131,9 @@ impl OnBox {
                 "{shown} holds files but no git repository: move them away, or pass --no-box"
             )));
         }
+        if found == Some("unborn") {
+            return Err(usage(format!("{shown} holds {UNBORN}: move it away, or pass --no-box")));
+        }
         let Some(origin) = found.and_then(|found| found.strip_prefix("origin")) else {
             *failed = Some(format!("box answered {}", said(&lines)));
             return Ok(());
@@ -174,8 +184,7 @@ impl OnBox {
             Some("created") => steps.add("created", format!("{shown}, a clone of {url}")),
             Some("exists") => steps.add("exists", &shown),
             Some("unborn") => {
-                let why = "a repository without commits, such as a failed handoff's; move it away";
-                steps.add("failed", format!("{shown}: {why}"));
+                steps.add("failed", format!("{shown}: {UNBORN}; move it away"));
                 return Ok(());
             }
             _ => {
