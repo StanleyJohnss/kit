@@ -224,8 +224,8 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   Right after a push Gitea still reports the old head's `mergeable` for a moment and answers
   the merge with 405 "Please try again later" while it checks the new head, so with `--wait`
   or `--update` kit reads the PR again and retries the merge on that answer, every 2 seconds
-  up to `--timeout`; any other refusal fails at once. A head that moves while kit waits
-  stops it;
+  up to `--timeout`; any other refusal fails at once. A head that moves, or a PR merged or
+  closed, while kit waits stops it;
 - prints a warning on stderr, before the head check, and merges anyway, unless the runs
   `kit test` recorded on FULLSHA with a clean tree add up to a pass: the newest result of every
   stage the PR needs (above, with the files FULLSHA changes against the fetched base) is `ok`,
