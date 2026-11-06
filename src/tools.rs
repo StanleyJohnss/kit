@@ -154,10 +154,14 @@ pub fn is_executable(path: &Path) -> bool {
 }
 
 /// The version word in `text`: its first word that starts with a digit, such as `2.39.5` in
-/// `git version 2.39.5 (Apple Git-154)` or `18beta1` in `psql (PostgreSQL) 18beta1`. `kit
-/// doctor` prints it and the version checks read it, so both find the same word.
+/// `git version 2.39.5 (Apple Git-154)` or `18beta1` in `psql (PostgreSQL) 18beta1`, skipping
+/// a range such as `2000-2026` in `ffmpeg version N-118000-g1234 Copyright (c) 2000-2026`.
+/// `kit doctor` prints it and the version checks read it, so both find the same word.
 fn version_word(text: &str) -> Option<&str> {
-    text.split_whitespace().find(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+    text.split_whitespace().find(|word| {
+        let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.len() < word.len() && !rest.starts_with('-')
+    })
 }
 
 /// The major and minor version in `text`'s version word, the minor 0 when it has none: `git
