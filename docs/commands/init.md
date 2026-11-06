@@ -7,11 +7,13 @@ clone in `~/dev/NAME` that Claude Code trusts. NAME is up to 100 ASCII letters, 
 and `.`, starts with a letter, digit or `_`, and does not end with `.git`, `.wiki`, `.rss` or
 `.atom` in any case. The repository is private unless `--public`.
 
-A project is published when DIR's origin is Gitea's OWNER/NAME and that repository has commits.
-kit init leaves a published project's git as it is: no check of its branch or of the commits
-`main` lacks, no kit files, commit or push (`skipped kit files, commit and push: OWNER/NAME has
-commits already`). It adds only what the launchers' list and box lack, so a rerun on an older
-project puts it on box.
+A project is published when DIR's origin is Gitea's OWNER/NAME and that repository has commits,
+unless all `main` has beyond them is kit init's own `Start NAME:` commit: a run that stopped
+before its push, which the rerun pushes. kit init leaves a published project's git as it is: no
+check of its branch or of the commits `main` lacks, no kit files, commit or push (`skipped kit
+files, commit and push: OWNER/NAME has commits already`). It adds only what the launchers' list
+and box lack, so a rerun on an older project puts it on box, and a clone of a Gitea repository
+gets no kit files.
 
 kit checks everything that can refuse before it writes anything; each refusal exits 2:
 
@@ -20,7 +22,7 @@ kit checks everything that can refuse before it writes anything; each refusal ex
   parent is checked with `git rev-parse --show-toplevel`);
 - DIR is an unpublished repository whose HEAD is not `main`;
 - Gitea already has OWNER/NAME with commits that local `main` lacks (the head of its default
-  branch is not an ancestor of `main`), and DIR has no origin: clone it instead;
+  branch is not an ancestor of `main`), and the project is not published: clone it instead;
 - DIR's origin names another OWNER/NAME or another host than Gitea's (the host of `ssh_url` or
   `clone_url`, or an ssh alias whose `ssh -G` hostname is one, so `gitea-ssh:OWNER/NAME.git`,
   `ssh://` with or without `.git`, http and https all pass), or DIR has an origin and Gitea
@@ -49,7 +51,7 @@ added origin ssh://git@gitea.example.com:2222/owner/folio.git
 pushed main 92e3e4a44f4915ddd26e097987c94d684794d998
 added folio to /home/me/.local/share/claude-launchers/projects
 created box:~/dev/folio, a clone of ssh://git@gitea.example.com:2222/owner/folio.git
-added Claude Code trust of box:~/dev/folio
+added Claude Code trust of the projects in box:~/dev
 ```
 
 - The folder and `git init -b main`, unless DIR is a repository already.
@@ -68,11 +70,12 @@ added Claude Code trust of box:~/dev/folio
   `~/dev/NAME` (both resolved through symlinks) kit skips it and says so (`skipped NAME in …`):
   the launchers open a name as `~/dev/NAME`.
 - On the Mac, over the ssh alias `box`: a `git clone` of the repository's `ssh_url` into box's
-  `~/dev/NAME` unless a repository is there (`exists box:~/dev/NAME`), then Claude Code's trust
-  of it for both of box's accounts, without which `claude --bg` there stops at the trust
-  dialog. box sets the trust itself: kit runs `python3 ~/dev/box/setup/trust_projects.py
-  ~/dev/box/lib` there, which trusts every project in `~/dev` (box's docs/contracts.md holds
-  the contract), and says `added` when it changed a file, `exists` when not. On box (Linux)
+  `~/dev/NAME` unless a repository is there (`exists box:~/dev/NAME`; one without commits, as
+  a failed handoff leaves, is `failed`), then Claude Code's trust of it for both of box's
+  accounts, without which `claude --bg` there stops at the trust dialog. box sets the trust
+  itself: kit runs `python3 ~/dev/box/setup/trust_projects.py ~/dev/box/lib` there, which
+  trusts every project in `~/dev` (box's docs/contracts.md holds the contract), and says
+  `added` when it changed a file, `exists` when not. On box (Linux)
   only the trust runs, there: box never reaches the Mac, whose launcher shows a project that
   only box has through `box-info`.
 

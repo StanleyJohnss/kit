@@ -41,10 +41,17 @@ else
 fi"#;
 
 /// The clone of `$u` in `$d` unless a repository is there (the check vouched for its origin),
-/// then the trust: `kit:clone created|exists|failed` and `kit:trust added|exists|failed|missing`.
-/// The trust script prints a line for each file it changed and exits 1 on a problem.
+/// then the trust: `kit:clone created|exists|unborn|failed` and
+/// `kit:trust added|exists|failed|missing`. A repository without commits, such as the one a
+/// failed handoff leaves, is `unborn`. The trust script prints a line for each file it changed
+/// and exits 1 on a problem.
 const STEPS_SCRIPT: &str = r#"if [ -e "$d/.git" ]; then
-  echo kit:clone exists
+  if git -C "$d" rev-parse -q --verify HEAD >/dev/null; then
+    echo kit:clone exists
+  else
+    echo kit:clone unborn
+    exit 0
+  fi
 elif mkdir -p -- "$HOME/dev" && GIT_SSH_COMMAND='ssh -o BatchMode=yes' git clone -q -- "$u" "$d"; then
   echo kit:clone created
 else
@@ -145,7 +152,7 @@ impl OnBox {
                 return Ok(());
             }
             OnBox::Here => {
-                trust_here(steps, home, name);
+                trust_here(steps, home);
                 return Ok(());
             }
             OnBox::Mac { failed: Some(why), .. } => {
@@ -166,12 +173,18 @@ impl OnBox {
         match marker(&lines, "clone ") {
             Some("created") => steps.add("created", format!("{shown}, a clone of {url}")),
             Some("exists") => steps.add("exists", &shown),
+            Some("unborn") => {
+                let why = "a repository without commits, such as a failed handoff's; move it away";
+                steps.add("failed", format!("{shown}: {why}"));
+                return Ok(());
+            }
             _ => {
                 steps.add("failed", format!("{shown}: {}", said(&lines)));
                 return Ok(());
             }
         }
-        let trust = format!("Claude Code trust of {shown}");
+        // The script trusts every project in ~/dev, and says only whether it changed a file.
+        let trust = "Claude Code trust of the projects in box:~/dev".to_owned();
         match marker(&lines, "trust ") {
             Some("added") => steps.add("added", trust),
             Some("exists") => steps.add("exists", trust),
@@ -219,8 +232,8 @@ fn said(lines: &[String]) -> String {
 }
 
 /// The trust on box, by the script in this home directory.
-fn trust_here(steps: &mut Steps, home: &Path, name: &str) {
-    let trust = format!("Claude Code trust of ~/dev/{name}");
+fn trust_here(steps: &mut Steps, home: &Path) {
+    let trust = "Claude Code trust of the projects in ~/dev".to_owned();
     let script = home.join(TRUST);
     if !script.is_file() {
         steps.add("failed", format!("{trust}: no {}", script.display()));

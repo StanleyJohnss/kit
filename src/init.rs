@@ -88,12 +88,24 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     repo.slug = format!("{owner}/{name}");
     let endpoint = format!("repos/{owner}/{name}");
     let remote = repo.lookup(&endpoint)?;
+    // The default branch and its head, when Gitea's repository has commits.
+    let head = match &remote {
+        Some(remote) if remote["empty"].as_bool() == Some(false) => {
+            let branch = remote["default_branch"].as_str().unwrap_or("main").to_owned();
+            let answer = repo.get(&format!("repos/{owner}/{name}/branches/{branch}"))?;
+            let sha = answer["commit"]["id"].as_str().context("the branch has no commit")?;
+            Some((branch, sha.to_owned()))
+        }
+        _ => None,
+    };
     // A project whose origin is Gitea's repository with commits is published: its branch, its
-    // files and its commits stay as they are.
+    // files and its commits stay as they are. A run that stopped before its push is not: what
+    // Gitea lacks is only its own commit.
     let published = match &remote {
         Some(remote) => {
             local.check_origin(&repo, remote)?;
-            local.origin.is_some() && remote["empty"].as_bool() == Some(false)
+            local.origin.is_some()
+                && head.as_ref().is_some_and(|(_, sha)| !local.only_start_ahead(name, sha))
         }
         None => {
             if let Some(origin) = &local.origin {
@@ -107,8 +119,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     if !published {
         local.check_main()?;
-        if let Some(remote) = &remote {
-            local.check_commits(&repo, remote)?;
+        if let Some((branch, sha)) = &head {
+            local.check_commits(&repo.slug, branch, sha)?;
         }
     }
     // The launchers and box know a project by its name, as ~/dev/NAME.
@@ -240,15 +252,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// `dir` through symlinks; a folder not made yet by its parent's path.
+/// `dir` through symlinks: its nearest existing ancestor resolved, with the rest of the path.
 fn real(dir: &Path) -> PathBuf {
-    if let Ok(real) = fs::canonicalize(dir) {
-        return real;
+    for base in dir.ancestors() {
+        if let (Ok(real), Ok(rest)) = (fs::canonicalize(base), dir.strip_prefix(base)) {
+            return real.join(rest);
+        }
     }
-    match (dir.parent().map(fs::canonicalize), dir.file_name()) {
-        (Some(Ok(parent)), Some(name)) => parent.join(name),
-        _ => dir.to_owned(),
-    }
+    dir.to_owned()
 }
 
 /// Exits 2 on a name Gitea would refuse or git could take for an option.
@@ -328,24 +339,27 @@ impl Local {
         }
     }
 
-    /// Exits 2 when the Gitea repository `remote` has commits local main lacks.
-    fn check_commits(&self, repo: &Repo, remote: &Value) -> Result<()> {
-        let shown = self.dir.display();
-        let slug = &repo.slug;
-        if remote["empty"].as_bool() == Some(false) {
-            let branch = remote["default_branch"].as_str().unwrap_or("main");
-            let head = repo.get(&format!("repos/{slug}/branches/{branch}"))?;
-            let sha = head["commit"]["id"].as_str().context("the branch has no commit")?;
-            let has = self.git
-                && git(&self.dir, &["merge-base", "--is-ancestor", sha, "refs/heads/main"]).is_ok();
-            if !has {
-                return Err(usage(format!(
-                    "{slug} already has commits that {shown} lacks ({branch} at {sha}): \
-                     clone it instead"
-                )));
-            }
+    /// Exits 2 when Gitea's `branch` at `sha` has commits local main lacks.
+    fn check_commits(&self, slug: &str, branch: &str, sha: &str) -> Result<()> {
+        let has = self.git
+            && git(&self.dir, &["merge-base", "--is-ancestor", sha, "refs/heads/main"]).is_ok();
+        if !has {
+            let shown = self.dir.display();
+            return Err(usage(format!(
+                "{slug} already has commits that {shown} lacks ({branch} at {sha}): clone it \
+                 instead, and kit init on the clone adds only the launchers line and box"
+            )));
         }
         Ok(())
+    }
+
+    /// Local main is ahead of Gitea's head `sha` by kit init's own `Start NAME:` commits alone,
+    /// so a run stopped before its push; false when git does not know `sha`.
+    fn only_start_ahead(&self, name: &str, sha: &str) -> bool {
+        let range = format!("{sha}..refs/heads/main");
+        let start = format!("Start {name}: ");
+        git(&self.dir, &["log", "--format=%s", &range])
+            .is_ok_and(|log| !log.is_empty() && log.lines().all(|line| line.starts_with(&start)))
     }
 }
 
