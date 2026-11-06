@@ -3,10 +3,10 @@
 `kit` is the shared development CLI on box and the Mac. Each operation is one command with
 flags and paths; it waits inside itself (`--timeout`) and prints one line per result, or
 `--json`. Exit codes: 0 done, 1 a check found problems, 2 bad arguments, 3 a missing tool.
-Results go to `$CLAUDE_JOB_DIR/tmp/kit/`, else the project's `runtime/kit/` when ignored, else
-the system temporary directory; `--out` puts them elsewhere. Project settings
-live in `kit.toml`; `--project DIR` finds the project from DIR. `kit COMMAND --help` explains
-every flag, `kit --version` names the build. When a command falls a little short, use its hatch
+Results go to `--out`, else `$CLAUDE_JOB_DIR/tmp/kit/`, else the project's `runtime/kit/` when
+ignored, else the system temporary directory. Project settings live in `kit.toml`;
+`--project DIR` finds the project from DIR. `kit COMMAND --help` explains every flag,
+`kit --version` names the build. When a command falls a little short, use its hatch
 instead of a scratch script (a `js` step or `on-open`, `[page] init` and `setup`,
 `--wait-js`, `[site] script`, a `route` step's `body-file`, a `kit test` stage, `kit run`,
 `kit wait --until`) and file what it covered with
@@ -49,7 +49,7 @@ instead of a scratch script (a `js` step or `on-open`, `[page] init` and `setup`
 
 ## Local runs
 
-- `kit init NAME [--public] [--dir DIR]`: a new project: `~/dev/NAME`, a private Gitea repository as origin, a first commit and its launchers line.
+- `kit init NAME [--public] [--dir DIR] [--no-box]`: a new project: `~/dev/NAME`, a private Gitea origin, a first commit, its launchers line and a trusted clone on box; a published project gets only the last two.
 - `kit dev start [NAME] [--open]`: the `[dev]` server on a free port, ready when it prints the URL; a second start reuses it. `kit dev serve DIR --port {port}` as `[dev] command` serves a static folder.
 - `kit dev stop [NAME]`: stops its process group; never use `pkill -f`.
 - `kit dev ls [--all]`: the dev servers of every worktree, with `--all` every loopback listener too.
@@ -72,16 +72,16 @@ instead of a scratch script (a `js` step or `on-open`, `[page] init` and `setup`
 
 ## Gitea and tasks
 
-Gitea commands take the repository from origin and go through tea, with no `--login` or `--repo`.
+Gitea commands go through tea, with the repository from origin and no `--login` or `--repo`.
 
 - `kit pr open --body-file F [--base main] [--title T] [--checks] [--template]`: pushes the branch and opens its PR, or updates the open one; prints number, URL and head SHA; `--checks` puts the `kit test` results on HEAD into its "## Checks".
 - `kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B | --checks | --from-base`: edits guarded by `content_version`; `--from-base` merges the base into the branch on the server, leaving an unchecked head.
 - `kit pr show [N] [--body] [--comments]`: open or merged, mergeable or the conflicting files, head and base SHAs, URL; without N the current branch's PR.
-- `kit pr ls [--state open|closed|all]`: PRs, newest first, one line each.
+- `kit pr ls [--state open|closed|all]`: PRs, newest first.
 - `kit pr comment N --body TEXT | --body-file F [--edit ID]`: a PR comment, or your comment ID rewritten.
 - `kit pr close N [--body TEXT | --comment F]`: closes a PR unmerged.
 - `kit pr merge N --head FULLSHA [--wait] [--update]`: FULLSHA is the 40-character head your own checks ran on, never one read back from the server; it warns, but merges, unless clean-tree `kit test` runs on it passed the `--all` stages the diff needs.
-- `kit issue ls [--state S] [--label L] [--query TEXT]`: issues, newest first, one line each.
+- `kit issue ls [--state S] [--label L] [--query TEXT]`: issues, newest first.
 - `kit issue show N [--comments]`: state, title, URL, body and comments.
 - `kit issue comment N --body TEXT | --body-file F [--edit ID]`: a comment, or your comment ID rewritten.
 - `kit issue edit N --replace OLD NEW | --tick TEXT`: one change to the body, or a checklist item ticked.
@@ -89,14 +89,14 @@ Gitea commands take the repository from origin and go through tea, with no `--lo
 - `kit issue new --title T --body TEXT | --body-file F`: a new issue.
 - `kit issue file --title T --body TEXT | --body-file F [--repo NAME] [--label L] [--to N | --new] [--last ID]`: a bug found outside the task, unless similar open issues exist; adds kit's build and host for toolkit; `--last` alone lists your last three failed kit calls, `--last ID` adds one.
 - `kit task start NAME [--from REF] [--sparse PATTERN]`: the worktree `.claude/worktrees/NAME` on a new branch from origin's default branch, or REF, with `[task]` bootstrap.
-- `kit task sync [NAME]`: merges origin's default branch into the task's branch; `kit task sync --check [BRANCH...] [--onto REF]` only says whether each merges cleanly, instead of `git merge-tree` by hand.
+- `kit task sync [NAME]`: merges origin's default branch into the task's branch; `kit task sync --check [BRANCH...] [--onto REF]` only says whether each merges cleanly, instead of `git merge-tree`.
 - `kit task candidate [NAME] [--onto REF]`: HEAD merged with origin's default branch, or REF, in a detached worktree, to test what the PR would merge.
 - `kit task land NAME [--drop]`: after the PR merged, from outside the worktree, deletes the branches, the worktree and `runtime/NAME/` where safe; `kept` lines say why not. `--drop` closes the PR and deletes the work unmerged, only when the owner chose that.
 
 ## Servers and transcripts
 
 - `kit ssh run ALIAS [--dir DIR] [--write] [--sudo] [--timeout 60] [--lines 80] SCRIPT | -- PROGRAM ARGS...`: a local bash or Python script, or a program with each ARG quoted, on a host, output saved and its head and tail printed; `--write` whenever it changes the host, `--sudo` for root through `sudo -n`.
-- `kit ssh read ALIAS --unit U [--user] | --status U... | --container C | --file PATH | --ls PATH [--depth N] | --disk[=PATH] | --ps | --containers [--since 2h] [--until TIME] [--grep RE [-i | --ignore-case]] [--lines N]`: a journal, unit states, a docker log, a file (with `--grep` every file under a directory), a listing, disks and memory, processes or containers on a host, read only, instead of `ssh HOST journalctl | grep | tail`, `ls`, `df`, `du`, `ps` or `docker ps`.
+- `kit ssh read ALIAS --unit U [--user] | --status U... | --container C | --file PATH | --ls PATH [--depth N] | --disk[=PATH] | --ps | --containers [--since 2h] [--until TIME] [--grep RE [-i | --ignore-case]] [--lines N]`: a journal, unit states, a docker log, a file (with `--grep` every file under a directory), a listing, disks and memory, processes or containers on a host, read only, instead of `journalctl`, `grep`, `ls`, `df`, `du`, `ps` or `docker ps` over ssh.
 - `kit ssh put ALIAS LOCAL... REMOTE [--mode 0644] [--sudo]`: copies files to a host, each replaced whole, instead of `scp`; it is a write.
 - `kit ssh diff ALIAS REMOTE [REF:]LOCAL [--lines N]`: which files on a host differ from the working tree or a commit, read only.
 - `kit deploy`: publishes HEAD to `[deploy]` as a release, kept only when kit's health check passes, else switched back, even when kit dies; only the owner runs it.
