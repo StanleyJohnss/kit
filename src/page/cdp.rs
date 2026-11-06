@@ -447,8 +447,10 @@ impl Tab {
     /// Clicks the left button at a point of the visual viewport.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
         self.mouse(DispatchMouseEventType::MouseMoved, [x, y], false).await?;
-        self.mouse(DispatchMouseEventType::MousePressed, [x, y], true).await?;
-        self.mouse(DispatchMouseEventType::MouseReleased, [x, y], false).await
+        // A press the bound cuts short may still land, so the release follows it either way.
+        let pressed = self.mouse(DispatchMouseEventType::MousePressed, [x, y], true).await;
+        let released = self.mouse(DispatchMouseEventType::MouseReleased, [x, y], false).await;
+        pressed.and(released)
     }
 
     /// Moves the mouse to a point of the visual viewport.
@@ -553,8 +555,9 @@ impl Tab {
                         data = Some(DragData::new(Vec::new(), 0));
                         return Err(Stop::Failed(anyhow!("the page started a drag Chromium kept")));
                     };
-                    self.drag_event(DispatchDragEventType::DragEnter, at, &event.data).await?;
+                    // Chromium holds the drag now: a DragEnter cut short is cancelled below.
                     data = Some(event.data.clone());
+                    self.drag_event(DispatchDragEventType::DragEnter, at, &event.data).await?;
                 }
                 match end.take() {
                     Some(end) => to = end().await?,
