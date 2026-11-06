@@ -318,14 +318,22 @@ pub fn read_capped(
     Ok(Capped { lines, head, tail, errors, more })
 }
 
+/// Style findings past the `max` that `error_lines` lists and still reads on through, looking
+/// for other error lines: a log full of them is not read whole.
+const MINOR_PAST: u64 = 10_000;
+
 /// The first `max` lines of the file that `ERRORS` finds, with the location after the last,
-/// cut to 200 characters.
+/// cut to 200 characters. Style findings take the room the others leave, from those found up
+/// to `MINOR_PAST` style findings past the list.
 pub fn error_lines(path: &Path, max: usize) -> Result<Vec<ErrorLine>> {
     let mut errors = Errors::new(&ERRORS, max);
     each_line(path, |number, line| {
         errors.check(number, line);
+        // While fewer than `max` other error lines are listed, those past the list, which
+        // `more` counts, are style findings and their locations.
+        let reading = errors.found.len() < max && errors.more < MINOR_PAST;
         // One line more after the last listed error, for its location.
-        errors.found.len() < max || errors.after_error && errors.error_listed
+        reading || errors.after_error && errors.error_listed
     })?;
     Ok(errors.listed().0)
 }
