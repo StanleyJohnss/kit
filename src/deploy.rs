@@ -252,7 +252,8 @@ struct Outcome {
     bytes: u64,
     /// The working tree had changes or untracked files, which the deploy leaves out.
     uncommitted: bool,
-    /// The warning about changes outside a sub-project's folder that the build may have read.
+    /// The warning about changes outside a sub-project's folder that the build may have read,
+    /// or that kit could not check for them.
     warning: Option<String>,
     /// The release that was live before, if any.
     previous: Option<String>,
@@ -609,7 +610,9 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<Head
     // In a sub-project git runs in its folder, `prefix` below the toplevel. Before 2.41 git
     // archive run there applied .gitattributes and paths outside it wrongly. An untracked
     // folder would go up as an empty release; a publish directory is packed from disk.
-    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    // Untrimmed: a folder's name may start with a space, and status paths must match it.
+    let prefix = git_raw(root, &["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.trim_end_matches('\n');
     if !prefix.is_empty() {
         if !git_since(root, (2, 41))? {
             return Err(missing(
@@ -644,9 +647,14 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<Head
     // git archive takes each pathspec alone, so `app` with `:!app`, or a folder whose files are
     // all export-ignore, passes it and packs an empty release.
     if target.publish.is_none() && !archive_has_file(root, &target.paths)? {
-        let paths = target.paths.join(" ");
-        let paths = if paths.is_empty() { "all of HEAD".to_owned() } else { paths };
-        return Err(usage(format!("kit.toml: [deploy] paths: {paths} select no file of HEAD")));
+        return Err(usage(if target.paths.is_empty() {
+            "the release would be empty: .gitattributes marks every file of HEAD here \
+             export-ignore"
+                .to_owned()
+        } else {
+            let paths = target.paths.join(" ");
+            format!("kit.toml: [deploy] paths: {paths} select no file of HEAD")
+        }));
     }
     // The build reads the working tree, so the release would hold changes HEAD lacks. `.` is
     // the project's folder, a sub-project's alone.
@@ -669,7 +677,7 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<Head
             }
             Err(error) => return Err(error),
         };
-        let (inside, outside) = split_status(&changes, &prefix);
+        let (inside, outside) = split_status(&changes, prefix);
         if inside {
             bail!("uncommitted changes would go into the build: commit them first");
         }
@@ -748,31 +756,43 @@ fn archive_has_file(root: &Path, paths: &[String]) -> Result<bool> {
     let mut archive = archive.spawn().context("starting git archive")?;
     let mut tar = BufReader::new(archive.stdout.take().context("git archive without stdout")?);
     let mut header = [0; 512];
-    let found = loop {
-        // An end of the archive, two blocks of zeros, or of git's output.
-        if tar.read_exact(&mut header).is_err() || header.iter().all(|&byte| byte == 0) {
-            break false;
-        }
-        // A pax header, global (`g`) or of the next entry (`x`), or a directory (`5`): skip
-        // its data, rounded up to whole blocks.
-        if !matches!(header[156], b'g' | b'x' | b'5') {
-            break true;
-        }
-        let size = std::str::from_utf8(&header[124..136]).ok().and_then(|size| {
-            u64::from_str_radix(size.trim_matches(|c: char| c == '\0' || c == ' '), 8).ok()
-        });
-        let size = size.context("reading git archive's output")?;
-        let skip = size.div_ceil(512) * 512;
-        if io::copy(&mut tar.by_ref().take(skip), &mut io::sink())? < skip {
-            break false;
+    let mut scan = || -> Result<bool> {
+        loop {
+            // An end of the archive, two blocks of zeros, or of git's output.
+            if tar.read_exact(&mut header).is_err() || header.iter().all(|&byte| byte == 0) {
+                return Ok(false);
+            }
+            // A pax header, global (`g`) or of the next entry (`x`), or a directory (`5`): skip
+            // its data, rounded up to whole blocks.
+            if !matches!(header[156], b'g' | b'x' | b'5') {
+                return Ok(true);
+            }
+            let size = std::str::from_utf8(&header[124..136]).ok().and_then(|size| {
+                u64::from_str_radix(size.trim_matches(|c: char| c == '\0' || c == ' '), 8).ok()
+            });
+            let size = size.context("reading git archive's output")?;
+            let skip = size.div_ceil(512) * 512;
+            if io::copy(&mut tar.by_ref().take(skip), &mut io::sink())? < skip {
+                return Ok(false);
+            }
         }
     };
-    // git ends on the closed pipe once kit found a file.
+    let found = scan();
+    // git ends on the closed pipe once kit found a file; else kit reads to the end, so git
+    // writes its trailer whole and exits as it would.
+    if !matches!(found, Ok(true)) {
+        let _ = io::copy(&mut tar, &mut io::sink());
+    }
     drop(tar);
     let output = archive.wait_with_output()?;
+    let found = found?;
     if !found && !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git archive HEAD failed{}", said(stderr.lines().last().unwrap_or_default()));
+        let said = said(stderr.lines().last().unwrap_or_default());
+        if paths.is_empty() {
+            bail!("git archive HEAD failed{said}");
+        }
+        return Err(usage(format!("kit.toml: [deploy] paths: git archive refuses them{said}")));
     }
     Ok(found)
 }
@@ -2964,6 +2984,10 @@ exit "$code"
             ..plain()
         };
         assert!(!check_head(&sub, &built, &|_| {}).unwrap().uncommitted);
+        // With a publish directory, which the build may fill from outside, it gets a warning.
+        let published = Target { publish: Some("app".into()), build: "true".into(), ..plain() };
+        let warning = check_head(&sub, &published, &|_| {}).unwrap().warning.unwrap();
+        assert!(warning.starts_with("uncommitted changes outside sub/ (top)"), "{warning}");
         assert!(!check_head(&sub, &plain(), &|_| {}).unwrap().uncommitted);
         assert!(!check_head(&sub, &paths(&[":!app"]), &|_| {}).unwrap().uncommitted);
         // A path that reaches outside the folder exits 2 before the host.
@@ -2996,6 +3020,7 @@ exit "$code"
         fs::write(sub.join("app/page"), "changed").unwrap();
         assert!(check_head(&sub, &target, &|_| {}).unwrap().uncommitted);
         assert!(check_head(&sub, &built, &|_| {}).is_err());
+        assert!(check_head(&sub, &published, &|_| {}).is_err());
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 

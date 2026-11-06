@@ -14,10 +14,11 @@ release holds HEAD's files below it with paths relative to it (`kit ssh diff` co
 `HEAD:FOLDER`), and the check for uncommitted changes looks only at it; with a `build` and a
 `publish` directory, one `git status` of the whole repository, split by the folder, also
 finds uncommitted changes elsewhere, which only get a warning, since a build that reads them
-puts them into the release. The warning names the first three files and counts the rest, goes
-to stderr and the log, and is `warning` in `--json`; when that `git status` fails, the warning
-says so and kit checks the folder alone. It needs git 2.41 or later (exit 3 before it), whose `git archive` applies
-`.gitattributes` and paths in a subdirectory correctly, and a folder HEAD holds unless a
+puts them into the release. The warning names the first three paths `git status` gives (an
+untracked folder as one, both paths of a rename) and counts the rest, goes to stderr and the
+log, and is `warning` in `--json`; when that `git status` fails, the warning says so and kit
+checks the folder alone. It needs git 2.41 or later (exit 3 before it), whose `git archive`
+applies `.gitattributes` and paths in a subdirectory correctly, and a folder HEAD holds unless a
 `publish` directory is deployed; a `paths` entry with `:/` or `:(top)` exits 2.
 
 ```toml
@@ -83,7 +84,9 @@ removed old release 20261027T110312Z-0c9a7e1
    globs and other pathspec magic (`:!docs`) to git. git takes each pathspec alone, so before
    the lock kit reads the archive's headers up to its first file: `paths` that together select
    no file, such as `["app", ":!app"]` or a folder whose files are all `export-ignore`, exit 2,
-   and an archive git refuses exits 1. `paths` and `publish` together exit 2, and so does a `publish` or
+   and so do `paths` git archive refuses, such as a glob that matches nothing, and, without
+   `paths`, a HEAD whose files are all `export-ignore`; an archive of all of HEAD that git
+   refuses exits 1. `paths` and `publish` together exit 2, and so does a `publish` or
    `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores
