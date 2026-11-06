@@ -1,14 +1,18 @@
 //! `kit init NAME`: a new project in `~/dev/NAME` with a private Gitea repository as its origin,
-//! a first commit of AGENTS.md, CLAUDE.md, .gitignore and kit.toml, and its line in the Claude
-//! launchers' project list. Every step skips what is already there, so a rerun finishes a run
-//! that stopped halfway and also covers a folder with files and no origin. Everything that
-//! could refuse is checked before the first write.
+//! a first commit of AGENTS.md, CLAUDE.md, .gitignore and kit.toml, its line in the Claude
+//! launchers' project list, and the project on box: a clone there and Claude Code's trust of
+//! it (`remote`). Every step skips what is already there, so a rerun finishes a run that
+//! stopped halfway and also covers a folder with files and no origin. A project whose origin is
+//! already Gitea's repository with commits keeps its git as it is: a rerun only adds what the
+//! launchers and box lack. Everything that could refuse is checked before the first write.
+
+mod remote;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -27,6 +31,9 @@ pub struct Args {
     /// Make the Gitea repository public; it is private by default.
     #[arg(long)]
     public: bool,
+    /// Skip the steps on box: the clone there and Claude Code's trust of the folder.
+    #[arg(long)]
+    no_box: bool,
 }
 
 /// The launchers' project list, one name per line.
@@ -81,12 +88,33 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     repo.slug = format!("{owner}/{name}");
     let endpoint = format!("repos/{owner}/{name}");
     let remote = repo.lookup(&endpoint)?;
-    if let Some(remote) = &remote {
-        local.check_remote(&repo, remote)?;
-    } else if let Some(origin) = &local.origin {
-        let dir = dir.display();
-        return Err(usage(format!("{dir}: origin {origin}, but Gitea has no {owner}/{name}")));
+    // A project whose origin is Gitea's repository with commits is published: its branch, its
+    // files and its commits stay as they are.
+    let published = match &remote {
+        Some(remote) => {
+            local.check_origin(&repo, remote)?;
+            local.origin.is_some() && remote["empty"].as_bool() == Some(false)
+        }
+        None => {
+            if let Some(origin) = &local.origin {
+                let dir = dir.display();
+                return Err(usage(format!(
+                    "{dir}: origin {origin}, but Gitea has no {owner}/{name}"
+                )));
+            }
+            false
+        }
+    };
+    if !published {
+        local.check_main()?;
+        if let Some(remote) = &remote {
+            local.check_commits(&repo, remote)?;
+        }
     }
+    // The launchers and box know a project by its name, as ~/dev/NAME.
+    let in_dev = real(&dir) == real(&home.join("dev").join(name));
+    let mut on_box = remote::OnBox::plan(args.no_box, in_dev, name, &dir);
+    on_box.check(name, &repo.slug, remote.as_ref())?;
 
     // Nothing refused: the writes.
     let mut steps = Steps { json: ctx.json, done: Vec::new() };
@@ -107,8 +135,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     // A file git ignores is no project file, and `git add` would refuse it on every rerun.
     // check-ignore does not report a file in the index.
+    let files: &[&str] = if published { &[] } else { &FILES };
     let (ignored, kept): (Vec<&str>, Vec<&str>) =
-        FILES.into_iter().partition(|file| git(&dir, &["check-ignore", "-q", "--", file]).is_ok());
+        files.iter().partition(|file| git(&dir, &["check-ignore", "-q", "--", file]).is_ok());
     for file in ignored {
         steps.add("skipped", format!("{file}: ignored by git"));
     }
@@ -178,13 +207,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             steps.add("added", format!("origin {ssh_url}"));
         }
     }
-    git(&dir, &["push", "-q", "-u", "origin", "main"])?;
-    steps.add("pushed", format!("main {}", git(&dir, &["rev-parse", "main"])?));
+    if published {
+        let slug = &repo.slug;
+        steps.add("skipped", format!("kit files, commit and push: {slug} has commits already"));
+    } else {
+        git(&dir, &["push", "-q", "-u", "origin", "main"])?;
+        steps.add("pushed", format!("main {}", git(&dir, &["rev-parse", "main"])?));
+    }
 
     let launchers = home.join(LAUNCHERS);
     let shown = launchers.display();
-    let real = |dir: PathBuf| fs::canonicalize(&dir).unwrap_or(dir);
-    if real(dir.clone()) != real(home.join("dev").join(name)) {
+    if !in_dev {
         steps.add(
             "skipped",
             format!(
@@ -197,10 +230,25 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     } else {
         steps.add("exists", format!("{name} in {shown}"));
     }
+    on_box.run(&mut steps, &home, name, ssh_url)?;
     if ctx.json {
         print_json(&steps.done)?;
     }
+    if steps.done.iter().any(|step| step.action == "failed") {
+        bail!("a step on box failed; kit init {name} again does the rest");
+    }
     Ok(())
+}
+
+/// `dir` through symlinks; a folder not made yet by its parent's path.
+fn real(dir: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(dir) {
+        return real;
+    }
+    match (dir.parent().map(fs::canonicalize), dir.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => dir.to_owned(),
+    }
 }
 
 /// Exits 2 on a name Gitea would refuse or git could take for an option.
@@ -223,12 +271,13 @@ struct Local {
     exists: bool,
     /// The folder is the top of a git repository.
     git: bool,
+    /// The repository's HEAD, `refs/heads/BRANCH`, or empty when it is detached.
+    head: String,
     origin: Option<String>,
 }
 
 impl Local {
-    /// Reads `dir`, exiting 2 when it is a file, lies inside another repository, or is a
-    /// repository on a branch other than main.
+    /// Reads `dir`, exiting 2 when it is a file or lies inside another repository.
     fn read(dir: &Path) -> Result<Local> {
         let shown = dir.display();
         let exists = dir.exists();
@@ -250,40 +299,39 @@ impl Local {
                 return Err(usage(format!("{shown}: inside the repository {top}")));
             }
         };
-        let mut origin = None;
+        let (mut head, mut origin) = (String::new(), None);
         if is_repo {
-            let head = git(dir, &["symbolic-ref", "-q", "HEAD"]).ok().unwrap_or_default();
-            if head != "refs/heads/main" {
-                let head = head.strip_prefix("refs/heads/").unwrap_or("a detached HEAD");
-                return Err(usage(format!("{shown}: on {head}; kit init commits to main")));
-            }
+            head = git(dir, &["symbolic-ref", "-q", "HEAD"]).ok().unwrap_or_default();
             origin = git(dir, &["remote", "get-url", "origin"]).ok();
         }
-        Ok(Local { dir: dir.to_owned(), exists, git: is_repo, origin })
+        Ok(Local { dir: dir.to_owned(), exists, git: is_repo, head, origin })
     }
 
-    /// Exits 2 when the Gitea repository `remote` has commits local main lacks, or origin
-    /// points elsewhere.
-    fn check_remote(&self, repo: &Repo, remote: &Value) -> Result<()> {
+    /// Exits 2 when the folder is a repository on a branch other than main.
+    fn check_main(&self) -> Result<()> {
+        if self.git && self.head != "refs/heads/main" {
+            let head = self.head.strip_prefix("refs/heads/").unwrap_or("a detached HEAD");
+            let shown = self.dir.display();
+            return Err(usage(format!("{shown}: on {head}; kit init commits to main")));
+        }
+        Ok(())
+    }
+
+    /// Exits 2 when origin is not the Gitea repository `remote`.
+    fn check_origin(&self, repo: &Repo, remote: &Value) -> Result<()> {
+        match &self.origin {
+            Some(origin) if !same_repo(origin, &repo.slug, remote) => {
+                let (shown, slug) = (self.dir.display(), &repo.slug);
+                Err(usage(format!("{shown}: origin {origin} is not Gitea's {slug}")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Exits 2 when the Gitea repository `remote` has commits local main lacks.
+    fn check_commits(&self, repo: &Repo, remote: &Value) -> Result<()> {
         let shown = self.dir.display();
         let slug = &repo.slug;
-        if let Some(origin) = &self.origin {
-            // Slug and host, since one repository has many URLs: scp-like or ssh://, with or
-            // without .git, http or https, and an ssh alias of Gitea's host.
-            let same = crate::project::slug(origin)
-                .is_some_and(|origin| origin.eq_ignore_ascii_case(slug));
-            let hosts: Vec<String> = [&remote["ssh_url"], &remote["clone_url"]]
-                .into_iter()
-                .filter_map(|url| url_host(url.as_str()?))
-                .collect();
-            let on_gitea = url_host(origin).is_some_and(|host| {
-                hosts.contains(&host)
-                    || ssh_hostname(&host).is_some_and(|name| hosts.contains(&name))
-            });
-            if !same || !on_gitea {
-                return Err(usage(format!("{shown}: origin {origin} is not Gitea's {slug}")));
-            }
-        }
         if remote["empty"].as_bool() == Some(false) {
             let branch = remote["default_branch"].as_str().unwrap_or("main");
             let head = repo.get(&format!("repos/{slug}/branches/{branch}"))?;
@@ -299,6 +347,21 @@ impl Local {
         }
         Ok(())
     }
+}
+
+/// `origin` is a URL of Gitea's repository `slug`, which Gitea answered with as `remote`: the
+/// same slug and host, since one repository has many URLs: scp-like or ssh://, with or without
+/// .git, http or https, and an ssh alias of Gitea's host.
+fn same_repo(origin: &str, slug: &str, remote: &Value) -> bool {
+    let same = crate::project::slug(origin).is_some_and(|origin| origin.eq_ignore_ascii_case(slug));
+    let hosts: Vec<String> = [&remote["ssh_url"], &remote["clone_url"]]
+        .into_iter()
+        .filter_map(|url| url_host(url.as_str()?))
+        .collect();
+    let on_gitea = url_host(origin).is_some_and(|host| {
+        hosts.contains(&host) || ssh_hostname(&host).is_some_and(|name| hosts.contains(&name))
+    });
+    same && on_gitea
 }
 
 /// `file` is in HEAD's tree; false on an unborn HEAD.
