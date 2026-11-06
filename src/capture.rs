@@ -144,6 +144,8 @@ struct Errors<'a> {
     found: Vec<ErrorLine>,
     minor: Vec<ErrorLine>,
     more: u64,
+    /// Style findings past their list, without their locations.
+    minor_past: u64,
     /// Whether the line checked last matched an error pattern.
     after_error: bool,
     /// Whether that error is in the list or was printed before the cut.
@@ -162,6 +164,7 @@ impl<'a> Errors<'a> {
             found: Vec::new(),
             minor: Vec::new(),
             more: 0,
+            minor_past: 0,
             after_error: false,
             error_listed: false,
             last_minor: false,
@@ -217,6 +220,7 @@ impl<'a> Errors<'a> {
             list.push(ErrorLine { line, text });
         } else {
             self.more += 1;
+            self.minor_past += u64::from(minor && !location);
         }
         (self.error_listed, self.last_minor) = (listed, minor);
     }
@@ -318,14 +322,20 @@ pub fn read_capped(
     Ok(Capped { lines, head, tail, errors, more })
 }
 
+/// Style findings past the `max` that `error_lines` lists and still reads on through, looking
+/// for other error lines: a log full of them is not read whole.
+const MINOR_PAST: u64 = 10_000;
+
 /// The first `max` lines of the file that `ERRORS` finds, with the location after the last,
-/// cut to 200 characters.
+/// cut to 200 characters. Style findings take the room the others leave, from those found up
+/// to `MINOR_PAST` style findings past the list.
 pub fn error_lines(path: &Path, max: usize) -> Result<Vec<ErrorLine>> {
     let mut errors = Errors::new(&ERRORS, max);
     each_line(path, |number, line| {
         errors.check(number, line);
+        let reading = errors.found.len() < max && errors.minor_past < MINOR_PAST;
         // One line more after the last listed error, for its location.
-        errors.found.len() < max || errors.after_error && errors.error_listed
+        reading || errors.after_error && errors.error_listed
     })?;
     Ok(errors.listed().0)
 }
