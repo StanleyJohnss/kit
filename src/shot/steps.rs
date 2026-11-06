@@ -1728,10 +1728,14 @@ impl Run<'_> {
                 let aim = async {
                     let [reached, x, y, wide, high, scale]: [f64; 6] =
                         find(page, Some(watch), to, AHEAD, deadline, None).await?;
-                    if reached == 1.0
-                        && let Ok(at) = page.place([x, y]).await
-                    {
-                        return Ok((None, Some(at)));
+                    // A frame that does not show the point takes the start move; a frame that
+                    // left the page, or a call that failed, fails the step.
+                    if reached == 1.0 {
+                        match page.place([x, y]).await {
+                            Ok(at) => return Ok((None, Some(at))),
+                            Err(Stop::Failed(_)) => {}
+                            Err(stop) => return Err(stop),
+                        }
                     }
                     let [wide, high, scale] = screen.unwrap_or([wide, high, scale]);
                     let to = [pressed[0] + x - start[0], pressed[1] + y - start[1]];
@@ -2338,14 +2342,14 @@ const AHEAD: &str = "const view = visualViewport;
     : [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];
   return [0, x, y, view.width, view.height, view.scale];";
 
-/// How far the move that starts a drag goes on its longer axis, in pixels of the screen: past
-/// the 40 WebKit wants on one axis to drag a link, counted on the screen at a page's zoom, and
-/// the few it and Chromium want for other sources.
+/// How far the move that starts a drag goes on its longer axis, in CSS pixels and at least in
+/// pixels of the screen: past the 40 WebKit wants on one axis to drag a link, counted on the
+/// screen at a page's zoom, and the few it and Chromium want for other sources.
 const DRAG_START: f64 = 48.0;
 
 /// The point `DRAG_START` from `from` on the longer axis toward `to`, inside a viewport `wide`
-/// by `high` in CSS pixels at `scale`, the page's zoom; a zoom below 1 lengthens the move in
-/// CSS pixels. When the screen's edge cuts that short, or `to` is `from`, the move goes toward
+/// by `high` in CSS pixels at `scale`, the page's zoom; a zoom below 1 lengthens the move to
+/// `DRAG_START` pixels of the screen. When the screen's edge cuts that short, or `to` is `from`, the move goes toward
 /// the middle of the screen, else straight down, up, right or left, the first with the room.
 fn toward(from: [f64; 2], to: [f64; 2], [wide, high]: [f64; 2], scale: f64) -> [f64; 2] {
     let length = DRAG_START / scale.clamp(0.05, 1.0);

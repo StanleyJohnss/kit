@@ -397,11 +397,11 @@ impl Tab {
         result
     }
 
-    /// Moves the mouse that `mouse_down` pressed at `from` to the point `end` gives in steps and lets
-    /// it go there, or where it got to when the drag fails; with `begin`, to `begin` first, and
-    /// `end` only once a drag the press started is under way, so `end` may scroll. The points
-    /// are of the tab's visual viewport. WebKit runs a drag the page starts, as a `draggable`
-    /// element does, from these events by itself.
+    /// Moves the mouse that `mouse_down` pressed at `from` to the point `end` gives in steps and
+    /// lets it go there, or where it got to when the drag fails; with `begin`, to `begin` first,
+    /// and `end` only once a drag the press started is under way, so `end` may scroll. The
+    /// points are of the tab's visual viewport. WebKit runs a drag the page starts, as a
+    /// `draggable` element does, from these events by itself.
     pub async fn drag(
         &self,
         from: [f64; 2],
