@@ -1,5 +1,6 @@
-//! `kit test --on ALIAS`: uploads HEAD's tree to a temporary folder on another host and runs
-//! the stages there over ssh, each in a session of its own that a second ssh can stop.
+//! `kit test --on ALIAS`: uploads HEAD as a shallow git repository to a temporary folder on
+//! another host and runs the stages there over ssh, each in a session of its own that a second
+//! ssh can stop.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -49,7 +50,7 @@ pub fn host(alias: &str, git: bool) -> Result<Host> {
     Ok(Host { alias: alias.to_owned(), ssh })
 }
 
-/// HEAD's tree unpacked on the host: `dir` holds `tree/` and the stages' pidfiles and HOMEs,
+/// HEAD checked out on the host: `dir` holds `tree/` and the stages' pidfiles and HOMEs,
 /// and goes when this is dropped, unless a stage there may still run.
 pub struct Upload<'a> {
     host: &'a Host,
@@ -76,45 +77,42 @@ struct Copy {
 }
 
 impl Copy {
-    /// HEAD alone, or with `base` every commit since the merge base on both sides, each with
-    /// its whole tree, cut below the merge base by `.git/shallow`; so `git diff BASE...HEAD`
-    /// and `git log` work there, and the pack holds about one tree and the changes since.
-    fn of(repo: &Path, head: &str, base: Option<&Base>) -> Result<Copy> {
+    /// HEAD and, for each of `bases`, every commit since its merge base with HEAD on both
+    /// sides, each with its whole tree, cut below the merge bases by `.git/shallow`; so `git
+    /// diff BASE...HEAD` and `git log` work there, and the pack holds about one tree and the
+    /// changes since.
+    fn of(repo: &Path, head: &str, bases: &[Base]) -> Result<Copy> {
         let mut setup = String::new();
-        let listed = match base {
-            None => git(repo, &["rev-list", "--parents", "--no-walk", head])?,
-            Some(base) => {
-                let tip = format!("{}^{{commit}}", base.name);
-                let tip = git(repo, &["rev-parse", "--verify", "--quiet", &tip])?.trim().to_owned();
-                let parents = git(repo, &["rev-parse", &format!("{}^@", base.merge_base)])?;
-                let mut args = vec!["rev-list", "--parents", head, &tip, "--not"];
-                args.extend(parents.lines());
-                let listed = git(repo, &args)?;
-                let full = git(repo, &["rev-parse", "--symbolic-full-name", &base.name])?;
-                let full = full.trim();
-                if full.starts_with("refs/") && !full.contains('\n') {
-                    let _ = write!(setup, "git update-ref {} {tip} && ", quote(full));
-                    let origin = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
-                    if origin.is_ok_and(|origin| origin.trim() == full) {
-                        let _ = write!(
-                            setup,
-                            "git symbolic-ref refs/remotes/origin/HEAD {} && ",
-                            quote(full)
-                        );
-                    }
+        let mut listed = git(repo, &["rev-list", "--parents", "--no-walk", head])?;
+        for base in bases {
+            let tip = format!("{}^{{commit}}", base.name);
+            let tip = git(repo, &["rev-parse", "--verify", "--quiet", &tip])?.trim().to_owned();
+            let parents = git(repo, &["rev-parse", &format!("{}^@", base.merge_base)])?;
+            let mut args = vec!["rev-list", "--parents", head, &tip, "--not"];
+            args.extend(parents.lines());
+            listed.push_str(&git(repo, &args)?);
+            let full = git(repo, &["rev-parse", "--symbolic-full-name", &base.name])?;
+            let full = full.trim();
+            if full.starts_with("refs/") && !full.contains('\n') {
+                let _ = write!(setup, "git update-ref {} {tip} && ", quote(full));
+                let origin = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
+                if origin.is_ok_and(|origin| origin.trim() == full) {
+                    let full = quote(full);
+                    let _ = write!(setup, "git symbolic-ref refs/remotes/origin/HEAD {full} && ");
                 }
-                listed
             }
-        };
+        }
         let commits: Vec<Vec<&str>> =
             listed.lines().map(|line| line.split_whitespace().collect()).collect();
         let shipped: HashSet<&str> =
             commits.iter().filter_map(|line| line.first().copied()).collect();
-        let shallow: Vec<&str> = commits
+        let mut shallow: Vec<&str> = commits
             .iter()
             .filter(|line| line.iter().skip(1).any(|parent| !shipped.contains(parent)))
             .map(|line| line[0])
             .collect();
+        shallow.sort_unstable();
+        shallow.dedup();
         if !shallow.is_empty() {
             let _ = write!(setup, "printf '%s\\n' {} >.git/shallow && ", shallow.join(" "));
         }
@@ -180,18 +178,18 @@ impl Host {
         ssh
     }
 
-    /// Streams a pack of HEAD, and with `base` the commits since its merge base on both sides,
-    /// into a new git repository on the host and checks HEAD out there, within `timeout`;
+    /// Streams a pack of HEAD and the commits since its merge bases with `bases` into a new
+    /// git repository on the host and checks HEAD out there, within `timeout`;
     /// `project` is the project's folder below the repository root.
     pub fn upload(
         &self,
         repo: &Path,
         project: &Path,
-        base: Option<&Base>,
+        bases: &[Base],
         timeout: Duration,
     ) -> Result<Upload<'_>> {
         let head = git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
-        let copy = Copy::of(repo, &head, base)?;
+        let copy = Copy::of(repo, &head, bases)?;
         let started = Instant::now();
         let deadline = started + timeout;
         let mut pack = Command::new("git");

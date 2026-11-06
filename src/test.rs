@@ -66,7 +66,7 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
     /// Run the stages on this host (an ~/.ssh/config alias or USER@HOST), in a temporary
-    /// folder with HEAD's tree, removed after the run.
+    /// shallow git repository at HEAD with its base, removed after the run.
     #[arg(long, value_name = "ALIAS")]
     on: Option<String>,
 }
@@ -414,12 +414,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let before = if project.git { checks::state(project.repo_root()).ok() } else { None };
     // The commit `--changed` diffs against.
     let mut diffed = None;
-    // The base and merge base the copy that `--on` uploads holds.
-    let mut compared = None;
     if args.changed {
         let (base, merge_base, files) = changed(root, args.base.as_deref())?;
-        diffed = Some(merge_base.clone());
-        compared = Some(remote::Base { name: base.clone(), merge_base });
+        diffed = Some(merge_base);
         if files.is_empty() {
             return nothing(format!("no changes against {base}"));
         }
@@ -480,18 +477,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let upload = match &host {
         Some(host) => {
             let timeout = Duration::from_secs(args.timeout.unwrap_or(TIMEOUT));
-            // Without `--changed` the copy still holds the base when it resolves, for stages
-            // that diff against it themselves.
-            let compared = compared.or_else(|| {
-                let name = match &args.base {
-                    Some(base) => base.clone(),
-                    None => default_branch(root).ok()?,
-                };
-                let merge_base = git(root, &["merge-base", "HEAD", &name]).ok()?;
-                Some(remote::Base { name, merge_base: merge_base.trim().to_owned() })
-            });
+            // The copy holds `--base` and origin's default branch, whichever resolve, also
+            // without `--changed`: a stage may diff against either itself.
+            let mut bases: Vec<remote::Base> = Vec::new();
+            for name in [args.base.clone(), default_branch(root).ok()].into_iter().flatten() {
+                if bases.iter().any(|base| base.name == name) {
+                    continue;
+                }
+                if let Ok(merge_base) = git(root, &["merge-base", "HEAD", &name]) {
+                    bases.push(remote::Base { name, merge_base: merge_base.trim().to_owned() });
+                }
+            }
             let (repo, folder) = (project.repo_root(), &project.dir);
-            let upload = host.upload(repo, folder, compared.as_ref(), timeout)?;
+            let upload = host.upload(repo, folder, &bases, timeout)?;
             if !ctx.json {
                 println!(
                     "uploaded HEAD {} to {}:{}",
