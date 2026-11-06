@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::Ctx;
-use crate::gitea::git;
+use crate::gitea::{git, git_raw};
 use crate::output::{Fail, missing, print_json, short, size, usage};
 use crate::project::{default_out, new_log, stamp, words};
 use crate::shell::quote;
@@ -252,6 +252,9 @@ struct Outcome {
     bytes: u64,
     /// The working tree had changes or untracked files, which the deploy leaves out.
     uncommitted: bool,
+    /// The warning about changes outside a sub-project's folder that the build may have read,
+    /// or that kit could not check for them.
+    warning: Option<String>,
     /// The release that was live before, if any.
     previous: Option<String>,
     /// What the health check saw, or None without a `health` URL.
@@ -324,8 +327,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             // exits. The calls run in groups of their own, so a Ctrl-C reaches kit alone.
             let _signals = process::Signals::catch();
             // Checked before the log exists, so a stop on a bad path leaves no empty log.
-            let uncommitted = check_head(&project.root, &target, &say)?;
+            let head = check_head(&project.root, &target, &say)?;
             let log = log_path("deploy")?;
+            if let Some(warning) = &head.warning {
+                // After SIGHUP the terminal may be gone, and eprintln! would panic.
+                let _ = writeln!(io::stderr(), "kit: warning: {warning}");
+                note(&log, "warning", warning);
+            }
             let remote = Remote {
                 ssh: &ssh,
                 target: &target,
@@ -335,7 +343,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 limit,
                 upload: limit,
             };
-            let deployed = deploy(&remote, &project.root, uncommitted, timeout, &say);
+            let deployed = deploy(&remote, &project.root, head, timeout, &say);
             let outcome = deployed.map_err(|error| stopped_by(error, &log))?;
             if ctx.json {
                 print(&outcome)?;
@@ -585,15 +593,26 @@ fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -
     std::process::exit(128 + signal.0);
 }
 
+/// What `check_head` found in the working tree.
+#[derive(Debug, Default)]
+struct Head {
+    /// Changes or untracked files under `paths`, which the deploy leaves out.
+    uncommitted: bool,
+    /// About changes outside a sub-project's folder that a build may read.
+    warning: Option<String>,
+}
+
 /// Checks that HEAD has the plain `paths` and returns whether the working tree has changes or
 /// untracked files under them, which the deploy leaves out. With a `build` the working tree
-/// must be clean, and a build with a `publish` directory gets a warning on stderr about changes
-/// outside a sub-project's folder; a `publish` directory leaves nothing out.
-fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool> {
+/// must be clean, and a build with a `publish` directory gets a warning about changes outside a
+/// sub-project's folder; a `publish` directory leaves nothing out.
+fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<Head> {
     // In a sub-project git runs in its folder, `prefix` below the toplevel. Before 2.41 git
     // archive run there applied .gitattributes and paths outside it wrongly. An untracked
     // folder would go up as an empty release; a publish directory is packed from disk.
-    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    // Untrimmed: a folder's name may start with a space, and status paths must match it.
+    let prefix = git_raw(root, &["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.trim_end_matches('\n');
     if !prefix.is_empty() {
         if !git_since(root, (2, 41))? {
             return Err(missing(
@@ -625,35 +644,53 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
             return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
         }
     }
+    // git archive takes each pathspec alone, so `app` with `:!app`, or a folder whose files are
+    // all export-ignore, passes it and packs an empty release.
+    if target.publish.is_none() && !archive_has_file(root, &target.paths)? {
+        return Err(usage(if target.paths.is_empty() {
+            "the release would be empty: the archive of HEAD here holds no file (all of them \
+             export-ignore, submodules only, or an empty tree)"
+                .to_owned()
+        } else {
+            let paths = target.paths.join(" ");
+            format!("kit.toml: [deploy] paths: {paths} select no file of HEAD")
+        }));
+    }
     // The build reads the working tree, so the release would hold changes HEAD lacks. `.` is
     // the project's folder, a sub-project's alone.
     if !target.build.is_empty() {
-        let status = ["status", "--porcelain", "--untracked-files=normal", "--", "."];
-        if !git(root, &status)?.is_empty() {
+        // A build that reads files outside the sub-project's folder takes their changes into the
+        // publish directory; without one the release is HEAD's. One status of the whole
+        // repository, split by the folder, finds both; the outside ones only warn, and a git
+        // error there warns as well and falls back to the folder, unless a signal stopped git.
+        let status = |scope| {
+            let status = ["status", "--porcelain", "-z", "--untracked-files=normal", "--", scope];
+            git_raw(root, &status)
+        };
+        let whole = !prefix.is_empty() && target.publish.is_some();
+        let mut warning = None;
+        let changes = match status(if whole { ":/" } else { "." }) {
+            Ok(changes) => changes,
+            Err(error) if whole && process::interrupted() == 0 => {
+                warning = Some(format!("no check for changes outside {prefix}: {error:#}"));
+                status(".")?
+            }
+            Err(error) => return Err(error),
+        };
+        let (inside, outside) = split_status(&changes, prefix);
+        if inside {
             bail!("uncommitted changes would go into the build: commit them first");
         }
-        // A build that reads files outside the sub-project's folder takes their changes into the
-        // publish directory; without one the release is HEAD's. Only a warning, on stderr so
-        // --json shows it too; a git error warns as well, unless a signal stopped git.
-        if !prefix.is_empty() && target.publish.is_some() {
-            let status = ["status", "--porcelain", "--untracked-files=normal", "--", ":/", ":!."];
-            let warning = match git(root, &status) {
-                Ok(changes) if changes.is_empty() => None,
-                Ok(_) => Some(format!(
-                    "uncommitted changes outside {prefix}: a build that reads them puts them \
-                     into the release"
-                )),
-                Err(error) if process::interrupted() != 0 => return Err(error),
-                Err(error) => Some(format!("no check for changes outside {prefix}: {error:#}")),
-            };
-            if let Some(warning) = warning {
-                let _ = writeln!(io::stderr(), "kit: warning: {warning}");
-            }
+        if let Some(files) = few(&outside) {
+            warning = Some(format!(
+                "uncommitted changes outside {prefix} ({files}): a build that reads them puts \
+                 them into the release"
+            ));
         }
-        return Ok(false);
+        return Ok(Head { uncommitted: false, warning });
     }
     if target.publish.is_some() {
-        return Ok(false);
+        return Ok(Head::default());
     }
     // Untracked files count too, whatever status.showUntrackedFiles says: a build directory
     // git does not ignore stays out as well. Only the deployed paths matter.
@@ -674,7 +711,91 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
     if uncommitted {
         say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
     }
-    Ok(uncommitted)
+    Ok(Head { uncommitted, warning: None })
+}
+
+/// Splits `git status --porcelain -z`, whose paths are relative to the toplevel, by the folder
+/// `prefix`: whether a change lies inside it, and the paths of those outside. A rename or copy
+/// counts on each side its two paths lie.
+fn split_status<'a>(status: &'a str, prefix: &str) -> (bool, Vec<&'a str>) {
+    let (mut inside, mut outside) = (false, Vec::new());
+    let mut fields = status.split('\0').filter(|field| !field.is_empty());
+    while let Some(entry) = fields.next() {
+        let (code, path) = (entry.get(..2).unwrap_or_default(), entry.get(3..).unwrap_or_default());
+        let from = if code.contains(['R', 'C']) { fields.next() } else { None };
+        for path in [Some(path), from].into_iter().flatten() {
+            // An untracked directory that holds the folder lies on both sides.
+            let holds = path.ends_with('/') && prefix.starts_with(path);
+            inside |= holds || path.starts_with(prefix);
+            if !path.starts_with(prefix) {
+                outside.push(path);
+            }
+        }
+    }
+    (inside, outside)
+}
+
+/// The first few of `paths` and how many more, or None without any.
+fn few(paths: &[&str]) -> Option<String> {
+    const SHOWN: usize = 3;
+    let shown = paths.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+    match paths.len() {
+        0 => None,
+        count if count <= SHOWN => Some(shown),
+        count => Some(format!("{shown} and {} more", count - SHOWN)),
+    }
+}
+
+/// Whether the archive of HEAD with `paths`, as `build_and_ship` packs it, holds an entry other
+/// than a directory: git archive keeps the directory of files it leaves out as export-ignore.
+/// kit reads the tar's headers up to the first such entry and stops git there.
+fn archive_has_file(root: &Path, paths: &[String]) -> Result<bool> {
+    let mut archive = Process::new("git");
+    archive.arg("-C").arg(root).args(["archive", "--format=tar", "HEAD", "--"]).args(paths);
+    archive.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut archive = archive.spawn().context("starting git archive")?;
+    let mut tar = BufReader::new(archive.stdout.take().context("git archive without stdout")?);
+    let mut header = [0; 512];
+    let mut scan = || -> Result<bool> {
+        loop {
+            // An end of the archive, two blocks of zeros, or of git's output.
+            if tar.read_exact(&mut header).is_err() || header.iter().all(|&byte| byte == 0) {
+                return Ok(false);
+            }
+            // A pax header, global (`g`) or of the next entry (`x`), or a directory (`5`): skip
+            // its data, rounded up to whole blocks.
+            if !matches!(header[156], b'g' | b'x' | b'5') {
+                return Ok(true);
+            }
+            let size = std::str::from_utf8(&header[124..136]).ok().and_then(|size| {
+                u64::from_str_radix(size.trim_matches(|c: char| c == '\0' || c == ' '), 8).ok()
+            });
+            let size = size.context("reading git archive's output")?;
+            let skip = size.div_ceil(512) * 512;
+            if io::copy(&mut tar.by_ref().take(skip), &mut io::sink())? < skip {
+                return Ok(false);
+            }
+        }
+    };
+    let found = scan();
+    // git ends on the closed pipe once kit found a file; else kit reads to the end, so git
+    // writes its trailer whole and exits as it would.
+    if !matches!(found, Ok(true)) {
+        let _ = io::copy(&mut tar, &mut io::sink());
+    }
+    drop(tar);
+    let output = archive.wait_with_output()?;
+    let found = found?;
+    if !found && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let said = said(stderr.lines().last().unwrap_or_default());
+        // A pathspec git refuses is a bad setting; a broken repository is not.
+        if stderr.contains("pathspec") {
+            return Err(usage(format!("kit.toml: [deploy] paths: git archive refuses them{said}")));
+        }
+        bail!("git archive HEAD failed{said}");
+    }
+    Ok(found)
 }
 
 /// Whether git is `wanted` (major, minor) or later, read from `git version` (`git version
@@ -693,13 +814,14 @@ fn git_since(root: &Path, wanted: (u32, u32)) -> Result<bool> {
 fn deploy(
     remote: &Remote,
     root: &Path,
-    uncommitted: bool,
+    head: Head,
     timeout: Duration,
     say: &dyn Fn(String),
 ) -> Result<Outcome> {
     let owner = owner();
     let mut outcome = Outcome {
-        uncommitted,
+        uncommitted: head.uncommitted,
+        warning: head.warning,
         log: remote.log.map(Path::to_path_buf).unwrap_or_default(),
         ..Outcome::default()
     };
@@ -2298,8 +2420,8 @@ exit "$code"
             self.git(&["commit", "-q", "-m", version]);
             let remote = self.remote(target, signal);
             let repo = self.dir.join("repo");
-            let uncommitted = check_head(&repo, target, &|_| {})?;
-            deploy(&remote, &repo, uncommitted, Duration::from_secs(1), say)
+            let head = check_head(&repo, target, &|_| {})?;
+            deploy(&remote, &repo, head, Duration::from_secs(1), say)
         }
 
         fn rollback(&self, target: &Target) -> Result<Outcome> {
@@ -2829,7 +2951,8 @@ exit "$code"
         fs::write(host.join("runs/switch.beat"), now.as_secs().to_string()).unwrap();
         let remote = bench.remote(&broken, &calm);
         let repo = bench.dir.join("repo");
-        let busy = deploy(&remote, &repo, false, Duration::from_secs(1), &|_| {}).unwrap();
+        let busy =
+            deploy(&remote, &repo, Head::default(), Duration::from_secs(1), &|_| {}).unwrap();
         assert!(busy.failure.as_deref().unwrap().contains("is locked by the switch"));
         assert!(!busy.settled && busy.live.is_none());
         assert_eq!(busy.previous.as_deref(), Some(second.name().as_str()));
@@ -2861,9 +2984,13 @@ exit "$code"
             paths: paths.iter().map(|path| path.to_string()).collect(),
             ..plain()
         };
-        assert!(!check_head(&sub, &built, &|_| {}).unwrap());
-        assert!(!check_head(&sub, &plain(), &|_| {}).unwrap());
-        assert!(!check_head(&sub, &paths(&[":!app"]), &|_| {}).unwrap());
+        assert!(!check_head(&sub, &built, &|_| {}).unwrap().uncommitted);
+        // With a publish directory, which the build may fill from outside, it gets a warning.
+        let published = Target { publish: Some("app".into()), build: "true".into(), ..plain() };
+        let warning = check_head(&sub, &published, &|_| {}).unwrap().warning.unwrap();
+        assert!(warning.starts_with("uncommitted changes outside sub/ (top)"), "{warning}");
+        assert!(!check_head(&sub, &plain(), &|_| {}).unwrap().uncommitted);
+        assert!(!check_head(&sub, &paths(&[":!app"]), &|_| {}).unwrap().uncommitted);
         // A path that reaches outside the folder exits 2 before the host.
         for outside in ["../top", ":/top", ":(top)top"] {
             let error = check_head(&sub, &paths(&[outside]), &|_| {}).unwrap_err().to_string();
@@ -2872,13 +2999,15 @@ exit "$code"
         // The release holds the folder alone, and its paths are relative to it.
         let all = plain();
         let remote = bench.remote(&all, &calm);
-        let whole = deploy(&remote, &sub, false, Duration::from_secs(1), &|_| {}).unwrap();
+        let whole =
+            deploy(&remote, &sub, Head::default(), Duration::from_secs(1), &|_| {}).unwrap();
         let release = bench.dir.join("host/releases").join(whole.name());
         assert!(release.join("version").exists() && !release.join("top").exists());
         thread::sleep(Duration::from_millis(1100));
         let target = paths(&["app"]);
         let remote = bench.remote(&target, &calm);
-        let outcome = deploy(&remote, &sub, false, Duration::from_secs(1), &|_| {}).unwrap();
+        let outcome =
+            deploy(&remote, &sub, Head::default(), Duration::from_secs(1), &|_| {}).unwrap();
         assert!(outcome.switched, "{:?}", outcome.failure);
         let release = bench.dir.join("host/releases").join(outcome.name());
         assert_eq!(fs::read_to_string(release.join("app/page")).unwrap(), "page");
@@ -2890,8 +3019,34 @@ exit "$code"
         assert!(error.ends_with("commit the sub-project first"), "{error}");
         // A change inside it counts.
         fs::write(sub.join("app/page"), "changed").unwrap();
-        assert!(check_head(&sub, &target, &|_| {}).unwrap());
+        assert!(check_head(&sub, &target, &|_| {}).unwrap().uncommitted);
         assert!(check_head(&sub, &built, &|_| {}).is_err());
+        assert!(check_head(&sub, &published, &|_| {}).is_err());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn paths_that_select_nothing_exit_2() {
+        let bench = Bench::new("empty");
+        let repo = bench.dir.join("repo");
+        fs::create_dir_all(repo.join("app")).unwrap();
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        fs::write(repo.join("app/page"), "page").unwrap();
+        fs::write(repo.join("docs/notes"), "notes").unwrap();
+        fs::write(repo.join(".gitattributes"), "docs/** export-ignore\n").unwrap();
+        bench.git(&["add", "."]);
+        bench.git(&["commit", "-q", "-m", "init"]);
+        let paths = |paths: &[&str]| Target {
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+            ..bench.target(None)
+        };
+        assert!(!check_head(&repo, &paths(&["app", "docs"]), &|_| {}).unwrap().uncommitted);
+        // Each pathspec matches alone, and git archive would pack an empty release.
+        for empty in [&["app", ":!app"][..], &["docs"]] {
+            let error = check_head(&repo, &paths(empty), &|_| {}).unwrap_err();
+            assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))), "{error:#}");
+            assert!(error.to_string().ends_with("select no file of HEAD"), "{error:#}");
+        }
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
