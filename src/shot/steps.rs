@@ -1248,8 +1248,9 @@ async fn run_view(
             let current = fresh.as_ref().unwrap_or(tab);
             if current.broken() {
                 let routes = current.routes();
-                if let Some(broken) = fresh.take() {
-                    broken.close(browser).await;
+                match fresh.take() {
+                    Some(broken) => broken.close(browser).await,
+                    None => tab.shut(browser).await,
                 }
                 let page = fresh.insert(browser.page(run.view.get(), setup).await?);
                 let warnings = match run.renew(page, &routes, &prelude, timeout).await {

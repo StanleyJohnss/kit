@@ -90,7 +90,7 @@ fn refused<T>(set: Result<T, CdpError>, sign: &str, from: &str, value: &str) -> 
 /// A page and the browser context that only it uses.
 pub struct Tab {
     pub(super) page: Page,
-    context: BrowserContextId,
+    pub(super) context: BrowserContextId,
     /// The frame the tab's scripts and input go to while a step scoped to one runs.
     frame: Mutex<Option<Frame>>,
 }

@@ -415,6 +415,7 @@ impl Scene {
             if self.measure_size {
                 let (width, height) = film_size(stage[2], stage[3]).map_err(Stop::Failed)?;
                 page.resize(View { width, height, ..view }).await?;
+                page.bound(Instant::now() + self.timeout, self.timeout);
                 let (again, _): ([f64; 4], Option<f64>) = evaluate(page, ready.clone()).await?;
                 if again[2..] != stage[2..] {
                     return Err(Stop::Failed(usage(format!(

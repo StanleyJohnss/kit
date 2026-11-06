@@ -55,7 +55,7 @@ impl Bound {
         }
         let seconds = given.as_secs();
         if tokio::time::timeout(PING, ping).await.is_ok() {
-            bail!("the browser did not answer in {seconds}s");
+            bail!("the call did not finish in {seconds}s, though the page still answers");
         }
         let why = format!("the page stopped answering: no answer in {seconds}s");
         *self.broken.lock().unwrap() = Some(why.clone());

@@ -726,6 +726,18 @@ impl Page {
         }
     }
 
+    /// Closes a page that stopped answering while its owner still holds it, so its renderer
+    /// stops spinning; the owner's `close` later finds it gone.
+    pub async fn shut(&self, browser: Browser<'_>) {
+        match (&self.driver, browser) {
+            (Driver::Chromium(tab), Browser::Chromium(browser)) => {
+                browser.close_tab(tab.page.clone(), tab.context.clone()).await
+            }
+            (Driver::Webkit(tab), _) => tab.clone().close().await,
+            (Driver::Chromium(_), Browser::Webkit(_)) => {}
+        }
+    }
+
     /// Bounds each later call to the page by `deadline`, the end of the open or step that makes
     /// it, for a command whose `--timeout` is `timeout` (`bound::Bound::run`).
     pub fn bound(&self, deadline: Instant, timeout: Duration) {
@@ -864,32 +876,41 @@ impl Page {
     /// `drag` go, and in a frame that viewport's width, height and scale.
     pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
-        let tab = match &self.driver {
-            Driver::Chromium(tab) => tab,
-            Driver::Webkit(tab) => return tab.mouse_down(at).await,
-        };
-        let (at, screen) = tab.placed(at).await?;
-        tab.mouse(Kind::MouseMoved, at, false).await?;
-        tab.mouse(Kind::MousePressed, at, true).await?;
-        Ok((at, screen))
+        self.bounded(async {
+            let tab = match &self.driver {
+                Driver::Chromium(tab) => tab,
+                Driver::Webkit(tab) => return tab.mouse_down(at).await,
+            };
+            let (at, screen) = tab.placed(at).await?;
+            tab.mouse(Kind::MouseMoved, at, false).await?;
+            tab.mouse(Kind::MousePressed, at, true).await?;
+            Ok((at, screen))
+        })
+        .await?
     }
 
     /// Lets the button `mouse_down` pressed go at a point of the tab's visual viewport.
     pub async fn mouse_up(&self, at: [f64; 2]) -> Result<(), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
-        match &self.driver {
-            Driver::Chromium(tab) => tab.mouse(Kind::MouseReleased, at, false).await,
-            Driver::Webkit(tab) => tab.mouse_up(at).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.mouse(Kind::MouseReleased, at, false).await,
+                Driver::Webkit(tab) => tab.mouse_up(at).await,
+            }
+        })
+        .await?
     }
 
     /// A point of the visual viewport as a point of the tab's, which fails for a point of a
     /// frame its parents do not show.
     pub async fn place(&self, at: [f64; 2]) -> Result<[f64; 2], Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.place(at).await,
-            Driver::Webkit(tab) => tab.place(at).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.place(at).await,
+                Driver::Webkit(tab) => tab.place(at).await,
+            }
+        })
+        .await?
     }
 
     /// Moves the mouse that `mouse_down` pressed at `from` to the point `end` gives and lets it go
@@ -905,10 +926,13 @@ impl Page {
         end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
         deadline: Instant,
     ) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.drag(from, begin, end, deadline).await,
-            Driver::Webkit(tab) => tab.drag(from, begin, end, deadline).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.drag(from, begin, end, deadline).await,
+                Driver::Webkit(tab) => tab.drag(from, begin, end, deadline).await,
+            }
+        })
+        .await?
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.
@@ -1433,6 +1457,8 @@ async fn open_with<T>(
         Ok(()) => watch.freeze(page, deadline).await,
         Err(stop) => Err(stop),
     };
+    // The work after the load gets a --timeout of its own, as a script that waits in the page.
+    page.bound(Instant::now() + load.timeout, load.timeout);
     let value = match ready {
         Ok(()) => work(page, &watch).await,
         Err(Stop::Reloaded(_)) if follows => work(page, &watch).await,
@@ -2116,7 +2142,13 @@ pub async fn evaluate_reached_as<T: DeserializeOwned>(
     gesture: bool,
 ) -> Result<T, (Stop, bool)> {
     let value = match (&page.driver, gesture) {
-        (Driver::Webkit(tab), true) => tab.evaluate_as(expression, true).await?,
+        (Driver::Webkit(tab), true) => {
+            if let Some(why) = page.bound.broken() {
+                return Err((Stop::Failed(anyhow!(why)), false));
+            }
+            let evaluated = page.bounded(tab.evaluate_as(expression, true)).await;
+            evaluated.map_err(|error| (Stop::Failed(error), true))??
+        }
         _ => page.evaluate(expression).await?,
     };
     serde_json::from_value(value)
