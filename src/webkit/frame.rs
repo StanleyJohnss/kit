@@ -139,8 +139,13 @@ impl Tab {
     /// `at`, a point of the visual viewport of the document the tab's scripts run in, as a
     /// point of the tab's visual viewport in its CSS pixels, which WebKit's input takes.
     pub async fn place(&self, at: [f64; 2]) -> Result<[f64; 2], Stop> {
+        Ok(self.placed(at).await?.0)
+    }
+
+    /// `place`, and in a frame the tab's visual viewport: its width, height and scale.
+    pub async fn placed(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
         let holders = self.state.lock().frame.as_ref().map(|frame| frame.holders.clone());
-        let Some(holders) = holders else { return Ok(at) };
+        let Some(holders) = holders else { return Ok((at, None)) };
         let held = async |holder: &String, [x, y]: [f64; 2]| {
             self.call(holder, HOLDER_BOX, vec![x.into(), y.into()]).await
         };
