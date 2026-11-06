@@ -199,7 +199,7 @@ struct Answer {
 #[derive(Debug)]
 pub struct Status {
     pub code: u16,
-    text: String,
+    pub(crate) text: String,
 }
 
 impl std::fmt::Display for Status {
