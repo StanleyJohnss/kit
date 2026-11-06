@@ -157,18 +157,22 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   its output in the local log. Output of the host's shell startup files lands in the logs too
   and does not disturb the upload. Uncommitted changes stay here, with a warning. The
   repository is a shallow copy at the real HEAD SHA, on HEAD's branch (detached when HEAD is),
-  with origin's URL: it holds HEAD and, for `--base` and origin's default branch, whichever
-  resolve and also without `--changed`, their ref (`origin/main`, and `origin/HEAD` when the
-  local one points there) and every commit since their merge base with HEAD on both sides,
-  each with its whole tree; `.git/shallow` cuts the history below the merge bases. So `git
-  diff origin/main...HEAD`, `git log` down to the merge base, `git rev-parse HEAD` and
-  `KIT_TEST_BASE` work there, and the pack is about the size of HEAD's tree plus the changes
-  since: for acme-dashboard 315 MB, where `git archive` was 365 MB. Each stage runs in a
-  session of its own, so the host needs util-linux's `setsid -w` and `flock -w` (busybox's
-  lack `-w`) and procps' `pkill` and `pgrep`; the upload checks for `pkill`, `pgrep`, `setsid
-  -w` and `git` and exits 3 naming the one missing. When the stage's shell exits, what it left anywhere in its session,
-  also in a process group of its own, gets SIGTERM, and SIGKILL if it is still there a second
-  later; then the shell writes the stage's status next to its pidfile. The stage's status is
+  with origin's URL unless it carries a password or token: it holds HEAD and, for `--base`
+  and origin's default branch, whichever resolve and also without `--changed`, their ref
+  (`origin/main`, and `origin/HEAD` when the local one points there) and every commit since
+  their merge base with HEAD on both sides, each with its whole tree; `.git/shallow` cuts the
+  history below the merge bases and where a local shallow clone ends. So `git diff
+  origin/main...HEAD`, `git log` down to the merge base, `git rev-parse HEAD` and
+  `KIT_TEST_BASE` work there. The pack is about HEAD's tree plus what both sides changed
+  since the merge base: for acme-dashboard 315 MB, where `git archive` was 365 MB; a branch
+  far behind origin's default branch also ships what that branch changed since. The host's
+  git checks HEAD out, with its own filters, so `export-ignore` and `export-subst` do not
+  apply and LFS files need git-lfs there. Each stage runs in a session of its own, so the
+  host needs util-linux's `setsid -w` and `flock -w` (busybox's lack `-w`) and procps'
+  `pkill` and `pgrep`; the upload checks for `pkill`, `pgrep`, `setsid -w` and `git` and
+  exits 3 naming the one missing. When the stage's shell exits, what it left anywhere in its
+  session, also in a process group of its own, gets SIGTERM, and SIGKILL if it is still there
+  a second later; then the shell writes the stage's status next to its pidfile. The stage's status is
   the shell's: a stage killed by a signal reads `exit 137` and the like. After an ssh exit of
   255, a dropped connection, kit asks the host once: a status written there is the stage's
   result, and no pidfile and no status mean it never started. Otherwise, and on a timeout or

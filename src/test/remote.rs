@@ -69,10 +69,12 @@ pub struct Base {
     pub merge_base: String,
 }
 
-/// The host's copy of the repository: the objects to pack, as `git rev-list --objects` lists
-/// them, and the shell commands that set up its refs, origin and shallow commits.
+/// The host's copy of the repository: the commits to pack, each with its whole tree, the
+/// options of its `git init` and the shell commands that set up its refs, origin and shallow
+/// commits.
 struct Copy {
-    objects: Vec<u8>,
+    commits: String,
+    init: String,
     setup: String,
 }
 
@@ -84,6 +86,8 @@ impl Copy {
     fn of(repo: &Path, head: &str, bases: &[Base]) -> Result<Copy> {
         let mut setup = String::new();
         let mut listed = git(repo, &["rev-list", "--parents", "--no-walk", head])?;
+        let origin_head = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
+        let origin_head = origin_head.unwrap_or_default();
         for base in bases {
             let tip = format!("{}^{{commit}}", base.name);
             let tip = git(repo, &["rev-parse", "--verify", "--quiet", &tip])?.trim().to_owned();
@@ -95,8 +99,7 @@ impl Copy {
             let full = full.trim();
             if full.starts_with("refs/") && !full.contains('\n') {
                 let _ = write!(setup, "git update-ref {} {tip} && ", quote(full));
-                let origin = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
-                if origin.is_ok_and(|origin| origin.trim() == full) {
+                if origin_head.trim() == full {
                     let full = quote(full);
                     let _ = write!(setup, "git symbolic-ref refs/remotes/origin/HEAD {full} && ");
                 }
@@ -111,12 +114,18 @@ impl Copy {
             .filter(|line| line.iter().skip(1).any(|parent| !shipped.contains(parent)))
             .map(|line| line[0])
             .collect();
+        // A shallow clone here lists its own cut commits without parents.
+        let path = git(repo, &["rev-parse", "--git-path", "shallow"])?;
+        let cut = std::fs::read_to_string(repo.join(path.trim())).unwrap_or_default();
+        shallow.extend(cut.lines().filter(|commit| shipped.contains(commit)));
         shallow.sort_unstable();
         shallow.dedup();
         if !shallow.is_empty() {
             let _ = write!(setup, "printf '%s\\n' {} >.git/shallow && ", shallow.join(" "));
         }
-        if let Ok(url) = git(repo, &["remote", "get-url", "origin"]) {
+        if let Ok(url) = git(repo, &["remote", "get-url", "origin"])
+            && shareable(url.trim())
+        {
             let _ = write!(
                 setup,
                 "git config remote.origin.url {} && git config remote.origin.fetch \
@@ -134,28 +143,24 @@ impl Copy {
                 let _ = write!(setup, "git update-ref --no-deref HEAD {head} && ");
             }
         }
-        let list: Vec<&str> = shipped.into_iter().collect();
-        let objects = git_input(repo, &["rev-list", "--objects", "--no-walk", "--stdin"], list)?;
-        Ok(Copy { objects, setup })
+        let mut init = String::new();
+        let format = git(repo, &["rev-parse", "--show-object-format"])?;
+        if format.trim() != "sha1" {
+            init = format!("--object-format={} ", quote(format.trim()));
+        }
+        let commits = shipped.into_iter().map(|commit| format!("{commit}\n")).collect();
+        Ok(Copy { commits, init, setup })
     }
 }
 
-/// Runs git in `repo` with `lines` on its input, and returns its output.
-fn git_input(repo: &Path, args: &[&str], lines: Vec<&str>) -> Result<Vec<u8>> {
-    let mut command = Command::new("git");
-    command.args(args).current_dir(repo);
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().context("running git")?;
-    let mut input = child.stdin.take().context("git without input")?;
-    let text = lines.join("\n") + "\n";
-    let feed = thread::spawn(move || input.write_all(text.as_bytes()));
-    let output = child.wait_with_output().context("running git")?;
-    let fed = feed.join();
-    if !output.status.success() || !matches!(fed, Ok(Ok(()))) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git {}: {}", args.join(" "), stderr.trim());
+/// Whether origin's URL may go to the host: one with a password or token in it stays here, and
+/// only an ssh URL names a user.
+fn shareable(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else { return true };
+    match rest.split('/').next().unwrap_or_default().rsplit_once('@') {
+        Some((user, _)) => scheme == "ssh" && !user.contains(':'),
+        None => true,
     }
-    Ok(output.stdout)
 }
 
 impl Host {
@@ -188,26 +193,41 @@ impl Host {
         bases: &[Base],
         timeout: Duration,
     ) -> Result<Upload<'_>> {
-        let head = git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
-        let copy = Copy::of(repo, &head, bases)?;
         let started = Instant::now();
         let deadline = started + timeout;
-        let mut pack = Command::new("git");
-        pack.args(["pack-objects", "--stdout", "-q"]).current_dir(repo);
-        pack.stdin(Stdio::piped()).stdout(Stdio::piped());
-        process::own_group(&mut pack);
-        let mut pack = pack.spawn().context("starting git pack-objects")?;
-        let mut objects = pack.stdin.take().context("git pack-objects without input")?;
-        let list = copy.objects;
-        // A thread, as git may write the pack before it has read the whole list.
-        let feed = thread::spawn(move || objects.write_all(&list));
+        let head = git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+        let copy = Copy::of(repo, &head, bases)?;
+        // rev-list reads the whole list before it writes, so the list goes in before the pack.
+        let mut list = Command::new("git");
+        list.args(["rev-list", "--objects", "--no-walk", "--stdin"]).current_dir(repo);
+        list.stdin(Stdio::piped()).stdout(Stdio::piped());
+        process::own_group(&mut list);
+        let mut list = list.spawn().context("starting git rev-list")?;
+        let fed = list.stdin.take().map(|mut input| input.write_all(copy.commits.as_bytes()));
+        let objects = list.stdout.take().context("git rev-list without output")?;
+        // The Command goes with this block, and with it kit's copy of rev-list's output, so
+        // rev-list gets a broken pipe as soon as pack-objects is gone.
+        let spawned = {
+            let mut pack = Command::new("git");
+            pack.args(["pack-objects", "--stdout", "-q"]).current_dir(repo);
+            pack.stdin(objects).stdout(Stdio::piped());
+            process::own_group(&mut pack);
+            pack.spawn()
+        };
+        let mut pack = match spawned {
+            Ok(pack) => pack,
+            Err(error) => {
+                process::finish(&mut list, started, started, Stop::Kill)?;
+                return Err(error).context("starting git pack-objects");
+            }
+        };
         let stream = pack.stdout.take().context("git pack-objects without output")?;
         // First the tools the stages need on the host, which stop the upload when one is
         // missing. The folder's name comes next, after a marker that output of the login shell
         // cannot fake by accident, so a pack that fails still leaves a folder kit removes.
         let script = format!(
-            r#"for c in pkill pgrep setsid git; do command -v $c >/dev/null || {{ echo KIT_MISSING=$c; exit 0; }}; done; setsid -w true 2>/dev/null || {{ echo 'KIT_MISSING=setsid -w'; exit 0; }}; t=${{TMPDIR:-/tmp}}; t=${{t%/}}; d=$(mktemp -d "$t/kit-test-XXXXXX") && printf 'KIT_DIR=%s\n' "$d" && git init -q "$d/tree" && cd "$d/tree" && git index-pack --stdin >/dev/null && {}git reset -q --hard"#,
-            copy.setup
+            r#"for c in pkill pgrep setsid git; do command -v $c >/dev/null || {{ echo KIT_MISSING=$c; exit 0; }}; done; setsid -w true 2>/dev/null || {{ echo 'KIT_MISSING=setsid -w'; exit 0; }}; t=${{TMPDIR:-/tmp}}; t=${{t%/}}; d=$(mktemp -d "$t/kit-test-XXXXXX") && printf 'KIT_DIR=%s\n' "$d" && git init -q {}"$d/tree" && cd "$d/tree" && git index-pack --stdin >/dev/null && {}git reset -q --hard"#,
+            copy.init, copy.setup
         );
         // The Command goes with this statement, and with it kit's copy of the pipe's read end,
         // so git gets a broken pipe as soon as ssh is gone.
@@ -217,13 +237,14 @@ impl Host {
             Ok(ssh) => ssh,
             Err(error) => {
                 process::finish(&mut pack, started, started, Stop::Kill)?;
+                process::finish(&mut list, started, started, Stop::Kill)?;
                 return Err(error).context("starting ssh");
             }
         };
         let (out, err) = (ssh.stdout.take().map(read_all), ssh.stderr.take().map(read_all));
         let sent = process::finish(&mut ssh, started, deadline, Stop::Kill);
         let packed = process::finish(&mut pack, started, deadline, Stop::Kill);
-        let fed = feed.join();
+        let listed = process::finish(&mut list, started, deadline, Stop::Kill);
         let text = |read: Option<thread::JoinHandle<String>>| {
             read.and_then(|read| read.join().ok()).unwrap_or_default()
         };
@@ -247,8 +268,9 @@ impl Host {
         if !status.success() {
             bail!("git pack-objects {}: {status}", upload.head);
         }
-        if !matches!(fed, Ok(Ok(()))) {
-            bail!("git pack-objects {}: its list of objects was cut short", upload.head);
+        let (_, status, _) = listed?;
+        if !status.success() || !matches!(fed, Some(Ok(()))) {
+            bail!("git rev-list --objects {}: {status}", upload.head);
         }
         if !removable(&upload.dir) {
             bail!("uploading to {alias}: the host printed {printed:?}, not a kit-test folder");
