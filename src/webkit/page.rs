@@ -360,10 +360,8 @@ impl Tab {
     /// Chromium's arm and Playwright do.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
         self.mouse_event("move", [x, y], false).await?;
-        // A press the bound cuts short may still land, so the release follows it either way.
-        let pressed = self.mouse_event("down", [x, y], true).await;
-        let released = self.mouse_event("up", [x, y], false).await;
-        pressed.and(released)
+        self.mouse_event("down", [x, y], true).await?;
+        self.mouse_event("up", [x, y], false).await
     }
 
     /// Moves the mouse to a point of the visual viewport.

@@ -1253,10 +1253,7 @@ async fn run_view(
                     None => tab.shut(browser).await,
                 }
                 let page = fresh.insert(browser.page(run.view.get(), setup).await?);
-                let warnings = match run
-                    .renew(page, &routes, &prelude, (Instant::now() + timeout).min(deadline))
-                    .await
-                {
+                let warnings = match run.renew(page, &routes, &prelude, timeout).await {
                     Ok(warnings) => warnings,
                     Err(stop) => {
                         if let Some(page) = fresh {
@@ -1648,13 +1645,13 @@ impl Run<'_> {
 
     /// Gives `page`, a fresh tab in place of one that stopped answering, what kit gave that one:
     /// its `routes`, the clipboard, the last `clock` step's moment and `[page] setup`, whose
-    /// warnings it returns; the setup by `until`.
+    /// warnings it returns.
     async fn renew(
         &self,
         page: &Page,
         routes: &[Arc<Route>],
         prelude: &page::Prelude,
-        until: Instant,
+        timeout: Duration,
     ) -> Result<Vec<String>, Stop> {
         for route in routes {
             page.route(route.clone()).await?;
@@ -1667,7 +1664,7 @@ impl Run<'_> {
             let id = page.add_script(page::clock::script(Some(&clock), page.engine())).await?;
             self.clock.replace(Some((id, clock)));
         }
-        prelude.run(page, until).await
+        prelude.run(page, Instant::now() + timeout).await
     }
 
     /// Lists a check's result, with what kit saw and the stage's last navigation on a failure.
