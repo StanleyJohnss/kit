@@ -12,9 +12,11 @@ In a sub-project (a folder below the git toplevel with its own `kit.toml`) `kit 
 that folder alone: `paths`, `build`, `publish` and `health_cacert` are relative to it, the
 release holds HEAD's files below it with paths relative to it (`kit ssh diff` compares it with
 `HEAD:FOLDER`), and the check for uncommitted changes looks only at it; with a `build` and a
-`publish` directory, uncommitted changes elsewhere in the repository get a warning on stderr,
-since a build that reads them puts them into the release, and so does a `git status` there
-that fails. It needs git 2.41 or later (exit 3 before it), whose `git archive` applies
+`publish` directory, one `git status` of the whole repository, split by the folder, also
+finds uncommitted changes elsewhere, which only get a warning, since a build that reads them
+puts them into the release. The warning names the first three files and counts the rest, goes
+to stderr and the log, and is `warning` in `--json`; when that `git status` fails, the warning
+says so and kit checks the folder alone. It needs git 2.41 or later (exit 3 before it), whose `git archive` applies
 `.gitattributes` and paths in a subdirectory correctly, and a folder HEAD holds unless a
 `publish` directory is deployed; a `paths` entry with `:/` or `:(top)` exits 2.
 
@@ -313,7 +315,7 @@ among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
 second run in the same second, and an error quotes its last line. `--json` prints, also when
 the deploy fails before the switch, `release` (null before kit named one), `bytes`,
-`uncommitted`, `previous`, `health`, `failure`, `live` (null when kit cannot tell, or nothing
+`uncommitted`, `warning` (null without one), `previous`, `health`, `failure`, `live` (null when kit cannot tell, or nothing
 is live), `rolled_back`, `removed` (the old releases, or the failed one after a switch back),
 `error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
 transaction to the host, or the lock call failed) and `log`; for `rollback`, `release`
