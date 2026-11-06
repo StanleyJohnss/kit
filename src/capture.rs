@@ -144,6 +144,8 @@ struct Errors<'a> {
     found: Vec<ErrorLine>,
     minor: Vec<ErrorLine>,
     more: u64,
+    /// Style findings past their list, without their locations.
+    minor_past: u64,
     /// Whether the line checked last matched an error pattern.
     after_error: bool,
     /// Whether that error is in the list or was printed before the cut.
@@ -162,6 +164,7 @@ impl<'a> Errors<'a> {
             found: Vec::new(),
             minor: Vec::new(),
             more: 0,
+            minor_past: 0,
             after_error: false,
             error_listed: false,
             last_minor: false,
@@ -217,6 +220,7 @@ impl<'a> Errors<'a> {
             list.push(ErrorLine { line, text });
         } else {
             self.more += 1;
+            self.minor_past += u64::from(minor && !location);
         }
         (self.error_listed, self.last_minor) = (listed, minor);
     }
@@ -329,9 +333,7 @@ pub fn error_lines(path: &Path, max: usize) -> Result<Vec<ErrorLine>> {
     let mut errors = Errors::new(&ERRORS, max);
     each_line(path, |number, line| {
         errors.check(number, line);
-        // While fewer than `max` other error lines are listed, those past the list, which
-        // `more` counts, are style findings and their locations.
-        let reading = errors.found.len() < max && errors.more < MINOR_PAST;
+        let reading = errors.found.len() < max && errors.minor_past < MINOR_PAST;
         // One line more after the last listed error, for its location.
         reading || errors.after_error && errors.error_listed
     })?;
