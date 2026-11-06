@@ -32,6 +32,10 @@ use route::{Route, Routing};
 /// The pause once fonts have loaded, unless a command is told otherwise.
 pub const SETTLE: Duration = Duration::from_millis(400);
 
+/// The time a drag gets past the rest of its deadline: its engine's own waits for the page's
+/// drag, and 1 s.
+const DRAG_PAST: Duration = Duration::from_secs(5);
+
 /// How long a step waits for the document request of a page that announced it is leaving: a
 /// `beforeunload` that runs longer, or a leave that never sends one, no longer holds it.
 const LEAVING: Duration = Duration::from_secs(2);
@@ -571,11 +575,21 @@ impl Browser<'_> {
         match self {
             Browser::Chromium(browser) => {
                 let driver = Driver::Chromium(browser.page(view, setup).await?);
-                Ok(Page { driver, routes: Routing::default(), bound: Default::default() })
+                Ok(Page {
+                    driver,
+                    routes: Routing::default(),
+                    bound: Default::default(),
+                    shut: Cell::new(false),
+                })
             }
             Browser::Webkit(browser) => {
                 let driver = Driver::Webkit(browser.page(view, setup).await?);
-                Ok(Page { driver, routes: Routing::default(), bound: Default::default() })
+                Ok(Page {
+                    driver,
+                    routes: Routing::default(),
+                    bound: Default::default(),
+                    shut: Cell::new(false),
+                })
             }
         }
     }
@@ -648,6 +662,8 @@ pub struct Page {
     routes: Routing,
     /// The time each call to the page gets.
     bound: bound::Bound,
+    /// Whether `shut` closed the page already, which leaves `close` nothing to do.
+    shut: Cell<bool>,
 }
 
 enum Driver {
@@ -718,6 +734,9 @@ impl Page {
 
     /// Closes the page with its context.
     pub async fn close(self, browser: Browser<'_>) {
+        if self.shut.get() {
+            return;
+        }
         match (self.driver, browser) {
             (Driver::Chromium(tab), Browser::Chromium(browser)) => tab.close(browser).await,
             (Driver::Webkit(tab), _) => tab.close().await,
@@ -729,6 +748,7 @@ impl Page {
     /// Closes a page that stopped answering while its owner still holds it, so its renderer
     /// stops spinning; the owner's `close` later finds it gone.
     pub async fn shut(&self, browser: Browser<'_>) {
+        self.shut.set(true);
         match (&self.driver, browser) {
             (Driver::Chromium(tab), Browser::Chromium(browser)) => {
                 browser.close_tab(tab.page.clone(), tab.context.clone()).await
@@ -756,25 +776,32 @@ impl Page {
 
     /// Runs `call`, which talks to the page, within the time the page's bound gives it.
     pub async fn bounded<T>(&self, call: impl Future<Output = T>) -> Result<T> {
-        let ping = async {
-            match &self.driver {
-                Driver::Chromium(tab) => drop(tab.evaluate("0".into()).await),
-                Driver::Webkit(tab) => drop(tab.evaluate("0".into()).await),
-            }
-        };
-        self.bound.run(call, ping).await
+        self.bound.run_past(bound::GRACE, call, self.ping()).await
+    }
+
+    /// A trivial script, which a page that still answers runs at once.
+    async fn ping(&self) {
+        match &self.driver {
+            Driver::Chromium(tab) => drop(tab.evaluate("0".into()).await),
+            Driver::Webkit(tab) => drop(tab.evaluate("0".into()).await),
+        }
     }
 
     /// Evaluates an expression in the current document and returns its value, or an error with
-    /// whether the script may have run (`evaluate_reached`).
-    pub async fn evaluate(&self, expression: String) -> Result<serde_json::Value, (Stop, bool)> {
+    /// whether the script may have run (`evaluate_reached`); in WebKit as a user gesture with
+    /// `gesture` (`evaluate_reached_as`).
+    async fn evaluate_as(
+        &self,
+        expression: String,
+        gesture: bool,
+    ) -> Result<serde_json::Value, (Stop, bool)> {
         if let Some(why) = self.bound.broken() {
             return Err((Stop::Failed(anyhow!(why)), false));
         }
         let evaluated = self.bounded(async {
             match &self.driver {
                 Driver::Chromium(tab) => tab.evaluate(expression).await,
-                Driver::Webkit(tab) => tab.evaluate(expression).await,
+                Driver::Webkit(tab) => tab.evaluate_as(expression, gesture).await,
             }
         });
         evaluated.await.map_err(|error| (Stop::Failed(error), true))?
@@ -876,7 +903,7 @@ impl Page {
     /// `drag` go, and in a frame that viewport's width, height and scale.
     pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
-        self.bounded(async {
+        let pressed = self.bounded(async {
             let tab = match &self.driver {
                 Driver::Chromium(tab) => tab,
                 Driver::Webkit(tab) => return tab.mouse_down(at).await,
@@ -885,8 +912,18 @@ impl Page {
             tab.mouse(Kind::MouseMoved, at, false).await?;
             tab.mouse(Kind::MousePressed, at, true).await?;
             Ok((at, screen))
-        })
-        .await?
+        });
+        match pressed.await {
+            Ok(pressed) => pressed,
+            Err(cut) => {
+                // A press the bound cut short may have gone down: it goes up at the point as
+                // given, unless the page stopped answering.
+                if !self.broken() {
+                    let _ = self.mouse_up(at).await;
+                }
+                Err(cut.into())
+            }
+        }
     }
 
     /// Lets the button `mouse_down` pressed go at a point of the tab's visual viewport.
@@ -926,13 +963,27 @@ impl Page {
         end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
         deadline: Instant,
     ) -> Result<(), Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.drag(from, begin, end, deadline).await,
-                Driver::Webkit(tab) => tab.drag(from, begin, end, deadline).await,
+        // Each engine waits for the page's drag up to 2 s past the deadline, twice in WebKit,
+        // and releases the mouse itself, which a drag the bound cut short does not.
+        let dragged = self.bound.run_past(
+            DRAG_PAST,
+            async {
+                match &self.driver {
+                    Driver::Chromium(tab) => tab.drag(from, begin, end, deadline).await,
+                    Driver::Webkit(tab) => tab.drag(from, begin, end, deadline).await,
+                }
+            },
+            self.ping(),
+        );
+        match dragged.await {
+            Ok(dragged) => dragged,
+            Err(cut) => {
+                if !self.broken() {
+                    let _ = self.mouse_up(from).await;
+                }
+                Err(cut.into())
             }
-        })
-        .await?
+        }
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.
@@ -1457,8 +1508,11 @@ async fn open_with<T>(
         Ok(()) => watch.freeze(page, deadline).await,
         Err(stop) => Err(stop),
     };
-    // The work after the load gets a --timeout of its own, as a script that waits in the page.
-    page.bound(Instant::now() + load.timeout, load.timeout);
+    // The work after the load gets a --timeout of its own, as a script that waits in the page;
+    // a setup page's, which only reads its status, stays within the setup's deadline.
+    if !follows {
+        page.bound(Instant::now() + load.timeout, load.timeout);
+    }
     let value = match ready {
         Ok(()) => work(page, &watch).await,
         Err(Stop::Reloaded(_)) if follows => work(page, &watch).await,
@@ -2141,16 +2195,7 @@ pub async fn evaluate_reached_as<T: DeserializeOwned>(
     expression: String,
     gesture: bool,
 ) -> Result<T, (Stop, bool)> {
-    let value = match (&page.driver, gesture) {
-        (Driver::Webkit(tab), true) => {
-            if let Some(why) = page.bound.broken() {
-                return Err((Stop::Failed(anyhow!(why)), false));
-            }
-            let evaluated = page.bounded(tab.evaluate_as(expression, true)).await;
-            evaluated.map_err(|error| (Stop::Failed(error), true))??
-        }
-        _ => page.evaluate(expression).await?,
-    };
+    let value = page.evaluate_as(expression, gesture).await?;
     serde_json::from_value(value)
         .map_err(|error| (Stop::Failed(anyhow!("unexpected script result: {error}")), true))
 }

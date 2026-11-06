@@ -12,7 +12,7 @@ const LEAST: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs
 
 /// The time a call gets past the rest of its deadline, so that a wait inside the page that ends
 /// at the deadline answers before the call runs out.
-const GRACE: Duration = Duration::from_secs(1);
+pub const GRACE: Duration = Duration::from_secs(1);
 
 /// How long a page whose call ran out of time gets to answer a trivial script, which tells a
 /// slow call from a renderer that stopped.
@@ -39,17 +39,22 @@ impl Bound {
         self.broken.lock().unwrap().clone()
     }
 
-    /// Runs `call` within what is left of the deadline, and at least the least time, plus 1 s.
-    /// A call that runs out fails; when the page then does not answer `ping` within 1 s either,
+    /// Runs `call` within what is left of the deadline, and at least the least time, plus
+    /// `past`, 1 s (`GRACE`) for a single call. A call that runs out fails; when the page then does not answer `ping` within 1 s either,
     /// it is broken, and this and every later call fail with the same error, at once. Before an
     /// open sets a deadline, `call` runs unbounded.
-    pub async fn run<T>(&self, call: impl Future<Output = T>, ping: impl Future) -> Result<T> {
+    pub async fn run_past<T>(
+        &self,
+        past: Duration,
+        call: impl Future<Output = T>,
+        ping: impl Future,
+    ) -> Result<T> {
         if let Some(why) = self.broken() {
             bail!(why);
         }
         let until = *self.until.lock().unwrap();
         let Some((deadline, least)) = until else { return Ok(call.await) };
-        let given = deadline.saturating_duration_since(Instant::now()).max(least) + GRACE;
+        let given = deadline.saturating_duration_since(Instant::now()).max(least) + past;
         if let Ok(value) = tokio::time::timeout(given, call).await {
             return Ok(value);
         }
