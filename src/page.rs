@@ -32,10 +32,6 @@ use route::{Route, Routing};
 /// The pause once fonts have loaded, unless a command is told otherwise.
 pub const SETTLE: Duration = Duration::from_millis(400);
 
-/// The time a drag gets past the rest of its deadline: its engine's own waits for the page's
-/// drag, and 1 s.
-const DRAG_PAST: Duration = Duration::from_secs(5);
-
 /// How long a step waits for the document request of a page that announced it is leaving: a
 /// `beforeunload` that runs longer, or a leave that never sends one, no longer holds it.
 const LEAVING: Duration = Duration::from_secs(2);
@@ -572,26 +568,16 @@ impl<'a> From<&'a browser::Browser> for Browser<'a> {
 impl Browser<'_> {
     /// A blank page in a fresh context, emulated as `view` and `setup`.
     pub async fn page(self, view: View, setup: &Setup) -> Result<Page> {
-        match self {
+        let bound = Arc::new(bound::Bound::default());
+        let driver = match self {
             Browser::Chromium(browser) => {
-                let driver = Driver::Chromium(browser.page(view, setup).await?);
-                Ok(Page {
-                    driver,
-                    routes: Routing::default(),
-                    bound: Default::default(),
-                    shut: Cell::new(false),
-                })
+                Driver::Chromium(browser.page(view, setup, bound.clone()).await?)
             }
             Browser::Webkit(browser) => {
-                let driver = Driver::Webkit(browser.page(view, setup).await?);
-                Ok(Page {
-                    driver,
-                    routes: Routing::default(),
-                    bound: Default::default(),
-                    shut: Cell::new(false),
-                })
+                Driver::Webkit(browser.page(view, setup, bound.clone()).await?)
             }
-        }
+        };
+        Ok(Page { driver, routes: Routing::default(), bound, shut: Cell::new(false) })
     }
 }
 
@@ -661,7 +647,7 @@ pub struct Page {
     /// The routes the steps gave the page, answered the same way in every engine.
     routes: Routing,
     /// The time each call to the page gets.
-    bound: bound::Bound,
+    bound: Arc<bound::Bound>,
     /// Whether `shut` closed the page already, which leaves `close` nothing to do.
     shut: Cell<bool>,
 }
@@ -717,9 +703,9 @@ pub enum Grab {
 
 impl Page {
     /// The Chromium page, for what kit does through CDP alone.
-    pub fn cdp(&self) -> Result<&chromiumoxide::Page, Stop> {
+    pub fn cdp(&self) -> Result<&cdp::Tab, Stop> {
         match &self.driver {
-            Driver::Chromium(tab) => Ok(&tab.page),
+            Driver::Chromium(tab) => Ok(tab),
             Driver::Webkit(_) => Err(Stop::Failed(anyhow!("this step works on Chromium only"))),
         }
     }
@@ -774,22 +760,9 @@ impl Page {
         self.routes.routes()
     }
 
-    /// Runs `call`, which talks to the page, within the time the page's bound gives it.
-    pub async fn bounded<T>(&self, call: impl Future<Output = T>) -> Result<T> {
-        self.bound.run_past(bound::GRACE, call, self.ping()).await
-    }
-
-    /// A trivial script, which a page that still answers runs at once.
-    async fn ping(&self) {
-        match &self.driver {
-            Driver::Chromium(tab) => drop(tab.evaluate("0".into()).await),
-            Driver::Webkit(tab) => drop(tab.evaluate("0".into()).await),
-        }
-    }
-
     /// Evaluates an expression in the current document and returns its value, or an error with
     /// whether the script may have run (`evaluate_reached`); in WebKit as a user gesture with
-    /// `gesture` (`evaluate_reached_as`).
+    /// `gesture` (`evaluate_reached_as`). A page found hung never gets it.
     async fn evaluate_as(
         &self,
         expression: String,
@@ -798,104 +771,80 @@ impl Page {
         if let Some(why) = self.bound.broken() {
             return Err((Stop::Failed(anyhow!(why)), false));
         }
-        let evaluated = self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.evaluate(expression).await,
-                Driver::Webkit(tab) => tab.evaluate_as(expression, gesture).await,
-            }
-        });
-        evaluated.await.map_err(|error| (Stop::Failed(error), true))?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.evaluate(expression).await,
+            Driver::Webkit(tab) => tab.evaluate_as(expression, gesture).await,
+        }
     }
 
     /// Sets `cookies` for the whole site of each one's URL, before the page loads.
     pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.set_cookies(cookies).await,
-                Driver::Webkit(tab) => tab.set_cookies(cookies).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.set_cookies(cookies).await,
+            Driver::Webkit(tab) => tab.set_cookies(cookies).await,
+        }
     }
 
     /// Opens `url`, and gives up waiting for its load at `deadline` without an error: the
     /// network-idle wait after it decides.
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.goto(url, deadline).await,
-                Driver::Webkit(tab) => tab.goto(url, deadline).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.goto(url, deadline).await,
+            Driver::Webkit(tab) => tab.goto(url, deadline).await,
+        }
     }
 
     /// The main frame's document, or None when the page does not answer in the time its bound
     /// gives the call; a hung page is broken then.
     pub async fn shown(&self) -> Option<Result<Shown, Stop>> {
-        let shown = self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.shown().await,
-                Driver::Webkit(tab) => tab.shown(),
-            }
-        });
-        shown.await.ok().flatten()
+        match &self.driver {
+            Driver::Chromium(tab) => tab.shown().await,
+            Driver::Webkit(tab) => tab.shown(),
+        }
     }
 
     /// Sets the viewport, screen and device pixel ratio to the view's.
     pub async fn resize(&self, view: View) -> Result<(), Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => Ok(tab.resize(view).await?),
-                Driver::Webkit(tab) => tab.resize(view).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => Ok(tab.resize(view).await?),
+            Driver::Webkit(tab) => tab.resize(view).await,
+        }
     }
 
     /// The pixels of `area` at the view's device pixel ratio, encoded as `grab` says.
     pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.capture(area, grab).await,
-                Driver::Webkit(tab) => tab.capture(area, grab).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.capture(area, grab).await,
+            Driver::Webkit(tab) => tab.capture(area, grab).await,
+        }
     }
 
     /// Clicks the left button at a point of the visual viewport, in CSS pixels.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => {
-                    let [x, y] = tab.place([x, y]).await?;
-                    tab.click(x, y).await
-                }
-                Driver::Webkit(tab) => {
-                    let [x, y] = tab.place([x, y]).await?;
-                    tab.click(x, y).await
-                }
+        match &self.driver {
+            Driver::Chromium(tab) => {
+                let [x, y] = tab.place([x, y]).await?;
+                tab.click(x, y).await
             }
-        })
-        .await?
+            Driver::Webkit(tab) => {
+                let [x, y] = tab.place([x, y]).await?;
+                tab.click(x, y).await
+            }
+        }
     }
 
     /// Moves the mouse to a point of the visual viewport, in CSS pixels.
     pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => {
-                    let [x, y] = tab.place([x, y]).await?;
-                    tab.hover(x, y).await
-                }
-                Driver::Webkit(tab) => {
-                    let [x, y] = tab.place([x, y]).await?;
-                    tab.hover(x, y).await
-                }
+        match &self.driver {
+            Driver::Chromium(tab) => {
+                let [x, y] = tab.place([x, y]).await?;
+                tab.hover(x, y).await
             }
-        })
-        .await?
+            Driver::Webkit(tab) => {
+                let [x, y] = tab.place([x, y]).await?;
+                tab.hover(x, y).await
+            }
+        }
     }
 
     /// Moves the mouse to a point of the visual viewport and presses the left button there.
@@ -903,51 +852,32 @@ impl Page {
     /// `drag` go, and in a frame that viewport's width, height and scale.
     pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
-        let pressed = self.bounded(async {
-            let tab = match &self.driver {
-                Driver::Chromium(tab) => tab,
-                Driver::Webkit(tab) => return tab.mouse_down(at).await,
-            };
-            let (at, screen) = tab.placed(at).await?;
-            tab.mouse(Kind::MouseMoved, at, false).await?;
-            tab.mouse(Kind::MousePressed, at, true).await?;
-            Ok((at, screen))
-        });
-        match pressed.await {
-            Ok(pressed) => pressed,
-            Err(cut) => {
-                // A press the bound cut short may have gone down: it goes up at the point as
-                // given, unless the page stopped answering.
-                if !self.broken() {
-                    let _ = self.mouse_up(at).await;
-                }
-                Err(cut.into())
-            }
-        }
+        let tab = match &self.driver {
+            Driver::Chromium(tab) => tab,
+            Driver::Webkit(tab) => return tab.mouse_down(at).await,
+        };
+        let (at, screen) = tab.placed(at).await?;
+        tab.mouse(Kind::MouseMoved, at, false).await?;
+        tab.mouse(Kind::MousePressed, at, true).await?;
+        Ok((at, screen))
     }
 
     /// Lets the button `mouse_down` pressed go at a point of the tab's visual viewport.
     pub async fn mouse_up(&self, at: [f64; 2]) -> Result<(), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.mouse(Kind::MouseReleased, at, false).await,
-                Driver::Webkit(tab) => tab.mouse_up(at).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.mouse(Kind::MouseReleased, at, false).await,
+            Driver::Webkit(tab) => tab.mouse_up(at).await,
+        }
     }
 
     /// A point of the visual viewport as a point of the tab's, which fails for a point of a
     /// frame its parents do not show.
     pub async fn place(&self, at: [f64; 2]) -> Result<[f64; 2], Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.place(at).await,
-                Driver::Webkit(tab) => tab.place(at).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.place(at).await,
+            Driver::Webkit(tab) => tab.place(at).await,
+        }
     }
 
     /// Moves the mouse that `mouse_down` pressed at `from` to the point `end` gives and lets it go
@@ -963,40 +893,20 @@ impl Page {
         end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
         deadline: Instant,
     ) -> Result<(), Stop> {
-        // Each engine waits for the page's drag up to 2 s past the deadline, twice in WebKit,
-        // and releases the mouse itself, which a drag the bound cut short does not.
-        let dragged = self.bound.run_past(
-            DRAG_PAST,
-            async {
-                match &self.driver {
-                    Driver::Chromium(tab) => tab.drag(from, begin, end, deadline).await,
-                    Driver::Webkit(tab) => tab.drag(from, begin, end, deadline).await,
-                }
-            },
-            self.ping(),
-        );
-        match dragged.await {
-            Ok(dragged) => dragged,
-            Err(cut) => {
-                if !self.broken() {
-                    let _ = self.mouse_up(from).await;
-                }
-                Err(cut.into())
-            }
+        match &self.driver {
+            Driver::Chromium(tab) => tab.drag(from, begin, end, deadline).await,
+            Driver::Webkit(tab) => tab.drag(from, begin, end, deadline).await,
         }
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.
     pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
-        self.bounded(async {
-            let tab = match &self.driver {
-                Driver::Chromium(tab) => tab,
-                Driver::Webkit(tab) => return tab.swipe(from, to).await,
-            };
-            let (from, to) = (tab.place(from).await?, tab.place(to).await?);
-            tab.swipe(from, to).await
-        })
-        .await?
+        let tab = match &self.driver {
+            Driver::Chromium(tab) => tab,
+            Driver::Webkit(tab) => return tab.swipe(from, to).await,
+        };
+        let (from, to) = (tab.place(from).await?, tab.place(to).await?);
+        tab.swipe(from, to).await
     }
 
     /// Pinches at a point of the visual viewport, zooming by `scale`. WebKit has no pinch
@@ -1005,7 +915,7 @@ impl Page {
         let Driver::Chromium(tab) = &self.driver else {
             return Err(Stop::Failed(anyhow!("pinch works on Chromium only")));
         };
-        self.bounded(async { tab.pinch(tab.place(at).await?, scale).await }).await?
+        tab.pinch(tab.place(at).await?, scale).await
     }
 
     /// Runs the page's scripts and input in the document of the frame `frames` names, a frame
@@ -1016,74 +926,56 @@ impl Page {
         frames: &[String],
         deadline: Instant,
     ) -> Result<InFrame<'_>, Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.enter(frames, deadline).await,
-                Driver::Webkit(tab) => tab.enter(frames, deadline).await,
-            }
-        })
-        .await??;
+        match &self.driver {
+            Driver::Chromium(tab) => tab.enter(frames, deadline).await?,
+            Driver::Webkit(tab) => tab.enter(frames, deadline).await?,
+        }
         Ok(InFrame(self))
     }
 
     /// Sets `files`, absolute paths, as the files of the file input `expression` gives.
     pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.upload(expression, files).await,
-                Driver::Webkit(tab) => tab.upload(expression, files).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.upload(expression, files).await,
+            Driver::Webkit(tab) => tab.upload(expression, files).await,
+        }
     }
 
     /// Lets the page read and write the clipboard, in this document and later ones.
     pub async fn allow_clipboard(&self) -> Result<(), Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.allow_clipboard().await,
-                Driver::Webkit(tab) => tab.allow_clipboard().await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.allow_clipboard().await,
+            Driver::Webkit(tab) => tab.allow_clipboard().await,
+        }
     }
 
     /// Types `text` into the focused element as one input, as a paste or an IME does.
     pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.insert_text(text).await,
-                Driver::Webkit(tab) => tab.insert_text(text).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.insert_text(text).await,
+            Driver::Webkit(tab) => tab.insert_text(text).await,
+        }
     }
 
     /// Presses `combo` in the focused element.
     pub async fn press(&self, combo: &input::Combo) -> Result<(), Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.press(combo).await,
-                Driver::Webkit(tab) => tab.press(combo).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.press(combo).await,
+            Driver::Webkit(tab) => tab.press(combo).await,
+        }
     }
 
     /// Reloads the page when `offset` is 0, or moves that many entries in its history (-1 is
     /// back). A move returns a script that is true once the page shows the entry, which tells a
     /// move within the document apart; a move to another document is a navigation of its own.
     pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => Ok(tab.go(offset).await?.map(|url| {
-                    let url = serde_json::Value::from(url);
-                    format!("location.href === {url}")
-                })),
-                Driver::Webkit(tab) => tab.go(offset).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => Ok(tab.go(offset).await?.map(|url| {
+                let url = serde_json::Value::from(url);
+                format!("location.href === {url}")
+            })),
+            Driver::Webkit(tab) => tab.go(offset).await,
+        }
     }
 
     /// The engine the page runs in.
@@ -1097,24 +989,18 @@ impl Page {
     /// Adds a script that runs before the page's own in every later document, after the
     /// setup's, and returns its id for `remove_script`.
     pub async fn add_script(&self, source: String) -> Result<String> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.add_script(source).await,
-                Driver::Webkit(tab) => tab.add_script(source).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.add_script(source).await,
+            Driver::Webkit(tab) => tab.add_script(source).await,
+        }
     }
 
     /// Removes a script `add_script` added.
     pub async fn remove_script(&self, id: &str) -> Result<()> {
-        self.bounded(async {
-            match &self.driver {
-                Driver::Chromium(tab) => tab.remove_script(id).await,
-                Driver::Webkit(tab) => tab.remove_script(id).await,
-            }
-        })
-        .await?
+        match &self.driver {
+            Driver::Chromium(tab) => tab.remove_script(id).await,
+            Driver::Webkit(tab) => tab.remove_script(id).await,
+        }
     }
 
     /// Reports the main frame's documents, the requests and the page's errors to `net` until

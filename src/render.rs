@@ -788,8 +788,7 @@ async fn capture(
     };
     let css = (clip.width as u32, clip.height as u32);
     let clear = Rgba { r: 0, g: 0, b: 0, a: Some(0.0) };
-    let clear = SetDefaultBackgroundColorOverrideParams { color: Some(clear) };
-    page.bounded(page.cdp()?.execute(clear)).await??;
+    page.cdp()?.execute(SetDefaultBackgroundColorOverrideParams { color: Some(clear) }).await?;
     let (format, quality) = match format {
         Format::Webp(Some(quality)) => (CaptureScreenshotFormat::Webp, Some(i64::from(quality))),
         _ => (CaptureScreenshotFormat::Png, None),
@@ -801,7 +800,7 @@ async fn capture(
         capture_beyond_viewport: Some(!fits),
         ..Default::default()
     };
-    let data = page.bounded(page.cdp()?.execute(params)).await??.result.data;
+    let data = page.cdp()?.execute(params).await?.result.data;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))?;

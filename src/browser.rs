@@ -13,6 +13,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{Child, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,6 +29,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 
 use crate::output::usage;
+use crate::page::bound::Bound;
 use crate::page::cdp::Tab;
 use crate::page::{Engine, Setup};
 use crate::process;
@@ -232,8 +234,8 @@ impl Browser {
 
     /// A blank page in a fresh browser context, emulated as `view` and `setup`, that runs the
     /// setup's scripts before the scripts of every document it loads. A page that fails to start is closed
-    /// with its context.
-    pub async fn page(&self, view: View, setup: &Setup) -> Result<Tab> {
+    /// with its context. Its calls take the time `bound` gives them.
+    pub async fn page(&self, view: View, setup: &Setup, bound: Arc<Bound>) -> Result<Tab> {
         let context = self
             .cdp
             .create_browser_context(CreateBrowserContextParams {
@@ -258,7 +260,7 @@ impl Browser {
                 return Err(error);
             }
         };
-        let tab = Tab::new(page, context);
+        let tab = Tab::new(page, context, bound);
         if let Err(error) = tab.emulate(view, setup).await {
             tab.close(self).await;
             return Err(error);

@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::browser::{
     BrowserContextId, PermissionDescriptor, PermissionSetting, SetPermissionParams,
 };
@@ -46,11 +45,13 @@ use chromiumoxide::cdp::js_protocol::runtime::{
     RemoteObject, RemoteObjectId, RemoteObjectSubtype,
 };
 use chromiumoxide::error::CdpError;
-use chromiumoxide::layout::Point;
+use chromiumoxide::types::CommandResponse;
+use chromiumoxide::{Command, Page};
 use futures::StreamExt;
 use futures::stream::select_all;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::bound::Bound;
 use super::input::{self, Combo, KeyKind};
 use super::net::{Event, Listening, Net};
 use super::route::{Paused, Preflight, Reply};
@@ -93,6 +94,8 @@ pub struct Tab {
     pub(super) context: BrowserContextId,
     /// The frame the tab's scripts and input go to while a step scoped to one runs.
     frame: Mutex<Option<Frame>>,
+    /// The time each call to the page gets, shared with its `page::Page`.
+    bound: Arc<Bound>,
 }
 
 /// A frame's document: its execution context, and the frame elements that hold it from the top
@@ -152,8 +155,16 @@ pub(crate) const HOLDER_BOX: &str = "function (x, y) {
 }";
 
 impl Tab {
-    pub(crate) fn new(page: Page, context: BrowserContextId) -> Tab {
-        Tab { page, context, frame: Mutex::new(None) }
+    pub(crate) fn new(page: Page, context: BrowserContextId, bound: Arc<Bound>) -> Tab {
+        Tab { page, context, frame: Mutex::new(None), bound }
+    }
+
+    /// Sends `command` within the time the page's bound gives a call (`execute`).
+    pub async fn execute<T: Command>(
+        &self,
+        command: T,
+    ) -> Result<CommandResponse<T::Response>, CdpError> {
+        execute(&self.page, &self.bound, command).await
     }
 
     /// Sends the tab's scripts and input to the document of the frame that `frames` names, a
@@ -169,7 +180,7 @@ impl Tab {
                 *self.frame.lock().unwrap() = Some(frame);
                 return Ok(());
             }
-            let _ = self.page.execute(ReleaseObjectGroupParams::new(group)).await;
+            let _ = self.execute(ReleaseObjectGroupParams::new(group)).await;
             match found? {
                 Err(why) if Instant::now() >= deadline => return Err(Stop::Failed(anyhow!(why))),
                 _ => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -205,7 +216,7 @@ impl Tab {
             let mut params = EvaluateParams::new(script);
             params.context_id = context;
             params.object_group = Some(group.into());
-            let reply = self.page.execute(params).await?.result;
+            let reply = self.execute(params).await?.result;
             if let Some(exception) = reply.exception_details {
                 let text = exception_text(&exception.exception, &exception.text);
                 return Err(Stop::Failed(anyhow!("frame {css}: {text}")));
@@ -219,7 +230,7 @@ impl Tab {
             };
             let describe =
                 DescribeNodeParams { object_id: Some(holder.clone()), ..Default::default() };
-            let node = self.page.execute(describe).await?.result.node;
+            let node = self.execute(describe).await?.result.node;
             let Some(frame) = node.frame_id else {
                 return Ok(Err(format!("the frame {css} did not load")));
             };
@@ -258,7 +269,7 @@ impl Tab {
                 params.context_id = Some(id);
                 params.return_by_value = Some(true);
                 // A context the new document replaced is a frame still loading.
-                let Ok(reply) = self.page.execute(params).await else { return Ok(Shows::Loading) };
+                let Ok(reply) = self.execute(params).await else { return Ok(Shows::Loading) };
                 let value = reply.result.result.value.unwrap_or_default();
                 match serde_json::from_value::<(String, String)>(value) {
                     Ok(seen) => seen,
@@ -284,7 +295,7 @@ impl Tab {
 
     /// Whether Chromium runs the frame in a process of its own, as a target of its own.
     async fn apart(&self, frame: &FrameId) -> bool {
-        let Ok(targets) = self.page.execute(GetTargetsParams::default()).await else {
+        let Ok(targets) = self.execute(GetTargetsParams::default()).await else {
             return false;
         };
         let targets = targets.result.target_infos;
@@ -307,7 +318,7 @@ impl Tab {
             .map(|value| CallArgument { value: Some(value), ..Default::default() });
         params.arguments = Some(arguments.collect());
         params.return_by_value = Some(true);
-        Ok(self.page.execute(params).await?.result.result.value)
+        Ok(self.execute(params).await?.result.result.value)
     }
 
     /// The context the tab's scripts run in: the frame's while a step is scoped to one.
@@ -334,13 +345,12 @@ impl Tab {
     }
 
     pub(crate) async fn emulate(&self, view: View, setup: &Setup) -> Result<()> {
-        let page = &self.page;
-        page.execute(SetFocusEmulationEnabledParams::new(true)).await?;
+        self.execute(SetFocusEmulationEnabledParams::new(true)).await?;
         self.resize(view).await?;
         if view.mobile {
-            page.execute(SetTouchEmulationEnabledParams::new(true)).await?;
+            self.execute(SetTouchEmulationEnabledParams::new(true)).await?;
         }
-        page.execute(SetFontFamiliesParams::new(font_families())).await?;
+        self.execute(SetFontFamiliesParams::new(font_families())).await?;
         let scheme = if view.dark { "dark" } else { "light" };
         let motion = if setup.reduced_motion { "reduce" } else { "no-preference" };
         let features = [
@@ -349,29 +359,29 @@ impl Tab {
             ("forced-colors", "none"),
             ("prefers-contrast", "no-preference"),
         ];
-        page.execute(SetEmulatedMediaParams {
+        self.execute(SetEmulatedMediaParams {
             media: Some(String::new()),
             features: Some(features.map(|(name, value)| MediaFeature::new(name, value)).to_vec()),
         })
         .await?;
         if let Some(zone) = &setup.timezone {
             // The tz database knew the name, Chromium's ICU may not.
-            let set = page.execute(SetTimezoneOverrideParams::new(zone.name.clone())).await;
+            let set = self.execute(SetTimezoneOverrideParams::new(zone.name.clone())).await;
             refused(set, "Invalid timezone", zone.from, &zone.name)?;
         }
         if let Some(locale) = &setup.locale {
             // The tag has a BCP 47 shape, Chromium's ICU may not take it.
             let tag = &locale.tag;
-            let set = page.execute(SetLocaleOverrideParams { locale: Some(tag.clone()) }).await;
+            let set = self.execute(SetLocaleOverrideParams { locale: Some(tag.clone()) }).await;
             refused(set, "Invalid locale", locale.from, tag)?;
             // As Playwright does: an empty user agent keeps the browser's own, and its client
             // hints, while the locale sets Accept-Language and navigator.languages.
             let mut agent = SetUserAgentOverrideParams::new(String::new());
             agent.accept_language = Some(tag.clone());
-            page.execute(agent).await?;
+            self.execute(agent).await?;
         }
         for script in super::scripts(setup, Engine::Chromium, view) {
-            page.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
+            self.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
         }
         Ok(())
     }
@@ -393,7 +403,7 @@ impl Tab {
             (false, _) => ScreenOrientation::new(ScreenOrientationType::LandscapePrimary, 0),
         };
         metrics.screen_orientation = Some(orientation);
-        self.page.execute(metrics).await?;
+        self.execute(metrics).await?;
         Ok(())
     }
 
@@ -403,7 +413,7 @@ impl Tab {
         let (clip, beyond) = match area {
             Area::Page { clip, beyond } => (clip.into(), beyond),
             Area::Viewport(view) => {
-                let metrics = self.page.execute(GetLayoutMetricsParams::default()).await?.result;
+                let metrics = self.execute(GetLayoutMetricsParams::default()).await?.result;
                 let visual = metrics.css_visual_viewport;
                 let (width, height) =
                     (f64::from(view.width) / visual.scale, f64::from(view.height) / visual.scale);
@@ -428,7 +438,7 @@ impl Tab {
             capture_beyond_viewport: Some(beyond),
             ..Default::default()
         };
-        let data = self.page.execute(params).await?.result.data;
+        let data = self.execute(params).await?.result.data;
         base64::engine::general_purpose::STANDARD
             .decode(AsRef::<str>::as_ref(&data))
             .map_err(|error| Stop::Failed(anyhow!("decoding the screenshot: {error}")))
@@ -436,19 +446,19 @@ impl Tab {
 
     /// Clicks the left button at a point of the visual viewport.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
-        self.page.click(Point::new(x, y)).await?;
-        Ok(())
+        self.mouse(DispatchMouseEventType::MouseMoved, [x, y], false).await?;
+        self.mouse(DispatchMouseEventType::MousePressed, [x, y], true).await?;
+        self.mouse(DispatchMouseEventType::MouseReleased, [x, y], false).await
     }
 
     /// Moves the mouse to a point of the visual viewport.
     pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
-        self.page.move_mouse(Point::new(x, y)).await?;
-        Ok(())
+        self.mouse(DispatchMouseEventType::MouseMoved, [x, y], false).await
     }
 
     /// Types `text` into the focused element as one input.
     pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
-        self.page.execute(InsertTextParams::new(text)).await?;
+        self.execute(InsertTextParams::new(text)).await?;
         Ok(())
     }
 
@@ -479,7 +489,7 @@ impl Tab {
                 params = params.commands(commands);
             }
             let params = params.build().map_err(|error| Stop::Failed(anyhow!(error)))?;
-            self.page.execute(params).await?;
+            self.execute(params).await?;
         }
         Ok(())
     }
@@ -497,7 +507,7 @@ impl Tab {
         params.button = Some(if click || held { MouseButton::Left } else { MouseButton::None });
         params.buttons = Some(i64::from(held));
         params.click_count = click.then_some(1);
-        self.page.execute(params).await?;
+        self.execute(params).await?;
         Ok(())
     }
 
@@ -516,7 +526,7 @@ impl Tab {
         let (mut last, mut data): (_, Option<DragData>) = (from, None);
         let result = async {
             let mut intercepted = self.page.event_listener::<EventDragIntercepted>().await?;
-            self.page.execute(SetInterceptDragsParams::new(true)).await?;
+            self.execute(SetInterceptDragsParams::new(true)).await?;
             self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
             let (mut to, mut end) = match begin {
                 Some(begin) => (begin, Some(end)),
@@ -524,13 +534,13 @@ impl Tab {
             };
             loop {
                 for at in moves(last, to) {
+                    // A move the bound cuts short may still land: the release goes there.
+                    last = at;
                     if let Some(data) = &data {
                         self.drag_event(DispatchDragEventType::DragOver, at, data).await?;
-                        last = at;
                         continue;
                     }
                     self.mouse(DispatchMouseEventType::MouseMoved, at, true).await?;
-                    last = at;
                     let started = self.evaluate("window.kitDragged?.() ?? false".into()).await;
                     if started.map_err(|(stop, _)| stop)? != serde_json::Value::Bool(true) {
                         continue;
@@ -565,7 +575,7 @@ impl Tab {
             let _ = self.mouse(DispatchMouseEventType::MouseReleased, last, false).await;
         }
         let _ = self.evaluate("window.kitDragged?.(true)".into()).await;
-        let _ = self.page.execute(SetInterceptDragsParams::new(false)).await;
+        let _ = self.execute(SetInterceptDragsParams::new(false)).await;
         result
     }
 
@@ -575,7 +585,7 @@ impl Tab {
         [x, y]: [f64; 2],
         data: &DragData,
     ) -> Result<(), Stop> {
-        self.page.execute(DispatchDragEventParams::new(kind, x, y, data.clone())).await?;
+        self.execute(DispatchDragEventParams::new(kind, x, y, data.clone())).await?;
         Ok(())
     }
 
@@ -588,18 +598,18 @@ impl Tab {
             modifiers: None,
             timestamp: None,
         };
-        self.page.execute(touch(DispatchTouchEventType::TouchStart, from)).await?;
+        self.execute(touch(DispatchTouchEventType::TouchStart, from)).await?;
         for at in moves(from, to) {
             tokio::time::sleep(Duration::from_millis(16)).await;
-            self.page.execute(touch(DispatchTouchEventType::TouchMove, at)).await?;
+            self.execute(touch(DispatchTouchEventType::TouchMove, at)).await?;
         }
-        self.page.execute(TouchEnd { r#type: "touchEnd", touch_points: [] }).await?;
+        self.execute(TouchEnd { r#type: "touchEnd", touch_points: [] }).await?;
         Ok(())
     }
 
     /// Pinches at a point of the visual viewport until the page's zoom changed by `scale`.
     pub async fn pinch(&self, [x, y]: [f64; 2], scale: f64) -> Result<(), Stop> {
-        self.page.execute(SynthesizePinchGestureParams::new(x, y, scale)).await?;
+        self.execute(SynthesizePinchGestureParams::new(x, y, scale)).await?;
         Ok(())
     }
 
@@ -608,13 +618,13 @@ impl Tab {
     pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
         let mut params = EvaluateParams::new(expression);
         params.context_id = self.script_context();
-        let reply = self.page.execute(params).await?.result;
+        let reply = self.execute(params).await?.result;
         let Some(id) = reply.result.object_id else {
             return Err(Stop::Failed(anyhow!("the file input left the page")));
         };
         let mut params = SetFileInputFilesParams::new(files);
         params.object_id = Some(id);
-        self.page.execute(params).await?;
+        self.execute(params).await?;
         Ok(())
     }
 
@@ -624,7 +634,7 @@ impl Tab {
             let permission = PermissionDescriptor::new(name);
             let mut params = SetPermissionParams::new(permission, PermissionSetting::Granted);
             params.browser_context_id = Some(self.context.clone());
-            self.page.execute(params).await?;
+            self.execute(params).await?;
         }
         Ok(())
     }
@@ -633,16 +643,16 @@ impl Tab {
     /// returns the URL of the entry it moves to.
     pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
         if offset == 0 {
-            self.page.execute(ReloadParams::default()).await?;
+            self.execute(ReloadParams::default()).await?;
             return Ok(None);
         }
-        let history = self.page.execute(GetNavigationHistoryParams::default()).await?.result;
+        let history = self.execute(GetNavigationHistoryParams::default()).await?.result;
         let index = usize::try_from(history.current_index + offset).ok();
         let Some(entry) = index.and_then(|index| history.entries.get(index)) else {
             let way = if offset < 0 { "back" } else { "forward" };
             return Err(Stop::Failed(anyhow!("there is no page to go {way} to")));
         };
-        self.page.execute(NavigateToHistoryEntryParams::new(entry.id)).await?;
+        self.execute(NavigateToHistoryEntryParams::new(entry.id)).await?;
         Ok(Some(entry.url.clone()))
     }
 
@@ -657,8 +667,7 @@ impl Tab {
             cookie.build().map_err(|error| anyhow!("[page] cookies: {name}: {error}"))
         });
         let cookies = cookies.collect::<Result<Vec<_>>>()?;
-        self.page
-            .execute(SetCookiesParams::new(cookies))
+        self.execute(SetCookiesParams::new(cookies))
             .await
             .map_err(|error| anyhow!("[page] cookies: {error}"))?;
         Ok(())
@@ -668,39 +677,41 @@ impl Tab {
     /// returns its id for `remove_script`.
     pub async fn add_script(&self, source: String) -> Result<String> {
         let params = AddScriptToEvaluateOnNewDocumentParams::new(source);
-        let reply = self.page.execute(params).await?;
+        let reply = self.execute(params).await?;
         Ok(reply.result.identifier.inner().clone())
     }
 
     /// Removes a script `add_script` added, so later documents no longer run it.
     pub async fn remove_script(&self, id: &str) -> Result<()> {
         let params = RemoveScriptToEvaluateOnNewDocumentParams::new(ScriptIdentifier::new(id));
-        self.page.execute(params).await?;
+        self.execute(params).await?;
         Ok(())
     }
 
     /// Opens `url`. goto waits for the load event, and chromiumoxide stops waiting for any
     /// navigation after 30 s while Chromium goes on loading; neither that nor `deadline` is an
-    /// error, since the network-idle wait after it decides.
+    /// error, since the network-idle wait after it decides. A page found hung is not asked.
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
         let left = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(left, self.page.goto(url)).await {
+        let go = async |_| match tokio::time::timeout(left, self.page.goto(url)).await {
             Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => Ok(()),
-            Ok(Err(error)) => Err(error.into()),
-        }
+            Ok(Err(error)) => Err(error),
+        };
+        Ok(self.bound.run(go, ping(&self.page), CdpError::msg).await?)
     }
 
-    /// The main frame's document, or None when the page does not answer within chromiumoxide's
-    /// request timeout; `Page::shown` bounds the wait by the visit's deadline.
+    /// The main frame's document, or None when the page does not answer in the time its bound
+    /// gives the call.
     pub async fn shown(&self) -> Option<Result<Shown, Stop>> {
-        match self.page.execute(GetFrameTreeParams::default()).await {
+        match self.execute(GetFrameTreeParams::default()).await {
             Ok(reply) => {
                 let frame = reply.result.frame_tree.frame;
                 let fragment = frame.url_fragment.as_deref().unwrap_or_default();
                 let url = format!("{}{fragment}", frame.url);
                 Some(Ok(Shown { url, document: frame.loader_id.inner().clone() }))
             }
-            Err(CdpError::Timeout) => None,
+            // The bound's error comes as a ChromeMessage (`execute`).
+            Err(CdpError::Timeout | CdpError::ChromeMessage(_)) => None,
             Err(error) => Some(Err(error.into())),
         }
     }
@@ -717,7 +728,7 @@ impl Tab {
             .build()
             .map_err(|error| (Stop::Failed(anyhow!(error)), false))?;
         params.context_id = self.script_context();
-        let reply = match self.page.execute(params).await {
+        let reply = match self.execute(params).await {
             Ok(reply) => reply.result,
             Err(error) => {
                 let unsent = match &error {
@@ -884,12 +895,11 @@ impl Tab {
         &self,
         paused: UnboundedSender<Paused>,
     ) -> Result<(Answers, Listening), Stop> {
-        let page = &self.page;
-        let mut events = page.event_listener::<EventRequestPaused>().await?;
-        page.execute(SetCacheDisabledParams::new(true)).await?;
+        let mut events = self.page.event_listener::<EventRequestPaused>().await?;
+        self.execute(SetCacheDisabledParams::new(true)).await?;
         let pattern =
             RequestPattern::builder().url_pattern("*").request_stage(RequestStage::Request);
-        page.execute(fetch::EnableParams::builder().pattern(pattern.build()).build()).await?;
+        self.execute(fetch::EnableParams::builder().pattern(pattern.build()).build()).await?;
         let task = tokio::spawn(async move {
             while let Some(event) = events.next().await {
                 let fragment = event.request.url_fragment.as_deref().unwrap_or_default();
@@ -903,7 +913,8 @@ impl Tab {
                 }
             }
         });
-        Ok((Answers { page: page.clone() }, Listening(task)))
+        let answers = Answers { page: self.page.clone(), bound: self.bound.clone() };
+        Ok((answers, Listening(task)))
     }
 }
 
@@ -911,16 +922,24 @@ impl Tab {
 #[derive(Clone)]
 pub struct Answers {
     page: Page,
+    bound: Arc<Bound>,
 }
 
 impl Answers {
+    async fn execute<T: Command>(
+        &self,
+        command: T,
+    ) -> Result<CommandResponse<T::Response>, CdpError> {
+        execute(&self.page, &self.bound, command).await
+    }
+
     /// Fulfills the request, fails it as a network error does, or with no reply continues it.
     pub async fn answer(&self, paused: &Paused, reply: Option<&Reply>) -> Result<()> {
         let id = fetch::RequestId::new(paused.id.clone());
         match reply {
-            None => drop(self.page.execute(ContinueRequestParams::new(id)).await?),
+            None => drop(self.execute(ContinueRequestParams::new(id)).await?),
             Some(Reply::Abort) => {
-                drop(self.page.execute(FailRequestParams::new(id, ErrorReason::Failed)).await?)
+                drop(self.execute(FailRequestParams::new(id, ErrorReason::Failed)).await?)
             }
             Some(Reply::Fulfill { status, headers, body }) => {
                 let mut params = FulfillRequestParams::new(id, *status);
@@ -928,11 +947,26 @@ impl Answers {
                 params.response_headers = Some(headers.collect());
                 let body = base64::engine::general_purpose::STANDARD.encode(body);
                 params.body = Some(body.into());
-                drop(self.page.execute(params).await?);
+                drop(self.execute(params).await?);
             }
         }
         Ok(())
     }
+}
+
+/// Sends `command` to `page` within the time `bound` gives a call (`Bound::run`); a call it cuts
+/// short fails with the bound's text as a `CdpError::ChromeMessage`.
+async fn execute<T: Command>(
+    page: &Page,
+    bound: &Bound,
+    command: T,
+) -> Result<CommandResponse<T::Response>, CdpError> {
+    bound.run(async |_| page.execute(command).await, ping(page), CdpError::msg).await
+}
+
+/// Whether `page` answers a trivial script, with an error too, before chromiumoxide gives up.
+async fn ping(page: &Page) -> bool {
+    !matches!(page.execute(EvaluateParams::new("0")).await, Err(CdpError::Timeout))
 }
 
 /// CDP's clip: a rectangle in CSS pixels at the page's own scale.
