@@ -1728,8 +1728,9 @@ impl Run<'_> {
                 let aim = async {
                     let [reached, x, y, wide, high, scale]: [f64; 6] =
                         find(page, Some(watch), to, AHEAD, deadline, None).await?;
-                    // A frame that does not show the point takes the start move; a frame that
-                    // left the page, or a call that failed, fails the step.
+                    // Placing that fails, as for a point the frame does not show, takes the
+                    // start move, and the scroll after it fails the step again where the frame
+                    // is gone; a navigation stops the step here.
                     if reached == 1.0 {
                         match page.place([x, y]).await {
                             Ok(at) => return Ok((None, Some(at))),
@@ -2349,8 +2350,9 @@ const DRAG_START: f64 = 48.0;
 
 /// The point `DRAG_START` from `from` on the longer axis toward `to`, inside a viewport `wide`
 /// by `high` in CSS pixels at `scale`, the page's zoom; a zoom below 1 lengthens the move to
-/// `DRAG_START` pixels of the screen. When the screen's edge cuts that short, or `to` is `from`, the move goes toward
-/// the middle of the screen, else straight down, up, right or left, the first with the room.
+/// `DRAG_START` pixels of the screen. When the screen's edge cuts that short, or `to` is
+/// `from`, the move goes toward the middle of the screen, else straight down, up, right or
+/// left, the first with the room.
 fn toward(from: [f64; 2], to: [f64; 2], [wide, high]: [f64; 2], scale: f64) -> [f64; 2] {
     let length = DRAG_START / scale.clamp(0.05, 1.0);
     let inside = |[x, y]: [f64; 2]| {
