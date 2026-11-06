@@ -78,7 +78,10 @@ removed old release 20261027T110312Z-0c9a7e1
    the live release untouched, and the error quotes the host's side first; a release the host
    unpacked from an archive that failed partway, or while ssh dropped, is removed. A path in
    `paths` that HEAD lacks, or one with `..`, exits 2 before kit reaches the host; kit leaves
-   globs and other pathspec magic (`:!docs`) to git. `paths` and `publish` together exit 2, and so does a `publish` or
+   globs and other pathspec magic (`:!docs`) to git. git takes each pathspec alone, so before
+   the lock kit reads the archive's headers up to its first file: `paths` that together select
+   no file, such as `["app", ":!app"]` or a folder whose files are all `export-ignore`, exit 2,
+   and an archive git refuses exits 1. `paths` and `publish` together exit 2, and so does a `publish` or
    `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores

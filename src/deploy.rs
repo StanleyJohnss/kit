@@ -625,6 +625,13 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
             return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
         }
     }
+    // git archive takes each pathspec alone, so `app` with `:!app`, or a folder whose files are
+    // all export-ignore, passes it and packs an empty release.
+    if target.publish.is_none() && !archive_has_file(root, &target.paths)? {
+        let paths = target.paths.join(" ");
+        let paths = if paths.is_empty() { "all of HEAD".to_owned() } else { paths };
+        return Err(usage(format!("kit.toml: [deploy] paths: {paths} select no file of HEAD")));
+    }
     // The build reads the working tree, so the release would hold changes HEAD lacks. `.` is
     // the project's folder, a sub-project's alone.
     if !target.build.is_empty() {
@@ -675,6 +682,45 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<bool
         say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
     }
     Ok(uncommitted)
+}
+
+/// Whether the archive of HEAD with `paths`, as `build_and_ship` packs it, holds an entry other
+/// than a directory: git archive keeps the directory of files it leaves out as export-ignore.
+/// kit reads the tar's headers up to the first such entry and stops git there.
+fn archive_has_file(root: &Path, paths: &[String]) -> Result<bool> {
+    let mut archive = Process::new("git");
+    archive.arg("-C").arg(root).args(["archive", "--format=tar", "HEAD", "--"]).args(paths);
+    archive.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut archive = archive.spawn().context("starting git archive")?;
+    let mut tar = BufReader::new(archive.stdout.take().context("git archive without stdout")?);
+    let mut header = [0; 512];
+    let found = loop {
+        // An end of the archive, two blocks of zeros, or of git's output.
+        if tar.read_exact(&mut header).is_err() || header.iter().all(|&byte| byte == 0) {
+            break false;
+        }
+        // A pax header, global (`g`) or of the next entry (`x`), or a directory (`5`): skip
+        // its data, rounded up to whole blocks.
+        if !matches!(header[156], b'g' | b'x' | b'5') {
+            break true;
+        }
+        let size = std::str::from_utf8(&header[124..136]).ok().and_then(|size| {
+            u64::from_str_radix(size.trim_matches(|c: char| c == '\0' || c == ' '), 8).ok()
+        });
+        let size = size.context("reading git archive's output")?;
+        let skip = size.div_ceil(512) * 512;
+        if io::copy(&mut tar.by_ref().take(skip), &mut io::sink())? < skip {
+            break false;
+        }
+    };
+    // git ends on the closed pipe once kit found a file.
+    drop(tar);
+    let output = archive.wait_with_output()?;
+    if !found && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git archive HEAD failed{}", said(stderr.lines().last().unwrap_or_default()));
+    }
+    Ok(found)
 }
 
 /// Whether git is `wanted` (major, minor) or later, read from `git version` (`git version
@@ -2892,6 +2938,31 @@ exit "$code"
         fs::write(sub.join("app/page"), "changed").unwrap();
         assert!(check_head(&sub, &target, &|_| {}).unwrap());
         assert!(check_head(&sub, &built, &|_| {}).is_err());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn paths_that_select_nothing_exit_2() {
+        let bench = Bench::new("empty");
+        let repo = bench.dir.join("repo");
+        fs::create_dir_all(repo.join("app")).unwrap();
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        fs::write(repo.join("app/page"), "page").unwrap();
+        fs::write(repo.join("docs/notes"), "notes").unwrap();
+        fs::write(repo.join(".gitattributes"), "docs/** export-ignore\n").unwrap();
+        bench.git(&["add", "."]);
+        bench.git(&["commit", "-q", "-m", "init"]);
+        let paths = |paths: &[&str]| Target {
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+            ..bench.target(None)
+        };
+        assert!(!check_head(&repo, &paths(&["app", "docs"]), &|_| {}).unwrap());
+        // Each pathspec matches alone, and git archive would pack an empty release.
+        for empty in [&["app", ":!app"][..], &["docs"]] {
+            let error = check_head(&repo, &paths(empty), &|_| {}).unwrap_err();
+            assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))), "{error:#}");
+            assert!(error.to_string().ends_with("select no file of HEAD"), "{error:#}");
+        }
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
