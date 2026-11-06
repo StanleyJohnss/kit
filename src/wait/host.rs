@@ -233,6 +233,11 @@ impl Remote {
             answer
                 .map(|answer| match answer {
                     Ok((code, output)) => self.read(&mut seen, code, &output),
+                    // An ssh a signal killed gave no exit code of the program.
+                    Err(killed) if until => {
+                        seen.exit = None;
+                        Ok(Err(format!("{killed} on run {}", seen.runs)))
+                    }
                     Err(killed) => Ok(Err(killed)),
                 })
                 .transpose()
@@ -344,15 +349,16 @@ impl Remote {
                  else echo kit:exited; fi"
             ),
             // The program's own environment, without LC_ALL, and no stdin, which is the rest of
-            // the script. timeout, where the host has it, ends a run that outlives ssh, as one
-            // the deadline cut short does.
+            // the script. A timeout that takes `timeout N PROGRAM`, where the host has one, ends
+            // a run that outlives ssh, as one the deadline cut short does. kit:exit starts a
+            // line of its own, after output without a newline at its end.
             Check::Until(words) => {
                 let line: Vec<String> = words.iter().map(|word| quote(word)).collect();
                 let missing = format!("kit: --until: {}: no such program on the host", words[0]);
                 return format!(
                     "command -v {} >/dev/null 2>&1 || {{ echo {}; exit 69; }}\n\
-                     t=; command -v timeout >/dev/null 2>&1 && t='timeout {}'\n\
-                     $t {} </dev/null\necho \"kit:exit $?\"",
+                     t=; timeout 5 true >/dev/null 2>&1 && t='timeout {}'\n\
+                     $t {} </dev/null\nprintf '\\nkit:exit %s\\n' \"$?\"",
                     quote(&words[0]),
                     quote(&missing),
                     limit.as_secs() + 2,
@@ -519,9 +525,10 @@ impl Remote {
         })
     }
 
-    /// What a run of `--until` said: the program's exit code after `kit:exit`, with the last
-    /// line it printed; without one, ssh's failure (255 when it cannot connect or log in), or a
-    /// program the host lacks, which ends the wait (exit 3) until a run has started it.
+    /// What a run of `--until` said: the program's exit code after the last `kit:exit`, which
+    /// the script prints last, so ssh exits with 0, with the last line the program printed;
+    /// without one, ssh's failure (255 when it cannot connect or log in), or a program the host
+    /// lacks, which ends the wait (exit 3) until a run has started it.
     fn ran(
         &self,
         seen: &mut Seen,
@@ -533,6 +540,8 @@ impl Remote {
         let exit = lines.iter().enumerate().rev().find_map(|(at, line)| {
             Some((at, line.strip_prefix("kit:exit ")?.trim().parse::<i32>().ok()?))
         });
+        // A `kit:exit` the program printed itself, in a run whose own one never came.
+        let exit = exit.filter(|_| code == 0);
         let Some((at, exit)) = exit else {
             seen.exit = None;
             if code == 69 && said.starts_with("kit: ") {
