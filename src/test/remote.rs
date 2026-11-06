@@ -115,8 +115,9 @@ impl Copy {
             .map(|line| line[0])
             .collect();
         // A shallow clone here lists its own cut commits without parents.
-        let path = git(repo, &["rev-parse", "--git-path", "shallow"])?;
-        let cut = std::fs::read_to_string(repo.join(path.trim())).unwrap_or_default();
+        let paths = git(repo, &["rev-parse", "--show-object-format", "--git-path", "shallow"])?;
+        let (format, path) = paths.trim().split_once('\n').unwrap_or_default();
+        let cut = std::fs::read_to_string(repo.join(path)).unwrap_or_default();
         shallow.extend(cut.lines().filter(|commit| shipped.contains(commit)));
         shallow.sort_unstable();
         shallow.dedup();
@@ -143,22 +144,21 @@ impl Copy {
                 let _ = write!(setup, "git update-ref --no-deref HEAD {head} && ");
             }
         }
-        let mut init = String::new();
-        let format = git(repo, &["rev-parse", "--show-object-format"])?;
-        if format.trim() != "sha1" {
-            init = format!("--object-format={} ", quote(format.trim()));
-        }
+        // Also sha1, as the host's git may default to sha256.
+        let init = format!("--object-format={} ", quote(format));
         let commits = shipped.into_iter().map(|commit| format!("{commit}\n")).collect();
         Ok(Copy { commits, init, setup })
     }
 }
 
-/// Whether origin's URL may go to the host: one with a password or token in it stays here, and
-/// only an ssh URL names a user.
+/// Whether origin's URL may go to the host: a login in a URL other than ssh may be a token,
+/// and one with a password stays here too.
 fn shareable(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else { return true };
-    match rest.split('/').next().unwrap_or_default().rsplit_once('@') {
-        Some((user, _)) => scheme == "ssh" && !user.contains(':'),
+    let ssh = ["ssh", "git+ssh", "ssh+git"].iter().any(|ssh| scheme.eq_ignore_ascii_case(ssh));
+    // The last `@`, as a raw password may hold a `/`.
+    match rest.rsplit_once('@') {
+        Some((login, _)) => ssh && !login.contains(':'),
         None => true,
     }
 }
@@ -236,8 +236,9 @@ impl Host {
         let mut ssh = match spawned {
             Ok(ssh) => ssh,
             Err(error) => {
-                process::finish(&mut pack, started, started, Stop::Kill)?;
+                let packed = process::finish(&mut pack, started, started, Stop::Kill);
                 process::finish(&mut list, started, started, Stop::Kill)?;
+                packed?;
                 return Err(error).context("starting ssh");
             }
         };
@@ -254,9 +255,15 @@ impl Host {
         let running = AtomicBool::new(false);
         let mut upload = Upload { host: self, dir, root: String::new(), head, running };
         let (end, status, _) = sent?;
+        let (_, listed, _) = listed?;
         let alias = &self.alias;
         match end {
             End::Exited if status.success() => {}
+            // rev-list failed by itself, not of a pipe ssh broke, and the host then on what
+            // pack-objects made of its output.
+            End::Exited if listed.code().is_some_and(|code| code != 0) => {
+                bail!("git rev-list --objects {}: {listed}", upload.head)
+            }
             End::Exited => bail!("uploading to {alias}: ssh {status}: {}", text(err).trim()),
             End::TimedOut => bail!("uploading to {alias}: not done in {}s", timeout.as_secs()),
             End::Interrupted => bail!("interrupted"),
@@ -268,9 +275,11 @@ impl Host {
         if !status.success() {
             bail!("git pack-objects {}: {status}", upload.head);
         }
-        let (_, status, _) = listed?;
-        if !status.success() || !matches!(fed, Some(Ok(()))) {
-            bail!("git rev-list --objects {}: {status}", upload.head);
+        if !listed.success() {
+            bail!("git rev-list --objects {}: {listed}", upload.head);
+        }
+        if !matches!(fed, Some(Ok(()))) {
+            bail!("git rev-list --objects {}: its list of commits was cut short", upload.head);
         }
         if !removable(&upload.dir) {
             bail!("uploading to {alias}: the host printed {printed:?}, not a kit-test folder");
