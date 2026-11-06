@@ -30,7 +30,8 @@ impl Tab {
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
         let mut events = self.events();
         let navigate = json!({ "url": url, "pageProxyId": self.proxy()? });
-        let navigated = self.pipe.call("Playwright.navigate", navigate, deadline).await?;
+        let navigate = async |_| self.pipe.call("Playwright.navigate", navigate, deadline).await;
+        let navigated = self.bounded(navigate).await?;
         let Some(loader) = navigated["loaderId"].as_str() else { return Ok(()) };
         // The navigation's newest provisional target, and the new document's target and main
         // frame: a cross-site one loads in a new target.
@@ -125,7 +126,9 @@ impl Tab {
             set.push(json!({ "name": name, "value": value, "domain": host, "path": "/", "secure": secure, "httpOnly": http_only, "session": true, "sameSite": "Lax" }));
         }
         let params = json!({ "browserContextId": self.state.context, "cookies": set });
-        let set = self.pipe.call("Playwright.setCookies", params, self.deadline()).await;
+        let set =
+            self.bounded(async |by| self.pipe.call("Playwright.setCookies", params, by).await);
+        let set = set.await;
         set.map_err(|error| anyhow!("[page] cookies: {error:#}"))?;
         Ok(())
     }
@@ -141,11 +144,10 @@ impl Tab {
             inner.scripts.push((id.clone(), source));
             id
         };
-        let deadline = self.deadline();
-        if let Err(error) = self.bootstrap(deadline).await {
+        if let Err(error) = self.bounded(async |by| self.bootstrap(by).await).await {
             self.state.lock().scripts.retain(|(added, _)| *added != id);
-            // A WebKit that did not answer in time will not answer the rollback either.
-            if !format!("{error:#}").contains(TIMED_OUT) {
+            // A WebKit or a page that did not answer in time will not answer the rollback either.
+            if !format!("{error:#}").contains(TIMED_OUT) && self.bound.broken().is_none() {
                 let _ = self.bootstrap(Instant::now() + Duration::from_secs(2)).await;
             }
             return Err(error);
@@ -156,7 +158,7 @@ impl Tab {
     /// Removes a script `add_script` added, so later documents no longer run it.
     pub async fn remove_script(&self, id: &str) -> Result<()> {
         self.state.lock().scripts.retain(|(added, _)| added != id);
-        self.bootstrap(self.deadline()).await
+        self.bounded(async |by| self.bootstrap(by).await).await
     }
 
     /// Gives every target of the tab, a provisional one too, the bootstrap script with the
@@ -187,7 +189,7 @@ impl Tab {
     }
 
     /// The document the current target's main frame shows, as kit last heard of it.
-    pub async fn shown(&self, _deadline: Instant) -> Option<Result<Shown, Stop>> {
+    pub fn shown(&self) -> Option<Result<Shown, Stop>> {
         let inner = self.state.lock();
         let document = inner.documents.get(inner.current.as_ref()?)?;
         Some(Ok(Shown { url: document.url.clone(), document: document.loader.clone() }))
@@ -275,8 +277,10 @@ impl Tab {
         expression: String,
         gesture: bool,
     ) -> Result<Value, (Stop, bool)> {
-        let deadline = self.deadline();
-        let call = |method, params| self.pipe.call_target(proxy, target, method, params, deadline);
+        let call = async |method: &str, params: Value| {
+            self.bounded(async |by| self.pipe.call_target(proxy, target, method, params, by).await)
+                .await
+        };
         let mut params = json!({ "expression": expression, "emulateUserGesture": gesture });
         if let Some(context) = context {
             params["contextId"] = context.into();
@@ -374,9 +378,9 @@ impl Tab {
         if kind != "move" {
             event["clickCount"] = 1.into();
         }
-        self.call_proxy("Input.dispatchMouseEvent", event).await?;
+        // An event the bound cuts short may still land: a drag that fails lets go there.
         self.state.lock().mouse = at;
-        Ok(())
+        self.call_proxy("Input.dispatchMouseEvent", event).await
     }
 
     /// Moves the mouse to a point of the visual viewport of the document the scripts run in and
@@ -492,8 +496,8 @@ impl Tab {
         let (target, context, _) = scope(&self.state.lock())?;
         let proxy = self.proxy().map_err(Stop::Failed)?;
         let call = async |method: &str, params: Value| {
-            let answer = self.pipe.call_target(proxy, &target, method, params, self.deadline());
-            match answer.await {
+            let answer = async |by| self.pipe.call_target(proxy, &target, method, params, by).await;
+            match self.bounded(answer).await {
                 Ok(answer) => Ok(answer),
                 Err(error) => Err(self.lost(&target, error).await),
             }
@@ -512,8 +516,8 @@ impl Tab {
             return Err(Stop::Failed(anyhow!("the file input left the page")));
         };
         let grant = json!({ "pageProxyId": proxy, "paths": files });
-        let granted = self.pipe.call("Playwright.grantFileReadAccess", grant, self.deadline());
-        let result = match granted.await {
+        let granted = async |by| self.pipe.call("Playwright.grantFileReadAccess", grant, by).await;
+        let result = match self.bounded(granted).await {
             Ok(_) => call("DOM.setInputFiles", json!({ "objectId": object, "paths": files })).await,
             Err(error) => Err(Stop::from(error)),
         };
@@ -620,21 +624,21 @@ impl Tab {
         Ok(())
     }
 
-    /// A call to the page proxy, answered within the browser's timeout.
+    /// A call to the page proxy, answered within the time the page's bound gives it.
     async fn call_proxy(&self, method: &str, params: Value) -> Result<(), Stop> {
         let proxy = self.proxy().map_err(Stop::Failed)?;
-        let deadline = self.deadline();
-        self.pipe.call_proxy(proxy, method, params, deadline).await.map_err(stop)?;
+        let call = async |by| self.pipe.call_proxy(proxy, method, params, by).await;
+        self.bounded(call).await.map_err(stop)?;
         Ok(())
     }
 
-    /// A call to the current target, answered within the browser's timeout.
+    /// A call to the current target, answered within the time the page's bound gives it.
     pub(super) async fn call_target(&self, method: &str, params: Value) -> Result<Value, Stop> {
         let proxy = self.proxy().map_err(Stop::Failed)?;
         let target = self.state.lock().current.clone();
         let target = target.ok_or_else(|| Stop::Failed(anyhow!("WebKit shows no page")))?;
-        let deadline = self.deadline();
-        match self.pipe.call_target(proxy, &target, method, params, deadline).await {
+        let call = async |by| self.pipe.call_target(proxy, &target, method, params, by).await;
+        match self.bounded(call).await {
             Ok(answer) => Ok(answer),
             Err(error) => Err(self.lost(&target, error).await),
         }
@@ -710,7 +714,7 @@ fn response(response: &Value) -> Option<Event> {
 }
 
 /// The pipe's error for a call WebKit did not answer by its deadline.
-const TIMED_OUT: &str = "WebKit did not answer";
+pub(super) const TIMED_OUT: &str = "WebKit did not answer";
 
 /// What `listen` keeps of the tab's targets to report WebKit's events as `net::Event`s. A
 /// request id is its target's own, so `listen` names each one with its target.

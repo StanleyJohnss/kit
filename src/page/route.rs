@@ -217,6 +217,11 @@ impl Routing {
         route.ran(attempt);
     }
 
+    /// The routes the page has, in the order it got them.
+    pub fn routes(&self) -> Vec<Arc<Route>> {
+        self.shared.lock().unwrap().routes.iter().map(|(route, _)| route.clone()).collect()
+    }
+
     /// Takes back the route `add` added last, when the engine could not pause requests.
     pub fn remove(&self) {
         self.shared.lock().unwrap().routes.pop();

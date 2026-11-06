@@ -1051,8 +1051,9 @@ struct Run<'a> {
     /// The last navigation kit followed in the stage, `the page navigated to URL during step N
     /// (...)`, which the failures after it name.
     navigated: RefCell<Option<String>>,
-    /// The id of the script of the last `clock` step in the tab, which the next one replaces.
-    clock: RefCell<Option<String>>,
+    /// The id of the script of the last `clock` step in the tab, which the next one replaces,
+    /// and its moment.
+    clock: RefCell<Option<(String, page::clock::Clock)>>,
 }
 
 /// How many navigations in a row kit follows during one step or wait before it gives up.
@@ -1241,7 +1242,39 @@ async fn run_view(
         let cleared = Cell::new(!run.steps.clipboard);
         let warnings = prelude.run(tab, (Instant::now() + timeout).min(deadline)).await?;
         notes.borrow_mut().extend(warnings);
+        // The tab that took the place of one that stopped answering, closed before the end.
+        let mut fresh: Option<Page> = None;
         for stage in &run.steps.stages {
+            let current = fresh.as_ref().unwrap_or(tab);
+            if current.broken() {
+                let routes = current.routes();
+                match fresh.take() {
+                    Some(broken) => broken.close(browser).await,
+                    None => tab.shut(browser).await,
+                }
+                let page = fresh.insert(browser.page(run.view.get(), setup).await?);
+                let warnings = match run.renew(page, &routes, &prelude, timeout).await {
+                    Ok(warnings) => warnings,
+                    Err(stop) => {
+                        if let Some(page) = fresh {
+                            page.close(browser).await;
+                        }
+                        return Err(match stop {
+                            Stop::Failed(error) => {
+                                Stop::Failed(error.context(format!("{}: a fresh tab", stage.label)))
+                            }
+                            stop => stop,
+                        });
+                    }
+                };
+                let note = format!(
+                    "{}: the page stopped answering, so kit opened this in a fresh tab, without \
+                     the cookies and storage of the stages before",
+                    stage.label
+                );
+                notes.borrow_mut().extend(std::iter::once(note).chain(warnings));
+            }
+            let tab = fresh.as_ref().unwrap_or(tab);
             let load = Load {
                 url: stage.url.clone(),
                 wait_for: run.plan.load.wait_for.clone(),
@@ -1297,9 +1330,15 @@ async fn run_view(
                         }
                         None => anyhow!("the page navigated to {url} while it loaded"),
                     };
+                    if let Some(page) = fresh {
+                        page.close(browser).await;
+                    }
                     return Err(Stop::Reloaded(Some(cause.context(stage.label.clone()))));
                 }
             }
+        }
+        if let Some(page) = fresh {
+            page.close(browser).await;
         }
         Ok(())
     })
@@ -1561,6 +1600,7 @@ impl Run<'_> {
             self.plan.load.timeout
         };
         let deadline = Instant::now() + step.timeout.unwrap_or(default);
+        page.bound(deadline, self.plan.load.timeout);
         if step.frame.is_empty() {
             return self.act_in(page, watch, step, deadline, since).await;
         }
@@ -1601,6 +1641,30 @@ impl Run<'_> {
                 return Err(Stop::Failed(anyhow!("the frame's document kept changing")));
             }
         }
+    }
+
+    /// Gives `page`, a fresh tab in place of one that stopped answering, what kit gave that one:
+    /// its `routes`, the clipboard, the last `clock` step's moment and `[page] setup`, whose
+    /// warnings it returns.
+    async fn renew(
+        &self,
+        page: &Page,
+        routes: &[Arc<Route>],
+        prelude: &page::Prelude,
+        timeout: Duration,
+    ) -> Result<Vec<String>, Stop> {
+        for route in routes {
+            page.route(route.clone()).await?;
+        }
+        if self.steps.clipboard {
+            page.allow_clipboard().await?;
+        }
+        let clock = self.clock.borrow().as_ref().map(|(_, clock)| clock.clone());
+        if let Some(clock) = clock {
+            let id = page.add_script(page::clock::script(Some(&clock), page.engine())).await?;
+            self.clock.replace(Some((id, clock)));
+        }
+        prelude.run(page, Instant::now() + timeout).await
     }
 
     /// Lists a check's result, with what kit saw and the stage's last navigation on a failure.
@@ -1882,9 +1946,9 @@ impl Run<'_> {
     ) -> Result<(), Stop> {
         let engine = page.engine();
         let id = page.add_script(page::clock::script(Some(clock), engine)).await?;
-        let old = self.clock.replace(Some(id));
+        let old = self.clock.replace(Some((id, clock.clone())));
         let set: Result<bool, Stop> = evaluate(page, page::clock::now(clock, engine)).await;
-        if let Some(old) = old
+        if let Some((old, _)) = old
             && let Err(error) = page.remove_script(&old).await
         {
             let label = &step.label;

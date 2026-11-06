@@ -17,6 +17,7 @@ use super::pipe::{Event, Pipe, seconds};
 use super::route;
 use crate::browser::View;
 use crate::output::usage;
+use crate::page::bound::{self, Bound};
 use crate::page::{self, Engine, Setup, clock::Zone};
 
 /// The user agents Playwright 1.63 gives WebKit: Safari on a Mac, and its iPhone descriptors'.
@@ -109,8 +110,9 @@ impl Browser {
         self.pipe.close().await;
     }
 
-    /// A blank page in a fresh context, emulated as `view` and `setup` in each of its targets.
-    pub async fn page(&self, view: View, setup: &Setup) -> Result<Tab> {
+    /// A blank page in a fresh context, emulated as `view` and `setup` in each of its targets,
+    /// whose calls take the time `bound` gives them.
+    pub async fn page(&self, view: View, setup: &Setup, bound: Arc<Bound>) -> Result<Tab> {
         let deadline = Instant::now() + self.timeout;
         let context = self.pipe.call("Playwright.createContext", json!({}), deadline).await?;
         let context = text(&context, "browserContextId")?;
@@ -131,8 +133,8 @@ impl Browser {
             inner: Mutex::new(Inner { ready: Some(ready), ..Inner::default() }),
         });
         lock(&self.tabs).open.push(state.clone());
-        let (pipe, tabs, timeout) = (self.pipe.clone(), self.tabs.clone(), self.timeout);
-        let tab = Tab { pipe, state, tabs, timeout };
+        let (pipe, tabs) = (self.pipe.clone(), self.tabs.clone());
+        let tab = Tab { pipe, state, tabs, bound };
         match tab.open(setup, readied, deadline).await {
             Ok(()) => Ok(tab),
             Err(error) => {
@@ -149,14 +151,36 @@ pub struct Tab {
     pub(super) pipe: Arc<Pipe>,
     pub(super) state: Arc<State>,
     tabs: Shared,
-    /// The browser's timeout, which bounds each call kit makes about the page from its start.
-    timeout: Duration,
+    /// The time each call to the page gets, shared with its `page::Page`.
+    pub(super) bound: Arc<Bound>,
 }
 
 impl Tab {
-    /// The end of a call about the page that starts now.
+    /// The end of a call about the page that starts now, as the page's bound gives it.
     pub(super) fn deadline(&self) -> Instant {
-        Instant::now() + self.timeout
+        self.bound.end()
+    }
+
+    /// Runs `call`, a call about the page sent with the deadline it gets, within the time the
+    /// page's bound gives it (`Bound::run`).
+    pub(super) async fn bounded<T>(
+        &self,
+        call: impl AsyncFnOnce(Instant) -> Result<T>,
+    ) -> Result<T> {
+        self.bound.run(call, self.ping(), |why| anyhow!(why)).await
+    }
+
+    /// Whether the current target answers a trivial script, with an error too, within 1 s.
+    async fn ping(&self) -> bool {
+        let (Ok(proxy), Some(target)) = (self.proxy(), self.state.lock().current.clone()) else {
+            return true;
+        };
+        let (expression, until) = (json!({ "expression": "0" }), Instant::now() + bound::PING);
+        let answer = self.pipe.call_target(proxy, &target, "Runtime.evaluate", expression, until);
+        match answer.await {
+            Ok(_) => true,
+            Err(error) => !format!("{error:#}").contains(super::page::TIMED_OUT),
+        }
     }
 
     /// Sets the context's languages and creates the page, whose first target `start` sets up.

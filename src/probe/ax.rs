@@ -113,7 +113,7 @@ fn failed(error: String) -> Stop {
 /// element's part is the nodes of these DOM nodes. A node a reply leaves without its children
 /// is described again.
 async fn subtree(
-    cdp: &chromiumoxide::Page,
+    cdp: &crate::page::cdp::Tab,
     object: RemoteObjectId,
 ) -> Result<HashSet<BackendNodeId>, Stop> {
     let mut ids = HashSet::new();

@@ -18,6 +18,7 @@ use crate::output::usage;
 use crate::project::{Project, absolute};
 use crate::{tools, webkit};
 
+pub mod bound;
 pub mod cdp;
 pub mod clock;
 pub mod glob;
@@ -566,17 +567,17 @@ impl<'a> From<&'a browser::Browser> for Browser<'a> {
 
 impl Browser<'_> {
     /// A blank page in a fresh context, emulated as `view` and `setup`.
-    async fn page(self, view: View, setup: &Setup) -> Result<Page> {
-        match self {
+    pub async fn page(self, view: View, setup: &Setup) -> Result<Page> {
+        let bound = Arc::new(bound::Bound::default());
+        let driver = match self {
             Browser::Chromium(browser) => {
-                let driver = Driver::Chromium(browser.page(view, setup).await?);
-                Ok(Page { driver, routes: Routing::default() })
+                Driver::Chromium(browser.page(view, setup, bound.clone()).await?)
             }
             Browser::Webkit(browser) => {
-                let driver = Driver::Webkit(browser.page(view, setup).await?);
-                Ok(Page { driver, routes: Routing::default() })
+                Driver::Webkit(browser.page(view, setup, bound.clone()).await?)
             }
-        }
+        };
+        Ok(Page { driver, routes: Routing::default(), bound, shut: Cell::new(false) })
     }
 }
 
@@ -645,6 +646,10 @@ pub struct Page {
     driver: Driver,
     /// The routes the steps gave the page, answered the same way in every engine.
     routes: Routing,
+    /// The time each call to the page gets.
+    bound: Arc<bound::Bound>,
+    /// Whether `shut` closed the page already, which leaves `close` nothing to do.
+    shut: Cell<bool>,
 }
 
 enum Driver {
@@ -698,9 +703,9 @@ pub enum Grab {
 
 impl Page {
     /// The Chromium page, for what kit does through CDP alone.
-    pub fn cdp(&self) -> Result<&chromiumoxide::Page, Stop> {
+    pub fn cdp(&self) -> Result<&cdp::Tab, Stop> {
         match &self.driver {
-            Driver::Chromium(tab) => Ok(&tab.page),
+            Driver::Chromium(tab) => Ok(tab),
             Driver::Webkit(_) => Err(Stop::Failed(anyhow!("this step works on Chromium only"))),
         }
     }
@@ -715,6 +720,9 @@ impl Page {
 
     /// Closes the page with its context.
     pub async fn close(self, browser: Browser<'_>) {
+        if self.shut.get() {
+            return;
+        }
         match (self.driver, browser) {
             (Driver::Chromium(tab), Browser::Chromium(browser)) => tab.close(browser).await,
             (Driver::Webkit(tab), _) => tab.close().await,
@@ -723,12 +731,49 @@ impl Page {
         }
     }
 
+    /// Closes a page that stopped answering while its owner still holds it, so its renderer
+    /// stops spinning; the owner's `close` later finds it gone.
+    pub async fn shut(&self, browser: Browser<'_>) {
+        self.shut.set(true);
+        match (&self.driver, browser) {
+            (Driver::Chromium(tab), Browser::Chromium(browser)) => {
+                browser.close_tab(tab.page.clone(), tab.context.clone()).await
+            }
+            (Driver::Webkit(tab), _) => tab.clone().close().await,
+            (Driver::Chromium(_), Browser::Webkit(_)) => {}
+        }
+    }
+
+    /// Bounds each later call to the page by `deadline`, the end of the open or step that makes
+    /// it, for a command whose `--timeout` is `timeout` (`bound::Bound::run`).
+    pub fn bound(&self, deadline: Instant, timeout: Duration) {
+        self.bound.set(deadline, timeout);
+    }
+
+    /// Whether a call found the page hung, so that a stage after it needs a fresh tab.
+    pub fn broken(&self) -> bool {
+        self.bound.broken().is_some()
+    }
+
+    /// The routes the page has, in the order it got them, for a page that takes its place.
+    pub fn routes(&self) -> Vec<Arc<Route>> {
+        self.routes.routes()
+    }
+
     /// Evaluates an expression in the current document and returns its value, or an error with
-    /// whether the script may have run (`evaluate_reached`).
-    pub async fn evaluate(&self, expression: String) -> Result<serde_json::Value, (Stop, bool)> {
+    /// whether the script may have run (`evaluate_reached`); in WebKit as a user gesture with
+    /// `gesture` (`evaluate_reached_as`). A page found hung never gets it.
+    async fn evaluate_as(
+        &self,
+        expression: String,
+        gesture: bool,
+    ) -> Result<serde_json::Value, (Stop, bool)> {
+        if let Some(why) = self.bound.broken() {
+            return Err((Stop::Failed(anyhow!(why)), false));
+        }
         match &self.driver {
             Driver::Chromium(tab) => tab.evaluate(expression).await,
-            Driver::Webkit(tab) => tab.evaluate(expression).await,
+            Driver::Webkit(tab) => tab.evaluate_as(expression, gesture).await,
         }
     }
 
@@ -749,12 +794,12 @@ impl Page {
         }
     }
 
-    /// The main frame's document, or None when the page does not answer within the time left
-    /// to `deadline`, or within 10 s when less is left.
-    pub async fn shown(&self, deadline: Instant) -> Option<Result<Shown, Stop>> {
+    /// The main frame's document, or None when the page does not answer in the time its bound
+    /// gives the call; a hung page is broken then.
+    pub async fn shown(&self) -> Option<Result<Shown, Stop>> {
         match &self.driver {
-            Driver::Chromium(tab) => tab.shown(deadline).await,
-            Driver::Webkit(tab) => tab.shown(deadline).await,
+            Driver::Chromium(tab) => tab.shown().await,
+            Driver::Webkit(tab) => tab.shown(),
         }
     }
 
@@ -1104,10 +1149,11 @@ impl Prelude {
         if let Some(sent) = self.sent.get() {
             let label = &self.entries[sent].0;
             return Err(Stop::Failed(anyhow!(
-                "[page] setup: {label}: the page reloaded, and kit does not send this request \
-                 again"
+                "[page] setup: {label}: kit sent this request in an earlier tab and does not \
+                 send it again"
             )));
         }
+        page.bound(deadline, self.timeout);
         let mut warnings = Vec::new();
         for (index, (label, entry)) in self.entries.iter().enumerate() {
             let prefix = format!("[page] setup: {label}");
@@ -1183,7 +1229,7 @@ impl Prelude {
         // A target that differs from the page shown only by its #fragment is opened anew, so
         // it reflects the setup rather than keeping the setup page's document.
         if !self.entries.is_empty() {
-            let shown = page.shown(deadline).await.and_then(Result::ok);
+            let shown = page.shown().await.and_then(Result::ok);
             if shown.is_some_and(|shown| same_document(&shown.url, &self.target)) {
                 page.goto("about:blank", deadline).await.map_err(Stop::Failed)?;
             }
@@ -1215,7 +1261,7 @@ async fn settled(page: &Page, watch: &Watch, deadline: Instant) -> Result<i32, S
             // The frame may show a new document before its events reach kit.
             Ok(status) if watch.pending().is_none() => {
                 let asked = Instant::now();
-                let Some(shown) = page.shown(deadline).await else {
+                let Some(shown) = page.shown().await else {
                     let (url, seconds) = (watch.load.bare_url(), asked.elapsed().as_secs());
                     return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
                 };
@@ -1297,6 +1343,7 @@ async fn open_with<T>(
     work: &impl AsyncFn(&Page, &Watch) -> Result<T, Stop>,
     follows: bool,
 ) -> Result<Visit<T>, Stop> {
+    page.bound(deadline, load.timeout);
     let net = Arc::new(Mutex::new(Net::default()));
     let _listening = page.listen(net.clone()).await?;
     let cookies = cookies_for(&load.setup, page.engine(), &load.url).map_err(Stop::Failed)?;
@@ -1304,7 +1351,7 @@ async fn open_with<T>(
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
     let asked = Instant::now();
-    let Some(shown) = page.shown(deadline).await else {
+    let Some(shown) = page.shown().await else {
         let (url, seconds) = (load.bare_url(), asked.elapsed().as_secs());
         return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
     };
@@ -1347,6 +1394,11 @@ async fn open_with<T>(
         Ok(()) => watch.freeze(page, deadline).await,
         Err(stop) => Err(stop),
     };
+    // The work after the load gets a --timeout of its own, as a script that waits in the page;
+    // a setup page's, which only reads its status, stays within the setup's deadline.
+    if !follows {
+        page.bound(Instant::now() + load.timeout, load.timeout);
+    }
     let value = match ready {
         Ok(()) => work(page, &watch).await,
         Err(Stop::Reloaded(_)) if follows => work(page, &watch).await,
@@ -1354,7 +1406,7 @@ async fn open_with<T>(
     };
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
-    let reloaded = match page.shown(deadline).await {
+    let reloaded = match page.shown().await {
         Some(Ok(shown)) => {
             let document = watch.document.lock().unwrap().0.clone();
             document != Some(shown.document)
@@ -1437,6 +1489,7 @@ impl Watch {
         if self.pending().is_none() {
             return Ok(false);
         }
+        page.bound(deadline, self.load.timeout);
         let (document, seen) = self.document.lock().unwrap().clone();
         let Some(document) = self.idle(Some(document), seen, deadline, "the new page").await?
         else {
@@ -2028,10 +2081,7 @@ pub async fn evaluate_reached_as<T: DeserializeOwned>(
     expression: String,
     gesture: bool,
 ) -> Result<T, (Stop, bool)> {
-    let value = match (&page.driver, gesture) {
-        (Driver::Webkit(tab), true) => tab.evaluate_as(expression, true).await?,
-        _ => page.evaluate(expression).await?,
-    };
+    let value = page.evaluate_as(expression, gesture).await?;
     serde_json::from_value(value)
         .map_err(|error| (Stop::Failed(anyhow!("unexpected script result: {error}")), true))
 }
