@@ -298,7 +298,7 @@ change (`added a`, `size 1 KB → 3 KB`), empty otherwise, and `from` and `to`, 
 `--ref` at the first check and at the end, null for a missing ref, and `to` also when the wait
 gave up; `exit`, the exit code of `--until`'s last run, or of the run before one the deadline
 cut short (null without `--until`, after a local run a signal killed and after an ssh that
-could not run the program), and `tail`, the lines `--tail` printed, empty otherwise.
+failed or a signal killed), and `tail`, the lines `--tail` printed, empty otherwise.
 `--status` without `--url`, `--contains`, `--match`, `--quiet`, `--nonempty` or `--tail`
 without `--file`, a `--match` or `--gone` that does not parse (kit prints the last line of the
 parser's error, such as `error: unclosed group`), a `--contains` with a line break and a

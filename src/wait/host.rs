@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 
@@ -61,6 +61,9 @@ pub struct Remote {
     tail: Option<u64>,
     /// ssh's ControlPath, None without a directory for it.
     control: Option<PathBuf>,
+    /// What starts the line with `--until`'s exit code: `kit:exit:` and a word of this wait's
+    /// own, which no program prints by chance.
+    mark: String,
     pub seen: Mutex<Seen>,
 }
 
@@ -151,7 +154,10 @@ impl Remote {
         // own, so another wait for the host keeps its master.
         let socket = format!("%C-{}", std::process::id());
         let control = socket_dir().ok().map(|dir| dir.join(socket));
-        Ok(Remote { ssh, host, check, tail: args.tail, control, seen: Mutex::default() })
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        let mark = format!("kit:exit:{:x}{:x} ", std::process::id(), nanos.as_nanos());
+        let (tail, seen) = (args.tail, Mutex::default());
+        Ok(Remote { ssh, host, check, tail, control, mark, seen })
     }
 
     /// The options of every ssh call: the control socket, when kit has a directory for it.
@@ -350,19 +356,21 @@ impl Remote {
             ),
             // The program's own environment, without LC_ALL, and no stdin, which is the rest of
             // the script. A timeout that takes `timeout N PROGRAM`, where the host has one, ends
-            // a run that outlives ssh, as one the deadline cut short does. kit:exit starts a
-            // line of its own, after output without a newline at its end.
+            // a run that outlives ssh, as one the deadline cut short does. Its stderr goes with
+            // its stdout, before the exit code, which starts a line of its own after output
+            // without a newline at its end.
             Check::Until(words) => {
                 let line: Vec<String> = words.iter().map(|word| quote(word)).collect();
                 let missing = format!("kit: --until: {}: no such program on the host", words[0]);
                 return format!(
                     "command -v {} >/dev/null 2>&1 || {{ echo {}; exit 69; }}\n\
                      t=; timeout 5 true >/dev/null 2>&1 && t='timeout {}'\n\
-                     $t {} </dev/null\nprintf '\\nkit:exit %s\\n' \"$?\"",
+                     $t {} </dev/null 2>&1\nprintf '\\n%s%s\\n' {} \"$?\"",
                     quote(&words[0]),
                     quote(&missing),
                     limit.as_secs() + 2,
-                    line.join(" ")
+                    line.join(" "),
+                    quote(&self.mark)
                 );
             }
             // pgrep never lists itself; this shell and its parent, sshd's session, kit skips.
@@ -525,8 +533,8 @@ impl Remote {
         })
     }
 
-    /// What a run of `--until` said: the program's exit code after the last `kit:exit`, which
-    /// the script prints last, so ssh exits with 0, with the last line the program printed;
+    /// What a run of `--until` said: the program's exit code after `mark`, with the last line
+    /// the program printed;
     /// without one, ssh's failure (255 when it cannot connect or log in), or a program the host
     /// lacks, which ends the wait (exit 3) until a run has started it.
     fn ran(
@@ -538,10 +546,8 @@ impl Remote {
     ) -> Result<Result<String, String>> {
         let run = seen.runs;
         let exit = lines.iter().enumerate().rev().find_map(|(at, line)| {
-            Some((at, line.strip_prefix("kit:exit ")?.trim().parse::<i32>().ok()?))
+            Some((at, line.strip_prefix(&self.mark)?.trim().parse::<i32>().ok()?))
         });
-        // A `kit:exit` the program printed itself, in a run whose own one never came.
-        let exit = exit.filter(|_| code == 0);
         let Some((at, exit)) = exit else {
             seen.exit = None;
             if code == 69 && said.starts_with("kit: ") {
