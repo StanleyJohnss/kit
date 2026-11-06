@@ -380,25 +380,28 @@ impl Tab {
     }
 
     /// Moves the mouse to a point of the visual viewport of the document the scripts run in and
-    /// presses the left button there (`down`), with `DRAG_WATCH` listening for the drag, or lets
-    /// it go there.
-    pub async fn mouse(&self, at: [f64; 2], down: bool) -> Result<(), Stop> {
-        let at = self.place(at).await?;
-        if down {
-            self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
-            self.mouse_event("move", at, false).await?;
-        }
-        let result = self.mouse_event(if down { "down" } else { "up" }, at, down).await;
-        if !down {
-            let _ = self.evaluate(DRAG_STOP.into()).await;
-        }
+    /// presses the left button there, with `DRAG_WATCH` listening for the drag. Gives the point
+    /// as `placed` does.
+    pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
+        let (at, screen) = self.placed(at).await?;
+        self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
+        self.mouse_event("move", at, false).await?;
+        self.mouse_event("down", at, true).await?;
+        Ok((at, screen))
+    }
+
+    /// Lets the button `mouse_down` pressed go at a point of the tab's visual viewport.
+    pub async fn mouse_up(&self, at: [f64; 2]) -> Result<(), Stop> {
+        let result = self.mouse_event("up", at, false).await;
+        let _ = self.evaluate(DRAG_STOP.into()).await;
         result
     }
 
-    /// Moves the mouse that `mouse` pressed at `from` to the point `end` gives in steps and lets
+    /// Moves the mouse that `mouse_down` pressed at `from` to the point `end` gives in steps and lets
     /// it go there, or where it got to when the drag fails; with `begin`, to `begin` first, and
-    /// `end` only once a drag the press started is under way, so `end` may scroll. WebKit runs
-    /// a drag the page starts, as a `draggable` element does, from these events by itself.
+    /// `end` only once a drag the press started is under way, so `end` may scroll. The points
+    /// are of the tab's visual viewport. WebKit runs a drag the page starts, as a `draggable`
+    /// element does, from these events by itself.
     pub async fn drag(
         &self,
         from: [f64; 2],
@@ -409,8 +412,7 @@ impl Tab {
         let result = self.dragged(from, begin, end, deadline).await;
         if result.is_err() {
             let at = self.state.lock().mouse;
-            let _ = self.mouse_event("up", at, false).await;
-            let _ = self.evaluate(DRAG_STOP.into()).await;
+            let _ = self.mouse_up(at).await;
         }
         result
     }
@@ -426,12 +428,10 @@ impl Tab {
         end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
         deadline: Instant,
     ) -> Result<(), Stop> {
-        let from = self.place(from).await?;
         // A wait gets its 2 seconds after the moves before it. After a first wait the watch is
         // stopped, so the second answers at once, and the first one's answer counts.
         let until = || deadline.max(Instant::now() + Duration::from_secs(2));
         let (mut last, mut started) = (from, false);
-        // `begin` comes only outside a frame, where a point needs no placing.
         if let Some(begin) = begin {
             last = begin;
             for at in moves(from, last) {
@@ -439,7 +439,7 @@ impl Tab {
             }
             started = self.drag_started(until()).await?;
         }
-        let to = self.place(end().await?).await?;
+        let to = end().await?;
         for at in moves(last, to) {
             self.mouse_event("move", at, true).await?;
         }

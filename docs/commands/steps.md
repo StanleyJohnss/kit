@@ -141,16 +141,18 @@ The actions:
   the middle of the first, finds the second again, moves there in ten moves and lets go, as
   Playwright's `dragTo` does; a move that fails lets go where the mouse got to. Each element
   scrolls only when its middle is off screen or covered, first to the nearest edge, then to
-  the middle; inside a `frame` it always scrolls to the middle. A page that scrolls under the
-  pressed mouse starts no HTML drag, so when the second element, measured after the press,
-  would scroll (off screen, covered or not shown yet), the mouse first moves toward it 48
-  pixels on the longer axis, past the 40 WebKit wants on one axis for a link, or toward the
-  middle of the screen, then straight down, up, right or left when the edge is closer; that
-  starts the drag, and only then the second element scrolls into view and the ten moves go to
-  it. Inside a `frame` there is no start move, and the second element scrolls to the middle
-  after the press, so an HTML drag there works only when that scroll moves nothing, as in a
-  frame that does not scroll. A `draggable` element's HTML drag goes on as `dragenter`, `dragover` and `drop`
-  with the data its `dragstart` set.
+  the middle; inside a `frame` it scrolls to the middle. A page that scrolls under the pressed
+  mouse starts no HTML drag, so when the second element, measured after the press, would
+  scroll (off screen or covered, inside a `frame` also where the frame shows it, or not shown
+  yet), the mouse first moves toward it 48 screen pixels on the longer axis, past the 40 WebKit
+  wants on one axis for a link, counted on the screen at a page's zoom (120 CSS pixels for a
+  phone page zoomed out to 0.4), or toward the middle of the screen, then straight down, up,
+  right or left when the edge is closer; that starts the drag, and only then the second
+  element scrolls into view and the ten moves go to it. The press point is placed on the
+  screen once, before the button goes down, and every later move and the release go from
+  there, inside a `frame` too, so a step that fails after the press lets go where the mouse
+  got to. A `draggable` element's HTML drag goes on as `dragenter`, `dragover` and `drop` with
+  the data its `dragstart` set.
 - `pinch = "CSS"` with `scale = F` pinches at the middle of the visible element until the
   page's zoom changed by F (2 zooms in, 0.5 out), with or without `--mobile`. Chromium only:
   WebKit's protocol has no pinch gesture, so with `--engine webkit` it exits 2.

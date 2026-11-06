@@ -136,8 +136,8 @@ pub(crate) const NEAR: &str = "function () {
 
 /// For a frame element and a point of its document from the element's content box: the content
 /// box's origin in its document's viewport, that viewport's visual viewport (offset, width and
-/// height), and what its document shows at the point instead of the frame element: null
-/// when it is the frame element, empty when nothing is there.
+/// height), what its document shows at the point instead of the frame element: null when it
+/// is the frame element, empty when nothing is there, and the visual viewport's scale.
 pub(crate) const HOLDER_BOX: &str = "function (x, y) {
   const box = this.getBoundingClientRect();
   const style = getComputedStyle(this);
@@ -148,7 +148,7 @@ pub(crate) const HOLDER_BOX: &str = "function (x, y) {
   const name = (node) => node.localName + (node.id ? `#${node.id}` : '');
   const covered = hit === this ? null : hit ? name(hit) : '';
   const view = visualViewport;
-  return [left, top, view.offsetLeft, view.offsetTop, view.width, view.height, covered];
+  return [left, top, view.offsetLeft, view.offsetTop, view.width, view.height, covered, view.scale];
 }";
 
 impl Tab {
@@ -320,8 +320,13 @@ impl Tab {
     /// at any zoom. A point of a frame that its parents' documents do not show there, being off
     /// the screen or under another element, fails.
     pub async fn place(&self, at: [f64; 2]) -> Result<[f64; 2], Stop> {
+        Ok(self.placed(at).await?.0)
+    }
+
+    /// `place`, and in a frame the tab's visual viewport: its width, height and scale.
+    pub async fn placed(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
         let holders = self.frame.lock().unwrap().as_ref().map(|frame| frame.holders.clone());
-        let Some(holders) = holders else { return Ok(at) };
+        let Some(holders) = holders else { return Ok((at, None)) };
         let held = async |holder: &RemoteObjectId, [x, y]: [f64; 2]| {
             self.call(holder, HOLDER_BOX, vec![x.into(), y.into()]).await
         };
@@ -971,16 +976,16 @@ pub(crate) fn moves(from: [f64; 2], to: [f64; 2]) -> impl Iterator<Item = [f64; 
 }
 
 /// `at`, a point of the visual viewport of the innermost frame `holders` hold, as a point of the
-/// page's visual viewport in its CSS pixels, which mouse and touch input take at any zoom. `held`
-/// calls `HOLDER_BOX` on a frame element with a point of its document. A point of a frame that
-/// its parents' documents do not show there, being off the screen or under another element,
-/// fails.
+/// page's visual viewport in its CSS pixels, which mouse and touch input take at any zoom, and
+/// that viewport's width, height and scale once a frame element was passed. `held` calls
+/// `HOLDER_BOX` on a frame element with a point of its document. A point of a frame that its
+/// parents' documents do not show there, being off the screen or under another element, fails.
 pub(crate) async fn through<H>(
     holders: &[H],
     at: [f64; 2],
     held: impl AsyncFn(&H, [f64; 2]) -> Result<Option<serde_json::Value>, Stop>,
-) -> Result<[f64; 2], Stop> {
-    type Seen = (f64, f64, f64, f64, f64, f64, Option<String>);
+) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
+    type Seen = (f64, f64, f64, f64, f64, f64, Option<String>, f64);
     let [mut x, mut y] = at;
     let mut top = None;
     // From the innermost frame out, each frame element's document hit-tests the point.
@@ -1002,12 +1007,12 @@ pub(crate) async fn through<H>(
         y += seen.1;
         top = Some(seen);
     }
-    let Some((_, _, left, up, width, height, _)) = top else { return Ok(at) };
+    let Some((_, _, left, up, width, height, _, scale)) = top else { return Ok((at, None)) };
     let [x, y] = [x - left, y - up];
     if x < 0.0 || y < 0.0 || x >= width || y >= height {
         return Err(Stop::Failed(anyhow!("the frame's element stayed outside the viewport")));
     }
-    Ok([x, y])
+    Ok(([x, y], Some([width, height, scale])))
 }
 
 /// Notes the page's first `dragstart`, as Playwright's drag manager does: `kitDragged()` says
