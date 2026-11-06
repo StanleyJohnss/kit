@@ -1,6 +1,7 @@
 //! `kit wait --host ALIAS`: the checks of `--url`, `--port`, `--file`, `--pid` and `--gone` run
 //! on a host over ssh every 2 seconds, each as POSIX sh that kit builds and quotes as `kit ssh
-//! read` does, and that only reads.
+//! read` does, and that only reads; the program of `--until` runs there every second, its
+//! words quoted as `kit ssh run ALIAS -- PROGRAM` quotes them.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -19,6 +20,9 @@ use crate::tools;
 
 /// How often kit runs the check on the host.
 const POLL: Duration = Duration::from_secs(2);
+
+/// How often kit runs the program of `--until` on the host, at most.
+const EVERY: Duration = Duration::from_secs(1);
 
 /// The longest ssh may take to connect.
 const CONNECT: u64 = 10;
@@ -75,16 +79,22 @@ enum Check {
     },
     Pid(i32),
     Gone(String),
+    /// The program of `--until` and its arguments.
+    Until(Vec<String>),
 }
 
 /// What the checks saw: when the next may run, whether ssh ever answered, the last thing seen,
 /// the error that ends the wait, the marker found with its line, the `--tail` lines, how far
 /// the marker search has read (the inode, the bytes and the whole lines before them) and the
-/// file's last line that was not blank.
+/// file's last line that was not blank; for `--until`, the runs so far, whether one started
+/// the program, and the exit code of the last that ended.
 #[derive(Default)]
 pub struct Seen {
     next: Option<Instant>,
     answered: bool,
+    runs: u32,
+    started: bool,
+    pub exit: Option<i32>,
     pub last: String,
     pub fatal: Option<anyhow::Error>,
     pub found: Option<(usize, usize)>,
@@ -98,13 +108,12 @@ pub struct Seen {
 }
 
 impl Remote {
-    /// The check of `args` on `host`; `--until`, `--changed`, `--ref` and `--quiet` exit 2.
+    /// The check of `args` on `host`; `--changed`, `--ref` and `--quiet` exit 2.
     pub fn new(host: String, args: Args) -> Result<Remote> {
         if !ssh::host_name(&host) {
             return Err(usage(format!("--host {host:?}: not a host")));
         }
         for (given, flag) in [
-            (args.until, "--until"),
             (args.changed.is_some(), "--changed"),
             (args.git_ref.is_some(), "--ref"),
             (args.quiet.is_some(), "--quiet"),
@@ -116,6 +125,10 @@ impl Remote {
         // Target::new checked the URL and the texts of --contains.
         let check = if let Some(pattern) = args.gone {
             Check::Gone(pattern)
+        } else if args.until {
+            let words: Option<Vec<String>> =
+                args.command.into_iter().map(|word| word.into_string().ok()).collect();
+            Check::Until(words.ok_or_else(|| usage("--until: a word that is not UTF-8"))?)
         } else if let Some(url) = args.url {
             Check::Url { url, status: args.status.unwrap_or(200) }
         } else if let Some(port) = args.port {
@@ -174,6 +187,7 @@ impl Remote {
             Check::File { path, .. } => path.clone(),
             Check::Pid(pid) => format!("pid {pid}"),
             Check::Gone(pattern) => format!("/{pattern}/"),
+            Check::Until(words) => short(&words.join(" ")),
         };
         format!("{}: {what}", self.host)
     }
@@ -208,7 +222,9 @@ impl Remote {
         if seen.fatal.is_some() || wait || (seen.answered && limit < Duration::from_secs(1)) {
             return Err(seen.last.clone());
         }
-        seen.next = Some(now + POLL);
+        let until = matches!(self.check, Check::Until(_));
+        seen.next = Some(now + if until { EVERY } else { POLL });
+        seen.runs += u32::from(until);
         let script = self.script(&seen, limit);
         let mut options = self.options();
         options
@@ -223,6 +239,16 @@ impl Remote {
         });
         let result = match result {
             Ok(Some(result)) => result,
+            // A run the deadline cut short says less than the run before it.
+            Ok(None) if until => {
+                let run = seen.runs;
+                let text = format!(
+                    "run {run} stopped at the deadline after {:.1}s",
+                    now.elapsed().as_secs_f64()
+                );
+                seen.last = if run > 1 { format!("{}; {text}", seen.last) } else { text };
+                return Err(seen.last.clone());
+            }
             Ok(None) => return Err(NO_ANSWER.into()),
             Err(error) => {
                 seen.last = format!("{error:#}");
@@ -317,6 +343,22 @@ impl Remote {
                  elif [ -n \"$s\" ] || kill -0 {pid} 2>/dev/null; then echo kit:running\n\
                  else echo kit:exited; fi"
             ),
+            // The program's own environment, without LC_ALL, and no stdin, which is the rest of
+            // the script. timeout, where the host has it, ends a run that outlives ssh, as one
+            // the deadline cut short does.
+            Check::Until(words) => {
+                let line: Vec<String> = words.iter().map(|word| quote(word)).collect();
+                let missing = format!("kit: --until: {}: no such program on the host", words[0]);
+                return format!(
+                    "command -v {} >/dev/null 2>&1 || {{ echo {}; exit 69; }}\n\
+                     t=; command -v timeout >/dev/null 2>&1 && t='timeout {}'\n\
+                     $t {} </dev/null\necho \"kit:exit $?\"",
+                    quote(&words[0]),
+                    quote(&missing),
+                    limit.as_secs() + 2,
+                    line.join(" ")
+                );
+            }
             // pgrep never lists itself; this shell and its parent, sshd's session, kit skips.
             Check::Gone(pattern) => format!(
                 "{}echo \"kit:me $$ $PPID\"\npgrep -a -f -u \"$(id -u)\" -- {} 2>&1\n\
@@ -382,14 +424,17 @@ impl Remote {
                 !line.is_empty() && !(line.starts_with("kit:") && !line.starts_with("kit: "))
             })
             .map_or_else(|| format!("exit {code}"), short);
+        // The program of --until may exit with any code; `ran` tells it from ssh's.
+        let until = matches!(self.check, Check::Until(_));
         match code {
-            255 => return Ok(Err(said.clone())),
-            69 if said.starts_with("kit: ") => {
+            255 if !until => return Ok(Err(said.clone())),
+            69 if !until && said.starts_with("kit: ") => {
                 return Err(missing(format!("{}: {}", self.host, &said[5..])));
             }
             _ => {}
         }
         Ok(match &self.check {
+            Check::Until(_) => return self.ran(seen, code, &lines, &said),
             Check::Url { status, .. } => match value("kit:status ").map(str::parse::<u16>) {
                 Some(Ok(answer @ 100..)) => {
                     let name = reqwest::StatusCode::from_u16(answer)
@@ -472,6 +517,40 @@ impl Remote {
                 }
             }
         })
+    }
+
+    /// What a run of `--until` said: the program's exit code after `kit:exit`, with the last
+    /// line it printed; without one, ssh's failure (255 when it cannot connect or log in), or a
+    /// program the host lacks, which ends the wait (exit 3) until a run has started it.
+    fn ran(
+        &self,
+        seen: &mut Seen,
+        code: i32,
+        lines: &[&str],
+        said: &str,
+    ) -> Result<Result<String, String>> {
+        let run = seen.runs;
+        let exit = lines.iter().enumerate().rev().find_map(|(at, line)| {
+            Some((at, line.strip_prefix("kit:exit ")?.trim().parse::<i32>().ok()?))
+        });
+        let Some((at, exit)) = exit else {
+            seen.exit = None;
+            if code == 69 && said.starts_with("kit: ") {
+                if !seen.started {
+                    return Err(missing(format!("{}: {}", self.host, &said[5..])));
+                }
+                return Ok(Err(format!("{} on run {run}", &said[5..])));
+            }
+            return Ok(Err(format!("ssh exit {code} on run {run}: {said}")));
+        };
+        seen.started = true;
+        seen.exit = Some(exit);
+        let last = lines[..at].iter().map(|line| line.trim()).rfind(|line| !line.is_empty());
+        let mut text = format!("exit {exit} on run {run}");
+        if let Some(line) = last {
+            text += &format!(", last line: {}", short(line));
+        }
+        Ok(if exit == 0 { Ok(text) } else { Err(text) })
     }
 
     /// What the marker search printed: the marker found, or how far it read; `said` is the

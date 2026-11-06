@@ -127,7 +127,8 @@ pub struct Args {
     #[arg(last = true, requires = "until", value_name = "PROGRAM")]
     command: Vec<OsString>,
     /// Run the check of --url, --port, --file, --pid or --gone on this host over ssh, an alias
-    /// from ~/.ssh/config or USER@HOST, every 2 seconds; it only reads.
+    /// from ~/.ssh/config or USER@HOST, every 2 seconds, where it only reads; --until runs its
+    /// program there every second.
     #[arg(long, value_name = "ALIAS")]
     host: Option<String>,
     /// Seconds to wait before giving up.
@@ -337,6 +338,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         to,
         exit: match &target {
             Target::Until(until) => lock(&until.seen).exit,
+            Target::Remote(remote) => lock(&remote.seen).exit,
             _ => None,
         },
         tail: match (&target, tail) {

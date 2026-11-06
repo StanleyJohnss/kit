@@ -188,7 +188,8 @@ seconds (30 by default):
   first run. When the first run cannot start, for any reason (a missing `#!` interpreter, no
   execute permission), kit exits with 3 at once, after the `--json`
   object with `ready` false and the error as `last`; a later run that cannot start, as while
-  its binary is relinked, is a failed run and kit goes on;
+  its binary is relinked, is a failed run and kit goes on. With `--host` the program runs on
+  the host instead (see below);
 - `--changed PATH`: the file or directory changed since the wait started. kit keeps a file's
   size, mtime, inode and, for a regular file up to 1 MiB, a hash of its content, or a
   directory's own entries (not their contents) with their type, size, mtime and inode. A
@@ -232,10 +233,25 @@ seconds (30 by default):
   before where the last check stopped changed is read again from its start. `--tail` prints
   at most 2 KiB of each line. `--gone` matches the ssh user's processes, without the check's
   own shell and its parent, sshd's session. What ssh says when it fails, such as a refused
-  connection, is what kit saw, and the wait goes on. `--until`, `--changed`, `--ref` and
-  `--quiet` with `--host` exit 2, and so does an alias that is empty, starts with `-` or holds
-  whitespace.
-  The line and `target` in `--json` start with `ALIAS: `, and `--json` adds `host`.
+  connection, is what kit saw, and the wait goes on. `--changed`, `--ref` and `--quiet` with
+  `--host` exit 2, and so does an alias that is empty, starts with `-` or holds whitespace.
+  The line and `target` in `--json` start with `ALIAS: `, and `--json` adds `host`;
+- `--host ALIAS` with `--until -- PROGRAM [ARGS]`: the program runs on the host, at most once
+  a second, until it exits with 0, over the same shared connection and with the same bounds
+  on each ssh call. The program is the caller's, as a local one is, and need not only read.
+  Each word goes to the host's `sh -s` single-quoted, as `kit ssh run ALIAS -- PROGRAM` sends
+  it, so the host runs it without a shell (`sh -c '…'` gives one), in the ssh user's home
+  directory, in the host's own environment and with stdin from `/dev/null`. A program the
+  host's `command -v` does not find exits with 3 until a run has started it, then counts as a
+  failed run. The line names the run, as a local one does (`exit 1 on run 4, last line: …`,
+  the last line of what the program printed, its stdout and stderr together), and an ssh that
+  could not run it says so with ssh's code and its message (`ssh exit 255 on run 2: ssh:
+  Could not resolve hostname …`, the code `exit` in `--json` then null), so a program that
+  exits with 255 itself reads apart from a host kit could not reach; the wait goes on after
+  both. A run the deadline cut short follows the run before it (`…; run 5 stopped at the
+  deadline after 0.4s`). Where the host has `timeout`, the run goes under `timeout` of the
+  time left plus 2 seconds, so a program the deadline cut off ends on the host shortly after
+  kit's ssh does;
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:
@@ -261,6 +277,8 @@ $ kit wait --timeout 60 --until -- sh -c 'curl -fsS localhost:8080/health'
 sh -c curl -fsS localhost:8080/health exit 0 on run 3, last line: ok after 2.2s
 $ kit wait --host web --url http://127.0.0.1:8080/health --timeout 60
 web: http://127.0.0.1:8080/health answered 200 OK after 4.1s
+$ kit wait --host box --until -- test -d /tmp
+box: test -d /tmp exit 0 on run 1 after 1.4s
 ```
 
 The line names the marker found, with its line number and text; kit exits with 0 for any
@@ -278,7 +296,8 @@ null when no marker ended the wait. It also prints `changes`, the list of what `
 change (`added a`, `size 1 KB → 3 KB`), empty otherwise, and `from` and `to`, the full SHAs of
 `--ref` at the first check and at the end, null for a missing ref, and `to` also when the wait
 gave up; `exit`, the exit code of `--until`'s last run, or of the run before one the deadline
-cut short (null without `--until` and after a run a signal killed), and `tail`, the lines `--tail` printed, empty otherwise.
+cut short (null without `--until`, after a run a signal killed and after an ssh that could not
+run the program), and `tail`, the lines `--tail` printed, empty otherwise.
 `--status` without `--url`, `--contains`, `--match`, `--quiet`, `--nonempty` or `--tail`
 without `--file`, a `--match` or `--gone` that does not parse (kit prints the last line of the
 parser's error, such as `error: unclosed group`), a `--contains` with a line break and a
