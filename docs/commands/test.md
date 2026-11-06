@@ -189,8 +189,10 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   folder; a kit killed with SIGKILL leaves the folder and its running stages on the host. The
   run's record names ALIAS as its `machine`, with the tree `clean`.
 - Under a failed stage's line kit prints the first 10 lines of its log that report an error,
-  found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. A
-  stage that timed out prints them too; a log kit cannot read prints none.
+  found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. Style
+  findings take only the room the others leave, and kit stops reading the log after 10,010 of
+  them, so an error past those is not listed. A stage that timed out prints them too; a log
+  kit cannot read prints none.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log`, `note` and, for a failed stage with error lines, `errors` (`line`,
   `text`).

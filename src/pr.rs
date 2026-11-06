@@ -103,10 +103,10 @@ pub struct MergeArgs {
     /// Merge the base into the branch first (Gitea's update), then merge that merge commit.
     #[arg(long)]
     update: bool,
-    /// Wait until Gitea finds the PR mergeable.
+    /// Wait until Gitea finds the PR mergeable and stops answering the merge "try again later".
     #[arg(long)]
     wait: bool,
-    /// Seconds to wait for mergeable with --wait or --update.
+    /// Seconds to wait for mergeable and retry the merge with --wait or --update.
     #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 }
@@ -917,24 +917,14 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
             head = pr.head.sha.clone();
         }
     }
-    let waiting = args.wait || args.update;
-    while !pr.mergeable {
-        if !waiting {
-            bail!("#{number} is not mergeable: conflicts, or Gitea is still checking (--wait)");
-        }
-        if Instant::now() >= deadline {
-            bail!("#{number} is not mergeable after {}s", args.timeout);
-        }
-        thread::sleep(Duration::from_secs(2));
-        pr = read(repo, number)?;
-        if pr.head.sha != head {
-            bail!("#{number}: the head moved to {} while kit waited", pr.head.sha);
-        }
-    }
-    let settings = repo.get("repos/{owner}/{repo}")?;
-    let style = settings["default_merge_style"].as_str().unwrap_or("merge");
-    let request = json!({ "Do": style, "head_commit_id": head });
-    repo.send("POST", &format!("{}/merge", path(number)), &request)?;
+    let endpoint = format!("{}/merge", path(number));
+    let post = || {
+        let settings = repo.get("repos/{owner}/{repo}")?;
+        let style = settings["default_merge_style"].as_str().unwrap_or("merge");
+        let request = json!({ "Do": style, "head_commit_id": head });
+        repo.send("POST", &endpoint, &request).map(drop)
+    };
+    merge_when_ready(&args, &head, deadline, pr, || read(repo, number), post)?;
     let pr = read(repo, number)?;
     let sha = match pr.merge_commit_sha {
         Some(sha) if pr.merged => sha,
@@ -950,6 +940,64 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     }
     println!("#{number} merged {} into {}", merged.merge_commit_sha, merged.base);
     Ok(())
+}
+
+/// How long kit waits between reads of a PR Gitea is still checking.
+const PAUSE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
+
+/// Posts the merge of `head` once Gitea finds the PR mergeable. With --wait or --update it
+/// waits up to the deadline for `mergeable` and, since Gitea goes on reporting the old head's
+/// `mergeable` for a moment after a push and then answers the merge with 405 "Please try
+/// again later" while it checks the new head, retries the merge on that answer, reading the
+/// PR again each time. A head other than `head`, or a PR merged or closed meanwhile, stops it;
+/// any other error fails at once.
+fn merge_when_ready(
+    args: &MergeArgs,
+    head: &str,
+    deadline: Instant,
+    mut pr: Pull,
+    mut read: impl FnMut() -> Result<Pull>,
+    mut post: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let number = args.number;
+    let waiting = args.wait || args.update;
+    loop {
+        let refused = if !pr.mergeable {
+            if !waiting {
+                bail!("#{number} is not mergeable: conflicts, or Gitea is still checking (--wait)");
+            }
+            anyhow!("#{number} is not mergeable after {}s", args.timeout)
+        } else {
+            match post() {
+                Err(error) if waiting && checking(&error) => {
+                    error.context(format!("#{number} not merged after {}s", args.timeout))
+                }
+                done => return done,
+            }
+        };
+        if Instant::now() >= deadline {
+            return Err(refused);
+        }
+        thread::sleep(PAUSE);
+        pr = read()?;
+        if pr.merged || pr.state != "open" {
+            bail!(
+                "#{number} was {} while kit waited",
+                if pr.merged { "merged" } else { &pr.state }
+            );
+        }
+        if pr.head.sha != head {
+            bail!("#{number}: the head moved to {} while kit waited", pr.head.sha);
+        }
+    }
+}
+
+/// Whether Gitea refused a merge because the PR is not in a mergeable state yet, which it
+/// answers with 405 and the message "Please try again later" (also for a conflict).
+fn checking(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<gitea::Status>().is_some_and(|status| {
+        status.code == 405 && status.text.ends_with(": Please try again later")
+    })
 }
 
 /// The SHA the agent typed, in lower case, when it is a full 40-character one.
@@ -991,6 +1039,62 @@ mod tests {
         assert!(full_sha(&format!("{A}0")).is_err());
         assert!(same_head(A, A).is_ok());
         assert!(same_head(A, B).is_err());
+    }
+
+    fn pull(sha: &str, mergeable: bool) -> Pull {
+        let base = json!({ "ref": "main", "sha": B });
+        serde_json::from_value(json!({
+            "number": 7, "state": "open", "merged": false, "mergeable": mergeable,
+            "html_url": "", "head": { "ref": "task", "sha": sha }, "base": base,
+        }))
+        .unwrap()
+    }
+
+    fn later() -> anyhow::Error {
+        let text = "POST merge: 405 Method Not Allowed: Please try again later".into();
+        gitea::Status { code: 405, text }.into()
+    }
+
+    /// Right after a push Gitea still reports the old head's `mergeable`, then refuses the
+    /// merge with 405 "Please try again later" while it checks the new head (#269).
+    #[test]
+    fn merge_retries_while_gitea_checks() {
+        let args = |wait| MergeArgs { number: 7, head: A.into(), update: false, wait, timeout: 9 };
+        let run_until = |deadline, wait, reads: Vec<Pull>, posts: Vec<Result<()>>| {
+            let (mut reads, mut posts) = (reads.into_iter(), posts.into_iter());
+            let mut sent = 0;
+            let result = merge_when_ready(
+                &args(wait),
+                A,
+                deadline,
+                pull(A, true),
+                || Ok(reads.next().expect("an unexpected read")),
+                || {
+                    sent += 1;
+                    posts.next().expect("an unexpected merge")
+                },
+            );
+            (result, sent)
+        };
+        let run = |wait, reads, posts| {
+            run_until(Instant::now() + Duration::from_secs(9), wait, reads, posts)
+        };
+        let (result, sent) =
+            run(true, vec![pull(A, false), pull(A, true)], vec![Err(later()), Ok(())]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(sent, 2);
+        // Without --wait, a moved head, and any other refusal fail at once.
+        assert!(run(false, vec![], vec![Err(later())]).0.is_err());
+        let (result, sent) = run(true, vec![pull(B, true)], vec![Err(later())]);
+        assert!(result.unwrap_err().to_string().contains("head moved"));
+        assert_eq!(sent, 1);
+        let text = "POST merge: 405 Method Not Allowed".into();
+        let other = anyhow::Error::from(gitea::Status { code: 405, text });
+        assert_eq!(run(true, vec![], vec![Err(other)]).1, 1);
+        // Past --timeout the last "try again later" fails.
+        let (result, sent) = run_until(Instant::now(), true, vec![], vec![Err(later())]);
+        assert!(format!("{:#}", result.unwrap_err()).contains("not merged after 9s"));
+        assert_eq!(sent, 1);
     }
 
     #[test]
