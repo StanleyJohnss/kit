@@ -84,9 +84,8 @@ removed old release 20261027T110312Z-0c9a7e1
    globs and other pathspec magic (`:!docs`) to git. git takes each pathspec alone, so before
    the lock kit reads the archive's headers up to its first file: `paths` that together select
    no file, such as `["app", ":!app"]` or a folder whose files are all `export-ignore`, exit 2,
-   and so do `paths` git archive refuses, such as a glob that matches nothing, and, without
-   `paths`, a HEAD whose files are all `export-ignore`; an archive of all of HEAD that git
-   refuses exits 1. `paths` and `publish` together exit 2, and so does a `publish` or
+   and so do a pathspec git archive refuses, such as a glob that matches nothing, and, without
+   `paths`, a HEAD whose files are all `export-ignore`; another failure of git archive exits 1. `paths` and `publish` together exit 2, and so does a `publish` or
    `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores

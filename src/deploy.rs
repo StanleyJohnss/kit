@@ -648,8 +648,8 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<Head
     // all export-ignore, passes it and packs an empty release.
     if target.publish.is_none() && !archive_has_file(root, &target.paths)? {
         return Err(usage(if target.paths.is_empty() {
-            "the release would be empty: .gitattributes marks every file of HEAD here \
-             export-ignore"
+            "the release would be empty: the archive of HEAD here holds no file (all of them \
+             export-ignore, submodules only, or an empty tree)"
                 .to_owned()
         } else {
             let paths = target.paths.join(" ");
@@ -789,10 +789,11 @@ fn archive_has_file(root: &Path, paths: &[String]) -> Result<bool> {
     if !found && !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let said = said(stderr.lines().last().unwrap_or_default());
-        if paths.is_empty() {
-            bail!("git archive HEAD failed{said}");
+        // A pathspec git refuses is a bad setting; a broken repository is not.
+        if stderr.contains("pathspec") {
+            return Err(usage(format!("kit.toml: [deploy] paths: git archive refuses them{said}")));
         }
-        return Err(usage(format!("kit.toml: [deploy] paths: git archive refuses them{said}")));
+        bail!("git archive HEAD failed{said}");
     }
     Ok(found)
 }
