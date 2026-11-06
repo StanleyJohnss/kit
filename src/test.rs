@@ -66,7 +66,7 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
     /// Run the stages on this host (an ~/.ssh/config alias or USER@HOST), in a temporary
-    /// folder with HEAD's tree, removed after the run.
+    /// shallow git repository at HEAD with its base, removed after the run.
     #[arg(long, value_name = "ALIAS")]
     on: Option<String>,
 }
@@ -477,7 +477,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let upload = match &host {
         Some(host) => {
             let timeout = Duration::from_secs(args.timeout.unwrap_or(TIMEOUT));
-            let upload = host.upload(project.repo_root(), &project.dir, timeout)?;
+            // The copy holds `--base` and origin's default branch, whichever resolve, also
+            // without `--changed`: a stage may diff against either itself.
+            let mut bases: Vec<remote::Base> = Vec::new();
+            for name in [args.base.clone(), default_branch(root).ok()].into_iter().flatten() {
+                if bases.iter().any(|base| base.name == name) {
+                    continue;
+                }
+                if let Ok(merge_base) = git(root, &["merge-base", "HEAD", &name]) {
+                    bases.push(remote::Base { name, merge_base: merge_base.trim().to_owned() });
+                }
+            }
+            let (repo, folder) = (project.repo_root(), &project.dir);
+            let upload = host.upload(repo, folder, &bases, timeout)?;
             if !ctx.json {
                 println!(
                     "uploaded HEAD {} to {}:{}",
