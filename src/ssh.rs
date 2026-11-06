@@ -290,7 +290,7 @@ fn grouped(command: &[u8]) -> Vec<u8> {
     [b"{ ", command, b"\n}\n"].concat()
 }
 
-/// Runs `command`, POSIX sh that only reads, on `host` through `sh -s`, as `kit ssh read` runs
+/// Runs `command`, POSIX sh, on `host` through `sh -s`, as `kit ssh read` runs
 /// the commands it builds, with `options` such as `ControlMaster` before the host; see
 /// `exchange`. A timeout or a signal kills ssh alone, never a ControlMaster it forked. No
 /// pidfile: the caller sweeps once (`sweep`) and bounds each call. Returns ssh's exit code and

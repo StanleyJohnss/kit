@@ -859,27 +859,45 @@ impl Page {
         .await?
     }
 
-    /// Moves the mouse to a point of the visual viewport and presses the left button there
-    /// (`down`), or lets it go there.
-    pub async fn mouse(&self, at: [f64; 2], down: bool) -> Result<(), Stop> {
+    /// Moves the mouse to a point of the visual viewport and presses the left button there.
+    /// Gives the point in the tab's visual viewport, where the later moves and the release of
+    /// `drag` go, and in a frame that viewport's width, height and scale.
+    pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
         let tab = match &self.driver {
             Driver::Chromium(tab) => tab,
-            Driver::Webkit(tab) => return tab.mouse(at, down).await,
+            Driver::Webkit(tab) => return tab.mouse_down(at).await,
         };
-        let at = tab.place(at).await?;
-        if down {
-            tab.mouse(Kind::MouseMoved, at, false).await?;
-        }
-        let kind = if down { Kind::MousePressed } else { Kind::MouseReleased };
-        tab.mouse(kind, at, down).await
+        let (at, screen) = tab.placed(at).await?;
+        tab.mouse(Kind::MouseMoved, at, false).await?;
+        tab.mouse(Kind::MousePressed, at, true).await?;
+        Ok((at, screen))
     }
 
-    /// Moves the mouse that `mouse` pressed at `from` to the point `end` gives and lets it go
+    /// Lets the button `mouse_down` pressed go at a point of the tab's visual viewport.
+    pub async fn mouse_up(&self, at: [f64; 2]) -> Result<(), Stop> {
+        use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
+        match &self.driver {
+            Driver::Chromium(tab) => tab.mouse(Kind::MouseReleased, at, false).await,
+            Driver::Webkit(tab) => tab.mouse_up(at).await,
+        }
+    }
+
+    /// A point of the visual viewport as a point of the tab's, which fails for a point of a
+    /// frame its parents do not show.
+    pub async fn place(&self, at: [f64; 2]) -> Result<[f64; 2], Stop> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.place(at).await,
+            Driver::Webkit(tab) => tab.place(at).await,
+        }
+    }
+
+    /// Moves the mouse that `mouse_down` pressed at `from` to the point `end` gives and lets it go
     /// there, or where it got to when a move or `end` fails; a drag the page started waits for
     /// the engine until `deadline`. With `begin` the mouse moves there first, and `end`, which
     /// may then scroll the drop target into view, runs once the drag started: neither engine
-    /// starts one after the page scrolled under the pressed mouse.
+    /// starts one after the page scrolled under the pressed mouse. The points are of the tab's
+    /// visual viewport, as `mouse_down` and `place` give them.
     pub async fn drag(
         &self,
         from: [f64; 2],
@@ -887,22 +905,10 @@ impl Page {
         end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
         deadline: Instant,
     ) -> Result<(), Stop> {
-        let tab = match &self.driver {
-            Driver::Chromium(tab) => tab,
-            Driver::Webkit(tab) => return tab.drag(from, begin, end, deadline).await,
-        };
-        let placed = match tab.place(from).await {
-            Ok(placed) => placed,
-            Err(stop) => {
-                // The pressed button would stay down: it goes up at the point as given, the best
-                // kit has once the frame's place on the page is gone.
-                use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
-                let _ = tab.mouse(Kind::MouseReleased, from, false).await;
-                return Err(stop);
-            }
-        };
-        // `begin` comes only outside a frame, where a point needs no placing.
-        tab.drag(placed, begin, async move || tab.place(end().await?).await, deadline).await
+        match &self.driver {
+            Driver::Chromium(tab) => tab.drag(from, begin, end, deadline).await,
+            Driver::Webkit(tab) => tab.drag(from, begin, end, deadline).await,
+        }
     }
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.

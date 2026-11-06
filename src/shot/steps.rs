@@ -1780,24 +1780,47 @@ impl Run<'_> {
                 let start: [f64; 2] =
                     find(page, Some(watch), from, HOVER_IF_NEEDED, deadline, None).await?;
                 now();
-                page.mouse(start, true).await?;
+                let (pressed, screen) = page.mouse_down(start).await?;
                 // As Playwright's dragTo, the drop target scrolls into view once the mouse is
                 // down, here only when it is off screen or covered. Neither engine starts an HTML
                 // drag after the page scrolled under the pressed mouse, so then a short move
                 // toward the target starts the drag first; a move that fails lets go where the
-                // mouse got to. The target is measured after the press, which may show it.
-                let ahead = find(page, Some(watch), to, AHEAD, deadline, None).await;
-                let [reached, x, y, wide, high]: [f64; 5] = match ahead {
-                    Ok(ahead) => ahead,
+                // mouse got to. The target is measured after the press, which may show it. All
+                // points from the press on are of the tab's visual viewport: in a frame the
+                // target goes where the frame shows it, or as far from the press as in the frame.
+                let aim = async {
+                    let [reached, x, y, wide, high, scale]: [f64; 6] =
+                        find(page, Some(watch), to, AHEAD, deadline, None).await?;
+                    // Placing that fails, as for a point the frame does not show, takes the
+                    // start move, and the scroll after it fails the step again where the frame
+                    // is gone; a navigation stops the step here.
+                    if reached == 1.0 {
+                        match page.place([x, y]).await {
+                            Ok(at) => return Ok((None, Some(at))),
+                            Err(Stop::Failed(_)) => {}
+                            Err(stop) => return Err(stop),
+                        }
+                    }
+                    let [wide, high, scale] = screen.unwrap_or([wide, high, scale]);
+                    let to = [pressed[0] + x - start[0], pressed[1] + y - start[1]];
+                    Ok((Some(toward(pressed, to, [wide, high], scale)), None))
+                };
+                let (begin, at) = match aim.await {
+                    Ok(aim) => aim,
                     Err(stop) => {
-                        let _ = page.mouse(start, false).await;
+                        let _ = page.mouse_up(pressed).await;
                         return Err(stop);
                     }
                 };
-                let begin = (reached == 0.0).then(|| toward(start, [x, y], [wide, high]));
-                let end =
-                    async || find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await;
-                page.drag(start, begin, end, deadline).await?;
+                let end = async || match at {
+                    Some(at) => Ok(at),
+                    None => {
+                        let at =
+                            find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await?;
+                        page.place(at).await
+                    }
+                };
+                page.drag(pressed, begin, end, deadline).await?;
             }
             Action::Pinch(target, scale) => {
                 let [x, y, ..]: [f64; 6] =
@@ -2369,28 +2392,32 @@ const HOVER: &str = "if (!shown(element)) return null;
 const HOVER_IF_NEEDED: &str = "if (!shown(element)) return null;
   return point(true);";
 
-/// Whether a drag goes to the element without a start move, 1, or 0 when `point(true)` would
-/// scroll at the top level: the element is off screen, covered or not shown yet. A frame, where
-/// `point(true)` always centres, takes no start move: its part on screen is unknown here. Then
-/// where its middle is now, on screen or off it, the middle of the screen for an element
-/// with no box yet, and the visual viewport's width and height, in its CSS pixels as `point()`
-/// gives them.
+/// Where a drag goes after the press without scrolling: 1 and the point `point(true)` gives
+/// when it would not scroll, the element's middle reachable in its document's viewport, which
+/// in a frame still has to show at the top. Otherwise 0, where its middle is now, on screen or
+/// off it, or the middle of the screen for an element not shown or with no box yet. Then the
+/// visual viewport's width, height and scale; points in its CSS pixels as `point()` gives them.
 const AHEAD: &str = "const view = visualViewport;
-  const reached = window !== window.top || (shown(element) && !!reach());
+  const at = shown(element) && reach();
+  if (at) return [1, ...at, view.width, view.height, view.scale];
   const box = element.getBoundingClientRect();
   const [x, y] = box.width === 0 && box.height === 0
     ? [view.width / 2, view.height / 2]
     : [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];
-  return [reached ? 1 : 0, x, y, view.width, view.height];";
+  return [0, x, y, view.width, view.height, view.scale];";
 
-/// How far the move that starts a drag goes on its longer axis: past the 40 pixels WebKit wants
-/// on one axis to drag a link, and the few it and Chromium want for other sources.
+/// How far the move that starts a drag goes on its longer axis, in CSS pixels and at least in
+/// pixels of the screen: past the 40 WebKit wants on one axis to drag a link, counted on the
+/// screen at a page's zoom, and the few it and Chromium want for other sources.
 const DRAG_START: f64 = 48.0;
 
 /// The point `DRAG_START` from `from` on the longer axis toward `to`, inside a viewport `wide`
-/// by `high`. When the screen's edge cuts that short, or `to` is `from`, the move goes toward
-/// the middle of the screen, else straight down, up, right or left, the first with the room.
-fn toward(from: [f64; 2], to: [f64; 2], [wide, high]: [f64; 2]) -> [f64; 2] {
+/// by `high` in CSS pixels at `scale`, the page's zoom; a zoom below 1 lengthens the move to
+/// `DRAG_START` pixels of the screen. When the screen's edge cuts that short, or `to` is
+/// `from`, the move goes toward the middle of the screen, else straight down, up, right or
+/// left, the first with the room.
+fn toward(from: [f64; 2], to: [f64; 2], [wide, high]: [f64; 2], scale: f64) -> [f64; 2] {
+    let length = DRAG_START / scale.clamp(0.05, 1.0);
     let inside = |[x, y]: [f64; 2]| {
         [x.clamp(0.0, (wide - 1.0).max(0.0)), y.clamp(0.0, (high - 1.0).max(0.0))]
     };
@@ -2400,10 +2427,9 @@ fn toward(from: [f64; 2], to: [f64; 2], [wide, high]: [f64; 2]) -> [f64; 2] {
         if longer == 0.0 {
             return from;
         }
-        inside([from[0] + dx / longer * DRAG_START, from[1] + dy / longer * DRAG_START])
+        inside([from[0] + dx / longer * length, from[1] + dy / longer * length])
     };
-    let far =
-        |at: &[f64; 2]| (at[0] - from[0]).abs().max((at[1] - from[1]).abs()) >= DRAG_START - 1.0;
+    let far = |at: &[f64; 2]| (at[0] - from[0]).abs().max((at[1] - from[1]).abs()) >= length - 1.0;
     let [x, y] = from;
     let ways =
         [to, [wide / 2.0, high / 2.0], [x, y + 1.0], [x, y - 1.0], [x + 1.0, y], [x - 1.0, y]];

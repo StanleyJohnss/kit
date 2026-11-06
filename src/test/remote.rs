@@ -1,6 +1,9 @@
-//! `kit test --on ALIAS`: uploads HEAD's tree to a temporary folder on another host and runs
-//! the stages there over ssh, each in a session of its own that a second ssh can stop.
+//! `kit test --on ALIAS`: uploads HEAD as a shallow git repository to a temporary folder on
+//! another host and runs the stages there over ssh, each in a session of its own that a second
+//! ssh can stop.
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -47,7 +50,7 @@ pub fn host(alias: &str, git: bool) -> Result<Host> {
     Ok(Host { alias: alias.to_owned(), ssh })
 }
 
-/// HEAD's tree unpacked on the host: `dir` holds `tree/` and the stages' pidfiles and HOMEs,
+/// HEAD checked out on the host: `dir` holds `tree/` and the stages' pidfiles and HOMEs,
 /// and goes when this is dropped, unless a stage there may still run.
 pub struct Upload<'a> {
     host: &'a Host,
@@ -58,6 +61,106 @@ pub struct Upload<'a> {
     pub head: String,
     /// A stage kit could not stop may still run in `dir`.
     running: AtomicBool,
+}
+
+/// The base the run compares with: its name as given and its merge base with HEAD.
+pub struct Base {
+    pub name: String,
+    pub merge_base: String,
+}
+
+/// The host's copy of the repository: the commits to pack, each with its whole tree, the
+/// options of its `git init` and the shell commands that set up its refs, origin and shallow
+/// commits.
+struct Copy {
+    commits: String,
+    init: String,
+    setup: String,
+}
+
+impl Copy {
+    /// HEAD and, for each of `bases`, every commit since its merge base with HEAD on both
+    /// sides, each with its whole tree, cut below the merge bases by `.git/shallow`; so `git
+    /// diff BASE...HEAD` and `git log` work there, and the pack holds about one tree and the
+    /// changes since.
+    fn of(repo: &Path, head: &str, bases: &[Base]) -> Result<Copy> {
+        let mut setup = String::new();
+        let mut listed = git(repo, &["rev-list", "--parents", "--no-walk", head])?;
+        let origin_head = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
+        let origin_head = origin_head.unwrap_or_default();
+        for base in bases {
+            let tip = format!("{}^{{commit}}", base.name);
+            let tip = git(repo, &["rev-parse", "--verify", "--quiet", &tip])?.trim().to_owned();
+            let parents = git(repo, &["rev-parse", &format!("{}^@", base.merge_base)])?;
+            let mut args = vec!["rev-list", "--parents", head, &tip, "--not"];
+            args.extend(parents.lines());
+            listed.push_str(&git(repo, &args)?);
+            let full = git(repo, &["rev-parse", "--symbolic-full-name", &base.name])?;
+            let full = full.trim();
+            if full.starts_with("refs/") && !full.contains('\n') {
+                let _ = write!(setup, "git update-ref {} {tip} && ", quote(full));
+                if origin_head.trim() == full {
+                    let full = quote(full);
+                    let _ = write!(setup, "git symbolic-ref refs/remotes/origin/HEAD {full} && ");
+                }
+            }
+        }
+        let commits: Vec<Vec<&str>> =
+            listed.lines().map(|line| line.split_whitespace().collect()).collect();
+        let shipped: HashSet<&str> =
+            commits.iter().filter_map(|line| line.first().copied()).collect();
+        let mut shallow: Vec<&str> = commits
+            .iter()
+            .filter(|line| line.iter().skip(1).any(|parent| !shipped.contains(parent)))
+            .map(|line| line[0])
+            .collect();
+        // A shallow clone here lists its own cut commits without parents.
+        let paths = git(repo, &["rev-parse", "--show-object-format", "--git-path", "shallow"])?;
+        let (format, path) = paths.trim().split_once('\n').unwrap_or_default();
+        let cut = std::fs::read_to_string(repo.join(path)).unwrap_or_default();
+        shallow.extend(cut.lines().filter(|commit| shipped.contains(commit)));
+        shallow.sort_unstable();
+        shallow.dedup();
+        if !shallow.is_empty() {
+            let _ = write!(setup, "printf '%s\\n' {} >.git/shallow && ", shallow.join(" "));
+        }
+        if let Ok(url) = git(repo, &["remote", "get-url", "origin"])
+            && shareable(url.trim())
+        {
+            let _ = write!(
+                setup,
+                "git config remote.origin.url {} && git config remote.origin.fetch \
+                 '+refs/heads/*:refs/remotes/origin/*' && ",
+                quote(url.trim())
+            );
+        }
+        match git(repo, &["symbolic-ref", "-q", "HEAD"]) {
+            Ok(branch) => {
+                let branch = quote(branch.trim());
+                let _ = write!(setup, "git symbolic-ref HEAD {branch} && ");
+                let _ = write!(setup, "git update-ref {branch} {head} && ");
+            }
+            Err(_) => {
+                let _ = write!(setup, "git update-ref --no-deref HEAD {head} && ");
+            }
+        }
+        // Also sha1, as the host's git may default to sha256.
+        let init = format!("--object-format={} ", quote(format));
+        let commits = shipped.into_iter().map(|commit| format!("{commit}\n")).collect();
+        Ok(Copy { commits, init, setup })
+    }
+}
+
+/// Whether origin's URL may go to the host: a login in a URL other than ssh may be a token,
+/// and one with a password stays here too.
+fn shareable(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else { return true };
+    let ssh = ["ssh", "git+ssh", "ssh+git"].iter().any(|ssh| scheme.eq_ignore_ascii_case(ssh));
+    // The last `@`, as a raw password may hold a `/`.
+    match rest.rsplit_once('@') {
+        Some((login, _)) => ssh && !login.contains(':'),
+        None => true,
+    }
 }
 
 impl Host {
@@ -80,36 +183,69 @@ impl Host {
         ssh
     }
 
-    /// Streams `git archive` of HEAD from `repo` into a new folder on the host, within
-    /// `timeout`; `project` is the project's folder below the repository root.
-    pub fn upload(&self, repo: &Path, project: &Path, timeout: Duration) -> Result<Upload<'_>> {
-        let head = git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+    /// Streams a pack of HEAD and the commits since its merge bases with `bases` into a new
+    /// git repository on the host and checks HEAD out there, within `timeout`;
+    /// `project` is the project's folder below the repository root.
+    pub fn upload(
+        &self,
+        repo: &Path,
+        project: &Path,
+        bases: &[Base],
+        timeout: Duration,
+    ) -> Result<Upload<'_>> {
         let started = Instant::now();
         let deadline = started + timeout;
-        let mut archive = Command::new("git");
-        archive.args(["archive", "--format=tar", &head]).current_dir(repo);
-        archive.stdin(Stdio::null()).stdout(Stdio::piped());
-        process::own_group(&mut archive);
-        let mut archive = archive.spawn().context("starting git archive")?;
-        let tar = archive.stdout.take().context("git archive without output")?;
+        let head = git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+        let copy = Copy::of(repo, &head, bases)?;
+        // rev-list reads the whole list before it writes, so the list goes in before the pack.
+        let mut list = Command::new("git");
+        list.args(["rev-list", "--objects", "--no-walk", "--stdin"]).current_dir(repo);
+        list.stdin(Stdio::piped()).stdout(Stdio::piped());
+        process::own_group(&mut list);
+        let mut list = list.spawn().context("starting git rev-list")?;
+        let fed = list.stdin.take().map(|mut input| input.write_all(copy.commits.as_bytes()));
+        let objects = list.stdout.take().context("git rev-list without output")?;
+        // The Command goes with this block, and with it kit's copy of rev-list's output, so
+        // rev-list gets a broken pipe as soon as pack-objects is gone.
+        let spawned = {
+            let mut pack = Command::new("git");
+            pack.args(["pack-objects", "--stdout", "-q"]).current_dir(repo);
+            pack.stdin(objects).stdout(Stdio::piped());
+            process::own_group(&mut pack);
+            pack.spawn()
+        };
+        let mut pack = match spawned {
+            Ok(pack) => pack,
+            Err(error) => {
+                process::finish(&mut list, started, started, Stop::Kill)?;
+                return Err(error).context("starting git pack-objects");
+            }
+        };
+        let stream = pack.stdout.take().context("git pack-objects without output")?;
         // First the tools the stages need on the host, which stop the upload when one is
         // missing. The folder's name comes next, after a marker that output of the login shell
-        // cannot fake by accident, so a tar that fails still leaves a folder kit removes.
-        let script = r#"for c in pkill pgrep setsid; do command -v $c >/dev/null || { echo KIT_MISSING=$c; exit 0; }; done; setsid -w true 2>/dev/null || { echo 'KIT_MISSING=setsid -w'; exit 0; }; t=${TMPDIR:-/tmp}; t=${t%/}; d=$(mktemp -d "$t/kit-test-XXXXXX") && printf 'KIT_DIR=%s\n' "$d" && mkdir "$d/tree" && tar -x -C "$d/tree""#;
+        // cannot fake by accident, so a pack that fails still leaves a folder kit removes.
+        let script = format!(
+            r#"for c in pkill pgrep setsid git; do command -v $c >/dev/null || {{ echo KIT_MISSING=$c; exit 0; }}; done; setsid -w true 2>/dev/null || {{ echo 'KIT_MISSING=setsid -w'; exit 0; }}; t=${{TMPDIR:-/tmp}}; t=${{t%/}}; d=$(mktemp -d "$t/kit-test-XXXXXX") && printf 'KIT_DIR=%s\n' "$d" && git init -q {}"$d/tree" && cd "$d/tree" && git index-pack --stdin >/dev/null && {}git reset -q --hard"#,
+            copy.init, copy.setup
+        );
         // The Command goes with this statement, and with it kit's copy of the pipe's read end,
         // so git gets a broken pipe as soon as ssh is gone.
         let spawned =
-            self.ssh(script).stdin(tar).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+            self.ssh(&script).stdin(stream).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
         let mut ssh = match spawned {
             Ok(ssh) => ssh,
             Err(error) => {
-                process::finish(&mut archive, started, started, Stop::Kill)?;
+                let packed = process::finish(&mut pack, started, started, Stop::Kill);
+                process::finish(&mut list, started, started, Stop::Kill)?;
+                packed?;
                 return Err(error).context("starting ssh");
             }
         };
         let (out, err) = (ssh.stdout.take().map(read_all), ssh.stderr.take().map(read_all));
         let sent = process::finish(&mut ssh, started, deadline, Stop::Kill);
-        let archived = process::finish(&mut archive, started, deadline, Stop::Kill);
+        let packed = process::finish(&mut pack, started, deadline, Stop::Kill);
+        let listed = process::finish(&mut list, started, deadline, Stop::Kill);
         let text = |read: Option<thread::JoinHandle<String>>| {
             read.and_then(|read| read.join().ok()).unwrap_or_default()
         };
@@ -119,9 +255,15 @@ impl Host {
         let running = AtomicBool::new(false);
         let mut upload = Upload { host: self, dir, root: String::new(), head, running };
         let (end, status, _) = sent?;
+        let (_, listed, _) = listed?;
         let alias = &self.alias;
         match end {
             End::Exited if status.success() => {}
+            // rev-list failed by itself, not of a pipe ssh broke, and the host then on what
+            // pack-objects made of its output.
+            End::Exited if listed.code().is_some_and(|code| code != 0) => {
+                bail!("git rev-list --objects {}: {listed}", upload.head)
+            }
             End::Exited => bail!("uploading to {alias}: ssh {status}: {}", text(err).trim()),
             End::TimedOut => bail!("uploading to {alias}: not done in {}s", timeout.as_secs()),
             End::Interrupted => bail!("interrupted"),
@@ -129,9 +271,15 @@ impl Host {
         if let Some(tool) = printed.lines().find_map(|line| line.strip_prefix("KIT_MISSING=")) {
             return Err(missing(format!("{alias} has no {tool}, which --on needs")));
         }
-        let (_, status, _) = archived?;
+        let (_, status, _) = packed?;
         if !status.success() {
-            bail!("git archive {}: {status}", upload.head);
+            bail!("git pack-objects {}: {status}", upload.head);
+        }
+        if !listed.success() {
+            bail!("git rev-list --objects {}: {listed}", upload.head);
+        }
+        if !matches!(fed, Some(Ok(()))) {
+            bail!("git rev-list --objects {}: its list of commits was cut short", upload.head);
         }
         if !removable(&upload.dir) {
             bail!("uploading to {alias}: the host printed {printed:?}, not a kit-test folder");

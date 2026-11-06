@@ -151,36 +151,48 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   starts. A timeout too large for the clock exits with 2 before anything starts, as it does in
   `kit shot` and `kit probe`.
 - `--on ALIAS` runs the stages on another host, an `~/.ssh/config` alias or `USER@HOST`. kit
-  streams `git archive` of HEAD into a new folder `${TMPDIR:-/tmp}/kit-test-XXXXXX/tree` there
-  within `--timeout`, prints `uploaded HEAD <sha12> to ALIAS:<folder>`, and runs each stage
-  over its own ssh in the project's folder of that tree, its output in the local log. Output
-  of the host's shell startup files lands in the logs too and does not disturb the upload.
-  Uncommitted changes stay here, with a warning, and the tree has no `.git`, so
-  `KIT_TEST_BASE` names a local commit only. Each stage runs in a session of its own, so the
-  host needs util-linux's `setsid -w` and `flock -w` (busybox's lack `-w`) and procps'
-  `pkill` and `pgrep`; the upload checks for `pkill`, `pgrep` and `setsid -w` and exits 3
-  naming the one missing. When the stage's shell exits, what it left anywhere in its session,
-  also in a process group of its own, gets SIGTERM, and SIGKILL if it is still there a second
-  later; then the shell writes the stage's status next to its pidfile. The stage's status is
-  the shell's: a stage killed by a signal reads `exit 137` and the like. After an ssh exit of
-  255, a dropped connection, kit asks the host once: a status written there is the stage's
-  result, and no pidfile and no status mean it never started. Otherwise, and on a timeout or
-  a signal, a second ssh sends the whole session SIGINT, SIGTERM at 3 s and SIGKILL at 5 s,
-  each while something of it is left, and the stage's shell leaves that to it. When the
-  session wrote no pidfile within 15 s, or that ssh or its pkill fails, kit warns that the
-  stage may still run and leaves the folder on the host with a warning naming it. Remote
-  stages take no test slots
-  here; `--jobs` still bounds them. `home = "temp"` makes `home-NAME` in the folder, with
-  `XDG_CACHE_HOME` and `XDG_STATE_HOME` from the host's environment or its real HOME. `lock =
-  "project"` runs the stage under `flock -w TIMEOUT` on `${TMPDIR:-/tmp}/kit-test-<hash>.lock`
-  on the host, and a lock that stays busy fails it with flock's exit 1. A picked stage with
-  `{port}`, `--on` outside git and an ALIAS ssh would read as an option exit 2; no ssh exits 3.
-  After the run kit removes the folder with `rm -rf`, only a path that is absolute and ends in
-  a `kit-test-` folder; a kit killed with SIGKILL leaves the folder and its running stages on
-  the host. The run's record names ALIAS as its `machine`, with the tree `clean`.
+  streams a git pack into a new repository `${TMPDIR:-/tmp}/kit-test-XXXXXX/tree` there and
+  checks HEAD out in it, all within `--timeout`, prints `uploaded HEAD <sha12> to
+  ALIAS:<folder>`, and runs each stage over its own ssh in the project's folder of that tree,
+  its output in the local log. Output of the host's shell startup files lands in the logs too
+  and does not disturb the upload. Uncommitted changes stay here, with a warning. The repository
+  is a shallow copy at the real HEAD SHA, on HEAD's branch (detached when HEAD is), with
+  origin's URL unless it holds a password, or a login in a URL with a scheme other than ssh,
+  which may be a token. It holds HEAD and, for `--base` and origin's default branch, whichever
+  resolve and also without `--changed`, their ref (`origin/main`, and `origin/HEAD` when the
+  local one points there) and every commit since their merge base with HEAD on both sides, each
+  with its whole tree; `.git/shallow` cuts the history below the merge bases and where a local
+  shallow clone ends. So `git diff origin/main...HEAD`, `git log` down to the merge base, `git
+  rev-parse HEAD` and `KIT_TEST_BASE` work there. The pack is about HEAD's tree plus what both
+  sides changed since the merge base: for acme-dashboard 315 MB, where `git archive` was 365 MB;
+  a branch far behind origin's default branch also ships what the default branch changed since.
+  The host's git checks HEAD out, with its own filters, so `export-ignore` and `export-subst` do
+  not apply and LFS files need git-lfs there. Each stage runs in a session of its own, so the
+  host needs util-linux's `setsid -w` and `flock -w` (busybox's lack `-w`) and procps' `pkill`
+  and `pgrep`; the upload checks for `pkill`, `pgrep`, `setsid -w` and `git` and exits 3 naming
+  the one missing. When the stage's shell exits, what it left anywhere in its session, also in a
+  process group of its own, gets SIGTERM, and SIGKILL if it is still there a second later; then
+  the shell writes the stage's status next to its pidfile. The stage's status is the shell's: a
+  stage killed by a signal reads `exit 137` and the like. After an ssh exit of 255, a dropped
+  connection, kit asks the host once: a status written there is the stage's result, and no
+  pidfile and no status mean it never started. Otherwise, and on a timeout or a signal, a second
+  ssh sends the whole session SIGINT, SIGTERM at 3 s and SIGKILL at 5 s, each while something of
+  it is left, and the stage's shell leaves that to it. When the session wrote no pidfile within
+  15 s, or that ssh or its pkill fails, kit warns that the stage may still run and leaves the
+  folder on the host with a warning naming it. Remote stages take no test slots here; `--jobs`
+  still bounds them. `home = "temp"` makes `home-NAME` in the folder, with `XDG_CACHE_HOME` and
+  `XDG_STATE_HOME` from the host's environment or its real HOME. `lock = "project"` runs the
+  stage under `flock -w TIMEOUT` on `${TMPDIR:-/tmp}/kit-test-<hash>.lock` on the host, and a
+  lock that stays busy fails it with flock's exit 1. A picked stage with `{port}`, `--on`
+  outside git and an ALIAS ssh would read as an option exit 2; no ssh exits 3. After the run kit
+  removes the folder with `rm -rf`, only a path that is absolute and ends in a `kit-test-`
+  folder; a kit killed with SIGKILL leaves the folder and its running stages on the host. The
+  run's record names ALIAS as its `machine`, with the tree `clean`.
 - Under a failed stage's line kit prints the first 10 lines of its log that report an error,
-  found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. A
-  stage that timed out prints them too; a log kit cannot read prints none.
+  found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. Style
+  findings take only the room the others leave, and kit stops reading the log after 10,010 of
+  them, so an error past those is not listed. A stage that timed out prints them too; a log
+  kit cannot read prints none.
 - `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
   `seconds`, `log`, `note` and, for a failed stage with error lines, `errors` (`line`,
   `text`).
