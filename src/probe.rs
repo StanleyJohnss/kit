@@ -407,7 +407,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
                 };
                 if args.ax || args.ax_root.is_some() {
-                    match ax::tree(page, args.ax_root.as_deref()).await? {
+                    match page.bounded(ax::tree(page, args.ax_root.as_deref())).await?? {
                         ax::Found::Tree(tree) => {
                             (report.ax, report.ax_cut) = (Some(tree.nodes), tree.cut);
                         }

@@ -18,6 +18,7 @@ use crate::output::usage;
 use crate::project::{Project, absolute};
 use crate::{tools, webkit};
 
+pub mod bound;
 pub mod cdp;
 pub mod clock;
 pub mod glob;
@@ -566,15 +567,15 @@ impl<'a> From<&'a browser::Browser> for Browser<'a> {
 
 impl Browser<'_> {
     /// A blank page in a fresh context, emulated as `view` and `setup`.
-    async fn page(self, view: View, setup: &Setup) -> Result<Page> {
+    pub async fn page(self, view: View, setup: &Setup) -> Result<Page> {
         match self {
             Browser::Chromium(browser) => {
                 let driver = Driver::Chromium(browser.page(view, setup).await?);
-                Ok(Page { driver, routes: Routing::default() })
+                Ok(Page { driver, routes: Routing::default(), bound: Default::default() })
             }
             Browser::Webkit(browser) => {
                 let driver = Driver::Webkit(browser.page(view, setup).await?);
-                Ok(Page { driver, routes: Routing::default() })
+                Ok(Page { driver, routes: Routing::default(), bound: Default::default() })
             }
         }
     }
@@ -645,6 +646,8 @@ pub struct Page {
     driver: Driver,
     /// The routes the steps gave the page, answered the same way in every engine.
     routes: Routing,
+    /// The time each call to the page gets.
+    bound: bound::Bound,
 }
 
 enum Driver {
@@ -723,83 +726,137 @@ impl Page {
         }
     }
 
+    /// Bounds each later call to the page by `deadline`, the end of the open or step that makes
+    /// it, for a command whose `--timeout` is `timeout` (`bound::Bound::run`).
+    pub fn bound(&self, deadline: Instant, timeout: Duration) {
+        self.bound.set(deadline, timeout);
+    }
+
+    /// Whether a call found the page hung, so that a stage after it needs a fresh tab.
+    pub fn broken(&self) -> bool {
+        self.bound.broken().is_some()
+    }
+
+    /// The routes the page has, in the order it got them, for a page that takes its place.
+    pub fn routes(&self) -> Vec<Arc<Route>> {
+        self.routes.routes()
+    }
+
+    /// Runs `call`, which talks to the page, within the time the page's bound gives it.
+    pub async fn bounded<T>(&self, call: impl Future<Output = T>) -> Result<T> {
+        let ping = async {
+            match &self.driver {
+                Driver::Chromium(tab) => drop(tab.evaluate("0".into()).await),
+                Driver::Webkit(tab) => drop(tab.evaluate("0".into()).await),
+            }
+        };
+        self.bound.run(call, ping).await
+    }
+
     /// Evaluates an expression in the current document and returns its value, or an error with
     /// whether the script may have run (`evaluate_reached`).
     pub async fn evaluate(&self, expression: String) -> Result<serde_json::Value, (Stop, bool)> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.evaluate(expression).await,
-            Driver::Webkit(tab) => tab.evaluate(expression).await,
+        if let Some(why) = self.bound.broken() {
+            return Err((Stop::Failed(anyhow!(why)), false));
         }
+        let evaluated = self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.evaluate(expression).await,
+                Driver::Webkit(tab) => tab.evaluate(expression).await,
+            }
+        });
+        evaluated.await.map_err(|error| (Stop::Failed(error), true))?
     }
 
     /// Sets `cookies` for the whole site of each one's URL, before the page loads.
     pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.set_cookies(cookies).await,
-            Driver::Webkit(tab) => tab.set_cookies(cookies).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.set_cookies(cookies).await,
+                Driver::Webkit(tab) => tab.set_cookies(cookies).await,
+            }
+        })
+        .await?
     }
 
     /// Opens `url`, and gives up waiting for its load at `deadline` without an error: the
     /// network-idle wait after it decides.
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.goto(url, deadline).await,
-            Driver::Webkit(tab) => tab.goto(url, deadline).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.goto(url, deadline).await,
+                Driver::Webkit(tab) => tab.goto(url, deadline).await,
+            }
+        })
+        .await?
     }
 
-    /// The main frame's document, or None when the page does not answer within the time left
-    /// to `deadline`, or within 10 s when less is left.
-    pub async fn shown(&self, deadline: Instant) -> Option<Result<Shown, Stop>> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.shown(deadline).await,
-            Driver::Webkit(tab) => tab.shown(deadline).await,
-        }
+    /// The main frame's document, or None when the page does not answer in the time its bound
+    /// gives the call; a hung page is broken then.
+    pub async fn shown(&self) -> Option<Result<Shown, Stop>> {
+        let shown = self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.shown().await,
+                Driver::Webkit(tab) => tab.shown(),
+            }
+        });
+        shown.await.ok().flatten()
     }
 
     /// Sets the viewport, screen and device pixel ratio to the view's.
     pub async fn resize(&self, view: View) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => Ok(tab.resize(view).await?),
-            Driver::Webkit(tab) => tab.resize(view).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => Ok(tab.resize(view).await?),
+                Driver::Webkit(tab) => tab.resize(view).await,
+            }
+        })
+        .await?
     }
 
     /// The pixels of `area` at the view's device pixel ratio, encoded as `grab` says.
     pub async fn capture(&self, area: Area, grab: Grab) -> Result<Vec<u8>, Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.capture(area, grab).await,
-            Driver::Webkit(tab) => tab.capture(area, grab).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.capture(area, grab).await,
+                Driver::Webkit(tab) => tab.capture(area, grab).await,
+            }
+        })
+        .await?
     }
 
     /// Clicks the left button at a point of the visual viewport, in CSS pixels.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => {
-                let [x, y] = tab.place([x, y]).await?;
-                tab.click(x, y).await
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => {
+                    let [x, y] = tab.place([x, y]).await?;
+                    tab.click(x, y).await
+                }
+                Driver::Webkit(tab) => {
+                    let [x, y] = tab.place([x, y]).await?;
+                    tab.click(x, y).await
+                }
             }
-            Driver::Webkit(tab) => {
-                let [x, y] = tab.place([x, y]).await?;
-                tab.click(x, y).await
-            }
-        }
+        })
+        .await?
     }
 
     /// Moves the mouse to a point of the visual viewport, in CSS pixels.
     pub async fn hover(&self, x: f64, y: f64) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => {
-                let [x, y] = tab.place([x, y]).await?;
-                tab.hover(x, y).await
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => {
+                    let [x, y] = tab.place([x, y]).await?;
+                    tab.hover(x, y).await
+                }
+                Driver::Webkit(tab) => {
+                    let [x, y] = tab.place([x, y]).await?;
+                    tab.hover(x, y).await
+                }
             }
-            Driver::Webkit(tab) => {
-                let [x, y] = tab.place([x, y]).await?;
-                tab.hover(x, y).await
-            }
-        }
+        })
+        .await?
     }
 
     /// Moves the mouse to a point of the visual viewport and presses the left button there
@@ -850,12 +907,15 @@ impl Page {
 
     /// Swipes a finger from `from` to `to`, points of the visual viewport.
     pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
-        let tab = match &self.driver {
-            Driver::Chromium(tab) => tab,
-            Driver::Webkit(tab) => return tab.swipe(from, to).await,
-        };
-        let (from, to) = (tab.place(from).await?, tab.place(to).await?);
-        tab.swipe(from, to).await
+        self.bounded(async {
+            let tab = match &self.driver {
+                Driver::Chromium(tab) => tab,
+                Driver::Webkit(tab) => return tab.swipe(from, to).await,
+            };
+            let (from, to) = (tab.place(from).await?, tab.place(to).await?);
+            tab.swipe(from, to).await
+        })
+        .await?
     }
 
     /// Pinches at a point of the visual viewport, zooming by `scale`. WebKit has no pinch
@@ -864,7 +924,7 @@ impl Page {
         let Driver::Chromium(tab) = &self.driver else {
             return Err(Stop::Failed(anyhow!("pinch works on Chromium only")));
         };
-        tab.pinch(tab.place(at).await?, scale).await
+        self.bounded(async { tab.pinch(tab.place(at).await?, scale).await }).await?
     }
 
     /// Runs the page's scripts and input in the document of the frame `frames` names, a frame
@@ -875,56 +935,74 @@ impl Page {
         frames: &[String],
         deadline: Instant,
     ) -> Result<InFrame<'_>, Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.enter(frames, deadline).await?,
-            Driver::Webkit(tab) => tab.enter(frames, deadline).await?,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.enter(frames, deadline).await,
+                Driver::Webkit(tab) => tab.enter(frames, deadline).await,
+            }
+        })
+        .await??;
         Ok(InFrame(self))
     }
 
     /// Sets `files`, absolute paths, as the files of the file input `expression` gives.
     pub async fn upload(&self, expression: String, files: Vec<String>) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.upload(expression, files).await,
-            Driver::Webkit(tab) => tab.upload(expression, files).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.upload(expression, files).await,
+                Driver::Webkit(tab) => tab.upload(expression, files).await,
+            }
+        })
+        .await?
     }
 
     /// Lets the page read and write the clipboard, in this document and later ones.
     pub async fn allow_clipboard(&self) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.allow_clipboard().await,
-            Driver::Webkit(tab) => tab.allow_clipboard().await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.allow_clipboard().await,
+                Driver::Webkit(tab) => tab.allow_clipboard().await,
+            }
+        })
+        .await?
     }
 
     /// Types `text` into the focused element as one input, as a paste or an IME does.
     pub async fn insert_text(&self, text: &str) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.insert_text(text).await,
-            Driver::Webkit(tab) => tab.insert_text(text).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.insert_text(text).await,
+                Driver::Webkit(tab) => tab.insert_text(text).await,
+            }
+        })
+        .await?
     }
 
     /// Presses `combo` in the focused element.
     pub async fn press(&self, combo: &input::Combo) -> Result<(), Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.press(combo).await,
-            Driver::Webkit(tab) => tab.press(combo).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.press(combo).await,
+                Driver::Webkit(tab) => tab.press(combo).await,
+            }
+        })
+        .await?
     }
 
     /// Reloads the page when `offset` is 0, or moves that many entries in its history (-1 is
     /// back). A move returns a script that is true once the page shows the entry, which tells a
     /// move within the document apart; a move to another document is a navigation of its own.
     pub async fn go(&self, offset: i64) -> Result<Option<String>, Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => Ok(tab.go(offset).await?.map(|url| {
-                let url = serde_json::Value::from(url);
-                format!("location.href === {url}")
-            })),
-            Driver::Webkit(tab) => tab.go(offset).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => Ok(tab.go(offset).await?.map(|url| {
+                    let url = serde_json::Value::from(url);
+                    format!("location.href === {url}")
+                })),
+                Driver::Webkit(tab) => tab.go(offset).await,
+            }
+        })
+        .await?
     }
 
     /// The engine the page runs in.
@@ -938,18 +1016,24 @@ impl Page {
     /// Adds a script that runs before the page's own in every later document, after the
     /// setup's, and returns its id for `remove_script`.
     pub async fn add_script(&self, source: String) -> Result<String> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.add_script(source).await,
-            Driver::Webkit(tab) => tab.add_script(source).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.add_script(source).await,
+                Driver::Webkit(tab) => tab.add_script(source).await,
+            }
+        })
+        .await?
     }
 
     /// Removes a script `add_script` added.
     pub async fn remove_script(&self, id: &str) -> Result<()> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.remove_script(id).await,
-            Driver::Webkit(tab) => tab.remove_script(id).await,
-        }
+        self.bounded(async {
+            match &self.driver {
+                Driver::Chromium(tab) => tab.remove_script(id).await,
+                Driver::Webkit(tab) => tab.remove_script(id).await,
+            }
+        })
+        .await?
     }
 
     /// Reports the main frame's documents, the requests and the page's errors to `net` until
@@ -1098,10 +1182,11 @@ impl Prelude {
         if let Some(sent) = self.sent.get() {
             let label = &self.entries[sent].0;
             return Err(Stop::Failed(anyhow!(
-                "[page] setup: {label}: the page reloaded, and kit does not send this request \
-                 again"
+                "[page] setup: {label}: kit sent this request in an earlier tab and does not \
+                 send it again"
             )));
         }
+        page.bound(deadline, self.timeout);
         let mut warnings = Vec::new();
         for (index, (label, entry)) in self.entries.iter().enumerate() {
             let prefix = format!("[page] setup: {label}");
@@ -1177,7 +1262,7 @@ impl Prelude {
         // A target that differs from the page shown only by its #fragment is opened anew, so
         // it reflects the setup rather than keeping the setup page's document.
         if !self.entries.is_empty() {
-            let shown = page.shown(deadline).await.and_then(Result::ok);
+            let shown = page.shown().await.and_then(Result::ok);
             if shown.is_some_and(|shown| same_document(&shown.url, &self.target)) {
                 page.goto("about:blank", deadline).await.map_err(Stop::Failed)?;
             }
@@ -1209,7 +1294,7 @@ async fn settled(page: &Page, watch: &Watch, deadline: Instant) -> Result<i32, S
             // The frame may show a new document before its events reach kit.
             Ok(status) if watch.pending().is_none() => {
                 let asked = Instant::now();
-                let Some(shown) = page.shown(deadline).await else {
+                let Some(shown) = page.shown().await else {
                     let (url, seconds) = (watch.load.bare_url(), asked.elapsed().as_secs());
                     return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
                 };
@@ -1291,6 +1376,7 @@ async fn open_with<T>(
     work: &impl AsyncFn(&Page, &Watch) -> Result<T, Stop>,
     follows: bool,
 ) -> Result<Visit<T>, Stop> {
+    page.bound(deadline, load.timeout);
     let net = Arc::new(Mutex::new(Net::default()));
     let _listening = page.listen(net.clone()).await?;
     let cookies = cookies_for(&load.setup, page.engine(), &load.url).map_err(Stop::Failed)?;
@@ -1298,7 +1384,7 @@ async fn open_with<T>(
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
     let asked = Instant::now();
-    let Some(shown) = page.shown(deadline).await else {
+    let Some(shown) = page.shown().await else {
         let (url, seconds) = (load.bare_url(), asked.elapsed().as_secs());
         return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
     };
@@ -1348,7 +1434,7 @@ async fn open_with<T>(
     };
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
-    let reloaded = match page.shown(deadline).await {
+    let reloaded = match page.shown().await {
         Some(Ok(shown)) => {
             let document = watch.document.lock().unwrap().0.clone();
             document != Some(shown.document)
@@ -1431,6 +1517,7 @@ impl Watch {
         if self.pending().is_none() {
             return Ok(false);
         }
+        page.bound(deadline, self.load.timeout);
         let (document, seen) = self.document.lock().unwrap().clone();
         let Some(document) = self.idle(Some(document), seen, deadline, "the new page").await?
         else {

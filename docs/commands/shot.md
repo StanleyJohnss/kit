@@ -367,7 +367,7 @@ The warnings on a file's line are page errors, console errors, horizontal overfl
 still busy at the timeout, fonts still loading then (kit gives them at least 5 seconds) and a
 page that stopped answering after the captures, so that a reload could not be ruled out. A
 page with no document by the timeout, a tab that stopped answering before the page opened
-(`URL stopped answering in Ns`), a page that failed to load (with Chromium's network error
+(`URL stopped answering in Ns`) or later (`the page stopped answering: no answer in Ns`), a page that failed to load (with Chromium's network error
 such as `net::ERR_EMPTY_RESPONSE`), a `--wait-for` element that does not show up, a
 `--wait-js` expression that throws or stays false, a
 `--selector` with no match or no size and a `--clip` box outside the page are errors: kit lists

@@ -187,7 +187,7 @@ impl Tab {
     }
 
     /// The document the current target's main frame shows, as kit last heard of it.
-    pub async fn shown(&self, _deadline: Instant) -> Option<Result<Shown, Stop>> {
+    pub fn shown(&self) -> Option<Result<Shown, Stop>> {
         let inner = self.state.lock();
         let document = inner.documents.get(inner.current.as_ref()?)?;
         Some(Ok(Shown { url: document.url.clone(), document: document.loader.clone() }))

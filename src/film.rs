@@ -590,7 +590,7 @@ async fn frame(
         clip: Some(Viewport::from(*stage)),
         ..Default::default()
     };
-    let data = page.cdp()?.execute(params).await?.result.data;
+    let data = page.bounded(page.cdp()?.execute(params)).await??.result.data;
     base64::engine::general_purpose::STANDARD
         .decode(AsRef::<str>::as_ref(&data))
         .map_err(|error| Stop::Failed(anyhow!("decoding the frame: {error}")))

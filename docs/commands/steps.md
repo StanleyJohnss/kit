@@ -99,7 +99,7 @@ The actions:
   http://localhost:4321/api/save 500`.
 - `js = "..."`: the body of an async function run in the page, with `kit.scheme` (`light` or
   `dark`), `kit.width`, `kit.height` and `kit.mobile`; `on-open` is the same. The step waits for the
-  function, and its exception fails the step. A value other than `undefined` prints on a line
+  function up to `--timeout`, and its exception fails the step. A value other than `undefined` prints on a line
   as JSON, `390px step 7 (js): {"rows":3}`, cut to 200 characters (whole with `--json`), so a
   step can act and then print what the page shows.
 - `click = "CSS"` clicks the middle of the first match once it is visible, enabled, scrolled
@@ -298,6 +298,13 @@ short: one that cuts `on-open`'s own script short, one that starts while the pag
 loads, and one that starts after the stage's last step and the wait for its navigation. The
 line names the URL and when it came, `the page navigated to http://localhost:4321/ during
 on-open after step 4 (click "a")`, and follows the stages that failed before it.
+
+A page that stopped answering (see "Common flags and files" in docs/commands.md) fails the step
+or `open` that found it, and the next stage opens in a fresh tab instead of waiting on the hung
+one. That tab gets the routes the old one had, `clipboard`, the last `clock` step's moment and
+`[page] setup` again, but not the cookies and storage the stages before left, and a warning
+says so: `warning 390px: step 5 (open "/feed"): the page stopped answering, so kit opened this
+in a fresh tab, without the cookies and storage of the stages before`.
 
 In the example appdock's invite form moves to the code page once its API answers:
 

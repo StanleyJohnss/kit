@@ -685,21 +685,18 @@ impl Tab {
         }
     }
 
-    /// The main frame's document, or None when the page does not answer by `deadline`, or in
-    /// 10 s when the work ran past it, as crops, steps and film frames may: a busy renderer
-    /// answers in that time. A hung one would otherwise hold the request for chromiumoxide's
-    /// request timeout, `--timeout` but at least 30 s, plus 5 s (`browser::attach`).
-    pub async fn shown(&self, deadline: Instant) -> Option<Result<Shown, Stop>> {
-        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(10));
-        match tokio::time::timeout(left, self.page.execute(GetFrameTreeParams::default())).await {
-            Ok(Ok(reply)) => {
+    /// The main frame's document, or None when the page does not answer within chromiumoxide's
+    /// request timeout; `Page::shown` bounds the wait by the visit's deadline.
+    pub async fn shown(&self) -> Option<Result<Shown, Stop>> {
+        match self.page.execute(GetFrameTreeParams::default()).await {
+            Ok(reply) => {
                 let frame = reply.result.frame_tree.frame;
                 let fragment = frame.url_fragment.as_deref().unwrap_or_default();
                 let url = format!("{}{fragment}", frame.url);
                 Some(Ok(Shown { url, document: frame.loader_id.inner().clone() }))
             }
-            Ok(Err(CdpError::Timeout)) | Err(_) => None,
-            Ok(Err(error)) => Some(Err(error.into())),
+            Err(CdpError::Timeout) => None,
+            Err(error) => Some(Err(error.into())),
         }
     }
 

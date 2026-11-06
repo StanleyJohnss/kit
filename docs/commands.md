@@ -129,9 +129,10 @@ transcript study AGENTS.md describes.
       last setup page only by its `#fragment`. `kit shot` runs the list before each capture's
       target, and with `--steps` once per tab before the first `open`; `kit probe` and
       `kit site check`, `--serve` included, before each page and width. When the page
-      reloads and kit starts over in a fresh tab, up to three attempts, the list runs again,
-      unless an attempt already sent a request other than `GET`, `HEAD` or `OPTIONS`: kit
-      sends such a request once and fails the capture instead.
+      reloads and kit starts over in a fresh tab, up to three attempts, or a `--steps` stage
+      opens in a fresh tab after the page stopped answering, the list runs again, unless an
+      earlier tab already sent a request other than `GET`, `HEAD` or `OPTIONS`: kit sends
+      such a request once and fails the capture instead.
 
     A value in `storage` or `cookies` that is not a string exits 2 naming its key, and so does
     a cookie Chromium would refuse on any origin: `;` or an ASCII control character (a tab
@@ -207,6 +208,13 @@ transcript study AGENTS.md describes.
 - Each command works in browser contexts of its own, a fresh one per page, and disposes them
   when it ends; it never closes the shared Chromium. A command that is killed outright loses
   its connection, and Chromium disposes its contexts by itself.
+- Each call kit makes to a page in Chromium or WebKit, such as a script, a capture or an input
+  event, gets what is left of the deadline of the load or step that makes it, and at least
+  `--timeout` held between 5 and 10 seconds, plus 1 second, so a page whose renderer hangs
+  costs a command little more than its `--timeout`. A call that runs out fails: with `the
+  browser did not answer in Ns` when the page still answers a trivial script within 1 more
+  second, and otherwise with `the page stopped answering: no answer in Ns`, which every later
+  call to that tab repeats at once.
 - Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds
