@@ -949,7 +949,8 @@ const PAUSE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 /// waits up to the deadline for `mergeable` and, since Gitea goes on reporting the old head's
 /// `mergeable` for a moment after a push and then answers the merge with 405 "Please try
 /// again later" while it checks the new head, retries the merge on that answer, reading the
-/// PR again each time. A head other than `head` stops it; any other error fails at once.
+/// PR again each time. A head other than `head`, or a PR merged or closed meanwhile, stops it;
+/// any other error fails at once.
 fn merge_when_ready(
     args: &MergeArgs,
     head: &str,
