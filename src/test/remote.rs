@@ -1,6 +1,8 @@
 //! `kit test --on ALIAS`: uploads HEAD's tree to a temporary folder on another host and runs
 //! the stages there over ssh, each in a session of its own that a second ssh can stop.
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -60,6 +62,104 @@ pub struct Upload<'a> {
     running: AtomicBool,
 }
 
+/// The base the run compares with: its name as given and its merge base with HEAD.
+pub struct Base {
+    pub name: String,
+    pub merge_base: String,
+}
+
+/// The host's copy of the repository: the objects to pack, as `git rev-list --objects` lists
+/// them, and the shell commands that set up its refs, origin and shallow commits.
+struct Copy {
+    objects: Vec<u8>,
+    setup: String,
+}
+
+impl Copy {
+    /// HEAD alone, or with `base` every commit since the merge base on both sides, each with
+    /// its whole tree, cut below the merge base by `.git/shallow`; so `git diff BASE...HEAD`
+    /// and `git log` work there, and the pack holds about one tree and the changes since.
+    fn of(repo: &Path, head: &str, base: Option<&Base>) -> Result<Copy> {
+        let mut setup = String::new();
+        let listed = match base {
+            None => git(repo, &["rev-list", "--parents", "--no-walk", head])?,
+            Some(base) => {
+                let tip = format!("{}^{{commit}}", base.name);
+                let tip = git(repo, &["rev-parse", "--verify", "--quiet", &tip])?.trim().to_owned();
+                let parents = git(repo, &["rev-parse", &format!("{}^@", base.merge_base)])?;
+                let mut args = vec!["rev-list", "--parents", head, &tip, "--not"];
+                args.extend(parents.lines());
+                let listed = git(repo, &args)?;
+                let full = git(repo, &["rev-parse", "--symbolic-full-name", &base.name])?;
+                let full = full.trim();
+                if full.starts_with("refs/") && !full.contains('\n') {
+                    let _ = write!(setup, "git update-ref {} {tip} && ", quote(full));
+                    let origin = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
+                    if origin.is_ok_and(|origin| origin.trim() == full) {
+                        let _ = write!(
+                            setup,
+                            "git symbolic-ref refs/remotes/origin/HEAD {} && ",
+                            quote(full)
+                        );
+                    }
+                }
+                listed
+            }
+        };
+        let commits: Vec<Vec<&str>> =
+            listed.lines().map(|line| line.split_whitespace().collect()).collect();
+        let shipped: HashSet<&str> =
+            commits.iter().filter_map(|line| line.first().copied()).collect();
+        let shallow: Vec<&str> = commits
+            .iter()
+            .filter(|line| line.iter().skip(1).any(|parent| !shipped.contains(parent)))
+            .map(|line| line[0])
+            .collect();
+        if !shallow.is_empty() {
+            let _ = write!(setup, "printf '%s\\n' {} >.git/shallow && ", shallow.join(" "));
+        }
+        if let Ok(url) = git(repo, &["remote", "get-url", "origin"]) {
+            let _ = write!(
+                setup,
+                "git config remote.origin.url {} && git config remote.origin.fetch \
+                 '+refs/heads/*:refs/remotes/origin/*' && ",
+                quote(url.trim())
+            );
+        }
+        match git(repo, &["symbolic-ref", "-q", "HEAD"]) {
+            Ok(branch) => {
+                let branch = quote(branch.trim());
+                let _ = write!(setup, "git symbolic-ref HEAD {branch} && ");
+                let _ = write!(setup, "git update-ref {branch} {head} && ");
+            }
+            Err(_) => {
+                let _ = write!(setup, "git update-ref --no-deref HEAD {head} && ");
+            }
+        }
+        let list: Vec<&str> = shipped.into_iter().collect();
+        let objects = git_input(repo, &["rev-list", "--objects", "--no-walk", "--stdin"], list)?;
+        Ok(Copy { objects, setup })
+    }
+}
+
+/// Runs git in `repo` with `lines` on its input, and returns its output.
+fn git_input(repo: &Path, args: &[&str], lines: Vec<&str>) -> Result<Vec<u8>> {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(repo);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().context("running git")?;
+    let mut input = child.stdin.take().context("git without input")?;
+    let text = lines.join("\n") + "\n";
+    let feed = thread::spawn(move || input.write_all(text.as_bytes()));
+    let output = child.wait_with_output().context("running git")?;
+    let fed = feed.join();
+    if !output.status.success() || !matches!(fed, Ok(Ok(()))) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git {}: {}", args.join(" "), stderr.trim());
+    }
+    Ok(output.stdout)
+}
+
 impl Host {
     /// Refuses a picked stage with `{port}`: kit cannot reserve a port on the host.
     pub fn check(&self, stages: &[&Stage]) -> Result<()> {
@@ -80,36 +180,52 @@ impl Host {
         ssh
     }
 
-    /// Streams `git archive` of HEAD from `repo` into a new folder on the host, within
-    /// `timeout`; `project` is the project's folder below the repository root.
-    pub fn upload(&self, repo: &Path, project: &Path, timeout: Duration) -> Result<Upload<'_>> {
+    /// Streams a pack of HEAD, and with `base` the commits since its merge base on both sides,
+    /// into a new git repository on the host and checks HEAD out there, within `timeout`;
+    /// `project` is the project's folder below the repository root.
+    pub fn upload(
+        &self,
+        repo: &Path,
+        project: &Path,
+        base: Option<&Base>,
+        timeout: Duration,
+    ) -> Result<Upload<'_>> {
         let head = git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+        let copy = Copy::of(repo, &head, base)?;
         let started = Instant::now();
         let deadline = started + timeout;
-        let mut archive = Command::new("git");
-        archive.args(["archive", "--format=tar", &head]).current_dir(repo);
-        archive.stdin(Stdio::null()).stdout(Stdio::piped());
-        process::own_group(&mut archive);
-        let mut archive = archive.spawn().context("starting git archive")?;
-        let tar = archive.stdout.take().context("git archive without output")?;
+        let mut pack = Command::new("git");
+        pack.args(["pack-objects", "--stdout", "-q"]).current_dir(repo);
+        pack.stdin(Stdio::piped()).stdout(Stdio::piped());
+        process::own_group(&mut pack);
+        let mut pack = pack.spawn().context("starting git pack-objects")?;
+        let mut objects = pack.stdin.take().context("git pack-objects without input")?;
+        let list = copy.objects;
+        // A thread, as git may write the pack before it has read the whole list.
+        let feed = thread::spawn(move || objects.write_all(&list));
+        let stream = pack.stdout.take().context("git pack-objects without output")?;
         // First the tools the stages need on the host, which stop the upload when one is
         // missing. The folder's name comes next, after a marker that output of the login shell
-        // cannot fake by accident, so a tar that fails still leaves a folder kit removes.
-        let script = r#"for c in pkill pgrep setsid; do command -v $c >/dev/null || { echo KIT_MISSING=$c; exit 0; }; done; setsid -w true 2>/dev/null || { echo 'KIT_MISSING=setsid -w'; exit 0; }; t=${TMPDIR:-/tmp}; t=${t%/}; d=$(mktemp -d "$t/kit-test-XXXXXX") && printf 'KIT_DIR=%s\n' "$d" && mkdir "$d/tree" && tar -x -C "$d/tree""#;
+        // cannot fake by accident, so a pack that fails still leaves a folder kit removes.
+        let script = format!(
+            r#"for c in pkill pgrep setsid git; do command -v $c >/dev/null || {{ echo KIT_MISSING=$c; exit 0; }}; done; setsid -w true 2>/dev/null || {{ echo 'KIT_MISSING=setsid -w'; exit 0; }}; t=${{TMPDIR:-/tmp}}; t=${{t%/}}; d=$(mktemp -d "$t/kit-test-XXXXXX") && printf 'KIT_DIR=%s\n' "$d" && git init -q "$d/tree" && cd "$d/tree" && git index-pack --stdin >/dev/null && {}git reset -q --hard"#,
+            copy.setup
+        );
         // The Command goes with this statement, and with it kit's copy of the pipe's read end,
         // so git gets a broken pipe as soon as ssh is gone.
         let spawned =
-            self.ssh(script).stdin(tar).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+            self.ssh(&script).stdin(stream).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
         let mut ssh = match spawned {
             Ok(ssh) => ssh,
             Err(error) => {
-                process::finish(&mut archive, started, started, Stop::Kill)?;
+                process::finish(&mut pack, started, started, Stop::Kill)?;
                 return Err(error).context("starting ssh");
             }
         };
         let (out, err) = (ssh.stdout.take().map(read_all), ssh.stderr.take().map(read_all));
         let sent = process::finish(&mut ssh, started, deadline, Stop::Kill);
-        let archived = process::finish(&mut archive, started, deadline, Stop::Kill);
+        let packed = process::finish(&mut pack, started, deadline, Stop::Kill);
+        let fed = feed.join();
         let text = |read: Option<thread::JoinHandle<String>>| {
             read.and_then(|read| read.join().ok()).unwrap_or_default()
         };
@@ -129,9 +245,12 @@ impl Host {
         if let Some(tool) = printed.lines().find_map(|line| line.strip_prefix("KIT_MISSING=")) {
             return Err(missing(format!("{alias} has no {tool}, which --on needs")));
         }
-        let (_, status, _) = archived?;
+        let (_, status, _) = packed?;
         if !status.success() {
-            bail!("git archive {}: {status}", upload.head);
+            bail!("git pack-objects {}: {status}", upload.head);
+        }
+        if !matches!(fed, Ok(Ok(()))) {
+            bail!("git pack-objects {}: its list of objects was cut short", upload.head);
         }
         if !removable(&upload.dir) {
             bail!("uploading to {alias}: the host printed {printed:?}, not a kit-test folder");

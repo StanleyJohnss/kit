@@ -414,9 +414,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let before = if project.git { checks::state(project.repo_root()).ok() } else { None };
     // The commit `--changed` diffs against.
     let mut diffed = None;
+    // The base and merge base the copy that `--on` uploads holds.
+    let mut compared = None;
     if args.changed {
         let (base, merge_base, files) = changed(root, args.base.as_deref())?;
-        diffed = Some(merge_base);
+        diffed = Some(merge_base.clone());
+        compared = Some(remote::Base { name: base.clone(), merge_base });
         if files.is_empty() {
             return nothing(format!("no changes against {base}"));
         }
@@ -477,7 +480,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let upload = match &host {
         Some(host) => {
             let timeout = Duration::from_secs(args.timeout.unwrap_or(TIMEOUT));
-            let upload = host.upload(project.repo_root(), &project.dir, timeout)?;
+            // Without `--changed` the copy still holds the base when it resolves, for stages
+            // that diff against it themselves.
+            let compared = compared.or_else(|| {
+                let name = match &args.base {
+                    Some(base) => base.clone(),
+                    None => default_branch(root).ok()?,
+                };
+                let merge_base = git(root, &["merge-base", "HEAD", &name]).ok()?;
+                Some(remote::Base { name, merge_base: merge_base.trim().to_owned() })
+            });
+            let (repo, folder) = (project.repo_root(), &project.dir);
+            let upload = host.upload(repo, folder, compared.as_ref(), timeout)?;
             if !ctx.json {
                 println!(
                     "uploaded HEAD {} to {}:{}",
