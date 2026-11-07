@@ -74,15 +74,30 @@ impl Repo {
 
     /// Every page of a list `endpoint`, which already has a query string.
     pub fn pages<T: DeserializeOwned>(&self, endpoint: &str) -> Result<Vec<T>> {
+        self.pages_up_to(endpoint, None, |_| true)
+    }
+
+    /// The items of a list `endpoint` that `keep` accepts, page by page in the server's order,
+    /// until `limit` of them are in hand; the pages are `limit` items long when that is under 50.
+    pub fn pages_up_to<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        limit: Option<usize>,
+        keep: impl Fn(&T) -> bool,
+    ) -> Result<Vec<T>> {
+        let size = limit.map_or(50, |n| n.clamp(1, 50));
         let mut all = Vec::new();
         for page in 1.. {
-            let list = self.get(&format!("{endpoint}&limit=50&page={page}"))?;
+            let list = self.get(&format!("{endpoint}&limit={size}&page={page}"))?;
             let items: Vec<T> =
                 serde_json::from_value(list).with_context(|| format!("reading {endpoint}"))?;
             if items.is_empty() {
                 break;
             }
-            all.extend(items);
+            all.extend(items.into_iter().filter(&keep));
+            if limit.is_some_and(|n| all.len() >= n) {
+                break;
+            }
         }
         Ok(all)
     }
@@ -528,7 +543,7 @@ impl CloseComment {
 
 /// The text of an optional `--body TEXT` or `FILE`, which clap keeps from coming both. A body
 /// that is blank, or a lone `--flag` that took a forgotten value's place, exits 2 before any
-/// write; a file is taken as it is.
+/// write; a blank file does too.
 pub fn optional_text(body: Option<String>, file: Option<&Path>) -> Result<Option<String>> {
     match (body, file) {
         (Some(text), _) => {
@@ -545,9 +560,19 @@ pub fn optional_text(body: Option<String>, file: Option<&Path>) -> Result<Option
             }
             Ok(Some(text))
         }
-        (None, Some(file)) => read_text(file).map(Some),
+        (None, Some(file)) => read_body_file(file).map(Some),
         (None, None) => Ok(None),
     }
+}
+
+/// The text of a `--body-file`; exit 2 when the file is missing or blank, which would wipe the
+/// body or file an empty one.
+pub fn read_body_file(file: &Path) -> Result<String> {
+    let text = read_text(file)?;
+    if text.trim().is_empty() {
+        return Err(usage(format!("{}: the body file is empty", file.display())));
+    }
+    Ok(text)
 }
 
 /// The long options of `kit pr update` and `kit issue edit`, global ones included.
@@ -560,6 +585,8 @@ const OPTIONS: &[&str] = &[
     "--title",
     "--replace",
     "--tick",
+    "--old-file",
+    "--new-file",
     "--json",
     "--project",
     "--help",
@@ -576,12 +603,74 @@ pub fn replace_once(body: &str, old: &str, new: &str, number: u64) -> Result<Str
     }) {
         return Err(usage(format!("--replace takes OLD and NEW, and {option:?} is an option")));
     }
-    match body.matches(old).count() {
-        _ if old.is_empty() => Err(usage("--replace: OLD is empty")),
-        1 => Ok(body.replacen(old, new, 1)),
-        0 => Err(usage(format!("--replace: #{number} has no {old:?}"))),
-        n => Err(usage(format!("--replace: {old:?} is in #{number} {n} times"))),
+    replace_in(body, old, new, number, "--replace")
+}
+
+/// `body` with the one occurrence of the text in `old_file` replaced by the text in `new_file`.
+/// Every trailing newline and carriage return of either file is dropped, as `$(cat FILE)` drops
+/// the newlines. Returns the new body and the sizes in bytes of the two texts.
+pub fn replace_files(
+    body: &str,
+    old_file: &Path,
+    new_file: &Path,
+    number: u64,
+) -> Result<(String, usize, usize)> {
+    let trim = |text: String| text.trim_end_matches(['\n', '\r']).to_owned();
+    let old = trim(read_text(old_file)?);
+    let new = trim(read_text(new_file)?);
+    let body = replace_in(body, &old, &new, number, "--old-file")?;
+    Ok((body, old.len(), new.len()))
+}
+
+/// `text` cut to its first non-blank line and 60 characters, quoted, for a message; blank lines
+/// before that line are counted, since they are what a near miss often turns on.
+fn glimpse(text: &str) -> String {
+    let mut lines = text.trim_end().lines().peekable();
+    let mut blank = 0;
+    while lines.next_if(|line| line.trim().is_empty()).is_some() {
+        blank += 1;
     }
+    let first = lines.next().unwrap_or_default();
+    let cut: String = first.chars().take(60).collect();
+    let more = cut.len() < first.len() || lines.next().is_some();
+    let dots = if more { "..." } else { "" };
+    let blanks = match blank {
+        0 => String::new(),
+        1 => " (OLD starts with 1 blank line)".to_owned(),
+        n => format!(" (OLD starts with {n} blank lines)"),
+    };
+    format!("{cut:?}{dots}{blanks}")
+}
+
+/// `body` with the one occurrence of `old` replaced by `new`: the line ending of the body (CRLF
+/// when it holds `\r\n`, else LF) is given to `old` and `new`, so a body Gitea keeps with CRLF
+/// (one edited in the web editor) is found by an `old` with LF, and the reverse. Only the matched
+/// bytes change. A body with mixed endings may not match a multi-line `old`.
+fn replace_in(body: &str, old: &str, new: &str, number: u64, flag: &str) -> Result<String> {
+    if old.is_empty() {
+        return Err(usage(format!("{flag}: OLD is empty")));
+    }
+    let ending = |text: &str| {
+        let lf = text.replace("\r\n", "\n");
+        if body.contains("\r\n") { lf.replace('\n', "\r\n") } else { lf }
+    };
+    let (old, new) = (ending(old), ending(new));
+    match body.matches(old.as_str()).count() {
+        0 => {}
+        1 => return Ok(body.replacen(old.as_str(), &new, 1)),
+        n => return Err(usage(format!("{flag}: {} is in #{number} {n} times", glimpse(&old)))),
+    }
+    // The first line of OLD may be there while a later one differs.
+    let blank = old.lines().take_while(|line| line.trim().is_empty()).count();
+    let first = old.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
+    let near = (old.contains('\n') && !first.is_empty())
+        .then(|| body.lines().position(|line| line.contains(first)))
+        .flatten();
+    let hint = near.map_or(String::new(), |at| {
+        let rest = if blank == 0 { ", the rest differs" } else { "" };
+        format!(" (its first line is on line {}{rest})", at + 1)
+    });
+    Err(usage(format!("{flag}: #{number} has no {}{hint}", glimpse(&old))))
 }
 
 #[cfg(test)]
