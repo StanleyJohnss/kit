@@ -127,9 +127,9 @@ the affected tests. Fresh numbers come from `kit sessions`.
 - docs/commands.md holds what the commands share and an index of docs/commands/, one file per
   command. A doc stays under 40,000 bytes and this file under 10,000 (`kit test` stage `docs`):
   split a doc by topic rather than raise a limit.
-- A new or changed command or flag goes into the skill text, `src/skill.md`, which `kit skill`
-  prints, in the PR that makes it, instead of into agent-config; `cargo test` fails on a
-  command or flag the text lacks.
+- A new or changed command or flag goes into its sheet, `src/skill/<command>.md`, which
+  `kit skill COMMAND` prints, in the PR that makes it, instead of into agent-config;
+  `cargo test` fails on a command or flag the sheet and the core lack.
 - The check of kit's adoption against the 2026-10-29 baseline is #234, due on 2026-11-12.
 
 ## Code
