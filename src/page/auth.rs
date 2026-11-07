@@ -44,10 +44,9 @@ impl Stored {
         let Some(domain) = self.domain.strip_prefix('.') else {
             return host.eq_ignore_ascii_case(&self.domain);
         };
-        host.eq_ignore_ascii_case(domain)
-            || host.len() > domain.len()
-                && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain)
-                && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+        // Lower case on both sides and `ends_with`, so a non-ASCII name splits no character.
+        let (host, domain) = (host.to_ascii_lowercase(), domain.to_ascii_lowercase());
+        host == domain || host.ends_with(&format!(".{domain}"))
     }
 }
 
@@ -66,6 +65,8 @@ pub struct Auth {
     targets: Vec<url::Url>,
     /// The hosts the run's steps open besides the targets'.
     opened: Vec<String>,
+    /// The origins of the pages the run's steps open, ports included.
+    opened_origins: Vec<String>,
     /// localStorage items, each origin's.
     storage: Storage,
 }
@@ -86,6 +87,7 @@ pub fn read(flag: &Flag) -> Result<Option<Auth>> {
         plain: Vec::new(),
         targets: Vec::new(),
         opened: Vec::new(),
+        opened_origins: Vec::new(),
         storage: Vec::new(),
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
@@ -394,6 +396,246 @@ fn netscape(
     Ok(())
 }
 
+/// Where a `save-auth = "FILE"` step writes `path`, which joins the steps file's folder and
+/// FILE as written (`given`): the file in its folder, the folder's links resolved. The rename
+/// that writes it replaces a link at `path` rather than follow it, so that place is the one
+/// checked. A FILE that names no file (empty, `.`, `..`, a trailing `/` or an existing folder),
+/// a missing folder, or a repository that does not ignore the file or kit's temporary file
+/// next to it, is refused.
+pub(crate) fn save_target(path: &Path, given: &str) -> Result<PathBuf, Unasked> {
+    let refused = |why: String| Unasked { missing: false, why };
+    let last = given.rsplit('/').next().unwrap_or_default();
+    let name = path.file_name().filter(|_| !matches!(last, "" | "." | ".."));
+    let name = name.ok_or_else(|| refused("expected the path of a file".into()))?;
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = std::fs::canonicalize(dir)
+        .map_err(|error| refused(format!("{}: {error}", dir.display())))?;
+    let target = dir.join(name);
+    if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+        return Err(refused("a folder: expected the path of a file".into()));
+    }
+    ignored_in(&dir, name.to_str())?;
+    temp_ignored(&dir, &format!(".kit-{}-0.tmp", std::process::id()))?;
+    Ok(target)
+}
+
+/// Refuses a folder where git would not ignore kit's temporary file `name`, which holds the
+/// session until it is renamed and stays if kit is killed before.
+fn temp_ignored(dir: &Path, name: &str) -> Result<(), Unasked> {
+    ignored_in(dir, Some(name)).map_err(|unasked| match unasked.missing {
+        true => unasked,
+        false => Unasked {
+            missing: false,
+            why: format!(
+                "git does not ignore kit's temporary file {name} next to it; keep session \
+                 files in a folder git ignores, such as runtime/ or the job's tmp folder"
+            ),
+        },
+    })
+}
+
+/// The localStorage items of the top document's origin, as the page read them.
+pub struct Local {
+    pub origin: String,
+    pub items: Vec<(String, String)>,
+}
+
+/// The cookies a browser lists for a tab's context that belong to the run's session hosts
+/// `hosts` and their site family, as `Auth::bound` says: Chromium's `Network.getAllCookies`,
+/// expiry in seconds, or WebKit's `Playwright.getAllCookies`, in milliseconds; -1 or `session`
+/// for a session cookie. Other sites' cookies, as a third-party frame's, are left out and
+/// counted, and so are opaque partitioned ones and those partitioned under another site; a
+/// cookie partitioned under a session site is saved as a plain one, unless the same cookie
+/// is there unpartitioned too. Messages name a cookie's place, never its name or value.
+pub fn listed(cookies: &Value, engine: Engine, hosts: &[String]) -> Result<(Vec<Cookie>, usize)> {
+    let Some(cookies) = cookies.as_array() else {
+        return Err(anyhow!("{} listed no cookies", engine.name()));
+    };
+    let sessions = || hosts.iter().map(String::as_str);
+    // Each kept cookie and whether it was partitioned.
+    let mut kept: Vec<(Cookie, bool)> = Vec::new();
+    let mut left = 0;
+    for (index, cookie) in cookies.iter().enumerate() {
+        let text = |key: &str| cookie.get(key).and_then(Value::as_str).map(str::to_owned);
+        let flag = |key: &str| cookie.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let (Some(name), Some(value), Some(domain)) = (text("name"), text("value"), text("domain"))
+        else {
+            return Err(anyhow!(
+                "{} listed cookie {index} without a name, value or domain",
+                engine.name()
+            ));
+        };
+        // A partition key is a string in older Chromium, an object of the top-level site and
+        // whether a cross-site frame sits above the cookie's in newer ones.
+        let key = cookie.get("partitionKey").filter(|key| !key.is_null());
+        let own = key.is_none_or(|key| {
+            let site = key.as_str().or_else(|| key["topLevelSite"].as_str());
+            let site = site.and_then(|site| url::Url::parse(site).ok());
+            key["hasCrossSiteAncestor"].as_bool() != Some(true)
+                && site.is_some_and(|site| site.host_str().is_some_and(|s| family(sessions(), s)))
+        });
+        if !own || flag("partitionKeyOpaque") || !family(sessions(), &domain) {
+            left += 1;
+            continue;
+        }
+        let scale = match engine {
+            Engine::Chromium => 1.0,
+            Engine::Webkit => 1000.0,
+        };
+        let expires =
+            cookie.get("expires").and_then(Value::as_f64).filter(|expires| *expires > 0.0);
+        // WebKit may list a plain cookie as SameSite None, which `--auth` takes only as Secure.
+        let same_site = match cookie.get("sameSite").and_then(Value::as_str) {
+            Some("Strict") => Some("Strict"),
+            Some("None") if flag("secure") => Some("None"),
+            Some("Lax") => Some("Lax"),
+            _ => None,
+        };
+        let cookie = Cookie {
+            url: String::new(),
+            domain: Some(domain),
+            path: text("path").unwrap_or_else(|| "/".into()),
+            name,
+            value,
+            secure: flag("secure"),
+            http_only: flag("httpOnly"),
+            expires: expires.filter(|_| !flag("session")).map(|expires| expires / scale),
+            same_site,
+        };
+        let same = |(other, _): &(Cookie, bool)| {
+            (&other.name, &other.domain, &other.path)
+                == (&cookie.name, &cookie.domain, &cookie.path)
+        };
+        match kept.iter().position(same) {
+            // The unpartitioned cookie wins over a partitioned one of the same name and place.
+            Some(at) if kept[at].1 && key.is_none() => {
+                kept[at] = (cookie, false);
+                left += 1;
+            }
+            Some(_) => left += 1,
+            None => kept.push((cookie, key.is_some())),
+        }
+    }
+    Ok((kept.into_iter().map(|(cookie, _)| cookie).collect(), left))
+}
+
+/// A session a `save-auth` step gathered, kept in memory until its view ends well: the file's
+/// bytes and the line that says what it holds, without a name or value.
+pub struct Saved {
+    bytes: Vec<u8>,
+    pub line: String,
+}
+
+/// `cookies` and `local` as Playwright's storage state, and the line `4 cookies for a.test,
+/// localStorage of https://a.test, 2 cookies of other sites or frames left out`. A tab with
+/// nothing to save fails, since `--auth` would refuse the file.
+pub fn gather(cookies: &[Cookie], left: usize, local: Option<&Local>) -> Result<Saved> {
+    let local = local.filter(|local| !local.items.is_empty());
+    if cookies.is_empty() && local.is_none() {
+        return Err(anyhow!(
+            "the page has no cookies or localStorage to save: wait for the signed-in page first"
+        ));
+    }
+    let listed: Vec<Value> = (cookies.iter())
+        .map(|cookie| {
+            serde_json::json!({
+                "name": cookie.name,
+                "value": cookie.value,
+                "domain": cookie.domain.clone().unwrap_or_default(),
+                "path": cookie.path,
+                "expires": cookie.expires.unwrap_or(-1.0),
+                "httpOnly": cookie.http_only,
+                "secure": cookie.secure,
+                "sameSite": cookie.same_site.unwrap_or("Lax"),
+            })
+        })
+        .collect();
+    let origins: Vec<Value> = (local.iter())
+        .map(|local| {
+            let items = local.items.iter();
+            let items: Vec<Value> = items
+                .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                .collect();
+            serde_json::json!({ "origin": local.origin, "localStorage": items })
+        })
+        .collect();
+    let state = serde_json::json!({ "cookies": listed, "origins": origins });
+    let mut bytes = serde_json::to_vec_pretty(&state)?;
+    bytes.push(b'\n');
+    let mut hosts: Vec<&str> = Vec::new();
+    for cookie in cookies {
+        let host = cookie.domain.as_deref().unwrap_or_default().trim_start_matches('.');
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    let mut line = match cookies.len() {
+        0 => "no cookies".to_owned(),
+        1 => format!("1 cookie for {}", hosts.join(", ")),
+        count => format!("{count} cookies for {}", hosts.join(", ")),
+    };
+    match local {
+        Some(local) => line.push_str(&format!(", localStorage of {}", local.origin)),
+        None => line.push_str(", no localStorage"),
+    }
+    match left {
+        0 => {}
+        1 => line.push_str(", 1 cookie of another site or frame left out"),
+        left => line.push_str(&format!(", {left} cookies of other sites or frames left out")),
+    }
+    Ok(Saved { bytes, line })
+}
+
+/// Writes `saved` to `path`: a new file in the same folder, mode 0600 from its creation and
+/// refused unless git ignores its name too, renamed over `path`, so a failed run leaves
+/// neither a half-written file nor a readable one.
+pub fn write(path: &Path, saved: &Saved) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let (temp, mut file) = crate::img::temp_file_mode(dir, 0o600)?;
+    // Dropped before the rename, it deletes the file it created and only that one.
+    let staged = crate::img::Staged::at(path, temp);
+    let written = (|| -> Result<()> {
+        let name = staged.temp().file_name().and_then(|name| name.to_str());
+        temp_ignored(dir, name.unwrap_or_default()).map_err(|why| anyhow!("{why}"))?;
+        file.write_all(&saved.bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    written.map_err(|error| anyhow!("{}: {error:#}", path.display()))?;
+    staged.commit()?;
+    Ok(())
+}
+
+/// Whether `host` is one of the `sessions` hosts or of their site family: for a session host
+/// of three labels or more that is not an IP address or localhost, its parent (the host
+/// without its first label) and every host under the parent.
+fn family<'a>(sessions: impl IntoIterator<Item = &'a str>, host: &str) -> bool {
+    let host = host.trim_start_matches('.').to_ascii_lowercase();
+    sessions.into_iter().any(|session| {
+        let session = session.to_ascii_lowercase();
+        let labels = session.split('.').count();
+        let named = session.parse::<std::net::IpAddr>().is_err()
+            && !session.starts_with('[')
+            && session != "localhost";
+        let parent = (named && labels >= 3).then(|| session.split_once('.')).flatten();
+        host == session
+            || parent
+                .is_some_and(|(_, parent)| host == parent || host.ends_with(&format!(".{parent}")))
+    })
+}
+
+/// Whether `url`'s host is the machine itself: localhost, a `.localhost` name or a loopback
+/// address.
+fn loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 impl Auth {
     /// Binds the `{name: value}` cookies to the origins of `targets`, the run's pages or the
     /// servers that serve them. A target that is not an http or https page exits 2, and so
@@ -433,8 +675,13 @@ impl Auth {
     /// targets'.
     pub fn opens<'a>(&mut self, urls: impl IntoIterator<Item = &'a str>) {
         let urls = urls.into_iter().filter_map(|url| url::Url::parse(url).ok());
-        let hosts = urls.filter(|url| matches!(url.scheme(), "http" | "https"));
-        for host in hosts.filter_map(|url| url.host_str().map(str::to_owned)) {
+        let pages = urls.filter(|url| matches!(url.scheme(), "http" | "https"));
+        for url in pages {
+            let origin = url.origin().ascii_serialization();
+            if !self.opened_origins.contains(&origin) {
+                self.opened_origins.push(origin);
+            }
+            let Some(host) = url.host_str().map(str::to_owned) else { continue };
             if !self.opened.contains(&host) {
                 self.opened.push(host);
             }
@@ -447,20 +694,8 @@ impl Auth {
     /// label) and every host under the parent. Stored cookies, localStorage and site check's
     /// HTTP rules all follow it.
     pub fn bound(&self, host: &str) -> bool {
-        let host = host.trim_start_matches('.').to_ascii_lowercase();
         let targets = self.targets.iter().filter_map(|target| target.host_str());
-        let mut session = targets.chain(self.opened.iter().map(String::as_str));
-        session.any(|session| {
-            let labels = session.split('.').count();
-            let named = session.parse::<std::net::IpAddr>().is_err()
-                && !session.starts_with('[')
-                && session != "localhost";
-            let parent = (named && labels >= 3).then(|| session.split_once('.')).flatten();
-            host == session
-                || parent.is_some_and(|(_, parent)| {
-                    host == parent || host.ends_with(&format!(".{parent}"))
-                })
-        })
+        family(targets.chain(self.opened.iter().map(String::as_str)), host)
     }
 
     /// The cookies a fresh tab of `engine` gets before its first page: the stored ones the
@@ -490,27 +725,56 @@ impl Auth {
         Ok(cookies)
     }
 
-    /// Whether the localStorage of `origin` is the session's: its host is `bound`.
-    fn seeded(&self, origin: &str) -> bool {
-        let host = url::Url::parse(origin).ok();
-        host.is_some_and(|url| url.host_str().is_some_and(|host| self.bound(host)))
+    /// The origin whose first top document gets the file's localStorage of `origin`, None for
+    /// none: `origin` itself when its host is `bound`. A loopback origin that no target or step
+    /// opens goes to the one loopback target of the same scheme and host at another port, since
+    /// `--serve` and dev servers take a free port each run, when the file has no other origin
+    /// there; with several such targets or origins it goes nowhere.
+    fn seeded(&self, origin: &str) -> Option<String> {
+        let url = url::Url::parse(origin).ok()?;
+        let host = url.host_str().filter(|host| self.bound(host))?;
+        let same =
+            |other: &url::Url| other.scheme() == url.scheme() && other.host_str() == Some(host);
+        let ports: Vec<String> = (self.targets.iter().filter(|target| same(target)))
+            .map(|target| target.origin().ascii_serialization())
+            .collect();
+        let opened = ports.iter().chain(&self.opened_origins).any(|opened| opened == origin);
+        if !loopback(&url) || ports.is_empty() || opened {
+            return Some(origin.to_owned());
+        }
+        let stored = self
+            .storage
+            .iter()
+            .filter(|(stored, _)| url::Url::parse(stored).is_ok_and(|stored| same(&stored)));
+        (ports.len() == 1 && stored.count() == 1).then(|| ports[0].clone())
     }
 
     /// The session, bound for the last time, as the tabs share it; a warning counts the stored
     /// cookies and localStorage origins of other sites, which no tab gets.
     pub fn ready(self) -> Arc<Auth> {
         let cookies = self.stored.iter().filter(|stored| !self.bound(&stored.domain)).count();
-        let origins = self.storage.iter().filter(|(origin, _)| !self.seeded(origin)).count();
+        let left = self.storage.iter().filter(|(origin, _)| self.seeded(origin).is_none());
+        let (ported, origins): (Vec<_>, Vec<_>) = left.partition(|(origin, _)| {
+            url::Url::parse(origin)
+                .is_ok_and(|url| url.host_str().is_some_and(|host| self.bound(host)))
+        });
         let plural = |count: usize, what: &str| match count {
             0 => None,
             1 => Some(format!("1 {what}")),
             _ => Some(format!("{count} {what}s")),
         };
-        let parts = [plural(cookies, "cookie"), plural(origins, "localStorage origin")];
+        let parts = [plural(cookies, "cookie"), plural(origins.len(), "localStorage origin")];
         let parts: Vec<String> = parts.into_iter().flatten().collect();
         if !parts.is_empty() {
             let (file, parts) = (&self.file, parts.join(" and "));
             eprintln!("kit: warning: --auth {file}: left out {parts} of other sites");
+        }
+        if let Some(ported) = plural(ported.len(), "loopback localStorage origin") {
+            eprintln!(
+                "kit: warning: --auth {}: left out {ported} at a port the run does not open, \
+                 since more than one port could take it",
+                self.file
+            );
         }
         Arc::new(self)
     }
@@ -541,9 +805,9 @@ impl Auth {
     /// script once a top document of that origin commits, so the items go to the first one
     /// alone, and a value the page changes or clears later stays as the page left it.
     pub fn seeds(&self) -> Vec<(String, String)> {
-        let seeds = self.storage.iter();
-        let seeds = seeds.filter(|(origin, items)| !items.is_empty() && self.seeded(origin));
+        let seeds = self.storage.iter().filter(|(_, items)| !items.is_empty());
         seeds
+            .filter_map(|(origin, items)| Some((self.seeded(origin)?, items)))
             .map(|(origin, items)| {
                 let items = items
                     .iter()
@@ -555,7 +819,7 @@ impl Auth {
                     Value::from(origin.as_str()),
                     Value::Array(items.collect())
                 );
-                (origin.clone(), script)
+                (origin, script)
             })
             .collect()
     }
@@ -648,6 +912,53 @@ mod tests {
         let mut auth = read_text(&dir, &format!(r#"{{"__Secure-a {SECRET}": "v"}}"#)).unwrap();
         let error = auth.as_mut().unwrap().bind(["http://a.test/"], &[Engine::Chromium]).err();
         assert!(!format!("{:#}", error.unwrap()).contains(SECRET));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_auth_refuses_a_file_git_does_not_ignore() {
+        let dir = folder("save-git");
+        crate::gitea::git(&dir, &["init", "-q"]).unwrap();
+        let error =
+            save_target(&dir.join("session.json"), "session.json").err().unwrap().to_string();
+        assert!(error.contains("runtime/"), "{error}");
+        std::fs::write(dir.join(".gitignore"), "session.json\n").unwrap();
+        // kit's temporary file beside it holds the session too.
+        assert!(save_target(&dir.join("session.json"), "session.json").is_err());
+        std::fs::write(dir.join(".gitignore"), "session.json\n.kit-*.tmp\n").unwrap();
+        assert!(save_target(&dir.join("session.json"), "session.json").is_ok());
+        assert!(save_target(&dir.join("."), ".").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_saved_session_is_0600_and_its_line_holds_no_value() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("save");
+        let path = dir.join("session.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let cookie = Cookie {
+            url: String::new(),
+            domain: Some(".a.test".into()),
+            path: "/".into(),
+            name: "sid".into(),
+            value: SECRET.into(),
+            secure: true,
+            http_only: true,
+            expires: None,
+            same_site: None,
+        };
+        let items = vec![("token".to_owned(), SECRET.to_owned())];
+        let local = Local { origin: "https://a.test".into(), items };
+        let saved = gather(&[cookie], 0, Some(&local)).unwrap();
+        assert_eq!(saved.line, "1 cookie for a.test, localStorage of https://a.test");
+        write(&path, &saved).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let saved = read(&Flag { auth: Some(path) }).unwrap().unwrap();
+        assert_eq!(saved.stored.len() + saved.storage.len(), 2);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
