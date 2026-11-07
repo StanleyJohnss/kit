@@ -351,7 +351,7 @@ pub fn close_open(repo: &Repo, branch: &str) -> Result<Option<Done>> {
 /// `git merge-tree` when both commits are here; kit fetches nothing, so `pr show` stays a read.
 /// None, after a warning, when kit cannot tell.
 fn conflicts(repo: &Repo, pr: &Pull) -> Option<Vec<String>> {
-    match predicted(repo, pr) {
+    match predicted(repo, pr, None) {
         Ok(files) => Some(files),
         Err(why) => {
             eprintln!("kit: warning: {why}");
@@ -360,12 +360,19 @@ fn conflicts(repo: &Repo, pr: &Pull) -> Option<Vec<String>> {
     }
 }
 
-/// The prediction of `conflicts`, or the reason there is none.
-fn predicted(repo: &Repo, pr: &Pull) -> Result<Vec<String>, String> {
+fn has_commit(root: &Path, sha: &str) -> bool {
+    git(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok()
+}
+
+/// The prediction of `conflicts`, or the reason there is none; `failed` is why a fetch for the
+/// missing commits failed.
+fn predicted(repo: &Repo, pr: &Pull, failed: Option<&str>) -> Result<Vec<String>, String> {
     let (root, head, base) = (&repo.root, &pr.head.sha, &pr.base.sha);
-    let present = |sha: &str| git(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok();
-    if !present(head) || !present(base) {
-        return Err("run `git fetch origin` to see which files conflict".into());
+    if !has_commit(root, head) || !has_commit(root, base) {
+        return Err(match failed {
+            Some(why) => format!("{why}; run `git fetch origin` to see which files conflict"),
+            None => "run `git fetch origin` to see which files conflict".into(),
+        });
     }
     match merge::predict(root, base, head) {
         Ok(Ok(prediction)) => Ok(prediction.conflicts),
@@ -982,7 +989,7 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     let by_others = merge_when_ready(
         &args,
         &head,
-        deadline,
+        || deadline.saturating_duration_since(Instant::now()),
         pr,
         || read(repo, number),
         |pr| forecast.conflicts(repo, pr),
@@ -1009,11 +1016,12 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
 }
 
 /// The merge-tree predictions `kit pr merge` makes while it waits for a PR Gitea calls not
-/// mergeable: fetches the base and the head's branch before the first, repeats one only when
-/// the base or the head moved, and warns once when it cannot tell.
+/// mergeable. For each (head, base) pair it fetches what is missing here, the base's branch and
+/// the PR's `refs/pull/N/head`, which Gitea keeps for forks and deleted branches too, and
+/// predicts once; it warns once when it cannot tell.
 #[derive(Default)]
 struct Forecast {
-    fetched: bool,
+    fetched: Option<(String, String)>,
     warned: bool,
     last: Option<(String, String, Vec<String>)>,
 }
@@ -1027,14 +1035,12 @@ impl Forecast {
         {
             return Some(files.clone());
         }
-        if !self.fetched {
-            self.fetched = true;
-            // A failed fetch leaves what the last one brought; the prediction says what is
-            // missing.
-            let _ = fetch(&repo.root, &pr.base.name);
-            let _ = fetch(&repo.root, pr.head.branch());
+        let mut failed = None;
+        if self.fetched.as_ref().is_none_or(|(h, b)| (h, b) != (head, base)) {
+            self.fetched = Some((head.clone(), base.clone()));
+            failed = fetch_missing(repo, pr);
         }
-        match predicted(repo, pr) {
+        match predicted(repo, pr, failed.as_deref()) {
             Ok(files) => {
                 self.last = Some((head.clone(), base.clone(), files.clone()));
                 Some(files)
@@ -1047,6 +1053,29 @@ impl Forecast {
             }
         }
     }
+}
+
+/// Fetches the base's branch and the PR's head when their commits are not here; the first line
+/// of each error, or None when nothing failed. `merge` has usually fetched the base already.
+fn fetch_missing(repo: &Repo, pr: &Pull) -> Option<String> {
+    let root = &repo.root;
+    let mut failed = Vec::new();
+    let mut note = |what: &str, error: anyhow::Error| {
+        let text = format!("{error:#}");
+        failed.push(format!("fetching {what} failed: {}", text.lines().next().unwrap_or("")));
+    };
+    if !has_commit(root, &pr.base.sha)
+        && let Err(error) = fetch(root, &pr.base.name)
+    {
+        note(&pr.base.name, error);
+    }
+    if !has_commit(root, &pr.head.sha) {
+        let pull = format!("refs/pull/{}/head", pr.number);
+        if let Err(error) = git(root, &["fetch", "-q", "origin", &pull]) {
+            note(&pull, error);
+        }
+    }
+    (!failed.is_empty()).then(|| failed.join("; "))
 }
 
 /// Why `kit pr merge` refuses: what kit test has not checked on `sha`'s code, each with the
@@ -1076,12 +1105,13 @@ const PAUSE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 /// head, retries the merge on that answer, reading the PR again each time. A PR Gitea reports
 /// not mergeable fails at once when `conflicts` finds files that conflict (None: it cannot
 /// tell, an empty list: Gitea may still be checking). A head other than `head`, or a PR closed
-/// meanwhile, stops it; any other error fails at once. The first merge goes out whatever the
-/// deadline; a retry only before it.
+/// meanwhile, stops it; any other error fails at once. A draft (WIP title) PR, which Gitea never
+/// finds mergeable, fails at once too. The first merge goes out whatever the time `left`; a
+/// retry only while some is left.
 fn merge_when_ready(
     args: &MergeArgs,
     head: &str,
-    deadline: Instant,
+    left: impl Fn() -> Duration,
     mut pr: Pull,
     mut read: impl FnMut() -> Result<Pull>,
     mut conflicts: impl FnMut(&Pull) -> Option<Vec<String>>,
@@ -1091,6 +1121,13 @@ fn merge_when_ready(
     let waiting = args.wait || args.update;
     loop {
         let refused = if !pr.mergeable {
+            if pr.draft {
+                bail!(
+                    "#{number} is a draft (its title starts with a WIP prefix), which Gitea \
+                     does not merge: take the prefix off the title (kit pr update {number} \
+                     --title TITLE)"
+                );
+            }
             if !waiting {
                 bail!("#{number} is not mergeable: conflicts, or Gitea is still checking (--wait)");
             }
@@ -1111,11 +1148,11 @@ fn merge_when_ready(
                 done => return done.map(|()| false),
             }
         };
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        let remaining = left();
+        if remaining.is_zero() {
             return Err(refused);
         }
-        thread::sleep(PAUSE.min(left));
+        thread::sleep(PAUSE.min(remaining));
         pr = read()?;
         match pr.ended() {
             Some("merged") if pr.head.sha == head => return Ok(true),
@@ -1128,9 +1165,16 @@ fn merge_when_ready(
         if pr.head.sha != head {
             bail!("#{number}: the head moved to {} while kit waited", pr.head.sha);
         }
-        // No merge after --timeout.
-        if Instant::now() >= deadline {
-            return Err(refused);
+        // No merge after --timeout; the error tells the state of the read just made.
+        if left().is_zero() {
+            if pr.mergeable {
+                bail!(
+                    "#{number} is mergeable now, but --timeout {}s ran out before kit merged \
+                     it: run kit pr merge again",
+                    args.timeout
+                );
+            }
+            bail!("#{number} is not mergeable after {}s", args.timeout);
         }
     }
 }
@@ -1207,7 +1251,7 @@ mod tests {
     /// Runs it on `first`, with `files` as the predicted conflicts, and the PRs and merge
     /// answers given; a read or a merge beyond them fails the test.
     fn wait_with(
-        deadline: Instant,
+        left: &dyn Fn() -> Duration,
         wait: bool,
         first: Pull,
         files: Option<Vec<String>>,
@@ -1220,7 +1264,7 @@ mod tests {
         let result = merge_when_ready(
             &args,
             A,
-            deadline,
+            left,
             first,
             || Ok(reads.next().expect("an unexpected read")),
             |_| {
@@ -1246,8 +1290,7 @@ mod tests {
     /// merge with 405 "Please try again later" while it checks the new head (#269).
     #[test]
     fn merge_retries_while_gitea_checks() {
-        let soon = || Instant::now() + Duration::from_secs(9);
-        let run = |wait, reads, posts| wait_with(soon(), wait, pull(A, true), None, reads, posts);
+        let run = |wait, reads, posts| wait_with(&far, wait, pull(A, true), None, reads, posts);
         let done = run(true, vec![pull(A, false), pull(A, true)], vec![Err(later()), Ok(())]);
         assert!(matches!(done.result, Ok(false)), "{:?}", done.result);
         assert_eq!(done.sent, 2);
@@ -1260,38 +1303,25 @@ mod tests {
         let other = anyhow::Error::from(gitea::Status::new(405, text));
         assert_eq!(run(true, vec![], vec![Err(other)]).sent, 1);
         // Past --timeout the last "try again later" fails.
-        let done = wait_with(Instant::now(), true, pull(A, true), None, vec![], vec![Err(later())]);
+        let done = wait_with(&spent, true, pull(A, true), None, vec![], vec![Err(later())]);
         assert!(format!("{:#}", done.result.unwrap_err()).contains("not merged after 9s"));
         assert_eq!(done.sent, 1);
-        // No merge goes out after --timeout, even when the PR turns mergeable during the read.
-        let late = Instant::now() + Duration::from_millis(20);
-        let mut reads = vec![pull(A, true)].into_iter();
-        let mut sent = 0;
-        let args = MergeArgs { number: 7, head: A.into(), update: false, wait: true, timeout: 9 };
-        let result = merge_when_ready(
-            &args,
-            A,
-            late,
-            pull(A, true),
-            || {
-                thread::sleep(Duration::from_millis(40));
-                Ok(reads.next().expect("an unexpected read"))
-            },
-            |_| None,
-            || {
-                sent += 1;
-                Err(later())
-            },
-        );
-        assert!(result.is_err());
-        assert_eq!(sent, 1);
+        // No merge goes out after --timeout, even when the PR turns mergeable during the read:
+        // the time is left at the first look and gone after the read.
+        let looks = std::cell::Cell::new(0);
+        let once = || if looks.replace(looks.get() + 1) == 0 { far() } else { Duration::ZERO };
+        let reads = vec![pull(A, true)];
+        let done = wait_with(&once, true, pull(A, true), None, reads, vec![Err(later())]);
+        let text = format!("{:#}", done.result.unwrap_err());
+        assert!(text.contains("mergeable now, but --timeout 9s ran out"), "{text}");
+        assert_eq!(done.sent, 1);
     }
 
     /// A PR merged or closed while kit waits stops it, and a merge by someone else at the head
     /// kit holds counts as done.
     #[test]
     fn merge_stops_when_the_pr_ends() {
-        let run = |read| wait_with(far(), true, pull(A, false), None, vec![read], vec![]);
+        let run = |read| wait_with(&far, true, pull(A, false), None, vec![read], vec![]);
         assert!(matches!(run(ended(true, A)).result, Ok(true)));
         let text = format!("{:#}", run(ended(true, B)).result.unwrap_err());
         assert!(text.contains("merged while kit waited"), "{text}");
@@ -1299,8 +1329,12 @@ mod tests {
         assert!(text.contains("closed while kit waited"), "{text}");
     }
 
-    fn far() -> Instant {
-        Instant::now() + Duration::from_secs(9)
+    fn far() -> Duration {
+        Duration::from_secs(9)
+    }
+
+    fn spent() -> Duration {
+        Duration::ZERO
     }
 
     /// A conflict merge-tree predicts exits at once, without a read, a pause or a merge; no
@@ -1308,14 +1342,26 @@ mod tests {
     #[test]
     fn predicted_conflict_does_not_wait() {
         let files = Some(vec!["a.rs".to_owned(), "b.rs".to_owned()]);
-        let done = wait_with(far(), true, pull(A, false), files, vec![], vec![]);
+        let done = wait_with(&far, true, pull(A, false), files, vec![], vec![]);
         let text = done.result.unwrap_err().to_string();
         assert!(text.contains("a.rs, b.rs") && text.contains("kit task sync"), "{text}");
         assert_eq!((done.asked, done.sent), (1, 0));
         for none in [Some(vec![]), None] {
             let (reads, posts) = (vec![pull(A, true)], vec![Ok(())]);
-            let done = wait_with(far(), true, pull(A, false), none, reads, posts);
+            let done = wait_with(&far, true, pull(A, false), none, reads, posts);
             assert!(matches!(done.result, Ok(false)));
+        }
+    }
+
+    /// A draft fails at once, without a prediction, a read or a merge, waiting or not.
+    #[test]
+    fn draft_does_not_wait() {
+        for wait in [true, false] {
+            let mut draft = pull(A, false);
+            draft.draft = true;
+            let done = wait_with(&far, wait, draft, None, vec![], vec![]);
+            assert!(done.result.unwrap_err().to_string().contains("is a draft"));
+            assert_eq!((done.asked, done.sent), (0, 0));
         }
     }
 

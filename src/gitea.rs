@@ -79,6 +79,8 @@ impl Repo {
 
     /// The items of a list `endpoint` that `keep` accepts, page by page in the server's order,
     /// until `limit` of them are in hand; the pages are `limit` items long when that is under 50.
+    /// A server may cap the page size below what kit asks for, so a short page ends the list only
+    /// when an earlier page was longer; otherwise the next page, which may be empty, decides.
     pub fn pages_up_to<T: DeserializeOwned>(
         &self,
         endpoint: &str,
@@ -87,12 +89,13 @@ impl Repo {
     ) -> Result<Vec<T>> {
         let size = limit.map_or(50, |n| n.clamp(1, 50));
         let mut all = Vec::new();
+        let mut longest = 0;
         for page in 1.. {
             let list = self.get(&format!("{endpoint}&limit={size}&page={page}"))?;
             let items: Vec<T> =
                 serde_json::from_value(list).with_context(|| format!("reading {endpoint}"))?;
-            // A page shorter than asked for is the last one.
-            let last = items.len() < size;
+            let last = items.is_empty() || items.len() < longest;
+            longest = longest.max(items.len());
             all.extend(items.into_iter().filter(&keep));
             if last || limit.is_some_and(|n| all.len() >= n) {
                 break;
