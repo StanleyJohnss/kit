@@ -90,6 +90,14 @@ UTC`, also when a run on the head's code skipped it or did not run it. A failure
 from another commit reads `- unit FAILED 3.2s on 3f2a1c9, 2026-11-07 14:02 UTC on box`. Such
 runs also supply the stages a PR needs. kit compares the head with the 40 newest other codes at
 most. A pass `kit test` itself reused or carried shows the pass it stands on the same way. The
+agent's decisions (see `kit test`) count as results and carry the same way: a pass on targets
+with `--enough`, `- backend ok on tests/test_export.py 3.1s, 2026-11-07 14:02 UTC on box;
+enough: only the export serializer changed`, and `--unaffected`, `- docs unaffected,
+2026-11-07 14:02 UTC on box: Rust comments only` (`unaffected, carried from 3f2a1c9, decided
+…` from older code). A pass on targets without `--enough` is no result: `- backend passed only
+its targets, with no --enough`. A decision does not stand over a failure of the stage on the
+same code, nor one carried to it, which shows as the failure. Each line ends with the log of
+the run it names, ` (log PATH)`, where there is one. The
 others that have no result go on one line,
 `Not needed by the diff: fmt, clippy, test.` A `--changed` run that matched no stage records
 the stages it did not need, so a diff that needs none shows that line after
@@ -254,19 +262,31 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   or `--update` kit reads the PR again and retries the merge on that answer, every 2 seconds
   up to `--timeout`; any other refusal fails at once. A head that moves, or a PR merged or
   closed, while kit waits stops it;
-- prints a warning on stderr, before the head check, and merges anyway, unless the runs
-  `kit test` recorded on FULLSHA's code, with passes carried to it (above), add up to a pass:
-  the newest result of every stage the PR needs (above, with the files FULLSHA changes against
-  the fetched base) is `ok`, and no stage's newest result is a failure or an `error`, and every
-  project with stages the PR touches has a run on its code or one that passes carry from. The warning names what is missing, `kit: warning: kit
-  test on FULLSHA's code has not passed: test not run, fmt FAILED, no kit test run in web`, or
-  says `no kit test run on FULLSHA's code`, or, when the clean runs
-  come from a kit that did not record the stages a merge needs, says that and to run
-  `kit test` again. A subset run (`--changed`, `--profile`, `--rerun-failed`) counts with the
-  others, so a docs PR whose `kit test --changed` passed the docs stage merges without a
-  warning, and so does one whose `--changed` matched no stage, unless a stage has
-  `paths = []`. The `## Checks` section of the SHA shows the same newest results and the
-  needed stages and projects without one. With `--update` the warning and the section still cover FULLSHA, the commit the agent tested: the
+- refuses with exit 1, before the head check and any update, unless what `kit test` recorded
+  on FULLSHA's code, with passes and decisions carried to it (above), checks every stage the
+  PR needs (above, with the files FULLSHA changes against the fetched base): its newest result
+  is a pass (full, reused or carried), a pass on targets with `--enough`, or `--unaffected`, no
+  stage's newest result is a failure or an `error`, and every project with stages the PR
+  touches has a run on its code or one that carries to it. The refusal names each with the
+  command that settles it, to run at the repository root, and the two decisions:
+
+  ```
+  kit: #12: kit test has not checked FULLSHA's code; settle each, at the repository root:
+    test not run: kit test --stage test
+    fmt FAILED: fix it, then kit test --stage fmt
+    no kit test run in web: kit test --project web --changed
+    or decide: kit test --stage NAME --target T --enough "WHY" for a stage the targets cover, kit test --unaffected NAME --reason "WHY" for one the change cannot reach
+  ```
+
+  When the records require no stage and no project with stages the PR touches lacks a run,
+  as in a repository without `[test.NAME]` stages, kit only warns (`no kit test run on
+  FULLSHA's code`, or, for runs from a kit that did not record the stages a merge needs, to run
+  `kit test` again) and merges; so it does when it cannot read the records. A subset run
+  (`--changed`, `--profile`, `--rerun-failed`, `--stage`) counts with the others, so a docs PR
+  whose `kit test --changed` passed the docs stage merges, and so does one whose `--changed`
+  matched no stage, unless a stage has `paths = []`. The `## Checks` section of the SHA shows
+  the same newest results and the needed stages and projects without one. With `--update` the
+  check and the section still cover FULLSHA, the commit the agent tested: the
   merge commit Gitea's update makes was never tested, and kit accepts it only as a merge of
   FULLSHA and the base's head;
 - merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
