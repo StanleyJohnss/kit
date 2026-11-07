@@ -622,43 +622,44 @@ pub fn replace_files(
     Ok((body, old.len(), new.len()))
 }
 
-/// `text` cut to its first line and 60 characters, quoted, for a message.
+/// `text` cut to its first non-blank line and 60 characters, quoted, for a message.
 fn glimpse(text: &str) -> String {
-    let first = text.lines().next().unwrap_or_default();
+    let mut lines = text.trim_end().lines().skip_while(|line| line.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
     let cut: String = first.chars().take(60).collect();
-    let more = cut.len() < first.len() || text.trim_end().lines().nth(1).is_some();
+    let more = cut.len() < first.len() || lines.next().is_some();
     format!("{cut:?}{}", if more { "..." } else { "" })
 }
 
-/// `body` with the one occurrence of `old` replaced by `new`. A body Gitea keeps with CRLF line
-/// endings (one edited in the web editor) is matched with LF endings and written back with CRLF.
+/// `body` with the one occurrence of `old` replaced by `new`. `old` is tried as given, then with
+/// CRLF line endings and then with LF ones, so a body Gitea keeps with CRLF (one edited in the
+/// web editor) is found by an `old` with LF, and the reverse. The body is edited as it is: no
+/// byte outside the match changes.
 fn replace_in(body: &str, old: &str, new: &str, number: u64, flag: &str) -> Result<String> {
-    let crlf = body.contains("\r\n");
-    let lf = |text: &str| text.replace("\r\n", "\n");
-    let (body, old, new) = if crlf {
-        (lf(body), lf(old), lf(new))
-    } else {
-        (body.to_owned(), old.to_owned(), new.to_owned())
-    };
-    match body.matches(&old).count() {
-        _ if old.is_empty() => Err(usage(format!("{flag}: OLD is empty"))),
-        1 => {
-            let body = body.replacen(&old, &new, 1);
-            Ok(if crlf { body.replace('\n', "\r\n") } else { body })
-        }
-        0 => {
-            // The first line of OLD may be there while a later one differs.
-            let first = old.lines().next().unwrap_or_default().trim();
-            let near = (old.contains('\n') && !first.is_empty())
-                .then(|| body.lines().position(|line| line.contains(first)))
-                .flatten();
-            let hint = near.map_or(String::new(), |at| {
-                format!(" (its first line is on line {}, the rest differs)", at + 1)
-            });
-            Err(usage(format!("{flag}: #{number} has no {}{hint}", glimpse(&old))))
-        }
-        n => Err(usage(format!("{flag}: {} is in #{number} {n} times", glimpse(&old)))),
+    if old.is_empty() {
+        return Err(usage(format!("{flag}: OLD is empty")));
     }
+    let lf = |text: &str| text.replace("\r\n", "\n");
+    let crlf = |text: &str| lf(text).replace('\n', "\r\n");
+    let tries = [(old.to_owned(), new.to_owned()), (crlf(old), crlf(new)), (lf(old), lf(new))];
+    for (old, new) in &tries {
+        match body.matches(old.as_str()).count() {
+            0 => {}
+            1 => return Ok(body.replacen(old.as_str(), new, 1)),
+            n => {
+                return Err(usage(format!("{flag}: {} is in #{number} {n} times", glimpse(old))));
+            }
+        }
+    }
+    // The first line of OLD may be there while a later one differs.
+    let first = old.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
+    let near = (old.contains('\n') && !first.is_empty())
+        .then(|| body.lines().position(|line| line.contains(first)))
+        .flatten();
+    let hint = near.map_or(String::new(), |at| {
+        format!(" (its first line is on line {}, the rest differs)", at + 1)
+    });
+    Err(usage(format!("{flag}: #{number} has no {}{hint}", glimpse(old))))
 }
 
 #[cfg(test)]

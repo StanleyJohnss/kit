@@ -27,6 +27,8 @@ is no CI, so the evidence of checks goes into the PR body: `--checks` builds it 
 **`kit pr open --body-file F [--base main] [--title T] [--checks] [--template]`** opens the
 current branch's PR:
 
+- a blank `F` exits 2 before anything runs (it would wipe the body of a PR already open), unless
+  `--template` fills it;
 - fetches the base and takes the title from the subject of the branch's first commit after
   `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
   repository's default branch, whatever `--base` names, exit 2;
@@ -118,14 +120,14 @@ Agents assembled this by hand 262 times, 32 of them through JSON.
 edit fails instead of being overwritten (only 65 of 157 edits by hand passed it). An empty
 `--title` exits 2. The body has three sources, which exclude each other (exit 2): `--body-file F`
 replaces the whole body with the file's text (a blank file exits 2, so a stray empty file does
-not wipe the body), `--replace OLD NEW` changes one place, and `--old-file OLD --new-file NEW`
+not wipe the body; with `--template` it is the plain template), `--replace OLD NEW` changes one place, and `--old-file OLD --new-file NEW`
 does the same with the text of two files, for text too long or too multi-line for an argument.
 Each of the two files needs the other (exit 2). Both forms refuse with exit 2 an `OLD` that is
 empty, not in the body, or in it more than once, and a second `--replace`; the message quotes
-only the first line of `OLD`, cut to 60 characters, and for a miss on a multi-line `OLD` says on
+only the first non-blank line of `OLD`, cut to 60 characters, and for a miss on a multi-line `OLD` says on
 which line of the body its first line stands. A body Gitea keeps with CRLF line endings (one
-edited in the web editor) is matched with LF endings and written back with CRLF, so an `OLD`
-with LF endings finds its place. The files lose all their trailing newlines and carriage
+edited in the web editor) is found by an `OLD` with LF endings, and the reverse: `OLD` and `NEW` are tried as given, then with
+CRLF and then with LF endings, and no byte outside the match changes. The files lose all their trailing newlines and carriage
 returns, as `$(cat FILE)` loses them. `OLD` and `NEW` of `--replace` may start with `-`, as a
 checklist item does (`--replace '- [ ] tests' '- [x] tests'`), so an `OLD` or `NEW` that is
 one of the command's options (`--base`, `--body-file`, `--template`, `--checks`, `--from-base`,
@@ -300,8 +302,8 @@ $ kit issue ls --state all
   out. `--old-file OLD --new-file NEW` replaces the one occurrence of the first file's text with
   the second's under the same refusals (the files lose all their trailing newlines and
   carriage returns, as `$(cat FILE)` loses them), and each of the two needs the other. A body kept
-  with CRLF line endings is matched with LF endings and written back with CRLF, for `--replace`
-  too, and a refusal quotes only the first line of OLD, cut to 60 characters. `--body-file F`
+  with CRLF line endings is found by an OLD with LF endings, and the reverse, with no byte outside the match
+  changed, for `--replace` too, and a refusal quotes only the first line of OLD (the first non-blank one), cut to 60 characters. `--body-file F`
   replaces the whole body with the file's text, as `kit pr update --body-file` does, and exits 2
   on a blank file; so does a blank `--body-file` or `--comment` file of `kit issue new`, of
   the comment commands and of `close`.

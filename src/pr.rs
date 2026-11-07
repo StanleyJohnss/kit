@@ -449,7 +449,9 @@ fn open(
     with_checks_section: bool,
     with_template: bool,
 ) -> Result<()> {
-    let mut body = read_text(body_file)?;
+    // A blank file would wipe the body of a PR already open, as `pr update` refuses; it is the
+    // plain template with --template.
+    let mut body = if with_template { read_text(body_file)? } else { read_body_file(body_file)? };
     let root = &repo.root;
     let branch = git(root, &["symbolic-ref", "--short", "-q", "HEAD"])
         .map_err(|_| usage("HEAD is detached: check out the task branch"))?;
@@ -707,8 +709,8 @@ fn of_branch(repo: &Repo, branch: &str) -> Result<Option<Pull>> {
 }
 
 fn list(ctx: &Ctx, repo: &Repo, state: State, limit: Option<u64>) -> Result<()> {
-    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls?state={}", state.query());
-    // Gitea lists newest first.
+    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls?state={}&sort=latest", state.query());
+    // Newest first, so a limit stops at the first pages.
     let mut pulls: Vec<Listed> =
         repo.pages_up_to(&endpoint, limit.map(|n| n as usize), |_| true)?;
     pulls.sort_by_key(|pr| std::cmp::Reverse(pr.number));
@@ -785,7 +787,8 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     // Fetched once for --template and --checks.
     let fetched = (args.template || args.checks).then(|| fetch(&repo.root, base));
     if let Some(file) = &args.body_file {
-        let mut body = read_body_file(file)?;
+        // A blank file is the plain template with --template.
+        let mut body = if args.template { read_text(file)? } else { read_body_file(file)? };
         if let Some(fetched) = fetched.as_ref().filter(|_| args.template) {
             let remote_base = match fetched {
                 Ok(remote_base) => remote_base.clone(),

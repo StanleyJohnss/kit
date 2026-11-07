@@ -268,7 +268,7 @@ fn list(
         return Err(usage("--query is empty"));
     }
     let mut endpoint =
-        format!("repos/{{owner}}/{{repo}}/issues?state={}&type=issues", state.query());
+        format!("repos/{{owner}}/{{repo}}/issues?state={}&type=issues&sort=latest", state.query());
     if let Some(name) = label {
         // Gitea ignores a label it does not have and lists every issue.
         let Some(label) = find_label(repo, name)? else {
