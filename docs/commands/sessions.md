@@ -41,7 +41,9 @@ prints the transcript entries that hold PATTERN, newest first:
   (with the full session id, `agent`, the full `agent-<id>` or `null`, `entry` and the file)
   and `rest`.
 - The numbers are `show`'s: after the search kit reads the files of the printed matches again,
-  whole, and counts their entries in file order.
+  each up to its last printed entry, and counts their entries in file order. The session is the
+  file's own id, so a resumed session's entries copied from an older file name the newer one,
+  whose numbers they carry; a subagent's entry names the parent session its lines hold.
 - `--since` takes `14d`, `12h` or a UTC date (`2026-10-20`). Files modified earlier are not
   opened, and entries older than that are left out.
 - `--project` takes a project's name, or a folder. A transcript's project is the folder under
@@ -110,11 +112,15 @@ share of repeats, the average output in bytes and the time the calls took:
 - A call is a repeat when the same agent (a Claude subagent's file, else the session) made the
   identical call before, whole text compared, with no file change between: no Edit, MultiEdit,
   Write, NotebookEdit or apply_patch call, and no shell call that changes files, which is one
-  with `kit replace`, `sed -i` or `perl -i` (an option cluster with `i`, `--in-place`), `patch`,
-  `cp`, `mv`, `rm`, git's `checkout`, `switch`, `restore`, `merge`, `rebase`, `pull`, `reset`,
-  `stash`, `cherry-pick`, `revert`, `apply` or `am`, or a heredoc written to a file. An agent's
-  calls go in time order, then by call id. `repeats` is the share of the row's commands in
-  repeated calls.
+  with a redirection to a file (`>`, `>>`, `&>`, a heredoc's too; not to `/dev/`), `kit
+  replace`, `sed -i` or `perl -i` (`-i`, `-i.bak`, `-pi`, `-ni`, `--in-place`; an option that
+  takes a value, such as `-e` or perl's `-M` and `-I`, takes the rest of its cluster), `patch`,
+  `cp`, `mv`, `rm`, `mkdir`, `touch`, `tee FILE`, `cargo fmt`, `ruff format` or `black` without
+  `--check`, `prettier --write`, `gofmt -w`, or git's `checkout`, `switch`, `restore`, `merge`,
+  `rebase`, `pull`, `reset`, `stash`, `cherry-pick`, `revert`, `apply` or `am`. An agent's
+  calls go in time order, then by call id, a Codex `exec`'s patches before its commands; a
+  call without a time is left out. `repeats` is the share of the row's commands in repeated
+  calls.
 - The last line gives the commands, the calls, the files read and the scope; `--json` prints
   `commands` (with `count`, `errors`, `repeats`, the total output `bytes`, `time_ms`, and
   `median_ms` and `p90_ms`, `null` without a time), `calls`, `total` and `rest`.
@@ -141,7 +147,8 @@ day          count  errors    time  median     p90  project
   found; the time columns are the ones above.
 - After the rows come three examples: the newest three different commands, ~160 characters
   around the match, with the time, the project, the session, the agent and the call's entry
-  number as in `grep`.
+  number as in `grep`. Of a call in several files the copy shown is the newest, then the first
+  by file path, as in `grep`.
 - `--json` prints `days` (`day`, `project`, `count`, `errors`, `time_ms`, `median_ms`,
   `p90_ms`), `examples` (`time`, `project`, the full `session`, `agent`, `entry`, `command`),
   `calls`, `total` and `rest`.
@@ -235,7 +242,8 @@ transcripts, as the Mac reads box's (box never needs the Mac):
 
 - ALIAS is a host from `~/.ssh/config`, or `USER@HOST`. kit runs `kit sessions` there over ssh
   as `kit ssh read` connects, with BatchMode, so a host that asks for a password or a new host
-  key fails at once, and waits up to 600 s for it.
+  key fails at once, and waits for it up to `--timeout SECONDS` (600 by default; only with
+  `--host`).
 - The query goes over as it was parsed here, with the scope: `--project NAME` with the name kit
   found here (the current directory's project or `--project`'s), else `--all`, since the kit
   there starts in its home folder. `--json` goes with it.

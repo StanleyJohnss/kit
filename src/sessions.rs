@@ -7,11 +7,13 @@ use std::env;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
+use std::num::NonZero;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -43,6 +45,10 @@ pub struct Remote {
     /// there.
     #[arg(long, value_name = "ALIAS")]
     host: Option<String>,
+    /// Seconds before kit stops ssh, with --host.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..),
+        requires = "host")]
+    timeout: u64,
 }
 
 #[derive(clap::Args)]
@@ -194,14 +200,14 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         None if all => None,
         None => ctx.project.as_ref().map(|found| named(found.repo_root())).transpose()?,
     };
-    let host = match &command {
-        Command::Grep(args) => &args.remote.host,
-        Command::Cmds(args) => &args.count.remote.host,
-        Command::Scripts(args) => &args.remote.host,
-        Command::Show(args) => &args.remote.host,
+    let at = match &command {
+        Command::Grep(args) => &args.remote,
+        Command::Cmds(args) => &args.count.remote,
+        Command::Scripts(args) => &args.remote,
+        Command::Show(args) => &args.remote,
     };
-    if let Some(host) = host {
-        return remote(ctx, host, &command, name.as_deref());
+    if let Some(host) = &at.host {
+        return remote(ctx, host, at.timeout, &command, name.as_deref());
     }
     let scope = Scope(name.map(|project| Only { project, found: AtomicBool::new(false) }));
     match command {
@@ -212,13 +218,17 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
     }
 }
 
-/// How long `--host` waits for the other machine's kit, in seconds.
-const REMOTE_TIMEOUT: u64 = 600;
-
 /// `--host`: runs the same query with the kit installed on `host` over ssh, as `kit ssh` runs
-/// its reads, and prints all of its output. The scope goes as `--project NAME` or `--all`,
-/// since that kit starts in the home folder. A host without kit exits 3.
-fn remote(ctx: &Ctx, host: &str, command: &Command, project: Option<&str>) -> Result<()> {
+/// its reads, for up to `timeout` seconds, and prints all of its output. The scope goes as
+/// `--project NAME` or `--all`, since that kit starts in the home folder. A host without kit
+/// exits 3.
+fn remote(
+    ctx: &Ctx,
+    host: &str,
+    timeout: u64,
+    command: &Command,
+    project: Option<&str>,
+) -> Result<()> {
     if !ssh::host_name(host) {
         return Err(usage(format!("--host {host:?}: not a host")));
     }
@@ -233,7 +243,7 @@ fn remote(ctx: &Ctx, host: &str, command: &Command, project: Option<&str>) -> Re
     );
     let script = format!("sh -c {}", shell::quote(&script));
     let null = Stdio::null();
-    let answer = ssh::call(&ssh, host, host, &script, null, false, true, REMOTE_TIMEOUT, "")?;
+    let answer = ssh::call(&ssh, host, host, &script, null, false, true, timeout, "")?;
     io::stdout().write_all(&answer.stdout)?;
     for line in String::from_utf8_lossy(&answer.stderr).lines() {
         eprintln!("{line}");
@@ -502,28 +512,71 @@ const GIT_EDITS: [&str; 12] = [
     "am",
 ];
 
-/// Whether a shell command changes files: `kit replace`, `sed -i`, `perl -i`, `patch`, `cp`,
-/// `mv`, `rm`, a git subcommand that changes the working tree, or a heredoc written to a file.
+/// Whether a shell command changes files: a redirection to a file (`>`, `>>`, `&>`, a heredoc's
+/// among them; not to `/dev/`), `kit replace`, `sed -i`, `perl -i`, `patch`, `cp`, `mv`, `rm`,
+/// `tee FILE`, `mkdir`, `touch`, a formatter that writes (`cargo fmt`, `prettier --write`,
+/// `ruff format`, `black`, `gofmt -w`), or a git subcommand that changes the working tree.
 fn edits(command: &shell::Simple) -> bool {
-    if command.heredoc && !command.targets.is_empty() {
+    if command.targets.iter().any(|target| !target.starts_with("/dev/")) {
         return true;
     }
     let Some((program, sub)) = shell::program(&command.words) else { return false };
-    // A short option cluster with `i`, such as `-i`, `-i.bak` or `-pi`.
-    let in_place = || {
-        command.words.iter().any(|word| {
-            word.starts_with("--in-place")
-                || word.strip_prefix('-').is_some_and(|flags| {
-                    !flags.starts_with('-') && flags.split('.').next().unwrap_or("").contains('i')
-                })
-        })
-    };
+    let words = &command.words;
+    let has = |flag: &str| words.iter().any(|word| word == flag);
     match (program.as_str(), sub.as_deref()) {
-        ("kit", Some("replace")) | ("patch" | "cp" | "mv" | "rm", _) => true,
+        ("kit", Some("replace")) | ("patch" | "cp" | "mv" | "rm" | "mkdir" | "touch", _) => true,
+        ("cargo", Some("fmt")) | ("ruff", Some("format")) | ("black", _) => !has("--check"),
+        ("prettier", _) | (_, Some("prettier")) => has("--write") || has("-w"),
+        ("gofmt", _) => has("-w"),
+        ("tee", _) => {
+            after(words, "tee").any(|word| !word.starts_with('-') && !word.starts_with("/dev/"))
+        }
         ("git", Some(sub)) => GIT_EDITS.contains(&sub),
-        ("sed" | "perl", _) => in_place(),
+        ("sed" | "perl", _) => in_place(&program, words),
         _ => false,
     }
+}
+
+/// The words after the program's own word, which `shell::program` found after any `sudo`,
+/// `env` or assignment.
+fn after<'a>(words: &'a [String], program: &str) -> impl Iterator<Item = &'a String> {
+    let at = words.iter().position(|word| word.rsplit('/').next() == Some(program));
+    words.iter().skip(at.map_or(0, |at| at + 1))
+}
+
+/// Whether sed's or perl's options edit in place: `-i`, `-i.bak`, `-pi`, `-ni` or `--in-place`.
+/// An option that takes a value (`-e`, `-f`, perl's `-M`, `-I`, `-x`) takes the rest of its
+/// cluster, or the next word when the cluster ends with it; perl's `-l` and `-0` take digits.
+fn in_place(program: &str, words: &[String]) -> bool {
+    let valued = if program == "sed" { "efl" } else { "eEMmIxdDCF" };
+    let mut words = after(words, program);
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if word.starts_with("--in-place") {
+            return true;
+        }
+        let Some(cluster) = word.strip_prefix('-').filter(|rest| !rest.starts_with('-')) else {
+            continue;
+        };
+        let mut chars = cluster.chars();
+        while let Some(c) = chars.next() {
+            if c == 'i' {
+                return true;
+            }
+            if valued.contains(c) {
+                if chars.as_str().is_empty() {
+                    words.next();
+                }
+                break;
+            }
+            if program == "perl" && matches!(c, 'l' | '0') {
+                chars = chars.as_str().trim_start_matches(|c: char| c.is_ascii_digit()).chars();
+            }
+        }
+    }
+    false
 }
 
 /// The agent behind an item, hashed: a Claude subagent's file (in `subagents/` or a
@@ -544,7 +597,8 @@ fn subagent_file(path: &Path) -> bool {
 
 /// The calls that repeat the same agent's previous identical shell call with no file change
 /// between: no call of an edit tool and no shell call that changes files. Each agent's calls go
-/// in time order, then by key.
+/// in time order, then by key, and a Codex `exec`'s patches (`{call}:patch{n}`, of the same
+/// time) before the exec's commands. A call without a time is left out, as an edit is.
 fn repeats<'a>(
     calls: &'a HashMap<String, Call>,
     changes: &'a HashMap<String, (u64, u64)>,
@@ -553,15 +607,21 @@ fn repeats<'a>(
     type Calls<'a> = Vec<(u64, &'a str, Option<u64>, bool)>;
     let mut agents: HashMap<u64, Calls> = HashMap::new();
     for (key, call) in calls {
-        let time = call.time.unwrap_or_default();
+        let Some(time) = call.time else { continue };
         agents.entry(call.agent).or_default().push((time, key, Some(call.text), call.edits));
     }
     for (key, &(agent, time)) in changes {
         agents.entry(agent).or_default().push((time, key, None, true));
     }
+    let call = |key: &'a str| match key.rsplit_once(":patch") {
+        Some((call, n)) if n.bytes().all(|c| c.is_ascii_digit()) => call,
+        _ => key,
+    };
     let mut repeated = HashSet::new();
     for calls in agents.values_mut() {
-        calls.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        calls.sort_unstable_by(|a, b| {
+            (a.0, call(a.1), a.2.is_some(), a.1).cmp(&(b.0, call(b.1), b.2.is_some(), b.1))
+        });
         let mut change = None;
         let mut last = HashMap::new();
         for (at, &(_, key, text, edits)) in calls.iter().enumerate() {
@@ -609,7 +669,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                             millis: millis(&item.time),
                             time: item.time,
                             project: item.project,
-                            session: item.session,
+                            session: session_of(&source.path, item.session),
                             file: source.path.clone(),
                             commands,
                         },
@@ -649,8 +709,15 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             Piece::Call { key, call } => {
                 calls.insert(key, call);
             }
+            // Of a call's copies in several files the newest is kept, then the first by path,
+            // as `grep` keeps one.
             Piece::Found { key, found: call } => {
-                found.insert(key, call);
+                let newer = |kept: &Found| {
+                    (Reverse(&call.time), &call.file) < (Reverse(&kept.time), &kept.file)
+                };
+                if found.get(&key).is_none_or(newer) {
+                    found.insert(key, call);
+                }
             }
             Piece::Edit { key, agent, time } => {
                 changes.insert(key, (agent, time));
@@ -1098,7 +1165,7 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
             fragment: fragment(&item.text, at..at + args.pattern.len()),
             time: item.time,
             project: item.project,
-            session: item.session,
+            session: session_of(copy.1, item.session),
             agent: agent_name(copy.1),
             entry: None,
             role: item.role,
@@ -1356,7 +1423,8 @@ fn find(session: &str) -> Result<transcripts::Source> {
 
 /// The numbers `show` gives the wanted entries, each named by its file, part and key: its place
 /// among all the entries of its file, in file order. Only the files of the wanted entries are
-/// read again, whole; the first of two entries with the same part and key in a file counts.
+/// read again, on every core, each up to its last wanted entry; the first of two entries with
+/// the same part and key in a file counts.
 fn numbers<'a, P: AsRef<Path>>(
     sources: &[transcripts::Source],
     wanted: impl IntoIterator<Item = (P, Role, &'a String)>,
@@ -1366,23 +1434,42 @@ fn numbers<'a, P: AsRef<Path>>(
         keys.entry(file.as_ref().to_owned()).or_default().insert((role, key.clone()));
     }
     let files = sources.iter().filter(|source| keys.contains_key(&source.path));
-    let files = files.cloned().collect::<Vec<_>>();
-    // Each file is read by one thread, so its items come in file order.
-    let items = transcripts::scan(&files, None, None, |source, item| {
-        let id = (item.role, item.key);
-        let hit = keys.get(&source.path).is_some_and(|keys| keys.contains(&id));
-        Some((source.path.as_path(), hit.then_some(id)))
-    });
-    let mut counts: HashMap<&Path, u64> = HashMap::new();
-    let mut numbers = HashMap::new();
-    for (path, hit) in items {
-        let n = counts.entry(path).or_default();
-        *n += 1;
-        if let Some((role, key)) = hit {
-            numbers.entry((path.to_owned(), role, key)).or_insert(*n);
+    let files = files.collect::<Vec<_>>();
+    let (next, numbers) = (AtomicUsize::new(0), Mutex::new(HashMap::new()));
+    let threads = thread::available_parallelism().map_or(4, NonZero::get);
+    thread::scope(|scope| {
+        for _ in 0..threads.min(files.len()) {
+            scope.spawn(|| {
+                while let Some(source) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let mut left = keys[&source.path].clone();
+                    let (mut n, mut found) = (0, Vec::new());
+                    let read = transcripts::until(source, &mut |item| {
+                        n += 1;
+                        let id = (item.role, item.key);
+                        if left.remove(&id) {
+                            found.push(((source.path.clone(), id.0, id.1), n));
+                        }
+                        !left.is_empty()
+                    });
+                    if let Err(error) = read {
+                        eprintln!("kit: {}: {error}", source.path.display());
+                    }
+                    numbers.lock().unwrap_or_else(PoisonError::into_inner).extend(found);
+                }
+            });
         }
+    });
+    numbers.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The session of an entry, as `show` opens it with the entry's number: its file's own id, which
+/// a resumed session's copied lines do not hold, or for a subagent's file the parent session
+/// its lines hold.
+fn session_of(file: &Path, session: String) -> String {
+    match agent_name(file) {
+        Some(_) => session,
+        None => session_id(file).to_owned(),
     }
-    numbers
 }
 
 /// The subagent whose transcript a file is, `agent-<id>`; None for a session's own file.
