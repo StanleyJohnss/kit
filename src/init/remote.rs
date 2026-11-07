@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::Value;
 
-use super::{Steps, same_repo, ssh_hostname};
+use super::{Steps, parse_g, same_repo, ssh_target};
 use crate::output::usage;
 use crate::shell::quote;
 use crate::{process, ssh, tools};
@@ -34,10 +34,29 @@ const TRUST_HERE: Duration = Duration::from_secs(60);
 
 /// What box's `$d` holds: `kit:origin URL` for a repository, `kit:unborn` for one without
 /// commits, such as the one a failed handoff leaves, `kit:absent` for no folder or an empty one,
-/// which git clones into, `kit:other` for anything else.
+/// which git clones into, `kit:other` for anything else. For an origin that speaks ssh
+/// (scp-like, ssh://, git+ssh://, ssh+git://, in any case) it also prints `kit:g for TARGET`,
+/// the `user@host` or `host` it gave `ssh -G`, and that command's `hostname` and `port` lines as
+/// `kit:g LINE`: the clone uses box's ssh config, which an alias of the origin needs.
 const CHECK_SCRIPT: &str = r#"if [ -e "$d/.git" ]; then
   if git -C "$d" rev-parse -q --verify HEAD >/dev/null; then
-    printf 'kit:origin %s\n' "$(git -C "$d" remote get-url origin 2>/dev/null)"
+    o=$(git -C "$d" remote get-url origin 2>/dev/null)
+    printf 'kit:origin %s\n' "$o"
+    l=$(printf '%s' "$o" | tr 'A-Z' 'a-z')
+    case $l in
+      ssh://*|git+ssh://*|ssh+git://*) a=${o#*://}; a=${a%%/*} ;;
+      *://*) a= ;;
+      *:*) a=${o%%:*} ;;
+      *) a= ;;
+    esac
+    h=${a##*@}; h=${h%%:*}
+    t=$h; case $a in *@*) [ -n "${a%@*}" ] && t=${a%@*}@$h ;; esac
+    case $t in
+      ''|-*|*[[:space:]]*) ;;
+      *)
+        printf 'kit:g for %s\n' "$t"
+        ssh -G -- "$t" 2>/dev/null | grep -E '^(hostname|port) ' | sed 's/^/kit:g /' ;;
+    esac
   else
     echo kit:unborn
   fi
@@ -101,7 +120,7 @@ impl OnBox {
             return OnBox::Skipped("box: no ssh on PATH".into());
         };
         // Without a Host entry `ssh -G` names the host itself.
-        if !ssh_hostname(HOST).is_some_and(|name| name != HOST) {
+        if !ssh_target(HOST).is_some_and(|(name, _)| name != HOST) {
             return OnBox::Skipped(format!("box: no ssh alias {HOST}"));
         }
         OnBox::Mac { ssh, failed: None }
@@ -139,7 +158,16 @@ impl OnBox {
             return Ok(());
         };
         let origin = origin.trim();
-        if remote.is_some_and(|remote| same_repo(origin, slug, remote)) {
+        // The clone's origin is read by box's ssh config, so an alias is resolved there.
+        let config: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("kit:g ")).collect();
+        let answer = config.iter().find_map(|line| line.strip_prefix("for "));
+        let parsed = parse_g(&config.join("\n"));
+        // Box's answer counts only for the origin's host, whatever user it was asked with.
+        let resolve = |_: Option<&str>, host: &str| {
+            let asked = answer.map(|target| target.rsplit_once('@').map_or(target, |(_, h)| h));
+            asked.filter(|asked| asked.eq_ignore_ascii_case(host)).and(parsed.clone())
+        };
+        if remote.is_some_and(|remote| same_repo(origin, slug, remote, resolve)) {
             return Ok(());
         }
         let what = match origin {
