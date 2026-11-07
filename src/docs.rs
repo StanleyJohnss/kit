@@ -21,6 +21,7 @@ use crate::project::{absolute, home};
 mod check;
 mod find;
 mod refs;
+pub(crate) use refs::{anchor_at, titled};
 mod rules;
 mod show;
 
