@@ -1,7 +1,8 @@
-//! The reader of Claude Code and Codex transcripts behind `kit sessions`. It only reads: no
-//! transcript is ever opened for writing.
+//! The reader of Claude Code and Codex transcripts and of OpenCode's database behind
+//! `kit sessions`. It only reads: no transcript is ever opened for writing, and the database is
+//! opened read-only.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
@@ -11,10 +12,12 @@ use std::str::Chars;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use memchr::memmem::{self, Finder};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, Row};
 use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde::{Deserialize, Serialize};
@@ -26,13 +29,38 @@ use crate::project::home;
 pub enum Kind {
     Claude,
     Codex,
+    OpenCode,
 }
 
+/// A transcript file, or one session in OpenCode's database, whose path is the database's
+/// followed by the session id.
 #[derive(Clone)]
 pub struct Source {
     pub path: PathBuf,
     pub kind: Kind,
     size: u64,
+    pub session: Option<Session>,
+}
+
+/// An OpenCode session, from its row in `session_v2`.
+#[derive(Clone)]
+pub struct Session {
+    pub id: String,
+    /// The sessions it descends from, its parent first: a child session is a subagent.
+    pub parents: Vec<String>,
+    /// Its agent (build, explore, general) and title.
+    pub agent: String,
+    pub title: String,
+    db: PathBuf,
+    project: String,
+}
+
+impl Session {
+    /// The top session, whose id its items carry, as a Claude subagent's lines carry its
+    /// parent's.
+    pub fn root(&self) -> &str {
+        self.parents.last().unwrap_or(&self.id)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, clap::ValueEnum)]
@@ -74,8 +102,9 @@ pub struct Item {
 }
 
 /// The transcript files modified at or after `since`: every `*.jsonl` under `projects/` of
-/// `~/.claude`, `~/.claude-2` and `CLAUDE_CONFIG_DIR`, and Codex's `.jsonl` and `.jsonl.zst`.
-/// A file or folder reached twice through symlinks is listed once.
+/// `~/.claude`, `~/.claude-2` and `CLAUDE_CONFIG_DIR`, Codex's `.jsonl` and `.jsonl.zst`, and
+/// the OpenCode sessions updated since (see `opencode`). A file or folder reached twice through
+/// symlinks is listed once.
 pub fn sources(since: Option<SystemTime>) -> Result<Vec<Source>> {
     let home = home()?;
     let mut roots = vec![
@@ -91,6 +120,7 @@ pub fn sources(since: Option<SystemTime>) -> Result<Vec<Source>> {
     for (root, kind) in roots {
         walk(&root, kind, since, &mut seen, &mut found);
     }
+    found.extend(opencode(since));
     // The largest first, so that no thread is left with a big file at the end.
     found.sort_by_key(|source| std::cmp::Reverse(source.size));
     Ok(found)
@@ -115,7 +145,7 @@ pub fn source(path: &Path) -> io::Result<Source> {
         || name.ends_with(".zst")
         || first().is_some_and(|line| memmem::find(&line, b"\"type\":\"session_meta\"").is_some());
     let kind = if codex { Kind::Codex } else { Kind::Claude };
-    Ok(Source { path, kind, size: meta.len() })
+    Ok(Source { path, kind, size: meta.len(), session: None })
 }
 
 /// The transcripts under a folder, such as a Claude session's `subagents/`.
@@ -168,7 +198,7 @@ fn walk(
         if let Ok(real) = fs::canonicalize(&path)
             && seen.insert(real.clone())
         {
-            found.push(Source { path: real, kind, size: meta.len() });
+            found.push(Source { path: real, kind, size: meta.len(), session: None });
         }
     }
 }
@@ -263,6 +293,9 @@ fn read(
     only: Option<&Only>,
     emit: &mut impl FnMut(Item) -> bool,
 ) -> io::Result<()> {
+    if let Some(session) = &source.session {
+        return opened(session, finders, only, emit).map_err(io::Error::other);
+    }
     let file = File::open(&source.path)?;
     let mut reader: Box<dyn BufRead> = if source.path.extension().is_some_and(|ext| ext == "zst") {
         let zstd = Zstd { source: BufReader::new(file), decoder: FrameDecoder::new() };
@@ -320,6 +353,240 @@ fn read(
         }
     }
     Ok(())
+}
+
+/// OpenCode's database: `$XDG_DATA_HOME/opencode/opencode.db`, else under `~/.local/share`.
+fn database() -> Option<PathBuf> {
+    let data = match env::var_os("XDG_DATA_HOME").filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => home().ok()?.join(".local/share"),
+    };
+    fs::canonicalize(data.join("opencode/opencode.db")).ok()
+}
+
+/// One session's messages in order.
+const MESSAGES: &str = "SELECT id, type, time_created, data FROM session_message \
+                        WHERE session_id = ?1 ORDER BY seq, id";
+
+/// The sessions in OpenCode's database updated at or after `since`, each a source whose path
+/// is `<database>/<session id>`. A machine without the database has none, silently; a database
+/// without a table or column kit reads gets one note on stderr and gives none.
+pub fn opencode(since: Option<SystemTime>) -> Vec<Source> {
+    let Some(db) = database().filter(|db| db.is_file()) else { return Vec::new() };
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    match sessions(&db, since, &home) {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!("kit: {}: {error}; OpenCode's sessions skipped", db.display());
+            Vec::new()
+        }
+    }
+}
+
+/// Opens the database read-only. OpenCode's service keeps writing to it in WAL mode, where a
+/// reader does not wait for the writer; the timeout covers a checkpoint's short lock.
+fn open(db: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(db, flags)?;
+    connection.busy_timeout(Duration::from_secs(10))?;
+    Ok(connection)
+}
+
+fn sessions(db: &Path, since: Option<SystemTime>, home: &str) -> rusqlite::Result<Vec<Source>> {
+    let connection = open(db)?;
+    // Prepared here so that a missing column of the messages fails once, before any is read.
+    connection.prepare(MESSAGES)?;
+    let mut counts = HashMap::new();
+    let query = "SELECT session_id, count(*) FROM session_message GROUP BY session_id";
+    let mut statement = connection.prepare(query)?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        counts.insert(string(row, 0)?, number(row, 1)?.unwrap_or_default());
+    }
+    let query = "SELECT id, parent_id, directory, title, agent, time_updated FROM session_v2";
+    let mut statement = connection.prepare(query)?;
+    let mut rows = statement.query([])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let texts = [string(row, 0)?, string(row, 1)?, string(row, 2)?];
+        all.push((texts, string(row, 3)?, string(row, 4)?, number(row, 5)?));
+    }
+    let parents = all.iter().filter(|([_, parent, _], ..)| !parent.is_empty());
+    let parents = parents.map(|([id, parent, _], ..)| (id.as_str(), parent.as_str()));
+    let parents = parents.collect::<HashMap<_, _>>();
+    let since = since.map(|since| since.duration_since(UNIX_EPOCH).unwrap_or_default());
+    let since = since.map(|since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
+    let mut found = Vec::new();
+    for ([id, _, directory], title, agent, updated) in &all {
+        if since.zip(*updated).is_some_and(|(since, updated)| updated < since) {
+            continue;
+        }
+        let mut line = Vec::<String>::new();
+        let mut at = id.as_str();
+        // A loop of parents ends where it closes.
+        while let Some(&parent) = parents.get(at) {
+            if parent == id || line.iter().any(|seen| seen == parent) {
+                break;
+            }
+            line.push(parent.to_owned());
+            at = parent;
+        }
+        let session = Session {
+            id: id.clone(),
+            parents: line,
+            agent: agent.clone(),
+            title: title.clone(),
+            db: db.to_owned(),
+            project: project(directory, home),
+        };
+        // About 4 KB a message, to read the larger sessions first.
+        let size = counts.get(id).map_or(0, |count: &i64| count.unsigned_abs() * 4096);
+        let path = db.join(id);
+        found.push(Source { path, kind: Kind::OpenCode, size, session: Some(session) });
+    }
+    Ok(found)
+}
+
+/// A column's text: empty for NULL, a number written out.
+fn string(row: &Row, column: usize) -> rusqlite::Result<String> {
+    Ok(match row.get_ref(column)? {
+        ValueRef::Text(text) | ValueRef::Blob(text) => String::from_utf8_lossy(text).into_owned(),
+        ValueRef::Integer(number) => number.to_string(),
+        ValueRef::Real(number) => number.to_string(),
+        ValueRef::Null => String::new(),
+    })
+}
+
+fn number(row: &Row, column: usize) -> rusqlite::Result<Option<i64>> {
+    Ok(match row.get_ref(column)? {
+        ValueRef::Integer(number) => Some(number),
+        ValueRef::Real(number) => Some(number as i64),
+        ValueRef::Text(text) => std::str::from_utf8(text).ok().and_then(|text| text.parse().ok()),
+        _ => None,
+    })
+}
+
+/// One OpenCode session's items in order, as `read` gives a file's.
+fn opened(
+    session: &Session,
+    finders: &[Finder],
+    only: Option<&Only>,
+    emit: &mut impl FnMut(Item) -> bool,
+) -> rusqlite::Result<()> {
+    if let Some(only) = only {
+        if only.project != session.project {
+            return Ok(());
+        }
+        only.found.store(true, Ordering::Relaxed);
+    }
+    let connection = open(&session.db)?;
+    let mut statement = connection.prepare(MESSAGES)?;
+    let mut rows = statement.query([&session.id])?;
+    while let Some(row) = rows.next()? {
+        let (ValueRef::Text(data) | ValueRef::Blob(data)) = row.get_ref(3)? else { continue };
+        // The data is JSON, escaped as a transcript line is.
+        if !finders.is_empty() && finders.iter().all(|finder| finder.find(data).is_none()) {
+            continue;
+        }
+        let Ok(data) = serde_json::from_slice::<Value>(data) else { continue };
+        let (id, kind, created) = (string(row, 0)?, string(row, 1)?, number(row, 2)?);
+        if !message(session, &id, &kind, created, &data, emit) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The items of one OpenCode message: a user message's text, and an assistant's text items,
+/// tool calls and their results. The other types (idle, synthetic, system, compaction, …) hold
+/// none. False when `emit` wants no more.
+fn message(
+    session: &Session,
+    id: &str,
+    kind: &str,
+    created: Option<i64>,
+    data: &Value,
+    emit: &mut impl FnMut(Item) -> bool,
+) -> bool {
+    let millis = |value: &Value| value.as_i64().or_else(|| value.as_f64().map(|n| n as i64));
+    let time = millis(&data["time"]["created"]).or(created).map(utc).unwrap_or_default();
+    let item = |time: &str, role, key, tool, text| {
+        let line = Line { time, project: session.project.clone(), session: session.root() };
+        line.item(role, key, tool, text)
+    };
+    match kind {
+        "user" => {
+            let prompt = text(&data["text"]);
+            return prompt.is_empty()
+                || emit(item(&time, Role::Prompt, id.to_owned(), None, prompt.to_owned()));
+        }
+        "assistant" => {}
+        _ => return true,
+    }
+    for (index, part) in data["content"].as_array().into_iter().flatten().enumerate() {
+        let key = format!("{id}:{index}");
+        match part["type"].as_str() {
+            Some("text") => {
+                let reply = text(&part["text"]).to_owned();
+                if !emit(item(&time, Role::Reply, key, None, reply)) {
+                    return false;
+                }
+            }
+            Some("tool") => {
+                let (name, state) = (text(&part["name"]), &part["state"]);
+                let input = &state["input"];
+                let called = millis(&part["time"]["created"]).map_or_else(|| time.clone(), utc);
+                let command = arguments(input, "command");
+                let tool = Some(name.to_owned());
+                let mut call = item(&called, Role::Command, key.clone(), tool, command);
+                call.shell = name == "shell";
+                let path =
+                    ["filePath", "file_path", "path"].iter().find_map(|at| input[at].as_str());
+                call.path = path.map(str::to_owned);
+                if !emit(call) {
+                    return false;
+                }
+                let status = text(&state["status"]);
+                // A call still pending or running has no result yet.
+                if state["content"].is_null() && status != "error" {
+                    continue;
+                }
+                let done =
+                    millis(&part["time"]["completed"]).or(millis(&data["time"]["completed"]));
+                let done = done.map_or(called, utc);
+                let mut result = output(&state["content"]);
+                if result.is_empty() {
+                    result = text(&state["error"]).to_owned();
+                }
+                let mut result = item(&done, Role::Output, key, None, result);
+                let exit = state["metadata"]["exit"].as_i64();
+                result.error = status == "error" || exit.is_some_and(|code| code != 0);
+                if !emit(result) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// A Unix time in milliseconds as a UTC timestamp, `2026-10-28T21:57:45.864Z`.
+fn utc(millis: i64) -> String {
+    let (days, rest) = (millis.div_euclid(86_400_000), millis.rem_euclid(86_400_000));
+    // The civil date of a day since 1970-01-01, after Howard Hinnant's civil_from_days.
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let of_era = days - era * 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let (hour, minute) = (rest / 3_600_000, rest / 60_000 % 60);
+    let (second, milli) = (rest / 1000 % 60, rest % 1000);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
 }
 
 /// A zstd file decoded to its end. ruzstd's `StreamingDecoder` stops after the first frame,

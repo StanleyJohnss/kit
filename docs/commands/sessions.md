@@ -1,6 +1,7 @@
 # kit sessions — transcripts
 
-`kit sessions` only reads: it searches, counts and shows the transcripts of Claude Code and Codex.
+`kit sessions` only reads: it searches, counts and shows the transcripts of Claude Code and Codex
+and the sessions in OpenCode's database, each of which counts as a file read.
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
@@ -35,7 +36,11 @@ prints the transcript entries that hold PATTERN, newest first:
   `command/TOOL`, `output`) and ~160 characters around
   the match with whitespace and control characters (so no escape sequence reaches the terminal)
   folded into spaces. `kit sessions show agent-a8893bec --entry 146` (or the session's id for
-  an entry without an agent) prints the entry whole. Matches of the same time sort by file,
+  an entry without an agent) prints the entry whole. An OpenCode id keeps 20 characters
+  (`ses_` and the 12 hex digits of its time, which sessions of the same minutes share in
+  part), and a child session's entry prints its top session, `/` and the child's id:
+  `ses_6a1b2c3d4e5fAbCd/ses_6a1b2c3d4e60ZyXw #2`, opened with `show ses_6a1b2c3d4e60ZyXw --entry
+  2`. Matches of the same time sort by file,
   part and call or line id. The last
   line counts the matches printed and, past `--limit`, the rest; `--json` prints `matches`
   (with the full session id, `agent`, the full `agent-<id>` or `null`, `entry` and the file)
@@ -48,7 +53,7 @@ prints the transcript entries that hold PATTERN, newest first:
   opened, and entries older than that are left out.
 - `--project` takes a project's name, or a folder. A transcript's project is the folder under
   `~/dev` of its working directory (each Claude line's top-level `cwd`, a Codex session's
-  `session_meta`; an empty one is no project), else the last folder; a worktree under
+  `session_meta`, an OpenCode session's `directory`; an empty one is no project), else the last folder; a worktree under
   `.claude/worktrees/` belongs to its repository. A folder is named by the same rule, from the
   repository root of the project kit finds there, also in a sub-project, else from the folder
   itself; the current directory, from its repository root.
@@ -85,8 +90,8 @@ $ kit sessions cmds --since 7d --all --limit 3
 shell commands by program and subcommand, most frequent first, with the share of errors, the
 share of repeats, the average output in bytes and the time the calls took:
 
-- Shell calls are Claude's Bash, Codex's `exec_command` and the commands of an `exec` call; an
-  `exec` whose `cmd` is not a string literal is left out.
+- Shell calls are Claude's Bash, Codex's `exec_command` and the commands of an `exec` call
+  (an `exec` whose `cmd` is not a string literal is left out), and OpenCode's `shell`.
 - A call is split into simple commands at `|`, `||`, `&&`, `;`, `&`, parentheses and newlines,
   outside quotes, and each one counts by its program: `cd x && git diff | head` counts
   `git diff` and `head`. Heredoc bodies and the commands inside `$(...)`, `<(...)`, `>(...)`
@@ -102,16 +107,18 @@ share of repeats, the average output in bytes and the time the calls took:
   skipped. A program is split by subcommand only when at least two in three of its commands
   have one, so `head -50` and `grep foo` stay `head` and `grep`.
 - A call is an error when Claude marks its result `is_error`, or Codex reports "Process exited
-  with code N", an `exec` "Script failed" or "Script error", or an `"exit_code"` that is not 0.
+  with code N", an `exec` "Script failed" or "Script error", or an `"exit_code"` that is not 0,
+  or OpenCode gives the call the status `error` or an `exit` that is not 0.
   A call's error and output size count for every command in it, so `head` after a failing
   command shares its error.
 - A call's time runs from the call's timestamp to its result's, to the millisecond, and counts
   for every command in it, as its error does. `time` is the total, `median` and `p90` the
   median and the 90th percentile by nearest rank, in seconds, minutes or hours; a call without
   a result has no time, and a row without one shows `-`.
-- A call is a repeat when the same agent (a Claude subagent's file, else the session) made the
-  identical call before, whole text compared, with no file change between: no Edit, MultiEdit,
-  Write, NotebookEdit or apply_patch call, and no shell call that changes files, which is one
+- A call is a repeat when the same agent (a Claude subagent's file, an OpenCode session, else
+  the session) made the identical call before, whole text compared, with no file change
+  between: no Edit, MultiEdit, Write, NotebookEdit or apply_patch call, nor OpenCode's edit,
+  write or patch, and no shell call that changes files, which is one
   with a redirection to a file (`>`, `>>`, `&>`, a heredoc's too; not to `/dev/` or a scratch
   place such as `/tmp/`, `runtime/` or a job folder, and not `>` inside `[[ ]]`), `kit
   replace`, `sed -i` or `perl -i` (`-i`, `-i.bak`, `-pi`, `-ni`, BSD sed's `-I`,
@@ -170,15 +177,17 @@ $ kit sessions scripts --since 7d --limit 3 --all
 agents wrote, the second half of the adoption check:
 
 - A script is a file with the extension `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.sh`,
-  `.bash`, `.zsh`, `.rb` or `.pl` written with Claude's Write, a heredoc (`cat > F <<EOF`,
-  `tee F <<EOF`, `cat <<EOF | tee F`) or apply_patch's `*** Add File: F` into a scratch folder: `/tmp`, the Mac's
+  `.bash`, `.zsh`, `.rb` or `.pl` written with Claude's Write or OpenCode's write, a heredoc (`cat > F <<EOF`,
+  `tee F <<EOF`, `cat <<EOF | tee F`) or the `*** Add File: F` of apply_patch or OpenCode's
+  patch into a scratch folder: `/tmp`, the Mac's
   `/var/folders`, a `scratchpad/`, a `runtime/` at the root of a project or worktree (or a
   relative `runtime/...` or `./runtime/...`), a Claude job folder (`~/.claude*/jobs/`), `$TMPDIR` or
   `$CLAUDE_JOB_DIR`.
 - Scripts group by file name without the extension and digits: `shot2.mjs` and `shot-390.mjs`
   are `shot`. The newest one's path is printed.
 - A file counts once per agent: a Claude subagent has a file of its own (in `subagents/` or a
-  workflow's folder under it), else the session. Files that share a call are one agent: a
+  workflow's folder under it), so does each OpenCode session, a child session too, else the
+  session. Files that share a call are one agent: a
   resumed or forked session repeats earlier calls under its own id, and a subagent's file can
   sit in two folders. Each call counts once.
 - A file's runs are the agent's shell commands that name its file name. A command that writes
@@ -207,7 +216,9 @@ its own:
 - SESSION is a session id or a prefix of it (a Claude file's name, the uuid at the end of a
   Codex `rollout-<time>-<uuid>`), a subagent's `agent-<id>` or a prefix of it, or the path of a
   `.jsonl` or `.jsonl.zst` file (Codex's when its name starts with `rollout-`, it is compressed
-  or its first line is a `session_meta`). kit looks for it by file name among the sources below
+  or its first line is a `session_meta`). An OpenCode session is its id (`ses_…`) or a prefix
+  of it, a child session's too, or the path `show` prints, the database's followed by the id.
+  kit looks for it by file name among the sources below
   without reading them, in every project: `--project` does not apply. A whole id wins over the
   longer ids it starts. No file, several, or a folder exits 2; several are listed, five at most.
   A file that cannot be read exits 1 with the error.
@@ -218,7 +229,8 @@ its own:
   last 10 lines, any other entry its first 40, and a line such as `… 340 lines cut: --entry 57`
   stands for the rest. A line longer than 300 characters is cut with `…`, and `… lines cut at
   300 characters: --entry 57` follows when no lines were cut.
-- The first line names the session, a subagent's `agent-<id>` after its parent session, the
+- The first line names the session, a subagent's `agent-<id>` or an OpenCode child session's
+  id after its top session, the
   project, the entries and the file. By default the last
   50 entries print, `--tail N` sets how many. `--from` starts at an entry's number or at a UTC
   time as `grep` prints it (`2026-10-29 11:37`, with a space or `T`, to the hour, minute or
@@ -228,7 +240,9 @@ its own:
 - `--subagents` lists a Claude session's subagents instead: one line per file under
   `<session>/subagents/` (workflows' folders included) in the order they started, with its id,
   the `agentType` and `description` of its `agent-<id>.meta.json`, its entries and its first
-  prompt, ~100 characters each. A Codex session has none.
+  prompt, ~100 characters each. An OpenCode session's subagents are its child sessions and
+  theirs, with the session's `agent` as the type and its `title` as the description. A Codex
+  session has none.
 - `--json` prints `session`, `agent` (`null` for a session), `project`, `file`, `total` and
   `entries` (`n`, `time`, `role`,
   `tool`, `key`, `error` and the whole `text`), with `earlier` and `later`; with `--subagents`,
@@ -263,13 +277,22 @@ The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~
 `~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders (`subagents/`) included and a file or
 folder reached through symlinks read once (box's `~/.claude-2/projects` is a symlink to
 `~/.claude/projects`), and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`, decoded in Rust
-(box has no `.zst` files, the Mac has). The files are read on every core, largest first, and a
-line is parsed only when it holds the longest piece of the pattern without `"`, `\` and control
+(box has no `.zst` files, the Mac has), and OpenCode's database,
+`$XDG_DATA_HOME/opencode/opencode.db`, else `~/.local/share/opencode/opencode.db`. kit opens
+the database read-only with the SQLite built into it, while OpenCode's service keeps writing to
+it in WAL mode, where a reader does not wait for the writer and sees what was committed when its
+query starts; when OpenCode is not running, SQLite leaves its empty `-wal` and `-shm` files next
+to the database. Each session updated within `--since` is a source of its own. A machine
+without the database (box) skips it silently; one without a table or column kit reads skips
+OpenCode with one note on stderr, and the rest of the command runs. The sources are read on
+every core, largest first, and a line (an OpenCode message's `data`) is parsed only when it
+holds the longest piece of the pattern without `"`, `\` and control
 characters, which JSON escapes, as is or with each character outside ASCII as a `\uXXXX`
 escape. With a project, a Claude line is parsed only when it also holds the project's name,
 which its `cwd` does when it is the project's: its top-level `cwd` is read until an entry of the
 project is found, and its other fields only when the pattern is there too. A Codex file is read
-to its `session_meta` line, and further only when that names the project. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
+to its `session_meta` line, and further only when that names the project, and an OpenCode
+session of another project is not read. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
 box 7.5 GB and 153 MB. Token usage is left out: box has it (`claude-usage`, usage in
 `box-info`), design rule 14.
 
@@ -297,3 +320,13 @@ The formats, as of October 2026:
   `"exit_code"` (`{"chunk_id":...,"exit_code":0,"output":...}`). The same JS calls
   `tools.apply_patch("...")` with the patch as a string literal. Files created by
   `apply_patch` show as `*** Add File: PATH`, changed ones as `*** Update File: PATH`.
+- OpenCode v2 (2.2.5) keeps sessions in `session_v2`: `id` (`ses_…`), `parent_id` (set for a
+  child session), `directory`, `title`, `agent` and `time_updated` in milliseconds. Their
+  messages are rows of `session_message` (`id`, `session_id`, `type`, `seq`, `time_created`,
+  `data` as JSON), read in `seq` order; `user` and `assistant` hold conversation, and `idle`,
+  `synthetic`, `system`, `compaction` and the switches are skipped. A user message's prompt is
+  `data.text`. An assistant's `content` holds `reasoning` (skipped), `text` (a reply) and `tool`
+  items: `name` (`shell`, `read`, `edit`, `write`, `patch`, `subagent`, …), `state` with
+  `status`, `input` (a shell call's `command`; another tool's string values make its command,
+  one per line), `content` (the output) and `metadata.exit`, and `time` with `created` and
+  `completed`, which time the call and its output. A call still running has no output.

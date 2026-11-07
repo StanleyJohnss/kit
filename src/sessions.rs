@@ -397,6 +397,7 @@ struct Found {
     millis: Option<u64>,
     project: String,
     session: String,
+    agent: Option<String>,
     file: PathBuf,
     /// Each command's words joined by spaces, and the match in them.
     commands: Vec<(String, Range<usize>)>,
@@ -493,8 +494,9 @@ struct Stats {
     times: Times,
 }
 
-/// Claude's tools and Codex's that change files without the shell.
-const EDIT_TOOLS: [&str; 5] = ["Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch"];
+/// Claude's, Codex's and OpenCode's tools that change files without the shell.
+const EDIT_TOOLS: [&str; 8] =
+    ["Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch", "edit", "write", "patch"];
 
 /// git's subcommands that change the working tree.
 const GIT_EDITS: [&str; 12] = [
@@ -590,10 +592,10 @@ fn in_place(program: &str, words: &[String]) -> bool {
 }
 
 /// The agent behind an item, hashed: a Claude subagent's file (in `subagents/` or a
-/// workflow's folder under it), else the session.
+/// workflow's folder under it) or an OpenCode session, else the session.
 fn agent_of(source: &transcripts::Source, item: &Item) -> u64 {
     let mut hasher = DefaultHasher::new();
-    if subagent_file(&source.path) {
+    if own_agent(source) {
         source.path.hash(&mut hasher);
     } else {
         item.session.hash(&mut hasher);
@@ -601,8 +603,10 @@ fn agent_of(source: &transcripts::Source, item: &Item) -> u64 {
     hasher.finish()
 }
 
-fn subagent_file(path: &Path) -> bool {
-    path.components().any(|part| part.as_os_str() == "subagents")
+/// Whether a source is one agent's alone: a Claude subagent's file or an OpenCode session,
+/// whose items carry their top session's id.
+fn own_agent(source: &transcripts::Source) -> bool {
+    source.session.is_some() || source.path.components().any(|part| part.as_os_str() == "subagents")
 }
 
 /// The calls that repeat the same agent's previous identical shell call with no file change
@@ -697,7 +701,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                             millis: millis(&item.time),
                             time: item.time,
                             project: item.project,
-                            session: session_of(&source.path, item.session),
+                            session: session_of(source, item.session),
+                            agent: agent_name(source),
                             file: source.path.clone(),
                             commands,
                         },
@@ -876,7 +881,7 @@ fn matched(
         time: call.time.clone(),
         project: call.project.clone(),
         session: call.session.clone(),
-        agent: agent_name(&call.file),
+        agent: call.agent.clone(),
         entry: None,
         command: fragment(text, at.clone()),
         file: call.file.clone(),
@@ -967,7 +972,7 @@ fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
             return None;
         }
         let mut writes = Vec::new();
-        if item.tool.as_deref() == Some("Write") {
+        if matches!(item.tool.as_deref(), Some("Write" | "write")) {
             writes.extend(item.path.clone());
         }
         let commands = if item.shell { shell::split(&item.text) } else { Vec::new() };
@@ -985,7 +990,7 @@ fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
             }
         }
         let mut patched = Vec::new();
-        if item.shell || item.tool.as_deref() == Some("apply_patch") {
+        if item.shell || matches!(item.tool.as_deref(), Some("apply_patch" | "patch")) {
             for line in item.text.lines() {
                 if let Some(path) = line.strip_prefix("*** Add File: ") {
                     writes.push(path.trim().to_owned());
@@ -1000,8 +1005,8 @@ fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
         writes.retain(|path| scratch(path));
         let runs = item.shell && SCRIPTS.iter().any(|ext| item.text.contains(ext));
         // Claude's subagents share their session's id and have a file each, in `subagents/`
-        // or a workflow's folder under it.
-        let subagent = subagent_file(&source.path);
+        // or a workflow's folder under it; OpenCode's child sessions carry their top one's.
+        let subagent = own_agent(source);
         (runs || !writes.is_empty()).then(|| Scratch {
             scope: if subagent { source.path.to_string_lossy().into() } else { item.session },
             key: item.key,
@@ -1198,8 +1203,8 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
             fragment: fragment(&item.text, at..at + args.pattern.len()),
             time: item.time,
             project: item.project,
-            session: session_of(copy.1, item.session),
-            agent: agent_name(copy.1),
+            session: session_of(source, item.session),
+            agent: agent_name(source),
             entry: None,
             role: item.role,
             tool: item.tool,
@@ -1270,12 +1275,13 @@ struct Subagent {
 }
 
 /// One transcript's entries in file order, numbered from 1: the last `--tail`, `--tail` from
-/// `--from`, or `--entry` whole. With `--subagents`, a Claude session's subagent files instead.
+/// `--from`, or `--entry` whole. With `--subagents`, a Claude session's subagent files or an
+/// OpenCode session's child sessions instead.
 fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
     let source = find(&args.session)?;
     let id = session_id(&source.path);
     // A subagent's lines hold its parent's session id.
-    let agent = id.starts_with("agent-").then_some(id);
+    let agent = agent_name(&source);
     let (mut session, mut project) = (String::new(), String::new());
     let mut entries = Vec::new();
     let mut total = 0;
@@ -1298,6 +1304,9 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         }
     });
     read.with_context(|| format!("reading {}", source.path.display()))?;
+    if let Some(own) = source.session.as_ref().filter(|_| session.is_empty()) {
+        session = own.root().to_owned();
+    }
     // An empty file: a subagent's session is the folder that holds its `subagents/`.
     if session.is_empty() {
         let dirs = source.path.ancestors().skip(1);
@@ -1306,7 +1315,7 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         session = name.map_or_else(|| id.to_owned(), |name| name.into_owned());
     }
     let file = source.path.display();
-    let header = match agent {
+    let header = match &agent {
         Some(agent) => {
             format!("session {session}, {agent}, project {project}, {total} entries: {file}")
         }
@@ -1418,10 +1427,17 @@ fn print_entry(entry: &Entry, whole: bool) {
     }
 }
 
-/// The transcript SESSION names: its path, or the one file whose id starts with it.
+/// The transcript SESSION names: its path (an OpenCode session's is its database's and its id),
+/// or the one file or OpenCode session whose id starts with it.
 fn find(session: &str) -> Result<transcripts::Source> {
     if session.is_empty() {
         return Err(usage("the session is empty"));
+    }
+    let path = Path::new(session);
+    if let Some(db) = path.parent().filter(|db| db.is_file()) {
+        let path = fs::canonicalize(db)?.join(path.file_name().unwrap_or_default());
+        let found = transcripts::opencode(None).into_iter().find(|source| source.path == path);
+        return found.ok_or_else(|| usage(format!("{session}: no such OpenCode session")));
     }
     if session.contains('/') || session.ends_with(".jsonl") || session.ends_with(".jsonl.zst") {
         let source = transcripts::source(Path::new(session));
@@ -1496,27 +1512,34 @@ fn numbers<'a, P: AsRef<Path>>(
 }
 
 /// The session of an entry, as `show` opens it with the entry's number: its file's own id, which
-/// a resumed session's copied lines do not hold, or for a subagent's file the parent session
-/// its lines hold.
-fn session_of(file: &Path, session: String) -> String {
-    match agent_name(file) {
+/// a resumed session's copied lines do not hold, or for a subagent the parent session its
+/// lines hold.
+fn session_of(source: &transcripts::Source, session: String) -> String {
+    match agent_name(source) {
         Some(_) => session,
-        None => session_id(file).to_owned(),
+        None => session_id(&source.path).to_owned(),
     }
 }
 
-/// The subagent whose transcript a file is, `agent-<id>`; None for a session's own file.
-fn agent_name(path: &Path) -> Option<String> {
-    let id = session_id(path);
-    id.starts_with("agent-").then(|| id.to_owned())
+/// The subagent whose transcript a source is: a Claude file's `agent-<id>`, or an OpenCode
+/// child session's id; None for a session's own transcript.
+fn agent_name(source: &transcripts::Source) -> Option<String> {
+    let id = session_id(&source.path);
+    let child = source.session.as_ref().is_some_and(|session| !session.parents.is_empty());
+    (child || id.starts_with("agent-")).then(|| id.to_owned())
 }
 
 /// Where an entry is, as `grep` prints it: `9216e145`, a subagent's `9216e145/agent-a8893bec`,
-/// then its number, `#146`.
+/// then its number, `#146`. An OpenCode id keeps 20 characters, `ses_` and the 12 hex digits of
+/// its time and counter among them, as sessions of the same minutes share a shorter start.
 fn place(session: &str, agent: Option<&str>, entry: Option<u64>) -> String {
-    let mut place = session.get(..8).unwrap_or(session).to_owned();
+    let short = |id: &str, chars: usize| {
+        let chars = if id.starts_with("ses_") { 20 } else { chars };
+        id.get(..chars).unwrap_or(id).to_owned()
+    };
+    let mut place = short(session, 8);
     if let Some(agent) = agent {
-        place = format!("{place}/{}", agent.get(..14).unwrap_or(agent));
+        place = format!("{place}/{}", short(agent, 14));
     }
     if let Some(n) = entry {
         place = format!("{place} #{n}");
@@ -1546,12 +1569,24 @@ fn session_id(path: &Path) -> &str {
 
 /// A Claude session's subagent files under `<session>/subagents/`, workflows' folders
 /// included, in the order they started, with `agentType` and `description` from each one's
-/// `agent-<id>.meta.json`. Codex sessions have none.
+/// `agent-<id>.meta.json`; or an OpenCode session's child sessions and theirs, with their agent
+/// and title. Codex sessions have none.
 fn subagents(source: &transcripts::Source) -> Vec<Subagent> {
     if source.kind == transcripts::Kind::Codex {
         return Vec::new();
     }
-    let files = transcripts::under(&source.path.with_extension("").join("subagents"));
+    let files = match &source.session {
+        Some(own) => {
+            let children = transcripts::opencode(None).into_iter().filter(|child| {
+                child.session.as_ref().is_some_and(|child| child.parents.contains(&own.id))
+            });
+            children.collect()
+        }
+        None => transcripts::under(&source.path.with_extension("").join("subagents")),
+    };
+    let sessions =
+        files.iter().filter_map(|file| Some((file.path.as_path(), file.session.as_ref()?)));
+    let sessions = sessions.collect::<HashMap<_, _>>();
     let mut agents: HashMap<&Path, (u64, String, Option<String>)> =
         files.iter().map(|file| (file.path.as_path(), Default::default())).collect();
     let items = transcripts::scan(&files, None, None, |file, item| {
@@ -1570,13 +1605,19 @@ fn subagents(source: &transcripts::Source) -> Vec<Subagent> {
     }
     let list = agents.into_iter().map(|(path, (entries, time, prompt))| {
         let id = session_id(path).to_owned();
-        let meta = fs::read(path.with_file_name(format!("{id}.meta.json"))).ok();
-        let meta = meta.and_then(|meta| serde_json::from_slice::<Value>(&meta).ok());
-        let meta = meta.unwrap_or_default();
-        let field = |name: &str| folded(meta[name].as_str().unwrap_or_default(), 100);
+        let (kind, description) = match sessions.get(path) {
+            Some(session) => (folded(&session.agent, 100), folded(&session.title, 100)),
+            None => {
+                let meta = fs::read(path.with_file_name(format!("{id}.meta.json"))).ok();
+                let meta = meta.and_then(|meta| serde_json::from_slice::<Value>(&meta).ok());
+                let meta = meta.unwrap_or_default();
+                let field = |name: &str| folded(meta[name].as_str().unwrap_or_default(), 100);
+                (field("agentType"), field("description"))
+            }
+        };
         let agent = Subagent {
-            kind: field("agentType"),
-            description: field("description"),
+            kind,
+            description,
             entries,
             prompt: folded(&prompt.unwrap_or_default(), 100),
             file: path.to_owned(),
