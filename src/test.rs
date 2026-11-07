@@ -1,6 +1,7 @@
 //! `kit test`: runs the test stages from `kit.toml`, picked by the files a change touches, each
 //! in its own process group under the machine's test slots, with a log per stage.
 
+mod plan;
 mod remote;
 
 use std::collections::BTreeMap;
@@ -35,8 +36,12 @@ use crate::{checks, process, slot};
 #[command(group = clap::ArgGroup::new("pick").args(["changed", "all", "rerun_failed"]))]
 // One of the picks, or `--profile` alone, which means `--all --profile`.
 #[command(group = clap::ArgGroup::new("select").required(true).multiple(true)
-    .args(["changed", "all", "rerun_failed", "profile"]))]
+    .args(["changed", "all", "rerun_failed", "profile", "plan"]))]
 pub struct Args {
+    /// Run nothing: print the files changed and, per stage, what a run would do, its usual
+    /// duration and its state on this code. Alone it means --changed.
+    #[arg(long)]
+    plan: bool,
     /// Run the stages whose paths match the files changed since the merge base with origin's
     /// default branch, uncommitted and untracked files included.
     #[arg(long)]
@@ -128,6 +133,12 @@ struct Stage {
     /// Left out unless a `--profile` lists it or a picked stage needs it.
     #[serde(default)]
     manual: bool,
+    /// How to run part of the stage: a command with `{targets}`, or `{targets FLAG}` for a
+    /// runner that takes a flag before each target.
+    targets: Option<String>,
+    /// A command that says what the stage would run, as a runner's own dry run, whose first
+    /// lines `kit test --plan` shows.
+    plan: Option<String>,
 }
 
 /// `home = "temp"`: HOME is a new directory, removed after the stage.
@@ -145,12 +156,16 @@ enum Lock {
 }
 
 impl Stage {
-    /// A hash of what the stage runs: its command, paths, env, HOME, lock and needs; its weight,
-    /// timeout and profiles change when it runs and for how long, not what.
+    /// A hash of what the stage runs: its command, paths, env, HOME, lock, needs and targets
+    /// command; its weight, timeout, profiles and plan change when it runs, for how long or
+    /// what kit shows, not what. Without `targets` the hash is the one kit gave before the key.
     fn def(&self) -> String {
         let paths = self.paths.0.as_ref().map(|(patterns, _)| patterns);
         let (home, lock) = (format!("{:?}", self.home), format!("{:?}", self.lock));
-        let what = serde_json::json!([self.command, paths, self.env, home, lock, self.needs]);
+        let mut what = serde_json::json!([self.command, paths, self.env, home, lock, self.needs]);
+        if let (Some(targets), Some(what)) = (&self.targets, what.as_array_mut()) {
+            what.push(targets.as_str().into());
+        }
         format!("{:016x}", crate::dev::fnv1a(what.to_string().as_bytes()))
     }
 
@@ -175,11 +190,40 @@ impl Stage {
         if self.home.is_some() && self.env.contains_key("HOME") {
             return Some("home = \"temp\" and env HOME both set HOME".to_owned());
         }
+        if let Some(targets) = &self.targets
+            && targets_slot(targets).is_none()
+        {
+            let form = "{targets} or {targets FLAG}";
+            return Some(format!("targets {targets:?}: put {form} in it once"));
+        }
         None
     }
 }
 
 const PORT: &str = "{port}";
+
+const TARGETS: &str = "{targets";
+
+/// Where the one `{targets}` or `{targets FLAG}` sits in a `targets` command: its byte range
+/// and FLAG. None when there is none, more than one, or a `{targets…}` of another form.
+fn targets_slot(command: &str) -> Option<(std::ops::Range<usize>, Option<&str>)> {
+    let mut slot = None;
+    for (at, _) in command.match_indices(TARGETS) {
+        let rest = &command[at + TARGETS.len()..];
+        let close = rest.find('}')?;
+        let inner = &rest[..close];
+        let flag = match inner.strip_prefix(' ') {
+            _ if inner.is_empty() => None,
+            Some(flag) if !flag.trim().is_empty() && !flag.contains('{') => Some(flag.trim()),
+            _ => return None,
+        };
+        if slot.is_some() {
+            return None;
+        }
+        slot = Some((at..at + TARGETS.len() + close + 1, flag));
+    }
+    slot
+}
 
 /// The stages in the order they run: the order of the file, with a stage moved after the
 /// stages it needs. An unknown need or a cycle is an error.
@@ -384,10 +428,12 @@ fn record(
     fs::rename(&temp, state)
 }
 
-pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
+pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| {
         usage("kit test needs a project: a git checkout or a directory with kit.toml")
     })?;
+    // `--plan` alone plans a `--changed` run.
+    args.changed |= args.plan && !args.all && !args.rerun_failed && args.profile.is_none();
     if args.base.is_some() && !args.changed {
         return Err(usage("--base goes with --changed"));
     }
@@ -422,7 +468,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let state = state_dir()?.join("test").join(format!("{hash}.json"));
     // Before the stage selection, so a run that has nothing to do also cleans up.
     let pids = format!("test-{hash}-");
-    process::stop_orphans(&pids)?;
+    if !args.plan {
+        process::stop_orphans(&pids)?;
+    }
     let nothing = |message: String| {
         if ctx.json {
             print_json(&Report { run: None, stages: Vec::new() })
@@ -453,14 +501,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     // The commit `--changed` diffs against.
     let mut diffed = None;
+    // What the plan shows of the change: with --changed the files it picks by, else those
+    // since origin's default branch where git tells them.
+    let mut changes = None;
     if args.changed {
         let (base, merge_base, files) = changed(root, args.base.as_deref())?;
-        diffed = Some(merge_base);
-        if files.is_empty() {
-            return nothing(format!("no changes against {base}"));
-        }
+        diffed = Some(merge_base.clone());
         stages.retain(|stage| touches(stage.paths.0.as_ref().map(|(_, set)| set), &files));
-        if stages.is_empty() {
+        if args.plan {
+            changes = Some((base, merge_base, files));
+        } else if files.is_empty() {
+            return nothing(format!("no changes against {base}"));
+        } else if stages.is_empty() {
             // Recorded with no stages, so `kit pr merge` sees that the diff needs none; with
             // --on as the host would have run them, on HEAD's tree exactly.
             if let Some(before) = before {
@@ -480,7 +532,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             return Err(usage("no earlier run of kit test in this worktree"));
         }
         stages.retain(|stage| last.failed.contains(&stage.name));
-        if stages.is_empty() {
+        if stages.is_empty() && !args.plan {
             return nothing(format!("nothing to rerun after {}", last.run.display()));
         }
     }
@@ -489,10 +541,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let vars: Vec<(&str, Option<OsString>)> = vec![
         ("KIT_TEST_MODE", Some(args.pick().into())),
         ("KIT_TEST_PROFILE", args.profile.clone().map(Into::into)),
-        ("KIT_TEST_BASE", diffed.map(Into::into)),
+        ("KIT_TEST_BASE", diffed.clone().map(Into::into)),
     ];
+    if args.plan && changes.is_none() && project.git {
+        changes = changed(root, None).ok();
+    }
+    let chosen = stages.clone();
     let stages = with_needs(all, &stages);
-    if let Some(host) = &host {
+    if let Some(host) = host.as_ref().filter(|_| !args.plan) {
         host.check(&stages)?;
     }
     // The project lock's key: the git directory all worktrees share, or the root without git.
@@ -504,23 +560,60 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let machine = args.on.clone().unwrap_or_else(checks::machine);
     let folder = project.dir.to_string_lossy().into_owned();
     let code = before.as_ref().and_then(|state| state.code.clone());
-    // The passes that stand for stages on this code, unless --force.
-    let mut earlier: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
-    if let Some(tree) = code.as_deref().filter(|_| !args.force) {
-        let repo = project.repo_root();
-        let runs = checks::load(repo).unwrap_or_else(|error| {
+    let repo = project.repo_root();
+    let runs = match project.git {
+        true => checks::load(repo).unwrap_or_else(|error| {
             let _ = writeln!(io::stderr(), "kit: warning: {error:#}; every stage runs");
             Vec::new()
-        });
-        let code = checks::Code::of(repo, tree);
+        }),
+        false => Vec::new(),
+    };
+    let code_of = code.as_deref().map(|tree| checks::Code::of(repo, tree));
+    // The passes that stand for stages on this code, unless --force.
+    let mut earlier: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
+    if let Some(code) = code_of.as_ref().filter(|_| !args.force) {
         for (index, stage) in stages.iter().enumerate() {
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let (name, def) = ((folder.as_str(), stage.name.as_str()), (&*stage.def(), paths));
-            let found = checks::earlier(&runs, &code, &machine, name, def);
+            let found = checks::earlier(&runs, code, &machine, name, def);
             earlier[index] = found.map(|via| stood_on(stage, via));
         }
         tie_to_needs(&stages, &mut earlier);
     }
+    if args.plan {
+        let plan = plan::Plan {
+            json: ctx.json,
+            root,
+            all,
+            chosen: &chosen,
+            stages: &stages,
+            earlier: &earlier,
+            runs: &runs,
+            code: code_of.as_ref(),
+            machine: &machine,
+            folder: &folder,
+            changes: changes.as_ref(),
+            vars: &vars,
+            args: &args,
+        };
+        return plan.show();
+    }
+    // A stage that runs: how long it usually takes, and a note when it takes targets and already
+    // ran fully on this branch.
+    let usual: Vec<Option<f64>> =
+        stages.iter().map(|stage| plan::usual(&runs, &machine, &folder, &stage.name)).collect();
+    let branch = stages
+        .iter()
+        .zip(&earlier)
+        .any(|(stage, found)| stage.targets.is_some() && found.is_none())
+        .then(|| plan::branch(root, diffed.as_deref()))
+        .flatten();
+    let notes: Vec<Option<String>> = stages
+        .iter()
+        .map(|stage| {
+            branch.as_ref().and_then(|heads| plan::ran_fully(&runs, &folder, stage, heads))
+        })
+        .collect();
     // Nothing runs: no upload and no run folder, which would push older logs out.
     let idle = earlier.iter().all(Option::is_some);
     // Where runs of a stage on the same code meet, in every worktree of the repository.
@@ -636,6 +729,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 started_at[index] = true;
                 running += 1;
                 locked |= stage.lock.is_some();
+                if !ctx.json && process::interrupted() == 0 {
+                    // Only a stage worth waiting for: a line per short stage is noise.
+                    if let Some(secs) = usual[index].filter(|&secs| secs >= plan::LONG) {
+                        println!("{} starts, usually {}", stage.name, plan::duration(secs));
+                    }
+                    if let Some(note) = &notes[index] {
+                        println!("{note}");
+                    }
+                    let _ = io::stdout().flush();
+                }
                 let dir = dir.as_ref().expect("a run that starts a stage has a folder");
                 let log = dir.join(format!("{}.log", stage.name));
                 let key = format!("{pids}{}-{}", std::process::id(), stage.name);

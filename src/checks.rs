@@ -247,9 +247,38 @@ pub fn earlier(
     runs: &[Run],
     code: &Code,
     machine: &str,
+    stage: (&str, &str),
+    def: (&str, Option<&[String]>),
+) -> Option<Via> {
+    let last = last(runs, code, machine, stage, def)?;
+    (last.stage.status == "ok").then(|| last.via())
+}
+
+/// The newest result, `ok`, `failed` or `error`, of the stage `name` with the definition `def`
+/// and `paths` of the project `project` on `machine`, on this code or on older code it carries
+/// to: what `earlier` stands on when it passed, and what `kit test --plan` shows.
+pub struct Last<'a> {
+    /// On this code; else on older code it carries to.
+    pub same: bool,
+    pub run: &'a Run,
+    pub stage: &'a StageRun,
+}
+
+impl Last<'_> {
+    /// The pass a stage stands on: `reused` on this code, `carried` from older code.
+    pub fn via(&self) -> Via {
+        via(if self.same { "reused" } else { "carried" }, self.stage, self.run)
+    }
+}
+
+/// The stage's `Last` result, if it has one.
+pub fn last<'a>(
+    runs: &'a [Run],
+    code: &Code,
+    machine: &str,
     (project, name): (&str, &str),
     (def, paths): (&str, Option<&[String]>),
-) -> Option<Via> {
+) -> Option<Last<'a>> {
     for run in runs.iter().rev().filter(|run| run.machine == machine && run.project == project) {
         let Some(from) = &run.code else { continue };
         let found = run.stages.iter().rev().find(|stage| {
@@ -262,8 +291,7 @@ pub fn earlier(
         if !same && !code.carries(from, project, paths, false) {
             continue;
         }
-        return (stage.status == "ok")
-            .then(|| via(if same { "reused" } else { "carried" }, stage, run));
+        return Some(Last { same, run, stage });
     }
     None
 }
