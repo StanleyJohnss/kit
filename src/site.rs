@@ -25,6 +25,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{Fail, cut, print_json, short, usage};
 use crate::page::{self, Engine, Launch, Load, Setup, Stop, evaluate};
+use crate::views::{self, Tabs, Timings, millis};
 use crate::{dev, origin, probe, process, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, allow, exclude, dashes}` and
@@ -158,6 +159,10 @@ pub struct Args {
     /// Seconds to wait for a browser slot, a sitemap, and each page and its network idle.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
+    /// Views (page × width) to check at once, each in a tab under a browser slot of its own; 1
+    /// checks them in order [default: 4, or 1 with [page] setup].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    jobs: Option<u64>,
 }
 
 /// `[site]` in kit.toml: the settings of `kit site check`; the pages are `[page] pages`.
@@ -293,14 +298,27 @@ struct Report {
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
+    /// How long each width that loaded took in the browser, in each engine.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    timings: Vec<Took>,
 }
 
 impl Report {
     fn new(url: &str) -> Report {
-        let (problems, warnings, notes) = (vec![], vec![], vec![]);
+        let (problems, warnings, notes, timings) = (vec![], vec![], vec![], vec![]);
         let (rule, method, status) = (false, None, None);
-        Report { url: url.to_owned(), rule, method, status, problems, warnings, notes }
+        Report { url: url.to_owned(), rule, method, status, problems, warnings, notes, timings }
     }
+}
+
+/// How long the browser took over a page at one width in one engine, in milliseconds;
+/// `capture` is the checks and `encode` is 0.
+#[derive(Clone, Copy, Serialize)]
+struct Took {
+    width: u32,
+    engine: Engine,
+    #[serde(flatten)]
+    timings: Timings,
 }
 
 pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
@@ -483,6 +501,8 @@ struct Browsing {
     skip: Vec<Smoke>,
     /// The body of `[site] script`.
     hatch: Option<String>,
+    /// The views checked at once.
+    jobs: usize,
 }
 
 impl Browsing {
@@ -521,7 +541,8 @@ impl Browsing {
         let views = widths.iter().map(|&width| phone(width)).collect();
         page::check(&engines, &page::Asks { views, ..Default::default() })?;
         let browsers = page::browsers(&engines)?;
-        Ok(Browsing { widths, browsers, setup, script, timeout, skip, hatch })
+        let jobs = views::jobs(args.jobs, &setup);
+        Ok(Browsing { widths, browsers, setup, script, timeout, skip, hatch, jobs })
     }
 
     /// Runs the checks once on a blank page, before a server starts or a sitemap is fetched, so
@@ -591,70 +612,107 @@ fn browse(
     most: usize,
     live: Option<&Url>,
 ) -> Result<(Vec<Report>, Option<anyhow::Error>)> {
-    let Browsing { widths, browsers, setup, script, timeout, skip, hatch } = browsing;
+    let Browsing { widths, browsers, setup, script, timeout, skip, hatch, jobs } = browsing;
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
     // The production site's origin of --live, beside those each page names.
     let live: Vec<String> =
         live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
-    // One engine's reports and what its pages give to fetch; axe audits when `audit`.
-    let check = |launch: Launch<'_>, audit: bool| {
+    // Each page's load, made once per engine rather than per width: the axe source is large.
+    let load = |url: &Url, audit: bool| {
+        let mut load = Load {
+            url: url.to_string(),
+            wait_for: None,
+            wait_js: None,
+            settle: page::SETTLE,
+            timeout,
+            setup: setup.clone(),
+        };
+        load.setup.scripts.extend(audit.then(|| AXE.to_owned()));
+        load.setup.scripts.push(FAILED_IMAGES.to_owned());
+        load
+    };
+    // One engine's reports and what its pages give to fetch; axe audits when `audit`. The views,
+    // each page at each width, run as many at once as `tabs` allows, and fold per page in the
+    // widths' order, so the reports are those of one view after the other.
+    let check = |launch: Launch<'_>, engine: Engine, audit: bool, tabs: &Tabs| {
+        let loads: Vec<Load> = urls.iter().map(|url| load(url, audit)).collect();
         page::run(launch, async |browser| {
+            // A view gives its findings and timings, or the page's error; a setting an engine
+            // refused, such as the time zone, is no problem of the page and stops the check
+            // with exit 2.
+            let results = views::run(tabs, urls.len() * widths.len(), async |index, waited| {
+                let (load, width) = (&loads[index / widths.len()], widths[index % widths.len()]);
+                let phone = width < browser::PHONE;
+                let view = View::new(width, 900, None, phone, false);
+                let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
+                let visit = page::visit(browser, load, view, async |page| {
+                    let started = Instant::now();
+                    let checked = checked(evaluate(page, script.clone()).await?)?;
+                    let overflow = probe::overflow(page).await?;
+                    // Asked at each phone width; the fold keeps the first usable one's answer.
+                    let no_viewport =
+                        phone && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
+                    // A failed audit, such as the page's own axe-core already running, is one
+                    // problem and keeps what the width found.
+                    let axe: Vec<String> = match audit {
+                        false => vec![],
+                        true => match evaluate(page, AUDIT.to_owned()).await {
+                            Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
+                            axe => axe?,
+                        },
+                    };
+                    let own: Vec<String> = match &hatch {
+                        Some(hatch) => evaluate(page, hatch.clone()).await?,
+                        None => vec![],
+                    };
+                    Ok((checked, overflow, no_viewport, axe, own, started.elapsed()))
+                });
+                match visit.await {
+                    Ok(visit) => {
+                        let timings = Timings::new(waited, visit.timings);
+                        let timings = Timings { capture: millis(visit.value.5), ..timings };
+                        Ok(Ok((visit, Took { width, engine, timings })))
+                    }
+                    Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
+                        Err(error)
+                    }
+                    Err(error) => Ok(Err(error)),
+                }
+            })
+            .await;
+            let mut results = results.into_iter();
+            // A mistake of the run at a width after a page's error, which one view after the
+            // other would not have reached; it started no more views.
+            let mut skipped = None;
             let (mut reports, mut founds) = (Vec::new(), Vec::new());
             for url in &urls {
-                let mut load = Load {
-                    url: url.to_string(),
-                    wait_for: None,
-                    wait_js: None,
-                    settle: page::SETTLE,
-                    timeout,
-                    setup: setup.clone(),
-                };
-                load.setup.scripts.extend(audit.then(|| AXE.to_owned()));
-                load.setup.scripts.push(FAILED_IMAGES.to_owned());
                 let mut report = Report::new(bare(url).as_str());
                 let mut found = Found { home: live.clone(), ..Found::default() };
                 // Each axe line with the widths that found it, and the widths audited.
                 let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
                 // The viewport tag is asked about once, at the first phone width.
                 let mut viewport_asked = false;
+                // A page's error ends its widths.
+                let mut ended = false;
                 for &width in &widths {
-                    let phone = width < browser::PHONE;
-                    let ask_viewport = phone && !viewport_asked;
-                    let view = View::new(width, 900, None, phone, false);
-                    let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
-                    let visit = page::visit(browser, &load, view, async |page| {
-                        let checked = checked(evaluate(page, script.clone()).await?)?;
-                        let overflow = probe::overflow(page).await?;
-                        let no_viewport =
-                            ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
-                        // A failed audit, such as the page's own axe-core already running, is one
-                        // problem and keeps what the width found.
-                        let axe: Vec<String> = match audit {
-                            false => vec![],
-                            true => match evaluate(page, AUDIT.to_owned()).await {
-                                Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
-                                axe => axe?,
-                            },
-                        };
-                        let own: Vec<String> = match &hatch {
-                            Some(hatch) => evaluate(page, hatch.clone()).await?,
-                            None => vec![],
-                        };
-                        Ok((checked, overflow, no_viewport, axe, own))
-                    });
-                    let visit = match visit.await {
-                        Ok(visit) => visit,
-                        // A setting an engine refused, such as the time zone, is no problem of the
-                        // page: it stops the check with exit 2.
-                        Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
-                            return Err(error);
-                        }
+                    let Some(result) = results.next() else {
+                        return Err(skipped.unwrap_or_else(|| anyhow!("{url}: not checked")));
+                    };
+                    if ended {
+                        skipped = skipped.or(result.err());
+                        continue;
+                    }
+                    let (visit, took) = match result? {
+                        Ok(seen) => seen,
                         Err(error) => {
                             report.problems.push(format!("{width} {error:#}"));
-                            break;
+                            ended = true;
+                            continue;
                         }
                     };
-                    let (mut checked, overflow, no_viewport, axe, script) = visit.value;
+                    report.timings.push(took);
+                    let ask_viewport = width < browser::PHONE && !viewport_asked;
+                    let (mut checked, overflow, no_viewport, axe, script, _) = visit.value;
                     for (href, link) in checked.links.drain(..) {
                         if !found.links.iter().any(|(known, _)| *known == href) {
                             found.links.push((href, link));
@@ -696,7 +754,7 @@ fn browse(
                     // later phone width asks again; status 0 is unknown, as for file://.
                     let usable = checked.status == 0 || (200..300).contains(&checked.status);
                     viewport_asked |= ask_viewport && usable;
-                    if no_viewport && usable {
+                    if ask_viewport && no_viewport && usable {
                         once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
                     }
                     if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
@@ -721,13 +779,15 @@ fn browse(
             anyhow::Ok((reports, founds))
         })
     };
-    // The engines check every page one after the other under the one slot, Chromium first, and
-    // axe audits in the first alone. One that fails, to start or with a mistake of the run,
+    // The engines check every page one after the other under the same slots, Chromium first,
+    // and axe audits in the first alone. One that fails, to start or with a mistake of the run,
     // ends the checks after what those before it found.
-    let slot = slot::browser(timeout)?;
+    let tabs = Tabs::take(jobs, timeout)?;
     let (mut runs, mut failure) = (Vec::new(), None);
     for (index, &(engine, ref found)) in browsers.iter().enumerate() {
-        match check(Launch::new(engine, found, timeout), index == 0).and_then(|run| run) {
+        match check(Launch::new(engine, found, timeout), engine, index == 0, &tabs)
+            .and_then(|run| run)
+        {
             Ok(run) => runs.push((engine, run)),
             Err(error) if runs.is_empty() => return Err(error),
             Err(error) => {
@@ -736,7 +796,7 @@ fn browse(
             }
         }
     }
-    drop(slot);
+    drop(tabs);
     let (mut reports, found) = merge(runs);
     fetched(base, &mut reports, found, &skip, &setup, timeout)?;
     if let Some(first) = reports.first_mut() {
@@ -784,6 +844,7 @@ fn merge(runs: Vec<(Engine, Pages)>) -> Pages {
             tagged([(first, warnings)].into_iter().chain(theirs(|r| &r.warnings)).collect());
         for (_, (reports, _)) in &others {
             report.status = report.status.or(reports[index].status);
+            report.timings.extend(&reports[index].timings);
         }
     }
     for (_, (_, theirs)) in others {

@@ -1,7 +1,7 @@
 # kit site check — site checks
 
 `kit site check [TARGET | --serve[=NAME]] [--live URL [--resolve HOST:IP] [--cacert FILE]
-[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--engine chromium,webkit] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--engine chromium,webkit] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30] [--jobs N]` opens every
 page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
 `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
@@ -17,8 +17,8 @@ dashes = false
 ```
 
 `--engine chromium,webkit`, comma-separated or repeated, checks the pages in the browser
-engines given, as in `kit shot`: Chromium by default, both one after the other under one
-browser slot, Chromium first, each page at every width. The pages are listed once. A problem or
+engines given, as in `kit shot`: Chromium by default, both one after the other, Chromium
+first, each page at every width. The pages are listed once. A problem or
 warning both engines found prints once as it is; one that only one engine found names it after
 the width when the line has one (`/ 390 webkit overflow 28px: div +28`), else first
 (`/about/ webkit console error: …`), so a problem whose text differs between the engines prints
@@ -212,8 +212,16 @@ leave the exit code alone. Problems on any page exit 1. `--json` prints an array
 object per page: `url`, `status`, `problems`, `warnings`, when there are any `notes`, and
 for a `[[site.expect]]` rule `rule: true` and, other than GET, its `method`; `status` is
 left out when the page
-did not load at its first width or the browser does not know it, as for `file://`. `--timeout`
+did not load at its first width or the browser does not know it, as for `file://`; `timings`
+holds, for each width that loaded, its `width`, `engine` and the milliseconds of `kit shot`'s
+`timings`, where `capture` is the checks and `encode` is 0. `--timeout`
 bounds the browser slot, each sitemap and each page load.
+
+`--jobs N` checks up to N views (a page at a width) at once, each in a tab under a browser slot
+of its own, as `kit shot` does: 4 by default, 1 with `[page] setup`, whose page may change what
+another view sees. The output is that of `--jobs 1`, which checks them in order: the widths of a
+page after its error are left out, and a mistake of the run, such as a setting the browser
+refuses, starts no more views and exits 2.
 
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
