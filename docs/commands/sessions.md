@@ -112,14 +112,18 @@ share of repeats, the average output in bytes and the time the calls took:
 - A call is a repeat when the same agent (a Claude subagent's file, else the session) made the
   identical call before, whole text compared, with no file change between: no Edit, MultiEdit,
   Write, NotebookEdit or apply_patch call, and no shell call that changes files, which is one
-  with a redirection to a file (`>`, `>>`, `&>`, a heredoc's too; not to `/dev/`), `kit
-  replace`, `sed -i` or `perl -i` (`-i`, `-i.bak`, `-pi`, `-ni`, `--in-place`; an option that
-  takes a value, such as `-e` or perl's `-M` and `-I`, takes the rest of its cluster), `patch`,
-  `cp`, `mv`, `rm`, `mkdir`, `touch`, `tee FILE`, `cargo fmt`, `ruff format` or `black` without
+  with a redirection to a file (`>`, `>>`, `&>`, a heredoc's too; not to `/dev/` or a scratch
+  place such as `/tmp/`, `runtime/` or a job folder, and not `>` inside `[[ ]]`), `kit
+  replace`, `sed -i` or `perl -i` (`-i`, `-i.bak`, `-pi`, `-ni`, BSD sed's `-I`,
+  `--in-place`; an option that takes a value, such as `-e` or perl's `-I`, takes the rest of
+  its cluster or the next word, and perl's `-M`, `-x` and the like only the rest), `patch`,
+  `cp`, `mv`, `rm`, `mkdir`, `touch`, `tee FILE` (not into `/dev/` or a scratch place),
+  `cargo fmt`, `ruff format` or `black` without
   `--check`, `prettier --write`, `gofmt -w`, or git's `checkout`, `switch`, `restore`, `merge`,
   `rebase`, `pull`, `reset`, `stash`, `cherry-pick`, `revert`, `apply` or `am`. An agent's
   calls go in time order, then by call id, a Codex `exec`'s patches before its commands; a
-  call without a time is left out. `repeats` is the share of the row's commands in repeated
+  call without a time is left out, unless it changes files: then it goes after the agent's
+  call before it in the file. `repeats` is the share of the row's commands in repeated
   calls.
 - The last line gives the commands, the calls, the files read and the scope; `--json` prints
   `commands` (with `count`, `errors`, `repeats`, the total output `bytes`, `time_ms`, and

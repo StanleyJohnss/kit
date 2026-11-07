@@ -375,7 +375,7 @@ fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
 enum Piece {
     Call { key: String, call: Call },
     Found { key: String, found: Found },
-    Edit { key: String, agent: u64, time: u64 },
+    Edit { key: String, agent: u64, time: Option<u64> },
     Result { key: String, error: bool, bytes: usize, time: Option<u64> },
 }
 
@@ -513,14 +513,19 @@ const GIT_EDITS: [&str; 12] = [
 ];
 
 /// Whether a shell command changes files: a redirection to a file (`>`, `>>`, `&>`, a heredoc's
-/// among them; not to `/dev/`), `kit replace`, `sed -i`, `perl -i`, `patch`, `cp`, `mv`, `rm`,
-/// `tee FILE`, `mkdir`, `touch`, a formatter that writes (`cargo fmt`, `prettier --write`,
-/// `ruff format`, `black`, `gofmt -w`), or a git subcommand that changes the working tree.
+/// among them; not to `/dev/` or a scratch place, and not a comparison inside `[[ ]]`),
+/// `kit replace`, `sed -i`, `perl -i`, `patch`, `cp`, `mv`, `rm`, `tee FILE` (not into
+/// `/dev/` or a scratch place), `mkdir`, `touch`, a formatter that writes (`cargo fmt`,
+/// `prettier --write`, `ruff format`, `black`, `gofmt -w`), or a git subcommand that changes
+/// the working tree.
 fn edits(command: &shell::Simple) -> bool {
-    if command.targets.iter().any(|target| !target.starts_with("/dev/")) {
+    let program = shell::program(&command.words);
+    let file = |target: &str| !target.starts_with("/dev/") && !scratch(target);
+    let compares = program.as_ref().is_some_and(|(program, _)| program == "[[");
+    if !compares && command.targets.iter().any(|target| file(target)) {
         return true;
     }
-    let Some((program, sub)) = shell::program(&command.words) else { return false };
+    let Some((program, sub)) = program else { return false };
     let words = &command.words;
     let has = |flag: &str| words.iter().any(|word| word == flag);
     match (program.as_str(), sub.as_deref()) {
@@ -528,9 +533,7 @@ fn edits(command: &shell::Simple) -> bool {
         ("cargo", Some("fmt")) | ("ruff", Some("format")) | ("black", _) => !has("--check"),
         ("prettier", _) | (_, Some("prettier")) => has("--write") || has("-w"),
         ("gofmt", _) => has("-w"),
-        ("tee", _) => {
-            after(words, "tee").any(|word| !word.starts_with('-') && !word.starts_with("/dev/"))
-        }
+        ("tee", _) => after(words, "tee").any(|word| !word.starts_with('-') && file(word)),
         ("git", Some(sub)) => GIT_EDITS.contains(&sub),
         ("sed" | "perl", _) => in_place(&program, words),
         _ => false,
@@ -544,11 +547,15 @@ fn after<'a>(words: &'a [String], program: &str) -> impl Iterator<Item = &'a Str
     words.iter().skip(at.map_or(0, |at| at + 1))
 }
 
-/// Whether sed's or perl's options edit in place: `-i`, `-i.bak`, `-pi`, `-ni` or `--in-place`.
-/// An option that takes a value (`-e`, `-f`, perl's `-M`, `-I`, `-x`) takes the rest of its
-/// cluster, or the next word when the cluster ends with it; perl's `-l` and `-0` take digits.
+/// Whether sed's or perl's options edit in place: `-i`, `-i.bak`, `-pi`, `-ni`, BSD sed's `-I`
+/// or `--in-place`. An option that takes a value (sed's `-e` and `-f`, perl's `-e`, `-E` and
+/// `-I`) takes the rest of its cluster, or the next word when the cluster ends with it; perl's
+/// `-M`, `-m`, `-x`, `-d`, `-D`, `-C` and `-F` take only the rest of their cluster, and its `-l`
+/// and `-0` take digits. GNU sed's `-l N` is read as BSD's `-l`, which takes none: a number
+/// never looks like an option.
 fn in_place(program: &str, words: &[String]) -> bool {
-    let valued = if program == "sed" { "efl" } else { "eEMmIxdDCF" };
+    let (valued, attached, editing) =
+        if program == "sed" { ("ef", "", "iI") } else { ("eEI", "MmxdDCF", "i") };
     let mut words = after(words, program);
     while let Some(word) = words.next() {
         if word == "--" {
@@ -562,8 +569,11 @@ fn in_place(program: &str, words: &[String]) -> bool {
         };
         let mut chars = cluster.chars();
         while let Some(c) = chars.next() {
-            if c == 'i' {
+            if editing.contains(c) {
                 return true;
+            }
+            if attached.contains(c) {
+                break;
             }
             if valued.contains(c) {
                 if chars.as_str().is_empty() {
@@ -598,20 +608,22 @@ fn subagent_file(path: &Path) -> bool {
 /// The calls that repeat the same agent's previous identical shell call with no file change
 /// between: no call of an edit tool and no shell call that changes files. Each agent's calls go
 /// in time order, then by key, and a Codex `exec`'s patches (`{call}:patch{n}`, of the same
-/// time) before the exec's commands. A call without a time is left out, as an edit is.
+/// time) before the exec's commands. A shell call without a time is left out unless it changes
+/// files; `changes` places such a call, and an edit without a time, by file order (see `order`).
 fn repeats<'a>(
     calls: &'a HashMap<String, Call>,
-    changes: &'a HashMap<String, (u64, u64)>,
+    changes: &'a HashMap<String, (u64, u64, u32)>,
 ) -> HashSet<&'a str> {
-    // Each agent's calls: time, key, the shell call's text, and whether it changes files.
-    type Calls<'a> = Vec<(u64, &'a str, Option<u64>, bool)>;
+    // Each agent's calls: time, place after the last timed call, key, the shell call's text,
+    // and whether it changes files.
+    type Calls<'a> = Vec<(u64, u32, &'a str, Option<u64>, bool)>;
     let mut agents: HashMap<u64, Calls> = HashMap::new();
     for (key, call) in calls {
         let Some(time) = call.time else { continue };
-        agents.entry(call.agent).or_default().push((time, key, Some(call.text), call.edits));
+        agents.entry(call.agent).or_default().push((time, 0, key, Some(call.text), call.edits));
     }
-    for (key, &(agent, time)) in changes {
-        agents.entry(agent).or_default().push((time, key, None, true));
+    for (key, &(agent, time, after)) in changes {
+        agents.entry(agent).or_default().push((time, after, key, None, true));
     }
     let call = |key: &'a str| match key.rsplit_once(":patch") {
         Some((call, n)) if n.bytes().all(|c| c.is_ascii_digit()) => call,
@@ -620,11 +632,14 @@ fn repeats<'a>(
     let mut repeated = HashSet::new();
     for calls in agents.values_mut() {
         calls.sort_unstable_by(|a, b| {
-            (a.0, call(a.1), a.2.is_some(), a.1).cmp(&(b.0, call(b.1), b.2.is_some(), b.1))
+            let rank = |c: &(u64, u32, &'a str, Option<u64>, bool)| {
+                (c.0, c.1, call(c.2), c.3.is_some(), c.2)
+            };
+            rank(a).cmp(&rank(b))
         });
         let mut change = None;
         let mut last = HashMap::new();
-        for (at, &(_, key, text, edits)) in calls.iter().enumerate() {
+        for (at, &(_, _, key, text, edits)) in calls.iter().enumerate() {
             if let Some(text) = text
                 && last
                     .insert(text, at)
@@ -638,6 +653,19 @@ fn repeats<'a>(
         }
     }
     repeated
+}
+
+/// Where an agent's call goes among its calls: its own time, or for a call without one the
+/// time of the agent's last call before it in the files with a place after it (1, 2, …), since
+/// a file's items come in order. `clocks` holds each agent's last time and the count of calls
+/// without a time since.
+fn order(clocks: &mut HashMap<u64, (u64, u32)>, agent: u64, time: Option<u64>) -> (u64, u32) {
+    let clock = clocks.entry(agent).or_default();
+    *clock = match time {
+        Some(time) => (time, 0),
+        None => (clock.0, clock.1 + 1),
+    };
+    *clock
 }
 
 /// A call's error, output size and time count for every command of the call, and so does a
@@ -690,7 +718,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             Role::Command
                 if item.tool.as_deref().is_some_and(|tool| EDIT_TOOLS.contains(&tool)) =>
             {
-                let (agent, time) = (agent_of(source, &item), millis(&item.time)?);
+                let (agent, time) = (agent_of(source, &item), millis(&item.time));
                 Some(Piece::Edit { key: item.key, agent, time })
             }
             Role::Output => Some(Piece::Result {
@@ -703,10 +731,14 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         }
     });
     let (mut calls, mut results, mut found) = (HashMap::new(), HashMap::new(), HashMap::new());
-    let mut changes = HashMap::new();
+    let (mut changes, mut clocks) = (HashMap::new(), HashMap::new());
     for piece in pieces {
         match piece {
             Piece::Call { key, call } => {
+                let (time, after) = order(&mut clocks, call.agent, call.time);
+                if call.time.is_none() && call.edits {
+                    changes.insert(key.clone(), (call.agent, time, after));
+                }
                 calls.insert(key, call);
             }
             // Of a call's copies in several files the newest is kept, then the first by path,
@@ -720,7 +752,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                 }
             }
             Piece::Edit { key, agent, time } => {
-                changes.insert(key, (agent, time));
+                let (time, after) = order(&mut clocks, agent, time);
+                changes.insert(key, (agent, time, after));
             }
             Piece::Result { key, error, bytes, time } => {
                 results.insert(key, (error, bytes, time));
