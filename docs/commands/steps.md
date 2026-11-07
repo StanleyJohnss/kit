@@ -404,3 +404,48 @@ the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1 after every view 
 prints the captures and a `{result, view, step, action, text}` object per line, with `result`
 `ok`, `fail`, `value` or `warning`, and `view` null for the unused-route warnings, which
 follow every view's lines.
+
+## Errors that name the form that works
+
+Agents arrive with Playwright's selectors and keys, and kit does not translate them: an error in
+a steps file says what the file wrote and what kit takes in its place. Every one exits with 2
+before the browser starts, except a selector the browser cannot parse, and its usage pointer is
+`kit: see kit skill steps`, not the sheet of the command typed. An unknown key names its step
+by the table that holds it (`[[steps]]`, comments and spaces in the header allowed) and its
+line.
+
+- **Playwright's selector syntax** in any selector of a step (`click`, `wait`, `frame`, `in`, a
+  check's selector): `:has-text(`, `:text(`, `:text-is(`, `:text-matches(`, `:contains(`,
+  `text=`, `internal:text`; `nth=` and `:nth-match(`; `:visible`; `role=`, `id=`, `css=`,
+  `xpath=`, `data-testid=`, `internal:`, a leading `//` and `>>`. The check reads the
+  selector with what is inside its quotes blanked, so `[title="a >> b"]` and `[role=button]`
+  are CSS and pass. The error names the selector and the step that takes its place:
+  `click-text = "Save"` for a click by text and `expect-text = "Saved"` with `in = "CSS"` for
+  a text check (`click-text` has no `in`: to pick one of several matches, click a more
+  specific CSS selector); the Nth match is a CSS structural selector such as
+  `.row:nth-child(2) button` or a more specific one; `:visible` needs nothing, since every
+  step waits up to `--timeout` for its element to be visible.
+- **An unknown key** reports the step and line, `a.toml: step 3 (line 12): unknown key
+  `wait-text`. Use expect-text = "…", which waits for the text`. The keys agents write have a
+  known equivalent: `wait-text` and `contains` for `expect-text`, `equals` for `expect-text`
+  with `exact = true`, `wait-for` and `wait-selector` for `wait = "CSS"`, `sleep` for
+  `wait = MS`, `goto` and `visit` for `open`, `type` and `input` for `fill` with `text`,
+  `screenshot` for `shot`, `eval` for `js`, `assert` and `exists` for `expect-visible`,
+  `expect-gone` for `expect-hidden`, `key` and `enter` for `press` (`enter` with `on`), `focus` for
+  `click`, since `expect-focus` only checks. `pad`, `full`, `width`, `dpr`,
+  `mobile` and `scheme` are options of the `kit shot` call, which the error says. For any
+  other key the closest known key within a few edits is offered (`clik`: `click`), and a key
+  spelled with an underscore (`click_text`) is told its dash form. A top-level key other than
+  `on-open` and `steps` gets the same answer. `[[step]]` is read as `[[steps]]`.
+- **A pairing error** (`text goes with fill`, `fill needs text`, `value goes with expect-attr
+  and expect-value`, `in`, `exact`, `count`, `option`, `to`, `files`, `scale`, `selector`,
+  `on`) adds a step that works, in a few lines of TOML. `text` without `fill` also says that a
+  click by text is `click-text` and a text check `expect-text`. `one action per step` and `no
+  action` end with a two-step example.
+
+`kit steps` and `kit shot-steps` are not commands: they exit with 2 and name
+`kit shot URL --steps FILE.toml`; `--help` and `-h` on them print the same hint. `kit shot
+--help-steps`, `kit site --help-steps` and `kit site check --help-steps` (hidden, also
+`--steps-help`, with `--json` as `kit skill steps --json`; `kit site` takes no steps file) print
+the steps sheet of `kit skill`, the grammar in one page. The hint and the sheet need no project:
+a broken kit.toml around the directory does not stop them.
