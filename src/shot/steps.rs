@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -298,22 +298,28 @@ pub struct Steps {
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
-    /// Whether a step writes or reads the clipboard, which each tab then lets its pages do.
+    /// Whether a step writes or reads the clipboard, a key that copies, cuts or pastes
+    /// included, which each tab then lets its pages do.
     clipboard: bool,
     /// The selectors of the steps, after the file and step that name them.
     selectors: Vec<(String, String)>,
 }
 
 impl Steps {
-    /// The views the run takes at once, and whether it runs every view: `--jobs`, else 1, which
-    /// stops at the first view with a failed step unless `--keep-going`, since steps may change
-    /// the server's state. From 2 up every view runs. Steps that use the clipboard, which all
-    /// the browser's tabs share, take their views one at a time, every view all the same.
-    pub fn jobs(&self, given: Option<u64>, keep_going: bool) -> (usize, bool) {
-        let jobs = usize::try_from(given.unwrap_or(1)).unwrap_or(usize::MAX);
+    /// The views the run takes at once out of `jobs`, `--jobs` or 1, and whether it runs every
+    /// view: 1 stops at the first view with a failed step unless `--keep-going`, since steps may
+    /// change the server's state, and from 2 up every view runs. Steps that use the clipboard,
+    /// which all the browser's tabs share, or a route, whose count of answered requests all the
+    /// views share, take their views one at a time, every view all the same.
+    pub fn jobs(&self, jobs: usize, keep_going: bool) -> (usize, bool) {
         let every = keep_going || jobs > 1;
-        if jobs > 1 && self.clipboard {
-            eprintln!("kit: --jobs left out: the steps use the clipboard, which the tabs share");
+        let shared = match (self.clipboard, self.routes.is_empty()) {
+            (true, _) => "use the clipboard, which the tabs share",
+            (false, false) => "have a route, whose count of answered requests the views share",
+            (false, true) => return (jobs, every),
+        };
+        if jobs > 1 {
+            eprintln!("kit: --jobs left out: the steps {shared}; every view still runs");
             return (1, every);
         }
         (jobs, every)
@@ -461,7 +467,11 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
             timeout,
             frame: frame.clone(),
         };
-        clipboard |= matches!(action, Action::Clipboard(_) | Action::Check(Check::Clipboard(..)));
+        clipboard |= match &action {
+            Action::Clipboard(_) | Action::Check(Check::Clipboard(..)) => true,
+            Action::Press(key, _) => Combo::parse(key).is_some_and(|combo| combo.uses_clipboard()),
+            _ => false,
+        };
         match action {
             Action::Open(_)
             | Action::Pause(_)
@@ -1177,15 +1187,16 @@ type Report = (Vec<Entry>, Vec<anyhow::Error>);
 /// Runs the steps once per view in `engine`, as many views at once as `tabs` allows, and lists
 /// the captures, checks and values in the views' order. A failed step stops its stage, from one
 /// open to the next, and the other stages go on; the views after a view with a failure are not
-/// run without `--keep-going`, which `--jobs` above 1 implies. A failed check stops nothing. An
-/// error that stops every view, as a selector the browser cannot parse, is the `Err`.
+/// run without `--keep-going`, which `--jobs` above 1 implies. A failed check stops nothing. The
+/// errors that stop every view, as a selector the browser cannot parse, are the `Err`, in the
+/// views' order, and the lines of the views that finished beside them come with them.
 pub async fn run(
     browser: Browser<'_>,
     plan: &Plan,
     steps: &Steps,
     engine: Engine,
     tabs: &Tabs,
-) -> Result<(Vec<Entry>, Option<anyhow::Error>)> {
+) -> (Vec<Entry>, Result<Option<anyhow::Error>, Vec<anyhow::Error>>) {
     // With two engines the lines name the engine, and each counts its own route hits.
     let tag = engine_tag(plan, engine);
     for (.., route) in &steps.routes {
@@ -1222,9 +1233,10 @@ pub async fn run(
             navigated: RefCell::new(None),
             clock: RefCell::new(None),
         };
-        // Views at once each check the selectors before their first step, so a bad one stops
-        // all of them before a capture is written.
-        let errors = run_view(browser, &run, index == 0 || plan.jobs > 1).await?;
+        // The views that start at once each check the selectors before their first step, so a
+        // bad one stops all of them before a capture is written; a view after them starts once
+        // one of them passed the check.
+        let errors = run_view(browser, &run, index < plan.jobs).await?;
         drop(run);
         reports.borrow_mut()[index] = Some((out.into_inner(), errors));
         Ok(())
@@ -1237,8 +1249,11 @@ pub async fn run(
     };
     let results = views::run_then(tabs, plan.views.len(), view, then).await;
     let ran = results.len();
-    for result in results {
-        result?;
+    let errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    if !errors.is_empty() {
+        // The views that finished beside the error list what they did and wrote.
+        let lines = reports.into_inner().into_iter().flatten().flat_map(|(lines, _)| lines);
+        return (lines.collect(), Err(errors));
     }
     for (index, report) in reports.into_inner().into_iter().take(ran).enumerate() {
         let (lines, errors) = report.unwrap_or_default();
@@ -1284,7 +1299,7 @@ pub async fn run(
         1 => Some(anyhow!(failures.remove(0))),
         count => Some(anyhow!("{count} failures:\n{}", failures.join("\n"))),
     };
-    Ok((out, failure))
+    (out, Ok(failure))
 }
 
 /// The error, exiting with 2, of the first selector the browser cannot parse.
@@ -2107,9 +2122,17 @@ impl Run<'_> {
         }
         let extension = self.plan.format.extension();
         let path = self.dir.join(format!("{name}{}.{extension}", self.suffix));
-        let mut written = Vec::new();
         self.captures.borrow_mut().push((self.out.borrow().len(), path.clone()));
-        let result = write_capture(&shots[0].0, warnings, self.plan.writing(), &path, &mut written);
+        // The image work runs on a blocking thread, so the other views' tabs and the browser's
+        // events go on meanwhile.
+        let (writing, bytes) = (self.plan.writing(), shots.into_iter().next().unwrap().0);
+        let (result, written) = tokio::task::spawn_blocking(move || {
+            let mut written = Vec::new();
+            (write_capture(&bytes, warnings, writing, &path, &mut written), written)
+        })
+        .await
+        .context("writing the capture")
+        .map_err(Stop::Failed)?;
         self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
         result.map_err(Stop::Failed)
     }

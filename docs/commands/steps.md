@@ -281,8 +281,11 @@ see the views' changes in the middle of its steps. Every view runs then, as with
 and the lines, files, warnings and exit code are those of `--jobs 1 --keep-going`, in the
 views' order; with a bad selector every view checks it first and none writes a capture.
 Without `--jobs` the views take turns, as `--jobs 1`. Steps that use the clipboard, which the
-tabs share, take their views one at a time all the same, with a note on stderr. A `route` that
-answers no request may go unreported when a view reloaded and started over beside the others.
+tabs share, a `clipboard` step, an `expect-clipboard` check or a `press` that copies, cuts or
+pastes (Control or Meta with C, V or X, Shift or Control with Insert), and steps with a `route`,
+whose count of answered requests the views would share, take their views one at a time and
+still run every view, with a note on stderr. A page's own copy button reaches the clipboard
+without such a step: give such a scenario `--jobs 1`.
 
 Two engines run each in turn, and a failure in the first does not keep the second from
 running. Failed stages read: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
