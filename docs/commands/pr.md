@@ -270,16 +270,19 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   Right after a push Gitea still reports the old head's `mergeable` for a moment and answers
   the merge with 405 "Please try again later" while it checks the new head, so kit reads the
   PR again and retries the merge on that answer, every 2 seconds; any other refusal fails at
-  once. No merge goes out after `--timeout`; the error then says whether the last read found
-  the PR mergeable. A draft (WIP title) PR, which Gitea never finds mergeable, exits 1 at once
-  naming the draft. While Gitea reports not mergeable, kit predicts the merge with `git
-  merge-tree`, as `kit pr show` does, again whenever the head or base moves. It fetches only
-  what is missing here: the base's branch, and the head as `refs/pull/N/head`, which Gitea
-  keeps for forks and deleted branches. A real conflict exits 1 at once, naming the files
-  and the way out: `kit task sync NAME` in the task's worktree, resolve, push, check, merge
-  again. Only "no conflict here" keeps waiting, and so does a prediction kit cannot make
-  (git older than 2.38, a commit it cannot fetch), after one warning that gives the fetch's
-  error. A head that moves, or a PR closed, while kit waits stops it. A PR someone else merged at FULLSHA meanwhile counts as
+  once. No merge goes out after `--timeout`: the error names the state of the last read
+  (mergeable now, or still not) and keeps the text of the last refusal, such as Gitea's 405.
+  A draft (WIP title) PR, which Gitea never finds mergeable, exits 1 at once, before any
+  update, naming the draft; `--wait` does not wait for the prefix to be removed. While Gitea
+  reports not mergeable, kit predicts the merge with `git merge-tree`, as `kit pr show` does.
+  It fetches what is missing here, on each read until it is here: the base's branch, and the
+  head as `refs/pull/N/head`, which Gitea keeps for forks and deleted branches. A moved head
+  ends the wait, so the prediction is made again only when the base moves. A real conflict
+  exits 1 at once, naming the files and the way out: `kit task sync NAME` in the task's
+  worktree, resolve, push, check, merge again. Only "no conflict here" keeps waiting, and so
+  does a prediction kit cannot make (git older than 2.38, a commit it cannot fetch), after a
+  warning that gives the fetch's error, once per reason. A head that moves, or a PR closed,
+  while kit waits stops it. A PR someone else merged at FULLSHA meanwhile counts as
   merged: kit says so on stderr and goes on to the read-back below;
 - refuses with exit 1, before the head check and any update, unless what `kit test` recorded
   on FULLSHA's code, with passes and decisions carried to it (above), checks every stage the

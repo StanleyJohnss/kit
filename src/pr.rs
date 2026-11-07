@@ -173,6 +173,18 @@ impl Pull {
             None => Ok(()),
         }
     }
+
+    /// Exit 1 for a draft (a WIP title), which Gitea never finds mergeable.
+    fn require_ready(&self) -> Result<()> {
+        if self.draft {
+            bail!(
+                "#{0} is a draft (its title starts with a WIP prefix), which Gitea does not \
+                 merge: take the prefix off the title (kit pr update {0} --title TITLE)",
+                self.number
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -935,6 +947,8 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     let number = args.number;
     let mut pr = read(repo, number)?;
     pr.require_open()?;
+    // Before any update: a draft never becomes mergeable, so --wait does not wait for it.
+    pr.require_ready()?;
     // Before the head check and the update: a stage the PR touches without a pass or a decision
     // on FULLSHA's code stops the merge. Without records that require a stage, and with no
     // project with stages that lacks a run, kit can only warn.
@@ -1017,12 +1031,11 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
 
 /// The merge-tree predictions `kit pr merge` makes while it waits for a PR Gitea calls not
 /// mergeable. For each (head, base) pair it fetches what is missing here, the base's branch and
-/// the PR's `refs/pull/N/head`, which Gitea keeps for forks and deleted branches too, and
-/// predicts once; it warns once when it cannot tell.
+/// the PR's `refs/pull/N/head`, which Gitea keeps for forks and deleted branches too, on every
+/// call until the commits are here, and predicts once; it warns once for each reason it gives.
 #[derive(Default)]
 struct Forecast {
-    fetched: Option<(String, String)>,
-    warned: bool,
+    warned: Option<String>,
     last: Option<(String, String, Vec<String>)>,
 }
 
@@ -1035,19 +1048,16 @@ impl Forecast {
         {
             return Some(files.clone());
         }
-        let mut failed = None;
-        if self.fetched.as_ref().is_none_or(|(h, b)| (h, b) != (head, base)) {
-            self.fetched = Some((head.clone(), base.clone()));
-            failed = fetch_missing(repo, pr);
-        }
+        let failed = fetch_missing(repo, pr);
         match predicted(repo, pr, failed.as_deref()) {
             Ok(files) => {
                 self.last = Some((head.clone(), base.clone(), files.clone()));
                 Some(files)
             }
             Err(why) => {
-                if !std::mem::replace(&mut self.warned, true) {
+                if self.warned.as_ref() != Some(&why) {
                     eprintln!("kit: warning: {why}");
+                    self.warned = Some(why);
                 }
                 None
             }
@@ -1105,8 +1115,7 @@ const PAUSE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 /// head, retries the merge on that answer, reading the PR again each time. A PR Gitea reports
 /// not mergeable fails at once when `conflicts` finds files that conflict (None: it cannot
 /// tell, an empty list: Gitea may still be checking). A head other than `head`, or a PR closed
-/// meanwhile, stops it; any other error fails at once. A draft (WIP title) PR, which Gitea never
-/// finds mergeable, fails at once too. The first merge goes out whatever the time `left`; a
+/// meanwhile, stops it; any other error fails at once. The first merge goes out whatever the time `left`; a
 /// retry only while some is left.
 fn merge_when_ready(
     args: &MergeArgs,
@@ -1120,14 +1129,8 @@ fn merge_when_ready(
     let number = args.number;
     let waiting = args.wait || args.update;
     loop {
+        let was_mergeable = pr.mergeable;
         let refused = if !pr.mergeable {
-            if pr.draft {
-                bail!(
-                    "#{number} is a draft (its title starts with a WIP prefix), which Gitea \
-                     does not merge: take the prefix off the title (kit pr update {number} \
-                     --title TITLE)"
-                );
-            }
             if !waiting {
                 bail!("#{number} is not mergeable: conflicts, or Gitea is still checking (--wait)");
             }
@@ -1167,14 +1170,18 @@ fn merge_when_ready(
         }
         // No merge after --timeout; the error tells the state of the read just made.
         if left().is_zero() {
-            if pr.mergeable {
-                bail!(
+            let state = if pr.mergeable {
+                format!(
                     "#{number} is mergeable now, but --timeout {}s ran out before kit merged \
                      it: run kit pr merge again",
                     args.timeout
-                );
-            }
-            bail!("#{number} is not mergeable after {}s", args.timeout);
+                )
+            } else if was_mergeable {
+                format!("#{number} is not mergeable after {}s", args.timeout)
+            } else {
+                return Err(refused);
+            };
+            return Err(refused.context(state));
         }
     }
 }
@@ -1314,6 +1321,7 @@ mod tests {
         let done = wait_with(&once, true, pull(A, true), None, reads, vec![Err(later())]);
         let text = format!("{:#}", done.result.unwrap_err());
         assert!(text.contains("mergeable now, but --timeout 9s ran out"), "{text}");
+        assert!(text.contains("Please try again later"), "{text}");
         assert_eq!(done.sent, 1);
     }
 
@@ -1353,16 +1361,13 @@ mod tests {
         }
     }
 
-    /// A draft fails at once, without a prediction, a read or a merge, waiting or not.
+    /// A draft is refused, as the first thing `merge` does after the PR is known to be open.
     #[test]
-    fn draft_does_not_wait() {
-        for wait in [true, false] {
-            let mut draft = pull(A, false);
-            draft.draft = true;
-            let done = wait_with(&far, wait, draft, None, vec![], vec![]);
-            assert!(done.result.unwrap_err().to_string().contains("is a draft"));
-            assert_eq!((done.asked, done.sent), (0, 0));
-        }
+    fn draft_is_refused() {
+        assert!(pull(A, false).require_ready().is_ok());
+        let mut draft = pull(A, true);
+        draft.draft = true;
+        assert!(draft.require_ready().unwrap_err().to_string().contains("#7 is a draft"));
     }
 
     #[test]
