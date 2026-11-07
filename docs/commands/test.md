@@ -1,10 +1,12 @@
 # kit test — test selection
 
-`kit test --changed | --all | --rerun-failed | --profile P [--keep-going] [--jobs N] [--force]
-[--on ALIAS]` runs the project's test stages from `kit.toml` and prints one line per stage as it
-ends: name, `ok` or `FAILED`, seconds and the log, then a summary. A stage that already passed
-on the same code does not run again (below). It exits 1 when a stage failed. `kit test --plan`
-runs no stage, only the stages' `plan` commands, and says what a run would do (below). The
+`kit test --changed | --all | --rerun-failed | --profile P | --stage NAME [--target T
+[--enough REASON]] [--keep-going] [--jobs N] [--force] [--on ALIAS]` runs the project's test
+stages from `kit.toml` and prints one line per stage as it ends: name, `ok` or `FAILED`,
+seconds and the log, then a summary. A stage that already passed on the same code does not run
+again (below). It exits 1 when a stage failed. `kit test --plan` runs no stage, only the
+stages' `plan` commands, and says what a run would do (below). `kit test --unaffected NAME
+--reason REASON` runs nothing and records a decision for `kit pr merge` (below). The
 models are `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's
 `suite.sh` wrappers (flock, a log, an exit marker).
 
@@ -58,7 +60,7 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   slots the stage takes.
 - `timeout = S` replaces the default of `--timeout` for the stage. `env` adds variables to its
   environment; values are literal: `$PATH` is not expanded; use the command for that. Every
-  stage also gets `KIT_TEST_MODE` (`changed`, `all` or `rerun-failed`), `KIT_TEST_PROFILE`
+  stage also gets `KIT_TEST_MODE` (`changed`, `all`, `rerun-failed` or `stage`), `KIT_TEST_PROFILE`
   with `--profile`, and with `--changed` `KIT_TEST_BASE`, the merge-base commit kit diffed
   against, so a stage that wraps a planner of its own can pick the same way: diff against
   `KIT_TEST_BASE`. kit removes the ones the run does not set from the environment it was
@@ -70,7 +72,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   while caches and state stay the machine's (kit's slots, Playwright's browsers):
   `XDG_CACHE_HOME` and `XDG_STATE_HOME` keep kit's values, or without them point to `.cache`
   and `.local/state` in the real HOME. A variable the stage's `env` sets stays as it sets it.
-  `{port}` in `command` or an `env` value takes a free loopback port under kit's port lock, as
+  `{port}` in `command` (in `targets` on a run on targets, the targets themselves left as
+  given) or an `env` value takes a free loopback port under kit's port lock, as
   `kit dev` does, so stages in two worktrees get different ports; the stage gets it as
   `{port}` and as `KIT_TEST_PORT`, and holds it until its group has ended. The log's first
   lines name the port, and the HOME with the XDG variables kit set.
@@ -81,20 +84,26 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `--changed` and `--rerun-failed`: it runs only through a `--profile` that lists it, or as
   the need of a picked stage. When every stage is manual, a run without `--profile` says so
   and runs nothing.
-- `targets = "CMD"` declares that the stage takes targets and the form a targeted run will use:
-  a shell line with `{targets}` once, for a runner that takes a list (`pytest -x {targets}`),
-  or `{targets FLAG}` for a runner that takes a flag before each target (`scripts/verify.py
-  {targets --pytest-target}`). Any other `{targets…}`, or a second one, exits 2. In this
-  version kit checks the form, `kit test --plan` shows it, and so does the note below on a full
-  run that repeats on a branch; nothing puts targets into it yet, and targeted runs come with
-  `kit test --stage NAME --target T`. It is part of the stage's definition when set.
+- `targets = "CMD"` is how the stage runs part of itself, the command a run with `--target`
+  runs instead of `command`: a shell line with `{targets}` once, for a runner that takes a
+  list (`pytest -x {targets}`), or `{targets FLAG}` for a runner that takes a flag before each
+  target (`scripts/verify.py {targets --pytest-target}`). kit puts each target in as a shell
+  word, quoted when it holds a character a shell reads, and with `{targets FLAG}` FLAG before
+  each: `--target a.py --target 'b c.py'` makes `scripts/verify.py --pytest-target a.py
+  --pytest-target 'b c.py'`. Any other `{targets…}`, or a second one, exits 2. It is part of
+  the stage's definition when set.
 - `plan = "CMD"` is a hatch for a runner's own dry run, such as `pytest --collect-only -qq` or
   a runner's `--dry-run`: `kit test --plan` runs it, for each stage a run would run, locally
   at the project root also with `--on`, with the variables a stage gets and the stage's `env`
   but values with `{port}`. kit reads its output to the end and shows its first 10 lines that
   are not blank, each cut to 200 characters, with `kit: plan ended with exit N` or `kit: plan
-  timed out after Ns` after them, so keep its exit status: no `| tail -1`. The plan commands
-  of the stages run side by side and get 60 s each, or `--timeout`. A plan command must write
+  timed out after Ns` after them, so keep its exit status: no `| tail -1`. Up to `--jobs`
+  plan commands run at once, 4 by default, those of stages with `lock` one at a time, and each
+  gets 60 s, or `--timeout`; one that runs out gets SIGINT, SIGTERM at 3 s and SIGKILL at 5 s,
+  as a stage does. kit stops reading once the plan's shell exits: it kills what the shell left in
+  its group and shows only what the pipe already holds, so a helper that keeps the pipe open
+  does not hold the plan. A plan kit cannot start shows `kit: plan failed: …` under its stage,
+  and the others still show. A plan command must write
   nothing and build nothing: it is the one thing `--plan` runs. It is not part of the stage's
   definition.
 - `--changed` takes the files changed since the merge base with origin's default branch
@@ -109,9 +118,13 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   project's runs and have not passed since, kept in `<state>/test/<root hash>.json` (the hash
   of the project root, as `kit dev` names its files, so a sub-project keeps its own): each
   run records the stages it ran, also when an error or a signal cuts it short, with the stage
-  it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
-  stages of profile P; alone it means `--all --profile P`, and a profile no stage has exits 2.
-  A run needs one of the four, or exits 2.
+  it cut short as failed, and keeps the earlier record of the others. A stage whose newest
+  failure was a run on targets reruns on those targets, through its `targets` command, unless
+  another stage of the rerun needs it, which makes it run fully as under `--stage`; once a pass
+  on targets covers them, it reruns fully.
+  `--profile P` keeps the stages of profile P; alone it means `--all --profile P`, and a profile
+  no stage has exits 2.
+  A run needs one of the four, `--stage`, `--unaffected` or `--plan`, or exits 2.
 - `--plan` runs no stage: it runs only the `plan` commands of the stages a run would run
   (above), which must write nothing. It uploads nothing with `--on`, makes no run folder,
   records nothing and stops no orphaned group; alone it means `--changed`, and it takes the
@@ -130,21 +143,24 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 
   What a run would do: `runs`, `reuses its pass`, `carries its pass`, `skipped`, or `blocked`
   with `--on` for a stage the host cannot run (`{port} cannot be reserved on ALIAS, so a run
-  exits 2`), and why, where the matches don't say it: `any change picks it`, `needed by e2e`,
+  exits 2`), and then every other stage a run would run, reuse or carry is `blocked` too (`e2e is
+  blocked, so a run exits 2 before any stage starts`) and no plan command runs; and why, where the matches don't say it: `any change picks it`, `needed by e2e`,
   `manual: …`, `not in profile P`, `no file under its paths changed` (`no file changed` for a
   stage without `paths`), `paths = []: only --all runs it`, `tied by needs to a stage that
   runs` or `--force` for a stage with a pass that runs anyway. Then the
   first 3 changed files its paths match, kit.toml included, and how many more; its usual
-  duration, the median of its last 10 passes that ran on this machine (with `--on`, on that
+  duration, the median of its last 10 full passes that ran on this machine (with `--on`, on that
   host), or `no history`; its state on this code from its newest result with its definition
   (as reuse finds it): `passed … on this code`, a pass that carries (`passed on 3f2a1c9 at …;
-  nothing under its paths changed since`), `failed`, on this code or on older code, `never
+  nothing under its paths changed since`), a pass on the same targets with them (`passed
+  tests/a.py at …`), `failed`, on this code or on older code, `never
   ran on this code`, or `code unknown` when git cannot write the code; and its `targets`
   form. Under a stage a run would run come the lines of its `plan` command. With `--json`:
   `base`, `merge_base`, `files` (null without a change list), `folders` (`folder`, `files`),
   and per stage `name`, `action` (`runs`, `reused`, `carried`, `skipped`, `blocked`), `why`, `matched`,
   `matches`, `usual_seconds`, `state` (`passed`, `carried`, `failed`, `never`, `unknown`),
-  `on_this_code`, `time` (UTC), `head` and `log` of that result, `targets` and `plan`.
+  `on_this_code`, `time` (UTC), `head` and `log` of that result, `passed_targets` for a pass on
+  targets, `targets` and `plan`.
 - A stage that passed on the same code does not run: kit prints `unit passed at 14:02 on this
   code (log …)`, with the date when it was not today, and the stage counts as passed, `reused`
   in `--json` and the summary (`3 ok (2 reused), 0 failed`). The same code is the worktree's
@@ -187,8 +203,55 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   usually 11 min` as it starts. A stage with `targets` that already ran fully with its current
   definition on this branch, on a commit since the merge base (`--changed`'s, else the one
   with origin's default branch), in any of the repository's recorded runs of the project, adds
-  `e2e ran fully 3 times on this branch since 13:10; to check a fix, pass its targets: FORM`
-  with its `targets` form, or `once on this branch, at 13:10`. Neither prints with `--json`.
+  `e2e ran fully 3 times on this branch since 13:10; to check a fix, pass its targets: kit test
+  --stage e2e --target T`, or `once on this branch, at 13:10`. Runs on targets count for
+  neither. Neither prints with `--json`.
+- `--stage NAME`, repeated for more, runs the named stages, manual ones too, with the stages
+  they need, which run fully, a named stage another named stage needs too; a name kit.toml
+  lacks exits 2. With `--target T`, repeated for more, each named stage runs its `targets`
+  command with the targets in it. Their order means nothing to kit: it sorts them and drops
+  repeats as it reads the flags, and that one list goes to the command, the record, the reuse,
+  the wait on another kit, `--plan` and the Checks section. `--target` on a named stage that
+  runs on them without `targets` exits 2. A run on targets takes the slots, port, env, HOME,
+  lock, log, output and timeout of a full run, prints `unit ok 3.1s LOG  on tests/a.py`, and
+  is recorded with its targets as `targeted` when it passed, `failed` when not. A full pass on
+  this code, or one that carries to it, stands for it, and so does a pass on the same targets
+  on this code: `unit tests/a.py passed at 14:02 on this code`. A pass on targets stands for
+  no full run, does not take the stage off `--rerun-failed`'s list (a failure on targets puts
+  it there with them, see `--rerun-failed`) and is left out of the usual
+  duration; a failure on targets makes the next full run run. `--plan --stage NAME --target T`
+  plans that run.
+- Two decisions let `kit pr merge` take a stage as checked without a full run, recorded on the
+  current code (the same code as above) and shown in the PR's Checks section (see `kit pr`):
+  - `--enough "REASON"`, with `--target`: once the targets pass, the stage counts as checked on
+    this code: `backend ok 3.1s LOG  on tests/test_export.py; enough: only the export serializer
+    changed`. A failure records no decision.
+  - `kit test --unaffected NAME --reason "REASON"`, repeated for more stages with one reason,
+    runs nothing and records that the stage needs no run on this code: `docs unaffected on this
+    code: Rust comments only`. It needs git and a code git can write; it takes no other flag
+    but `--project` and `--json`. When a failure of the stage stands, from any machine, `--on`
+    hosts included, on this code with no full pass after it, or, for a stage the merge requires
+    and with no full pass on this code, on code that carries to it, kit warns that the merge
+    counts it over the decision: `kit: warning: docs: failed at 14:02 on this code (box); …`.
+
+  A decision carries to newer code as a pass does: while nothing its stage's `paths` match
+  changes and kit.toml stays the same; a stage without `paths` never carries one. It counts
+  only for `kit pr merge` and `--checks`: `kit test` still runs the stage, and `--plan` shows
+  its runs only. The merge weighs a stage's records in time order, those on this code first: a
+  failure there undoes the passes and decisions before it, a full pass counts and clears it, a
+  decision counts while no failure stands since the last full pass. An `error`, kit's own, says
+  nothing of the code, on this code or older, and the merge leaves it out. A record carried
+  from older code never overrides a full pass on this code, and a carried failure with no full
+  pass on this code after it stands over a decision here. Without a pass, failure or decision
+  on this code, the carried ones decide by the same rule.
+- The flow for a change: `kit test --plan` shows the touched stages, what each costs and takes.
+  For each touched stage decide: targets that cover the change, a full run, or `--unaffected`
+  with a reason. While fixing, rerun only the targets that failed (`--stage NAME --target T`),
+  not the whole stage. On the final commit give each touched stage its pass or decision:
+  `--stage NAME --target T --enough "WHY"`, `--unaffected NAME --reason "WHY"`, or
+  `--changed` for the rest, which reuses or carries the passes it has. Then `kit pr open
+  --checks` and `kit pr merge`. A full run is for a change judged broad, or for a project rule
+  that asks for one, such as before a deploy.
 - A failure starts no new stage: the running ones finish, and the stages not started print
   `skipped`, with `needs X` when a stage X they need failed; `--keep-going` runs them. After an
   error in kit itself, not a stage's failure, no new stage starts either: the running ones
@@ -287,8 +350,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   them, so an error past those is not listed. A stage that timed out prints them too; a log
   kit cannot read prints none.
 - `--json` prints the run directory (null when no stage ran) and per stage `name`, `status`
-  (`ok`, `reused`, `carried`, `failed`, `skipped`), `seconds`, `log` (for a reused or carried
-  stage the log of the pass it stands on), `note` and, for a failed stage with error lines,
+  (`ok`, `reused`, `carried`, `failed`, `skipped`, and `unaffected` from `--unaffected`, its
+  reason in `note`), `seconds`, `log` (for a reused or carried stage the log of the pass it
+  stands on), `note`, for a run on targets `targets`, and for a failed stage with error lines
   `errors` (`line`, `text`).
 - In git, each run that ran a stage, and a `--changed` run that matched none, adds a JSON line
   to `<state>/test/runs-<hash>.jsonl`, keyed by the repository's common git directory, so
@@ -298,18 +362,21 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `dirty` with the start of `code`, or
   `dirty, changed during the run` when HEAD or the files moved while the stages ran), `code`
   (the git tree of the same code, above; left out for a tree that changed during the run), the
-  `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
+  `selection` (`pick`: `changed`, `all`, `rerun-failed`, `stage` or `unaffected`, `profile`,
+  `base`), `required` (the
   stages `--all` runs by the kit.toml of the run, or when every stage is manual those of the
   run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
   them: what `kit pr merge` checks), `rules` (each required stage's `paths`, null without
   them, and `needs`, so `kit pr merge` asks only for the stages the PR's files pick) and per
   picked stage `name`, `status`, `seconds`, `def` (a hash of its definition), `log` and, for a
-  reused or carried pass, recorded as `ok`, `via` (`kind`, and the `time`, `head` and `log` of
-  the pass it stands on).
+  reused or carried pass, recorded as `ok`, `via` (`kind`, and the `time`, `head`, `log` and
+  `targets` of the pass it stands on); for a run on targets `targets`, and for a decision
+  `reason`. A pass on targets is `targeted`, a stage `--unaffected` names `unaffected`.
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
   is `interrupted` and one whose slots stayed busy or that did not start before the run ended
   is `not run`, neither of which counts as a result of the code; one an error in kit cut short
-  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. A
+  is `error`, which says nothing of the code either: the merge leaves it out, and the Checks
+  section notes it for a rerun. A
   stage belongs to its `project`: `lint` in `web` and `lint` in `api` are two stages, and a
   merge needs the required stages of every project that ran on the SHA that the PR's files
   pick, with what they need (see `kit pr`). Past 1 MiB the next run drops the file's older

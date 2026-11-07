@@ -471,7 +471,7 @@ impl Upload<'_> {
              pkill -KILL -s \"$p\"; fi; echo $s >\"$0.status\"; exit $s"
         );
         let pidfile = quote(&self.pidfile(stage));
-        let command = quote(&stage.command);
+        let command = quote(&stage.command());
         words.push(format!("sh -c {} {pidfile} {command}{lock}", quote(&shell)));
         format!("{prepare}cd {} && {}", quote(&self.root), words.join(" "))
     }

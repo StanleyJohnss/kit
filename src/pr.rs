@@ -910,7 +910,9 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     if pr.merged || pr.state != "open" {
         bail!("#{number} is {}", if pr.merged { "already merged" } else { &pr.state });
     }
-    // Before the head check, so the warning also shows on a refusal; the merge goes on.
+    // Before the head check and the update: a stage the PR touches without a pass or a decision
+    // on FULLSHA's code stops the merge. Without records that require a stage, and with no
+    // project with stages that lacks a run, kit can only warn.
     let diff = pr_diff(&repo.root, fetch(&repo.root, &pr.base.name), &typed);
     let code = checks::Code::of(&repo.root, &typed);
     let lacking =
@@ -918,10 +920,7 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     match lacking {
         Err(error) => eprintln!("kit: warning: no proof that kit test passed: {error:#}"),
         Ok(Err(why)) => eprintln!("kit: warning: {why}"),
-        Ok(Ok(lacking)) if !lacking.is_empty() => eprintln!(
-            "kit: warning: kit test on {typed}'s code has not passed: {}",
-            lacking.join(", ")
-        ),
+        Ok(Ok(lacking)) if !lacking.is_empty() => bail!("{}", unchecked(number, &typed, &lacking)),
         Ok(Ok(_)) => {}
     }
     same_head(&typed, &pr.head.sha).map_err(|error| anyhow!("#{number}: {error}"))?;
@@ -973,6 +972,23 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     }
     println!("#{number} merged {} into {}", merged.merge_commit_sha, merged.base);
     Ok(())
+}
+
+/// Why `kit pr merge` refuses: what kit test has not checked on `sha`'s code, each with the
+/// command that would settle it, and the two decisions.
+fn unchecked(number: u64, sha: &str, lacking: &[checks::Lack]) -> String {
+    let mut text = format!(
+        "#{number}: kit test has not checked {sha}'s code; settle each, at the repository root:"
+    );
+    for lack in lacking {
+        text.push_str(&format!("\n  {lack}: {}", lack.settle()));
+    }
+    text.push_str(
+        "\n  or decide: kit test --stage NAME --target T --enough \"WHY\" for a stage the \
+         targets cover, kit test --unaffected NAME --reason \"WHY\" for one the change cannot \
+         reach",
+    );
+    text
 }
 
 /// How long kit waits between reads of a PR Gitea is still checking.
