@@ -206,9 +206,10 @@ scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:
   never race on one base; one that waits longer than its `--timeout` for another exits 1.
 - The image is `--image`, else `scratch_image` in `[db]`, else `postgres:18-alpine`. A missing
   image is pulled (`docker pull`); a failed pull exits 1 with docker's message.
-- The port is a free loopback port leased under kit's port lock, as `kit port` leases one, for
-  7 days (the longest `--keep`), and published on 127.0.0.1 only; removing the base ends the
-  lease. The server trusts every connection
+- The port is a free loopback port leased under kit's port lock, as `kit port` leases one,
+  until the base's end, which a renewal moves, and published on 127.0.0.1 only; the lease's
+  record names the base's container, and removing the base ends the lease only while that
+  record is the base's. The server trusts every connection
   (`POSTGRES_HOST_AUTH_METHOD=trust`), so the URL carries no password. `--user` and
   `--database` (`postgres` and `postgres` by default; letters, digits and `_`, not starting with
   a digit) are the superuser role and the database the image creates. The image's data volumes
@@ -219,9 +220,12 @@ scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:
   first-start server, which creates the role and the database, listens only on its unix
   socket, so it never counts. kit tries every 0.1 s and checks every second that the container
   still runs; `--timeout` bounds the whole start, a pull included. Only `the database system is
-  starting up` (SQLSTATE 57P03) and a refused or dropped connection count as not yet; any other
+  starting up` (SQLSTATE 57P03), `too many clients` (53300) and a refused or dropped connection
+  count as not yet; any other
   error from the server exits 1 at once with its message. A container that exits, a server that
-  refuses the session or takes none in time, or a later step that fails, exits 1 after the
+  refuses the session or takes none in time, a worktree gone once `docker run` returned (a
+  `kit task land` that stopped waiting for the start removed it), or a later step that fails,
+  exits 1 after the
   container's last 20 log lines on stderr, and the container is removed.
 - A base goes `--keep` after its last start (`30m`, `4h`, `1d`, `1h30m`; 1m to 7d). `start`,
   `sql` and `stop` first remove the machine's bases whose time is up, with a line
@@ -229,7 +233,10 @@ scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:
   holds the lock of stays, and one docker cannot remove gets a line `kit: warning: expired
   scratch db NAME of WORKTREE stays: MESSAGE; finish with docker rm -f -v ID` and the command
   goes on. `ls` and `kit db query --scratch` read and remove nothing. `kit task land` and
-  `--drop` remove the bases of the worktree they remove.
+  `--drop` remove the bases of the worktree they remove. A start writes the worktree's mark
+  (`scratch/worktree-HASH` in kit's state directory) before `docker run`, and land asks
+  docker only when the mark is there; only a stop or a land removes it, under its lock, once no
+  other command holds a lock of the worktree's bases and docker lists none of them.
 
 **`db scratch sql [NAME] (--sql SQL | --file F) [--out F] [--timeout 60] [--lines 80]`** runs SQL
 in the base as its superuser, through `docker exec -i ... psql -X -w -v ON_ERROR_STOP=1`, the
@@ -247,7 +254,8 @@ base another agent's start is still bringing up is waited for, within the same `
 **`db query --scratch NAME`** reads the base through `db query`'s read-only path, as
 `--container` with the base's role and database (`--database` and `--user` still override
 them); `[db]` is not read, and `--container`, `--host` and `--os-user` conflict with it. A base
-whose time is up counts as missing.
+whose time is up counts as missing. The SQL is checked first, and one `--timeout` bounds the
+wait for the server and the read.
 
 **`db scratch ls`** lists the machine's bases, `NAME WORKTREE URL age 12m, goes at 16:40`, with
 `goes: expired` in place of the time for one whose time is up, `(not running)` after one whose

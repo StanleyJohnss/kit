@@ -276,12 +276,14 @@ recently updated one in any state, and
   worktree's project root), gets a `kept` line saying how to stop it, and keeps the worktree;
   a worktree that stays for any reason keeps its servers;
 - removes, once those servers stopped, the worktree's scratch dbs (`kit db scratch`), found by
-  the labels kit marked them with, each under its lock (waiting up to 60 s for a start or stop
-  of it), with a line `stopped scratch db NAME` each; one docker cannot remove gets a line
-  `kit: warning: scratch db NAME stays: MESSAGE; finish with docker rm -f -v ID` on stderr,
-  which neither keeps the worktree nor makes the command fail, and its `--keep` ends it later.
-  docker is asked only when kit's state directory holds a lock a start left for a base of the
-  worktree; without docker or an answering daemon there are none;
+  the labels kit marked them with, under their locks (waiting up to 60 s in all for the starts
+  and stops of them), with a line `stopped scratch db NAME` each; one land cannot remove gets a
+  line `stays scratch db NAME: another kit db scratch command holds it` or `stays scratch db
+  NAME: MESSAGE; finish with docker rm -f -v ID` (in `--json` a step `stays` with `id` when
+  docker listed it), which neither keeps the worktree nor makes the command fail, and its
+  `--keep` ends it later. docker is asked only when the worktree's mark, which a start writes
+  before it creates a base, is in kit's state directory; without docker or an answering daemon
+  there are none;
 - keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
   naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
@@ -293,8 +295,8 @@ recently updated one in any state, and
   at any depth), when the current directory is inside it, or when
   it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
   directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
-- prints one line per item, `deleted`, `stopped`, `skipped` (nothing there) or `kept` with the
-  reason, and exits 1 when something was kept:
+- prints one line per item, `deleted`, `stopped`, `skipped` (nothing there), `stays` (a scratch
+  db) or `kept` with the reason, and exits 1 when something was kept:
 
 ```
 skipped origin/kit-pr: not on origin

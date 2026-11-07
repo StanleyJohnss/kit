@@ -264,10 +264,29 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 }
 
 fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
+    // One --timeout for the wait for a scratch base's server and the run.
+    let end = deadline(Duration::from_secs(args.timeout))?;
+    let sql = match (args.sql, &args.file) {
+        (Some(sql), _) => sql,
+        (None, Some(file)) => fs::read_to_string(file)
+            .map_err(|error| usage(format!("{}: {error}", file.display())))?,
+        (None, None) => unreachable!("clap requires --sql or --file"),
+    };
+    let statements =
+        guard(&sql).map_err(|problem| usage(format!("kit runs only reads: {problem}")))?;
+    if statements.is_empty() {
+        return Err(usage("the SQL is empty"));
+    }
+    if let Some(long) = statements.iter().find(|statement| statement.len() > LONGEST_STATEMENT) {
+        return Err(usage(format!(
+            "a statement has {} bytes; psql takes each as one argument, of {LONGEST_STATEMENT} \
+             bytes at most",
+            long.len()
+        )));
+    }
     // A scratch base is a container with its own role and database, and [db] names another.
     if let Some(name) = &args.scratch {
-        let until = deadline(Duration::from_secs(args.timeout))?;
-        let (_, base) = scratch::find(ctx, name, false, until)?;
+        let (_, base) = scratch::find(ctx, name, end)?;
         args.container = Some(base.container);
         args.database = args.database.or(Some(base.database));
         args.user = args.user.or(Some(base.user));
@@ -301,24 +320,6 @@ fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
              kit.toml",
         ));
     }
-    let sql = match (args.sql, &args.file) {
-        (Some(sql), _) => sql,
-        (None, Some(file)) => fs::read_to_string(file)
-            .map_err(|error| usage(format!("{}: {error}", file.display())))?,
-        (None, None) => unreachable!("clap requires --sql or --file"),
-    };
-    let statements =
-        guard(&sql).map_err(|problem| usage(format!("kit runs only reads: {problem}")))?;
-    if statements.is_empty() {
-        return Err(usage("the SQL is empty"));
-    }
-    if let Some(long) = statements.iter().find(|statement| statement.len() > LONGEST_STATEMENT) {
-        return Err(usage(format!(
-            "a statement has {} bytes; psql takes each as one argument, of {LONGEST_STATEMENT} \
-             bytes at most",
-            long.len()
-        )));
-    }
     let target = match (container.clone(), host.clone()) {
         (Some(name), _) => Target::Container(name),
         (None, Some(host)) => Target::Host { host, os_user: os_user.clone() },
@@ -332,11 +333,7 @@ fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
         Target::Local => 0,
         Target::Container(_) | Target::Host { .. } => REMOTE_GRACE,
     };
-    let limit = Limit {
-        seconds: args.timeout,
-        end: deadline(Duration::from_secs(args.timeout))?,
-        stop: deadline(Duration::from_secs(args.timeout + grace))?,
-    };
+    let limit = Limit { seconds: args.timeout, end, stop: end + Duration::from_secs(grace) };
     let program = match target {
         Target::Local => "psql",
         Target::Container(_) => "docker",

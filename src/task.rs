@@ -1171,13 +1171,17 @@ fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     Ok(found)
 }
 
-/// What `task land` did to one thing: `deleted`, `stopped` for a dev server, `skipped` when
-/// there was nothing to delete, or `kept` when it stays for a reason.
+/// What `task land` did to one thing: `deleted`, `stopped` for a dev server or a scratch db,
+/// `skipped` when there was nothing to delete, `kept` when it stays for a reason, or `stays` for
+/// a scratch db land could not remove, which its `--keep` ends later.
 #[derive(Serialize)]
 struct Step {
     action: &'static str,
     what: String,
     reason: Option<String>,
+    /// The container of a scratch db that stays, when docker listed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
 }
 
 /// Whether `a` and `b` are one directory, which their spellings do not show where the file
@@ -1191,7 +1195,7 @@ fn same(a: &Path, b: &Path) -> bool {
 }
 
 fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -> Step {
-    Step { action, what: what.into(), reason }
+    Step { action, what: what.into(), reason, id: None }
 }
 
 /// Removes the task's worktree only when its HEAD is in the merged work, the PR's head or the
@@ -1234,8 +1238,8 @@ fn remove_worktree(
 /// stays with its servers running. A server that may still run, or whose pidfile kit cannot
 /// read, gets a `kept` step and keeps the worktree, and the error says so. No server starts
 /// there until the worktree has gone. Once the servers stopped, the worktree's scratch dbs go
-/// (`kit db scratch`), a step each; one docker cannot remove gets a warning on stderr and does
-/// not keep the worktree.
+/// (`kit db scratch`), a step each; one land cannot remove gets a `stays` step and does not keep
+/// the worktree.
 fn remove_stopped(
     root: &Path,
     worktree: &Worktree,
@@ -1268,15 +1272,11 @@ fn remove_stopped(
     // A scratch db that docker could not remove leaves the worktree; its time ends it later.
     if running.is_empty() {
         for removal in crate::db::scratch::remove_under(path) {
-            let name = &removal.name;
-            match (removal.error, removal.id.is_empty()) {
-                (None, _) => steps.push(step("stopped", format!("scratch db {name}"), None)),
-                (Some(error), true) => eprintln!("kit: warning: scratch db {name} stays: {error}"),
-                (Some(error), false) => eprintln!(
-                    "kit: warning: scratch db {name} stays: {error}; finish with docker rm -f -v {}",
-                    removal.id
-                ),
-            }
+            let what = format!("scratch db {}", removal.name);
+            steps.push(match removal.error {
+                None => step("stopped", what, None),
+                Some(error) => Step { id: removal.id, ..step("stays", what, Some(error)) },
+            });
         }
     }
     let removed = if running.is_empty() {

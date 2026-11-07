@@ -209,7 +209,7 @@ pub fn more_browsers(held: &mut Slot) -> Result<bool> {
 /// held: a server binds its port only once it runs, so a probe alone would let two calls in
 /// different worktrees pick the same port.
 pub fn port() -> Result<(u16, Slot)> {
-    take_port(None)
+    take_port(None, None)
 }
 
 /// A free loopback port leased for `hold` seconds to a server kit does not start: its lock file
@@ -220,12 +220,39 @@ pub fn port() -> Result<(u16, Slot)> {
 /// Gives the port and the end in seconds since the epoch.
 pub fn lease(hold: u64) -> Result<(u16, u64)> {
     let until = now() + hold;
-    take_port(Some(until)).map(|(port, _)| (port, until))
+    take_port(Some(until), None).map(|(port, _)| (port, until))
+}
+
+/// A port leased as `lease` leases one, until `until`, with `owner` in place of kit's command in
+/// its record, so only `owner` moves its end (`extend`) or ends it (`release_as`).
+pub fn lease_as(owner: &str, until: u64) -> Result<u16> {
+    take_port(Some(until), Some(owner)).map(|(port, _)| port)
+}
+
+/// Moves the end of `owner`'s lease of `port` to `until`.
+pub fn extend(port: u16, owner: &str, until: u64) -> Result<()> {
+    let (_, file, holder) = held_lease(port, Some(owner))?;
+    write_record(&file, &Holder { until: Some(until), ..holder })
+        .with_context(|| format!("writing the lease of port {port}"))
+}
+
+/// Ends `owner`'s lease of `port` early; a lease of another owner stays.
+pub fn release_as(port: u16, owner: &str) -> Result<()> {
+    let (path, _file, _) = held_lease(port, Some(owner))?;
+    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
 }
 
 /// Ends the lease of `port` early. A port with no lease that has not ended, or whose lock a
 /// process holds, is an error.
 pub fn release(port: u16) -> Result<()> {
+    let (path, _file, _) = held_lease(port, None)?;
+    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
+}
+
+/// The lock file of `port`'s lease, locked, with its record. A port with no lease that has not
+/// ended, one whose record does not name `owner` when it is given, or one whose lock a process
+/// holds, is an error.
+fn held_lease(port: u16, owner: Option<&str>) -> Result<(PathBuf, File, Holder)> {
     let path = dir()?.join(format!("port-{port}.lock"));
     // The file as it is, so a port without one gets none.
     let file = match File::options().append(true).open(&path) {
@@ -252,15 +279,19 @@ pub fn release(port: u16) -> Result<()> {
             }
         }
     }
-    if !(still_at(&file, &path) && leased(&path)) {
+    let record = holder(&path).filter(|holder| holder.until.is_some_and(|until| until > now()));
+    let Some(record) = record.filter(|_| still_at(&file, &path)) else {
         bail!("port {port} has no lease");
+    };
+    if owner.is_some_and(|owner| record.command != short(owner)) {
+        bail!("port {port}'s lease is not {}'s", owner.unwrap_or_default());
     }
-    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
+    Ok((path, file, record))
 }
 
 /// A port taken as `port` does, leased until `until` when it is set: from below the ephemeral
 /// range then where it can, with a record of the lease that outlives the slot.
-fn take_port(until: Option<u64>) -> Result<(u16, Slot)> {
+fn take_port(until: Option<u64>, owner: Option<&str>) -> Result<(u16, Slot)> {
     let dir = state_dir()?.join("slots");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     sweep_ports(&dir)?;
@@ -276,7 +307,11 @@ fn take_port(until: Option<u64>) -> Result<(u16, Slot)> {
             // A sweep may have removed the file between the open and the lock, and a leased port
             // stays out until its lease ends, though nobody holds its lock.
             Some(lock) if still_at(&lock, &path) && !leased(&path) && free(port) => {
-                let written = write_record(&lock, &Holder { until, ..this_kit() });
+                let mut holder = Holder { until, ..this_kit() };
+                if let Some(owner) = owner {
+                    holder.command = short(owner);
+                }
+                let written = write_record(&lock, &holder);
                 // Without its record a lease would be free to the next call at once.
                 if until.is_some() {
                     written.context("writing the lease of the port")?;
