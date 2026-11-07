@@ -372,10 +372,10 @@ fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
 
 /// A shell call's commands, the commands `--match` finds in one, a call that changes files
 /// without the shell, or a call's output.
-enum Piece {
-    Call { key: String, call: Call },
-    Found { key: String, found: Found },
-    Edit { key: String, agent: u64, time: Option<u64> },
+enum Piece<'a> {
+    Call { key: String, file: &'a Path, call: Call },
+    Found { key: String, found: Found<'a> },
+    Edit { key: String, file: &'a Path, agent: u64, time: Option<u64> },
     Result { key: String, error: bool, bytes: usize, time: Option<u64> },
 }
 
@@ -392,13 +392,13 @@ struct Call {
 }
 
 /// The commands of a shell call that `--match` finds.
-struct Found {
+struct Found<'a> {
     time: String,
     millis: Option<u64>,
     project: String,
+    /// The item's session; `session_of` gives the one printed.
     session: String,
-    agent: Option<String>,
-    file: PathBuf,
+    source: &'a transcripts::Source,
     /// Each command's words joined by spaces, and the match in them.
     commands: Vec<(String, Range<usize>)>,
 }
@@ -660,11 +660,15 @@ fn repeats<'a>(
 }
 
 /// Where an agent's call goes among its calls: its own time, or for a call without one the
-/// time of the agent's last call before it in the files with a place after it (1, 2, …), since
-/// a file's items come in order. `clocks` holds each agent's last time and the count of calls
-/// without a time since.
-fn order(clocks: &mut HashMap<u64, (u64, u32)>, agent: u64, time: Option<u64>) -> (u64, u32) {
-    let clock = clocks.entry(agent).or_default();
+/// time of the agent's last call before it in the same file with a place after it (1, 2, …),
+/// since a file's items come in order and another file's clock says nothing of this one's.
+/// `clocks` holds each agent's and file's last time and the count of calls without a time since.
+fn order<'a>(
+    clocks: &mut HashMap<(u64, &'a Path), (u64, u32)>,
+    at: (u64, &'a Path),
+    time: Option<u64>,
+) -> (u64, u32) {
+    let clock = clocks.entry(at).or_default();
     *clock = match time {
         Some(time) => (time, 0),
         None => (clock.0, clock.1 + 1),
@@ -701,9 +705,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                             millis: millis(&item.time),
                             time: item.time,
                             project: item.project,
-                            session: session_of(source, item.session),
-                            agent: agent_name(source),
-                            file: source.path.clone(),
+                            session: item.session,
+                            source,
                             commands,
                         },
                     });
@@ -718,13 +721,13 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                     text: hasher.finish(),
                     edits: commands.iter().any(edits),
                 };
-                Some(Piece::Call { key: item.key, call })
+                Some(Piece::Call { key: item.key, file: &source.path, call })
             }
             Role::Command
                 if item.tool.as_deref().is_some_and(|tool| EDIT_TOOLS.contains(&tool)) =>
             {
                 let (agent, time) = (agent_of(source, &item), millis(&item.time));
-                Some(Piece::Edit { key: item.key, agent, time })
+                Some(Piece::Edit { key: item.key, file: &source.path, agent, time })
             }
             Role::Output => Some(Piece::Result {
                 key: item.key,
@@ -739,8 +742,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     let (mut changes, mut clocks) = (HashMap::new(), HashMap::new());
     for piece in pieces {
         match piece {
-            Piece::Call { key, call } => {
-                let (time, after) = order(&mut clocks, call.agent, call.time);
+            Piece::Call { key, file, call } => {
+                let (time, after) = order(&mut clocks, (call.agent, file), call.time);
                 if call.time.is_none() && call.edits {
                     changes.insert(key.clone(), (call.agent, time, after));
                 }
@@ -750,14 +753,15 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             // as `grep` keeps one.
             Piece::Found { key, found: call } => {
                 let newer = |kept: &Found| {
-                    (Reverse(&call.time), &call.file) < (Reverse(&kept.time), &kept.file)
+                    (Reverse(&call.time), &call.source.path)
+                        < (Reverse(&kept.time), &kept.source.path)
                 };
                 if found.get(&key).is_none_or(newer) {
                     found.insert(key, call);
                 }
             }
-            Piece::Edit { key, agent, time } => {
-                let (time, after) = order(&mut clocks, agent, time);
+            Piece::Edit { key, file, agent, time } => {
+                let (time, after) = order(&mut clocks, (agent, file), time);
                 changes.insert(key, (agent, time, after));
             }
             Piece::Result { key, error, bytes, time } => {
@@ -843,7 +847,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
 fn matched(
     ctx: &Ctx,
     sources: &[transcripts::Source],
-    found: &HashMap<String, Found>,
+    found: &HashMap<String, Found<'_>>,
     results: &HashMap<String, (bool, usize, Option<u64>)>,
     rows: u64,
     scope: &Scope,
@@ -880,11 +884,11 @@ fn matched(
     let examples = examples.map(|(key, call, (text, at))| Example {
         time: call.time.clone(),
         project: call.project.clone(),
-        session: call.session.clone(),
-        agent: call.agent.clone(),
+        session: session_of(call.source, call.session.clone()),
+        agent: agent_name(call.source),
         entry: None,
         command: fragment(text, at.clone()),
-        file: call.file.clone(),
+        file: call.source.path.clone(),
         key: key.to_owned(),
     });
     let mut examples = examples.collect::<Vec<_>>();
