@@ -78,8 +78,14 @@ const CONTENT: [&str; 6] = [
 
 const READS: [&str; 5] = ["read_text(", "readFileSync", "File.read(", "readlines()", "fs.readFile"];
 const REPLACES: [&str; 5] = [".replace(", "re.sub(", "re.subn(", ".gsub(", "str_replace"];
-/// A write to a file by path: not `.write(` alone, which `sys.stdout` takes as well.
-const WRITES: &str = r#"write_text\(|write_bytes\(|writeFileSync|fs\.(promises\.)?writeFile|File\.write\(|IO\.write\(|\bopen\([^\n]*?,\s*(mode\s*=\s*)?['"](w|a|x|r\+|>)|\.open\(\s*(mode\s*=\s*)?['"](w|a|x|r\+)"#;
+/// A write to a file by path: not `.write(` alone, which `sys.stdout` takes as well. A mode is
+/// a whole quoted string (`'w'`, `"ab"`, `'r+'`), and `open(` looks for it only inside its own
+/// parentheses, so `Image.open('a.png')` and `open(p).read().replace('a', 'b')` write nothing.
+const WRITES: &str = r#"write_text\(|write_bytes\(|writeFileSync|fs\.(promises\.)?writeFile|File\.write\(|IO\.write\(|\bopen\((?:[^()\n]|\([^()\n]*\))*?,\s*(?:mode\s*=\s*)?['"](?:(?:[wax]|r\+)[bt+]*['"]|>)|\.open\(\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)[bt+]*['"]"#;
+/// What reads stdin or writes stdout in JavaScript, which `readFileSync` and `writeFileSync`
+/// also take.
+const STDIO: &str =
+    r#"readFileSync\(\s*(0\b|['"]/dev/stdin)|writeFileSync\(\s*(1\b|['"]/dev/stdout)"#;
 
 const VISUAL: &[&str] = &[
     "shot",
@@ -200,6 +206,19 @@ const CLASSES: [Class; 20] = [
     class("scripts running ffmpeg", "kit film, render", FILM, None, &[], Some(FFMPEG)),
 ];
 
+/// The options of node and bun that take the next word as their value.
+const JS_VALUED: [&str; 9] = [
+    "-r",
+    "-C",
+    "--require",
+    "--import",
+    "--loader",
+    "--input-type",
+    "--preload",
+    "--cwd",
+    "--conditions",
+];
+
 /// The names and tongues of the interpreters whose inline scripts are read.
 const INTERPRETERS: [&str; 9] =
     ["python", "python3", "python2", "node", "nodejs", "bun", "deno", "ruby", "perl"];
@@ -287,6 +306,7 @@ struct Patterns {
     cover: Vec<usize>,
     content: Vec<Regex>,
     writes: Regex,
+    stdio: Regex,
     imports: [Regex; 4],
 }
 
@@ -316,6 +336,7 @@ impl Patterns {
             cover,
             content: CONTENT.iter().map(|pattern| compile(pattern)).collect(),
             writes: compile(WRITES),
+            stdio: compile(STDIO),
             imports: [
                 import(r"^\+?\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)"),
                 import(r#"(?:require\(\s*|\bfrom\s+|^\+?\s*import\s+)['"]([^'"]+)['"]"#),
@@ -368,6 +389,7 @@ impl Patterns {
 
     /// Whether a script reads a file, replaces text in it and writes it to a file.
     fn rewrites(&self, text: &str) -> bool {
+        let text = &*self.stdio.replace_all(text, "");
         let has = |list: &[&str]| list.iter().any(|part| text.contains(part));
         // `sys.stdin.read()`, `sys.stdin.buffer.read()` and `open(0).read()` read no file.
         let stdin = ["stdin", "stdin.buffer", "open(0)"];
@@ -386,7 +408,7 @@ impl Patterns {
 /// module (`python3 tool.py -c config.toml`, `python3 -m mod`) is not inline.
 ///
 /// The option tables are per language and local to this walker; `sessions::in_place` walks
-/// sed's and perl's option clusters on its own tables (a shared walker is a follow-up).
+/// sed's and perl's option clusters on its own tables.
 fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
     let at = shell::program_at(&command.words)?;
     let (program, _) = shell::program(&command.words)?;
@@ -401,7 +423,7 @@ fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
     let (code, valued, attached) = match language {
         "python" => ("c", "WX", ""),
         "perl" => ("eE", "I", "iFMmxdDC"),
-        "ruby" => ("e", "CEIr", "x"),
+        "ruby" => ("e", "CEIr", "xiWKFT"),
         _ => ("", "", ""),
     };
     let mut words = command.words[at + 1..].iter();
@@ -410,6 +432,10 @@ fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
             return fed.map(str::to_owned);
         }
         if let Some(long) = word.strip_prefix("--") {
+            if javascript && JS_VALUED.contains(&word.as_str()) {
+                words.next();
+                continue;
+            }
             match long.split_once('=') {
                 Some(("eval" | "print", text)) if !text.is_empty() && javascript => {
                     return Some(text.to_owned());
@@ -417,17 +443,21 @@ fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
                 None if matches!(long, "eval" | "print") && javascript => {
                     return words.next().cloned();
                 }
-                None if matches!(long, "require" | "import" | "loader") => {
-                    words.next();
-                }
                 _ => {}
             }
             continue;
         }
         let Some(cluster) = word.strip_prefix('-') else {
-            // deno's `eval 'code'`; any other word is a script path or a subcommand.
+            // deno's `eval CODE`, `deno run -` and `bun run -`; any other word is a script path
+            // or a subcommand.
             if language == "deno" && word == "eval" {
-                return words.find(|word| !word.starts_with('-')).cloned();
+                return words.last().cloned();
+            }
+            if matches!(language, "deno" | "bun")
+                && word == "run"
+                && words.as_slice().first().is_some_and(|word| word == "-")
+            {
+                return fed.map(str::to_owned);
             }
             return None;
         };
@@ -436,7 +466,7 @@ fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
             if !cluster.is_empty() && cluster.chars().all(|c| matches!(c, 'e' | 'p')) {
                 return words.next().cloned();
             }
-            if cluster == "r" {
+            if JS_VALUED.contains(&word.as_str()) {
                 words.next();
             }
             continue;

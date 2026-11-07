@@ -253,14 +253,22 @@ command, and the rows of the adoption check (#234):
 - A script is counted from its content when it is written into a scratch folder (as `scripts`
   finds them, once per agent; each file is classified from its own text: its heredoc, the
   Write content or the added lines of its patch), and also when a call runs it inline: the
-  text of the `-c` or `-e` of `python`, `node`, `bun`, `deno`, `ruby` or `perl` given before a
-  script path, or the heredoc that feeds an interpreter reading its script from stdin
-  (`python3 - <<EOF`, `cat <<EOF | python3 -`). Only the interpreter's own script text counts:
-  `tea api … | python3 -c '…'` is a `tea api` call, not a script of the Gitea API, and
-  `python3 tool.py -c config.toml` runs no inline script. A script that falls in several
-  classes counts in each. A file read, replaced and written back needs a read, a
-  `.replace(`, `re.sub(` or `gsub(` and a write to a path (`open(PATH, 'w')`, `write_text(`,
-  `writeFileSync`), so a filter from stdin to stdout is not one.
+  text of the `-c` (python) or `-e` (perl, ruby) given before a script path; node's and bun's
+  `-e`, `-p`, `-pe`, `--eval` and `--print`; `deno eval CODE` (the last word); or the heredoc
+  that feeds an interpreter reading its script from stdin (`python3 - <<EOF`,
+  `cat <<EOF | python3 -`, `node -`, `deno run -`, `bun run -`). Options that take a value are
+  skipped (python's `-W`, `-X`; ruby's `-C`, `-E`, `-I`, `-r`; node's and bun's `-r`, `-C`,
+  `--require`, `--import`, `--loader`, `--input-type`, `--preload`, `--cwd`, `--conditions`).
+  Only the interpreter's own script text counts: `tea api … | python3 -c '…'` is a `tea api`
+  call, not a script of the Gitea API, and neither `python3 tool.py -c config.toml` nor
+  `python3 -m module` runs an inline script. A script that falls in several classes counts in
+  each. A file read, replaced and written back needs a read, a `.replace(`, `re.sub(` or
+  `gsub(`, and a write to a path: `open(PATH, 'w')` (a whole mode string such as `'w'`,
+  `"ab"`, `'r+'`, inside open's own parentheses), `PATH.open('w')`, `write_text(`,
+  `write_bytes(`, `writeFileSync` and the like. A filter from stdin to stdout is not one:
+  `sys.stdin.read()`, `sys.stdin.buffer.read()`, `open(0).read()`, `readFileSync(0)` and
+  `readFileSync('/dev/stdin')` are no reads, and `writeFileSync(1, …)` and
+  `writeFileSync('/dev/stdout', …)` no writes.
 - Uncovered scripts are the scratch scripts in no class, by name and by main import or
   command: a Python script's first import outside the standard library (else `python`), a
   Node script's first `require` or `from` that is not built in or relative (else `node`), a
