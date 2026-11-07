@@ -97,19 +97,31 @@ pub const CLEAN: &str = "clean";
 pub struct State {
     pub head: String,
     pub tree: String,
-    /// The git tree of its content as git would commit it (see `code`).
-    pub code: String,
+    /// The git tree of its content as git would commit it (see `code`); None when git cannot
+    /// write it, as with an untracked file it cannot read.
+    pub code: Option<String>,
 }
 
-/// The state of the worktree at `root`.
-pub fn state(root: &Path) -> Result<State> {
+/// The state of the worktree at `root`. A code git cannot write leaves the state dirty with no
+/// code, so the run is still recorded, and with `warn` prints why on stderr.
+pub fn state(root: &Path, warn: bool) -> Result<State> {
     let head = git(root, &["rev-parse", "HEAD"])?;
-    let code = code(root)?;
+    let code = match code(root) {
+        Ok(code) => code,
+        Err(error) => {
+            if warn {
+                let what = "the run counts as one on a dirty tree and no stage is reused";
+                let _ = writeln!(std::io::stderr(), "kit: warning: {error:#}; {what}");
+            }
+            let tree = "dirty, code unknown".to_owned();
+            return Ok(State { head, tree, code: None });
+        }
+    };
     let tree = match git(root, &["rev-parse", "HEAD^{tree}"])? == code {
         true => CLEAN.to_owned(),
         false => format!("dirty {}", &code[..12.min(code.len())]),
     };
-    Ok(State { head, tree, code })
+    Ok(State { head, tree, code: Some(code) })
 }
 
 /// The git tree of the worktree at `root` as git would commit it: HEAD with every staged,
@@ -126,11 +138,13 @@ fn code(root: &Path) -> Result<String> {
             .current_dir(root)
             .env("GIT_INDEX_FILE", &temp)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
             .context("running git")?;
         if !output.status.success() {
-            bail!("git {}: {}", args.join(" "), output.status);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let why = stderr.lines().next().map(str::trim).filter(|line| !line.is_empty());
+            let why = why.map_or(String::new(), |why| format!(": {why}"));
+            bail!("git {}: {}{why}", args.join(" "), output.status);
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
@@ -466,8 +480,15 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
             let from = run.code.as_deref()?;
             code.carries(from, want.0, paths, true).then_some((stage, run))
         });
-        if let Some((stage, run)) = carried.filter(|(stage, _)| stage.status == "ok") {
-            results.push((stage, run, Some(via("carried", stage, run))));
+        match carried {
+            Some((stage, run)) if stage.status == "ok" => {
+                results.push((stage, run, Some(via("carried", stage, run))));
+            }
+            // Still failing as far as its paths tell: the merge names the failure.
+            Some((stage, _)) => {
+                last.insert(want, status(stage));
+            }
+            None => {}
         }
     }
     let any = !required.is_empty();
@@ -549,11 +570,11 @@ pub fn lacking(
     if !newest.required {
         if runs.iter().any(|run| run.head == sha && run.tree == CLEAN) {
             return Err(format!(
-                "the kit test runs on {sha} with a clean tree are from a kit that did not record \
-                 the stages a merge needs: run kit test again"
+                "the kit test runs on {sha} are from a kit that did not record the stages a \
+                 merge needs: run kit test again"
             ));
         }
-        return Err(format!("no kit test run on {sha} with a clean tree"));
+        return Err(format!("no kit test run on {sha}'s code"));
     }
     let failed = newest.results.iter().filter(|(stage, ..)| stage.status != "ok");
     let failed =
@@ -582,25 +603,29 @@ fn status(stage: &StageRun) -> &'static str {
 /// so and names the commit it ran on.
 pub fn section(runs: &[Run], sha: &str, code: &Code, diff: Option<&Diff>) -> String {
     let on_sha: Vec<&Run> = runs.iter().filter(|run| run.head == sha).collect();
-    let dirty = on_sha.iter().filter(|run| run.tree != CLEAN).count();
+    let dirty = on_sha.iter().filter(|run| run.tree != CLEAN && !code.holds(run)).count();
     let Newest { results, missing, not_needed, unrun, .. } = newest(runs, sha, code, diff);
     let mut text = String::from("## Checks\n\n");
     if on_sha.is_empty() && results.is_empty() && missing.is_empty() {
         text.push_str(&format!("No `kit test` run on {sha} on {}.\n", machine()));
     } else if results.is_empty() && missing.is_empty() && not_needed.is_empty() {
-        text.push_str(&format!("No `kit test` run on {sha} with a clean tree.\n"));
+        text.push_str(&format!("No `kit test` run on {sha}'s code.\n"));
     } else if results.is_empty() && missing.is_empty() && unrun.is_empty() {
         // A `--changed` run that matched no stage, on a diff that needs none.
-        text.push_str(&format!("`kit test` on {sha}, clean tree: the diff needs no stage.\n"));
+        text.push_str(&format!("`kit test` on {sha}'s code: the diff needs no stage.\n"));
     } else {
-        text.push_str(&format!("`kit test` on {sha}, clean tree:\n\n"));
+        text.push_str(&format!("`kit test` on {sha}'s code:\n\n"));
         for (stage, run, via) in &results {
             let (name, seconds) = (stage_name(&run.project, &stage.name), stage.seconds);
             let line = match via {
                 None => format!("{} {seconds:.1}s, {}", status(stage), time(&run.time)),
                 Some(via) => {
                     let head = via.head.get(..7).unwrap_or(&via.head);
-                    format!("ok, {} from {head}, passed {}", via.kind, time(&via.time))
+                    let (kind, at) = (&via.kind, time(&via.time));
+                    match stage.status.as_str() {
+                        "ok" => format!("ok, {kind} from {head}, passed {at}"),
+                        _ => format!("{} {seconds:.1}s on {head}, {at}", status(stage)),
+                    }
                 }
             };
             text.push_str(&format!("- {name} {line} on {}\n", run.machine));
@@ -621,8 +646,10 @@ pub fn section(runs: &[Run], sha: &str, code: &Code, diff: Option<&Diff>) -> Str
     }
     match dirty {
         0 => {}
-        1 => text.push_str("\n1 run on it with a dirty tree is not counted.\n"),
-        n => text.push_str(&format!("\n{n} runs on it with a dirty tree are not counted.\n")),
+        1 => text.push_str("\n1 run on it with uncommitted changes is not counted.\n"),
+        n => {
+            text.push_str(&format!("\n{n} runs on it with uncommitted changes are not counted.\n"))
+        }
     }
     text
 }
@@ -764,7 +791,7 @@ mod tests {
         let ignored = diff(&["web/.gitignore"], &projects);
         assert!(super::lacking(&none, A, &none_code(), Some(&ignored)).unwrap().is_empty());
         let text = section(&none, A, &none_code(), Some(&ignored));
-        let want = "clean tree: the diff needs no stage.\n\nNot needed by the diff: web: e2e.";
+        let want = "code: the diff needs no stage.\n\nNot needed by the diff: web: e2e.";
         assert!(text.contains(want));
         // Each project the diff touches, the deepest for each file, needs a run of its own; a
         // file outside every project, or in one without stages, needs none.
@@ -869,6 +896,11 @@ mod tests {
         let same = Code::new(Some("old-tree".into()), |_| Some(Vec::new()));
         assert!(lacking(&runs, A, &same, None).unwrap().is_empty());
         assert!(section(&runs, A, &same, None).contains("- docs ok, reused from 89abcde"));
+        // A failure that would carry is named as one.
+        let mut failed = run(B, "dirty 0123456789ab", &[("unit", "failed")]);
+        failed.code = Some("old-tree".into());
+        failed.rules = BTreeMap::from([("unit".into(), rule(Some("src/**")))]);
+        assert_eq!(lacking(&[failed], A, &readme, None).unwrap(), ["unit FAILED"]);
     }
 
     #[test]

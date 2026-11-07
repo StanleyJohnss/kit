@@ -433,15 +433,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         return nothing("every stage is manual: pick them with --profile".to_owned());
     }
     // The commit, tree and code the stages start on, for the repository's record of runs. On
-    // another host the stages run on HEAD's tree exactly, so the record says clean.
+    // another host the stages run on HEAD's tree exactly, so the record says clean and the
+    // local changes need no hashing.
     let mut dirty_here = false;
-    let mut before = if project.git { checks::state(project.repo_root()).ok() } else { None };
-    if host.is_some()
-        && let Some(state) = &mut before
-    {
-        dirty_here = state.tree != checks::CLEAN;
-        state.tree = checks::CLEAN.to_owned();
-        state.code = git(root, &["rev-parse", "HEAD^{tree}"])?.trim().to_owned();
+    let mut before = None;
+    if project.git && host.is_none() {
+        before = checks::state(project.repo_root(), true).ok();
+    } else if project.git {
+        let (head, tree) =
+            (git(root, &["rev-parse", "HEAD"]), git(root, &["rev-parse", "HEAD^{tree}"]));
+        if let (Ok(head), Ok(tree)) = (head, tree) {
+            let (tree, code) = (checks::CLEAN.to_owned(), Some(tree.trim().to_owned()));
+            before = Some(checks::State { head: head.trim().to_owned(), tree, code });
+        }
+        let status = git(root, &["status", "--porcelain", "--untracked-files=normal"]);
+        dirty_here = status.is_ok_and(|status| !status.trim().is_empty());
     }
     // The commit `--changed` diffs against.
     let mut diffed = None;
@@ -495,9 +501,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let machine = args.on.clone().unwrap_or_else(checks::machine);
     let folder = project.dir.to_string_lossy().into_owned();
-    let code = before.as_ref().map(|state| state.code.clone());
-    // The passes that stand for stages on this code, unless --force. From the last stage back,
-    // so a stage that a stage which runs needs runs too: it may make what that one uses.
+    let code = before.as_ref().and_then(|state| state.code.clone());
+    // The passes that stand for stages on this code, unless --force.
     let mut earlier: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
     if let Some(tree) = code.as_deref().filter(|_| !args.force) {
         let repo = project.repo_root();
@@ -506,19 +511,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             Vec::new()
         });
         let code = checks::Code::of(repo, tree);
-        for index in (0..stages.len()).rev() {
-            let stage = stages[index];
-            let needed = |(later, other): (usize, &&Stage)| {
-                earlier[later].is_none() && other.needs.contains(&stage.name)
-            };
-            if stages.iter().enumerate().skip(index + 1).any(needed) {
-                continue;
-            }
+        for (index, stage) in stages.iter().enumerate() {
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let (name, def) = ((folder.as_str(), stage.name.as_str()), (&*stage.def(), paths));
             let found = checks::earlier(&runs, &code, &machine, name, def);
             earlier[index] = found.map(|via| stood_on(stage, via));
         }
+        tie_to_needs(&stages, &mut earlier);
     }
     // Nothing runs: no upload and no run folder, which would push older logs out.
     let idle = earlier.iter().all(Option::is_some);
@@ -567,9 +566,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             if dirty_here {
                 let _ = writeln!(io::stderr(), "kit: warning: uncommitted changes stay here");
             }
-            if let Some(state) = &mut before {
-                state.head = upload.head.clone();
-            }
+            // The record names the commit uploaded, whose tree the stages run on.
+            let code = before.take().and_then(|state| state.code).or_else(|| {
+                let tree = git(root, &["rev-parse", &format!("{}^{{tree}}", upload.head)]);
+                tree.ok().map(|tree| tree.trim().to_owned())
+            });
+            let (head, tree) = (upload.head.clone(), checks::CLEAN.to_owned());
+            before = Some(checks::State { head, tree, code });
             Some(upload)
         }
         _ => None,
@@ -651,14 +654,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     // A panic still reports, or the loop would wait for this stage forever.
                     let stage_run = || {
                         // Another kit running the stage on this code goes first, and its result
-                        // stands.
-                        let mut timeout = timeout;
+                        // stands. A run that takes the turn over gets its whole timeout.
                         let mine = match &turn {
                             Some(turn) => match take_turn(turn, stage, &log, timeout)? {
-                                Taken::Mine(lock, waited) => {
-                                    timeout = timeout.saturating_sub(waited);
-                                    Some(lock)
-                                }
+                                Taken::Mine(lock) => Some(lock),
                                 Taken::Done(result) => return Ok(*result),
                             },
                             None => None,
@@ -779,6 +778,31 @@ fn with_needs<'a>(all: &'a [Stage], chosen: &[&'a Stage]) -> Vec<&'a Stage> {
     with_needs_by(all, picked, |stage, other| stage.needs.contains(&other.name))
 }
 
+/// Drops the earlier passes, `earlier[i]` for `stages[i]`, of the stages tied to one that runs:
+/// a stage it needs runs too, as it may make what that one uses, and a stage that needs it runs
+/// after it, as what it uses may change, and is skipped when it fails. So a stage stands on an
+/// earlier pass only when every stage it needs and every stage that needs it does too.
+fn tie_to_needs<T>(stages: &[&Stage], earlier: &mut [Option<T>]) {
+    loop {
+        let runs = |name: &str, earlier: &[Option<T>]| {
+            stages.iter().zip(earlier).any(|(stage, found)| stage.name == name && found.is_none())
+        };
+        let tied = (0..stages.len()).find(|&index| {
+            let stage = stages[index];
+            let needer = |(other, found): (&&Stage, &Option<T>)| {
+                found.is_none() && other.needs.contains(&stage.name)
+            };
+            earlier[index].is_some()
+                && (stage.needs.iter().any(|need| runs(need, earlier))
+                    || stages.iter().zip(&*earlier).any(needer))
+        });
+        match tied {
+            Some(index) => earlier[index] = None,
+            None => return,
+        }
+    }
+}
+
 /// The result of the stage `name` of the run, once it has ended.
 fn result_of<'a>(
     name: &str,
@@ -833,10 +857,11 @@ fn remember(
 ) {
     let same = |after: checks::State| after.head == head && after.code == code;
     // Without stages nothing ran, so the tree is the one `before` read.
-    let changed = on.is_none() && !results.is_empty() && !checks::state(root).is_ok_and(same);
+    let changed =
+        on.is_none() && !results.is_empty() && !checks::state(root, false).is_ok_and(same);
     let (tree, code) = match changed {
         true => ("dirty, changed during the run".to_owned(), None),
-        false => (tree, Some(code)),
+        false => (tree, code),
     };
     let selection = checks::Selection {
         pick: args.pick().to_owned(),
@@ -979,7 +1004,9 @@ fn when(stamp: &str) -> String {
 }
 
 /// Where runs of a stage on the same code meet: per stage and code, a lock its runner holds
-/// and the result it leaves (`<key>.lock`, `<key>.json`). Files older than a week go.
+/// and the result it leaves (`<key>.lock`, `<key>.json`). Files older than a week go, a lock
+/// only when no run holds it: it goes while this kit holds it, and `held_lock` makes a run that
+/// locked a lock file already gone try again.
 fn turns_dir() -> Result<PathBuf> {
     let dir = state_dir()?.join("test").join("turns");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -987,10 +1014,26 @@ fn turns_dir() -> Result<PathBuf> {
     for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
         let old = entry.metadata().and_then(|meta| meta.modified()).ok();
         if old.and_then(|old| old.elapsed().ok()).is_some_and(|age| age > week) {
-            let _ = fs::remove_file(entry.path());
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "lock") {
+                if let Ok(Some(_lock)) = slot::try_lock(&path) {
+                    let _ = fs::remove_file(&path);
+                }
+            } else {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
     Ok(dir)
+}
+
+/// The lock `path`, when no other kit holds it and it is still the file at `path`: a lock on a
+/// file that `turns_dir` removed meanwhile would not keep a third kit out.
+fn held_lock(path: &Path) -> Result<Option<File>> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(lock) = slot::try_lock(path)? else { return Ok(None) };
+    let (held, now) = (lock.metadata()?, fs::metadata(path));
+    Ok(now.is_ok_and(|now| (now.dev(), now.ino()) == (held.dev(), held.ino())).then_some(lock))
 }
 
 /// What another kit's run of the stage on this code left: its status, time and commit.
@@ -1003,8 +1046,8 @@ struct Left {
 }
 
 enum Taken {
-    /// This run runs the stage, under the lock, after waiting this long for it.
-    Mine(File, Duration),
+    /// This run runs the stage, under the lock.
+    Mine(File),
     /// Another run's result, or the wait that ran out.
     Done(Box<StageResult>),
 }
@@ -1016,7 +1059,7 @@ fn take_turn(turn: &Path, stage: &Stage, log: &Path, timeout: Duration) -> Resul
     let (asked, since) = (Instant::now(), SystemTime::now());
     let mut waiting = false;
     loop {
-        if let Some(lock) = slot::try_lock(&turn.with_extension("lock"))? {
+        if let Some(lock) = held_lock(&turn.with_extension("lock"))? {
             let left = || -> Option<Left> {
                 let file = turn.with_extension("json");
                 (fs::metadata(&file).ok()?.modified().ok()? >= since).then_some(())?;
@@ -1024,7 +1067,7 @@ fn take_turn(turn: &Path, stage: &Stage, log: &Path, timeout: Duration) -> Resul
             };
             return Ok(match left().filter(|left| waiting && passed_or_failed(left)) {
                 Some(left) => Taken::Done(Box::new(theirs(stage, left))),
-                None => Taken::Mine(lock, asked.elapsed()),
+                None => Taken::Mine(lock),
             });
         }
         if !waiting {
@@ -1633,6 +1676,24 @@ mod tests {
         let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")]);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
         assert_eq!(statuses, ["interrupted", "error", "not run"]);
+    }
+
+    #[test]
+    fn a_stage_stands_on_a_pass_only_with_the_stages_it_is_tied_to() {
+        let config = stages(
+            "[build]\ncommand = \"true\"\n[unit]\ncommand = \"true\"\nneeds = [\"build\"]\n\
+             [e2e]\ncommand = \"true\"\nneeds = [\"build\", \"seed\"]\n[seed]\ncommand = \"true\"\n\
+             [docs]\ncommand = \"true\"\n",
+        );
+        let picked: Vec<&Stage> = config.stages.iter().collect();
+        // build runs: unit and e2e, which need it, run, and so does seed, which e2e needs.
+        let mut found = vec![None, Some(()), Some(()), Some(()), Some(())];
+        tie_to_needs(&picked, &mut found);
+        assert_eq!(found, [None, None, None, None, Some(())]);
+        // unit runs: build, which it needs, runs; e2e, which needs build, then runs too.
+        let mut found = vec![Some(()), None, Some(()), Some(()), Some(())];
+        tie_to_needs(&picked, &mut found);
+        assert_eq!(found, [None, None, None, None, Some(())]);
     }
 
     #[test]

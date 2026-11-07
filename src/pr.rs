@@ -894,7 +894,7 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
         Err(error) => eprintln!("kit: warning: no proof that kit test passed: {error:#}"),
         Ok(Err(why)) => eprintln!("kit: warning: {why}"),
         Ok(Ok(lacking)) if !lacking.is_empty() => eprintln!(
-            "kit: warning: kit test on {typed} with a clean tree has not passed: {}",
+            "kit: warning: kit test on {typed}'s code has not passed: {}",
             lacking.join(", ")
         ),
         Ok(Ok(_)) => {}

@@ -106,8 +106,13 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `--json`. A stage without `paths`, or with `paths = []`, never carries. kit takes the newest
   result of the stage with that definition, on this code or on code it carries from, among the
   runs this machine recorded (with `--on`, those on that host): when it failed, or there is
-  none, the stage runs. A stage that a stage which runs needs runs too, since it may make what
-  that one uses. When no stage runs, kit makes no run folder, and with `--on` uploads nothing.
+  none, the stage runs. A stage stands on a pass only when every stage it needs and every stage
+  that needs it does too: a stage that a stage which runs needs runs too, since it may make what
+  that one uses, and a stage that needs one which runs runs after it, skipped when it fails.
+  When git cannot write the code, as with an untracked file it cannot read, kit prints
+  `kit: warning: git add -A: …; the run counts as one on a dirty tree and no stage is reused`,
+  every stage runs and the run is recorded as dirty. With `--on` the code is HEAD's tree, the
+  one uploaded, and local changes are not read. When no stage runs, kit makes no run folder, and with `--on` uploads nothing.
   The key leaves out the machine's tools, such as a new node or Rust, the environment and
   `KIT_TEST_BASE`: `--force` runs every picked stage. The log a reused pass names goes when its
   run folder is pruned.
@@ -115,9 +120,10 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   prints `kit: unit: another kit test runs it on this code; waiting for its result`, waits for
   it within the stage's timeout, before its slots, and reports its result: a pass as `reused`,
   a failure as `FAILED` with that run's log. A run that left no result, cut short by a signal
-  or with its slots busy, leaves the stage to this one; a wait that runs out fails the stage
-  as busy slots do. The runs meet in `<state>/test/turns/`, a lock and a small result file per
-  stage and code; files older than a week go.
+  or with its slots busy, leaves the stage to this one, which then gets the stage's whole
+  timeout; a wait that runs out fails the stage as busy slots do. The runs meet in
+  `<state>/test/turns/`, a lock and a small result file per stage and code; files older than a
+  week go, a lock only when no run holds it.
 - `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
   the stages it needs have passed, the first such in run order; it still waits for its weight
   of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
