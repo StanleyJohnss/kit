@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -32,6 +33,16 @@ impl std::error::Error for Fail {}
 
 pub fn usage(message: impl Into<String>) -> anyhow::Error {
     Fail::Usage(message.into()).into()
+}
+
+/// Set when the error is about a steps file, whose usage pointer leads to the steps sheet.
+static STEPS_ERROR: AtomicBool = AtomicBool::new(false);
+
+/// A usage error about a steps file: the pointer after it names `kit skill steps`, not the
+/// sheet of the command typed.
+pub fn usage_steps(message: impl Into<String>) -> anyhow::Error {
+    STEPS_ERROR.store(true, Ordering::Relaxed);
+    usage(message)
 }
 
 pub fn missing(message: impl Into<String>) -> anyhow::Error {
@@ -99,7 +110,9 @@ pub fn exit(result: anyhow::Result<()>) -> ExitCode {
             eprintln!("kit: {error:#}");
             match error.downcast_ref::<Fail>() {
                 Some(Fail::Usage(_)) => {
-                    if let Some(sheet) = SHEET.get() {
+                    if STEPS_ERROR.load(Ordering::Relaxed) {
+                        print_pointer(Some("steps"));
+                    } else if let Some(sheet) = SHEET.get() {
                         print_pointer(*sheet);
                     }
                     2

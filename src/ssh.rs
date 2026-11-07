@@ -1129,14 +1129,14 @@ fn spawn_ssh(
 }
 
 /// What `call` got back from ssh.
-struct Answer {
+pub(crate) struct Answer {
     /// ssh's exit code: the remote command's, or 255 when ssh could not connect or log in.
-    code: i32,
+    pub(crate) code: i32,
     status: std::process::ExitStatus,
     /// With stderr when merged, then the last MiB.
-    stdout: Vec<u8>,
+    pub(crate) stdout: Vec<u8>,
     /// Empty when stderr went with stdout; the first MiB.
-    stderr: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
     seconds: f64,
 }
 
@@ -1146,7 +1146,7 @@ struct Answer {
 /// kit left first and gets a pidfile (see `spawn_ssh`). A timeout or a signal kills ssh's group;
 /// a timeout's error is `AT: ssh stopped after Ns` followed by `note`.
 #[allow(clippy::too_many_arguments, reason = "the options of one ssh call")]
-fn call(
+pub(crate) fn call(
     ssh: &Path,
     host: &str,
     at: &str,
