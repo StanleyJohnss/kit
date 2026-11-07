@@ -270,8 +270,9 @@ next `open`; the other stages go on, and kit lists the captures and exits with 1
 line per failed stage. The views run one after another, and the views after one with a failed
 step (a FAIL check is a finding and does not count) are not run: a step that could not act fails
 the same way, after the same wait, in the next width or scheme. kit lists them after that view's
-lines as `390px, 390px dark: not run after the failure at 1440px (--keep-going runs every view)`,
-named as the other lines name their views (`--json`: one `skipped` line per view), and the run
+lines as `390px light, 390px dark: not run after the failure at 1440px light (--keep-going runs
+every view)` (the schemes are named when the run has both; `--json`: one `skipped` line per view
+with its own `view`), and the run
 exits with 1. `--keep-going` runs every view. Two engines run each in turn, and a failure in the
 first does not keep the second from running. Failed stages read: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
 text "Остановить шаг" showed up`, or `... is there but stayed hidden` for an element that

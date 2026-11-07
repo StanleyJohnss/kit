@@ -1172,13 +1172,18 @@ pub async fn run(
     let out = RefCell::new(Vec::new());
     let mut failures = Vec::new();
     let suffixes = view_suffixes(&plan.views);
-    let labels: Vec<String> = (plan.views.iter())
-        .map(|view| format!("{}px{}{tag}", view.width, if view.dark { " dark" } else { "" }))
-        .collect();
+    let label =
+        |view: &View| format!("{}px{}{tag}", view.width, if view.dark { " dark" } else { "" });
+    // The name of a view in the not-run line, which says "light" when the run has both schemes.
+    let schemes_vary = plan.views.iter().any(|view| view.dark != plan.views[0].dark);
+    let named = |view: &View| match schemes_vary && !view.dark {
+        true => format!("{}px light{tag}", view.width),
+        false => label(view),
+    };
     let mut stopped = false;
     for (index, &view) in plan.views.iter().enumerate() {
         let suffix = format!("{}{}", suffixes[index], engine.suffix());
-        let name = labels[index].clone();
+        let name = label(&view);
         let view = Cell::new(view);
         let run = Run {
             plan,
@@ -1198,12 +1203,14 @@ pub async fn run(
         // A failed step is likely to fail again in the views after it, each after the same
         // wait, so they stay unrun unless `--keep-going` asks for them.
         if !errors.is_empty() && index + 1 < plan.views.len() && !plan.keep_going {
-            let text =
-                format!("not run after the failure at {name} (--keep-going runs every view)");
-            for rest in &labels[index + 1..] {
+            let text = format!(
+                "not run after the failure at {} (--keep-going runs every view)",
+                named(&plan.views[index])
+            );
+            for rest in plan.views[index + 1..].iter().map(named) {
                 run.out.borrow_mut().push(Entry::Line(Line {
                     result: "skipped",
-                    view: Some(rest.clone()),
+                    view: Some(rest),
                     step: None,
                     action: None,
                     text: text.clone(),
