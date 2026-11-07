@@ -57,14 +57,18 @@ $ kit issue ls --state all
     sizes (a heading inside a section named is not named separately), the text outside every
     heading that is not printed (the text before the first heading, or the rest of a body
     without headings), and the comments that did not fit (`2 of 2 comments not shown`). Up to 8
-    headings are named, then `and K more (N KB)`. The command that prints the rest keeps
-    `--comments` and `--project` as the call had them. It gives `--section` for each heading
-    named, and a changed `--max-bytes`, when 8 or fewer are left, all of them nameable alone
-    (by their line, else by their anchor). It gives `--max-bytes 0` when the unshown text is
-    outside every heading, when more than 8 headings are left, when a heading cannot be named
-    alone (an empty title or anchor, repeated), when only comments are left and after a cut of
-    picked sections, which it repeats. `kit pr show` adds `--body` only when the call printed
-    the body.
+    headings are named, then `and K more (N KB)`; the text outside every heading is named only
+    when no heading is left. The command that prints the rest keeps `--comments` and
+    `--project` as the call had them and always stays bounded: it never gives `--max-bytes 0`
+    for the whole body. It gives `--section` for the first 8 headings left that can be named
+    alone (by their line, else by their anchor), under the call's `--max-bytes`; the note says
+    how many headings it leaves out for having no name of their own. A heading printed in part
+    is not named again when it has unshown subsections: those are named instead (so a body
+    under one H1 gets its `##` sections). A partly shown heading without them is named itself,
+    with `--max-bytes` raised enough to reach its end. `--max-bytes 0` appears only when the
+    text outside every heading is all that is left; when only comments are left, the limit is
+    raised to the length of the whole text. `kit pr show` adds `--body` only when the call
+    printed the body.
   - `--json` is never cut: `body` stays whole and `--section` adds `sections`, each with
     `heading`, `level` and `text`.
 - `comment N --body TEXT | --body-file F [--edit ID]` adds a comment with the text, or with

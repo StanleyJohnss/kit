@@ -83,11 +83,12 @@ fn find(headings: &[Heading], raw: &str) -> anyhow::Result<Option<usize>> {
         return Err(usage(format!("--section {raw:?}: no heading text")));
     }
     if !marked && let Some(anchor) = text.strip_prefix('#') {
-        let anchor = percent_decode_str(anchor).decode_utf8_lossy();
         if anchor.is_empty() {
             return Err(usage(format!("--section {raw:?}: no anchor after the #")));
         }
-        return Ok(anchor_at(headings, &anchor));
+        // The anchor as written (a slug may hold a %), else percent-decoded.
+        let decoded = percent_decode_str(anchor).decode_utf8_lossy();
+        return Ok(anchor_at(headings, anchor).or_else(|| anchor_at(headings, &decoded)));
     }
     Ok(headings.iter().position(titled(title, level)))
 }
@@ -235,11 +236,13 @@ pub fn render(input: &Input) -> Printed {
         })
         .collect();
     // Text outside every heading (before the first, or the whole body of one without headings)
-    // that does not print. A cut call that picked sections leaves it out: its rest command
-    // prints the sections.
+    // that does not print. It is named only when no heading is left: while headings are, the
+    // rest command names them. A cut call that picked sections leaves it out.
     let intro_end = input.headings.first().map_or(total, |heading| heading.start);
-    let outside =
-        input.body.is_some() && !(cut_text && input.picks.is_some()) && unshown(0, intro_end);
+    let outside = input.body.is_some()
+        && left.is_empty()
+        && !(cut_text && input.picks.is_some())
+        && unshown(0, intro_end);
     let hidden: Vec<&Chunk> =
         chunks.iter().filter(|c| c.span.is_none() && cut < c.start + c.len).collect();
     let shown_bytes: usize = shown.iter().map(|&(from, to)| to - from).sum();
@@ -273,34 +276,60 @@ pub fn render(input: &Input) -> Printed {
         notes.push(format!("{} of {all} comments not shown", hidden.len()));
     }
 
-    // A cut call that picked sections prints them again with all their text; otherwise the
-    // headings left are named one by one when they are few and all have a name of their own.
-    let picked = cut_text && input.picks.is_some();
-    let words = |headings: Vec<&Heading>| -> Option<Vec<String>> {
-        headings
-            .into_iter()
-            .map(|heading| spec(input.headings, heading))
-            .map(|spec| spec.map(|spec| format!("--section {}", word(&spec))))
-            .collect()
-    };
-    let picks = || input.picks.map(|picks| picks.iter().map(|&at| &input.headings[at]).collect());
-    let flags = match (picked, outside, left.len()) {
-        (true, ..) => picks().and_then(words),
-        (false, false, 1..=NAMED) => words(left.clone()),
-        _ => None,
-    };
-    let mut parts = vec![input.command.to_owned()];
-    match &flags {
-        Some(flags) => parts.extend(flags.iter().cloned()),
-        None if input.body.is_some() => parts.push(input.whole.to_owned()),
-        None => {}
+    // The rest command names the headings left, outermost first. A heading whose first line
+    // printed is partly shown: its unshown subsections are named instead, and it itself only
+    // when it has none, with room to reach its end.
+    let started =
+        |heading: &Heading| shown.iter().any(|&(a, b)| a <= heading.start && heading.start < b);
+    let inside =
+        |inner: &Heading, outer: &Heading| outer.start < inner.start && inner.end <= outer.end;
+    let mut named: Vec<(&Heading, bool)> = Vec::new();
+    let mut todo: Vec<&Heading> = left.iter().rev().copied().collect();
+    while let Some(heading) = todo.pop() {
+        if !started(heading) {
+            named.push((heading, false));
+            continue;
+        }
+        let inner: Vec<&Heading> = candidates
+            .iter()
+            .copied()
+            .filter(|&c| inside(c, heading))
+            .filter(|&c| !candidates.iter().any(|&d| inside(d, heading) && inside(c, d)))
+            .collect();
+        match inner.is_empty() {
+            true => named.push((heading, true)),
+            false => todo.extend(inner.into_iter().rev()),
+        }
     }
-    if flags.is_some() && !picked {
-        if input.select.max_bytes != LIMIT {
-            parts.push(format!("--max-bytes {}", input.select.max_bytes));
+    let nameable: Vec<(&Heading, bool, String)> = named
+        .iter()
+        .filter_map(|&(heading, more)| spec(input.headings, heading).map(|s| (heading, more, s)))
+        .collect();
+    if nameable.len() < named.len() {
+        let k = named.len() - nameable.len();
+        notes.push(format!("{k} without a name of their own, left out of the command"));
+    }
+    let take = nameable.len().min(NAMED);
+    let mut parts = vec![input.command.to_owned()];
+    let mut max = input.select.max_bytes;
+    if take > 0 {
+        let mut need = 1;
+        for (heading, more, spec) in nameable.iter().take(take) {
+            parts.push(format!("--section {}", word(spec)));
+            need += heading.end - heading.start + 2;
+            if *more && max != 0 {
+                max = max.max(need as u64);
+            }
         }
     } else {
-        parts.push("--max-bytes 0".to_owned());
+        if input.body.is_some() {
+            parts.push(input.whole.to_owned());
+        }
+        // Only text outside every heading is left: all of it. Otherwise the whole text.
+        max = if outside { 0 } else { text.len() as u64 };
+    }
+    if max != LIMIT {
+        parts.push(format!("--max-bytes {max}"));
     }
     let command = parts.into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
 
